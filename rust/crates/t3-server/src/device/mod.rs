@@ -581,10 +581,18 @@ fn summary(device: t3_devices::Device, backend: BackendKind) -> DeviceSummary {
     }
 }
 
+/// A failed check as one sentence; a fix whose command the detail already gives is left out.
 fn describe(check: &t3_devices::Check) -> String {
-    let mut text = format!("{}: {}", check.name, check.detail);
+    let mut text = if check.detail.starts_with(&check.name) {
+        check.detail.clone()
+    } else {
+        format!("{}: {}", check.name, check.detail)
+    };
     if let Some(fix) = &check.fix {
-        text.push_str(&format!(" ({fix})"));
+        let command = fix.rsplit(": ").next().unwrap_or(fix);
+        if !text.contains(command.trim_end_matches(['.', ' '])) {
+            text.push_str(&format!(" Fix: {fix}"));
+        }
     }
     text
 }

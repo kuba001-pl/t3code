@@ -15,6 +15,8 @@ use base64::Engine as _;
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
+pub mod token;
+
 use crate::SharedState;
 use crate::auth::{CredentialFailure, MCP_CLIENT_SUBJECT, Session, header as read_header};
 

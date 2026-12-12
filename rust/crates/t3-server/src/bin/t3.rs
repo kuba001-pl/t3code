@@ -8,6 +8,7 @@ use t3_server::server::ServeError;
 const USAGE: &str = "usage:
   t3 serve [--port <n>] [--host <host>] [--base-dir <dir>] [--dev-url <url>] [--mode web|desktop]
   t3 pair  [--base-dir <dir>] [--label <text>] [--scope <scope>]...
+  t3 mcp-token [--base-dir <dir>] [--label <text>]   bearer token for /mcp
   t3 --version
 
 Environment: T3CODE_PORT, T3CODE_HOST, T3CODE_HOME, T3CODE_MODE, VITE_DEV_SERVER_URL,
@@ -80,6 +81,20 @@ fn main() {
             }
             if let Err(error) = t3_server::pair::run(flags) {
                 fail(error, 1);
+            }
+        }
+        Some("mcp-token") => {
+            let (mut base_dir, mut label) = (None, None);
+            for (name, value) in flag_pairs(&args[1..]) {
+                match name.as_str() {
+                    "base-dir" => base_dir = Some(value),
+                    "label" => label = Some(value),
+                    other => fail(format!("unknown flag --{other}\n{USAGE}"), 2),
+                }
+            }
+            match t3_server::mcp::token::run(base_dir, label) {
+                Ok(token) => println!("{token}"),
+                Err(error) => fail(error, 1),
             }
         }
         Some("help" | "--help" | "-h") | None => println!("{USAGE}"),
