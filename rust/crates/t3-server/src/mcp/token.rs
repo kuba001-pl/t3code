@@ -1,13 +1,26 @@
-//! `t3 mcp-token`: issues an MCP-client session (subject `mcp-client`, the "operate" access level:
-//! `orchestration:read` and `orchestration:operate`) for the server running on a T3 home and
-//! prints its bearer token, so an agent or script can call `/mcp` without the OAuth flow.
-//! Like `t3 pair`, it writes straight into the home's `statev2.sqlite`.
+//! `t3 mcp-token`: a bearer token for `/mcp` on the server running on a T3 home.
+//!
+//! - Without `--thread`: an MCP-client session (subject `mcp-client`, the "operate" access level:
+//!   `orchestration:read` and `orchestration:operate`), as an outside client gets. Like `t3 pair`,
+//!   it writes straight into the home's `statev2.sqlite`.
+//! - With `--thread <id>`: the thread credential a launched agent in that thread gets
+//!   ([`super::sessions`]), with the thread tools (devices) that come with it. It is signed with
+//!   the home's key and stored nowhere, and works for a day.
 
 use crate::auth::{Auth, ClientMetadata, MCP_CLIENT_SUBJECT, SessionMethod};
 use crate::config::{ServeFlags, ServerConfig};
 use crate::secrets::SecretStore;
 
-pub fn run(base_dir: Option<String>, label: Option<String>) -> Result<String, String> {
+use super::sessions::{self, CredentialRequest};
+
+/// The provider instance a hand-minted thread credential names.
+const PROVIDER_INSTANCE: &str = "t3-mcp-token";
+
+pub fn run(
+    base_dir: Option<String>,
+    label: Option<String>,
+    thread: Option<String>,
+) -> Result<String, String> {
     let config = ServerConfig::resolve(ServeFlags {
         base_dir,
         ..ServeFlags::default()
@@ -23,6 +36,22 @@ pub fn run(base_dir: Option<String>, label: Option<String>) -> Result<String, St
     let environment_id = crate::environment::load_or_create_environment_id(&config.state_dir)
         .map_err(|e| format!("read environment-id: {e}"))?;
     let auth = Auth::new(&config, 0, &environment_id, key);
+    if let Some(thread) = thread.map(|t| t.trim().to_owned()) {
+        if thread.is_empty() {
+            return Err("--thread needs a thread id".into());
+        }
+        let request = CredentialRequest {
+            thread_id: &thread,
+            provider_instance_id: PROVIDER_INSTANCE,
+            browser_tools: true,
+            device_tools: true,
+            background_wait: false,
+            subagent: false,
+        };
+        let endpoint = sessions::endpoint(&config, config.port.unwrap_or(0));
+        let issued = sessions::issue(&auth, &environment_id, &endpoint, &request);
+        return Ok(issued.token().to_owned());
+    }
     let connection = rusqlite::Connection::open(&db).map_err(|e| e.to_string())?;
     connection
         .execute_batch("PRAGMA busy_timeout = 5000;")

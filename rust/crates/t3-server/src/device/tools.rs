@@ -1,7 +1,11 @@
 //! The agent device toolkit (`apps/server/src/mcp/toolkits/device`): `device_list`, `device_open`,
-//! `device_screenshot`, `device_close`. Names, descriptions and input schemas are the TS
-//! server's, as `advertisedJsonSchema` prints them. `device_open` binds a `t3-device` launcher to
-//! the opened device instead of an agent-device one.
+//! `device_screenshot`, `device_close`. Names, descriptions, input schemas and the quickStart are
+//! the TS server's, byte for byte (they are evaluated model-facing text). `device_open` binds a
+//! `t3-device` launcher, which takes agent-device's commands, to the opened device.
+//!
+//! Like the TS tools (`hiddenFromOutsideClients`, `requireThreadMcpCapability("device")`), only
+//! a launched agent's thread credential sees them, and only one carrying `device` may use them;
+//! what it opens belongs to its thread.
 
 use std::path::{Path, PathBuf};
 
@@ -15,7 +19,11 @@ use super::{DeviceSummary, HOST_ID, HOST_LABEL};
 use crate::SharedState;
 use crate::mcp::{Caller, ToolDef, ToolOutput, ToolResult, Toolkit};
 
-pub const TOOLKIT: Toolkit = Toolkit { tools, call };
+pub const TOOLKIT: Toolkit = Toolkit {
+    tools,
+    enabled: |caller| caller.thread_id.is_some(),
+    call,
+};
 
 fn tools() -> Vec<ToolDef> {
     let string = || json!({"type": "string"});
@@ -98,6 +106,15 @@ fn unavailable(reason: impl Into<String>) -> Value {
     json!({"_tag": "DeviceToolUnavailableError", "reason": reason.into()})
 }
 
+/// `requireDeviceAccess`: the caller's thread, if its credential carries `device`.
+fn require_device(caller: &Caller) -> Result<&str, Value> {
+    caller.thread_with("device").ok_or_else(|| {
+        unavailable(
+            "Agent device access is turned off for this environment. Ask the user to turn on the Device hub and Agent device access in Settings > Integrations > Devices; it applies when the agent session next starts, such as in a new thread.",
+        )
+    })
+}
+
 fn arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key)
         .and_then(Value::as_str)
@@ -120,6 +137,7 @@ fn resolve_host(args: &Value) -> Result<(), Value> {
 }
 
 async fn list(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
+    let thread = require_device(caller)?;
     resolve_host(args)?;
     let devices = &state.devices;
     devices.ensure_listed().await;
@@ -127,7 +145,7 @@ async fn list(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult 
     let open: Vec<Value> = devices
         .sessions()
         .into_iter()
-        .filter(|s| s.thread_id == caller.thread_id)
+        .filter(|s| s.thread_id == thread)
         .map(|s| json!({"hostId": s.host_id, "deviceId": s.device_id}))
         .collect();
     Ok(ToolOutput::Json(json!({
@@ -187,25 +205,22 @@ async fn pick(state: &SharedState, args: &Value) -> Result<DeviceSummary, Value>
 }
 
 async fn open(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
+    let thread = require_device(caller)?;
     resolve_host(args)?;
     let devices = &state.devices;
     devices.ensure_listed().await;
     let target = pick(state, args).await?;
     let session = devices
-        .open(&caller.thread_id, &target.id, true)
+        .open(thread, &target.id, true)
         .await
         .map_err(|e| e.wire())?;
     let (device, _) = devices
         .locate(&session.device_id)
         .await
         .map_err(|e| e.wire())?;
-    let name = session_name(&caller.thread_id, &device.id);
+    let name = session_name(thread, &device.id);
     let command = bind_launcher(&devices.targets_dir.join(&name), &device).map_err(unavailable)?;
-    let quick_start = quick_start(
-        &device,
-        &command,
-        devices.input_unavailable(device.platform),
-    );
+    let quick_start = quick_start(&device, &command);
     Ok(ToolOutput::Json(json!({
         "device": device,
         "agentDevice": {"command": command, "targetArgs": [], "session": name},
@@ -214,12 +229,13 @@ async fn open(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult 
 }
 
 async fn screenshot(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
+    let thread = require_device(caller)?;
     resolve_host(args)?;
     let devices = &state.devices;
     let sessions: Vec<_> = devices
         .sessions()
         .into_iter()
-        .filter(|s| s.thread_id == caller.thread_id)
+        .filter(|s| s.thread_id == thread)
         .collect();
     let target = match arg(args, "deviceId") {
         None => sessions.last(),
@@ -248,6 +264,7 @@ async fn screenshot(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
 }
 
 async fn close(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
+    let thread = require_device(caller)?;
     resolve_host(args)?;
     let shutdown = args.get("shutdown") == Some(&json!(true));
     let device = arg(args, "deviceId").map(|id| {
@@ -256,14 +273,13 @@ async fn close(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult
             .sessions()
             .into_iter()
             .find(|s| {
-                s.thread_id == caller.thread_id
-                    && (s.device_id == id || s.opened_as.as_deref() == Some(id))
+                s.thread_id == thread && (s.device_id == id || s.opened_as.as_deref() == Some(id))
             })
             .map_or_else(|| id.to_owned(), |s| s.device_id)
     });
     state
         .devices
-        .close(&caller.thread_id, device.as_deref(), shutdown)
+        .close(thread, device.as_deref(), shutdown)
         .await
         .map_err(|e| e.wire())?;
     Ok(ToolOutput::Json(json!({})))
@@ -295,21 +311,23 @@ fn sh_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
-/// Writes `<dir>/t3-device`, a script that runs `t3-device` bound to this device's backend and id.
+/// Writes `<dir>/agent-device`, a script that runs `t3-device` bound to this device's backend and
+/// id. It is named for the commands it takes, which the quickStart and tool descriptions use.
 fn bind_launcher(dir: &Path, device: &DeviceSummary) -> Result<String, String> {
     let binary = device_binary().ok_or(
         "t3-device is not installed next to the T3 server. Build it (cargo build -p t3-devices) or set T3_DEVICE_BIN.",
     )?;
+    let path = dir.join("agent-device");
     let script = format!(
-        "#!/bin/sh\n# Bound by T3 Code's device_open; removed when the device closes.\nexport T3_DEVICE_BACKEND={}\nexport T3_DEVICE={}\nexec {} \"$@\"\n",
+        "#!/bin/sh\n# Bound by T3 Code's device_open; removed when the device closes.\nexport T3_DEVICE_BACKEND={}\nexport T3_DEVICE={}\nexport T3_DEVICE_COMMAND={}\nexec {} \"$@\"\n",
         sh_quote(device.backend),
         sh_quote(&device.id),
+        sh_quote(&path.to_string_lossy()),
         sh_quote(&binary.to_string_lossy()),
     );
-    let path = dir.join("t3-device");
     let write = || -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
-        let temp = dir.join(".t3-device.tmp");
+        let temp = dir.join(".agent-device.tmp");
         std::fs::write(&temp, script)?;
         #[cfg(unix)]
         {
@@ -322,30 +340,28 @@ fn bind_launcher(dir: &Path, device: &DeviceSummary) -> Result<String, String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
-/// The TS quickStart (`agentDeviceQuickStart`), for `t3-device`'s verbs.
-fn quick_start(device: &DeviceSummary, command: &str, input_unavailable: Option<String>) -> String {
-    let plain = command
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || "_./:-".contains(c));
-    let run = if plain {
-        command.to_owned()
+/// `shellWord` in `handlers.ts`.
+fn shell_word(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_./:-".contains(c));
+    if plain {
+        value.to_owned()
     } else {
-        sh_quote(command)
-    };
-    let screenshot_note = if device.platform == Platform::Ios {
-        "saves device pixels, "
+        sh_quote(value)
+    }
+}
+
+/// `agentDeviceQuickStart` in `handlers.ts` for a bound launcher on a local host, verbatim.
+fn quick_start(device: &DeviceSummary, command: &str) -> String {
+    let executable = shell_word(command);
+    let run = |args: &str| format!("{executable} {args}");
+    let ios = device.platform == Platform::Ios;
+    let platform_notes = if ios {
+        "First use builds an XCTest runner and can take a couple of minutes; later commands are fast."
     } else {
-        ""
-    };
-    let platform_note = match (device.backend, input_unavailable) {
-        ("x86sim", Some(reason)) => format!(
-            "This is an x86sim Apple simulator on Linux. Screenshots, snapshots and recordings work; launch, tap, type and swipe do not until Apple's simulator parts are set up: {reason}"
-        ),
-        ("x86sim", None) => "This is an x86sim Apple simulator on Linux; there is no Xcode, so use this command instead of simctl.".into(),
-        _ if device.platform == Platform::Android => {
-            "Snapshots read the screen with uiautomator, which cannot run while another tool (such as agent-device) holds the device.".into()
-        }
-        _ => String::new(),
+        "The Android snapshot helper installs itself on first use."
     };
     [
         format!(
@@ -353,28 +369,44 @@ fn quick_start(device: &DeviceSummary, command: &str, input_unavailable: Option<
             device.name, device.version
         ),
         format!(
-            "Drive it with {run}. It is bound to this device, so it needs no --backend or --device flags. Use this exact path; login shells may reset PATH."
+            "Drive it with {executable}. It is bound to this device and session, so it needs no --platform, --udid, --serial, --config or --session flags. Use this exact path; login shells may reset PATH."
         ),
-        "Every app launch, tap, text entry, screenshot and recording on this device goes through it. Use device_screenshot just to look.".into(),
-        format!("  {run} launch <bundle-or-package-id>  # opens the app"),
-        format!("  {run} snapshot  # accessibility tree with @eN refs"),
-        format!("  {run} tap \"@e3\"  # or tap <x> <y> in device pixels"),
-        format!("  {run} type \"text\" --into \"@e5\""),
-        format!("  {run} swipe up  # or swipe <x1> <y1> <x2> <y2>"),
-        format!("  {run} press home  # back, app-switcher, lock, enter, backspace"),
+        "Every app launch, deep link, tap, text entry, alert, setting, screenshot and recording on this device goes through it. Run open <bundle-or-package-id> (apps lists them) before snapshots, CLI screenshots or input; it starts the session they need. Use device_screenshot just to look.".into(),
         format!(
-            "  {run} screenshot /tmp/shot.png  # {screenshot_note}or call device_screenshot to look"
+            "  {}  # restarts the app; Expo dev clients connect to their Metro, --metro-port <port> picks it",
+            run("open <bundle-or-package-id> --relaunch")
         ),
-        format!("  {run} record /tmp/run.mp4 --secs 5"),
-        format!("Prefer snapshot refs over coordinates. Run {run} help <command> for flags."),
+        format!("  {}", run("open <bundle-or-package-id> <deep-link-url>")),
+        format!("  {}  # accessibility tree with @eN refs", run("snapshot -i")),
+        format!("  {}", run("press \"@e3\" --settle")),
+        format!("  {}", run("fill \"@e5\" \"text\" --settle")),
+        format!("  {}", run("alert accept")),
+        format!(
+            "  {}  # also text-size, permission grant <name>",
+            run("settings appearance dark")
+        ),
+        format!(
+            "  {}  # {}or call device_screenshot to look",
+            run("screenshot /tmp/shot.png"),
+            if ios {
+                "iOS saves 1x points; add --pixel-density <n> (3 on most iPhones) for device resolution, "
+            } else {
+                ""
+            }
+        ),
+        format!(
+            "  {}  # then record stop",
+            run("record start --scope device /tmp/run.mp4")
+        ),
+        format!("  {}", run("install <app> <path-to-.app-or-.apk>")),
+        format!(
+            "Prefer snapshot refs over coordinates. Run {executable} help <command> for flags and {executable} help workflow for guides."
+        ),
         "Do not use simctl, idb, adb or ssh for those actions. They stay fine for builds, installs, code sync, Metro, port forwards, logs, test runners and what this command cannot do; come back to it for every UI action and screenshot so the user can watch.".into(),
         "Each device_open returns its own command; opening another device does not retarget this one.".into(),
-        "The command is removed when the device closes. If it is missing, call device_open again.".into(),
-        platform_note,
+        "The command is removed when the device closes or T3 Code restarts. If it is missing, call device_open again.".into(),
+        platform_notes.into(),
     ]
-    .into_iter()
-    .filter(|line| !line.is_empty())
-    .collect::<Vec<_>>()
     .join("\n")
 }
 
@@ -388,6 +420,44 @@ mod tests {
         assert_eq!(name, session_name("thread-1", "emulator-5554"));
         assert_ne!(name, session_name("thread-2", "emulator-5554"));
         assert_eq!(name.len(), 3 + 24);
+    }
+
+    fn device(id: &str, platform: Platform, version: &str) -> DeviceSummary {
+        DeviceSummary {
+            host_id: HOST_ID.into(),
+            id: id.into(),
+            platform,
+            name: id.into(),
+            version: version.into(),
+            booted: true,
+            physical: false,
+            backend: "android",
+        }
+    }
+
+    /// The fixtures are `agentDeviceQuickStart` and the tool descriptions as the TS sources
+    /// print them; this text is evaluated, so it must not drift.
+    #[test]
+    fn model_facing_text_is_the_ts_servers() {
+        let android = device("t3-pixel", Platform::Android, "Android 17");
+        assert_eq!(
+            quick_start(&android, "/state/device/targets/t3-abc/agent-device"),
+            include_str!("../../tests/fixtures/quickstart-android.txt")
+        );
+        let ios = device("iphone-18-pro", Platform::Ios, "iOS 27.2");
+        assert_eq!(
+            quick_start(&ios, "/my state/agent-device"),
+            include_str!("../../tests/fixtures/quickstart-ios.txt")
+        );
+        let ts: serde_json::Map<String, Value> = serde_json::from_str(include_str!(
+            "../../tests/fixtures/device-tool-descriptions.json"
+        ))
+        .unwrap();
+        let ours = tools();
+        assert_eq!(ts.len(), ours.len());
+        for tool in ours {
+            assert_eq!(ts[tool.name], tool.description, "{}", tool.name);
+        }
     }
 
     #[test]

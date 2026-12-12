@@ -61,6 +61,19 @@ impl AgentDeviceBackend {
         Ok(cmd)
     }
 
+    /// Runs agent-device itself with `args`, bound to `device`, on this terminal: the bound
+    /// launcher's way to give an agent agent-device's whole command set and output.
+    pub async fn passthrough(&self, device: &str, args: &[String]) -> Result<i32> {
+        let mut cmd = self.command()?;
+        cmd.args(args)
+            .args(select(flag_value(device)?))
+            .args(["--session", &session(device)])
+            .stdin(std::process::Stdio::inherit())
+            .kill_on_drop(false);
+        let status = cmd.status().await?;
+        Ok(status.code().unwrap_or(1))
+    }
+
     /// Runs one command, against `device` when given, and returns its `data`. `values` (app names,
     /// refs, typed text, paths) go after `--` so agent-device never reads one as a flag.
     async fn call(

@@ -10,7 +10,7 @@ use crate::ax::{AxNode, Rect, Snapshot, non_empty};
 use crate::process::{self, command, failure, output_any, stdout};
 use crate::{
     Button, Check, Device, DeviceBackend, Error, Frame, Input, Level, LiveFrames, Platform,
-    Readiness, Result, Swipe, Target, live,
+    Readiness, Result, Setting, Swipe, Target, live,
 };
 
 const SHORT: Duration = Duration::from_secs(60);
@@ -287,6 +287,94 @@ impl DeviceBackend for X86SimBackend {
     }
 
     /// The frame ring's size: device pixels, what `tap X Y` takes.
+    /// `screenshot --scale N` saves the screen N times smaller than its pixels.
+    async fn screenshot_at(&self, id: &str, density: Option<u32>) -> Result<Frame> {
+        let full = self.screenshot(id).await?;
+        let model = self.list().await?.into_iter().find(|d| d.id == id);
+        let scale = points_scale(model.and_then(|d| d.model).as_deref().unwrap_or(""));
+        let divisor = match density {
+            Some(d) if d >= scale => return Ok(full),
+            Some(d) => scale / d.max(1),
+            None => scale,
+        };
+        if divisor <= 1 {
+            return Ok(full);
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("screen.png");
+        let divisor = divisor.to_string();
+        let args = ["screenshot", &path.to_string_lossy(), "--scale", &divisor];
+        self.on(id, &args, SHORT).await?;
+        Frame::from_png(tokio::fs::read(&path).await?)
+    }
+
+    async fn relaunch(&self, id: &str, app: &str) -> Result<()> {
+        let args = ["launch", "--terminate-running-process", bundle_id(app)?];
+        self.on(id, &args, SHORT).await.map(drop)
+    }
+
+    async fn open_url(&self, id: &str, url: &str, _app: Option<&str>) -> Result<()> {
+        self.on(id, &["openurl", target_ref(url)?], SHORT)
+            .await
+            .map(drop)
+    }
+
+    async fn apps(&self, id: &str) -> Result<Vec<String>> {
+        parse_apps(&self.on(id, &["listapps", "--json"], SHORT).await?)
+    }
+
+    async fn install(&self, id: &str, path: &Path) -> Result<()> {
+        let path = std::path::absolute(path)?;
+        self.on(id, &["install", &path.to_string_lossy()], BOOT)
+            .await
+            .map(drop)
+    }
+
+    async fn settings(&self, id: &str, setting: &Setting) -> Result<()> {
+        let args: Vec<&str> = match setting {
+            Setting::Appearance { dark } => {
+                vec!["ui", "appearance", if *dark { "dark" } else { "light" }]
+            }
+            Setting::TextSize(size) => vec!["ui", "content_size", target_ref(size)?],
+            Setting::Permission { grant, name, app } => vec![
+                "privacy",
+                if *grant { "grant" } else { "revoke" },
+                target_ref(name)?,
+                bundle_id(app)?,
+            ],
+        };
+        self.on(id, &args, SHORT).await.map(drop)
+    }
+
+    async fn record_start(&self, id: &str, out: &Path) -> Result<()> {
+        let name = phone(id)?;
+        let out = std::path::absolute(out)?;
+        let out_str = out.to_string_lossy();
+        self.run(&["record", name, "start", &out_str, "--max", "300"], SHORT)
+            .await?;
+        let dir = process::state_dir().join("x86sim");
+        let state = dir.join(format!("{name}.recording"));
+        process::write_state_atomically(&dir, &state, out_str.as_bytes())?;
+        Ok(())
+    }
+
+    async fn record_stop(&self, id: &str) -> Result<PathBuf> {
+        let name = phone(id)?;
+        let state = process::state_dir()
+            .join("x86sim")
+            .join(format!("{name}.recording"));
+        let out = std::fs::read_to_string(&state).ok().map(PathBuf::from);
+        let stopped = self.run(&["record", name, "stop"], SHORT).await;
+        let _ = std::fs::remove_file(&state);
+        match out {
+            Some(out) if out.exists() => Ok(out),
+            Some(out) => stopped.map(|_| out),
+            None => stopped.and(Err(Error::Invalid(
+                "no recording is running; run record start first".into(),
+            ))),
+        }
+    }
+
     async fn display_size(&self, id: &str) -> Result<(u32, u32)> {
         let path = self.ring(id).await?;
         live::ring_size(&path)
@@ -496,6 +584,47 @@ fn parse_snapshot(text: &str) -> Result<Snapshot> {
 }
 
 /// `[x, y, w, h]` or `{x, y, width|w, height|h}`, in points.
+/// Pixels per point of a device model's screen, as Apple's simulator renders it.
+fn points_scale(model: &str) -> u32 {
+    if model.starts_with("iPhone") {
+        3
+    } else if model.contains("(at 1080p)") {
+        1
+    } else {
+        2
+    }
+}
+
+/// `listapps --json`: an array of apps, or an object holding one, each with a bundle id.
+fn parse_apps(text: &str) -> Result<Vec<String>> {
+    let doc = json("x86sim listapps", text)?;
+    let list = match &doc {
+        Value::Array(list) => list,
+        Value::Object(o) => o
+            .get("apps")
+            .and_then(Value::as_array)
+            .ok_or_else(|| Error::parse("x86sim listapps", "no apps"))?,
+        _ => return Err(Error::parse("x86sim listapps", "not a list")),
+    };
+    let mut apps: Vec<String> = list
+        .iter()
+        .filter_map(|app| match app {
+            Value::String(id) => Some(id.clone()),
+            app => [
+                "bundle_id",
+                "bundleId",
+                "bundle",
+                "id",
+                "CFBundleIdentifier",
+            ]
+            .iter()
+            .find_map(|key| str_field(app, key)),
+        })
+        .collect();
+    apps.sort();
+    Ok(apps)
+}
+
 fn parse_frame(v: &Value) -> Option<Rect> {
     let n = |v: Option<&Value>| v.and_then(Value::as_f64);
     let [x, y, width, height] = match v {

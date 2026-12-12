@@ -59,6 +59,71 @@ impl Snapshot {
         walk(&self.nodes, reference)
     }
 
+    /// Every element, depth first.
+    pub fn flatten(&self) -> Vec<&AxNode> {
+        fn walk<'a>(nodes: &'a [AxNode], out: &mut Vec<&'a AxNode>) {
+            for n in nodes {
+                out.push(n);
+                walk(&n.children, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.nodes, &mut out);
+        out
+    }
+
+    /// Only the elements an agent can act on, as a flat list (agent-device's `snapshot -i`).
+    pub fn interactive(&self) -> Snapshot {
+        const ROLES: &[&str] = &[
+            "button",
+            "textfield",
+            "searchfield",
+            "securetextfield",
+            "textview",
+            "switch",
+            "checkbox",
+            "radio",
+            "slider",
+            "link",
+            "cell",
+            "tab",
+            "menuitem",
+            "key",
+            "icon",
+        ];
+        const FLAGS: &[&str] = &["clickable", "long-clickable", "scrollable", "focusable"];
+        let nodes = self
+            .flatten()
+            .into_iter()
+            .filter(|n| {
+                let role = n.role.to_ascii_lowercase();
+                ROLES.iter().any(|r| role.contains(r))
+                    || n.flags.iter().any(|f| FLAGS.contains(&f.as_str()))
+            })
+            .map(|n| AxNode {
+                children: Vec::new(),
+                ..n.clone()
+            })
+            .collect();
+        Snapshot {
+            app: self.app.clone(),
+            nodes,
+        }
+    }
+
+    /// The first element whose label is one of `labels` (case-insensitive), in `labels`' order.
+    pub fn find_label(&self, labels: &[&str]) -> Option<&AxNode> {
+        let all = self.flatten();
+        labels.iter().find_map(|wanted| {
+            all.iter().copied().find(|n| {
+                n.frame.is_some()
+                    && n.label
+                        .as_deref()
+                        .is_some_and(|l| l.trim().eq_ignore_ascii_case(wanted))
+            })
+        })
+    }
+
     /// One line per element, indented by depth:
     /// `@e3 [button] "Wi-Fi" id=wifi [checked] (540,612)`.
     pub fn to_text(&self) -> String {
@@ -144,5 +209,14 @@ mod tests {
         );
         assert_eq!(snapshot.find("@e2").unwrap().role, "button");
         assert!(snapshot.find("@e9").is_none());
+        assert_eq!(
+            snapshot.interactive().to_text(),
+            "App: com.example\n@e2 [button] \"Wi-Fi\" [clickable] (50,125)\n"
+        );
+        assert_eq!(
+            snapshot.find_label(&["OK", "wi-fi"]).unwrap().reference,
+            "@e2"
+        );
+        assert!(snapshot.find_label(&["Allow"]).is_none());
     }
 }

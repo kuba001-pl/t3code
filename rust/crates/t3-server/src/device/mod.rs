@@ -198,7 +198,11 @@ impl DeviceService {
             backend: t3_devices::backend(BackendKind::Android),
             platform: None,
         });
-        Self::with_drivers(drivers, state_dir)
+        let service = Self::with_drivers(drivers, state_dir);
+        // Sessions do not survive a restart, so neither do their launchers (the quickStart
+        // promises this).
+        let _ = std::fs::remove_dir_all(&service.targets_dir);
+        service
     }
 
     fn with_drivers(drivers: Vec<Driver>, state_dir: PathBuf) -> Self {
