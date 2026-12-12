@@ -7,6 +7,10 @@
 //!   tag keeps a still screen's stream from timing out.
 //! - `GET vendor/serve-sim/helper/ws?device=`: input. Client tags 0x03 touch, 0x04 button,
 //!   0x06 HID key; the server sends 0x82 screen config, then 0x83 input admitted.
+//! - `GET vendor/serve-sim/helper/<device>/stream.mjpeg`: the same screens as MJPEG
+//!   (`multipart/x-mixed-replace`), for a browser without WebCodecs.
+//! - `GET vendor/serve-emu/ws?device=`: Android video (H.264 in SEMU packets) and input
+//!   ([`super::emu`]); `video=0` carries input only.
 //! - `GET|POST vendor/serve-{sim,emu}/api/screenshot?device=`: a PNG.
 //!
 //! Auth is the session cookie or bearer, or a `wsTicket` minted for `media`.
@@ -56,6 +60,11 @@ pub fn routes() -> Router<SharedState> {
             &format!("{base}/vendor/serve-sim/helper/{{device}}/stream.avcc"),
             get(avcc_stream),
         )
+        .route(
+            &format!("{base}/vendor/serve-sim/helper/{{device}}/stream.mjpeg"),
+            get(mjpeg_stream),
+        )
+        .route(&format!("{base}/vendor/serve-emu/ws"), get(emu_socket))
         .route(
             &format!("{base}/vendor/{{vendor}}/api/screenshot"),
             get(screenshot).post(screenshot),
@@ -176,6 +185,97 @@ async fn avcc_stream(
         .header(header::CACHE_CONTROL, "no-store")
         .body(body)
         .expect("stream response")
+}
+
+/// `multipart/x-mixed-replace` JPEGs, one part per new screen.
+async fn mjpeg_stream(
+    State(state): State<SharedState>,
+    Path(device): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = authenticate(&state, &headers, &query, READ).await {
+        return response;
+    }
+    let hub = match state.devices.watch(&device).await {
+        Ok(hub) => hub,
+        Err(error) => return device_error(&error),
+    };
+    let mut frames = hub.state();
+    let body = async_stream(move |tx| async move {
+        let _hub = hub;
+        let mut sent: Option<std::sync::Arc<super::LiveFrame>> = None;
+        loop {
+            let current = frames.borrow_and_update().clone();
+            if let Some(frame) = &current.frame
+                && !sent
+                    .as_ref()
+                    .is_some_and(|s| std::sync::Arc::ptr_eq(s, frame))
+            {
+                sent = Some(frame.clone());
+                if tx.send(mjpeg_part(&frame.jpeg)).await.is_err() {
+                    return;
+                }
+            } else if current.error.is_some() {
+                return;
+            }
+            if frames.changed().await.is_err() {
+                return;
+            }
+        }
+    });
+    Response::builder()
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/x-mixed-replace; boundary={MJPEG_BOUNDARY}"),
+        )
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(body)
+        .expect("stream response")
+}
+
+const MJPEG_BOUNDARY: &str = "t3frame";
+
+fn mjpeg_part(jpeg: &[u8]) -> Bytes {
+    let head = format!(
+        "--{MJPEG_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+        jpeg.len()
+    );
+    let mut out = Vec::with_capacity(head.len() + jpeg.len() + 2);
+    out.extend_from_slice(head.as_bytes());
+    out.extend_from_slice(jpeg);
+    out.extend_from_slice(b"\r\n");
+    Bytes::from(out)
+}
+
+/// `connectAndroid`'s socket. Watching needs read access; input also needs operate access.
+async fn emu_socket(
+    State(state): State<SharedState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let session = match authenticate(&state, &headers, &query, READ).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let Some(device) = query.get("device").cloned() else {
+        return (StatusCode::BAD_REQUEST, "device is required").into_response();
+    };
+    let video = query.get("video").map(String::as_str) != Some("0");
+    let hub = match state.devices.watch(&device).await {
+        Ok(hub) => hub,
+        Err(error) => return device_error(&error),
+    };
+    let input = if session.has_scope(OPERATE) {
+        match state.devices.input(&device).await {
+            Ok(queue) => Some(queue),
+            Err(error) => return device_error(&error),
+        }
+    } else {
+        None
+    };
+    upgrade.on_upgrade(move |socket| super::emu::serve(socket, hub, input, video))
 }
 
 /// A body fed by `produce` through a small channel; the producer stops when the client goes.

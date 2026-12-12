@@ -5,6 +5,7 @@
 //! Apple simulators on macOS, and adb/emulator for Android. Listing never boots anything; a
 //! device boots only when it is opened. The live screen runs only while someone watches it.
 
+mod emu;
 pub mod http;
 mod input;
 mod live;

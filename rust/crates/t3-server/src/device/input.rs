@@ -29,6 +29,8 @@ pub enum Gesture {
         down: bool,
         usage: u16,
     },
+    /// Text typed as is (the Android socket's `text`).
+    Text(String),
 }
 
 pub struct InputQueue {
@@ -153,6 +155,7 @@ impl Worker {
                 self.flush_text().await;
                 self.run(Input::Press { button }).await;
             }
+            Gesture::Text(text) => self.text.push_str(&text),
             Gesture::Button(button) => {
                 self.flush_text().await;
                 self.run(Input::Press { button }).await;
