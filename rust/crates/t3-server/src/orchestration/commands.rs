@@ -69,12 +69,12 @@ fn thread(connection: &Connection, thread_id: &str) -> Result<Value, Refusal> {
     Ok(thread)
 }
 
-/// The run a new turn would wait behind, if any.
+/// `isActiveRun`: a run that still owns the provider turn (queued runs do not).
 fn active_run(connection: &Connection, thread_id: &str) -> Result<Option<Value>, Refusal> {
     let text: Option<String> = connection
         .query_row(
             "SELECT payload_json FROM orchestration_v2_projection_runs
-             WHERE thread_id = ?1 AND status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+             WHERE thread_id = ?1 AND status IN ('preparing', 'starting', 'running', 'waiting')
              ORDER BY ordinal DESC LIMIT 1",
             [thread_id],
             |row| row.get(0),
@@ -129,21 +129,13 @@ fn active_or_capturing_run(
     Ok(Some(run))
 }
 
-/// Queued runs in the order they start: `queuePosition`, then ordinal.
 fn queued_runs(connection: &Connection, thread_id: &str) -> Result<Vec<Value>, Refusal> {
-    let mut queued: Vec<Value> = super::mutations::runs(connection, thread_id)?
-        .into_iter()
-        .filter(|run| str_field(run, "status") == Some("queued"))
-        .collect();
-    queued.sort_by_key(|run| {
-        (
-            run["queuePosition"]
-                .as_i64()
-                .unwrap_or_else(|| run["ordinal"].as_i64().unwrap_or_default()),
-            run["ordinal"].as_i64().unwrap_or_default(),
-        )
-    });
-    Ok(queued)
+    Ok(
+        super::mutations::queued_in_delivery_order(connection, thread_id)?
+            .into_iter()
+            .map(|(run, _)| run)
+            .collect(),
+    )
 }
 
 fn next_run_ordinal(connection: &Connection, thread_id: &str) -> Result<i64, Refusal> {
@@ -953,14 +945,15 @@ fn decide_queue_message(
     })
 }
 
+pub type SystemWrite = (Vec<Event>, Vec<Effect>);
+
 /// `startNextQueuedRun` once the thread is idle (after the ended run's checkpoint capture): the
 /// next unheld queued run starts. A system write, so it records no receipt.
 #[allow(clippy::too_many_lines)]
-pub type SystemWrite = (Vec<Event>, Vec<Effect>);
-
 pub fn decide_start_next_queued(
     connection: &Connection,
     thread_id: &str,
+    selected: Option<&str>,
 ) -> Result<Option<SystemWrite>, Refusal> {
     let Ok(thread) = super::mutations::load_thread(connection, thread_id) else {
         return Ok(None);
@@ -971,12 +964,16 @@ pub fn decide_start_next_queued(
     {
         return Ok(None);
     }
-    let Some(queued) = queued_runs(connection, thread_id)?.into_iter().next() else {
+    // `nextQueuedRun`: the first unheld run in delivery order, unless one was picked.
+    let Some(queued) = queued_runs(connection, thread_id)?
+        .into_iter()
+        .find(|run| match selected {
+            Some(selected) => str_field(run, "id") == Some(selected),
+            None => run.get("queueHeld") != Some(&json!(true)),
+        })
+    else {
         return Ok(None);
     };
-    if queued.get("queueHeld") == Some(&json!(true)) {
-        return Ok(None);
-    }
     let run_id = str_field(&queued, "id").unwrap_or_default().to_owned();
     let node_id = str_field(&queued, "rootNodeId")
         .unwrap_or_default()
@@ -1061,6 +1058,15 @@ pub fn decide_start_next_queued(
     item["completedAt"] = json!(now);
     item["updatedAt"] = json!(now);
     let mut run = queued.clone();
+    // `queuedRunModelSelection`: a message that named no model runs on the thread's current pick
+    // (switching instances needs a provider handoff, which this server does not port).
+    let follows = message.get("followsThreadSelection") == Some(&json!(true))
+        || message
+            .get("delegatedCompletion")
+            .is_some_and(|d| !d.is_null());
+    if follows && thread.pointer("/modelSelection/instanceId") == Some(&json!(instance_id)) {
+        run["modelSelection"] = thread["modelSelection"].clone();
+    }
     run["providerThreadId"] = json!(provider_thread_id);
     run["ordinal"] = json!(ordinal);
     run["status"] = json!("starting");
@@ -1365,7 +1371,8 @@ pub fn decide_respond(
             awake["updatedAt"] = json!(now);
             let instance = str_field(&awake, "providerInstanceId").map(str::to_owned);
             events.push(
-                Event::new(thread_id, "thread.unsnoozed", &now, awake).instance(instance.as_deref()),
+                Event::new(thread_id, "thread.unsnoozed", &now, awake)
+                    .instance(instance.as_deref()),
             );
         }
     }
@@ -1520,7 +1527,10 @@ pub fn decide_interrupt(
         id: format!("effect:{command_id}:delegated-tasks.stop"),
         command_id: command_id.to_owned(),
         thread_id: thread_id.to_owned(),
-        request: json!({"type": "delegated-tasks.stop"}),
+        request: match reason {
+            Some(reason) => json!({"type": "delegated-tasks.stop", "reason": reason}),
+            None => json!({"type": "delegated-tasks.stop"}),
+        },
     };
     let Some(provider_turn) = provider_turn else {
         if !matches!(status.as_str(), "preparing" | "starting" | "running") {

@@ -377,7 +377,7 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
             let scope_id = str_field(payload, "scopeId").unwrap_or_default().to_owned();
             let thread_id = effect.thread_id.clone();
             let command_id = effect.command_id.clone();
-            let captured = orchestrator
+            orchestrator
                 .engine
                 .command(
                     OwnedCommand {
@@ -391,8 +391,7 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
                 )
                 .await
                 .map(|_| ())
-                .map_err(|error| error.to_string());
-            captured
+                .map_err(|error| error.to_string())
         }
         "provider-thread.rollback" => {
             // Rewinding an agent session (a fresh session replaying the kept history) is not

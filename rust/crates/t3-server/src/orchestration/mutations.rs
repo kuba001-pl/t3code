@@ -1794,7 +1794,10 @@ pub fn purge_deleted_thread(
         params![thread_id, DELETED_THREAD_TITLE],
     )?;
     for table in DELETED_THREAD_CONTENT_TABLES {
-        connection.execute(&format!("DELETE FROM {table} WHERE thread_id = ?1"), [thread_id])?;
+        connection.execute(
+            &format!("DELETE FROM {table} WHERE thread_id = ?1"),
+            [thread_id],
+        )?;
     }
     connection.execute(
         "DELETE FROM orchestration_events
@@ -2308,6 +2311,190 @@ pub fn decide_rollback_fail(
 // ---------------------------------------------------------------------------------------------
 // Queued runs
 
+/// `queueLane`: 0 delegated completion, 1 notification, 2 user message.
+fn queue_lane(message: Option<&Value>) -> usize {
+    let present = |key| {
+        message
+            .and_then(|m| m.get(key))
+            .is_some_and(|v| !v.is_null())
+    };
+    if present("delegatedCompletion") {
+        0
+    } else if present("notification") {
+        1
+    } else {
+        2
+    }
+}
+
+/// `queuedRunsInDeliveryOrder`, each run paired with `isAutomaticCompletionRun`: every lane keeps
+/// its queue order and the lanes interleave by request time.
+pub fn queued_in_delivery_order(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<Vec<(Value, bool)>, Refusal> {
+    let mut queued: Vec<Value> = runs(connection, thread_id)?
+        .into_iter()
+        .filter(|run| run_status(run) == "queued")
+        .collect();
+    let ordinal = |run: &Value| run["ordinal"].as_i64().unwrap_or_default();
+    queued.sort_by_key(|run| {
+        (
+            run["queuePosition"]
+                .as_i64()
+                .unwrap_or_else(|| ordinal(run)),
+            ordinal(run),
+        )
+    });
+    let mut lanes: [Vec<Value>; 3] = Default::default();
+    for run in queued {
+        let message = read_payload(
+            connection,
+            "orchestration_v2_projection_messages",
+            "message_id",
+            str_field(&run, "userMessageId").unwrap_or_default(),
+        )
+        .map_err(sql)?;
+        lanes[queue_lane(message.as_ref())].push(run);
+    }
+    let requested = |run: &Value| {
+        str_field(run, "requestedAt")
+            .and_then(parse_iso)
+            .unwrap_or_default()
+    };
+    let mut indexes = [0usize; 3];
+    let mut ordered = Vec::new();
+    loop {
+        let mut next: Option<usize> = None;
+        for lane in 0..3 {
+            if let Some(run) = lanes[lane].get(indexes[lane])
+                && next.is_none_or(|n| requested(run) < requested(&lanes[n][indexes[n]]))
+            {
+                next = Some(lane);
+            }
+        }
+        let Some(lane) = next else {
+            return Ok(ordered);
+        };
+        ordered.push((lanes[lane][indexes[lane]].clone(), lane != 2));
+        indexes[lane] += 1;
+    }
+}
+
+/// `holdStoppedThread` for Stop: queued runs wait for the user and pull request watches end.
+/// (Usage-limit recovery and buffered provider notifications have no source on this server.)
+pub fn hold_stopped_thread(
+    connection: &Connection,
+    thread_id: &str,
+    now: &str,
+) -> Result<Vec<Event>, Refusal> {
+    let mut events = Vec::new();
+    for run in runs(connection, thread_id)? {
+        if run_status(&run) != "queued" || run.get("queueHeld") == Some(&json!(true)) {
+            continue;
+        }
+        let mut held = run.clone();
+        held["queueHeld"] = json!(true);
+        events.push(
+            Event::new(thread_id, "run.updated", now, held)
+                .run(str_field(&run, "id"))
+                .instance(str_field(&run, "providerInstanceId")),
+        );
+    }
+    let mut thread = load_thread(connection, thread_id)?;
+    let watched = thread
+        .get("pullRequests")
+        .and_then(Value::as_array)
+        .is_some_and(|links| links.iter().any(|link| link.get("watch").is_some()));
+    if watched && let Some(links) = without_watches(&thread) {
+        thread["pullRequests"] = links;
+        events.push(thread_event(
+            thread_id,
+            "thread.pull-request-synced",
+            now,
+            thread,
+        ));
+    }
+    Ok(events)
+}
+
+/// Stop ends delegated tasks only when the thread owns some (`stopDelegatedTasks`).
+pub fn owns_delegated_tasks(connection: &Connection, thread_id: &str) -> Result<bool, Refusal> {
+    connection
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents
+             WHERE thread_id = ?1 AND origin = 'app_owned'
+               AND (child_thread_id IS NOT NULL
+                 OR json_extract(payload_json, '$.remoteChild') IS NOT NULL))",
+            [thread_id],
+            |row| row.get(0),
+        )
+        .map_err(sql)
+}
+
+/// `queued-run.reorder`.
+pub fn decide_queued_reorder(
+    connection: &Connection,
+    cmd: &Cmd<'_>,
+    now: &str,
+) -> Result<Plan, Refusal> {
+    let run_id = cmd.str("runId").unwrap_or_default();
+    let before = cmd.str("beforeRunId");
+    let queued = queued_in_delivery_order(connection, cmd.thread_id)?;
+    let id = |run: &Value| str_field(run, "id").unwrap_or_default().to_owned();
+    let Some((moving, automatic)) = queued.iter().find(|(run, _)| id(run) == run_id) else {
+        return refuse(format!("Run {run_id} is not queued."));
+    };
+    if *automatic {
+        return refuse("Automatic completion deliveries cannot be reordered.");
+    }
+    if let Some(before) = before
+        && queued
+            .iter()
+            .any(|(run, automatic)| *automatic && id(run) == before)
+    {
+        return refuse(
+            "Queued messages cannot be reordered ahead of automatic completion delivery.",
+        );
+    }
+    let automatic_runs = queued.iter().filter(|(_, a)| *a).map(|(run, _)| run);
+    let without_moving: Vec<&Value> = queued
+        .iter()
+        .filter(|(run, a)| !*a && id(run) != run_id)
+        .map(|(run, _)| run)
+        .collect();
+    let before_index = match before {
+        None => without_moving.len(),
+        Some(before) => match without_moving.iter().position(|run| id(run) == before) {
+            Some(index) => index,
+            None => return refuse(format!("Queue target {before} is not queued.")),
+        },
+    };
+    let reordered = automatic_runs
+        .chain(without_moving[..before_index].iter().copied())
+        .chain(std::iter::once(moving))
+        .chain(without_moving[before_index..].iter().copied());
+    let mut events = Vec::new();
+    for (index, run) in reordered.enumerate() {
+        let position = i64::try_from(index + 1).unwrap_or(i64::MAX);
+        if run["queuePosition"].as_i64() == Some(position) {
+            continue;
+        }
+        let mut payload = run.clone();
+        payload["queuePosition"] = json!(position);
+        events.push(
+            Event::new(cmd.thread_id, "run.updated", now, payload)
+                .run(str_field(run, "id"))
+                .node(str_field(run, "rootNodeId"))
+                .instance(str_field(run, "providerInstanceId")),
+        );
+    }
+    Ok(Plan {
+        events,
+        effects: Vec::new(),
+    })
+}
+
 fn queued_run(connection: &Connection, cmd: &Cmd<'_>) -> Result<Value, Refusal> {
     let run_id = cmd.str("runId").unwrap_or_default();
     read_payload(
@@ -2484,7 +2671,8 @@ pub fn decide_queued_edit(
     Ok(Plan { events, effects })
 }
 
-/// `queue.resume`: releases held queued runs; the start follows the commit.
+/// `queue.resume` and `queued-run.start`: releases held queued runs (a started one moves to the
+/// front); the start follows the commit.
 pub fn decide_queue_resume(
     connection: &Connection,
     cmd: &Cmd<'_>,
@@ -2494,13 +2682,63 @@ pub fn decide_queue_resume(
     if !is_null(&thread, "archivedAt") || !is_null(&thread, "deletedAt") {
         return refuse(format!("Thread {} is not active.", cmd.thread_id));
     }
-    let queued: Vec<Value> = runs(connection, cmd.thread_id)?
-        .into_iter()
+    let all_runs = runs(connection, cmd.thread_id)?;
+    let queued: Vec<Value> = all_runs
+        .iter()
         .filter(|run| run_status(run) == "queued")
+        .cloned()
         .collect();
+    let mut message_order: Vec<String> = Vec::new();
+    if cmd.kind == "queued-run.start" {
+        let selected_id = cmd.str("runId").unwrap_or_default();
+        let selected = queued
+            .iter()
+            .find(|run| str_field(run, "id") == Some(selected_id));
+        let message = match selected {
+            Some(run) => read_payload(
+                connection,
+                "orchestration_v2_projection_messages",
+                "message_id",
+                str_field(run, "userMessageId").unwrap_or_default(),
+            )
+            .map_err(sql)?
+            .filter(|message| str_field(message, "role") == Some("user")),
+            None => None,
+        };
+        if message.is_none_or(|message| queue_lane(Some(&message)) != 2)
+            || all_runs.iter().any(is_active_run)
+        {
+            return refuse(
+                "A queued user message can only be sent now while the thread is stopped.",
+            );
+        }
+        message_order.push(selected_id.to_owned());
+        message_order.extend(
+            queued_in_delivery_order(connection, cmd.thread_id)?
+                .into_iter()
+                .filter(|(run, automatic)| !automatic && str_field(run, "id") != Some(selected_id))
+                .map(|(run, _)| str_field(&run, "id").unwrap_or_default().to_owned()),
+        );
+    }
+    // `worktreeSetupPending`: a run that never started because its worktree failed holds the queue.
+    if is_null(&thread, "worktreePath")
+        && all_runs.iter().any(|run| {
+            matches!(run_status(run), "failed" | "interrupted")
+                && is_null(run, "startedAt")
+                && run.pointer("/workspacePreparation/type") == Some(&json!("worktree"))
+        })
+    {
+        return refuse("Retry worktree setup or choose a workspace before resuming the queue.");
+    }
     let mut events = Vec::new();
     for mut run in queued {
         run["queueHeld"] = json!(false);
+        if let Some(position) = message_order
+            .iter()
+            .position(|id| str_field(&run, "id") == Some(id))
+        {
+            run["queuePosition"] = json!(position + 1);
+        }
         let run_id = str_field(&run, "id").map(str::to_owned);
         let instance = str_field(&run, "providerInstanceId").map(str::to_owned);
         events.push(

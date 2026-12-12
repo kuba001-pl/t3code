@@ -8,7 +8,8 @@ use serde_json::{Map, Value, json};
 use t3_protocol::commands::{Command, ThreadLaunch};
 
 use super::commands;
-use super::engine::{CommitError, Engine, OwnedCommand, Published, Refusal};
+use super::engine::{CommitError, Engine, OwnedCommand, Plan, Published, Refusal};
+use super::sink::Effect;
 use super::thread::read_thread_snapshot;
 use super::{ids, mutations, parse_payload, str_field, worker};
 use crate::config::ServerConfig;
@@ -230,6 +231,9 @@ impl Orchestrator {
             thread_id: thread_id.clone(),
         };
         let decided_thread = thread_id.clone();
+        let selected_run = (kind == "queued-run.start")
+            .then(|| str_field(&payload, "runId").map(str::to_owned))
+            .flatten();
         let sequence = self
             .engine
             .command(owned, move |connection| {
@@ -248,7 +252,12 @@ impl Orchestrator {
                     "checkpoint.rollback" => mutations::decide_rollback(connection, &cmd, &now),
                     "queued-run.cancel" => mutations::decide_queued_cancel(connection, &cmd, &now),
                     "queued-run.edit" => mutations::decide_queued_edit(connection, &cmd, &now),
-                    "queue.resume" => mutations::decide_queue_resume(connection, &cmd, &now),
+                    "queue.resume" | "queued-run.start" => {
+                        mutations::decide_queue_resume(connection, &cmd, &now)
+                    }
+                    "queued-run.reorder" => {
+                        mutations::decide_queued_reorder(connection, &cmd, &now)
+                    }
                     kind if MUTATIONS.contains(&kind) => {
                         mutations::decide_thread_mutation(connection, &cmd, &settings, &now)
                     }
@@ -268,21 +277,34 @@ impl Orchestrator {
             })
             .await?;
         drop(cascade_guards);
-        if kind == "queue.resume" {
+        if kind == "queue.resume" || kind == "queued-run.start" {
             drop(_guard);
-            self.start_next_queued_run(&thread_id).await;
+            self.start_queued_run(&thread_id, selected_run.as_deref())
+                .await;
         }
         Ok(sequence)
     }
 
     /// The run-end reaction: once the thread is idle, its next queued run starts.
     pub async fn start_next_queued_run(&self, thread_id: &str) {
+        self.start_queued_run(thread_id, None).await;
+    }
+
+    /// `startNextQueuedRun`, optionally for the run `queued-run.start` picked.
+    async fn start_queued_run(&self, thread_id: &str, selected: Option<&str>) {
         let lock = self.engine.thread_lock(thread_id);
         let _guard = lock.lock().await;
         let id = thread_id.to_owned();
+        let selected = selected.map(str::to_owned);
         let decided = self
             .engine
-            .read(move |connection| Ok(commands::decide_start_next_queued(connection, &id)))
+            .read(move |connection| {
+                Ok(commands::decide_start_next_queued(
+                    connection,
+                    &id,
+                    selected.as_deref(),
+                ))
+            })
             .await;
         match decided {
             Ok(Ok(Some((events, effects)))) => {
@@ -348,11 +370,15 @@ impl Orchestrator {
                             Some(&run_id),
                             reason.as_deref(),
                         )?;
-                        // Only the Stop button (`holdQueue`) also stops delegated tasks.
-                        if hold_queue != Some(true) {
-                            plan.effects.retain(|effect| {
-                                effect.request["type"] != json!("delegated-tasks.stop")
-                            });
+                        // Only the Stop button (`holdQueue`) holds the queue and, after the
+                        // interrupt, stops delegated tasks.
+                        let stop_tasks = take_delegated_stop(&mut plan);
+                        if hold_queue == Some(true) {
+                            let now = now_iso();
+                            plan.events.extend(mutations::hold_stopped_thread(
+                                connection, &thread_id, &now,
+                            )?);
+                            plan.effects.extend(stop_tasks);
                         }
                         Ok(plan)
                     })
@@ -365,13 +391,24 @@ impl Orchestrator {
             } => {
                 self.engine
                     .command(owned, move |connection| {
-                        commands::decide_interrupt(
+                        let mut plan = commands::decide_interrupt(
                             connection,
                             &command_id,
                             &thread_id,
                             None,
                             reason.as_deref(),
-                        )
+                        )?;
+                        // `dispatchThreadStop` interrupts with `holdQueue` and stops delegated
+                        // tasks only when the thread owns some.
+                        let stop_tasks = take_delegated_stop(&mut plan);
+                        let now = now_iso();
+                        plan.events.extend(mutations::hold_stopped_thread(
+                            connection, &thread_id, &now,
+                        )?);
+                        if mutations::owns_delegated_tasks(connection, &thread_id)? {
+                            plan.effects.extend(stop_tasks);
+                        }
+                        Ok(plan)
                     })
                     .await
             }
@@ -526,6 +563,14 @@ const CLIENT_COMMANDS: &[&str] = &[
     "provider.switch",
 ];
 
+fn take_delegated_stop(plan: &mut Plan) -> Option<Effect> {
+    let index = plan
+        .effects
+        .iter()
+        .position(|effect| effect.request["type"] == json!("delegated-tasks.stop"))?;
+    Some(plan.effects.remove(index))
+}
+
 /// The schema checks a decode would make for the keys the deciders read.
 fn validate(payload: &Value) -> Result<(), CommitError> {
     let kind = str_field(payload, "type").unwrap_or_default();
@@ -572,7 +617,9 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
         "thread.interaction-mode.set" => &["commandId", "threadId", "interactionMode"],
         "thread.user-input.dismiss" => &["commandId", "threadId", "requestId"],
         "checkpoint.rollback" => &["commandId", "threadId", "scopeId", "checkpointId"],
-        "queued-run.cancel" => &["commandId", "threadId", "runId"],
+        "queued-run.cancel" | "queued-run.start" | "queued-run.reorder" => {
+            &["commandId", "threadId", "runId"]
+        }
         "queued-run.edit" => &["commandId", "threadId", "runId", "text"],
         _ => &["commandId", "threadId"],
     };
@@ -591,6 +638,7 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
         "thread.model-selection.set" => &["modelSelection"],
         "thread.pull-request.link" | "thread.pull-request.unlink" => &["number"],
         "thread.fork" => &["sourcePoint"],
+        "queued-run.reorder" => &["beforeRunId"],
         _ => &[],
     };
     for key in present {

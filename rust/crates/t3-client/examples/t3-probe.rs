@@ -365,7 +365,7 @@ async fn main() -> Result<(), Error> {
     let mut current_run: Option<String> = None;
     let mut saw_activity = false;
     let mut queued = false;
-    let mut finishes = 0;
+    let mut finished_runs = HashSet::new();
     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(args.timeout);
     loop {
         let next = tokio::time::timeout_at(deadline, thread.next()).await;
@@ -584,10 +584,13 @@ async fn main() -> Result<(), Error> {
                 }
                 if let DomainEventBody::RunUpdated(run) = &event.body {
                     saw_activity |= run.status.is_active();
-                    if saw_activity && !run.status.is_active() && run.status != RunStatus::Queued {
-                        finishes += 1;
+                    if saw_activity
+                        && !run.status.is_active()
+                        && run.status != RunStatus::Queued
+                        && finished_runs.insert(run.id.clone())
+                    {
                         println!("run finished: {:?}", run.status);
-                        if finishes >= 1 + usize::from(queued) {
+                        if finished_runs.len() > usize::from(queued) {
                             break;
                         }
                     }
