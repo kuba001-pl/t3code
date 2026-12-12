@@ -22,7 +22,7 @@ use crate::composer::Composer;
 use crate::project_icon::project_icon;
 use crate::session::{Selection, Session, ThreadModel};
 use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, RADIUS_XL, TOPBAR_HEIGHT, Theme};
-use crate::timeline::{Row, entry_label, is_live};
+use crate::timeline::{Row, answered_lines, entry_label, is_live};
 use crate::ui::{ButtonKind, button, icon, theme};
 use crate::{ToggleSidebar, time};
 
@@ -175,6 +175,10 @@ impl ThreadView {
 
     fn draft(&self, project_title: Option<SharedString>, cx: &App) -> AnyElement {
         let theme = theme(cx);
+        let (mode_label, mode_icon) =
+            crate::ui::runtime_mode_label(self.session.read(cx).draft_runtime_mode);
+        let session = self.session.clone();
+        let hover = theme.accent;
         let headline = div()
             .flex()
             .justify_center()
@@ -203,15 +207,22 @@ impl ThreadView {
             .child(content_lane(
                 div().flex().justify_end().pt(px(8.)).pr(px(8.)).child(
                     div()
+                        .id("draft-runtime-mode")
                         .flex()
                         .items_center()
                         .gap_1p5()
                         .h(px(24.))
                         .px_2()
+                        .rounded(px(6.))
+                        .cursor_pointer()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(icon("shield-off", px(14.), theme.muted_foreground))
-                        .child("Full access"),
+                        .hover(move |style| style.bg(hover))
+                        .child(icon(mode_icon, px(14.), theme.muted_foreground))
+                        .child(mode_label)
+                        .on_click(move |_, _, cx| {
+                            session.update(cx, |session, cx| session.cycle_draft_runtime_mode(cx));
+                        }),
                 ),
             ))
             .into_any_element()
@@ -318,13 +329,16 @@ fn render_row(
     };
     let next_is_work = matches!(
         model.rows.get(ix + 1),
-        Some(Row::Entry(_) | Row::Group { .. } | Row::Interrupted(_))
+        Some(Row::Entry(_) | Row::Group { .. } | Row::Interrupted(_) | Row::Approval(_))
     );
     let root = &model.workspace_root;
     let (content, bottom): (AnyElement, gpui_kit::Pixels) = match row {
         Row::User(item) => (user_message(&detail.rows[*item].item, &theme), px(16.)),
         Row::Assistant(item) => {
-            let terminal = !matches!(model.rows.get(ix + 1), Some(Row::Assistant(_)));
+            // Only a finished run's last reply carries the (hover) footer row.
+            let item_ref = &detail.rows[*item].item;
+            let terminal = !is_live(item_ref, detail)
+                && matches!(model.rows.get(ix + 1), None | Some(Row::User(_)));
             (
                 assistant_message(&detail.rows[*item].item, terminal, &theme),
                 px(if terminal { 16. } else { 8. }),
@@ -375,15 +389,24 @@ fn render_row(
             expanded,
         } => {
             let key = format!("fold:{run_id}");
+            // The settled turn fold sits on the same rule as the live "Working for" row.
             (
-                toggle_line(
-                    SharedString::from(key.clone()),
-                    label.clone(),
-                    *expanded,
-                    &theme,
-                    move |cx| model_entity.update(cx, |model, cx| model.toggle(key.clone(), cx)),
-                ),
-                px(12.),
+                div()
+                    .pt_1()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.6))
+                    .child(toggle_line(
+                        SharedString::from(key.clone()),
+                        label.clone(),
+                        *expanded,
+                        &theme,
+                        move |cx| {
+                            model_entity.update(cx, |model, cx| model.toggle(key.clone(), cx))
+                        },
+                    ))
+                    .into_any_element(),
+                px(8.),
             )
         }
         Row::Entry(item) => {
@@ -438,6 +461,93 @@ fn render_row(
             approval_card(&detail.rows[*item].item, detail, session, &theme),
             px(16.),
         ),
+        Row::Answered(item) => {
+            let mut column = div().flex().flex_col();
+            for (question, answer) in answered_lines(&detail.rows[*item].item) {
+                column = column.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .min_h(px(24.))
+                        .py(px(2.))
+                        .px(px(2.))
+                        .text_sm()
+                        .line_height(BODY_LINE)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .w(px(24.))
+                                .justify_center()
+                                .child(icon("message-circle", px(16.), theme.icon_muted)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(theme.secondary_label)
+                                        .child(question),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(theme.foreground.opacity(0.9))
+                                        .child(answer),
+                                ),
+                        ),
+                );
+            }
+            (
+                column.into_any_element(),
+                px(if next_is_work { 0. } else { 8. }),
+            )
+        }
+        Row::Summarized { entry, summary } => {
+            let item = &detail.rows[*entry].item;
+            let (icon_name, _, _) = entry_label(item, false, root);
+            (
+                work_line(
+                    icon_name,
+                    summary.clone(),
+                    None,
+                    theme.foreground.opacity(0.8),
+                    &theme,
+                ),
+                px(if next_is_work { 0. } else { 8. }),
+            )
+        }
+        Row::Meta(item) => {
+            let at = time::clock(&detail.rows[*item].item.base.updated_at);
+            let action = |name: &'static str| {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.))
+                    .child(icon(name, px(14.), theme.muted_foreground))
+            };
+            (
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(24.))
+                    .px_1()
+                    .child(action("copy"))
+                    .child(action("git-fork"))
+                    .child(action("reply"))
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(at))
+                    .into_any_element(),
+                px(16.),
+            )
+        }
         Row::Interrupted(item) => {
             let item = &detail.rows[*item].item;
             let reason = match &item.body {

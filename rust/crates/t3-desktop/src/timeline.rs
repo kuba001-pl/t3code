@@ -43,6 +43,15 @@ pub enum Row {
     Approval(usize),
     /// "Run interrupted Stopped by user".
     Interrupted(usize),
+    /// An answered question: the question, then the answer.
+    Answered(usize),
+    /// One tool entry shown by its group's summary ("Ran 1 command"): its approval folded in.
+    Summarized {
+        entry: usize,
+        summary: String,
+    },
+    /// The footer (copy, fork, reply, time) of a stopped run's last reply, after its work rows.
+    Meta(usize),
     /// Brain row while the run has nothing else live to show.
     Thinking,
 }
@@ -89,6 +98,8 @@ fn is_standalone(item: &TurnItem, detail: &ThreadDetail) -> bool {
 fn visible_in_group(item: &TurnItem, live: bool) -> bool {
     match &item.body {
         TurnItemBody::Reasoning { text, .. } => !text.trim().is_empty(),
+        // A settled approval leaves no row of its own; its command row tells the story.
+        TurnItemBody::ApprovalRequest { .. } => false,
         _ => live || !matches!(item.base.status, ItemStatus::Running | ItemStatus::Idle),
     }
 }
@@ -98,24 +109,34 @@ pub fn derive(detail: &ThreadDetail, context: &Context<'_>) -> Vec<Row> {
     let mut out: Vec<Row> = Vec::new();
     let mut group: Vec<usize> = Vec::new();
     let mut group_run: Option<String> = None;
-    let flush = |out: &mut Vec<Row>, group: &mut Vec<usize>, run: &Option<String>| {
-        if group.is_empty() {
-            return;
-        }
-        let entries = std::mem::take(group);
-        if entries.len() == 1 {
-            out.push(Row::Entry(entries[0]));
-        } else {
-            let key = format!("group:{}:{}", run.as_deref().unwrap_or(""), entries[0]);
-            let summary = summarize(&entries, detail);
-            out.push(Row::Group {
-                expanded: context.expanded.contains(&key),
-                key,
-                entries,
-                summary,
-            });
-        }
-    };
+    // A settled approval in the group: a lone entry then reads as the group's summary.
+    let mut group_approved = false;
+    let mut last_reply: Option<usize> = None;
+    let flush =
+        |out: &mut Vec<Row>, group: &mut Vec<usize>, run: &Option<String>, approved: &mut bool| {
+            let had_approval = std::mem::take(approved);
+            if group.is_empty() {
+                return;
+            }
+            let entries = std::mem::take(group);
+            if entries.len() == 1 && had_approval {
+                out.push(Row::Summarized {
+                    entry: entries[0],
+                    summary: summarize(&entries, detail),
+                });
+            } else if entries.len() == 1 {
+                out.push(Row::Entry(entries[0]));
+            } else {
+                let key = format!("group:{}:{}", run.as_deref().unwrap_or(""), entries[0]);
+                let summary = summarize(&entries, detail);
+                out.push(Row::Group {
+                    expanded: context.expanded.contains(&key),
+                    key,
+                    entries,
+                    summary,
+                });
+            }
+        };
 
     // Runs that ended get a fold right after their prompt; record where each prompt sits.
     let mut current_run: Option<String> = None;
@@ -125,7 +146,12 @@ pub fn derive(detail: &ThreadDetail, context: &Context<'_>) -> Vec<Row> {
         let item = &row.item;
         let run = item.base.run_id.clone();
         if run != current_run {
-            flush(&mut out, &mut group, &group_run);
+            flush(&mut out, &mut group, &group_run, &mut group_approved);
+            push_meta(
+                &mut out,
+                last_reply.take(),
+                current_run.as_ref() == live_run.as_ref(),
+            );
             if let Some((at, run_id)) = fold_at.take() {
                 folds.push((at, run_id, out.len()));
             }
@@ -133,8 +159,17 @@ pub fn derive(detail: &ThreadDetail, context: &Context<'_>) -> Vec<Row> {
         }
         let live = run.is_some() && run == live_run;
         match &item.body {
+            // The answer to a question folds into the question's row.
+            TurnItemBody::UserMessage { message_id, .. }
+                if message_id.starts_with("async-answer:") => {}
+            TurnItemBody::UserInputRequest { extra, .. }
+                if extra.contains_key("questionAnswer") =>
+            {
+                flush(&mut out, &mut group, &group_run, &mut group_approved);
+                out.push(Row::Answered(ix));
+            }
             TurnItemBody::UserMessage { .. } => {
-                flush(&mut out, &mut group, &group_run);
+                flush(&mut out, &mut group, &group_run, &mut group_approved);
                 out.push(Row::User(ix));
                 if let Some(run_id) = &run
                     && live
@@ -155,16 +190,17 @@ pub fn derive(detail: &ThreadDetail, context: &Context<'_>) -> Vec<Row> {
                 }
             }
             TurnItemBody::AssistantMessage { .. } => {
-                flush(&mut out, &mut group, &group_run);
+                flush(&mut out, &mut group, &group_run, &mut group_approved);
                 out.push(Row::Assistant(ix));
+                last_reply = Some(ix);
             }
             _ if item.body.type_name() == "run_interrupt_result" => {
-                flush(&mut out, &mut group, &group_run);
+                flush(&mut out, &mut group, &group_run, &mut group_approved);
                 out.push(Row::Interrupted(ix));
             }
             _ if !is_work(item) => {}
             _ if is_standalone(item, detail) => {
-                flush(&mut out, &mut group, &group_run);
+                flush(&mut out, &mut group, &group_run, &mut group_approved);
                 out.push(match &item.body {
                     TurnItemBody::ApprovalRequest { .. } => Row::Approval(ix),
                     _ => Row::Entry(ix),
@@ -174,11 +210,18 @@ pub fn derive(detail: &ThreadDetail, context: &Context<'_>) -> Vec<Row> {
                 if visible_in_group(item, live) {
                     group_run = run.clone();
                     group.push(ix);
+                } else if matches!(item.body, TurnItemBody::ApprovalRequest { .. }) {
+                    group_approved = true;
                 }
             }
         }
     }
-    flush(&mut out, &mut group, &group_run);
+    flush(&mut out, &mut group, &group_run, &mut group_approved);
+    push_meta(
+        &mut out,
+        last_reply.take(),
+        current_run.as_ref() == live_run.as_ref(),
+    );
     if let Some((at, run_id)) = fold_at.take() {
         folds.push((at, run_id, out.len()));
     }
@@ -195,6 +238,16 @@ pub fn derive(detail: &ThreadDetail, context: &Context<'_>) -> Vec<Row> {
         }
     }
     apply_folds(out, folds, detail, context)
+}
+
+/// A finished run whose last reply is followed by work rows gets that reply's footer last.
+fn push_meta(out: &mut Vec<Row>, reply: Option<usize>, live: bool) {
+    if let Some(reply) = reply
+        && !live
+        && out.last() != Some(&Row::Assistant(reply))
+    {
+        out.push(Row::Meta(reply));
+    }
 }
 
 /// Replaces each finished run's rows (bar its last reply) with a fold row, unless expanded.
@@ -218,9 +271,9 @@ fn apply_folds(
         let terminal = body
             .iter()
             .rposition(|row| matches!(row, Row::Assistant(_)));
-        let foldable = !stopped
-            && terminal.is_some()
-            && body.iter().any(|row| !matches!(row, Row::Assistant(_)));
+        // Answered questions stay out of the fold (`deriveTurnFolds`).
+        let kept = |row: &Row| matches!(row, Row::Assistant(_) | Row::Answered(_));
+        let foldable = !stopped && terminal.is_some() && body.iter().any(|row| !kept(row));
         if !foldable {
             out.extend(body.iter().cloned());
             cursor = end;
@@ -238,7 +291,7 @@ fn apply_folds(
             expanded,
         });
         for (offset, row) in body.iter().enumerate() {
-            if expanded || Some(offset) == terminal {
+            if expanded || Some(offset) == terminal || matches!(row, Row::Answered(_)) {
                 out.push(row.clone());
             }
         }
@@ -382,13 +435,14 @@ pub fn entry_label(
                 _ if running => "Running",
                 _ => "Ran",
             };
+            // Live rows name the program; settled ones show the command line.
             let label = if live || running {
                 match program(input) {
                     Some(program) => format!("{verb} {program}"),
                     None => format!("{verb} command"),
                 }
             } else {
-                "Ran 1 command".to_owned()
+                input.clone()
             };
             ("terminal", label, None)
         }
@@ -401,7 +455,7 @@ pub fn entry_label(
             } else {
                 "Answered questions"
             };
-            ("message-circle-question-mark", label.into(), None)
+            ("message-circle", label.into(), None)
         }
         TurnItemBody::Other(fields) => match str_field(fields, "type").unwrap_or("") {
             "file_change" => {
@@ -470,6 +524,38 @@ pub fn entry_label(
     }
 }
 
+/// `(question, answer)` lines for an answered question row.
+pub fn answered_lines(item: &TurnItem) -> Vec<(String, String)> {
+    let TurnItemBody::UserInputRequest {
+        questions, extra, ..
+    } = &item.body
+    else {
+        return Vec::new();
+    };
+    let answers = extra
+        .get("questionAnswer")
+        .and_then(|answer| answer.get("answers"))
+        .and_then(Value::as_object);
+    questions
+        .iter()
+        .map(|question| {
+            let answer = answers
+                .and_then(|answers| answers.get(&question.id))
+                .map(|answer| match answer {
+                    Value::String(text) => text.clone(),
+                    Value::Array(values) => values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    other => other.to_string(),
+                })
+                .unwrap_or_default();
+            (question.question.clone(), answer)
+        })
+        .collect()
+}
+
 /// Whether a row's item belongs to the live run.
 pub fn is_live(item: &TurnItem, detail: &ThreadDetail) -> bool {
     detail
@@ -492,7 +578,10 @@ fn signature(row: &Row, detail: &ThreadDetail) -> (Row, String) {
         | Row::Assistant(ix)
         | Row::Entry(ix)
         | Row::Approval(ix)
-        | Row::Interrupted(ix) => version(*ix),
+        | Row::Interrupted(ix)
+        | Row::Answered(ix)
+        | Row::Meta(ix)
+        | Row::Summarized { entry: ix, .. } => version(*ix),
         Row::Group { entries, .. } => entries
             .iter()
             .map(|ix| version(*ix))

@@ -25,6 +25,9 @@ use crate::ui::{icon, provider_icon, theme};
 const PLACEHOLDER: &str = "Ask anything. @ files, $ skills, / commands";
 const APPROVAL_PLACEHOLDER: &str = "Send a message to decline and redirect the agent";
 const QUESTION_PLACEHOLDER: &str = "Type your answer";
+const CHOOSE_PLACEHOLDER: &str = "Choose an option above";
+const CHOSEN_PLACEHOLDER: &str =
+    "Type your own answer, or leave this blank to use the selected option";
 
 pub struct Composer {
     session: Entity<Session>,
@@ -249,6 +252,7 @@ impl Composer {
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(div().flex_1().child(question.header.clone()))
+                        .child(icon("chevron-down", px(14.), theme.muted_foreground))
                         .when(questions.len() > 1, |row| {
                             row.child(format!("{}/{}", number + 1, questions.len()))
                         }),
@@ -486,11 +490,12 @@ impl Composer {
         let model_short = current
             .as_ref()
             .and_then(|selection| Self::catalog(session, selection))
-            .map(|(_, model)| {
-                model
-                    .short_name
-                    .clone()
-                    .unwrap_or_else(|| model.name.clone())
+            .map(|(provider, model)| {
+                crate::model_name::trigger_name(
+                    &model.name,
+                    model.short_name.as_deref(),
+                    &provider.driver,
+                )
             })
             .unwrap_or_default();
         let mut effort_column = div()
@@ -707,12 +712,35 @@ fn ghost_icon_button(
         .child(icon(name, px(16.), theme.muted_foreground))
 }
 
+fn stop_button(theme: &Theme, cx: &Context<Composer>) -> AnyElement {
+    let destructive = theme.destructive;
+    div()
+        .id("stop")
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(32.))
+        .rounded_full()
+        .bg(destructive.opacity(0.9))
+        .cursor_pointer()
+        .hover(move |style| style.bg(destructive))
+        .on_click(cx.listener(|this, _, _, cx| this.interrupt(cx)))
+        .child(div().size(px(8.)).rounded(px(1.5)).bg(gpui_kit::white()))
+        .into_any_element()
+}
+
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
         let question = self.pending_question(cx);
-        let placeholder = if question.is_some() {
-            QUESTION_PLACEHOLDER
+        let placeholder = if let Some((_, questions)) = &question {
+            let has_options = questions.iter().any(|q| !q.options.is_empty());
+            let chosen = questions.iter().any(|q| self.choices.contains_key(&q.id));
+            match (has_options, chosen) {
+                (false, _) => QUESTION_PLACEHOLDER,
+                (true, false) => CHOOSE_PLACEHOLDER,
+                (true, true) => CHOSEN_PLACEHOLDER,
+            }
         } else if self.pending_approval(cx) {
             APPROVAL_PLACEHOLDER
         } else {
@@ -748,9 +776,9 @@ impl Render for Composer {
                 .iter()
                 .all(|q| self.choices.contains_key(&q.id) || has_text);
             let label = if questions.len() > 1 {
-                "Submit answers"
+                "Submit all"
             } else {
-                "Submit answer"
+                "Submit"
             };
             let hover = theme.primary_hover;
             div()
@@ -773,20 +801,7 @@ impl Render for Composer {
                 .child(label)
                 .into_any_element()
         } else if running && !has_text {
-            let destructive = theme.destructive;
-            div()
-                .id("stop")
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(32.))
-                .rounded_full()
-                .bg(destructive.opacity(0.9))
-                .cursor_pointer()
-                .hover(move |style| style.bg(destructive))
-                .on_click(cx.listener(|this, _, _, cx| this.interrupt(cx)))
-                .child(div().size(px(8.)).rounded(px(1.5)).bg(gpui_kit::white()))
-                .into_any_element()
+            stop_button(&theme, cx)
         } else {
             let hover = theme.primary_hover;
             div()
@@ -806,6 +821,8 @@ impl Render for Composer {
                 .child(icon("arrow-up", px(14.), theme.primary_foreground))
                 .into_any_element()
         };
+        // A question keeps the stop button beside its submit pill.
+        let stop = (question.is_some() && running).then(|| stop_button(&theme, cx));
 
         let hover = theme.accent;
         let (model_name, effort_label) = match catalog {
@@ -890,7 +907,9 @@ impl Render for Composer {
                         .items_center()
                         .px_2()
                         .pb_2()
-                        .child(ghost_icon_button("attach", "paperclip", &theme))
+                        .when(question.is_none(), |row| {
+                            row.child(ghost_icon_button("attach", "paperclip", &theme))
+                        })
                         .child(div().flex_1())
                         .child(div().relative().child(picker_trigger).children(
                             self.picker_open.then(|| {
@@ -922,7 +941,8 @@ impl Render for Composer {
                         .child(div().w(px(4.)))
                         .child(ghost_icon_button("voice", "mic", &theme))
                         .child(div().w(px(8.)))
-                        .child(primary),
+                        .child(primary)
+                        .children(stop.map(|stop| div().ml_2().child(stop))),
                 );
 
         div()

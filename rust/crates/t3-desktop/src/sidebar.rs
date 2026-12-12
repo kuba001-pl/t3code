@@ -53,7 +53,7 @@ impl Sidebar {
     fn header(&self, theme: &Theme) -> impl IntoElement {
         // Debug builds wear the web app's "Dev" stage art (`SidebarStageBackdrop.tsx`), as the
         // web app's dev builds do; release builds draw the plain header.
-        let backdrop = cfg!(debug_assertions) && theme.is_dark();
+        let backdrop = cfg!(debug_assertions);
         let hover = theme.accent;
         let (brand, brand_muted, control) = if backdrop {
             let white: gpui_kit::Hsla = gpui_kit::white();
@@ -75,12 +75,16 @@ impl Sidebar {
             .pr_3()
             .when(backdrop, |header| {
                 header.child(
-                    gpui_kit::img("images/stage-dev-dark.png")
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .w(px(255.33))
-                        .h(px(80.)),
+                    gpui_kit::img(if theme.is_dark() {
+                        "images/stage-dev-dark.png"
+                    } else {
+                        "images/stage-dev-light.png"
+                    })
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(px(255.33))
+                    .h(px(80.)),
                 )
             })
             .child(

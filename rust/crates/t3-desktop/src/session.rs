@@ -72,6 +72,8 @@ pub struct Session {
     pub selection: Selection,
     pub thread: Entity<ThreadModel>,
     pub collapsed: HashSet<ProjectId>,
+    /// The permission mode a new thread starts in (the draft's "Full access" control).
+    pub draft_runtime_mode: RuntimeMode,
     /// The last failed action, shown until the next one.
     pub notice: Option<SharedString>,
     /// Connection-lifetime work; dropping it unsubscribes.
@@ -99,6 +101,7 @@ impl Session {
             selection: Selection::None,
             thread,
             collapsed: HashSet::new(),
+            draft_runtime_mode: RuntimeMode::FullAccess,
             notice: None,
             streams: Vec::new(),
             connection_tasks: Vec::new(),
@@ -510,7 +513,7 @@ impl Session {
             title,
             generate_title: Some(true),
             model_selection: model,
-            runtime_mode: RuntimeMode::ApprovalRequired,
+            runtime_mode: self.draft_runtime_mode,
             interaction_mode: InteractionMode::Default,
             workspace_strategy: WorkspaceStrategy::Root { branch: None },
             initial_message: Some(InitialMessage {
@@ -552,6 +555,17 @@ impl Session {
                 cx.notify();
             });
         }));
+    }
+
+    /// Cycles the draft's permission mode (`runtimeModeConfig.ts` order).
+    pub fn cycle_draft_runtime_mode(&mut self, cx: &mut Context<Self>) {
+        self.draft_runtime_mode = match self.draft_runtime_mode {
+            RuntimeMode::FullAccess => RuntimeMode::ApprovalRequired,
+            RuntimeMode::ApprovalRequired => RuntimeMode::AutoAcceptEdits,
+            RuntimeMode::AutoAcceptEdits => RuntimeMode::Auto,
+            RuntimeMode::Auto => RuntimeMode::FullAccess,
+        };
+        cx.notify();
     }
 
     pub fn interrupt(&mut self, cx: &mut Context<Self>) {

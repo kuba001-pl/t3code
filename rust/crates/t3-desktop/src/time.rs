@@ -89,6 +89,45 @@ pub fn format_timer(elapsed_ms: i64) -> String {
     }
 }
 
+/// The local UTC offset in seconds, read once from `date +%z` (std has no time zones).
+pub fn local_offset() -> i64 {
+    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        let output = std::process::Command::new("date").arg("+%z").output();
+        let text = output
+            .ok()
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .unwrap_or_default();
+        let text = text.trim();
+        let sign = if text.starts_with('-') { -1 } else { 1 };
+        let digits = text.trim_start_matches(['+', '-']);
+        let hours = digits
+            .get(0..2)
+            .and_then(|h| h.parse::<i64>().ok())
+            .unwrap_or(0);
+        let minutes = digits
+            .get(2..4)
+            .and_then(|m| m.parse::<i64>().ok())
+            .unwrap_or(0);
+        sign * (hours * 3600 + minutes * 60)
+    })
+}
+
+/// "4:49 PM": the web app's `hour: numeric, minute: 2-digit` in local time.
+pub fn clock(iso: &str) -> String {
+    let Some(at) = parse_iso(iso) else {
+        return String::new();
+    };
+    let local = (at + local_offset()).rem_euclid(86_400);
+    let (hour, minute) = (local / 3600, (local % 3600) / 60);
+    let suffix = if hour < 12 { "AM" } else { "PM" };
+    let hour12 = match hour % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!("{hour12}:{minute:02} {suffix}")
+}
+
 pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

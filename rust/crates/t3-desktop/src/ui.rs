@@ -68,6 +68,19 @@ pub fn button(
     }
 }
 
+/// `runtimeModeConfig.ts`: label and icon for a permission mode.
+pub fn runtime_mode_label(
+    mode: t3_client::t3_protocol::common::RuntimeMode,
+) -> (&'static str, &'static str) {
+    use t3_client::t3_protocol::common::RuntimeMode;
+    match mode {
+        RuntimeMode::ApprovalRequired => ("Supervised", "lock"),
+        RuntimeMode::AutoAcceptEdits => ("Auto-accept edits", "pen-line"),
+        RuntimeMode::Auto => ("Auto", "shield-check"),
+        RuntimeMode::FullAccess => ("Full access", "shield-off"),
+    }
+}
+
 /// The sidebar status: label, icon and color (`SidebarThreadRow.tsx`). `None` shows the age.
 pub fn indicator_style(
     indicator: ThreadIndicator,

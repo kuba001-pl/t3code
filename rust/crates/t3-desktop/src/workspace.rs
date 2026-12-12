@@ -5,7 +5,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyView, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, StyleRefinement, Styled,
-    Window, div, px,
+    Window, div, px, svg,
 };
 
 use crate::ToggleSidebar;
@@ -13,7 +13,7 @@ use crate::assets::UI_FONT;
 use crate::composer::Composer;
 use crate::session::{Connection, Session};
 use crate::sidebar::Sidebar;
-use crate::theme::{RADIUS, RADIUS_XL, SIDEBAR_WIDTH};
+use crate::theme::{RADIUS, RADIUS_2XL, RADIUS_XL, SIDEBAR_WIDTH};
 use crate::thread_view::ThreadView;
 use crate::ui::{ButtonKind, button, icon, theme};
 
@@ -34,11 +34,11 @@ impl Workspace {
         let composer = cx.new(|cx| Composer::new(session.clone(), window, cx));
         let sidebar = cx.new(|cx| Sidebar::new(session.clone(), window, cx));
         let thread_view = cx.new(|cx| ThreadView::new(session.clone(), composer.clone(), cx));
-        let server_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("http://127.0.0.1:3773 (optional with a link)")
+        let server_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:3773"));
+        let pairing_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Paste a one-time token or pairing secret")
         });
-        let pairing_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Pairing link or code"));
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         Self {
             session,
@@ -59,6 +59,8 @@ impl Workspace {
             .update(cx, |session, cx| session.pair(url, pairing, cx));
     }
 
+    /// Modeled on the web app's pairing page (`/pair`): the same card, copy and controls, plus
+    /// the server URL a native client needs (a pairing link fills it in).
     fn pairing_screen(
         &self,
         error: Option<SharedString>,
@@ -70,12 +72,12 @@ impl Workspace {
             div()
                 .flex()
                 .flex_col()
-                .gap_1p5()
+                .gap_2()
                 .child(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.muted_foreground)
+                        .text_color(theme.foreground)
                         .child(label),
                 )
                 .child(Input::new(input))
@@ -91,10 +93,9 @@ impl Workspace {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_4()
-                    .w(px(400.))
+                    .w(px(576.))
                     .p_6()
-                    .rounded(RADIUS_XL)
+                    .rounded(RADIUS_2XL)
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.card)
@@ -104,18 +105,41 @@ impl Workspace {
                             .items_center()
                             .gap_1()
                             .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(div().font_weight(FontWeight::BOLD).child("T3"))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(
+                                svg()
+                                    .path("icons/t3-wordmark.svg")
+                                    .w(px(21.))
+                                    .h(px(12.6))
+                                    .text_color(theme.foreground),
+                            )
                             .child(div().text_color(theme.muted_foreground).child("Code")),
                     )
-                    .child(div().text_sm().text_color(theme.muted_foreground).child(
-                        "Connect to a T3 Code server. Paste the pairing link from \
-                                 `t3 pair`, or the server URL and its code.",
-                    ))
-                    .child(field("Server URL", &self.server_input))
-                    .child(field("Pairing link or code", &self.pairing_input))
+                    .child(
+                        div()
+                            .mt_6()
+                            .text_xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Pair with this environment"),
+                    )
+                    .child(
+                        div()
+                            .mt_2()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                "Enter a pairing token to start a session with this environment.",
+                            ),
+                    )
+                    .child(div().mt_6().child(field("Server URL", &self.server_input)))
+                    .child(
+                        div()
+                            .mt_4()
+                            .child(field("Pairing token", &self.pairing_input)),
+                    )
                     .children(error.map(|error| {
                         div()
+                            .mt_4()
                             .px_3()
                             .py_2()
                             .rounded(RADIUS)
@@ -125,15 +149,40 @@ impl Workspace {
                             .child(error)
                     }))
                     .child(
-                        div().flex().justify_end().child(
-                            button(
-                                "pair",
-                                if busy { "Pairing…" } else { "Connect" },
-                                ButtonKind::Primary,
-                                &theme,
+                        div()
+                            .mt_4()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                button(
+                                    "pair",
+                                    if busy { "Pairing…" } else { "Continue" },
+                                    ButtonKind::Primary,
+                                    &theme,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.pair(cx))),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| this.pair(cx))),
-                        ),
+                            .child(
+                                button("reload", "Reload app", ButtonKind::Outline, &theme)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.session.update(cx, Session::retry);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .mt_6()
+                            .p_3()
+                            .rounded(RADIUS_XL)
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_xs()
+                            .line_height(px(20.))
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                "This environment accepts one-time pairing tokens. Pairing links \
+                                 fill in the server URL, or you can paste the token here.",
+                            ),
                     ),
             )
     }

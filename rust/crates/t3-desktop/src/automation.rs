@@ -106,9 +106,6 @@ fn run(
                 composer.select_model(ModelSelection::new(instance, model), cx);
             });
         }
-        "open-picker" => composer.update(cx, |_, cx| {
-            cx.notify();
-        }),
         "type" => composer.update(cx, |composer, cx| composer.set_text(rest, window, cx)),
         "focus" => composer.update(cx, |composer, cx| composer.focus(window, cx)),
         "send" => composer.update(cx, |composer, cx| composer.submit(window, cx)),
@@ -154,6 +151,22 @@ fn run(
                 _ => crate::theme::Appearance::Dark,
             };
             crate::set_appearance(appearance, cx);
+        }
+        "runtime" => {
+            for _ in 0..4 {
+                let current = session.read(cx).draft_runtime_mode;
+                if crate::ui::runtime_mode_label(current)
+                    .0
+                    .eq_ignore_ascii_case(rest)
+                {
+                    break;
+                }
+                session.update(cx, |session, cx| session.cycle_draft_runtime_mode(cx));
+            }
+        }
+        "picker" => {
+            let open = rest != "close";
+            composer.update(cx, |composer, cx| composer.set_picker_open(open, cx));
         }
         "toggle-project" => session.update(cx, |session, cx| session.toggle_project(rest, cx)),
         "activate" => window.activate_window(),
