@@ -1,0 +1,720 @@
+//! Codex sessions over `codex app-server` (JSON-RPC on stdio, `packages/effect-codex-app-server`):
+//! one app-server per provider instance serves every thread (`provider-session:…:shared`), each
+//! thread is a Codex thread (`thread/start`, or `thread/resume` after a restart) and each run a
+//! Codex turn (`turn/start`, `turn/interrupt`). Launch and request parameters follow
+//! `CodexAdapterV2.ts` and `CodexProvider.ts` as recorded from the TS server against Codex 0.174.
+
+use std::collections::{HashMap, HashSet};
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+use tokio::sync::mpsc;
+
+use super::acp::{AcpClient, Inbound, Spawn};
+use super::codex_adapter::{self, CodexContext, CodexTurn, Pending};
+use super::{
+    ProviderError, Providers, RunStartContext, Writer, begin_run, checkpoint_effects, failed,
+    finalize, instance_config, lock, session_events,
+};
+use crate::orchestration::str_field;
+use crate::time::now_iso;
+
+/// The client name Codex records as the originator (`CODEX_CLIENT_NAME`).
+pub const CLIENT_NAME: &str = "T3 Code";
+/// The T3 Code version the TS server reports in `clientInfo`.
+pub const CLIENT_VERSION: &str = "0.1.15";
+
+/// `CodexProviderCapabilitiesV2`, reduced to what this port implements: no fork, rollback,
+/// steering or native subagent handling yet.
+pub fn capabilities() -> Value {
+    json!({
+        "sessions": {"supportsMultipleProviderThreadsPerSession": true, "supportsModelSwitchInSession": true,
+            "supportsProviderSwitchingViaHandoff": true, "supportsRuntimeModeSwitchInSession": true,
+            "pendingRequestsSurviveRestart": false},
+        "threads": {"canCreateEmptyThread": true, "canReadThreadSnapshot": false, "canRollbackThread": false,
+            "canForkThread": false, "canForkFromTurn": false, "canForkWhileSourceRunning": false,
+            "canForkFromSubagentThread": false, "exposesNativeThreadId": true},
+        "turns": {"exposesNativeTurnId": true, "emitsTurnStarted": true, "emitsTurnCompleted": true,
+            "supportsInterrupt": true, "supportsNativeResume": true, "supportsActiveSteering": false,
+            "activeSteeringDuringCompaction": false, "supportsSteeringByInterruptRestart": true,
+            "supportsQueuedMessages": true, "terminalStatusQuality": "strong"},
+        "streaming": {"streamsAssistantText": true, "streamsReasoning": true, "streamsToolOutput": false,
+            "streamsPlanText": false, "emitsMessageCompleted": true},
+        "tools": {"exposesToolItemIds": true, "emitsToolStarted": true, "emitsToolCompleted": true,
+            "emitsToolOutput": true, "supportsMcpTools": true, "supportsDynamicToolCallbacks": false},
+        "approvals": {"supportsCommandApproval": true, "supportsFileReadApproval": false,
+            "supportsFileChangeApproval": true, "supportsApplyPatchApproval": true,
+            "approvalsHaveNativeRequestIds": true, "approvalCallbacksAreLiveOnly": true,
+            "approvalsCanOriginateFromSubagents": false},
+        "planning": {"emitsPlanUpdated": true, "emitsTodoList": true, "emitsProposedPlan": false,
+            "supportsStructuredQuestions": true, "planDeltasHaveItemIds": true},
+        "subagents": {"supportsSubagents": false, "exposesSubagentThreadIds": false,
+            "emitsSubagentLifecycle": false, "canWaitForSubagents": false, "canCloseSubagents": false,
+            "canForkSubagentThread": false},
+        "context": {"acceptsSystemContext": true, "acceptsDeveloperContext": true,
+            "acceptsSyntheticUserContext": true, "canGenerateSummaries": true,
+            "canConsumeHandoffSummaries": true, "supportsDeltaHandoff": true,
+            "supportsFullThreadHandoff": true, "maxRecommendedHandoffChars": null},
+        "checkpointing": {"appCanCheckpointFilesystem": true, "supportsNestedCheckpointScopes": true,
+            "providerCanRollbackConversation": false, "providerRollbackReturnsSnapshot": false,
+            "providerCanReadConversationSnapshot": false},
+        "identity": {"nativeThreadIds": "strong", "nativeTurnIds": "strong", "nativeItemIds": "strong",
+            "nativeRequestIds": "strong"},
+        "runtimePolicy": {"enforcement": "native"},
+    })
+}
+
+/// `initialize` params (`buildCodexInitializeParams` + the adapter's client capabilities).
+pub fn initialize_params(session: bool) -> Value {
+    let mut capabilities = json!({"experimentalApi": true});
+    if session {
+        capabilities["optOutNotificationMethods"] = json!(["turn/diff/updated"]);
+        capabilities["extensions"] =
+            json!({"io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;profile=mcp-app"]}});
+    }
+    json!({
+        "capabilities": capabilities,
+        "clientInfo": {"name": CLIENT_NAME, "title": CLIENT_NAME, "version": CLIENT_VERSION},
+    })
+}
+
+/// How a Codex instance is launched (`makeCodexAppServerSpawnCommand`, `codexAppServerArgs`).
+pub struct Launch {
+    pub binary: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+pub fn launch(config: &Value) -> Launch {
+    let binary = str_field(config, "binaryPath")
+        .filter(|path| !path.trim().is_empty())
+        .unwrap_or("codex")
+        .to_owned();
+    let mut args = vec![
+        "app-server".to_owned(),
+        "-c".to_owned(),
+        "thread_unload_delay_secs=0".to_owned(),
+    ];
+    args.extend(
+        str_field(config, "launchArgs")
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_owned),
+    );
+    // Codex records the originator at spawn; the shared model cache depends on it.
+    let mut env = vec![(
+        "CODEX_INTERNAL_ORIGINATOR_OVERRIDE".to_owned(),
+        CLIENT_NAME.to_owned(),
+    )];
+    if let Some(home) = str_field(config, "homePath").filter(|path| !path.trim().is_empty()) {
+        env.push(("CODEX_HOME".to_owned(), expand_home(home)));
+    }
+    Launch { binary, args, env }
+}
+
+pub fn expand_home(path: &str) -> String {
+    match (path.strip_prefix('~'), std::env::var("HOME")) {
+        (Some(rest), Ok(home)) if rest.is_empty() || rest.starts_with('/') => {
+            format!("{home}{rest}")
+        }
+        _ => path.to_owned(),
+    }
+}
+
+/// `codexRuntimeModeTurnDefaults`: approval policy, reviewer and sandbox per runtime mode.
+pub fn turn_permissions(runtime_mode: &str) -> (Value, &'static str, Value) {
+    match runtime_mode {
+        "approval-required" => (json!("untrusted"), "user", json!({"type": "readOnly"})),
+        "auto-accept-edits" => (
+            json!("on-request"),
+            "user",
+            json!({"type": "workspaceWrite"}),
+        ),
+        "auto" => (
+            json!("on-request"),
+            "auto_review",
+            json!({"type": "workspaceWrite"}),
+        ),
+        _ => (
+            // `never` also rejects browser and app access prompts before the client sees them.
+            json!({"granular": {"mcp_elicitations": true, "request_permissions": false,
+                "rules": false, "sandbox_approval": false, "skill_approval": false}}),
+            "user",
+            json!({"type": "dangerFullAccess"}),
+        ),
+    }
+}
+
+/// T3 Code's own MCP servers for a thread, as `thread/start` config entries
+/// (`mcp_servers.t3-code`, `mcp_servers.t3-code-direct`).
+///
+/// This is where the thread-bound MCP server and its token plug in once the server issues
+/// per-session MCP tokens: return the two entries the TS adapter builds in
+/// `codexThreadRuntimeParams` (url `<origin>/mcp`, `http_headers.Authorization: Bearer <token>`,
+/// `tool_timeout_sec: 3900`, the direct server's `t3-direct-tools` header and tool split). Until
+/// then turns run without T3 tools, which the TS adapter also tolerates.
+fn t3_mcp_config(_thread_id: &str) -> Map<String, Value> {
+    Map::new()
+}
+
+pub struct CodexSession {
+    client: Arc<AcpClient>,
+    provider_session_id: String,
+    payload: Mutex<Value>,
+    /// Inbound traffic routed by native thread id.
+    routes: Mutex<HashMap<String, mpsc::UnboundedSender<Inbound>>>,
+    /// App threads this session already reported attached to.
+    bound: Mutex<HashSet<String>>,
+    /// Native threads loaded in this app-server.
+    loaded: Mutex<HashSet<String>>,
+    turns: Mutex<HashMap<String, Arc<ActiveTurn>>>,
+}
+
+struct ActiveTurn {
+    interrupt: mpsc::UnboundedSender<()>,
+    pending: Mutex<HashMap<String, Pending>>,
+}
+
+#[derive(Default)]
+pub struct Sessions {
+    by_instance: tokio::sync::Mutex<HashMap<String, Arc<CodexSession>>>,
+}
+
+impl Sessions {
+    async fn find(&self, provider_session_id: &str) -> Option<Arc<CodexSession>> {
+        self.by_instance
+            .lock()
+            .await
+            .values()
+            .find(|session| session.provider_session_id == provider_session_id)
+            .cloned()
+    }
+
+    /// Delivers an answer; `false` when the session is not a Codex session.
+    pub async fn respond(
+        &self,
+        provider_session_id: &str,
+        request_id: &str,
+        decision: Option<&str>,
+        answers: Option<&Map<String, Value>>,
+    ) -> Result<bool, ProviderError> {
+        let Some(session) = self.find(provider_session_id).await else {
+            return Ok(false);
+        };
+        let turns: Vec<Arc<ActiveTurn>> = lock(&session.turns).values().cloned().collect();
+        for turn in turns {
+            let pending = lock(&turn.pending).remove(request_id);
+            if let Some(pending) = pending {
+                let result = codex_adapter::answer_result(&pending, decision, answers);
+                session
+                    .client
+                    .respond(pending.transport_id.clone(), result)
+                    .await?;
+                return Ok(true);
+            }
+        }
+        Err(failed(format!(
+            "Runtime request {request_id} is not pending."
+        )))
+    }
+
+    pub async fn interrupt(&self, provider_session_id: &str, provider_turn_id: &str) -> bool {
+        let Some(session) = self.find(provider_session_id).await else {
+            return false;
+        };
+        if let Some(turn) = lock(&session.turns).get(provider_turn_id) {
+            let _ = turn.interrupt.send(());
+        }
+        true
+    }
+
+    pub async fn shutdown(&self) {
+        let sessions: Vec<Arc<CodexSession>> = self
+            .by_instance
+            .lock()
+            .await
+            .drain()
+            .map(|(_, s)| s)
+            .collect();
+        for session in sessions {
+            session.client.shutdown(Duration::from_secs(2)).await;
+        }
+    }
+}
+
+/// The models the last status probe found, for default option values.
+fn cached_models(providers: &Providers, instance_id: &str) -> Vec<Value> {
+    super::status::cached_snapshot(&providers.engine().config.caches_dir(), instance_id)
+        .and_then(|snapshot| snapshot["models"].as_array().cloned())
+        .unwrap_or_default()
+}
+
+/// `codexReasoningEffort`: the selected effort, else the model's catalog default.
+fn reasoning_effort(start: &RunStartContext, models: &[Value]) -> Option<String> {
+    if let Some(effort) = start
+        .model_option("reasoningEffort")
+        .and_then(Value::as_str)
+    {
+        return Some(effort.to_owned());
+    }
+    let model = start.model();
+    models
+        .iter()
+        .find(|candidate| candidate["slug"] == model)
+        .and_then(|candidate| {
+            candidate["capabilities"]["optionDescriptors"]
+                .as_array()?
+                .iter()
+                .find(|descriptor| descriptor["id"] == "reasoningEffort")?["currentValue"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .or_else(|| model.contains("astra").then(|| "medium".to_owned()))
+}
+
+async fn open_session(
+    providers: &Arc<Providers>,
+    instance_id: &str,
+    cwd: &str,
+    model: &str,
+) -> Result<Arc<CodexSession>, ProviderError> {
+    let mut sessions = providers.codex.by_instance.lock().await;
+    if let Some(session) = sessions.get(instance_id) {
+        return Ok(session.clone());
+    }
+    let launch = launch(&instance_config(providers.engine(), instance_id));
+    let server_cwd = providers.engine().config.cwd.clone();
+    let (client, mut inbound) = AcpClient::spawn_with(&Spawn {
+        command: &launch.binary,
+        args: &launch.args,
+        cwd: &server_cwd,
+        env: launch.env,
+        env_remove: Vec::new(),
+        jsonrpc_member: false,
+        log_label: "codex app-server",
+    })?;
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        client.request("initialize", initialize_params(true)),
+    )
+    .await
+    .map_err(|_| failed("Codex did not answer initialize within 30 seconds."))??;
+    client.notify("initialized", Value::Null).await?;
+    let now = now_iso();
+    let provider_session_id = super::session_id_for("codex", instance_id, "");
+    let session = Arc::new(CodexSession {
+        client,
+        provider_session_id: provider_session_id.clone(),
+        payload: Mutex::new(json!({
+            "id": provider_session_id,
+            "driver": "codex",
+            "providerInstanceId": instance_id,
+            "status": "ready",
+            "cwd": cwd,
+            "model": model,
+            "capabilities": capabilities(),
+            "createdAt": now,
+            "updatedAt": now,
+            "lastError": null,
+        })),
+        routes: Mutex::new(HashMap::new()),
+        bound: Mutex::new(HashSet::new()),
+        loaded: Mutex::new(HashSet::new()),
+        turns: Mutex::new(HashMap::new()),
+    });
+    let routed = Arc::downgrade(&session);
+    let weak_providers = Arc::downgrade(providers);
+    let instance = instance_id.to_owned();
+    tokio::spawn(async move {
+        while let Some(message) = inbound.recv().await {
+            let Some(session) = routed.upgrade() else {
+                break;
+            };
+            let thread_id = match &message {
+                Inbound::Notification { params, .. } | Inbound::Request { params, .. } => {
+                    params["threadId"]
+                        .as_str()
+                        .or_else(|| params["thread"]["id"].as_str())
+                        .map(str::to_owned)
+                }
+                Inbound::Exited => None,
+                Inbound::Response { .. } => continue,
+            };
+            if matches!(message, Inbound::Exited) {
+                for (_, route) in lock(&session.routes).drain() {
+                    let _ = route.send(Inbound::Exited);
+                }
+                break;
+            }
+            let route = thread_id.and_then(|id| lock(&session.routes).get(&id).cloned());
+            match (route, message) {
+                (Some(route), message) => {
+                    let _ = route.send(message);
+                }
+                (None, Inbound::Request { id, .. }) => {
+                    let _ = session
+                        .client
+                        .respond_error(id, -32000, "No T3 Code turn is waiting for this request.")
+                        .await;
+                }
+                (None, _) => {}
+            }
+        }
+        // The app-server exited: forget it so the next turn starts another.
+        if let Some(providers) = weak_providers.upgrade() {
+            let mut sessions = providers.codex.by_instance.lock().await;
+            if sessions
+                .get(&instance)
+                .is_some_and(|live| live.provider_session_id == provider_session_id)
+            {
+                sessions.remove(&instance);
+            }
+        }
+    });
+    sessions.insert(instance_id.to_owned(), session.clone());
+    Ok(session)
+}
+
+/// The base `thread/start`/`thread/resume` config (`codexThreadRuntimeParams`).
+fn thread_config(
+    thread_id: &str,
+    effort: Option<&str>,
+    codex_config: &Value,
+) -> Map<String, Value> {
+    let mut config = Map::new();
+    config.insert("tools.update_plan.enabled".into(), json!(true));
+    config.insert("mcp_optional_startup_grace_ms".into(), json!(10000));
+    config.insert(
+        "features.concurrent_reasoning_summaries".into(),
+        json!(true),
+    );
+    if let Some(effort) = effort {
+        config.insert("model_reasoning_effort".into(), json!(effort));
+    }
+    config.insert(
+        "shell_environment_policy.set.T3CODE_THREAD_ID".into(),
+        json!(thread_id),
+    );
+    // User stdio MCP servers see the thread too.
+    for (name, server) in codex_config["mcp_servers"]
+        .as_object()
+        .into_iter()
+        .flatten()
+    {
+        if server
+            .get("command")
+            .is_some_and(|command| !command.is_null())
+        {
+            config.insert(
+                format!("mcp_servers.{name}.env.T3CODE_THREAD_ID"),
+                json!(thread_id),
+            );
+        }
+    }
+    config.extend(t3_mcp_config(thread_id));
+    config
+}
+
+async fn config_read(client: &AcpClient, cwd: &str) -> Value {
+    client
+        .request("config/read", json!({"cwd": cwd, "includeLayers": false}))
+        .await
+        .map(|result| result["config"].clone())
+        .unwrap_or(Value::Null)
+}
+
+/// The `provider-turn.start` effect for a Codex run.
+pub(crate) async fn start_turn(
+    providers: &Arc<Providers>,
+    start: RunStartContext,
+    run_id: &str,
+) -> Result<(), ProviderError> {
+    let instance_id = start.instance_id().to_owned();
+    let model = start.model().to_owned();
+    let session = open_session(providers, &instance_id, &start.cwd, &model).await?;
+    let client = session.client.clone();
+    let models = cached_models(providers, &instance_id);
+    let effort = reasoning_effort(&start, &models);
+
+    let recorded = start.provider_thread["nativeThreadRef"]["nativeId"]
+        .as_str()
+        .map(str::to_owned);
+    let (route_tx, mut route_rx) = mpsc::unbounded_channel();
+    let native_thread_id = match recorded {
+        Some(native) if lock(&session.loaded).contains(&native) => native,
+        Some(native) => {
+            let codex_config = config_read(&client, &start.cwd).await;
+            let (approval, reviewer, sandbox) = turn_permissions(&start.runtime_mode);
+            let mut params = json!({
+                "threadId": native,
+                "config": thread_config(&start.thread_id, effort.as_deref(), &codex_config),
+                "cwd": start.cwd,
+                "model": model,
+                "approvalsReviewer": reviewer,
+                "approvalPolicy": approval,
+            });
+            // A load takes a sandbox mode only; anything short of full access loads read-only.
+            params["sandbox"] = json!(if sandbox["type"] == "dangerFullAccess" {
+                "danger-full-access"
+            } else {
+                "read-only"
+            });
+            client.request("thread/resume", params).await?;
+            native
+        }
+        None => {
+            let codex_config = config_read(&client, &start.cwd).await;
+            let result = client
+                .request(
+                    "thread/start",
+                    json!({
+                        "config": thread_config(&start.thread_id, effort.as_deref(), &codex_config),
+                        "cwd": start.cwd,
+                        "model": model,
+                        "threadSource": "user",
+                    }),
+                )
+                .await?;
+            let native = str_field(&result["thread"], "id")
+                .ok_or_else(|| failed("Codex thread/start returned no thread id."))?
+                .to_owned();
+            if !start.thread_title.is_empty() {
+                let _ = client
+                    .request(
+                        "thread/name/set",
+                        json!({"name": start.thread_title, "threadId": native}),
+                    )
+                    .await;
+            }
+            native
+        }
+    };
+    lock(&session.loaded).insert(native_thread_id.clone());
+    lock(&session.routes).insert(native_thread_id.clone(), route_tx);
+
+    let attached = lock(&session.bound).insert(start.thread_id.clone());
+    let payload = lock(&session.payload).clone();
+    let mut events = session_events(&start.thread_id, "codex", &instance_id, &payload, attached);
+    let (started, begun) = begin_run(
+        &start,
+        run_id,
+        "codex",
+        &session.provider_session_id,
+        &native_thread_id,
+        |_| {},
+    );
+    events.extend(begun);
+    providers
+        .engine()
+        .write(events, Vec::new())
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+
+    let codex_config = config_read(&client, &start.cwd).await;
+    let (approval, reviewer, sandbox) = turn_permissions(&start.runtime_mode);
+    let mut settings = json!({"model": model});
+    let mut params = json!({
+        "approvalPolicy": approval,
+        "approvalsReviewer": reviewer,
+        "cwd": start.cwd,
+    });
+    if let Some(effort) = &effort {
+        params["effort"] = json!(effort);
+        settings["reasoning_effort"] = json!(effort);
+    }
+    params["input"] = json!([{"text": start.text, "type": "text"}]);
+    params["model"] = json!(model);
+    params["sandboxPolicy"] = sandbox;
+    params["summary"] = codex_config["model_reasoning_summary"]
+        .as_str()
+        .map_or_else(|| json!("auto"), |summary| json!(summary));
+    params["threadId"] = json!(native_thread_id);
+    if let Some(tier) = start.model_option("serviceTier").and_then(Value::as_str)
+        && tier != "default"
+    {
+        params["serviceTier"] = json!(tier);
+    }
+    params["collaborationMode"] = json!({"mode": start.interaction_mode, "settings": settings});
+    let response = client.request("turn/start", params).await;
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => {
+            // The run is already marked running: settle it as failed.
+            let events = finalize(providers.engine(), &started, "failed", Vec::new()).await;
+            let _ = providers.engine().write(events, Vec::new()).await;
+            return Err(error.into());
+        }
+    };
+    let native_turn_id = str_field(&response["turn"], "id")
+        .ok_or_else(|| failed("Codex turn/start returned no turn id."))?
+        .to_owned();
+    let provider_turn_id = codex_adapter::provider_turn_id(&native_turn_id);
+    let ctx = CodexContext {
+        thread_id: start.thread_id.clone(),
+        run_id: run_id.to_owned(),
+        root_node_id: started.root_node_id.clone(),
+        provider_thread_id: started.provider_thread_id.clone(),
+        provider_turn_id: provider_turn_id.clone(),
+        provider_session_id: session.provider_session_id.clone(),
+        instance_id,
+        attempt_id: str_field(&started.attempt, "id")
+            .unwrap_or_default()
+            .to_owned(),
+        native_turn_id: native_turn_id.clone(),
+        provider_turn_ordinal: start.provider_turn_ordinal,
+        model,
+    };
+    let (interrupt_tx, interrupt_rx) = mpsc::unbounded_channel();
+    let active = Arc::new(ActiveTurn {
+        interrupt: interrupt_tx,
+        pending: Mutex::new(HashMap::new()),
+    });
+    lock(&session.turns).insert(provider_turn_id, active.clone());
+    // Messages for the thread that arrived before the turn id was known stay queued in order.
+    let (turn_tx, turn_rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(message) = route_rx.recv().await {
+            if turn_tx.send(message).is_err() {
+                break;
+            }
+        }
+    });
+    tokio::spawn(run_turn(
+        providers.clone(),
+        session,
+        active,
+        turn_rx,
+        interrupt_rx,
+        CodexTurn::new(ctx),
+        started,
+        native_thread_id,
+    ));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_turn(
+    providers: Arc<Providers>,
+    session: Arc<CodexSession>,
+    active: Arc<ActiveTurn>,
+    mut inbound: mpsc::UnboundedReceiver<Inbound>,
+    mut interrupts: mpsc::UnboundedReceiver<()>,
+    mut turn: CodexTurn,
+    started: super::Started,
+    native_thread_id: String,
+) {
+    let engine = providers.engine().clone();
+    let writer = Writer::new(engine.clone());
+    writer.emit(vec![turn.started_event()]);
+    let client = session.client.clone();
+    let mut flush_at: Option<tokio::time::Instant> = None;
+    let mut interrupting = false;
+    let (status, completed_at) = loop {
+        let flush = async {
+            match flush_at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            message = inbound.recv() => match message {
+                Some(Inbound::Notification { method, params }) => {
+                    if method == "turn/completed"
+                        && params["turn"]["id"].as_str() == Some(turn.ctx.native_turn_id.as_str())
+                    {
+                        let native = params["turn"]["status"].as_str().unwrap_or("failed");
+                        let status = match native {
+                            "completed" if interrupting => "interrupted",
+                            "completed" => "completed",
+                            "interrupted" => "interrupted",
+                            _ => "failed",
+                        };
+                        break (status, codex_adapter::codex_timestamp(params["turn"]["completedAt"].as_i64()));
+                    }
+                    writer.emit(turn.on_notification(&method, &params));
+                }
+                Some(Inbound::Request { id, method, params }) => {
+                    let ours = params["turnId"].as_str() == Some(turn.ctx.native_turn_id.as_str());
+                    match ours.then(|| turn.on_request(id.clone(), &method, &params)).flatten() {
+                        Some((pending, events)) => {
+                            let request_id = str_field(&pending.request, "id").unwrap_or_default().to_owned();
+                            lock(&active.pending).insert(request_id, pending);
+                            writer.emit(events);
+                        }
+                        None => {
+                            let _ = client.respond_error(id, -32601, "T3 Code does not handle this request.").await;
+                        }
+                    }
+                }
+                Some(Inbound::Exited) | None => break ("failed", now_iso()),
+                Some(Inbound::Response { .. }) => {}
+            },
+            Some(()) = interrupts.recv() => {
+                interrupting = true;
+                turn.interrupted = true;
+                let _ = client
+                    .request("turn/interrupt", json!({"threadId": native_thread_id, "turnId": turn.ctx.native_turn_id}))
+                    .await;
+                let pending: Vec<Pending> = lock(&active.pending).drain().map(|(_, p)| p).collect();
+                for request in pending {
+                    let _ = client.respond(request.transport_id.clone(), codex_adapter::cancelled_result(&request)).await;
+                    writer.emit(turn.cancel_events(&request));
+                }
+            }
+            () = flush => {
+                flush_at = None;
+                writer.emit(turn.flush_text());
+            }
+        }
+        if flush_at.is_none() && turn.has_dirty_text() {
+            flush_at = Some(
+                tokio::time::Instant::now()
+                    + Duration::from_millis(codex_adapter::TEXT_FLUSH_INTERVAL_MS),
+            );
+        }
+    };
+    lock(&session.turns).remove(&turn.ctx.provider_turn_id);
+    let pending: Vec<Pending> = lock(&active.pending).drain().map(|(_, p)| p).collect();
+    let mut events = Vec::new();
+    for request in pending {
+        events.extend(turn.cancel_events(&request));
+    }
+    events.extend(turn.finish(status, &completed_at));
+    let terminal = std::mem::take(&mut events);
+    let settled = finalize(&engine, &started, status, terminal).await;
+    writer.finish(settled, checkpoint_effects(&started)).await;
+    // A turn that ended with the app-server gone leaves no route behind.
+    if status == "failed" && lock(&session.routes).get(&native_thread_id).is_none() {
+        lock(&session.loaded).remove(&native_thread_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_modes_map_to_codex_permissions() {
+        let (approval, reviewer, sandbox) = turn_permissions("approval-required");
+        assert_eq!(approval, "untrusted");
+        assert_eq!(reviewer, "user");
+        assert_eq!(sandbox, json!({"type": "readOnly"}));
+        let (approval, _, sandbox) = turn_permissions("full-access");
+        assert_eq!(approval["granular"]["mcp_elicitations"], true);
+        assert_eq!(sandbox["type"], "dangerFullAccess");
+    }
+
+    #[test]
+    fn thread_config_marks_user_stdio_servers() {
+        let config = thread_config(
+            "t1",
+            Some("medium"),
+            &json!({"mcp_servers": {"local": {"command": "x"}, "remote": {"url": "http://x"}}}),
+        );
+        assert_eq!(config["mcp_servers.local.env.T3CODE_THREAD_ID"], "t1");
+        assert!(!config.contains_key("mcp_servers.remote.env.T3CODE_THREAD_ID"));
+        assert_eq!(config["model_reasoning_effort"], "medium");
+    }
+}

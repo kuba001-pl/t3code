@@ -354,7 +354,7 @@ pub fn decide_launch(
                 "id": provider_thread_id,
                 "driver": driver,
                 "providerInstanceId": instance_id,
-                "providerSessionId": ids::provider_session(&instance_id, thread_id),
+                "providerSessionId": crate::provider::session_id_for(&driver, &instance_id, thread_id),
                 "appThreadId": thread_id,
                 "ownerNodeId": null,
                 "nativeThreadRef": null,
