@@ -21,13 +21,24 @@ pub enum Row {
     User(usize),
     Assistant(usize),
     /// "Working for {timer}" under the live run's prompt.
-    Working { started_at: Option<String> },
+    Working {
+        started_at: Option<String>,
+    },
     /// A finished run's work, folded: "Worked for 5.2s".
-    Fold { run_id: String, label: String, expanded: bool },
+    Fold {
+        run_id: String,
+        label: String,
+        expanded: bool,
+    },
     /// One work entry on its own line.
     Entry(usize),
     /// Several entries under a summary ("Ran 2 commands and read 1 file").
-    Group { key: String, entries: Vec<usize>, summary: String, expanded: bool },
+    Group {
+        key: String,
+        entries: Vec<usize>,
+        summary: String,
+        expanded: bool,
+    },
     /// A pending approval card.
     Approval(usize),
     /// "Run interrupted Stopped by user".
@@ -55,28 +66,30 @@ fn is_workspace_preparation(item: &TurnItem) -> bool {
 fn is_work(item: &TurnItem) -> bool {
     !is_workspace_preparation(item)
         && !matches!(
-        item.body,
-        TurnItemBody::UserMessage { .. } | TurnItemBody::AssistantMessage { .. }
-    ) && !matches!(
-        item.body.type_name(),
-        "checkpoint" | "run_interrupt_request" | "run_interrupt_result"
-    )
+            item.body,
+            TurnItemBody::UserMessage { .. } | TurnItemBody::AssistantMessage { .. }
+        )
+        && !matches!(
+            item.body.type_name(),
+            "checkpoint" | "run_interrupt_request" | "run_interrupt_result"
+        )
 }
 
 /// Standalone work entries never join a group (`MessagesTimeline.logic.ts:2343`).
 fn is_standalone(item: &TurnItem, detail: &ThreadDetail) -> bool {
     match &item.body {
         TurnItemBody::ApprovalRequest { request_id, .. } => detail.is_pending(request_id),
-        _ => matches!(item.body.type_name(), "todo_list" | "error" | "system_notice" | "notification"),
+        _ => matches!(
+            item.body.type_name(),
+            "todo_list" | "error" | "system_notice" | "notification"
+        ),
     }
 }
 
 fn visible_in_group(item: &TurnItem, live: bool) -> bool {
     match &item.body {
         TurnItemBody::Reasoning { text, .. } => !text.trim().is_empty(),
-        _ => {
-            live || !matches!(item.base.status, ItemStatus::Running | ItemStatus::Idle)
-        }
+        _ => live || !matches!(item.base.status, ItemStatus::Running | ItemStatus::Idle),
     }
 }
 
@@ -170,14 +183,13 @@ pub fn derive(detail: &ThreadDetail, context: &Context<'_>) -> Vec<Row> {
         folds.push((at, run_id, out.len()));
     }
     if let Some(live_run) = &live_run {
-        let has_live_activity = out.last().is_some_and(|row| {
-            !matches!(row, Row::User(_) | Row::Working { .. })
-        });
+        let has_live_activity = out
+            .last()
+            .is_some_and(|row| !matches!(row, Row::User(_) | Row::Working { .. }));
         let pending_card = detail.pending_cards().next().is_some();
-        let live_rows = detail
-            .rows
-            .iter()
-            .any(|row| row.item.base.run_id.as_deref() == Some(live_run.as_str()) && is_work(&row.item));
+        let live_rows = detail.rows.iter().any(|row| {
+            row.item.base.run_id.as_deref() == Some(live_run.as_str()) && is_work(&row.item)
+        });
         if !has_live_activity && !pending_card && !live_rows {
             out.push(Row::Thinking);
         }
@@ -200,11 +212,12 @@ fn apply_folds(
     for (start, run_id, end) in folds {
         out.extend(rows[cursor..start].iter().cloned());
         let run = detail.runs.iter().find(|run| run.id == run_id);
-        let stopped = run.is_some_and(|run| {
-            matches!(run.status, RunStatus::Interrupted | RunStatus::Cancelled)
-        });
+        let stopped = run
+            .is_some_and(|run| matches!(run.status, RunStatus::Interrupted | RunStatus::Cancelled));
         let body = &rows[start..end];
-        let terminal = body.iter().rposition(|row| matches!(row, Row::Assistant(_)));
+        let terminal = body
+            .iter()
+            .rposition(|row| matches!(row, Row::Assistant(_)));
         let foldable = !stopped
             && terminal.is_some()
             && body.iter().any(|row| !matches!(row, Row::Assistant(_)));
@@ -243,7 +256,7 @@ fn run_duration(run: &t3_client::t3_protocol::thread::Run) -> Option<f64> {
 
 fn plural(count: usize, one: &str, many: &str) -> String {
     if count == 1 {
-        format!("{one}")
+        one.to_string()
     } else {
         many.replace("{n}", &count.to_string())
     }
@@ -324,7 +337,10 @@ fn tool_name(item: &TurnItem) -> Option<&str> {
 pub fn display_path(path: &str, root: &str) -> String {
     let root = root.trim_end_matches('/');
     let folder = root.rsplit('/').next().unwrap_or(root);
-    if let Some(relative) = path.strip_prefix(root).and_then(|rest| rest.strip_prefix('/')) {
+    if let Some(relative) = path
+        .strip_prefix(root)
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
         format!("{folder}/{relative}")
     } else if !path.starts_with('/') && !folder.is_empty() {
         format!("{folder}/{path}")
@@ -340,7 +356,11 @@ fn program(command: &str) -> Option<&str> {
 }
 
 /// Icon, label and muted detail for one work entry (`workEntryDisplayLabel`).
-pub fn entry_label(item: &TurnItem, live: bool, root: &str) -> (&'static str, String, Option<String>) {
+pub fn entry_label(
+    item: &TurnItem,
+    live: bool,
+    root: &str,
+) -> (&'static str, String, Option<String>) {
     let running = matches!(
         item.base.status,
         ItemStatus::Running | ItemStatus::Pending | ItemStatus::Waiting
@@ -372,9 +392,15 @@ pub fn entry_label(item: &TurnItem, live: bool, root: &str) -> (&'static str, St
             };
             ("terminal", label, None)
         }
-        TurnItemBody::ApprovalRequest { .. } => ("message-circle", "Approval requested".into(), None),
+        TurnItemBody::ApprovalRequest { .. } => {
+            ("message-circle", "Approval requested".into(), None)
+        }
         TurnItemBody::UserInputRequest { .. } => {
-            let label = if running { "Input requested" } else { "Answered questions" };
+            let label = if running {
+                "Input requested"
+            } else {
+                "Answered questions"
+            };
             ("message-circle-question-mark", label.into(), None)
         }
         TurnItemBody::Other(fields) => match str_field(fields, "type").unwrap_or("") {
@@ -392,11 +418,17 @@ pub fn entry_label(item: &TurnItem, live: bool, root: &str) -> (&'static str, St
                     .and_then(|input| input.get("path").or_else(|| input.get("file_path")))
                     .and_then(Value::as_str);
                 match (name, path) {
-                    ("Read", Some(path)) => ("eye", format!("Read {}", display_path(path, root)), None),
+                    ("Read", Some(path)) => {
+                        ("eye", format!("Read {}", display_path(path, root)), None)
+                    }
                     _ => (
                         "wrench",
                         item.base.title.clone().unwrap_or_else(|| {
-                            if name.is_empty() { "Tool call".into() } else { name.to_owned() }
+                            if name.is_empty() {
+                                "Tool call".into()
+                            } else {
+                                name.to_owned()
+                            }
                         }),
                         None,
                     ),
@@ -409,7 +441,10 @@ pub fn entry_label(item: &TurnItem, live: bool, root: &str) -> (&'static str, St
                 };
                 let total = steps.map_or(0, Vec::len);
                 let done = steps.map_or(0, |steps| {
-                    steps.iter().filter(|step| status(step, "completed")).count()
+                    steps
+                        .iter()
+                        .filter(|step| status(step, "completed"))
+                        .count()
                 });
                 let current = steps.and_then(|steps| {
                     steps
@@ -447,23 +482,29 @@ fn signature(row: &Row, detail: &ThreadDetail) -> (Row, String) {
     let version = |ix: usize| {
         let item = &detail.rows[ix].item;
         let pending = item_request_id(item).is_some_and(|id| detail.is_pending(id));
-        format!("{}:{}:{:?}:{pending}", item.base.id, item.base.updated_at, item.base.status)
+        format!(
+            "{}:{}:{:?}:{pending}",
+            item.base.id, item.base.updated_at, item.base.status
+        )
     };
     let stamp = match row {
-        Row::User(ix) | Row::Assistant(ix) | Row::Entry(ix) | Row::Approval(ix) | Row::Interrupted(ix) => {
-            version(*ix)
-        }
-        Row::Group { entries, .. } => entries.iter().map(|ix| version(*ix)).collect::<Vec<_>>().join(","),
+        Row::User(ix)
+        | Row::Assistant(ix)
+        | Row::Entry(ix)
+        | Row::Approval(ix)
+        | Row::Interrupted(ix) => version(*ix),
+        Row::Group { entries, .. } => entries
+            .iter()
+            .map(|ix| version(*ix))
+            .collect::<Vec<_>>()
+            .join(","),
         _ => String::new(),
     };
     (row.clone(), stamp)
 }
 
 /// The smallest splice that turns `old` into `new` (rows compared with their item versions).
-pub fn diff(
-    old: &[(Row, String)],
-    new: &[(Row, String)],
-) -> Option<(Range<usize>, usize)> {
+pub fn diff(old: &[(Row, String)], new: &[(Row, String)]) -> Option<(Range<usize>, usize)> {
     let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
     if prefix == old.len() && prefix == new.len() {
         return None;
@@ -487,8 +528,14 @@ mod tests {
 
     #[test]
     fn paths_are_shown_from_the_workspace_folder() {
-        assert_eq!(display_path("/tmp/m5-scratch/package.json", "/tmp/m5-scratch"), "m5-scratch/package.json");
-        assert_eq!(display_path("src/a.ts", "/tmp/m5-scratch/"), "m5-scratch/src/a.ts");
+        assert_eq!(
+            display_path("/tmp/m5-scratch/package.json", "/tmp/m5-scratch"),
+            "m5-scratch/package.json"
+        );
+        assert_eq!(
+            display_path("src/a.ts", "/tmp/m5-scratch/"),
+            "m5-scratch/src/a.ts"
+        );
         assert_eq!(display_path("/etc/hosts", "/tmp/m5-scratch"), "/etc/hosts");
     }
 
@@ -500,7 +547,7 @@ mod tests {
         new[1].1 = "changed".into();
         assert_eq!(diff(&old, &new), Some((1..2, 1)));
         new.push(row(3));
-        assert_eq!(diff(&old, &new), Some((1..3, 2)));
+        assert_eq!(diff(&old, &new), Some((1..3, 3)));
         assert_eq!(diff(&old, &old), None);
     }
 }

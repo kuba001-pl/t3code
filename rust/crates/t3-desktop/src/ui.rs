@@ -1,7 +1,8 @@
 //! Small shared pieces: icons, buttons and status presentation.
 
 use gpui_kit::{
-    App, ElementId, Hsla, InteractiveElement, ParentElement, Pixels, SharedString, Styled, Svg, div, px, svg,
+    App, ElementId, Hsla, InteractiveElement, ParentElement, Pixels, SharedString, Styled, Svg,
+    div, px, svg,
 };
 use t3_client::store::ThreadIndicator;
 
@@ -86,7 +87,6 @@ pub fn indicator_style(
         ThreadIndicator::Idle => return None,
     })
 }
-
 
 /// The provider mark the web app draws for a thread's agent (`ProviderInstanceIcon.tsx`).
 pub fn provider_icon(

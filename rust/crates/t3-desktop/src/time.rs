@@ -31,7 +31,11 @@ pub fn parse_iso_ms(text: &str) -> Option<i64> {
         .get(19..)
         .and_then(|rest| rest.strip_prefix('.'))
         .map(|rest| {
-            let digits: String = rest.chars().take_while(char::is_ascii_digit).take(3).collect();
+            let digits: String = rest
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .take(3)
+                .collect();
             format!("{digits:0<3}").parse::<i64>().unwrap_or(0)
         })
         .unwrap_or(0);

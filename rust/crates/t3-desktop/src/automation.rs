@@ -13,7 +13,12 @@ use t3_client::t3_protocol::thread::TurnItemBody;
 
 use crate::workspace::Workspace;
 
-pub fn start(path: String, window: AnyWindowHandle, workspace: WeakEntity<Workspace>, cx: &mut App) {
+pub fn start(
+    path: String,
+    window: AnyWindowHandle,
+    workspace: WeakEntity<Workspace>,
+    cx: &mut App,
+) {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     std::thread::Builder::new()
         .name("t3-automation".into())
@@ -107,7 +112,7 @@ fn run(
         "type" => composer.update(cx, |composer, cx| composer.set_text(rest, window, cx)),
         "focus" => composer.update(cx, |composer, cx| composer.focus(window, cx)),
         "send" => composer.update(cx, |composer, cx| composer.submit(window, cx)),
-        "interrupt" => composer.update(cx, |composer, cx| composer.interrupt(cx)),
+        "interrupt" => composer.update(cx, super::composer::Composer::interrupt),
         "approve" | "decline" => {
             let request = pending_card(&session, cx, false).ok_or("no pending approval")?;
             let decision = if command == "approve" {
@@ -115,7 +120,9 @@ fn run(
             } else {
                 ApprovalDecision::Decline
             };
-            session.update(cx, |session, cx| session.respond_approval(request, decision, cx));
+            session.update(cx, |session, cx| {
+                session.respond_approval(request, decision, cx);
+            });
         }
         "choose" => {
             let index: usize = rest.parse().map_err(|_| "choose <option number>")?;
@@ -193,7 +200,9 @@ fn set_input(
     window: &mut Window,
     cx: &mut gpui_kit::Context<Workspace>,
 ) {
-    input.update(cx, |input, cx| input.set_value(value.to_owned(), window, cx));
+    input.update(cx, |input, cx| {
+        input.set_value(value.to_owned(), window, cx);
+    });
 }
 
 /// The oldest pending approval (or question) request id on the open thread.

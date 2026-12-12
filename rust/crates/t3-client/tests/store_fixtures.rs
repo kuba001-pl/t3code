@@ -29,7 +29,9 @@ fn stream_items(fixture: &str, method: &str) -> Vec<Value> {
                 methods_by_id.insert(frame["id"].clone(), frame["tag"].clone());
             }
             (Some("received"), Some("Chunk"))
-                if methods_by_id.get(&frame["requestId"]).and_then(Value::as_str)
+                if methods_by_id
+                    .get(&frame["requestId"])
+                    .and_then(Value::as_str)
                     == Some(method) =>
             {
                 items.extend(frame["values"].as_array().unwrap().iter().cloned());
@@ -58,7 +60,10 @@ fn replay_thread(fixture: &str) -> ThreadDetail {
         let before = detail.rows.len();
         let change = detail.apply(item).expect("in sync");
         if let RowsChange::Splice { old, new_len } = change.rows {
-            assert!(old.end <= before, "{fixture}: splice {old:?} past {before} rows");
+            assert!(
+                old.end <= before,
+                "{fixture}: splice {old:?} past {before} rows"
+            );
             assert_eq!(before - old.len() + new_len, detail.rows.len(), "{fixture}");
         }
         assert_positions(&detail.rows);
@@ -102,7 +107,10 @@ fn shell_deltas_track_a_running_thread() {
         let stale = item.sequence().is_some_and(|s| s <= shell.cursor)
             && !matches!(item, ShellStreamItem::Snapshot { .. });
         let changed = shell.apply(item);
-        assert!(!(stale && changed), "a delta at or below the cursor is dropped");
+        assert!(
+            !(stale && changed),
+            "a delta at or below the cursor is dropped"
+        );
         for thread in shell.threads.values() {
             let indicator = ThreadIndicator::of(thread);
             let seen = indicators.entry(thread.id.clone()).or_default();
@@ -113,7 +121,11 @@ fn shell_deltas_track_a_running_thread() {
     }
     let project = &shell.projects[0];
     let threads = shell.project_threads(&project.id);
-    assert_eq!(threads.len(), 2, "the approval thread and the question thread");
+    assert_eq!(
+        threads.len(),
+        2,
+        "the approval thread and the question thread"
+    );
     assert!(threads[0].updated_at >= threads[1].updated_at);
     let question_thread = threads
         .iter()

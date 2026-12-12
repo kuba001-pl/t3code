@@ -37,9 +37,8 @@ impl Workspace {
         let server_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("http://127.0.0.1:3773 (optional with a link)")
         });
-        let pairing_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Pairing link or code")
-        });
+        let pairing_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Pairing link or code"));
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         Self {
             session,
@@ -109,15 +108,10 @@ impl Workspace {
                             .child(div().font_weight(FontWeight::BOLD).child("T3"))
                             .child(div().text_color(theme.muted_foreground).child("Code")),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(
-                                "Connect to a T3 Code server. Paste the pairing link from \
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(
+                        "Connect to a T3 Code server. Paste the pairing link from \
                                  `t3 pair`, or the server URL and its code.",
-                            ),
-                    )
+                    ))
                     .child(field("Server URL", &self.server_input))
                     .child(field("Pairing link or code", &self.pairing_input))
                     .children(error.map(|error| {
@@ -144,7 +138,11 @@ impl Workspace {
             )
     }
 
-    fn failed_screen(&self, message: SharedString, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn failed_screen(
+        &self,
+        message: SharedString,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let theme = theme(cx).clone();
         div()
             .flex()
@@ -176,14 +174,14 @@ impl Workspace {
                     .child(
                         button("forget", "Pair again", ButtonKind::Outline, &theme).on_click(
                             cx.listener(|this, _, _, cx| {
-                                this.session.update(cx, |session, cx| session.sign_out(cx));
+                                this.session.update(cx, Session::sign_out);
                             }),
                         ),
                     )
                     .child(
                         button("retry", "Retry", ButtonKind::Primary, &theme).on_click(
                             cx.listener(|this, _, _, cx| {
-                                this.session.update(cx, |session, cx| session.retry(cx));
+                                this.session.update(cx, Session::retry);
                             }),
                         ),
                     ),
@@ -210,9 +208,7 @@ impl Render for Workspace {
                 cx.notify();
             }));
         match connection {
-            Connection::Pairing { error, busy } => {
-                root.child(self.pairing_screen(error, busy, cx))
-            }
+            Connection::Pairing { error, busy } => root.child(self.pairing_screen(error, busy, cx)),
             Connection::Failed(message) if self.session.read(cx).client().is_none() => {
                 root.child(self.failed_screen(message, cx))
             }
@@ -233,9 +229,12 @@ impl Render for Workspace {
                     // Cached: a streamed token repaints the timeline, not the sidebar.
                     .when(self.sidebar_open, |row| {
                         row.child(
-                            self.sidebar
-                                .clone()
-                                .cached(StyleRefinement::default().w(SIDEBAR_WIDTH).h_full().flex_none()),
+                            self.sidebar.clone().cached(
+                                StyleRefinement::default()
+                                    .w(SIDEBAR_WIDTH)
+                                    .h_full()
+                                    .flex_none(),
+                            ),
                         )
                     })
                     .child(

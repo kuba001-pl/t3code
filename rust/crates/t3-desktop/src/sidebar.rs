@@ -59,7 +59,11 @@ impl Sidebar {
             let white: gpui_kit::Hsla = gpui_kit::white();
             (white, white.opacity(0.7), white)
         } else {
-            (theme.foreground, theme.muted_foreground, theme.sidebar_foreground)
+            (
+                theme.foreground,
+                theme.muted_foreground,
+                theme.sidebar_foreground,
+            )
         };
         div()
             .relative()
@@ -159,15 +163,17 @@ impl Sidebar {
                     .flex()
                     .flex_none()
                     .child(icon_button("projects", "folder"))
-                    .child(icon_button("new-thread", "square-pen").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.session.update(cx, |session, cx| {
-                                if let Some(project) = session.current_project(cx) {
-                                    session.start_draft(project, cx);
-                                }
-                            });
-                        },
-                    ))),
+                    .child(
+                        icon_button("new-thread", "square-pen").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.session.update(cx, |session, cx| {
+                                    if let Some(project) = session.current_project(cx) {
+                                        session.start_draft(project, cx);
+                                    }
+                                });
+                            },
+                        )),
+                    ),
             )
     }
 
@@ -298,14 +304,12 @@ impl Sidebar {
                                     .truncate()
                                     .child(session.environment_label.clone().unwrap_or_default()),
                             )
-                            .child(
-                                div().opacity(0.6).child(provider_icon(
-                                    &thread.provider_instance_id,
-                                    session,
-                                    px(14.),
-                                    theme,
-                                )),
-                            ),
+                            .child(div().opacity(0.6).child(provider_icon(
+                                &thread.provider_instance_id,
+                                session,
+                                px(14.),
+                                theme,
+                            ))),
                     ),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -341,7 +345,11 @@ impl Sidebar {
             .child(div().flex_1().child(label))
             .child(div().mr(px(8.)).child(count.to_string()))
             .child(icon(
-                if open { "chevron-down" } else { "chevron-right" },
+                if open {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
                 px(12.),
                 theme.sidebar_muted_foreground,
             ))

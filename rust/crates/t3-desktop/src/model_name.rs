@@ -5,9 +5,35 @@
 const FAMILY_PREFIXES: &[&str] = &["Claude ", "GPT-", "GPT ", "Gemini ", "Muse ", "Grok "];
 
 const VARIANT_WORDS: &[&str] = &[
-    "pro", "flash", "mini", "max", "lite", "nano", "ultra", "plus", "fast", "turbo", "preview",
-    "latest", "thinking", "reasoning", "build", "code", "image", "vision", "audio", "live",
-    "custom", "tools", "exp", "experimental", "chat", "tts", "stt", "non", "transcribe",
+    "pro",
+    "flash",
+    "mini",
+    "max",
+    "lite",
+    "nano",
+    "ultra",
+    "plus",
+    "fast",
+    "turbo",
+    "preview",
+    "latest",
+    "thinking",
+    "reasoning",
+    "build",
+    "code",
+    "image",
+    "vision",
+    "audio",
+    "live",
+    "custom",
+    "tools",
+    "exp",
+    "experimental",
+    "chat",
+    "tts",
+    "stt",
+    "non",
+    "transcribe",
 ];
 
 /// The model families a driver names natively.
@@ -32,7 +58,9 @@ fn is_version(word: &str) -> bool {
         .strip_suffix(|c: char| c.is_ascii_alphabetic())
         .unwrap_or(word);
     !word.is_empty()
-        && word.split('.').all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+        && word
+            .split('.')
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
 }
 
 fn non_version_words(text: &str) -> Vec<String> {
@@ -82,7 +110,9 @@ fn strip_vendor(name: &str) -> &str {
 }
 
 fn without_family(name: &str, native: &[&str]) -> Option<String> {
-    let prefix = FAMILY_PREFIXES.iter().find(|prefix| name.starts_with(**prefix))?;
+    let prefix = FAMILY_PREFIXES
+        .iter()
+        .find(|prefix| name.starts_with(**prefix))?;
     let rest = name[prefix.len()..].trim();
     let keep = if native.contains(prefix) {
         !non_version_words(rest).is_empty()
@@ -121,9 +151,15 @@ mod tests {
     #[test]
     fn shortens_like_the_web() {
         assert_eq!(trigger_name("GPT-6-Luna", None, "codex"), "6 Luna");
-        assert_eq!(trigger_name("Claude Opus 5.5", None, "claudeAgent"), "Opus 5.5");
+        assert_eq!(
+            trigger_name("Claude Opus 5.5", None, "claudeAgent"),
+            "Opus 5.5"
+        );
         assert_eq!(trigger_name("Showcase", None, "acpRegistry"), "Showcase");
-        assert_eq!(trigger_name("Anthropic: Claude Opus 5.5", None, "openrouter"), "Opus 5.5");
+        assert_eq!(
+            trigger_name("Anthropic: Claude Opus 5.5", None, "openrouter"),
+            "Opus 5.5"
+        );
         assert_eq!(trigger_name("x", Some("Short"), "codex"), "Short");
     }
 }

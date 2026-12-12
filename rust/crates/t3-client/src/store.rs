@@ -18,9 +18,9 @@ use serde_json::Value;
 use t3_protocol::common::{RunStatus, ThreadId};
 use t3_protocol::shell::{ProjectShell, ShellLocation, ShellStreamItem, ThreadShell, ThreadStatus};
 use t3_protocol::thread::{
-    AppThread, DomainEvent, DomainEventBody, ProjectedTurnItem, RuntimeRequest,
-    RuntimeRequestStatus, Run, TextDelta, TextDeltaTarget, ThreadSnapshot, ThreadStreamItem,
-    TurnItem, TurnItemBody,
+    AppThread, DomainEvent, DomainEventBody, ProjectedTurnItem, Run, RuntimeRequest,
+    RuntimeRequestStatus, TextDelta, TextDeltaTarget, ThreadSnapshot, ThreadStreamItem, TurnItem,
+    TurnItemBody,
 };
 use t3_protocol::utf16;
 
@@ -238,8 +238,14 @@ impl RowsChange {
             (current, RowsChange::None) => current,
             (RowsChange::None, next) => next,
             (
-                RowsChange::Splice { old: a, new_len: an },
-                RowsChange::Splice { old: b, new_len: bn },
+                RowsChange::Splice {
+                    old: a,
+                    new_len: an,
+                },
+                RowsChange::Splice {
+                    old: b,
+                    new_len: bn,
+                },
             ) => {
                 let a_end_new = a.start + an;
                 let a_delta = an as isize - a.len() as isize;
@@ -448,7 +454,11 @@ impl ThreadDetail {
         if delta.done == Some(true) {
             *streaming = false;
         }
-        if let Some(updated_at) = delta.mirror_updated_at.as_ref().or(delta.updated_at.as_ref()) {
+        if let Some(updated_at) = delta
+            .mirror_updated_at
+            .as_ref()
+            .or(delta.updated_at.as_ref())
+        {
             item.base.updated_at = updated_at.clone();
         }
         Ok(ThreadChange {
@@ -458,7 +468,11 @@ impl ThreadDetail {
     }
 
     fn upsert_item(&mut self, item: TurnItem) -> RowsChange {
-        match self.items.iter().rposition(|held| held.base.id == item.base.id) {
+        match self
+            .items
+            .iter()
+            .rposition(|held| held.base.id == item.base.id)
+        {
             Some(index) => self.items[index] = item.clone(),
             None => self.items.push(item.clone()),
         }
@@ -516,7 +530,11 @@ impl ThreadDetail {
     }
 
     fn remove_row(&mut self, item_id: &str) -> RowsChange {
-        let Some(index) = self.rows.iter().position(|row| row.source_item_id == item_id) else {
+        let Some(index) = self
+            .rows
+            .iter()
+            .position(|row| row.source_item_id == item_id)
+        else {
             return RowsChange::None;
         };
         self.rows.remove(index);
@@ -531,8 +549,9 @@ impl ThreadDetail {
     fn recheck_visibility(&mut self) -> RowsChange {
         let before = self.rows.len();
         let (runs, attempts, items) = (&self.runs, &self.attempts, &self.items);
-        self.rows
-            .retain(|row| row.visibility != "local" || is_visible(&row.item, runs, attempts, items));
+        self.rows.retain(|row| {
+            row.visibility != "local" || is_visible(&row.item, runs, attempts, items)
+        });
         if self.rows.len() == before {
             RowsChange::None
         } else {
@@ -583,7 +602,9 @@ impl ThreadDetail {
     }
 
     pub fn runtime_request(&self, id: &str) -> Option<&RuntimeRequest> {
-        self.runtime_requests.iter().find(|request| request.id == id)
+        self.runtime_requests
+            .iter()
+            .find(|request| request.id == id)
     }
 
     /// Whether an approval or question item can still be answered.

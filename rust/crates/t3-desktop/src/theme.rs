@@ -1,7 +1,7 @@
 //! Design tokens, ported from the web app's `apps/web/src/index.css` (`:root` and its dark
 //! variant, plus the `[data-app-sidebar]` overrides). The single place colors and sizes live.
 
-use gpui_kit::{Global, Hsla, Pixels, Rgba, px, rgb};
+use gpui_kit::{Global, Hsla, Pixels, px, rgb};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Appearance {
@@ -70,7 +70,7 @@ fn hex(value: u32) -> Hsla {
 }
 
 fn alpha(value: u32, opacity: f32) -> Hsla {
-    let mut color: Hsla = Rgba::from(rgb(value)).into();
+    let mut color: Hsla = rgb(value).into();
     color.a = opacity;
     color
 }

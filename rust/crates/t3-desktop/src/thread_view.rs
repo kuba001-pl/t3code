@@ -10,8 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AnyView, App, Context, ElementId, Entity, FontWeight, InteractiveElement,
     IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, StyleRefinement,
-    Styled, Window,
-    div, list, px,
+    Styled, Window, div, list, px,
 };
 use serde_json::Value;
 use t3_client::store::ThreadDetail;
@@ -56,12 +55,7 @@ impl ThreadView {
         }
     }
 
-    fn header(
-        &self,
-        title: SharedString,
-        project_id: Option<&str>,
-        cx: &App,
-    ) -> AnyElement {
+    fn header(&self, title: SharedString, project_id: Option<&str>, cx: &App) -> AnyElement {
         let theme = theme(cx);
         let session = self.session.read(cx);
         let project = project_id.and_then(|id| session.shell.projects.iter().find(|p| p.id == id));
@@ -190,15 +184,12 @@ impl ThreadView {
             .text_color(theme.foreground)
             .child("What should we build")
             .children(project_title.map(|project| {
-                div()
-                    .flex()
-                    .child(div().ml(px(8.)).child("in"))
-                    .child(
-                        div()
-                            .ml(px(8.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(project),
-                    )
+                div().flex().child(div().ml(px(8.)).child("in")).child(
+                    div()
+                        .ml(px(8.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(project),
+                )
             }))
             .child("?");
         div()
@@ -210,23 +201,18 @@ impl ThreadView {
             .child(content_lane(headline))
             .child(self.composer.clone())
             .child(content_lane(
-                div()
-                    .flex()
-                    .justify_end()
-                    .pt(px(8.))
-                    .pr(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .h(px(24.))
-                            .px_2()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(icon("shield-off", px(14.), theme.muted_foreground))
-                            .child("Full access"),
-                    ),
+                div().flex().justify_end().pt(px(8.)).pr(px(8.)).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .h(px(24.))
+                        .px_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(icon("shield-off", px(14.), theme.muted_foreground))
+                        .child("Full access"),
+                ),
             ))
             .into_any_element()
     }
@@ -339,7 +325,10 @@ fn render_row(
         Row::User(item) => (user_message(&detail.rows[*item].item, &theme), px(16.)),
         Row::Assistant(item) => {
             let terminal = !matches!(model.rows.get(ix + 1), Some(Row::Assistant(_)));
-            (assistant_message(&detail.rows[*item].item, terminal, &theme), px(if terminal { 16. } else { 8. }))
+            (
+                assistant_message(&detail.rows[*item].item, terminal, &theme),
+                px(if terminal { 16. } else { 8. }),
+            )
         }
         Row::Working { started_at } => {
             let elapsed = started_at
@@ -371,10 +360,20 @@ fn render_row(
             )
         }
         Row::Thinking => (
-            work_line("brain", "Thinking".into(), None, theme.muted_foreground, &theme),
+            work_line(
+                "brain",
+                "Thinking".into(),
+                None,
+                theme.muted_foreground,
+                &theme,
+            ),
             px(8.),
         ),
-        Row::Fold { run_id, label, expanded } => {
+        Row::Fold {
+            run_id,
+            label,
+            expanded,
+        } => {
             let key = format!("fold:{run_id}");
             (
                 toggle_line(
@@ -401,7 +400,12 @@ fn render_row(
                 px(if next_is_work { 0. } else { 8. }),
             )
         }
-        Row::Group { key, entries, summary, expanded } => {
+        Row::Group {
+            key,
+            entries,
+            summary,
+            expanded,
+        } => {
             let key = key.clone();
             let mut column = div().flex().flex_col().child(toggle_line(
                 SharedString::from(key.clone()),
@@ -415,21 +419,42 @@ fn render_row(
                 for entry in entries {
                     let item = &detail.rows[*entry].item;
                     let (icon_name, label, extra) = entry_label(item, is_live(item, detail), root);
-                    inner = inner.child(work_line(icon_name, label, extra, theme.secondary_label, &theme));
+                    inner = inner.child(work_line(
+                        icon_name,
+                        label,
+                        extra,
+                        theme.secondary_label,
+                        &theme,
+                    ));
                 }
                 column = column.child(inner);
             }
-            (column.into_any_element(), px(if next_is_work { 0. } else { 8. }))
+            (
+                column.into_any_element(),
+                px(if next_is_work { 0. } else { 8. }),
+            )
         }
-        Row::Approval(item) => (approval_card(&detail.rows[*item].item, detail, session, &theme), px(16.)),
+        Row::Approval(item) => (
+            approval_card(&detail.rows[*item].item, detail, session, &theme),
+            px(16.),
+        ),
         Row::Interrupted(item) => {
             let item = &detail.rows[*item].item;
             let reason = match &item.body {
-                TurnItemBody::Other(fields) => fields.get("message").and_then(Value::as_str).map(str::to_owned),
+                TurnItemBody::Other(fields) => fields
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 _ => None,
             };
             (
-                work_line("circle-stop", "Run interrupted".into(), reason, theme.foreground.opacity(0.8), &theme),
+                work_line(
+                    "circle-stop",
+                    "Run interrupted".into(),
+                    reason,
+                    theme.foreground.opacity(0.8),
+                    &theme,
+                ),
                 px(16.),
             )
         }
@@ -528,7 +553,9 @@ fn assistant_message(item: &TurnItem, terminal: bool, theme: &Theme) -> AnyEleme
                 .inline_code_style(inline_code_style(theme)),
         )
         // The footer (copy, fork, reply, time) shows on hover; its row keeps its space.
-        .when(terminal, |message| message.child(div().mt(px(6.)).h(px(24.))))
+        .when(terminal, |message| {
+            message.child(div().mt(px(6.)).h(px(24.)))
+        })
         .into_any_element()
 }
 
@@ -594,7 +621,11 @@ fn toggle_line(
         .cursor_pointer()
         .child(label)
         .child(icon(
-            if expanded { "chevron-down" } else { "chevron-right" },
+            if expanded {
+                "chevron-down"
+            } else {
+                "chevron-right"
+            },
             px(14.),
             theme.muted_foreground,
         ))
@@ -637,7 +668,10 @@ fn approval_card(
         .and_then(Value::as_str)
         .map(str::to_owned)
         .or_else(|| item.base.title.clone());
-    let mono = matches!(request_kind.as_str(), "command" | "file-change" | "file-read");
+    let mono = matches!(
+        request_kind.as_str(),
+        "command" | "file-change" | "file-read"
+    );
     let respond = |decision: ApprovalDecision| {
         let session = session.clone();
         let id = request_id.clone();

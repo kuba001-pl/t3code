@@ -13,7 +13,9 @@ use gpui_kit::{
 };
 use serde_json::{Map, Value};
 use t3_client::t3_protocol::common::{ModelSelection, OptionValue, RuntimeMode};
-use t3_client::t3_protocol::config::{ProviderOptionDescriptor, ServerProvider, ServerProviderModel};
+use t3_client::t3_protocol::config::{
+    ProviderOptionDescriptor, ServerProvider, ServerProviderModel,
+};
 use t3_client::t3_protocol::thread::{TurnItemBody, UserInputQuestion};
 
 use crate::session::{Selection, SelectionChanged, Session};
@@ -50,28 +52,29 @@ impl Composer {
         let picker_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search models..."));
         let thread = session.read(cx).thread.clone();
-        let subscriptions = vec![
-            cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
-                match event {
-                    InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
-                    InputEvent::Change => cx.notify(),
-                    _ => {}
-                }
-            }),
-            cx.subscribe(&picker_search, |_, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
+        let subscriptions =
+            vec![
+                cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
+                    match event {
+                        InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
+                        InputEvent::Change => cx.notify(),
+                        _ => {}
+                    }
+                }),
+                cx.subscribe(&picker_search, |_, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                }),
+                cx.subscribe(&session, |this, _, _: &SelectionChanged, cx| {
+                    this.model = None;
+                    this.choices.clear();
+                    this.picker_open = false;
                     cx.notify();
-                }
-            }),
-            cx.subscribe(&session, |this, _, _: &SelectionChanged, cx| {
-                this.model = None;
-                this.choices.clear();
-                this.picker_open = false;
-                cx.notify();
-            }),
-            cx.observe(&session, |_, _, cx| cx.notify()),
-            cx.observe(&thread, |_, _, cx| cx.notify()),
-        ];
+                }),
+                cx.observe(&session, |_, _, cx| cx.notify()),
+                cx.observe(&thread, |_, _, cx| cx.notify()),
+            ];
         Self {
             session,
             input,
@@ -150,15 +153,20 @@ impl Composer {
 
     fn pending_approval(&self, cx: &App) -> bool {
         let model = self.session.read(cx).thread.read(cx);
-        model
-            .detail
-            .as_ref()
-            .is_some_and(|detail| detail.pending_cards().any(|(request, _)| !request.is_question()))
+        model.detail.as_ref().is_some_and(|detail| {
+            detail
+                .pending_cards()
+                .any(|(request, _)| !request.is_question())
+        })
     }
 
     fn is_running(&self, cx: &App) -> bool {
         let model = self.session.read(cx).thread.read(cx);
-        model.busy || model.detail.as_ref().is_some_and(|d| d.active_run().is_some())
+        model.busy
+            || model
+                .detail
+                .as_ref()
+                .is_some_and(|d| d.active_run().is_some())
     }
 
     /// Enter or the primary button: answer the pending question, or send the prompt.
@@ -193,7 +201,7 @@ impl Composer {
     }
 
     pub fn interrupt(&mut self, cx: &mut Context<Self>) {
-        self.session.update(cx, |session, cx| session.interrupt(cx));
+        self.session.update(cx, Session::interrupt);
     }
 
     /// `(provider, model)` for a selection, from the server's catalog.
@@ -263,7 +271,10 @@ impl Composer {
                 let hover = theme.muted.opacity(0.3);
                 options = options.child(
                     div()
-                        .id(SharedString::from(format!("option-{}-{index}", question.id)))
+                        .id(SharedString::from(format!(
+                            "option-{}-{index}",
+                            question.id
+                        )))
                         .flex()
                         .items_start()
                         .gap(px(10.))
@@ -357,7 +368,12 @@ impl Composer {
                     .cursor_pointer()
                     .when(selected, |item| item.bg(theme.foreground.opacity(0.1)))
                     .hover(move |style| style.bg(hover))
-                    .child(provider_icon(&provider.instance_id, session, px(20.), theme))
+                    .child(provider_icon(
+                        &provider.instance_id,
+                        session,
+                        px(20.),
+                        theme,
+                    ))
                     .when(selected, |item| {
                         item.child(
                             div()
@@ -410,7 +426,10 @@ impl Composer {
                 });
                 rows = rows.child(
                     div()
-                        .id(SharedString::from(format!("model-{}-{}", provider.instance_id, model.slug)))
+                        .id(SharedString::from(format!(
+                            "model-{}-{}",
+                            provider.instance_id, model.slug
+                        )))
                         .flex()
                         .items_center()
                         .gap_2()
@@ -424,7 +443,12 @@ impl Composer {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.select_model(selection.clone(), cx);
                         }))
-                        .child(provider_icon(&provider.instance_id, session, px(16.), theme))
+                        .child(provider_icon(
+                            &provider.instance_id,
+                            session,
+                            px(16.),
+                            theme,
+                        ))
                         .child(div().truncate().child(model.name.clone()))
                         .children(selected.then(|| icon("check", px(14.), theme.muted_foreground)))
                         .child(div().flex_1())
@@ -447,7 +471,11 @@ impl Composer {
                     .border_b_1()
                     .border_color(theme.border)
                     .child(icon("search", px(16.), theme.muted_foreground))
-                    .child(div().flex_1().child(Input::new(&self.picker_search).appearance(false))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.picker_search).appearance(false)),
+                    ),
             )
             .child(rows);
 
@@ -458,7 +486,12 @@ impl Composer {
         let model_short = current
             .as_ref()
             .and_then(|selection| Self::catalog(session, selection))
-            .map(|(_, model)| model.short_name.clone().unwrap_or_else(|| model.name.clone()))
+            .map(|(_, model)| {
+                model
+                    .short_name
+                    .clone()
+                    .unwrap_or_else(|| model.name.clone())
+            })
             .unwrap_or_default();
         let mut effort_column = div()
             .flex()
@@ -484,11 +517,16 @@ impl Composer {
                                 None => "Effort".into(),
                             }),
                     )
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(model_short)),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(model_short),
+                    ),
             );
         match effort {
             Some((_, (_, options))) => {
-                let chosen = current.as_ref().and_then(|selection| chosen_effort(selection));
+                let chosen = current.as_ref().and_then(chosen_effort);
                 let mut list = div().flex().flex_col().p_2();
                 for (id, label, is_default) in options {
                     let selected = chosen.as_deref().map_or(is_default, |chosen| chosen == id);
@@ -568,8 +606,11 @@ impl Composer {
     }
 }
 
-/// The model's effort picker: header label and `(id, label, is_default)` options.
-fn effort_descriptor(model: &ServerProviderModel) -> Option<(String, Vec<(String, String, bool)>)> {
+/// One effort option: `(id, label, is_default)`.
+type EffortOption = (String, String, bool);
+
+/// The model's effort picker: header label and options.
+fn effort_descriptor(model: &ServerProviderModel) -> Option<(String, Vec<EffortOption>)> {
     model
         .capabilities
         .as_ref()?
@@ -621,9 +662,12 @@ fn radio(selected: bool, theme: &Theme) -> AnyElement {
             theme.foreground.opacity(0.55)
         })
         .when(selected, |radio| radio.bg(theme.primary))
-        .children(
-            selected.then(|| div().size(px(6.)).rounded_full().bg(theme.primary_foreground)),
-        )
+        .children(selected.then(|| {
+            div()
+                .size(px(6.))
+                .rounded_full()
+                .bg(theme.primary_foreground)
+        }))
         .into_any_element()
 }
 
@@ -646,7 +690,11 @@ fn kbd(text: &str, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-fn ghost_icon_button(id: &'static str, name: &'static str, theme: &Theme) -> gpui_kit::Stateful<gpui_kit::Div> {
+fn ghost_icon_button(
+    id: &'static str,
+    name: &'static str,
+    theme: &Theme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
     let hover = theme.accent;
     div()
         .id(id)
@@ -672,8 +720,9 @@ impl Render for Composer {
         };
         if placeholder != self.placeholder {
             self.placeholder = placeholder;
-            self.input
-                .update(cx, |input, cx| input.set_placeholder(placeholder, window, cx));
+            self.input.update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx);
+            });
         }
         let session = self.session.read(cx);
         if session.selection == Selection::None {
@@ -693,7 +742,6 @@ impl Render for Composer {
                 .detail
                 .as_ref()
                 .is_some_and(|detail| detail.thread.runtime_mode == RuntimeMode::ApprovalRequired);
-
 
         let primary: AnyElement = if let Some((_, questions)) = &question {
             let ready = questions
@@ -779,71 +827,73 @@ impl Render for Composer {
                 (name, effort)
             }
             None => (
-                selection.as_ref().map_or_else(|| "No model".into(), |s| s.model.clone()),
+                selection
+                    .as_ref()
+                    .map_or_else(|| "No model".into(), |s| s.model.clone()),
                 None,
             ),
         };
-        let picker_trigger = div()
-            .id("model-trigger")
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .h(px(28.))
-            .px_2()
-            .rounded(RADIUS)
-            .text_sm()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.foreground.opacity(0.8))
-            .cursor_pointer()
-            .when(self.picker_open, |trigger| trigger.bg(hover))
-            .hover(move |style| style.bg(hover))
-            .on_click(cx.listener(|this, _, _, cx| {
-                let open = !this.picker_open;
-                this.set_picker_open(open, cx);
-            }))
-            .children(selection.as_ref().map(|selection| {
-                provider_icon(&selection.instance_id, session, px(16.), &theme)
-            }))
-            .child(div().max_w(px(224.)).truncate().child(model_name))
-            .children(effort_label.map(|effort| {
-                div()
-                    .font_weight(FontWeight::NORMAL)
-                    .text_color(theme.muted_foreground)
-                    .child(effort)
-            }));
+        let picker_trigger =
+            div()
+                .id("model-trigger")
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(28.))
+                .px_2()
+                .rounded(RADIUS)
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.foreground.opacity(0.8))
+                .cursor_pointer()
+                .when(self.picker_open, |trigger| trigger.bg(hover))
+                .hover(move |style| style.bg(hover))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let open = !this.picker_open;
+                    this.set_picker_open(open, cx);
+                }))
+                .children(selection.as_ref().map(|selection| {
+                    provider_icon(&selection.instance_id, session, px(16.), &theme)
+                }))
+                .child(div().max_w(px(224.)).truncate().child(model_name))
+                .children(effort_label.map(|effort| {
+                    div()
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(theme.muted_foreground)
+                        .child(effort)
+                }));
 
-        let card = div()
-            .flex()
-            .flex_col()
-            .rounded(RADIUS_2XL)
-            .border_1()
-            .border_color(if theme.is_dark() {
-                theme.foreground.opacity(0.05)
-            } else {
-                theme.foreground.opacity(0.08)
-            })
-            .bg(theme.card)
-            .when(theme.shadow, |card| card.shadow_sm())
-            .child(
-                div().px_4().pt_4().pb_2().text_sm().child(
-                    Textarea::new(&self.input)
-                        .appearance(false)
-                        .bordered(false),
-                ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .px_2()
-                    .pb_2()
-                    .child(ghost_icon_button("attach", "paperclip", &theme))
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .relative()
-                            .child(picker_trigger)
-                            .children(self.picker_open.then(|| {
+        let card =
+            div()
+                .flex()
+                .flex_col()
+                .rounded(RADIUS_2XL)
+                .border_1()
+                .border_color(if theme.is_dark() {
+                    theme.foreground.opacity(0.05)
+                } else {
+                    theme.foreground.opacity(0.08)
+                })
+                .bg(theme.card)
+                .when(theme.shadow, Styled::shadow_sm)
+                .child(
+                    div()
+                        .px_4()
+                        .pt_4()
+                        .pb_2()
+                        .text_sm()
+                        .child(Textarea::new(&self.input).appearance(false).bordered(false)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .px_2()
+                        .pb_2()
+                        .child(ghost_icon_button("attach", "paperclip", &theme))
+                        .child(div().flex_1())
+                        .child(div().relative().child(picker_trigger).children(
+                            self.picker_open.then(|| {
                                 deferred(
                                     div()
                                         .absolute()
@@ -852,28 +902,28 @@ impl Render for Composer {
                                         .child(self.model_picker(&theme, cx)),
                                 )
                                 .with_priority(1)
-                            })),
-                    )
-                    .when(supervised, |row| {
-                        row.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .h(px(28.))
-                                .px_2()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.foreground.opacity(0.8))
-                                .child(icon("lock", px(16.), theme.muted_foreground))
-                                .child("Supervised"),
-                        )
-                    })
-                    .child(div().w(px(4.)))
-                    .child(ghost_icon_button("voice", "mic", &theme))
-                    .child(div().w(px(8.)))
-                    .child(primary),
-            );
+                            }),
+                        ))
+                        .when(supervised, |row| {
+                            row.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .h(px(28.))
+                                    .px_2()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground.opacity(0.8))
+                                    .child(icon("lock", px(16.), theme.muted_foreground))
+                                    .child("Supervised"),
+                            )
+                        })
+                        .child(div().w(px(4.)))
+                        .child(ghost_icon_button("voice", "mic", &theme))
+                        .child(div().w(px(8.)))
+                        .child(primary),
+                );
 
         div()
             .flex()

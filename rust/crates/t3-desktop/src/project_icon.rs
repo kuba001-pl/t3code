@@ -36,7 +36,11 @@ const COLORS: &[(&str, u32, u32)] = &[
 /// `projectColor`: a 31-multiplier hash of the lowercased name over the palette.
 pub fn color_index(name: &str) -> usize {
     let seed = name.trim().to_lowercase();
-    let seed = if seed.is_empty() { "project".into() } else { seed };
+    let seed = if seed.is_empty() {
+        "project".into()
+    } else {
+        seed
+    };
     seed.chars()
         .fold(0, |index, ch| (index * 31 + ch as usize) % COLORS.len())
 }
@@ -71,13 +75,24 @@ fn palette(name: &str, theme: &Theme) -> Hsla {
 }
 
 /// The 16px (or `size`) mark drawn before a project's name.
-pub fn project_icon(project: Option<&ProjectShell>, title: &str, size: Pixels, theme: &Theme) -> AnyElement {
+pub fn project_icon(
+    project: Option<&ProjectShell>,
+    title: &str,
+    size: Pixels,
+    theme: &Theme,
+) -> AnyElement {
     let chosen = project.and_then(|project| project.extra.get("projectIcon"));
     if let Some(Value::Object(chosen)) = chosen
         && chosen.get("kind").and_then(Value::as_str) == Some("lucide")
         && let Some(name) = chosen.get("name").and_then(Value::as_str)
     {
-        let color = palette(chosen.get("color").and_then(Value::as_str).unwrap_or("gray"), theme);
+        let color = palette(
+            chosen
+                .get("color")
+                .and_then(Value::as_str)
+                .unwrap_or("gray"),
+            theme,
+        );
         return icon(name, size, color).into_any_element();
     }
     let color = palette(COLORS[color_index(title)].0, theme);

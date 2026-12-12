@@ -153,7 +153,8 @@ impl Session {
                         label: None,
                     };
                     if let Err(error) = credentials::save(&saved) {
-                        this.notice = Some(format!("Could not save the credential: {error}").into());
+                        this.notice =
+                            Some(format!("Could not save the credential: {error}").into());
                     }
                     this.connect(saved, cx);
                 }
@@ -363,7 +364,12 @@ impl Session {
                 .filter(|thread| thread.is_listed() && thread.archived_at.is_none())
                 .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
                 .map(|thread| thread.project_id.clone())
-                .or_else(|| self.shell.projects.first().map(|project| project.id.clone()));
+                .or_else(|| {
+                    self.shell
+                        .projects
+                        .first()
+                        .map(|project| project.id.clone())
+                });
             if let Some(project) = latest {
                 self.start_draft(project, cx);
             }
@@ -387,7 +393,7 @@ impl Session {
     pub fn start_draft(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
         self.selection = Selection::Draft(project_id);
         self.notice = None;
-        self.thread.update(cx, |thread, cx| thread.close(cx));
+        self.thread.update(cx, ThreadModel::close);
         cx.emit(SelectionChanged);
         cx.notify();
     }
@@ -410,7 +416,12 @@ impl Session {
                 }),
             Selection::None => None,
         }
-        .or_else(|| self.shell.projects.first().map(|project| project.id.clone()))
+        .or_else(|| {
+            self.shell
+                .projects
+                .first()
+                .map(|project| project.id.clone())
+        })
     }
 
     pub fn toggle_project(&mut self, project_id: &str, cx: &mut Context<Self>) {
@@ -510,12 +521,14 @@ impl Session {
             }),
             extra: Extra::new(),
         };
-        self.thread.update(cx, |thread, cx| thread.set_busy(true, cx));
+        self.thread
+            .update(cx, |thread, cx| thread.set_busy(true, cx));
         let request = bridge::spawn(async move { client.launch_thread(&launch).await });
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = request.await;
             let _ = this.update(cx, |this, cx| {
-                this.thread.update(cx, |thread, cx| thread.set_busy(false, cx));
+                this.thread
+                    .update(cx, |thread, cx| thread.set_busy(false, cx));
                 match result {
                     Some(Ok(launched)) => {
                         this.selection = Selection::Thread(launched.thread_id.clone());
@@ -573,7 +586,12 @@ impl Session {
         self.run_command(client, Command::RuntimeRequestRespond(respond), cx);
     }
 
-    pub fn answer(&mut self, request_id: String, answers: Map<String, Value>, cx: &mut Context<Self>) {
+    pub fn answer(
+        &mut self,
+        request_id: String,
+        answers: Map<String, Value>,
+        cx: &mut Context<Self>,
+    ) {
         let (Some(client), Some(thread_id)) = (self.client.clone(), self.open_thread_id(cx)) else {
             return;
         };
@@ -603,9 +621,9 @@ impl Session {
 
     /// Providers a turn can use: enabled, installed and with models.
     pub fn usable_providers(&self) -> impl Iterator<Item = &ServerProvider> {
-        self.providers
-            .iter()
-            .filter(|provider| provider.enabled && provider.installed && !provider.models.is_empty())
+        self.providers.iter().filter(|provider| {
+            provider.enabled && provider.installed && !provider.models.is_empty()
+        })
     }
 }
 
@@ -797,9 +815,7 @@ impl ThreadModel {
         }
         self.ticker = Some(cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(1))
-                    .await;
+                cx.background_executor().timer(Duration::from_secs(1)).await;
                 let keep = this
                     .update(cx, |this, cx| {
                         let Some(ix) = this
