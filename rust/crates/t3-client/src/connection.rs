@@ -17,7 +17,10 @@ use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use url::Url;
 
-use crate::{CallError, ConnectError, ConnectOptions, ConnectionStatus, Direction, Op, StreamMsg};
+use crate::{
+    CallError, ConnectError, ConnectOptions, ConnectionStatus, Direction, Op, ResumeCursor,
+    StreamMsg,
+};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -93,6 +96,22 @@ struct OpenStream {
     items: mpsc::UnboundedSender<StreamMsg>,
     /// Requested on some socket already, so a resubscribe is news to the consumer.
     sent: bool,
+    /// A resubscribe asks to replay from here (`afterSequence`) instead of a fresh snapshot.
+    resume: Option<ResumeCursor>,
+}
+
+impl OpenStream {
+    fn resubscribe_payload(&self) -> Value {
+        let after = self.resume.as_ref().map_or(0, ResumeCursor::get);
+        let mut payload = self.payload.clone();
+        if self.sent
+            && after > 0
+            && let Value::Object(fields) = &mut payload
+        {
+            fields.insert("afterSequence".into(), after.into());
+        }
+        payload
+    }
 }
 
 #[derive(Default)]
@@ -149,7 +168,7 @@ pub(crate) async fn run(
         state.generation += 1;
         let mut resubscribed = true;
         for (&id, stream) in &mut state.streams {
-            let request = request_message(id, &stream.method, &stream.payload);
+            let request = request_message(id, &stream.method, &stream.resubscribe_payload());
             if send(&options, &mut socket, &request).await.is_err() {
                 resubscribed = false;
                 break;
@@ -233,6 +252,7 @@ fn queue_offline(op: Op, state: &mut State) {
             method,
             payload,
             items,
+            resume,
         } => {
             state.streams.insert(
                 id,
@@ -241,6 +261,7 @@ fn queue_offline(op: Op, state: &mut State) {
                     payload,
                     items,
                     sent: false,
+                    resume,
                 },
             );
         }
@@ -348,6 +369,7 @@ async fn send_op(
             method,
             payload,
             items,
+            resume,
         } => {
             let request = request_message(id, &method, &payload);
             state.streams.insert(
@@ -357,6 +379,7 @@ async fn send_op(
                     payload,
                     items,
                     sent: true,
+                    resume,
                 },
             );
             send(options, socket, &request).await

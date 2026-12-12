@@ -171,6 +171,7 @@ enum Op {
         method: String,
         payload: Value,
         items: mpsc::UnboundedSender<StreamMsg>,
+        resume: Option<ResumeCursor>,
     },
     /// Drop a call or stream; the server is told to stop it.
     Interrupt { id: u64 },
@@ -252,6 +253,15 @@ impl Client {
         method: &str,
         payload: impl Serialize,
     ) -> Result<Subscription<T>, CallError> {
+        self.stream_resumable(method, payload, None)
+    }
+
+    fn stream_resumable<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        payload: impl Serialize,
+        resume: Option<ResumeCursor>,
+    ) -> Result<Subscription<T>, CallError> {
         let payload =
             serde_json::to_value(payload).map_err(|e| CallError::Decode(e.to_string()))?;
         let id = next_request_id();
@@ -262,6 +272,7 @@ impl Client {
                 method: method.to_owned(),
                 payload,
                 items,
+                resume,
             })
             .map_err(|_| CallError::Closed)?;
         Ok(Subscription {
@@ -310,6 +321,20 @@ impl Client {
         )
     }
 
+    /// One thread with the options the desktop app uses: streamed text as append-only deltas,
+    /// and after a socket loss a replay from `resume` instead of a fresh snapshot.
+    pub fn subscribe_thread_with(
+        &self,
+        thread_id: &str,
+        options: ThreadSubscribeOptions,
+    ) -> Result<Subscription<ThreadStreamItem>, CallError> {
+        let mut input = SubscribeThreadInput::new(thread_id);
+        if options.text_deltas {
+            input.extra.insert("acceptTextDeltas".into(), Value::Bool(true));
+        }
+        self.stream_resumable(methods::SUBSCRIBE_THREAD, input, options.resume)
+    }
+
     /// `orchestration.dispatchCommand`.
     pub async fn dispatch(&self, command: &Command) -> Result<DispatchResult, CallError> {
         self.call(methods::DISPATCH_COMMAND, command).await
@@ -321,6 +346,31 @@ impl Client {
         launch: &ThreadLaunch,
     ) -> Result<ThreadLaunchResult, CallError> {
         self.call(methods::LAUNCH_THREAD, launch).await
+    }
+}
+
+/// What [`Client::subscribe_thread_with`] opts into.
+#[derive(Debug, Clone, Default)]
+pub struct ThreadSubscribeOptions {
+    /// `acceptTextDeltas`: offsets count UTF-16 units (see `t3_protocol::utf16`).
+    pub text_deltas: bool,
+    pub resume: Option<ResumeCursor>,
+}
+
+/// The last sequence the consumer applied, shared with the socket task. A stream re-requested
+/// after socket loss asks the server to replay from it (`afterSequence`); the server answers with
+/// a snapshot when it can't. Zero means "no rows held": a fresh snapshot.
+#[derive(Debug, Clone, Default)]
+pub struct ResumeCursor(Arc<AtomicU64>);
+
+impl ResumeCursor {
+    /// Set only after the items up to `sequence` are applied, so a replay never skips one.
+    pub fn set(&self, sequence: u64) {
+        self.0.store(sequence, Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
     }
 }
 

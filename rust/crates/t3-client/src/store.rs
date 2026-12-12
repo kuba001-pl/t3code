@@ -15,12 +15,12 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use serde_json::Value;
-use t3_protocol::common::{RunStatus, ThreadId};
+use t3_protocol::common::{RunStatus, ThreadId, TurnItemId};
 use t3_protocol::shell::{ProjectShell, ShellLocation, ShellStreamItem, ThreadShell, ThreadStatus};
 use t3_protocol::thread::{
-    AppThread, DomainEvent, DomainEventBody, ProjectedTurnItem, Run, RuntimeRequest,
+    AppThread, DomainEvent, DomainEventBody, ItemStatus, ProjectedTurnItem, Run, RuntimeRequest,
     RuntimeRequestStatus, TextDelta, TextDeltaTarget, ThreadSnapshot, ThreadStreamItem, TurnItem,
-    TurnItemBody,
+    TurnItemBody, UserInputQuestion,
 };
 use t3_protocol::utf16;
 
@@ -37,9 +37,10 @@ pub struct ShellState {
 }
 
 impl ShellState {
-    /// Applies one shell item; `true` when projects or threads changed.
-    pub fn apply(&mut self, item: ShellStreamItem) -> bool {
-        match item {
+    /// Applies one shell item; `Ok(true)` when projects or threads changed. A patch this state
+    /// can't apply asks for a fresh snapshot (`shellReducer.ts` `missingPatchTarget`).
+    pub fn apply(&mut self, item: ShellStreamItem) -> Result<bool, NeedsResync> {
+        Ok(match item {
             ShellStreamItem::Synchronized { through_sequence } => {
                 if let Some(sequence) = through_sequence {
                     self.cursor = self.cursor.max(sequence);
@@ -80,15 +81,15 @@ impl ShellState {
             }
             delta => {
                 let Some(sequence) = delta.sequence() else {
-                    return false;
+                    return Ok(false);
                 };
                 if sequence <= self.cursor {
-                    return false;
+                    return Ok(false);
                 }
                 self.cursor = sequence;
-                self.apply_delta(delta)
+                self.apply_delta(delta)?
             }
-        }
+        })
     }
 
     /// The stream was re-requested on a new socket; a fresh snapshot follows.
@@ -97,8 +98,8 @@ impl ShellState {
         self.cursor = 0;
     }
 
-    fn apply_delta(&mut self, delta: ShellStreamItem) -> bool {
-        match delta {
+    fn apply_delta(&mut self, delta: ShellStreamItem) -> Result<bool, NeedsResync> {
+        Ok(match delta {
             ShellStreamItem::ProjectUpdated { project, .. } => {
                 match self.projects.iter_mut().find(|p| p.id == project.id) {
                     Some(held) => *held = *project,
@@ -127,28 +128,21 @@ impl ShellState {
                 ..
             } => {
                 if location == ShellLocation::Archive {
-                    return self.threads.remove(&thread_id).is_some();
+                    return Ok(self.threads.remove(&thread_id).is_some());
                 }
-                let Some(held) = self.threads.get_mut(&thread_id) else {
-                    return false;
-                };
+                let held = self.threads.get_mut(&thread_id).ok_or(NeedsResync)?;
                 let Ok(Value::Object(mut fields)) = serde_json::to_value(&*held) else {
-                    return false;
+                    return Err(NeedsResync);
                 };
                 fields.extend(patch);
-                match serde_json::from_value(Value::Object(fields)) {
-                    Ok(patched) => {
-                        *held = patched;
-                        true
-                    }
-                    Err(_) => false,
-                }
+                *held = serde_json::from_value(Value::Object(fields)).map_err(|_| NeedsResync)?;
+                true
             }
             ShellStreamItem::ThreadRemoved { thread_id, .. } => {
                 self.threads.remove(&thread_id).is_some()
             }
             _ => false,
-        }
+        })
     }
 
     /// A project's sidebar threads, most recently updated first.
@@ -297,7 +291,8 @@ impl ThreadChange {
     }
 }
 
-/// A text delta did not line up with the held text; resubscribe for a fresh snapshot.
+/// An update did not line up with the held state (a text delta off the held text, a patch for an
+/// unknown row); resubscribe for a fresh snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("thread detail out of sync; resubscribe")]
 pub struct NeedsResync;
@@ -315,6 +310,9 @@ pub struct ThreadDetail {
     pub rows: Vec<ProjectedTurnItem>,
     pub cursor: u64,
     pub synchronized: bool,
+    /// Item id → version (see [`Self::item_version`]).
+    versions: HashMap<TurnItemId, u64>,
+    next_version: u64,
 }
 
 impl ThreadDetail {
@@ -329,6 +327,8 @@ impl ThreadDetail {
             rows: projection.visible_turn_items,
             cursor: snapshot.snapshot_sequence,
             synchronized: false,
+            versions: HashMap::new(),
+            next_version: 0,
         }
     }
 
@@ -336,7 +336,9 @@ impl ThreadDetail {
     pub fn apply(&mut self, item: ThreadStreamItem) -> Result<ThreadChange, NeedsResync> {
         match item {
             ThreadStreamItem::Snapshot(snapshot) => {
+                let next_version = self.next_version;
                 *self = Self::from_snapshot(*snapshot);
+                self.next_version = next_version;
                 Ok(ThreadChange {
                     rows: RowsChange::Reset,
                     meta: true,
@@ -420,67 +422,88 @@ impl ThreadDetail {
         }
     }
 
+    /// `applyOrchestrationV2ThreadTextDelta`: appends in place, so a streamed token copies no
+    /// text. Messages and plans aren't held here; only their mirroring turn item is.
     fn apply_text_delta(&mut self, delta: &TextDelta) -> Result<ThreadChange, NeedsResync> {
-        let item_id = match delta.target {
-            TextDeltaTarget::TurnItem => Some(delta.id.as_str()),
-            TextDeltaTarget::Message | TextDeltaTarget::Plan => delta.mirror_item_id.as_deref(),
+        let (item_id, expected, updated_at, done) = match delta.target {
+            TextDeltaTarget::TurnItem => (
+                delta.id.as_str(),
+                Expected::Any,
+                delta.updated_at.as_ref(),
+                delta.done == Some(true),
+            ),
+            TextDeltaTarget::Message => {
+                let Some(mirror) = delta.mirror_item_id.as_deref() else {
+                    return Ok(ThreadChange::default());
+                };
+                let updated_at = delta.mirror_updated_at.as_ref().or(delta.updated_at.as_ref());
+                let expected = Expected::AssistantMessage(&delta.id);
+                (mirror, expected, updated_at, delta.done == Some(true))
+            }
+            TextDeltaTarget::Plan => {
+                let Some(mirror) = delta.mirror_item_id.as_deref() else {
+                    return Ok(ThreadChange::default());
+                };
+                let expected = Expected::ProposedPlan(&delta.id);
+                (mirror, expected, delta.mirror_updated_at.as_ref(), false)
+            }
         };
-        let Some(item_id) = item_id else {
+        let edit = TextEdit {
+            expected,
+            offset: usize::try_from(delta.offset).map_err(|_| NeedsResync)?,
+            chunk: &delta.chunk,
+            done,
+            updated_at: updated_at.unwrap_or(&delta.occurred_at),
+        };
+        let index = self
+            .items
+            .iter()
+            .rposition(|item| item.base.id == item_id)
+            .ok_or(NeedsResync)?;
+        edit.apply(&mut self.items[index])?;
+        let item_id = self.items[index].base.id.clone();
+        self.touch(&item_id);
+        // Visibility doesn't depend on text or status, so the row (if any) takes the same edit.
+        let Some(row) = self
+            .rows
+            .iter()
+            .rposition(|row| row.source_item_id == item_id)
+        else {
             return Ok(ThreadChange::default());
         };
-        let Some(index) = self.items.iter().rposition(|item| item.base.id == item_id) else {
-            return Err(NeedsResync);
-        };
-        let mut item = self.items[index].clone();
-        let (text, streaming) = match &mut item.body {
-            TurnItemBody::AssistantMessage {
-                text, streaming, ..
-            }
-            | TurnItemBody::Reasoning {
-                text, streaming, ..
-            } => (text, streaming),
-            TurnItemBody::ProposedPlan {
-                markdown,
-                streaming,
-                ..
-            } => (markdown, streaming),
-            _ => return Err(NeedsResync),
-        };
-        if !*streaming {
-            return Err(NeedsResync);
-        }
-        let offset = usize::try_from(delta.offset).map_err(|_| NeedsResync)?;
-        utf16::apply_text_delta(text, offset, &delta.chunk).map_err(|_| NeedsResync)?;
-        if delta.done == Some(true) {
-            *streaming = false;
-        }
-        if let Some(updated_at) = delta
-            .mirror_updated_at
-            .as_ref()
-            .or(delta.updated_at.as_ref())
-        {
-            item.base.updated_at = updated_at.clone();
+        if edit.apply(&mut self.rows[row].item).is_err() {
+            self.rows[row].item = self.items[index].clone();
         }
         Ok(ThreadChange {
-            rows: self.upsert_item(item),
+            rows: RowsChange::Splice {
+                old: row..row + 1,
+                new_len: 1,
+            },
             meta: false,
         })
     }
 
     fn upsert_item(&mut self, item: TurnItem) -> RowsChange {
-        match self
+        self.touch(&item.base.id);
+        // Only a `run_interrupt_result` looks at other items, and only at interrupt requests.
+        let visible = is_visible(&item, &self.runs, &self.attempts, &self.items);
+        let held = self
             .items
             .iter()
-            .rposition(|held| held.base.id == item.base.id)
-        {
+            .rposition(|held| held.base.id == item.base.id);
+        if !visible {
+            let id = item.base.id.clone();
+            match held {
+                Some(index) => self.items[index] = item,
+                None => self.items.push(item),
+            }
+            return self.remove_row(&id);
+        }
+        match held {
             Some(index) => self.items[index] = item.clone(),
             None => self.items.push(item.clone()),
         }
-        if is_visible(&item, &self.runs, &self.attempts, &self.items) {
-            self.upsert_row(item)
-        } else {
-            self.remove_row(&item.base.id)
-        }
+        self.upsert_row(item)
     }
 
     fn upsert_row(&mut self, item: TurnItem) -> RowsChange {
@@ -593,12 +616,50 @@ impl ThreadDetail {
         change
     }
 
-    /// The newest run that has not finished: what the stop button interrupts.
-    pub fn active_run(&self) -> Option<&Run> {
+    /// The newest run doing work, waiting on the user included (`threadExecution.ts`
+    /// `ACTIVITY_RUN_STATUSES`): the live run the timeline and its timer follow, and what Stop
+    /// interrupts (`interruptThreadTurn` picks the newest run in this set). A queued follow-up
+    /// is not in it.
+    pub fn activity_run(&self) -> Option<&Run> {
+        self.newest_run(|status| {
+            matches!(
+                status,
+                RunStatus::Preparing | RunStatus::Starting | RunStatus::Running | RunStatus::Waiting
+            )
+        })
+    }
+
+    /// The newest run that can be interrupted right now (`INTERRUPTIBLE_RUN_STATUSES`, the TS
+    /// runtime's `activeRunId`): not waiting on the user, not queued.
+    pub fn interruptible_run(&self) -> Option<&Run> {
+        self.newest_run(|status| {
+            matches!(
+                status,
+                RunStatus::Preparing | RunStatus::Starting | RunStatus::Running
+            )
+        })
+    }
+
+    fn newest_run(&self, wanted: impl Fn(RunStatus) -> bool) -> Option<&Run> {
         self.runs
             .iter()
-            .filter(|run| run.status.is_active())
+            .filter(|run| wanted(run.status))
             .max_by_key(|run| run.ordinal)
+    }
+
+    /// Bumped whenever the item changes, so a view can tell which rows to redraw.
+    pub fn item_version(&self, item_id: &str) -> u64 {
+        self.versions.get(item_id).copied().unwrap_or(0)
+    }
+
+    fn touch(&mut self, item_id: &str) {
+        self.next_version += 1;
+        match self.versions.get_mut(item_id) {
+            Some(version) => *version = self.next_version,
+            None => {
+                self.versions.insert(item_id.to_owned(), self.next_version);
+            }
+        }
     }
 
     pub fn runtime_request(&self, id: &str) -> Option<&RuntimeRequest> {
@@ -631,6 +692,75 @@ impl ThreadDetail {
                     .find(|item| item_request_id(item) == Some(request.id.as_str()))
                     .map(|item| (request, item))
             })
+    }
+}
+
+/// What a text delta may extend.
+#[derive(Clone, Copy)]
+enum Expected<'a> {
+    Any,
+    AssistantMessage(&'a str),
+    ProposedPlan(&'a str),
+}
+
+/// One validated append (`applyTurnItemTextDelta`).
+struct TextEdit<'a> {
+    expected: Expected<'a>,
+    offset: usize,
+    chunk: &'a str,
+    done: bool,
+    updated_at: &'a str,
+}
+
+impl TextEdit<'_> {
+    fn apply(&self, item: &mut TurnItem) -> Result<(), NeedsResync> {
+        let (text, streaming) = match (&mut item.body, self.expected) {
+            (
+                TurnItemBody::AssistantMessage {
+                    text,
+                    streaming,
+                    message_id,
+                    ..
+                },
+                Expected::Any | Expected::AssistantMessage(_),
+            ) => {
+                if let Expected::AssistantMessage(id) = self.expected
+                    && id != message_id
+                {
+                    return Err(NeedsResync);
+                }
+                (text, streaming)
+            }
+            (TurnItemBody::Reasoning { text, streaming, .. }, Expected::Any) => (text, streaming),
+            (
+                TurnItemBody::ProposedPlan {
+                    markdown,
+                    streaming,
+                    plan_id,
+                    ..
+                },
+                Expected::Any | Expected::ProposedPlan(_),
+            ) => {
+                if let Expected::ProposedPlan(id) = self.expected
+                    && id != plan_id
+                {
+                    return Err(NeedsResync);
+                }
+                (markdown, streaming)
+            }
+            _ => return Err(NeedsResync),
+        };
+        if !*streaming || item.base.status != ItemStatus::Running {
+            return Err(NeedsResync);
+        }
+        utf16::apply_text_delta(text, self.offset, self.chunk).map_err(|_| NeedsResync)?;
+        if self.done {
+            *streaming = false;
+            item.base.status = ItemStatus::Completed;
+            item.base.completed_at = Some(self.updated_at.to_owned());
+        }
+        self.updated_at.clone_into(&mut item.base.updated_at);
+        Ok(())
     }
 }
 
@@ -697,7 +827,164 @@ fn is_visible(item: &TurnItem, runs: &[Run], attempts: &[Value], items: &[TurnIt
     // Paired stop-then-steer results show; a plain steer's result does not.
     items.iter().any(|candidate| {
         candidate.body.type_name() == "run_interrupt_request"
-            && candidate.base.status != t3_protocol::thread::ItemStatus::Cancelled
+            && candidate.base.status != ItemStatus::Cancelled
             && candidate.base.run_id.as_deref() == Some(run_id)
     })
+}
+
+/// One question's draft answer (`PendingUserInputDraftAnswer`): the options checked and the text
+/// typed for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DraftAnswer {
+    pub selected: Vec<String>,
+    pub custom: String,
+}
+
+fn question_flag(question: &UserInputQuestion, name: &str) -> Option<bool> {
+    question.extra.get(name).and_then(Value::as_bool)
+}
+
+/// `resolvePendingUserInputOptionValue`: an option value matches exactly; a label matches only
+/// options without a value.
+fn option_value(question: &UserInputQuestion, value: &str) -> Option<String> {
+    if question
+        .options
+        .iter()
+        .any(|option| option.value.as_deref() == Some(value))
+    {
+        return Some(value.to_owned());
+    }
+    let label = value.trim();
+    (!label.is_empty()
+        && question
+            .options
+            .iter()
+            .any(|option| option.value.is_none() && option.label.trim() == label))
+    .then(|| label.to_owned())
+}
+
+/// `normalizeSelectedOptionValues`: offered options only, deduplicated, in selection order.
+fn selected_values(question: &UserInputQuestion, selected: &[String]) -> Vec<String> {
+    let mut values: Vec<String> = Vec::new();
+    for value in selected.iter().filter_map(|value| option_value(question, value)) {
+        if !values.contains(&value) {
+            values.push(value);
+        }
+    }
+    values
+}
+
+/// `resolvePendingUserInputAnswer` (`client-runtime/src/state/pendingUserInput.ts`): the answer
+/// to submit for one question (a string, or an array for multi-select), or `None` while it is
+/// unanswered. Typed text wins over a checked option.
+pub fn resolve_answer(question: &UserInputQuestion, draft: Option<&DraftAnswer>) -> Option<Value> {
+    let multi = question.multi_select == Some(true);
+    let required = question_flag(question, "required");
+    let min_selections = question.extra.get("minSelections").and_then(Value::as_u64);
+    let selections_required = multi && required == Some(true) && min_selections.is_some();
+    let custom = if question_flag(question, "allowCustomAnswer") == Some(false) {
+        None
+    } else if question.extra.contains_key("initialAnswer") {
+        draft.map(|draft| draft.custom.clone())
+    } else {
+        draft
+            .map(|draft| draft.custom.trim())
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    if let Some(custom) = &custom
+        && !custom.is_empty()
+        && !selections_required
+    {
+        return Some(Value::String(custom.clone()));
+    }
+    if required == Some(false) && question.options.is_empty() {
+        return Some(Value::String(String::new()));
+    }
+    let selected = selected_values(question, draft.map_or(&[][..], |draft| &draft.selected));
+    let fallback = custom.map(Value::String);
+    if multi {
+        if selected.is_empty() {
+            // Checking nothing answers "none of these" unless a choice is required.
+            return if selections_required {
+                None
+            } else {
+                fallback.or_else(|| (required != Some(true)).then(|| Value::Array(Vec::new())))
+            };
+        }
+        return (selected.len() as u64 >= min_selections.unwrap_or(1))
+            .then(|| Value::Array(selected.into_iter().map(Value::String).collect()));
+    }
+    selected.into_iter().next().map(Value::String).or(fallback)
+}
+
+/// `buildPendingUserInputAnswers`: every answer keyed by question id, or `None` while one still
+/// needs an answer. An optional question left blank gets no entry.
+pub fn build_answers(
+    questions: &[UserInputQuestion],
+    drafts: &HashMap<String, DraftAnswer>,
+) -> Option<serde_json::Map<String, Value>> {
+    let mut answers = serde_json::Map::new();
+    for question in questions {
+        match resolve_answer(question, drafts.get(&question.id)) {
+            Some(answer) => {
+                answers.insert(question.id.clone(), answer);
+            }
+            None if question_flag(question, "required") == Some(false) => {}
+            None => return None,
+        }
+    }
+    Some(answers)
+}
+
+/// `togglePendingUserInputOptionSelection`: checks or unchecks a multi-select option, or picks a
+/// single-select one. Picking clears the typed text.
+pub fn toggle_option(question: &UserInputQuestion, draft: &mut DraftAnswer, value: &str) -> bool {
+    let Some(value) = option_value(question, value) else {
+        return false;
+    };
+    draft.custom.clear();
+    if question.multi_select == Some(true) {
+        let mut selected = selected_values(question, &draft.selected);
+        match selected.iter().position(|held| *held == value) {
+            Some(index) => {
+                selected.remove(index);
+            }
+            None => selected.push(value),
+        }
+        draft.selected = selected;
+    } else {
+        draft.selected = vec![value];
+    }
+    true
+}
+
+/// `setPendingUserInputCustomAnswer`: typing text over a choice drops the choice.
+pub fn set_custom_answer(question: &UserInputQuestion, draft: &mut DraftAnswer, text: &str) {
+    if question_flag(question, "allowCustomAnswer") == Some(false) {
+        return;
+    }
+    if question.extra.contains_key("initialAnswer") || !text.trim().is_empty() {
+        draft.selected.clear();
+    } else {
+        draft.selected = selected_values(question, &draft.selected);
+    }
+    text.clone_into(&mut draft.custom);
+}
+
+/// `isPendingUserInputOptionSelected`: typed text unchecks every option.
+pub fn is_option_selected(
+    question: &UserInputQuestion,
+    draft: Option<&DraftAnswer>,
+    value: &str,
+) -> bool {
+    let Some(draft) = draft else {
+        return false;
+    };
+    if question_flag(question, "allowCustomAnswer") != Some(false) && !draft.custom.trim().is_empty()
+    {
+        return false;
+    }
+    option_value(question, value)
+        .is_some_and(|value| selected_values(question, &draft.selected).contains(&value))
 }
