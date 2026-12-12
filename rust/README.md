@@ -1,0 +1,57 @@
+# T3 Code (Rust)
+
+The Rust port of T3 Code: a Rust server plus a native desktop client built on
+[GPUI](https://gpui.rs), replacing Electron. It lives in its own Cargo workspace
+so the standalone crates under `native/` stay independent.
+
+## Layout
+
+| Crate                | Kind      | Purpose                                              |
+| -------------------- | --------- | ---------------------------------------------------- |
+| `crates/t3-protocol` | lib       | Wire types shared by server and clients              |
+| `crates/t3-client`   | lib       | Client connection and domain state                   |
+| `crates/t3-server`   | lib + bin | The server; binary `t3`                              |
+| `crates/t3-desktop`  | bin       | GPUI desktop client; colors live in `src/theme.rs`   |
+
+## Run
+
+```sh
+cd rust
+cargo run -p t3-desktop          # native window (Wayland or X11)
+cargo run -p t3-server --bin t3  # prints the server version
+```
+
+Linux needs the usual GPUI system libraries: xkbcommon, wayland, xcb, vulkan,
+fontconfig, freetype.
+
+## Check
+
+```sh
+rust/scripts/check.sh   # fmt --check, clippy -D warnings, tests
+```
+
+## GPUI choice
+
+We depend on **`gpui-kit = "=0.13.0"`** (longbridge), which re-exports GPUI as
+`gpui_kit::*` and pins its own GPUI snapshot (`gpui-pre =0.3.16`, Zed at
+`344bcda`). It also includes `gpui-component`: text inputs, virtual lists,
+scroll areas, markdown, and a code editor. We would otherwise build all of
+those ourselves, and the T3 Code composer and timeline need them.
+
+Alternatives we considered:
+
+- **crates.io `gpui` 0.3.0** (the official standalone release from
+  `zed-industries/gpui`) works, but it has no component layer, and its types
+  are a different crate from the `gpui-pre` that gpui-kit 0.13 uses, so the two
+  cannot be mixed. gpui-kit's `main` branch is moving to the standalone release,
+  so we can switch once a gpui-kit version ships on it.
+- **git dependency on `zed-industries/zed`** pulls the whole Zed workspace and
+  gives no semver. Not worth it now that published crates exist.
+
+Keep the pin exact. gpui-kit releases weekly and makes breaking changes, so
+upgrade on purpose.
+
+## Toolchain
+
+`rust-toolchain.toml` pins **1.100.0**. That is the version GPUI itself pins,
+and older compilers fail because GPUI uses `str::trim_prefix`.

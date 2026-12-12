@@ -1,0 +1,14 @@
+[package]
+name = "t3-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "t3"
+path = "src/bin/t3.rs"
+
+[lints]
+workspace = true
