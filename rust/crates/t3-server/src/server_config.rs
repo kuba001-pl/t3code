@@ -1,0 +1,341 @@
+//! `subscribeServerConfig` / `server.getConfig`: the server config snapshot.
+//!
+//! Settings and keybindings use the client-side defaults shortcut: a `compactSnapshot` with
+//! `sparseSettings` (the non-default keys `settings.json` already stores) and
+//! `keybindingsOverridesOnly: true` with no overrides, so the client fills in its own compiled
+//! defaults. Providers come from the status caches the Node server wrote
+//! (`<home>/caches/<instanceId>.json`); instances never checked are reported as such. Nothing is
+//! probed live yet.
+
+use std::path::Path;
+
+use serde_json::{Map, Value, json};
+
+use crate::config::ServerConfig;
+use crate::time;
+
+/// Built-in drivers with a default instance (`builtInDrivers.ts`; acpRegistry has none).
+const DEFAULT_INSTANCE_DRIVERS: [&str; 9] = [
+    "codex",
+    "claudeAgent",
+    "cursor",
+    "fx",
+    "opencode",
+    "antigravity",
+    "kiro",
+    "pi",
+    "muse",
+];
+
+/// `orderProviderSnapshots`: these first, then by driver, display name and instance id.
+const PROVIDER_ORDER: [&str; 7] = [
+    "codex",
+    "claudeAgent",
+    "cursor",
+    "opencode",
+    "antigravity",
+    "fx",
+    "kiro",
+];
+
+const DEFAULT_DISABLED_DRIVERS: [&str; 7] = [
+    "cursor",
+    "fx",
+    "kiro",
+    "muse",
+    "pi",
+    "opencode",
+    "antigravity",
+];
+
+/// Keys left out of `sparseSettings` until this server materializes and redacts secrets the way
+/// `redactServerSettingsForClient` does.
+const SECRET_BEARING_SETTINGS: [&str; 5] = [
+    "cloudSpeechCredentials",
+    "secretProviders",
+    "mcpServers",
+    "usageLimitSources",
+    "observability",
+];
+
+fn display_name(driver: &str) -> &str {
+    match driver {
+        "antigravity" => "Antigravity",
+        "codex" => "Codex",
+        "claudeAgent" => "Claude",
+        "cursor" => "Grok Build",
+        "grok" => "Grok Build (legacy ACP)",
+        "fx" => "fx",
+        "kiro" => "Kiro",
+        "muse" => "Muse Code",
+        "acpRegistry" => "ACP Registry",
+        "pi" => "Pi",
+        "opencode" => "OpenCode",
+        other => other,
+    }
+}
+
+/// `settings.json`: the sparse (non-default) settings the Node server persists.
+pub fn read_settings(path: &Path) -> Map<String, Value> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn client_settings(settings: &Map<String, Value>) -> Value {
+    let mut sparse = settings.clone();
+    for key in SECRET_BEARING_SETTINGS {
+        sparse.remove(key);
+    }
+    Value::Object(sparse)
+}
+
+/// `resolveProviderInstanceEnabled` / the unconfigured-default rule.
+fn instance_enabled(instance_id: &str, instance: Option<&Value>) -> bool {
+    let Some(instance) = instance else {
+        return matches!(instance_id, "codex" | "claudeAgent");
+    };
+    let driver = instance
+        .get("driver")
+        .and_then(Value::as_str)
+        .unwrap_or(instance_id);
+    if driver == "grok" {
+        return false;
+    }
+    let explicit = instance.get("enabled").and_then(Value::as_bool);
+    let config = instance
+        .get("config")
+        .and_then(|config| config.get("enabled"))
+        .and_then(Value::as_bool);
+    if explicit == Some(false) || config == Some(false) {
+        return false;
+    }
+    explicit
+        .or(config)
+        .unwrap_or(!DEFAULT_DISABLED_DRIVERS.contains(&driver))
+}
+
+/// The provider list as stored: each instance's cached status, else its pre-check placeholder.
+pub fn read_providers(caches_dir: &Path, settings: &Map<String, Value>) -> Vec<Value> {
+    let configured = settings
+        .get("providerInstances")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut instances: Vec<(String, String)> = DEFAULT_INSTANCE_DRIVERS
+        .iter()
+        .map(|driver| ((*driver).to_owned(), (*driver).to_owned()))
+        .collect();
+    for (instance_id, instance) in &configured {
+        let driver = instance
+            .get("driver")
+            .and_then(Value::as_str)
+            .unwrap_or(instance_id)
+            .to_owned();
+        match instances.iter_mut().find(|(id, _)| id == instance_id) {
+            Some(existing) => existing.1 = driver,
+            None => instances.push((instance_id.clone(), driver)),
+        }
+    }
+    let checked_at = time::now_iso();
+    let mut providers: Vec<Value> = instances
+        .into_iter()
+        .map(|(instance_id, driver)| {
+            let instance = configured.get(&instance_id);
+            let enabled = instance_enabled(&instance_id, instance);
+            let name = instance
+                .and_then(|i| i.get("displayName"))
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| display_name(&driver))
+                .to_owned();
+            let cached = std::fs::read_to_string(caches_dir.join(format!("{instance_id}.json")))
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .filter(|cached| {
+                    cached.get("instanceId").and_then(Value::as_str) == Some(instance_id.as_str())
+                        && cached.get("driver").and_then(Value::as_str) == Some(driver.as_str())
+                        && cached.get("enabled").and_then(Value::as_bool) == Some(enabled)
+                        && enabled
+                });
+            match cached {
+                Some(mut provider) => {
+                    if let Some(object) = provider.as_object_mut() {
+                        for key in ["updateState", "workspaceSnapshots", "workspaceRescannedAt"] {
+                            object.remove(key);
+                        }
+                    }
+                    provider
+                }
+                None => placeholder(&instance_id, &driver, &name, enabled, &checked_at),
+            }
+        })
+        .collect();
+    providers.sort_by(|left, right| {
+        let key = |p: &Value| {
+            let driver = p
+                .get("driver")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let rank = PROVIDER_ORDER
+                .iter()
+                .position(|d| *d == driver)
+                .unwrap_or(PROVIDER_ORDER.len());
+            let name = p
+                .get("displayName")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let id = p
+                .get("instanceId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            (rank, driver, name, id)
+        };
+        key(left).cmp(&key(right))
+    });
+    providers
+}
+
+/// `buildServerProvider` before the first status check.
+fn placeholder(
+    instance_id: &str,
+    driver: &str,
+    name: &str,
+    enabled: bool,
+    checked_at: &str,
+) -> Value {
+    let message = if enabled {
+        format!("{name} provider status has not been checked in this session yet.")
+    } else {
+        format!("{name} is disabled in T3 Code settings.")
+    };
+    json!({
+        "instanceId": instance_id,
+        "driver": driver,
+        "displayName": name,
+        "enabled": enabled,
+        "installed": false,
+        "version": null,
+        "status": if enabled { "warning" } else { "disabled" },
+        "auth": {"status": "unknown"},
+        "setup": {"canAuthenticate": false, "canInstall": false},
+        "checkedAt": checked_at,
+        "message": message,
+        "models": [],
+        "slashCommands": [],
+        "skills": [],
+    })
+}
+
+pub struct ConfigInputs<'a> {
+    pub config: &'a ServerConfig,
+    pub descriptor: &'a Value,
+    pub auth_descriptor: &'a Value,
+}
+
+/// Feature advertisements this server honours (`ServerConfig` optKey booleans).
+fn feature_flags(object: &mut Map<String, Value>) {
+    // Cold thread opens go socket-only: `subscribeThread` answers with a full snapshot.
+    object.insert("threadSnapshotPagination".into(), json!(true));
+}
+
+/// The config snapshot. `compact` selects the defaults shortcut (`compactSnapshot`), which every
+/// client that sends `sparseSettings`/`keybindingsOverridesOnly` can decode.
+pub fn build_config(inputs: &ConfigInputs<'_>, compact: bool) -> Value {
+    let config = inputs.config;
+    let settings = read_settings(&config.settings_path());
+    let providers = read_providers(&config.caches_dir(), &settings);
+    let mut object = Map::new();
+    object.insert("environment".into(), inputs.descriptor.clone());
+    object.insert("auth".into(), inputs.auth_descriptor.clone());
+    object.insert("cwd".into(), json!(config.cwd.display().to_string()));
+    if let Some(host) = crate::environment::hostname() {
+        object.insert("hostname".into(), json!(host));
+    }
+    object.insert(
+        "keybindingsConfigPath".into(),
+        json!(config.keybindings_path().display().to_string()),
+    );
+    object.insert("keybindings".into(), json!([]));
+    if compact {
+        object.insert("keybindingsOverridesOnly".into(), json!(true));
+    }
+    object.insert("issues".into(), json!([]));
+    object.insert("providers".into(), Value::from(providers));
+    object.insert("availableEditors".into(), json!([]));
+    object.insert(
+        "observability".into(),
+        json!({
+            "logsDirectoryPath": config.logs_dir().display().to_string(),
+            "localTracingEnabled": false,
+            "otlpTracesEnabled": false,
+            "otlpMetricsEnabled": false,
+            "otlpLogsEnabled": false,
+        }),
+    );
+    let settings = client_settings(&settings);
+    if compact {
+        object.insert("sparseSettings".into(), settings);
+    } else {
+        object.insert("settings".into(), settings);
+    }
+    feature_flags(&mut object);
+    object.insert("featureFlags".into(), json!({}));
+    object.insert(
+        "newProjectsRoot".into(),
+        json!(config.base_dir.join("projects").display().to_string()),
+    );
+    object.insert("serverTime".into(), json!(time::now_iso()));
+    Value::Object(object)
+}
+
+/// The first `subscribeServerConfig` event for a subscriber's flags.
+pub fn first_event(inputs: &ConfigInputs<'_>, flags: &Value) -> Value {
+    let compact = flags.get("sparseSettings") == Some(&json!(true))
+        || flags.get("keybindingsOverridesOnly") == Some(&json!(true));
+    let config = build_config(inputs, compact);
+    json!({
+        "version": 1,
+        "type": if compact { "compactSnapshot" } else { "snapshot" },
+        "config": config,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unconfigured_instances_follow_driver_defaults() {
+        let providers = read_providers(Path::new("/nonexistent"), &Map::new());
+        let ids: Vec<&str> = providers
+            .iter()
+            .map(|p| p["instanceId"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "codex",
+                "claudeAgent",
+                "cursor",
+                "opencode",
+                "antigravity",
+                "fx",
+                "kiro",
+                "muse",
+                "pi"
+            ]
+        );
+        assert_eq!(providers[0]["status"], "warning");
+        assert_eq!(providers[0]["installed"], false);
+        assert_eq!(providers[2]["status"], "disabled");
+        assert_eq!(
+            providers[2]["message"],
+            "Grok Build is disabled in T3 Code settings."
+        );
+    }
+}

@@ -1,4 +1,82 @@
-//! T3 Code server. Placeholder.
+//! T3 Code server (Rust port of `apps/server`). It shares the T3 home with the Node server
+//! (same `statev2.sqlite`, secrets, ownership lock) and speaks the same HTTP + Effect RPC
+//! WebSocket protocol, so existing web, desktop and mobile clients connect unchanged.
+//!
+//! Current slices: transport, auth/pairing, server config, and the read-only orchestration
+//! shell and thread streams. Mutations, providers and live events come later.
+
+pub mod auth;
+pub mod config;
+pub mod environment;
+pub mod http;
+pub mod orchestration;
+pub mod ownership;
+pub mod pair;
+pub mod persistence;
+pub mod rpc;
+pub mod secrets;
+pub mod server;
+pub mod server_config;
+pub mod time;
+pub mod ws;
+
+use std::sync::Arc;
+
+use serde_json::Value;
+
+use crate::auth::Auth;
+use crate::config::ServerConfig;
+use crate::persistence::Db;
 
 /// Version of this server build.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// `serverVersion` as reported to clients; distinct from the Node server's versions so client
+/// caches keyed on it never mix data from the two.
+pub fn server_version() -> String {
+    format!("{VERSION}-rust")
+}
+
+/// Everything a request handler needs.
+pub struct AppState {
+    pub config: ServerConfig,
+    pub port: u16,
+    pub db: Arc<Db>,
+    pub auth: Auth,
+    pub environment_id: String,
+    pub descriptor: Value,
+}
+
+pub type SharedState = Arc<AppState>;
+
+impl AppState {
+    pub fn config_inputs(&self) -> server_config::ConfigInputs<'_> {
+        server_config::ConfigInputs {
+            config: &self.config,
+            descriptor: &self.descriptor,
+            auth_descriptor: &self.auth.descriptor,
+        }
+    }
+
+    /// Runs a read on a pooled connection off the async runtime.
+    pub async fn read<T: Send + 'static>(
+        self: &Arc<Self>,
+        read: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> rusqlite::Result<T> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || db.read(read))
+            .await
+            .expect("database task panicked")
+    }
+
+    /// Runs a write transaction on the writer connection off the async runtime.
+    pub async fn write<T: Send + 'static>(
+        self: &Arc<Self>,
+        write: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> rusqlite::Result<T> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || db.write(write))
+            .await
+            .expect("database task panicked")
+    }
+}

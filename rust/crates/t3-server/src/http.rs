@@ -1,0 +1,598 @@
+//! HTTP routes (`packages/contracts/src/environmentHttp.ts`): discovery, auth/pairing, the shell
+//! snapshot, the `/ws` upgrade, and CORS as `apps/server/src/http.ts` applies it.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use serde_json::{Value, json};
+
+use crate::auth::{
+    self, ConsumeFailure, CredentialFailure, Session, SessionMethod, client_metadata, trace_id,
+};
+use crate::orchestration::shell;
+use crate::{SharedState, time};
+
+pub fn router(state: SharedState) -> Router {
+    Router::new()
+        .route("/.well-known/t3/environment", get(environment))
+        .route("/api/auth/session", get(auth_session))
+        .route("/api/auth/browser-session", post(browser_session))
+        .route("/oauth/token", post(oauth_token))
+        .route("/api/auth/websocket-ticket", post(websocket_ticket))
+        .route(
+            "/api/auth/websocket-ticket/{use}",
+            post(websocket_ticket_for_use),
+        )
+        .route("/api/auth/pairing-token", post(pairing_token))
+        .route("/api/orchestration/shell", get(orchestration_shell))
+        .route("/ws", get(crate::ws::upgrade))
+        .fallback(fallback)
+        .layer(middleware::from_fn_with_state(state.clone(), cors))
+        .with_state(state)
+}
+
+fn json_response(status: StatusCode, body: Value) -> Response {
+    (status, axum::Json(body)).into_response()
+}
+
+fn no_store(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    response
+}
+
+pub fn auth_failure(failure: CredentialFailure) -> Response {
+    json_response(StatusCode::UNAUTHORIZED, failure.body())
+}
+
+fn request_invalid(reason: &str) -> Response {
+    json_response(
+        StatusCode::BAD_REQUEST,
+        json!({"_tag": "EnvironmentRequestInvalidError", "code": "invalid_request", "reason": reason, "traceId": trace_id()}),
+    )
+}
+
+/// What Effect's HttpApi answers for a request that fails its schema.
+fn schema_error(message: &str) -> Response {
+    json_response(
+        StatusCode::BAD_REQUEST,
+        json!({"_tag": "HttpApiSchemaError", "message": message}),
+    )
+}
+
+fn scope_required(scope: &str) -> Response {
+    json_response(
+        StatusCode::FORBIDDEN,
+        json!({
+            "_tag": "EnvironmentScopeRequiredError",
+            "code": "insufficient_scope",
+            "requiredScope": auth::legacy_parent(scope),
+            "requiredPermission": scope,
+            "traceId": trace_id(),
+        }),
+    )
+}
+
+fn internal_error(reason: &str, detail: impl std::fmt::Display) -> Response {
+    json_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!({"_tag": "EnvironmentInternalError", "code": "internal_error", "reason": reason, "detail": detail.to_string(), "traceId": trace_id()}),
+    )
+}
+
+async fn authenticate(
+    state: &SharedState,
+    headers: &HeaderMap,
+) -> Result<Session, CredentialFailure> {
+    let headers = headers.clone();
+    let inner = state.clone();
+    state
+        .read(move |connection| Ok(inner.auth.authenticate(connection, &headers)))
+        .await
+        .unwrap_or(Err(CredentialFailure::Invalid))
+}
+
+async fn environment(State(state): State<SharedState>) -> Response {
+    json_response(StatusCode::OK, state.descriptor.clone())
+}
+
+async fn auth_session(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    match authenticate(&state, &headers).await {
+        Ok(session) => {
+            let (scopes, permissions) = auth::scope_response(&session.scopes);
+            json_response(
+                StatusCode::OK,
+                json!({
+                    "authenticated": true,
+                    "auth": state.auth.descriptor,
+                    "scopes": scopes,
+                    "permissions": permissions,
+                    "sessionMethod": session.method,
+                    "sessionId": session.session_id,
+                    "expiresAt": time::format_iso(session.expires_at_ms),
+                }),
+            )
+        }
+        Err(_) => json_response(
+            StatusCode::OK,
+            json!({"authenticated": false, "auth": state.auth.descriptor}),
+        ),
+    }
+}
+
+fn is_https(headers: &HeaderMap) -> bool {
+    auth::header(headers, "x-forwarded-proto")
+        .is_some_and(|proto| proto.eq_ignore_ascii_case("https"))
+}
+
+/// Cookie attributes as the TS server sets them (`auth/http.ts:221-227`).
+fn session_cookie(name: &str, token: &str, expires_at_ms: i64, secure: bool) -> String {
+    format!(
+        "{name}={}; Path=/; Expires={}; HttpOnly{}; SameSite=Lax",
+        auth::encode_uri_component(token),
+        http_date(expires_at_ms),
+        if secure { "; Secure" } else { "" }
+    )
+}
+
+/// `Date.prototype.toUTCString()`: `Sat, 12 Dec 2026 13:00:12 GMT`.
+fn http_date(ms: i64) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let iso = time::format_iso(ms);
+    let weekday = DAYS[usize::try_from(ms.div_euclid(86_400_000).rem_euclid(7)).unwrap_or(0)];
+    let month: usize = iso[5..7].parse().unwrap_or(1);
+    format!(
+        "{weekday}, {} {} {} {} GMT",
+        &iso[8..10],
+        MONTHS[month - 1],
+        &iso[0..4],
+        &iso[11..19]
+    )
+}
+
+async fn browser_session(
+    State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(credential) = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|body| body.get("credential")?.as_str().map(str::to_owned))
+    else {
+        return schema_error("Expected { readonly credential: string }");
+    };
+    let previous = authenticate(&state, &headers)
+        .await
+        .ok()
+        .filter(|session| session.method == SessionMethod::BrowserCookie.as_str());
+    let client = client_metadata(&headers, Some(peer.ip()), None, None, None);
+    let inner = state.clone();
+    let result = state
+        .write(move |connection| {
+            let grant = match inner
+                .auth
+                .consume_pairing_credential(connection, &credential, None)
+            {
+                Ok(grant) => grant,
+                Err(failure) => return Ok(Err(failure)),
+            };
+            if let Some(previous) = previous {
+                connection.execute(
+                    "UPDATE auth_sessions SET revoked_at = ?1 WHERE session_id = ?2 AND method = ?3
+                       AND revoked_at IS NULL AND expires_at > ?1",
+                    rusqlite::params![time::now_iso(), previous.session_id, previous.method],
+                )?;
+            }
+            let client = auth::ClientMetadata {
+                label: grant.label.clone().or(client.label),
+                ..client
+            };
+            let issued = inner.auth.issue_session(
+                connection,
+                &grant.subject,
+                &grant.scopes,
+                SessionMethod::BrowserCookie,
+                &client,
+            )?;
+            Ok(Ok((issued, grant.scopes)))
+        })
+        .await;
+    match result {
+        Ok(Ok((issued, scopes))) => {
+            let (legacy, permissions) = auth::scope_response(&scopes);
+            let mut response = json_response(
+                StatusCode::OK,
+                json!({
+                    "authenticated": true,
+                    "scopes": legacy,
+                    "permissions": permissions,
+                    "sessionMethod": SessionMethod::BrowserCookie.as_str(),
+                    "expiresAt": time::format_iso(issued.expires_at_ms),
+                }),
+            );
+            let cookie = session_cookie(
+                &state.auth.cookie_name,
+                &issued.token,
+                issued.expires_at_ms,
+                is_https(&headers),
+            );
+            if let Ok(value) = HeaderValue::from_str(&cookie) {
+                response.headers_mut().append(header::SET_COOKIE, value);
+            }
+            no_store(response)
+        }
+        Ok(Err(ConsumeFailure::ScopeNotGranted)) => no_store(request_invalid("scope_not_granted")),
+        Ok(Err(ConsumeFailure::Invalid)) => no_store(auth_failure(CredentialFailure::Invalid)),
+        Err(error) => no_store(internal_error("access_token_issuance_failed", error)),
+    }
+}
+
+async fn oauth_token(
+    State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let form: HashMap<String, String> = match serde_urlencoded_pairs(&body) {
+        Some(form) => form,
+        None => return schema_error("Expected a form-urlencoded token exchange request"),
+    };
+    let field = |name: &str| form.get(name).map(String::as_str);
+    if field("grant_type") != Some(t3_protocol::http::TOKEN_EXCHANGE_GRANT_TYPE)
+        || field("requested_token_type") != Some(t3_protocol::http::ACCESS_TOKEN_TYPE)
+        || field("subject_token").is_none()
+    {
+        return schema_error("Invalid token exchange request");
+    }
+    let requested_scopes = match field("scope") {
+        None => None,
+        Some(scope) => {
+            let mut scopes: Vec<String> = Vec::new();
+            for token in scope.split(' ') {
+                if !auth::is_grant_scope(token) {
+                    return no_store(request_invalid("invalid_scope"));
+                }
+                if !scopes.iter().any(|s| s == token) {
+                    scopes.push(token.to_owned());
+                }
+            }
+            if scopes.is_empty() {
+                return no_store(request_invalid("invalid_scope"));
+            }
+            Some(scopes)
+        }
+    };
+    if headers.contains_key("dpop") {
+        // This server does not verify DPoP proofs; it never advertises accessTokenRenewal.
+        let mut response = auth_failure(CredentialFailure::Invalid);
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("DPoP"));
+        return no_store(response);
+    }
+    match field("subject_token_type") {
+        Some(t3_protocol::http::BOOTSTRAP_TOKEN_TYPE) => {}
+        // Renewing an access token needs a DPoP proof.
+        Some(t3_protocol::http::ACCESS_TOKEN_TYPE) => {
+            return no_store(auth_failure(CredentialFailure::Invalid));
+        }
+        _ => return schema_error("Unsupported subject_token_type"),
+    }
+    let credential = field("subject_token").unwrap_or_default().to_owned();
+    let client = client_metadata(
+        &headers,
+        Some(peer.ip()),
+        field("client_label").map(str::to_owned),
+        field("client_device_type").map(str::to_owned),
+        field("client_os").map(str::to_owned),
+    );
+    let inner = state.clone();
+    let result = state
+        .write(move |connection| {
+            let grant = match inner.auth.consume_pairing_credential(
+                connection,
+                &credential,
+                requested_scopes.as_deref(),
+            ) {
+                Ok(grant) => grant,
+                Err(failure) => return Ok(Err(failure)),
+            };
+            let client = auth::ClientMetadata {
+                label: grant.label.clone().or(client.label),
+                ..client
+            };
+            let issued = inner.auth.issue_session(
+                connection,
+                &grant.subject,
+                &grant.scopes,
+                SessionMethod::Bearer,
+                &client,
+            )?;
+            Ok(Ok((issued, grant.scopes)))
+        })
+        .await;
+    match result {
+        Ok(Ok((issued, scopes))) => no_store(json_response(
+            StatusCode::OK,
+            json!({
+                "access_token": issued.token,
+                "issued_token_type": t3_protocol::http::ACCESS_TOKEN_TYPE,
+                "token_type": "Bearer",
+                "expires_in": (issued.expires_at_ms - time::now_ms()).div_euclid(1000),
+                "scope": scopes.join(" "),
+            }),
+        )),
+        Ok(Err(ConsumeFailure::ScopeNotGranted)) => no_store(request_invalid("scope_not_granted")),
+        Ok(Err(ConsumeFailure::Invalid)) => no_store(auth_failure(CredentialFailure::Invalid)),
+        Err(error) => no_store(internal_error("access_token_issuance_failed", error)),
+    }
+}
+
+/// `application/x-www-form-urlencoded` → map (`+` is a space).
+fn serde_urlencoded_pairs(body: &[u8]) -> Option<HashMap<String, String>> {
+    let text = std::str::from_utf8(body).ok()?;
+    let decode = |part: &str| {
+        let spaced = part.replace('+', " ");
+        let bytes = spaced.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'%'
+                && let Some(value) = spaced
+                    .get(index + 1..index + 3)
+                    .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            {
+                out.push(value);
+                index += 3;
+                continue;
+            }
+            out.push(bytes[index]);
+            index += 1;
+        }
+        String::from_utf8(out).ok()
+    };
+    let mut form = HashMap::new();
+    for pair in text.split('&').filter(|pair| !pair.is_empty()) {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        form.insert(decode(name)?, decode(value)?);
+    }
+    Some(form)
+}
+
+async fn issue_ticket(state: SharedState, headers: HeaderMap, audience: Option<&str>) -> Response {
+    match authenticate(&state, &headers).await {
+        Ok(session) => {
+            let (ticket, expires_at) = state
+                .auth
+                .issue_websocket_ticket(&session.session_id, audience);
+            no_store(json_response(
+                StatusCode::OK,
+                json!({"ticket": ticket, "expiresAt": time::format_iso(expires_at)}),
+            ))
+        }
+        Err(failure) => auth_failure(failure),
+    }
+}
+
+async fn websocket_ticket(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    issue_ticket(state, headers, None).await
+}
+
+async fn websocket_ticket_for_use(
+    State(state): State<SharedState>,
+    Path(audience): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    match audience.as_str() {
+        "rpc" => issue_ticket(state, headers, Some("rpc")).await,
+        "media" => issue_ticket(state, headers, Some("media")).await,
+        _ => fallback().await,
+    }
+}
+
+async fn pairing_token(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let session = match authenticate(&state, &headers).await {
+        Ok(session) => session,
+        Err(failure) => return auth_failure(failure),
+    };
+    if !session.has_scope("access:write") {
+        return scope_required("access:write");
+    }
+    let input: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(input) => input,
+            Err(_) => return schema_error("Expected AuthCreatePairingCredentialInput"),
+        }
+    };
+    if input.get("access").is_some()
+        || input.get("purpose").is_some()
+        || input.get("bindToSessionKey").is_some()
+    {
+        // MCP approval codes, peer links and session-key binding are not implemented yet.
+        return schema_error("Only plain pairing credentials are supported by this server");
+    }
+    let label = input
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .map(str::to_owned);
+    let scopes: Vec<String> = match input.get("scopes") {
+        None => auth::standard_scopes(),
+        Some(Value::Array(list)) => {
+            let scopes: Option<Vec<String>> = list
+                .iter()
+                .map(|s| {
+                    s.as_str()
+                        .filter(|s| auth::is_grant_scope(s))
+                        .map(str::to_owned)
+                })
+                .collect();
+            match scopes {
+                Some(scopes) if !scopes.is_empty() => scopes,
+                _ => return request_invalid("invalid_scope"),
+            }
+        }
+        Some(_) => return schema_error("scopes must be an array"),
+    };
+    // A session may only hand out scopes it holds.
+    if let Some(missing) = scopes.iter().find(|scope| !session.has_scope(scope)) {
+        return scope_required(missing);
+    }
+    let inner = state.clone();
+    let label_for_row = label.clone();
+    let result = state
+        .write(move |connection| {
+            inner.auth.create_pairing_link(
+                connection,
+                &scopes,
+                "one-time-token",
+                label_for_row.as_deref(),
+                auth::PAIRING_TTL_MS,
+            )
+        })
+        .await;
+    match result {
+        Ok(link) => {
+            let mut body = json!({"id": link.id, "credential": link.credential});
+            if let Some(label) = label {
+                body["label"] = json!(label);
+            }
+            body["expiresAt"] = json!(time::format_iso(link.expires_at_ms));
+            no_store(json_response(StatusCode::OK, body))
+        }
+        Err(error) => internal_error("pairing_link_creation_failed", error),
+    }
+}
+
+async fn orchestration_shell(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Query(_query): Query<HashMap<String, String>>,
+) -> Response {
+    if auth::header(&headers, t3_protocol::http::ORCHESTRATION_PROTOCOL_HEADER) != Some("2") {
+        return schema_error("Missing x-t3-orchestration-protocol: 2");
+    }
+    let session = match authenticate(&state, &headers).await {
+        Ok(session) => session,
+        Err(failure) => return auth_failure(failure),
+    };
+    if !session.has_scope("orchestration:read") {
+        return scope_required("orchestration:read");
+    }
+    // `resumeFrom` is ignored: the answer is always a full snapshot, never `{resumable: true}`.
+    match state.read(shell::read_shell_snapshot).await {
+        Ok(snapshot) => json_response(StatusCode::OK, snapshot),
+        Err(error) => internal_error("shell_snapshot_failed", error),
+    }
+}
+
+async fn fallback() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::CONTENT_TYPE, "text/plain")],
+        "No static directory configured and no dev URL set.",
+    )
+        .into_response()
+}
+
+const ALLOWED_HEADERS: &str = "authorization,b3,traceparent,content-type,content-encoding,dpop,if-none-match,if-modified-since,x-t3-orchestration-protocol";
+
+/// `http.ts:491-531`: non-credentialed wildcard CORS, plus credentialed CORS for the dev origin
+/// and the desktop renderer origins when a dev URL is set.
+async fn cors(State(state): State<SharedState>, request: Request, next: Next) -> Response {
+    let origin = auth::header(request.headers(), "origin").map(str::to_owned);
+    let credentialed = state.config.is_dev()
+        && origin
+            .as_deref()
+            .is_some_and(|origin| state.auth.trusted_origins().iter().any(|t| t == origin));
+    let preflight = request.method() == Method::OPTIONS;
+    let mut response = if preflight {
+        Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(Body::empty())
+            .expect("static response")
+    } else {
+        next.run(request).await
+    };
+    let headers = response.headers_mut();
+    if credentialed {
+        if let Some(origin) = origin
+            .as_deref()
+            .and_then(|o| HeaderValue::from_str(o).ok())
+        {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        }
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+            HeaderValue::from_static("true"),
+        );
+        headers.append(header::VARY, HeaderValue::from_static("Origin"));
+    } else {
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+        if state.config.is_dev() {
+            headers.append(header::VARY, HeaderValue::from_static("Origin"));
+        }
+    }
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("etag"),
+    );
+    if preflight {
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, OPTIONS"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            HeaderValue::from_static("600"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static(ALLOWED_HEADERS),
+        );
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_date_matches_to_utc_string() {
+        assert_eq!(
+            http_date(time::parse_iso("2026-12-12T13:00:12.654Z").unwrap()),
+            "Sat, 12 Dec 2026 13:00:12 GMT"
+        );
+    }
+
+    #[test]
+    fn decodes_form_bodies() {
+        let form = serde_urlencoded_pairs(b"a=b%20c&scope=x+y&empty=").unwrap();
+        assert_eq!(form["a"], "b c");
+        assert_eq!(form["scope"], "x y");
+        assert_eq!(form["empty"], "");
+    }
+}

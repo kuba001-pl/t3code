@@ -10,5 +10,25 @@ publish.workspace = true
 name = "t3"
 path = "src/bin/t3.rs"
 
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws", "form"] }
+base64 = "0.22"
+futures-util.workspace = true
+getrandom = "0.3"
+hmac = "0.12"
+regex = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde.workspace = true
+# float_roundtrip: stored doubles (e.g. thread `opens.score`) must re-encode bit-exactly.
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10"
+t3-protocol.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["signal", "io-util"] }
+uuid.workspace = true
+
+[dev-dependencies]
+t3-client = { path = "../t3-client" }
+
 [lints]
 workspace = true
