@@ -23,9 +23,10 @@ serde.workspace = true
 # float_roundtrip: stored doubles (e.g. thread `opens.score`) must re-encode bit-exactly.
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"
+similar = "2"
 t3-protocol.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["signal", "io-util"] }
+tokio = { workspace = true, features = ["signal", "io-util", "io-std", "process"] }
 uuid.workspace = true
 
 [dev-dependencies]

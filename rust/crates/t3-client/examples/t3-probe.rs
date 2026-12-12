@@ -12,6 +12,7 @@
 //! read otherwise), `--create-project <dir>`, `--thread <id>`, `--launch <projectId>`,
 //! `--model <instance>/<model>`, `--runtime-mode <mode>`, `--send <text>`,
 //! `--approve <decision>`, `--answer <text>`, `--interrupt` (stop the run once it is running),
+//! `--interrupt-on-request` (stop the run while its first approval or question waits),
 //! `--errors` (provoke typed failures and defects), `--idle <secs>` (sit idle with streams open),
 //! `--ping-idle <secs>`, `--capture <file.ndjson>`, `--timeout <secs>`.
 
@@ -47,6 +48,7 @@ struct Args {
     pair: Option<String>,
     token_file: Option<String>,
     create_project: Option<String>,
+    project_mutate: Option<String>,
     thread: Option<String>,
     launch: Option<String>,
     model: Option<String>,
@@ -56,6 +58,7 @@ struct Args {
     answer: Option<String>,
     capture: Option<String>,
     interrupt: bool,
+    interrupt_on_request: bool,
     errors: bool,
     idle: u64,
     ping_idle: Option<u64>,
@@ -75,6 +78,7 @@ fn parse_args() -> Result<Args, Error> {
             "--pair" => args.pair = Some(value()?),
             "--token-file" => args.token_file = Some(value()?),
             "--create-project" => args.create_project = Some(value()?),
+            "--project-mutate" => args.project_mutate = Some(value()?),
             "--thread" => args.thread = Some(value()?),
             "--launch" => args.launch = Some(value()?),
             "--model" => args.model = Some(value()?),
@@ -84,6 +88,7 @@ fn parse_args() -> Result<Args, Error> {
             "--answer" => args.answer = Some(value()?),
             "--capture" => args.capture = Some(value()?),
             "--interrupt" => args.interrupt = true,
+            "--interrupt-on-request" => args.interrupt_on_request = true,
             "--errors" => args.errors = true,
             "--idle" => args.idle = value()?.parse()?,
             "--ping-idle" => args.ping_idle = Some(value()?.parse()?),
@@ -226,6 +231,12 @@ async fn main() -> Result<(), Error> {
             .await?;
         println!("created project {} at {root}", project["id"]);
     }
+    if let Some(mutation) = &args.project_mutate {
+        let mut mutation: Value = serde_json::from_str(mutation)?;
+        mutation["commandId"] = json!(new_id());
+        let result = client.call::<Value>("projects.mutate", mutation).await;
+        println!("projects.mutate: {result:?}");
+    }
 
     let mut shell = client.subscribe_shell()?;
     let mut projects = HashMap::new();
@@ -342,6 +353,7 @@ async fn main() -> Result<(), Error> {
     let mut pending_questions = HashSet::new();
     let mut questions_by_request: HashMap<String, Vec<UserInputQuestion>> = HashMap::new();
     let mut interrupted = false;
+    let mut current_run: Option<String> = None;
     let mut saw_activity = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(args.timeout);
     loop {
@@ -362,6 +374,8 @@ async fn main() -> Result<(), Error> {
         match item {
             ThreadStreamItem::Snapshot(snapshot) => {
                 let p = &snapshot.projection;
+                // A run already under way when the stream opened still counts as activity.
+                saw_activity |= p.runs.iter().any(|run| run.status.is_active());
                 println!(
                     "thread snapshot: sequence {}, \"{}\", {} runs, {} messages, {} turn items, {} visible, {} runtime requests",
                     snapshot.snapshot_sequence,
@@ -374,6 +388,25 @@ async fn main() -> Result<(), Error> {
                 );
                 for row in &p.visible_turn_items {
                     println!("  [{}] {}", row.position, describe_item(&row.item.body));
+                }
+                if let Some(run) = p.runs.iter().find(|run| run.status == RunStatus::Running)
+                    && args.interrupt
+                    && !interrupted
+                {
+                    interrupted = true;
+                    current_run = Some(run.id.clone());
+                    let interrupt = Command::RunInterrupt {
+                        command_id: new_id(),
+                        thread_id: thread_id.clone(),
+                        run_id: run.id.clone(),
+                        reason: None,
+                        hold_queue: Some(true),
+                    };
+                    let result = client.dispatch(&interrupt).await?;
+                    println!(
+                        "  dispatched run.interrupt {}: sequence {}",
+                        run.id, result.sequence
+                    );
                 }
             }
             ThreadStreamItem::Synchronized => {
@@ -410,7 +443,32 @@ async fn main() -> Result<(), Error> {
                 };
                 println!("  #{sequence} {} {summary}", event.event_type());
                 let mut respond = None;
+                if let DomainEventBody::RunCreated(run) | DomainEventBody::RunUpdated(run) =
+                    &event.body
+                {
+                    current_run = Some(run.id.clone());
+                }
                 match &event.body {
+                    DomainEventBody::RuntimeRequestUpdated(request)
+                        if request.status == RuntimeRequestStatus::Pending
+                            && args.interrupt_on_request
+                            && !interrupted =>
+                    {
+                        interrupted = true;
+                        let run_id = current_run.clone().unwrap_or_default();
+                        let interrupt = Command::RunInterrupt {
+                            command_id: new_id(),
+                            thread_id: thread_id.clone(),
+                            run_id: run_id.clone(),
+                            reason: None,
+                            hold_queue: Some(true),
+                        };
+                        let result = client.dispatch(&interrupt).await?;
+                        println!(
+                            "  dispatched run.interrupt {run_id} while {} waits: sequence {}",
+                            request.id, result.sequence
+                        );
+                    }
                     DomainEventBody::RuntimeRequestUpdated(request)
                         if request.status == RuntimeRequestStatus::Pending =>
                     {

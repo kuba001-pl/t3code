@@ -1,0 +1,209 @@
+//! A JSON-RPC 2.0 client for an ACP agent over stdio: one JSON message per line
+//! (`packages/effect-acp`). The agent also sends requests (permission, elicitation), which
+//! arrive with notifications on one ordered channel and are answered with [`AcpClient::respond`].
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex, mpsc, oneshot};
+
+#[derive(Debug, thiserror::Error)]
+pub enum AcpError {
+    #[error("failed to start the agent: {0}")]
+    Spawn(std::io::Error),
+    #[error("the agent exited")]
+    Closed,
+    #[error("agent error {code}: {message}")]
+    Rpc { code: i64, message: String },
+}
+
+/// A message the agent sent on its own initiative.
+#[derive(Debug)]
+pub enum Inbound {
+    Notification {
+        method: String,
+        params: Value,
+    },
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    /// The answer to a [`AcpClient::request_in_order`] request, after everything sent before it.
+    Response {
+        id: i64,
+        result: Result<Value, AcpError>,
+    },
+    /// The agent's output ended.
+    Exited,
+}
+
+enum Waiter {
+    Reply(oneshot::Sender<Result<Value, AcpError>>),
+    InOrder,
+}
+
+type Pending = Arc<std::sync::Mutex<HashMap<i64, Waiter>>>;
+
+pub struct AcpClient {
+    stdin: Mutex<ChildStdin>,
+    next_id: AtomicI64,
+    pending: Pending,
+    child: Mutex<Child>,
+}
+
+impl AcpClient {
+    /// Starts the agent; inbound traffic arrives on the returned channel until it exits.
+    pub fn spawn(
+        command: &str,
+        args: &[String],
+        cwd: &Path,
+    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<Inbound>), AcpError> {
+        let mut child = Command::new(command)
+            .args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(AcpError::Spawn)?;
+        let stdin = child.stdin.take().ok_or(AcpError::Closed)?;
+        let stdout = child.stdout.take().ok_or(AcpError::Closed)?;
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    eprintln!("acp agent: {line}");
+                }
+            });
+        }
+        let pending: Pending = Arc::default();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let reader_pending = pending.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let method = message.get("method").and_then(Value::as_str);
+                match (method, message.get("id")) {
+                    (Some(method), Some(id)) if !id.is_null() => {
+                        let _ = tx.send(Inbound::Request {
+                            id: id.clone(),
+                            method: method.to_owned(),
+                            params: message.get("params").cloned().unwrap_or(Value::Null),
+                        });
+                    }
+                    (Some(method), _) => {
+                        let _ = tx.send(Inbound::Notification {
+                            method: method.to_owned(),
+                            params: message.get("params").cloned().unwrap_or(Value::Null),
+                        });
+                    }
+                    (None, Some(id)) => {
+                        let Some(id) = id.as_i64() else { continue };
+                        let waiter = reader_pending
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&id);
+                        if let Some(waiter) = waiter {
+                            let result = match message.get("error") {
+                                Some(error) => Err(AcpError::Rpc {
+                                    code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
+                                    message: error
+                                        .get("message")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                }),
+                                None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+                            };
+                            match waiter {
+                                Waiter::Reply(reply) => {
+                                    let _ = reply.send(result);
+                                }
+                                Waiter::InOrder => {
+                                    let _ = tx.send(Inbound::Response { id, result });
+                                }
+                            }
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+            // The agent is gone: fail every request still waiting for it.
+            reader_pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            let _ = tx.send(Inbound::Exited);
+        });
+        Ok((
+            Arc::new(Self {
+                stdin: Mutex::new(stdin),
+                next_id: AtomicI64::new(1),
+                pending,
+                child: Mutex::new(child),
+            }),
+            rx,
+        ))
+    }
+
+    async fn write(&self, message: Value) -> Result<(), AcpError> {
+        let mut line = message.to_string();
+        line.push('\n');
+        let mut stdin = self.stdin.lock().await;
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|_| AcpError::Closed)?;
+        stdin.flush().await.map_err(|_| AcpError::Closed)
+    }
+
+    pub async fn request(&self, method: &str, params: Value) -> Result<Value, AcpError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, Waiter::Reply(tx));
+        self.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await?;
+        rx.await.map_err(|_| AcpError::Closed)?
+    }
+
+    /// Sends a request whose answer arrives as [`Inbound::Response`] on the inbound channel,
+    /// ordered after every notification the agent sent before answering.
+    pub async fn request_in_order(&self, method: &str, params: Value) -> Result<i64, AcpError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, Waiter::InOrder);
+        self.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await?;
+        Ok(id)
+    }
+
+    pub async fn notify(&self, method: &str, params: Value) -> Result<(), AcpError> {
+        self.write(json!({"jsonrpc": "2.0", "method": method, "params": params}))
+            .await
+    }
+
+    pub async fn respond(&self, id: Value, result: Value) -> Result<(), AcpError> {
+        self.write(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+            .await
+    }
+
+    pub async fn kill(&self) {
+        let _ = self.child.lock().await.kill().await;
+    }
+}

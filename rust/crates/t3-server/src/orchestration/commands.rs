@@ -1,0 +1,1200 @@
+//! The command decider for the core turn flows (`apps/server/src/orchestration-v2/Orchestrator.ts`
+//! and `ThreadLaunchService.ts`): launch a thread with its first turn, send a turn, answer an
+//! approval or question, stop a run. Each decision reads the projections inside the commit's
+//! write transaction and returns the events and effects Node commits for the same command.
+
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::{Map, Value, json};
+use t3_protocol::commands::{MessageDispatch, RuntimeRequestRespond, ThreadLaunch};
+
+use super::engine::{Plan, Refusal, require};
+use super::ids;
+use super::sink::{Effect, Event, read_payload};
+use super::str_field;
+
+pub const RUN_STOPPED_BY_USER: &str = "Stopped by user";
+const WORKSPACE_PREPARATION_INPUT: &str = "Preparing workspace";
+
+fn sql(error: rusqlite::Error) -> Refusal {
+    Refusal(error.to_string())
+}
+
+/// The driver behind a provider instance: settings `providerInstances[id].driver`, else a
+/// built-in instance named after its driver.
+pub fn instance_driver(settings: &Map<String, Value>, instance_id: &str) -> String {
+    settings
+        .get("providerInstances")
+        .and_then(|instances| instances.get(instance_id))
+        .and_then(|instance| str_field(instance, "driver"))
+        .unwrap_or(instance_id)
+        .to_owned()
+}
+
+/// The checked-out branch of a workspace, or `None` outside a git repository.
+pub fn git_branch(root: &str) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .args(["-C", root, "symbolic-ref", "--short", "-q", "HEAD"])
+        .output()
+        .ok()?;
+    let branch = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+    (output.status.success() && !branch.is_empty()).then_some(branch)
+}
+
+pub fn project_root(connection: &Connection, project_id: &str) -> Result<String, Refusal> {
+    connection
+        .query_row(
+            "SELECT workspace_root FROM projection_projects
+             WHERE project_id = ?1 AND deleted_at IS NULL",
+            [project_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql)?
+        .ok_or_else(|| Refusal(format!("Project {project_id} was not found.")))
+}
+
+fn thread(connection: &Connection, thread_id: &str) -> Result<Value, Refusal> {
+    let thread = require(
+        connection,
+        "orchestration_v2_projection_threads",
+        "thread_id",
+        thread_id,
+        "Thread",
+    )?;
+    if thread.get("deletedAt").is_some_and(|d| !d.is_null()) {
+        return Err(Refusal(format!("Thread {thread_id} was deleted.")));
+    }
+    Ok(thread)
+}
+
+/// The run a new turn would wait behind, if any.
+fn active_run(connection: &Connection, thread_id: &str) -> Result<Option<Value>, Refusal> {
+    let text: Option<String> = connection
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_runs
+             WHERE thread_id = ?1 AND status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+             ORDER BY ordinal DESC LIMIT 1",
+            [thread_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    text.map(|text| super::parse_payload(&text).map_err(sql))
+        .transpose()
+}
+
+fn next_run_ordinal(connection: &Connection, thread_id: &str) -> Result<i64, Refusal> {
+    connection
+        .query_row(
+            "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM orchestration_v2_projection_runs
+             WHERE thread_id = ?1",
+            [thread_id],
+            |row| row.get(0),
+        )
+        .map_err(sql)
+}
+
+/// The events every run start shares: run, attempt, root node, the user's message and its item.
+struct RunStart<'a> {
+    thread_id: &'a str,
+    instance_id: &'a str,
+    model_selection: &'a Value,
+    provider_thread_id: &'a str,
+    ordinal: i64,
+    message_id: &'a str,
+    text: &'a str,
+    attachments: Value,
+    creation_source: &'a str,
+    status: &'a str,
+    checkpoint_scope_id: Option<&'a str>,
+    now: &'a str,
+}
+
+struct RunIds {
+    run: String,
+    node: String,
+}
+
+impl RunStart<'_> {
+    fn ids(&self) -> RunIds {
+        let run = ids::run(self.thread_id, self.ordinal);
+        RunIds {
+            node: ids::root_node(&run),
+            run,
+        }
+    }
+
+    fn run_payload(&self, preparing_root: bool) -> Value {
+        let RunIds { run, node } = self.ids();
+        let mut payload = json!({
+            "id": run,
+            "threadId": self.thread_id,
+            "ordinal": self.ordinal,
+            "providerInstanceId": self.instance_id,
+            "modelSelection": self.model_selection,
+            "providerThreadId": self.provider_thread_id,
+            "userMessageId": self.message_id,
+            "rootNodeId": node,
+            "activeAttemptId": ids::attempt(&run, 1),
+            "status": self.status,
+            "queuePosition": null,
+            "requestedAt": self.now,
+            "startedAt": null,
+            "completedAt": null,
+            "checkpointId": null,
+            "contextHandoffId": null,
+        });
+        if preparing_root {
+            payload["workspacePreparation"] = json!({"type": "root"});
+        }
+        payload
+    }
+
+    fn events(&self, preparing_root: bool) -> Vec<Event> {
+        let RunIds { run, node } = self.ids();
+        let at = self.now;
+        let tag = |event: Event| {
+            event
+                .run(Some(&run))
+                .node(Some(&node))
+                .instance(Some(self.instance_id))
+        };
+        vec![
+            tag(Event::new(
+                self.thread_id,
+                "run.created",
+                at,
+                self.run_payload(preparing_root),
+            )),
+            tag(Event::new(
+                self.thread_id,
+                "run-attempt.created",
+                at,
+                json!({
+                    "id": ids::attempt(&run, 1),
+                    "runId": run,
+                    "attemptOrdinal": 1,
+                    "rootNodeId": node,
+                    "providerInstanceId": self.instance_id,
+                    "providerThreadId": self.provider_thread_id,
+                    "providerTurnId": null,
+                    "reason": "initial",
+                    "status": "pending",
+                    "startedAt": null,
+                    "completedAt": null,
+                }),
+            )),
+            tag(Event::new(
+                self.thread_id,
+                "node.updated",
+                at,
+                json!({
+                    "id": node,
+                    "threadId": self.thread_id,
+                    "runId": run,
+                    "parentNodeId": null,
+                    "rootNodeId": node,
+                    "kind": "root_turn",
+                    "status": "pending",
+                    "countsForRun": true,
+                    "providerThreadId": self.provider_thread_id,
+                    "providerTurnId": null,
+                    "nativeItemRef": null,
+                    "runtimeRequestId": null,
+                    "checkpointScopeId": self.checkpoint_scope_id,
+                    "startedAt": null,
+                    "completedAt": null,
+                }),
+            )),
+        ]
+    }
+
+    fn message_events(&self) -> Vec<Event> {
+        let RunIds { run, node } = self.ids();
+        let at = self.now;
+        let tag = |event: Event| {
+            event
+                .run(Some(&run))
+                .node(Some(&node))
+                .instance(Some(self.instance_id))
+        };
+        vec![
+            tag(Event::new(
+                self.thread_id,
+                "message.updated",
+                at,
+                json!({
+                    "createdBy": "user",
+                    "creationSource": self.creation_source,
+                    "id": self.message_id,
+                    "threadId": self.thread_id,
+                    "runId": run,
+                    "nodeId": node,
+                    "role": "user",
+                    "text": self.text,
+                    "attachments": self.attachments,
+                    "streaming": false,
+                    "createdAt": at,
+                    "updatedAt": at,
+                }),
+            )),
+            tag(Event::new(
+                self.thread_id,
+                "turn-item.updated",
+                at,
+                json!({
+                    "id": ids::user_turn_item(self.message_id),
+                    "threadId": self.thread_id,
+                    "runId": run,
+                    "nodeId": node,
+                    "providerThreadId": self.provider_thread_id,
+                    "providerTurnId": null,
+                    "nativeItemRef": null,
+                    "parentItemId": null,
+                    "ordinal": 0,
+                    "status": "completed",
+                    "title": null,
+                    "startedAt": at,
+                    "completedAt": at,
+                    "updatedAt": at,
+                    "createdBy": "user",
+                    "creationSource": self.creation_source,
+                    "type": "user_message",
+                    "messageId": self.message_id,
+                    "inputIntent": "turn_start",
+                    "text": self.text,
+                    "attachments": self.attachments,
+                }),
+            )),
+        ]
+    }
+}
+
+fn workspace_item_id(driver: &str, run_id: &str) -> String {
+    format!(
+        "turn-item:provider:{driver}:native-item:{}",
+        ids::enc(&format!("workspace-preparation:{run_id}"))
+    )
+}
+
+/// `thread.create` with an initial message, as `orchestration.launchThread` commits it first: the
+/// thread, a visit, the reserved provider thread, and a run waiting for its workspace.
+pub fn decide_launch(
+    connection: &Connection,
+    launch: &ThreadLaunch,
+    thread_id: &str,
+    message_id: &str,
+    settings: &Map<String, Value>,
+) -> Result<Plan, Refusal> {
+    let root = project_root(connection, &launch.project_id)?;
+    if read_payload(
+        connection,
+        "orchestration_v2_projection_threads",
+        "thread_id",
+        thread_id,
+    )
+    .map_err(sql)?
+    .is_some()
+    {
+        return Err(Refusal(format!("Thread {thread_id} already exists.")));
+    }
+    let initial = launch
+        .initial_message
+        .as_ref()
+        .ok_or_else(|| Refusal("This server launches threads with a first message.".into()))?;
+    let instance_id = launch.model_selection.instance_id.clone();
+    let driver = instance_driver(settings, &instance_id);
+    let creation_source = enum_text(&launch.creation_source).unwrap_or_else(|| "web".into());
+    let model_selection = serde_json::to_value(&launch.model_selection).map_err(json_error)?;
+    let now = crate::time::now_iso();
+    let mut thread = json!({
+        "createdBy": "user",
+        "creationSource": creation_source,
+        "id": thread_id,
+        "projectId": launch.project_id,
+        "title": launch.title,
+        "providerInstanceId": instance_id,
+        "modelSelection": model_selection,
+        "runtimeMode": enum_text(&launch.runtime_mode),
+        "interactionMode": enum_text(&launch.interaction_mode),
+        "branch": git_branch(&root),
+        "worktreePath": null,
+        "pullRequests": [],
+        "activeProviderThreadId": null,
+        "lineage": {"parentThreadId": null, "relationshipToParent": null, "rootThreadId": thread_id},
+        "forkedFrom": null,
+        "createdAt": now,
+        "updatedAt": now,
+        "archivedAt": null,
+        "settledOverride": null,
+        "settledAt": null,
+        "snoozedUntil": null,
+        "snoozedAt": null,
+        "lastVisitedAt": null,
+        "deletedAt": null,
+    });
+    let mut events = vec![
+        Event::new(thread_id, "thread.created", &now, thread.clone()).instance(Some(&instance_id)),
+    ];
+    let visited_at = crate::time::now_iso();
+    thread["lastVisitedAt"] = json!(visited_at);
+    events.push(
+        Event::new(thread_id, "thread.metadata-updated", &visited_at, thread)
+            .instance(Some(&instance_id)),
+    );
+    let now = crate::time::now_iso();
+    let run_id = ids::run(thread_id, 1);
+    let provider_thread_id = ids::pending_provider_thread(&driver, &run_id);
+    events.push(
+        Event::new(
+            thread_id,
+            "provider-thread.updated",
+            &now,
+            json!({
+                "id": provider_thread_id,
+                "driver": driver,
+                "providerInstanceId": instance_id,
+                "providerSessionId": ids::provider_session(&instance_id, thread_id),
+                "appThreadId": thread_id,
+                "ownerNodeId": null,
+                "nativeThreadRef": null,
+                "nativeConversationHeadRef": null,
+                "status": "not_loaded",
+                "firstRunOrdinal": 1,
+                "lastRunOrdinal": 1,
+                "handoffIds": [],
+                "forkedFrom": null,
+                "createdAt": now,
+                "updatedAt": now,
+            }),
+        )
+        .driver(Some(&driver))
+        .instance(Some(&instance_id)),
+    );
+    let start = RunStart {
+        thread_id,
+        instance_id: &instance_id,
+        model_selection: &model_selection,
+        provider_thread_id: &provider_thread_id,
+        ordinal: 1,
+        message_id,
+        text: &initial.text,
+        attachments: serde_json::to_value(&initial.attachments).map_err(json_error)?,
+        creation_source: &creation_source,
+        status: "preparing",
+        checkpoint_scope_id: None,
+        now: &now,
+    };
+    events.extend(start.events(true));
+    events.extend(start.message_events());
+    let node = ids::root_node(&run_id);
+    events.push(
+        Event::new(
+            thread_id,
+            "turn-item.updated",
+            &now,
+            json!({
+                "id": workspace_item_id(&driver, &run_id),
+                "threadId": thread_id,
+                "runId": run_id,
+                "nodeId": node,
+                "providerThreadId": provider_thread_id,
+                "providerTurnId": null,
+                "nativeItemRef": null,
+                "parentItemId": null,
+                "ordinal": 0,
+                "status": "running",
+                "title": WORKSPACE_PREPARATION_INPUT,
+                "startedAt": now,
+                "completedAt": null,
+                "updatedAt": now,
+                "type": "command_execution",
+                "input": WORKSPACE_PREPARATION_INPUT,
+            }),
+        )
+        .run(Some(&run_id))
+        .node(Some(&node))
+        .instance(Some(&instance_id)),
+    );
+    Ok(Plan {
+        events,
+        effects: Vec::new(),
+    })
+}
+
+/// The launch's `:workspace` step for a root workspace: the thread adopts its provider thread.
+pub fn decide_workspace_ready(connection: &Connection, thread_id: &str) -> Result<Plan, Refusal> {
+    let mut thread = thread(connection, thread_id)?;
+    let run = active_run(connection, thread_id)?
+        .ok_or_else(|| Refusal("The launched run is no longer active.".into()))?;
+    let now = crate::time::now_iso();
+    thread["activeProviderThreadId"] = super::or_null(&run, "providerThreadId");
+    thread["updatedAt"] = json!(now);
+    let instance = str_field(&thread, "providerInstanceId").map(str::to_owned);
+    Ok(Plan {
+        events: vec![
+            Event::new(thread_id, "thread.metadata-updated", &now, thread)
+                .instance(instance.as_deref()),
+        ],
+        effects: Vec::new(),
+    })
+}
+
+/// The launch's `:release` step (`prepared-run.release`): open the checkpoint scope, finish the
+/// workspace item and queue the provider turn.
+pub fn decide_release(
+    connection: &Connection,
+    thread_id: &str,
+    release_command_id: &str,
+    settings: &Map<String, Value>,
+) -> Result<Plan, Refusal> {
+    let thread = thread(connection, thread_id)?;
+    let mut run = active_run(connection, thread_id)?
+        .filter(|run| str_field(run, "status") == Some("preparing"))
+        .ok_or_else(|| Refusal("No prepared run is waiting.".into()))?;
+    let run_id = str_field(&run, "id").unwrap_or_default().to_owned();
+    let node_id = ids::root_node(&run_id);
+    let instance_id = str_field(&run, "providerInstanceId")
+        .unwrap_or_default()
+        .to_owned();
+    let driver = instance_driver(settings, &instance_id);
+    let provider_thread_id = super::or_null(&run, "providerThreadId");
+    let root = project_root(
+        connection,
+        str_field(&thread, "projectId").unwrap_or_default(),
+    )?;
+    let cwd = str_field(&thread, "worktreePath").map_or(root, str::to_owned);
+    let mut node = require(
+        connection,
+        "orchestration_v2_projection_nodes",
+        "node_id",
+        &node_id,
+        "Node",
+    )?;
+    let item_id = workspace_item_id(&driver, &run_id);
+    let mut item = require(
+        connection,
+        "orchestration_v2_projection_turn_items",
+        "turn_item_id",
+        &item_id,
+        "Turn item",
+    )?;
+    let now = crate::time::now_iso();
+    let scope_id = ids::root_scope(thread_id);
+    node["checkpointScopeId"] = json!(scope_id);
+    item["status"] = json!("completed");
+    item["title"] = json!("Workspace ready");
+    item["completedAt"] = json!(now);
+    item["updatedAt"] = json!(now);
+    item["output"] = json!("Workspace preparation completed.");
+    item["exitCode"] = json!(0);
+    run["status"] = json!("starting");
+    let tag = |event: Event| {
+        event
+            .run(Some(&run_id))
+            .node(Some(&node_id))
+            .instance(Some(&instance_id))
+    };
+    let events = vec![
+        tag(Event::new(
+            thread_id,
+            "checkpoint-scope.created",
+            &now,
+            json!({
+                "id": scope_id,
+                "threadId": thread_id,
+                "runId": run_id,
+                "nodeId": node_id,
+                "parentScopeId": null,
+                "providerThreadId": provider_thread_id,
+                "kind": "root_run",
+                "ordinalWithinParent": 0,
+                "advancesAppRunCount": true,
+                "cwd": cwd,
+                "createdAt": now,
+            }),
+        )),
+        tag(Event::new(thread_id, "node.updated", &now, node)),
+        tag(Event::new(thread_id, "turn-item.updated", &now, item)),
+        tag(Event::new(thread_id, "run.updated", &now, run)),
+    ];
+    Ok(Plan {
+        events,
+        effects: vec![Effect {
+            id: format!("effect:{release_command_id}:provider-turn.start:{run_id}"),
+            command_id: release_command_id.to_owned(),
+            thread_id: thread_id.to_owned(),
+            request: json!({"type": "provider-turn.start", "runId": run_id}),
+        }],
+    })
+}
+
+/// `message.dispatch` that starts a turn on an idle thread.
+pub fn decide_message_dispatch(
+    connection: &Connection,
+    command: &MessageDispatch,
+) -> Result<Plan, Refusal> {
+    let thread_id = command.thread_id.as_str();
+    let thread = thread(connection, thread_id)?;
+    if let Some(run) = active_run(connection, thread_id)? {
+        return Err(Refusal(format!(
+            "Run {} is still active; this server starts a turn only on an idle thread.",
+            str_field(&run, "id").unwrap_or_default()
+        )));
+    }
+    let provider_thread_id = str_field(&thread, "activeProviderThreadId")
+        .ok_or_else(|| Refusal("The thread has no provider thread to continue.".into()))?
+        .to_owned();
+    let mut provider_thread = require(
+        connection,
+        "orchestration_v2_projection_provider_threads",
+        "provider_thread_id",
+        &provider_thread_id,
+        "Provider thread",
+    )?;
+    let instance_id = str_field(&thread, "providerInstanceId")
+        .unwrap_or_default()
+        .to_owned();
+    let model_selection = command
+        .model_selection
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(json_error)?
+        .unwrap_or_else(|| super::or_null(&thread, "modelSelection"));
+    let ordinal = next_run_ordinal(connection, thread_id)?;
+    let now = crate::time::now_iso();
+    let scope_id = ids::root_scope(thread_id);
+    let mut scope = read_payload(
+        connection,
+        "orchestration_v2_projection_checkpoint_scopes",
+        "scope_id",
+        &scope_id,
+    )
+    .map_err(sql)?;
+    provider_thread["lastRunOrdinal"] = json!(ordinal);
+    if provider_thread.get("pendingBackgroundTasks").is_none() {
+        provider_thread["pendingBackgroundTasks"] = json!([]);
+    }
+    if provider_thread.get("goal").is_none() {
+        provider_thread["goal"] = Value::Null;
+    }
+    provider_thread["updatedAt"] = json!(now);
+    let driver = str_field(&provider_thread, "driver").map(str::to_owned);
+    let creation_source = enum_text(&command.creation_source).unwrap_or_else(|| "web".into());
+    let start = RunStart {
+        thread_id,
+        instance_id: &instance_id,
+        model_selection: &model_selection,
+        provider_thread_id: &provider_thread_id,
+        ordinal,
+        message_id: &command.message_id,
+        text: &command.text,
+        attachments: serde_json::to_value(&command.attachments).map_err(json_error)?,
+        creation_source: &creation_source,
+        status: "starting",
+        checkpoint_scope_id: scope.as_ref().map(|_| scope_id.as_str()),
+        now: &now,
+    };
+    let RunIds { run, node } = start.ids();
+    let mut events = vec![
+        Event::new(
+            thread_id,
+            "provider-thread.updated",
+            &now,
+            canonical_provider_thread(provider_thread),
+        )
+        .driver(driver.as_deref())
+        .instance(Some(&instance_id)),
+    ];
+    events.extend(start.events(false));
+    if let Some(scope) = scope.as_mut() {
+        scope["runId"] = json!(run);
+        scope["nodeId"] = json!(node);
+        scope["createdAt"] = json!(now);
+        events.push(
+            Event::new(thread_id, "checkpoint-scope.created", &now, scope.clone())
+                .run(Some(&run))
+                .node(Some(&node))
+                .instance(Some(&instance_id)),
+        );
+    }
+    events.extend(start.message_events());
+    Ok(Plan {
+        events,
+        effects: vec![Effect {
+            id: format!("effect:{}:provider-turn.start:{run}", command.command_id),
+            command_id: command.command_id.clone(),
+            thread_id: thread_id.to_owned(),
+            request: json!({"type": "provider-turn.start", "runId": run}),
+        }],
+    })
+}
+
+/// `runtime-request.respond` for a live approval or question.
+pub fn decide_respond(
+    connection: &Connection,
+    command: &RuntimeRequestRespond,
+) -> Result<Plan, Refusal> {
+    let thread_id = command.thread_id.as_str();
+    let request = require(
+        connection,
+        "orchestration_v2_projection_runtime_requests",
+        "runtime_request_id",
+        &command.request_id,
+        "Runtime request",
+    )
+    .map_err(|_| {
+        Refusal(format!(
+            "Runtime request {} was not found.",
+            command.request_id
+        ))
+    })?;
+    let status = str_field(&request, "status").unwrap_or_default();
+    if status != "pending" {
+        return Err(Refusal(format!(
+            "Runtime request {} is {status}.",
+            command.request_id
+        )));
+    }
+    let capability = &request["responseCapability"];
+    if str_field(capability, "type") != Some("live") {
+        return Err(Refusal(
+            "This server answers only live runtime requests.".into(),
+        ));
+    }
+    let provider_session_id = str_field(capability, "providerSessionId")
+        .unwrap_or_default()
+        .to_owned();
+    let session = read_payload(
+        connection,
+        "orchestration_v2_projection_provider_sessions",
+        "provider_session_id",
+        &provider_session_id,
+    )
+    .map_err(sql)?
+    .ok_or_else(|| {
+        Refusal(format!(
+            "Provider session {provider_session_id} was not found."
+        ))
+    })?;
+    let node_id = str_field(&request, "nodeId").unwrap_or_default().to_owned();
+    let node = read_payload(
+        connection,
+        "orchestration_v2_projection_nodes",
+        "node_id",
+        &node_id,
+    )
+    .map_err(sql)?;
+    let item = request_turn_item(connection, thread_id, &command.request_id)?;
+    let decision = command
+        .decision
+        .as_ref()
+        .and_then(|decision| enum_text(&Some(decision)));
+    let answers = command.answers.clone().map(|answers| {
+        answers
+            .into_iter()
+            .map(|(id, answer)| {
+                let answer = match answer {
+                    Value::Object(object) if object.contains_key("answers") => {
+                        object.get("answers").cloned().unwrap_or(Value::Null)
+                    }
+                    other => other,
+                };
+                (id, answer)
+            })
+            .collect::<Map<String, Value>>()
+    });
+    if let (Some(item), Some(answers)) = (&item, &answers)
+        && str_field(item, "type") == Some("user_input_request")
+    {
+        let ids: Vec<&str> = item["questions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|q| str_field(q, "id"))
+            .collect();
+        if let Some(unknown) = answers.keys().find(|key| !ids.contains(&key.as_str())) {
+            return Err(Refusal(format!(
+                "No question has the id \"{unknown}\". Key each answer by a question id."
+            )));
+        }
+    }
+    let cancelled = matches!(decision.as_deref(), Some("decline" | "cancel"));
+    let resolved_status = if cancelled { "cancelled" } else { "completed" };
+    let mut replies = Vec::new();
+    if let Some(item) = item
+        .as_ref()
+        .filter(|item| str_field(item, "type") == Some("user_input_request"))
+        && !cancelled
+    {
+        for question in item["questions"].as_array().into_iter().flatten() {
+            let answer = answers
+                .as_ref()
+                .and_then(|answers| answers.get(str_field(question, "id").unwrap_or_default()));
+            let text = match answer {
+                Some(Value::String(text)) if !text.trim().is_empty() => text.clone(),
+                Some(Value::Array(items)) if !items.is_empty() => items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                _ => continue,
+            };
+            replies.push(format!(
+                "{}\n{}",
+                str_field(question, "question").unwrap_or_default(),
+                text.trim()
+            ));
+        }
+    }
+    let now = crate::time::now_iso();
+    let run_id = node
+        .as_ref()
+        .and_then(|node| str_field(node, "runId"))
+        .map(str::to_owned);
+    let driver = str_field(&session, "driver").map(str::to_owned);
+    let instance = str_field(&session, "providerInstanceId").map(str::to_owned);
+    let mut events = Vec::new();
+    if !replies.is_empty() {
+        let message_id = format!("async-answer:{}", command.request_id);
+        let text = replies.join("\n\n");
+        let provider_thread_id = item
+            .as_ref()
+            .and_then(|item| str_field(item, "providerThreadId"))
+            .or_else(|| node.as_ref().and_then(|n| str_field(n, "providerThreadId")))
+            .map(str::to_owned);
+        let ordinal = next_turn_item_ordinal(connection, thread_id)?;
+        let creation_source = command
+            .extra
+            .get("creationSource")
+            .and_then(Value::as_str)
+            .unwrap_or("web")
+            .to_owned();
+        events.push(
+            Event::new(
+                thread_id,
+                "message.updated",
+                &now,
+                json!({
+                    "id": message_id,
+                    "threadId": thread_id,
+                    "runId": run_id,
+                    "nodeId": node_id,
+                    "role": "user",
+                    "text": text,
+                    "attachments": [],
+                    "streaming": false,
+                    "createdBy": "user",
+                    "creationSource": creation_source,
+                    "createdAt": now,
+                    "updatedAt": now,
+                }),
+            )
+            .run(run_id.as_deref())
+            .node(Some(&node_id)),
+        );
+        events.push(
+            Event::new(
+                thread_id,
+                "turn-item.updated",
+                &now,
+                json!({
+                    "id": ids::user_turn_item(&message_id),
+                    "threadId": thread_id,
+                    "runId": run_id,
+                    "nodeId": node_id,
+                    "providerThreadId": provider_thread_id,
+                    "providerTurnId": super::or_null(&request, "providerTurnId"),
+                    "nativeItemRef": null,
+                    "parentItemId": null,
+                    "ordinal": ordinal,
+                    "status": "completed",
+                    "title": null,
+                    "startedAt": now,
+                    "completedAt": now,
+                    "updatedAt": now,
+                    "type": "user_message",
+                    "messageId": message_id,
+                    "inputIntent": "steer",
+                    "text": text,
+                    "attachments": [],
+                    "createdBy": "user",
+                    "creationSource": creation_source,
+                }),
+            )
+            .run(run_id.as_deref())
+            .node(Some(&node_id)),
+        );
+    }
+    let mut resolved = request.clone();
+    resolved["status"] = json!("resolved");
+    resolved["resolvedAt"] = json!(now);
+    if let Some(decision) = &decision {
+        resolved["decision"] = json!(decision);
+    }
+    if let Some(feedback) = &command.feedback {
+        resolved["feedback"] = json!(feedback);
+    }
+    if let Some(answers) = &answers {
+        resolved["answers"] = Value::Object(answers.clone());
+    }
+    let tag = |event: Event| {
+        event
+            .run(run_id.as_deref())
+            .driver(driver.as_deref())
+            .instance(instance.as_deref())
+    };
+    events.push(tag(Event::new(
+        thread_id,
+        "runtime-request.updated",
+        &now,
+        resolved,
+    )
+    .node(Some(&node_id))));
+    if let Some(mut node) = node {
+        node["status"] = json!(resolved_status);
+        node["completedAt"] = json!(now);
+        events.push(tag(
+            Event::new(thread_id, "node.updated", &now, node).node(Some(&node_id))
+        ));
+    }
+    if let Some(mut item) = item {
+        let item_node = str_field(&item, "nodeId").map(str::to_owned);
+        if str_field(&item, "type") == Some("user_input_request")
+            && let Some(answers) = &answers
+        {
+            let question_text: Map<String, Value> = item["questions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|q| {
+                    (
+                        str_field(q, "id").unwrap_or_default().to_owned(),
+                        super::or_null(q, "question"),
+                    )
+                })
+                .collect();
+            let answer = json!({
+                "requestId": command.request_id,
+                "answers": answers,
+                "attachmentsByQuestionId": command.extra.get("attachmentsByQuestionId").cloned().unwrap_or_else(|| json!({})),
+                "questionTextById": question_text,
+            });
+            item["questionAnswer"] = answer;
+        }
+        item["status"] = json!(resolved_status);
+        item["completedAt"] = json!(now);
+        item["updatedAt"] = json!(now);
+        events.push(tag(
+            Event::new(thread_id, "turn-item.updated", &now, item).node(item_node.as_deref())
+        ));
+    }
+    let mut request_effect = json!({
+        "type": "runtime-request.respond",
+        "providerSessionId": provider_session_id,
+        "requestId": command.request_id,
+    });
+    if let Some(decision) = &decision {
+        request_effect["decision"] = json!(decision);
+    }
+    if let Some(feedback) = &command.feedback {
+        request_effect["feedback"] = json!(feedback);
+    }
+    if let Some(answers) = &answers {
+        request_effect["answers"] = Value::Object(answers.clone());
+    }
+    Ok(Plan {
+        events,
+        effects: vec![Effect {
+            id: format!(
+                "effect:{}:runtime-request.respond:{}",
+                command.command_id, command.request_id
+            ),
+            command_id: command.command_id.clone(),
+            thread_id: thread_id.to_owned(),
+            request: request_effect,
+        }],
+    })
+}
+
+fn request_turn_item(
+    connection: &Connection,
+    thread_id: &str,
+    request_id: &str,
+) -> Result<Option<Value>, Refusal> {
+    let text: Option<String> = connection
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = ?1 AND type IN ('approval_request', 'user_input_request')
+               AND json_extract(payload_json, '$.requestId') = ?2
+             LIMIT 1",
+            rusqlite::params![thread_id, request_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    text.map(|text| super::parse_payload(&text).map_err(sql))
+        .transpose()
+}
+
+/// `ProjectionStore.getNextTurnItemOrdinal`; the commit still normalizes it into the run range.
+fn next_turn_item_ordinal(connection: &Connection, thread_id: &str) -> Result<i64, Refusal> {
+    connection
+        .query_row(
+            "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM orchestration_v2_turn_item_positions
+             WHERE thread_id = ?1",
+            [thread_id],
+            |row| row.get(0),
+        )
+        .map_err(sql)
+}
+
+/// `run.interrupt` (and `thread.stop` on the thread's active run).
+pub fn decide_interrupt(
+    connection: &Connection,
+    command_id: &str,
+    thread_id: &str,
+    run_id: Option<&str>,
+    reason: Option<&str>,
+) -> Result<Plan, Refusal> {
+    let run = match run_id {
+        Some(run_id) => require(
+            connection,
+            "orchestration_v2_projection_runs",
+            "run_id",
+            run_id,
+            "Run",
+        )?,
+        None => active_run(connection, thread_id)?
+            .ok_or_else(|| Refusal("The thread has no active run to stop.".into()))?,
+    };
+    let run_id = str_field(&run, "id").unwrap_or_default().to_owned();
+    let status = str_field(&run, "status").unwrap_or_default().to_owned();
+    let not_interruptible = || Refusal(format!("Run {run_id} is not interruptible."));
+    let node_id = str_field(&run, "rootNodeId").unwrap_or_default().to_owned();
+    let root = read_payload(
+        connection,
+        "orchestration_v2_projection_nodes",
+        "node_id",
+        &node_id,
+    )
+    .map_err(sql)?
+    .ok_or_else(not_interruptible)?;
+    let provider_thread_id = str_field(&run, "providerThreadId")
+        .ok_or_else(not_interruptible)?
+        .to_owned();
+    let provider_thread = read_payload(
+        connection,
+        "orchestration_v2_projection_provider_threads",
+        "provider_thread_id",
+        &provider_thread_id,
+    )
+    .map_err(sql)?
+    .ok_or_else(not_interruptible)?;
+    let attempt_id = str_field(&run, "activeAttemptId")
+        .unwrap_or_default()
+        .to_owned();
+    let provider_turn: Option<Value> = connection
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_provider_turns
+             WHERE thread_id = ?1 AND run_attempt_id = ?2 ORDER BY ordinal DESC LIMIT 1",
+            rusqlite::params![thread_id, attempt_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(sql)?
+        .map(|text| super::parse_payload(&text))
+        .transpose()
+        .map_err(sql)?
+        .filter(|turn| status == "running" || str_field(turn, "status") == Some("running"));
+    let instance = str_field(&run, "providerInstanceId").map(str::to_owned);
+    let now = crate::time::now_iso();
+    let message = reason.unwrap_or(RUN_STOPPED_BY_USER);
+    let request_item_id = ids::run_signal_item(&run_id, "interrupt-request");
+    let ordinal = next_turn_item_ordinal(connection, thread_id)?;
+    let request_item = json!({
+        "id": request_item_id,
+        "threadId": thread_id,
+        "runId": run_id,
+        "nodeId": node_id,
+        "providerThreadId": provider_thread_id,
+        "providerTurnId": provider_turn.as_ref().map_or(Value::Null, |t| super::or_null(t, "id")),
+        "nativeItemRef": null,
+        "parentItemId": null,
+        "ordinal": ordinal,
+        "status": "completed",
+        "title": "Interrupt requested",
+        "startedAt": now,
+        "completedAt": now,
+        "updatedAt": now,
+        "type": "run_interrupt_request",
+        "message": message,
+    });
+    let tag = |event: Event| {
+        event
+            .run(Some(&run_id))
+            .node(Some(&node_id))
+            .instance(instance.as_deref())
+    };
+    let stop_tasks = Effect {
+        id: format!("effect:{command_id}:delegated-tasks.stop"),
+        command_id: command_id.to_owned(),
+        thread_id: thread_id.to_owned(),
+        request: json!({"type": "delegated-tasks.stop"}),
+    };
+    let Some(provider_turn) = provider_turn else {
+        if !matches!(status.as_str(), "preparing" | "starting" | "running") {
+            return Err(not_interruptible());
+        }
+        // Stopped before the provider turn started: settle the run here.
+        let attempt = require(
+            connection,
+            "orchestration_v2_projection_run_attempts",
+            "attempt_id",
+            &attempt_id,
+            "Run attempt",
+        )?;
+        let mut events = vec![
+            tag(Event::new(
+                thread_id,
+                "turn-item.updated",
+                &now,
+                request_item,
+            )),
+            tag(Event::new(
+                thread_id,
+                "turn-item.updated",
+                &now,
+                json!({
+                    "id": ids::run_signal_item(&run_id, "interrupt-result"),
+                    "threadId": thread_id,
+                    "runId": run_id,
+                    "nodeId": node_id,
+                    "providerThreadId": provider_thread_id,
+                    "providerTurnId": null,
+                    "nativeItemRef": null,
+                    "parentItemId": request_item_id,
+                    "ordinal": ordinal + 1,
+                    "status": "interrupted",
+                    "title": "Interrupted",
+                    "startedAt": now,
+                    "completedAt": now,
+                    "updatedAt": now,
+                    "type": "run_interrupt_result",
+                    "message": "Run interrupted before provider start",
+                }),
+            )),
+        ];
+        let settle = |mut value: Value| {
+            value["status"] = json!("interrupted");
+            value["completedAt"] = json!(now);
+            value
+        };
+        events.push(tag(Event::new(
+            thread_id,
+            "run-attempt.updated",
+            &now,
+            settle(attempt),
+        )));
+        let scope_id = str_field(&root, "checkpointScopeId").map(str::to_owned);
+        events.push(tag(Event::new(
+            thread_id,
+            "node.updated",
+            &now,
+            settle(root),
+        )));
+        events.push(tag(Event::new(thread_id, "run.updated", &now, settle(run))));
+        let mut effects = vec![stop_tasks];
+        if let Some(scope_id) = scope_id {
+            effects.push(checkpoint_capture_effect(thread_id, &run_id, &scope_id));
+        }
+        return Ok(Plan { events, effects });
+    };
+    let provider_session_id = super::or_null(&provider_thread, "providerSessionId");
+    let turn_id = str_field(&provider_turn, "id")
+        .unwrap_or_default()
+        .to_owned();
+    Ok(Plan {
+        events: vec![tag(Event::new(
+            thread_id,
+            "turn-item.updated",
+            &now,
+            request_item,
+        ))],
+        effects: vec![
+            stop_tasks,
+            Effect {
+                id: format!("effect:{command_id}:provider-turn.interrupt:{turn_id}"),
+                command_id: command_id.to_owned(),
+                thread_id: thread_id.to_owned(),
+                request: json!({
+                    "type": "provider-turn.interrupt",
+                    "providerSessionId": provider_session_id,
+                    "providerThreadId": provider_thread_id,
+                    "providerTurnId": turn_id,
+                }),
+            },
+        ],
+    })
+}
+
+pub fn checkpoint_capture_effect(thread_id: &str, run_id: &str, scope_id: &str) -> Effect {
+    Effect {
+        id: format!("effect:checkpoint.capture:{run_id}"),
+        command_id: format!("command:effect:checkpoint.capture:{run_id}"),
+        thread_id: thread_id.to_owned(),
+        request: json!({"type": "checkpoint.capture", "runId": run_id, "scopeId": scope_id}),
+    }
+}
+
+/// Provider threads keep the schema's key order as fields appear over their life.
+pub fn canonical_provider_thread(value: Value) -> Value {
+    const KEYS: &[&str] = &[
+        "id",
+        "driver",
+        "providerInstanceId",
+        "providerSessionId",
+        "appThreadId",
+        "ownerNodeId",
+        "nativeThreadRef",
+        "nativeConversationHeadRef",
+        "status",
+        "firstRunOrdinal",
+        "lastRunOrdinal",
+        "handoffIds",
+        "forkedFrom",
+        "pendingBackgroundTasks",
+        "contextUsage",
+        "nativeMetadata",
+        "goal",
+        "createdAt",
+        "updatedAt",
+    ];
+    reorder(value, KEYS)
+}
+
+pub fn reorder(value: Value, keys: &[&str]) -> Value {
+    let Value::Object(mut object) = value else {
+        return value;
+    };
+    let mut ordered = Map::new();
+    for key in keys {
+        if let Some(entry) = object.remove(*key) {
+            ordered.insert((*key).to_owned(), entry);
+        }
+    }
+    ordered.append(&mut object);
+    Value::Object(ordered)
+}
+
+/// A serde enum's wire spelling.
+pub fn enum_text<T: serde::Serialize>(value: &T) -> Option<String> {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+}
+
+fn json_error(error: serde_json::Error) -> Refusal {
+    Refusal(error.to_string())
+}

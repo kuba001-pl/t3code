@@ -1,14 +1,22 @@
-//! Orchestration v2 read side: the projection tables the Node server writes, served in the exact
-//! wire shapes of `packages/contracts/src/orchestrationV2.ts`.
+//! Orchestration v2: the projection tables the Node server writes, served in the exact wire
+//! shapes of `packages/contracts/src/orchestrationV2.ts`, and the write path that keeps them
+//! (commands → [`sink`] → effects on the [`worker`]).
 //!
 //! Stored `payload_json` is already the Effect-encoded form, so rows pass through as JSON values.
 //! What the TS server adds on top (decoding defaults, DateTime re-encoding, derived shell fields,
 //! wire-only omissions) is reproduced here explicitly.
 
+pub mod commands;
+pub mod engine;
+pub mod ids;
+pub mod live;
 pub mod mcp_tools;
+pub mod runtime;
 pub mod shell;
+pub mod sink;
 pub mod thread;
 pub mod wire;
+pub mod worker;
 
 use serde_json::{Map, Value};
 

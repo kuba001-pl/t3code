@@ -28,6 +28,11 @@ cargo run -p t3-client --example t3-probe -- --url http://127.0.0.1:3773 \
   --pair '<pairing link>' --token-file /tmp/t3-token
 ```
 
+The server runs ACP agents configured in the home's `settings.json` as `acpRegistry`
+instances with `source: "local"`. For a free agent, point `devReplay` at the dev-only
+replay agent: `commandPath` = `rust/target/debug/t3-dev-replay`, `commandArgs` =
+`["<checkout>/apps/server/scripts"]` (where its recorded transcripts live).
+
 Linux needs the usual GPUI system libraries: xkbcommon, wayland, xcb, vulkan,
 fontconfig, freetype.
 
