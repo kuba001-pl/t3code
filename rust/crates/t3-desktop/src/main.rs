@@ -62,17 +62,19 @@ fn open_main_window(cx: &mut App) {
     let opened = gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| Workspace::new(window, cx))
     });
+    // Debug builds can be driven through `T3_DESKTOP_AUTOMATION` (see `automation.rs`).
+    #[cfg(debug_assertions)]
     cx.spawn(async move |cx| {
         let (window, workspace): (gpui_kit::AnyWindowHandle, gpui_kit::Entity<Workspace>) =
             opened.await?;
-        #[cfg(debug_assertions)]
         if let Ok(path) = std::env::var("T3_DESKTOP_AUTOMATION") {
             cx.update(|cx| automation::start(path, window, workspace.downgrade(), cx));
         }
-        let _ = (window, workspace);
         gpui_kit::Result::<()>::Ok(())
     })
     .detach_and_log_err(cx);
+    #[cfg(not(debug_assertions))]
+    opened.detach_and_log_err(cx);
 }
 
 fn main() {

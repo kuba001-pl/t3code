@@ -31,6 +31,13 @@ cargo run -p t3-client --example t3-probe -- --url http://127.0.0.1:3773 \
 Linux needs the usual GPUI system libraries: xkbcommon, wayland, xcb, vulkan,
 fontconfig, freetype.
 
+The desktop app pairs on first launch (paste a pairing link) and keeps the credential in
+`$XDG_CONFIG_HOME/t3code-desktop/server.json` (mode 0600); `T3_DESKTOP_CONFIG_DIR` points it
+elsewhere, `T3_DESKTOP_THEME=dark|light` overrides the system appearance. Debug builds also
+read commands from the file or FIFO named by `T3_DESKTOP_AUTOMATION`, one per line (`pair`,
+`select`, `new-thread`, `model`, `type`, `send`, `approve`, `choose`, `interrupt`, ...; see
+`crates/t3-desktop/src/automation.rs`), so flows can be driven where input cannot be injected.
+
 ## Check
 
 ```sh

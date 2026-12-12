@@ -221,7 +221,7 @@ impl ThreadView {
                         .child(icon(mode_icon, px(14.), theme.muted_foreground))
                         .child(mode_label)
                         .on_click(move |_, _, cx| {
-                            session.update(cx, |session, cx| session.cycle_draft_runtime_mode(cx));
+                            session.update(cx, Session::cycle_draft_runtime_mode);
                         }),
                 ),
             ))
@@ -402,7 +402,7 @@ fn render_row(
                         *expanded,
                         &theme,
                         move |cx| {
-                            model_entity.update(cx, |model, cx| model.toggle(key.clone(), cx))
+                            model_entity.update(cx, |model, cx| model.toggle(key.clone(), cx));
                         },
                     ))
                     .into_any_element(),
@@ -603,7 +603,7 @@ fn user_message(item: &TurnItem, theme: &Theme) -> AnyElement {
 /// `ChatMarkdown` typography: 14px body with 10.4px paragraph gaps, 18px semibold `h2`,
 /// borderless tables with a semibold header, 13px code blocks.
 fn chat_markdown_style(theme: &Theme) -> TextViewStyle {
-    let mut table = StyleRefinement::default();
+    let mut table = StyleRefinement::default().bg(gpui_kit::transparent_black());
     table.border_widths.top = Some(px(0.).into());
     table.border_widths.bottom = Some(px(0.).into());
     table.border_widths.left = Some(px(0.).into());

@@ -161,14 +161,13 @@ fn run(
                 {
                     break;
                 }
-                session.update(cx, |session, cx| session.cycle_draft_runtime_mode(cx));
+                session.update(cx, super::session::Session::cycle_draft_runtime_mode);
             }
         }
         "picker" => {
             let open = rest != "close";
             composer.update(cx, |composer, cx| composer.set_picker_open(open, cx));
         }
-        "toggle-project" => session.update(cx, |session, cx| session.toggle_project(rest, cx)),
         "activate" => window.activate_window(),
         "scroll-top" => {
             let list = session.read(cx).thread.read(cx).list.clone();

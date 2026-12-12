@@ -614,6 +614,72 @@ pub fn signatures(rows: &[Row], detail: &ThreadDetail) -> Vec<(Row, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use t3_client::t3_protocol::thread::ThreadStreamItem;
+
+    /// The first thread snapshot in a captured fixture (`t3-protocol/tests/fixtures`).
+    fn fixture_detail(name: &str) -> ThreadDetail {
+        let path = format!(
+            "{}/../t3-protocol/tests/fixtures/{name}.ndjson",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let text = std::fs::read_to_string(path).expect("fixture");
+        for line in text.lines() {
+            let record: Value = serde_json::from_str(line).expect("record");
+            let Ok(frame) = serde_json::from_str::<Value>(record["frame"].as_str().unwrap_or(""))
+            else {
+                continue;
+            };
+            for value in frame["values"].as_array().into_iter().flatten() {
+                if value["kind"] == "snapshot" && value.get("projection").is_some() {
+                    let item: ThreadStreamItem =
+                        serde_json::from_value(value.clone()).expect("snapshot");
+                    if let ThreadStreamItem::Snapshot(snapshot) = item {
+                        return ThreadDetail::from_snapshot(*snapshot);
+                    }
+                }
+            }
+        }
+        panic!("no thread snapshot in {name}")
+    }
+
+    #[test]
+    fn a_finished_run_folds_behind_its_duration() {
+        let detail = fixture_detail("turn-dispatch-decline");
+        let expanded = HashSet::new();
+        let rows = derive(
+            &detail,
+            &Context {
+                expanded: &expanded,
+            },
+        );
+        assert!(matches!(rows[0], Row::User(_)));
+        let Row::Fold {
+            label, expanded, ..
+        } = &rows[1]
+        else {
+            panic!("fold after the prompt: {rows:?}")
+        };
+        assert!(label.starts_with("Worked for "), "{label}");
+        assert!(!expanded);
+        // Only the run's last reply stays out of the fold.
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(matches!(rows[2], Row::Assistant(_)));
+
+        let open: HashSet<String> = rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Fold { run_id, .. } => Some(format!("fold:{run_id}")),
+                _ => None,
+            })
+            .collect();
+        let unfolded = derive(&detail, &Context { expanded: &open });
+        assert!(unfolded.len() > rows.len());
+        assert!(
+            unfolded
+                .iter()
+                .any(|row| matches!(row, Row::Group { .. } | Row::Entry(_)))
+        );
+    }
 
     #[test]
     fn paths_are_shown_from_the_workspace_folder() {

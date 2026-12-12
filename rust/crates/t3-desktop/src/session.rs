@@ -71,7 +71,6 @@ pub struct Session {
     pub shell: ShellState,
     pub selection: Selection,
     pub thread: Entity<ThreadModel>,
-    pub collapsed: HashSet<ProjectId>,
     /// The permission mode a new thread starts in (the draft's "Full access" control).
     pub draft_runtime_mode: RuntimeMode,
     /// The last failed action, shown until the next one.
@@ -100,7 +99,6 @@ impl Session {
             shell: ShellState::default(),
             selection: Selection::None,
             thread,
-            collapsed: HashSet::new(),
             draft_runtime_mode: RuntimeMode::FullAccess,
             notice: None,
             streams: Vec::new(),
@@ -425,13 +423,6 @@ impl Session {
                 .first()
                 .map(|project| project.id.clone())
         })
-    }
-
-    pub fn toggle_project(&mut self, project_id: &str, cx: &mut Context<Self>) {
-        if !self.collapsed.remove(project_id) {
-            self.collapsed.insert(project_id.to_owned());
-        }
-        cx.notify();
     }
 
     fn open_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {

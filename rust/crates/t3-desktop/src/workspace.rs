@@ -19,6 +19,8 @@ use crate::ui::{ButtonKind, button, icon, theme};
 
 pub struct Workspace {
     pub session: Entity<Session>,
+    /// Driven by the debug automation hook.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub composer: Entity<Composer>,
     sidebar: AnyView,
     thread_view: AnyView,
