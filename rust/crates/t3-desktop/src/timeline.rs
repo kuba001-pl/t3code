@@ -694,6 +694,111 @@ mod tests {
         assert_eq!(display_path("/etc/hosts", "/tmp/m5-scratch"), "/etc/hosts");
     }
 
+    /// `runs` copies of the fixture's finished run, the last one still streaming its reply.
+    fn long_thread(runs: u64) -> ThreadDetail {
+        let template = fixture_detail("turn-dispatch-decline");
+        let mut detail = template.clone();
+        detail.runs.clear();
+        detail.items.clear();
+        detail.rows.clear();
+        for run_ix in 1..=runs {
+            let mut run = serde_json::to_value(&template.runs[0]).unwrap();
+            let run_id = format!("run:synthetic:{run_ix}");
+            run["id"] = run_id.clone().into();
+            run["ordinal"] = run_ix.into();
+            let last = run_ix == runs;
+            if last {
+                run["status"] = "running".into();
+                run["completedAt"] = Value::Null;
+            }
+            detail.runs.push(serde_json::from_value(run).unwrap());
+            let count = template.rows.len();
+            for (k, row) in template.rows.iter().enumerate() {
+                let mut item = serde_json::to_value(&row.item).unwrap();
+                let id = format!("{}#{run_ix}", row.item.base.id);
+                item["id"] = id.clone().into();
+                item["runId"] = run_id.clone().into();
+                item["ordinal"] = (run_ix * 1_000_000 + k as u64).into();
+                if last && k == count - 1 {
+                    item["type"] = "assistant_message".into();
+                    item["messageId"] = format!("message#{run_ix}").into();
+                    item["text"] = "".into();
+                    item["streaming"] = true.into();
+                    item["status"] = "running".into();
+                }
+                let item: TurnItem = serde_json::from_value(item).unwrap();
+                detail.items.push(item.clone());
+                detail
+                    .rows
+                    .push(t3_client::t3_protocol::thread::ProjectedTurnItem {
+                        position: detail.rows.len() as u64,
+                        visibility: "local".into(),
+                        source_thread_id: item.base.thread_id.clone(),
+                        source_item_id: id,
+                        item,
+                    });
+            }
+        }
+        detail
+    }
+
+    /// Streaming cost over a long thread: store apply plus the timeline update, per delta.
+    /// `cargo test -p t3-desktop --lib streaming_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing measurement, run by hand"]
+    fn streaming_cost_on_a_long_thread() {
+        use std::time::Instant;
+        use t3_client::t3_protocol::thread::{TextDelta, TextDeltaTarget};
+
+        let mut detail = long_thread(200);
+        let streaming_id = detail.rows.last().unwrap().item.base.id.clone();
+        let occurred_at = detail.rows.last().unwrap().item.base.updated_at.clone();
+        let expanded = HashSet::new();
+        let context = Context {
+            expanded: &expanded,
+        };
+        let mut rows = derive(&detail, &context);
+        let mut sigs = signatures(&rows, &detail);
+        println!("rows: {} items, {} timeline rows", detail.rows.len(), rows.len());
+
+        let chunk = "streamed words, ";
+        let (mut store_time, mut timeline_time) = (Default::default(), Default::default());
+        let mut offset = 0u64;
+        for n in 0..200u64 {
+            let delta = TextDelta {
+                sequence: detail.cursor + 1 + n,
+                target: TextDeltaTarget::TurnItem,
+                id: streaming_id.clone(),
+                offset,
+                chunk: chunk.into(),
+                occurred_at: occurred_at.clone(),
+                mirror_item_id: None,
+                updated_at: Some(format!("2026-12-12T13:{:02}:{:02}.000Z", n / 60, n % 60)),
+                mirror_updated_at: None,
+                done: None,
+            };
+            offset += chunk.len() as u64;
+            let started = Instant::now();
+            let _change = detail.apply(ThreadStreamItem::TextDelta(delta)).unwrap();
+            let applied = Instant::now();
+            let next = derive(&detail, &context);
+            let next_sigs = signatures(&next, &detail);
+            let splice = diff(&sigs, &next_sigs);
+            assert!(splice.is_some());
+            rows = next;
+            sigs = next_sigs;
+            store_time += applied - started;
+            timeline_time += applied.elapsed();
+        }
+        let per = |total: std::time::Duration| total.as_secs_f64() * 1e6 / 200.;
+        println!(
+            "per delta: store {:.1} µs, timeline {:.1} µs (rows {})",
+            per(store_time),
+            per(timeline_time),
+            rows.len()
+        );
+    }
+
     #[test]
     fn diff_finds_the_changed_middle() {
         let row = |n: usize| (Row::Entry(n), String::new());
