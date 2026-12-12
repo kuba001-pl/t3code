@@ -363,6 +363,9 @@ pub(crate) async fn stream_emulator(grpc: EmulatorGrpc, max_side: u32) -> Result
         .into_inner();
     let (tx, rx) = channel();
     tokio::spawn(async move {
+        // The emulator also resends an unchanged screen every few seconds; those are dropped
+        // here rather than re-encoded and re-sent to every viewer.
+        let mut last: Vec<u8> = Vec::new();
         loop {
             let next = tokio::select! {
                 next = stream.message() => next,
@@ -386,6 +389,10 @@ pub(crate) async fn stream_emulator(grpc: EmulatorGrpc, max_side: u32) -> Result
             if width == 0 || image.image.len() < (width * height * 3) as usize {
                 continue;
             }
+            if image.image == last {
+                continue;
+            }
+            last.clone_from(&image.image);
             let frame = LiveFrame::Raw {
                 width,
                 height,

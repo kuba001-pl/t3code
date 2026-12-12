@@ -265,7 +265,7 @@ fn run(
                     } else {
                         crate::device_stream::Phase::Move
                     };
-                    let _ = panel.update(cx, |panel, cx| panel.touch(phase, x, y, cx));
+                    panel.update(cx, |panel, cx| panel.touch(phase, x, y, cx));
                 }
             })
             .detach();

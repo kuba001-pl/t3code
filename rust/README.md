@@ -23,6 +23,8 @@ cargo run -p t3-desktop          # native window (Wayland or X11)
 # Node or Rust); `t3 pair --base-dir <home>` mints a pairing link for a running server
 cargo run -p t3-server --bin t3 -- serve --base-dir <home> --port 3774
 # point the web dev client at it: in apps/web, T3CODE_PORT=3774 T3CODE_SINGLE_ORIGIN_DEV=1 vp dev
+# a bearer token for the server's /mcp endpoint (agent tools such as device_open)
+cargo run -p t3-server --bin t3 -- mcp-token --base-dir <home>
 # pair with a running T3 server, list threads, follow or start one
 cargo run -p t3-client --example t3-probe -- --url http://127.0.0.1:3773 \
   --pair '<pairing link>' --token-file /tmp/t3-token
@@ -35,7 +37,8 @@ The desktop app pairs on first launch (paste a pairing link) and keeps the crede
 `$XDG_CONFIG_HOME/t3code-desktop/server.json` (mode 0600); `T3_DESKTOP_CONFIG_DIR` points it
 elsewhere, `T3_DESKTOP_THEME=dark|light` overrides the system appearance. Debug builds also
 read commands from the file or FIFO named by `T3_DESKTOP_AUTOMATION`, one per line (`pair`,
-`select`, `new-thread`, `model`, `type`, `send`, `approve`, `choose`, `interrupt`, ...; see
+`select`, `new-thread`, `model`, `type`, `send`, `approve`, `choose`, `interrupt`,
+`right-panel`, `device-surface`, `device-open <id>`, `device-tap <x> <y>`, ...; see
 `crates/t3-desktop/src/automation.rs`), so flows can be driven where input cannot be injected.
 
 ## Check

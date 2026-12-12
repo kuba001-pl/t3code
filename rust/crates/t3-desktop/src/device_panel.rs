@@ -1070,7 +1070,7 @@ impl DevicePanel {
                 .flex()
                 .flex_wrap()
                 .gap_2()
-                .when(groups.is_empty(), |d| d.justify_center())
+                .when(groups.is_empty(), Styled::justify_center)
                 .child(
                     button(
                         "refresh-devices",

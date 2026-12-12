@@ -232,7 +232,7 @@ fn decode_jpeg(jpeg: &[u8]) -> Option<Arc<RenderImage>> {
         .ok()?
         .into_rgba8();
     // GPUI's images are BGRA.
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
