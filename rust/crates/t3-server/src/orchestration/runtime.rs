@@ -10,7 +10,7 @@ use t3_protocol::commands::{Command, ThreadLaunch};
 use super::commands;
 use super::engine::{CommitError, Engine, OwnedCommand, Published, Refusal};
 use super::thread::read_thread_snapshot;
-use super::{ids, parse_payload, str_field, worker};
+use super::{ids, mutations, parse_payload, str_field, worker};
 use crate::config::ServerConfig;
 use crate::persistence::Db;
 use crate::provider::Providers;
@@ -183,7 +183,120 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// `orchestration.dispatchCommand` for the commands this server decides.
+    /// `orchestration.dispatchCommand`: the turn-flow commands decode into their typed form, the
+    /// thread commands are decided from the JSON payload.
+    pub async fn dispatch_json(&self, payload: Value) -> Result<i64, CommitError> {
+        let kind = str_field(&payload, "type").unwrap_or_default().to_owned();
+        if matches!(
+            kind.as_str(),
+            "message.dispatch" | "runtime-request.respond" | "run.interrupt" | "thread.stop"
+        ) {
+            let command = serde_json::from_value::<Command>(payload)
+                .map_err(|error| CommitError::Invalid(error.to_string()))?;
+            if let Command::MessageDispatch(message) = &command {
+                // The run-end start can lag behind a new send; start the queue first.
+                self.start_next_queued_run(&message.thread_id).await;
+            }
+            return self.dispatch(command).await;
+        }
+        validate(&payload)?;
+        let thread_id = if kind == "thread.fork" {
+            str_field(&payload, "targetThreadId")
+        } else {
+            str_field(&payload, "threadId")
+        }
+        .unwrap_or_default()
+        .to_owned();
+        let lock = self.engine.thread_lock(&thread_id);
+        let _guard = lock.lock().await;
+        let cascade = if kind == "thread.delete" {
+            let id = thread_id.clone();
+            self.engine
+                .read(move |connection| mutations::live_side_chats(connection, &id))
+                .await?
+        } else {
+            Vec::new()
+        };
+        let mut cascade_guards = Vec::new();
+        for side_chat in &cascade {
+            cascade_guards.push(self.engine.thread_lock(side_chat).lock_owned().await);
+        }
+        let settings = self.settings();
+        let owned = OwnedCommand {
+            command_id: str_field(&payload, "commandId")
+                .unwrap_or_default()
+                .to_owned(),
+            command_type: kind.clone(),
+            thread_id: thread_id.clone(),
+        };
+        let decided_thread = thread_id.clone();
+        let sequence = self
+            .engine
+            .command(owned, move |connection| {
+                let cmd = mutations::Cmd::new(&payload, &decided_thread);
+                let now = now_iso();
+                let plan = match cmd.kind {
+                    "thread.visit" => mutations::decide_visit(connection, &cmd, &now),
+                    "thread.user-input.dismiss" => {
+                        mutations::decide_dismiss(connection, &cmd, &now)
+                    }
+                    "thread.delete" => mutations::decide_delete(connection, &cmd, &cascade, &now),
+                    "thread.auto-settle" => {
+                        mutations::decide_auto_settle(connection, &cmd, &settings, &now)
+                    }
+                    "thread.fork" => mutations::decide_fork(connection, &cmd, &settings, &now),
+                    "checkpoint.rollback" => mutations::decide_rollback(connection, &cmd, &now),
+                    "queued-run.cancel" => mutations::decide_queued_cancel(connection, &cmd, &now),
+                    "queued-run.edit" => mutations::decide_queued_edit(connection, &cmd, &now),
+                    "queue.resume" => mutations::decide_queue_resume(connection, &cmd, &now),
+                    kind if MUTATIONS.contains(&kind) => {
+                        mutations::decide_thread_mutation(connection, &cmd, &settings, &now)
+                    }
+                    other => Err(Refusal(format!(
+                        "{other} is not supported by this server yet."
+                    ))),
+                }?;
+                let unused_delete =
+                    cmd.kind == "thread.delete" && cmd.value["onlyIfUnused"] == json!(true);
+                if plan.events.is_empty()
+                    && !unused_delete
+                    && !mutations::MAY_BE_EMPTY.contains(&cmd.kind)
+                {
+                    return Err(Refusal(mutations::NO_EVENTS.into()));
+                }
+                Ok(plan)
+            })
+            .await?;
+        drop(cascade_guards);
+        if kind == "queue.resume" {
+            drop(_guard);
+            self.start_next_queued_run(&thread_id).await;
+        }
+        Ok(sequence)
+    }
+
+    /// The run-end reaction: once the thread is idle, its next queued run starts.
+    pub async fn start_next_queued_run(&self, thread_id: &str) {
+        let lock = self.engine.thread_lock(thread_id);
+        let _guard = lock.lock().await;
+        let id = thread_id.to_owned();
+        let decided = self
+            .engine
+            .read(move |connection| Ok(commands::decide_start_next_queued(connection, &id)))
+            .await;
+        match decided {
+            Ok(Ok(Some((events, effects)))) => {
+                if let Err(error) = self.engine.write(events, effects).await {
+                    eprintln!("starting the queued run of {thread_id} failed: {error}");
+                }
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(refusal)) => eprintln!("queued run of {thread_id} not started: {refusal}"),
+            Err(error) => eprintln!("queued run of {thread_id} not started: {error}"),
+        }
+    }
+
+    /// `orchestration.dispatchCommand` for the typed turn-flow commands.
     pub async fn dispatch(&self, command: Command) -> Result<i64, CommitError> {
         let (thread_id, command_type) = match &command {
             Command::MessageDispatch(c) => (c.thread_id.clone(), "message.dispatch"),
@@ -312,6 +425,178 @@ impl Orchestrator {
             Err("The accepted project command did not produce a project row.".into())
         })
     }
+}
+
+/// Commands decided by [`mutations::decide_thread_mutation`].
+const MUTATIONS: &[&str] = &[
+    "thread.archive",
+    "thread.unarchive",
+    "thread.settle",
+    "thread.unsettle",
+    "thread.snooze",
+    "thread.unsnooze",
+    "thread.auto-settle.set",
+    "thread.pin",
+    "thread.unpin",
+    "thread.pin.reorder",
+    "thread.active.reorder",
+    "thread.tag.set",
+    "thread.group.set",
+    "thread.tool-overrides.set",
+    "thread.mark-unread",
+    "thread.metadata.update",
+    "thread.pull-request.link",
+    "thread.pull-request.unlink",
+    "thread.issue.link",
+    "thread.issue.unlink",
+    "thread.runtime-mode.set",
+    "thread.interaction-mode.set",
+];
+
+/// The client command union (`OrchestrationV2Command`): every member, so an unknown type fails
+/// decoding while a known one this server does not decide is refused by name.
+const CLIENT_COMMANDS: &[&str] = &[
+    "thread.stop",
+    "thread.create",
+    "thread.archive",
+    "thread.guest-share.close",
+    "thread.guest-message.dismiss",
+    "thread.unarchive",
+    "thread.delete",
+    "thread.settle",
+    "thread.auto-settle",
+    "thread.unsettle",
+    "thread.snooze",
+    "thread.unsnooze",
+    "thread.auto-settle.set",
+    "thread.pin",
+    "thread.unpin",
+    "thread.tag.set",
+    "thread.group.set",
+    "thread.tool-overrides.set",
+    "thread.pin.reorder",
+    "thread.active.reorder",
+    "thread.visit",
+    "thread.mark-unread",
+    "thread.metadata.update",
+    "thread.pull-request.link",
+    "thread.pull-request.unlink",
+    "thread.pull-request-link.sync",
+    "thread.issue.link",
+    "thread.issue.unlink",
+    "thread.pull-request.watch",
+    "thread.pull-request.sync",
+    "thread.title.regeneration.complete",
+    "thread.runtime-mode.set",
+    "thread.interaction-mode.set",
+    "thread.model-selection.set",
+    "provider-session.detach",
+    "message.dispatch",
+    "prepared-run.release",
+    "notification.delivery.accept",
+    "prepared-run.progress",
+    "prepared-run.fail",
+    "prepared-run.retry",
+    "subagent.stop",
+    "run.interrupt",
+    "queued-message.promote-to-steer",
+    "queue.resume",
+    "queued-run.start",
+    "queued-run.reorder",
+    "queued-run.cancel",
+    "queued-run.edit",
+    "runtime-request.respond",
+    "thread.user-input.dismiss",
+    "checkpoint.rollback",
+    "thread.fork",
+    "thread.merge_back",
+    "delegated_task.request",
+    "delegated_task.wake-policy",
+    "delegated_task.completion-delivery.acknowledge",
+    "delegated_task.completion-delivery.dispose",
+    "thread.created.record",
+    "provider.switch",
+];
+
+/// The schema checks a decode would make for the keys the deciders read.
+fn validate(payload: &Value) -> Result<(), CommitError> {
+    let kind = str_field(payload, "type").unwrap_or_default();
+    if !CLIENT_COMMANDS.contains(&kind) {
+        return Err(CommitError::Invalid(format!(
+            "unknown command type {kind:?}"
+        )));
+    }
+    let strings: &[&str] = match kind {
+        "thread.fork" | "thread.merge_back" => &["commandId", "sourceThreadId", "targetThreadId"],
+        kind if kind.starts_with("delegated_task.") || kind == "thread.created.record" => {
+            &["commandId", "parentThreadId"]
+        }
+        "thread.visit" => &["commandId", "threadId", "visitedAt"],
+        "thread.snooze" => &["commandId", "threadId", "snoozedUntil"],
+        "thread.unsettle" | "thread.unsnooze" => &["commandId", "threadId", "reason"],
+        "thread.auto-settle" => &["commandId", "threadId", "snapshotAt"],
+        "thread.pin.reorder" | "thread.active.reorder" => &["commandId", "threadId", "orderKey"],
+        "thread.tag.set" => &["commandId", "threadId", "tag"],
+        "thread.pull-request.link" => &[
+            "commandId",
+            "threadId",
+            "host",
+            "repository",
+            "url",
+            "source",
+        ],
+        "thread.pull-request.unlink" => &["commandId", "threadId", "host", "repository"],
+        "thread.issue.link" => &[
+            "commandId",
+            "threadId",
+            "tracker",
+            "host",
+            "scope",
+            "key",
+            "projectId",
+            "url",
+            "displayKey",
+            "title",
+            "source",
+        ],
+        "thread.issue.unlink" => &["commandId", "threadId", "tracker", "host", "scope", "key"],
+        "thread.runtime-mode.set" => &["commandId", "threadId", "runtimeMode"],
+        "thread.interaction-mode.set" => &["commandId", "threadId", "interactionMode"],
+        "thread.user-input.dismiss" => &["commandId", "threadId", "requestId"],
+        "checkpoint.rollback" => &["commandId", "threadId", "scopeId", "checkpointId"],
+        "queued-run.cancel" => &["commandId", "threadId", "runId"],
+        "queued-run.edit" => &["commandId", "threadId", "runId", "text"],
+        _ => &["commandId", "threadId"],
+    };
+    for key in strings {
+        if !payload.get(*key).is_some_and(Value::is_string) {
+            return Err(CommitError::Invalid(format!(
+                "{kind}: {key} is missing or not a string"
+            )));
+        }
+    }
+    let present: &[&str] = match kind {
+        "thread.auto-settle.set" => &["enabled"],
+        "thread.tag.set" => &["tagged"],
+        "thread.group.set" => &["group"],
+        "thread.tool-overrides.set" => &["toolOverrides"],
+        "thread.pull-request.link" | "thread.pull-request.unlink" => &["number"],
+        "thread.fork" => &["sourcePoint"],
+        _ => &[],
+    };
+    for key in present {
+        if payload.get(*key).is_none() {
+            return Err(CommitError::Invalid(format!("{kind}: {key} is missing")));
+        }
+    }
+    if kind == "thread.visit"
+        && str_field(payload, "searchQuery").is_some_and(|q| q.encode_utf16().count() > 200)
+    {
+        return Err(CommitError::Invalid(
+            "thread.visit: searchQuery is longer than 200 characters".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// What `projects.mutate` tells the client about refusals other than an invalid or non-empty

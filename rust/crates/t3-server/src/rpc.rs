@@ -198,23 +198,20 @@ fn dispatch_error(command: &Value, error: &CommitError) -> Value {
         "commandType": command.get("type").cloned().unwrap_or(Value::Null),
         "message": match error {
             CommitError::Refused(refusal) => refusal.0.clone(),
-            CommitError::Storage(_) => "Failed to dispatch orchestration V2 command".to_owned(),
+            CommitError::Storage(_) | CommitError::Invalid(_) => {
+                "Failed to dispatch orchestration V2 command".to_owned()
+            }
         },
         "detail": error.to_string(),
     })
 }
 
 async fn dispatch_command(state: &SharedState, payload: Value) -> Reply {
-    let command = match serde_json::from_value::<t3_protocol::commands::Command>(payload.clone()) {
-        Ok(command) => command,
-        Err(error) => {
-            return Reply::Exit(die(format!(
-                "Expected OrchestrationV2Command, got an undecodable payload: {error}"
-            )));
-        }
-    };
-    match state.orchestrator.dispatch(command).await {
+    match state.orchestrator.dispatch_json(payload.clone()).await {
         Ok(sequence) => success(json!({"sequence": sequence})),
+        Err(CommitError::Invalid(error)) => Reply::Exit(die(format!(
+            "Expected OrchestrationV2Command, got an undecodable payload: {error}"
+        ))),
         Err(error) => Reply::Exit(fail(dispatch_error(&payload, &error))),
     }
 }

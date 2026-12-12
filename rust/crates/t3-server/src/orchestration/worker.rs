@@ -377,7 +377,7 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
             let scope_id = str_field(payload, "scopeId").unwrap_or_default().to_owned();
             let thread_id = effect.thread_id.clone();
             let command_id = effect.command_id.clone();
-            orchestrator
+            let captured = orchestrator
                 .engine
                 .command(
                     OwnedCommand {
@@ -391,9 +391,24 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
                 )
                 .await
                 .map(|_| ())
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string());
+            // The run-end reaction waits for the capture, then starts the next queued run.
+            orchestrator.start_next_queued_run(&effect.thread_id).await;
+            captured
         }
-        "delegated-tasks.stop" => Ok(()),
+        "provider-session.detach" => {
+            orchestrator
+                .providers
+                .detach(str_field(payload, "providerSessionId").unwrap_or_default())
+                .await;
+            Ok(())
+        }
+        // No terminals, previews, scheduled tasks or session titles exist on this server.
+        "delegated-tasks.stop"
+        | "terminal.cleanup"
+        | "preview.cleanup"
+        | "scheduled-tasks.cleanup"
+        | "provider-session.apply-thread-title" => Ok(()),
         other => Err(format!("{other} effects are not supported by this server")),
     };
     let effect_id = effect.effect_id.clone();

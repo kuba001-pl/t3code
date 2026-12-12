@@ -1,0 +1,2327 @@
+//! Client thread commands outside the turn flow (`Orchestrator.ts` `dispatchThreadVisit`,
+//! `dispatchThreadMutation`, `planThreadDeletion`, `dispatchThreadFork`,
+//! `dispatchCheckpointRollback`, `dispatchThreadUserInputDismiss` and the queued-run commands).
+//! Each decision reads the projections inside the commit's write transaction and returns the
+//! events and effects Node commits for the same command.
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Map, Value, json};
+
+use super::engine::{Plan, Refusal};
+use super::shell::decode_app_thread;
+use super::sink::{Effect, Event, read_payload};
+use super::{date_ms, ids, or_null, parse_payload, str_field};
+use crate::time::{format_iso, normalize_iso, parse_iso};
+
+/// `OrchestrationV2AppThread` field order: the encoded form keeps it and drops unknown keys.
+const THREAD_KEYS: &[&str] = &[
+    "createdBy",
+    "creationSource",
+    "id",
+    "projectId",
+    "title",
+    "providerInstanceId",
+    "modelSelection",
+    "runtimeMode",
+    "interactionMode",
+    "branch",
+    "worktreePath",
+    "linkedPullRequest",
+    "pullRequests",
+    "branchPullRequest",
+    "issues",
+    "activeProviderThreadId",
+    "historyOrigin",
+    "linkOrigin",
+    "delegatedFrom",
+    "workflowRun",
+    "handoff",
+    "movedSubagentBranches",
+    "lineage",
+    "forkedFrom",
+    "createdAt",
+    "updatedAt",
+    "archivedAt",
+    "settledOverride",
+    "settledAt",
+    "unsettledAt",
+    "snoozedUntil",
+    "snoozedAt",
+    "lastSnoozeWakeAt",
+    "limitRecovery",
+    "guestShare",
+    "pinnedAt",
+    "autoSettleDisabledAt",
+    "pinOrderKey",
+    "activeOrderKey",
+    "activeOrderAt",
+    "tags",
+    "group",
+    "toolOverrides",
+    "lastVisitedAt",
+    "opens",
+    "titleRegeneration",
+    "lastTitleRegeneration",
+    "titleRenamed",
+    "rollbackRequestId",
+    "rollbackFailure",
+    "rollbackUnrestored",
+    "deletedAt",
+];
+
+/// Commands whose plan may be empty; any other empty plan is refused.
+pub const MAY_BE_EMPTY: &[&str] = &[
+    "thread.visit",
+    "thread.group.set",
+    "thread.stop",
+    "queued-run.reorder",
+];
+
+pub const NO_EVENTS: &str = "Command produced no domain events.";
+
+fn sql(error: rusqlite::Error) -> Refusal {
+    Refusal(error.to_string())
+}
+
+fn refuse<T>(message: impl Into<String>) -> Result<T, Refusal> {
+    Err(Refusal(message.into()))
+}
+
+/// A decoded command: field access by key.
+pub struct Cmd<'a> {
+    pub value: &'a Value,
+    pub id: &'a str,
+    pub kind: &'a str,
+    pub thread_id: &'a str,
+}
+
+impl<'a> Cmd<'a> {
+    pub fn new(value: &'a Value, thread_id: &'a str) -> Self {
+        Self {
+            value,
+            id: str_field(value, "commandId").unwrap_or_default(),
+            kind: str_field(value, "type").unwrap_or_default(),
+            thread_id,
+        }
+    }
+
+    fn str(&self, key: &str) -> Option<&'a str> {
+        str_field(self.value, key)
+    }
+
+    fn get(&self, key: &str) -> Option<&'a Value> {
+        self.value.get(key)
+    }
+
+    fn bool(&self, key: &str) -> Option<bool> {
+        self.value.get(key).and_then(Value::as_bool)
+    }
+
+    fn effect(&self, suffix: &str, request: Value) -> Effect {
+        Effect {
+            id: format!("effect:{}:{suffix}", self.id),
+            command_id: self.id.to_owned(),
+            thread_id: self.thread_id.to_owned(),
+            request,
+        }
+    }
+}
+
+/// The encoded thread: schema key order, unknown keys dropped.
+pub fn canonical_thread(value: Value) -> Value {
+    let Value::Object(mut object) = value else {
+        return value;
+    };
+    let mut ordered = Map::new();
+    for key in THREAD_KEYS {
+        if let Some(entry) = object.remove(*key) {
+            ordered.insert((*key).to_owned(), entry);
+        }
+    }
+    Value::Object(ordered)
+}
+
+/// `ProjectionStore.getThread`: the decoded thread row.
+pub fn load_thread(connection: &Connection, thread_id: &str) -> Result<Value, Refusal> {
+    let mut thread = read_payload(
+        connection,
+        "orchestration_v2_projection_threads",
+        "thread_id",
+        thread_id,
+    )
+    .map_err(sql)?
+    .ok_or_else(|| {
+        Refusal(format!(
+            "No orchestration projection exists for thread {thread_id}."
+        ))
+    })?;
+    decode_app_thread(&mut thread);
+    Ok(canonical_thread(thread))
+}
+
+fn is_null(value: &Value, key: &str) -> bool {
+    value.get(key).is_none_or(Value::is_null)
+}
+
+fn thread_event(thread_id: &str, kind: &'static str, now: &str, thread: Value) -> Event {
+    let instance = str_field(&thread, "providerInstanceId").map(str::to_owned);
+    Event::new(thread_id, kind, now, canonical_thread(thread)).instance(instance.as_deref())
+}
+
+fn rows(connection: &Connection, query: &str, thread_id: &str) -> Result<Vec<Value>, Refusal> {
+    let mut statement = connection.prepare(query).map_err(sql)?;
+    let texts = statement
+        .query_map([thread_id], |row| row.get::<_, String>(0))
+        .map_err(sql)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql)?;
+    texts
+        .iter()
+        .map(|text| parse_payload(text).map_err(sql))
+        .collect()
+}
+
+pub fn runs(connection: &Connection, thread_id: &str) -> Result<Vec<Value>, Refusal> {
+    rows(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ?1
+         ORDER BY ordinal",
+        thread_id,
+    )
+}
+
+fn pending_requests(connection: &Connection, thread_id: &str) -> Result<Vec<Value>, Refusal> {
+    rows(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_runtime_requests
+         WHERE thread_id = ?1 AND status = 'pending' ORDER BY created_at, runtime_request_id",
+        thread_id,
+    )
+}
+
+fn run_status(run: &Value) -> &str {
+    str_field(run, "status").unwrap_or_default()
+}
+
+pub fn is_active_run(run: &Value) -> bool {
+    matches!(
+        run_status(run),
+        "preparing" | "starting" | "running" | "waiting"
+    )
+}
+
+/// The thread's provider sessions that are still bound to it.
+fn live_sessions(connection: &Connection, thread_id: &str) -> Result<Vec<Value>, Refusal> {
+    Ok(rows(
+        connection,
+        "SELECT s.payload_json FROM orchestration_v2_projection_provider_sessions s
+         JOIN orchestration_v2_projection_provider_session_bindings b
+           ON b.provider_session_id = s.provider_session_id
+         WHERE b.thread_id = ?1 ORDER BY s.provider_session_id",
+        thread_id,
+    )?
+    .into_iter()
+    .filter(|session| !matches!(str_field(session, "status"), Some("stopped" | "error")))
+    .collect())
+}
+
+fn detach_events(
+    cmd: &Cmd<'_>,
+    sessions: &[Value],
+    now: &str,
+    reason: &str,
+    revoke: bool,
+) -> (Vec<Event>, Vec<Effect>) {
+    let mut events = Vec::new();
+    let mut effects = Vec::new();
+    for session in sessions {
+        let id = str_field(session, "id").unwrap_or_default();
+        events.push(
+            Event::new(
+                cmd.thread_id,
+                "provider-session.detached",
+                now,
+                json!({"providerSessionId": id, "detachedAt": now, "reason": reason}),
+            )
+            .driver(str_field(session, "driver"))
+            .instance(str_field(session, "providerInstanceId")),
+        );
+        let mut request = json!({
+            "type": "provider-session.detach",
+            "providerSessionId": id,
+            "detail": reason,
+        });
+        if revoke {
+            request["revokeMcpCredential"] = json!(true);
+        }
+        effects.push(cmd.effect(&format!("provider-session.detach:{id}"), request));
+    }
+    (events, effects)
+}
+
+/// `withPullRequestWatch(link, undefined)`: an active watch becomes the link's ended watch.
+fn without_watch(link: &Value) -> Value {
+    let mut link = link.clone();
+    if let Value::Object(object) = &mut link {
+        let previous = object.remove("watch");
+        let ended = object.remove("endedWatch");
+        if let Some(ended) = previous.or(ended) {
+            object.insert("endedWatch".into(), ended);
+        }
+    }
+    link
+}
+
+fn without_watches(thread: &Value) -> Option<Value> {
+    thread
+        .get("pullRequests")
+        .and_then(Value::as_array)
+        .map(|links| Value::Array(links.iter().map(without_watch).collect()))
+}
+
+fn set_or_remove(thread: &mut Value, key: &str, value: Option<Value>) {
+    match value {
+        Some(value) => thread[key] = value,
+        None => {
+            if let Value::Object(object) = thread {
+                object.remove(key);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// thread.visit
+
+/// `dispatchThreadVisit`: moves the read watermark and, for an open, the open stats. The event
+/// carries only the read state; the projection merges it into the thread.
+pub fn decide_visit(connection: &Connection, cmd: &Cmd<'_>, now: &str) -> Result<Plan, Refusal> {
+    let thread = load_thread(connection, cmd.thread_id)?;
+    if !is_null(&thread, "deletedAt") {
+        return refuse(format!("Thread {} is deleted.", cmd.thread_id));
+    }
+    let raw = cmd.str("visitedAt").unwrap_or_default();
+    let Some(visited_ms) = parse_iso(raw) else {
+        return refuse(format!(
+            "Thread {} visit time {raw} is not a valid timestamp.",
+            cmd.thread_id
+        ));
+    };
+    let moves_forward = date_ms(&thread, "lastVisitedAt").is_none_or(|last| visited_ms > last);
+    let opens = (cmd.bool("opened") == Some(true)).then(|| {
+        let previous = thread.get("opens").filter(|opens| opens.is_object());
+        super::opens::record_thread_open(
+            previous,
+            parse_iso(now).unwrap_or_default(),
+            cmd.str("searchQuery"),
+        )
+    });
+    if !moves_forward && opens.is_none() {
+        return Ok(Plan::default());
+    }
+    let mut payload = json!({
+        "lastVisitedAt": if moves_forward { json!(format_iso(visited_ms)) } else { or_null(&thread, "lastVisitedAt") },
+    });
+    if let Some(opens) = opens {
+        payload["opens"] = opens;
+    }
+    Ok(Plan {
+        events: vec![
+            Event::new(cmd.thread_id, "thread.visit-recorded", now, payload)
+                .instance(str_field(&thread, "providerInstanceId")),
+        ],
+        effects: Vec::new(),
+    })
+}
+
+/// `applyOrchestrationV2ThreadVisit`.
+pub fn apply_visit(thread: &mut Value, visit: &Value) {
+    thread["lastVisitedAt"] = or_null(visit, "lastVisitedAt");
+    if let Some(opens) = visit.get("opens") {
+        thread["opens"] = opens.clone();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// thread.user-input.dismiss and the cancel answer settle sends for message-mode questions
+
+fn request_item(
+    connection: &Connection,
+    thread_id: &str,
+    node_id: &str,
+    request_id: &str,
+) -> Result<Option<Value>, Refusal> {
+    let text: Option<String> = connection
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = ?1 AND node_id = ?2 AND type IN ('approval_request', 'user_input_request')
+               AND json_extract(payload_json, '$.requestId') = ?3
+             ORDER BY ordinal LIMIT 1",
+            params![thread_id, node_id, request_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    text.map(|text| parse_payload(&text).map_err(sql))
+        .transpose()
+}
+
+/// `dispatchRuntimeRequestRespond` with `decision: "cancel"` for a question answered in the
+/// conversation (`responseCapability.type === "message"`): no provider delivery.
+fn cancel_message_request(
+    connection: &Connection,
+    thread_id: &str,
+    request: &Value,
+    now: &str,
+) -> Result<Vec<Event>, Refusal> {
+    let node_id = str_field(request, "nodeId").unwrap_or_default().to_owned();
+    let node = read_payload(
+        connection,
+        "orchestration_v2_projection_nodes",
+        "node_id",
+        &node_id,
+    )
+    .map_err(sql)?;
+    let run_id = node
+        .as_ref()
+        .and_then(|node| str_field(node, "runId"))
+        .map(str::to_owned);
+    let item = request_item(
+        connection,
+        thread_id,
+        &node_id,
+        str_field(request, "id").unwrap_or_default(),
+    )?
+    .filter(|item| str_field(item, "type") == Some("user_input_request"));
+    let mut resolved = request.clone();
+    resolved["status"] = json!("resolved");
+    resolved["resolvedAt"] = json!(now);
+    resolved["decision"] = json!("cancel");
+    let mut events = vec![
+        Event::new(thread_id, "runtime-request.updated", now, resolved)
+            .run(run_id.as_deref())
+            .node(Some(&node_id)),
+    ];
+    if let Some(mut node) = node {
+        node["status"] = json!("cancelled");
+        node["completedAt"] = json!(now);
+        events.push(
+            Event::new(thread_id, "node.updated", now, node)
+                .run(run_id.as_deref())
+                .node(Some(&node_id)),
+        );
+    }
+    if let Some(mut item) = item {
+        let item_run = str_field(&item, "runId").map(str::to_owned);
+        let item_node = str_field(&item, "nodeId").map(str::to_owned);
+        item["status"] = json!("cancelled");
+        item["completedAt"] = json!(now);
+        item["updatedAt"] = json!(now);
+        events.push(
+            Event::new(thread_id, "turn-item.updated", now, item)
+                .run(item_run.as_deref())
+                .node(item_node.as_deref()),
+        );
+    }
+    Ok(events)
+}
+
+pub fn decide_dismiss(connection: &Connection, cmd: &Cmd<'_>, now: &str) -> Result<Plan, Refusal> {
+    let request = read_payload(
+        connection,
+        "orchestration_v2_projection_runtime_requests",
+        "runtime_request_id",
+        cmd.str("requestId").unwrap_or_default(),
+    )
+    .map_err(sql)?
+    .filter(|request| {
+        str_field(request, "status") == Some("pending")
+            && str_field(request, "threadId").is_none_or(|t| t == cmd.thread_id)
+    });
+    let Some(request) = request else {
+        return refuse("This question has already been answered.");
+    };
+    if str_field(&request, "kind") != Some("user_input")
+        || str_field(&request["responseCapability"], "type") != Some("message")
+    {
+        return refuse("This question needs an answer. Answer it or stop the turn.");
+    }
+    Ok(Plan {
+        events: cancel_message_request(connection, cmd.thread_id, &request, now)?,
+        effects: Vec::new(),
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// The thread mutation family
+
+/// `presentedShellRunId`'s `completed_at`: the run the shell presents as the thread's latest.
+fn latest_run_completed_at(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<Option<String>, Refusal> {
+    let runs = runs(connection, thread_id)?;
+    let mut presented: Option<&Value> = None;
+    for run in runs.iter().rev() {
+        if run_status(run) == "queued" && run.get("queueHeld") == Some(&json!(true)) {
+            continue;
+        }
+        if run_status(run) == "cancelled"
+            && is_null(run, "startedAt")
+            && !is_null(run, "completedAt")
+        {
+            let completed = date_ms(run, "completedAt").unwrap_or_default();
+            let ordinal = run["ordinal"].as_i64().unwrap_or_default();
+            let covered = runs.iter().any(|earlier| {
+                earlier["ordinal"].as_i64().unwrap_or_default() < ordinal
+                    && run_status(earlier) != "queued"
+                    && date_ms(earlier, "completedAt").is_none_or(|at| at >= completed)
+            });
+            if covered {
+                continue;
+            }
+        }
+        presented = Some(run);
+        break;
+    }
+    Ok(presented.and_then(|run| str_field(run, "completedAt").map(normalize_iso)))
+}
+
+fn tool_switches_equal(left: Option<&Value>, right: Option<&Value>) -> bool {
+    let empty = Map::new();
+    let left = left.and_then(Value::as_object).unwrap_or(&empty);
+    let right = right.and_then(Value::as_object).unwrap_or(&empty);
+    left.len() == right.len() && left.iter().all(|(key, on)| right.get(key) == Some(on))
+}
+
+fn tool_overrides_equal(left: Option<&Value>, right: Option<&Value>) -> bool {
+    let field = |value: Option<&Value>, key: &str| value.and_then(|v| v.get(key)).cloned();
+    tool_switches_equal(
+        field(left, "mcpServers").as_ref(),
+        field(right, "mcpServers").as_ref(),
+    ) && tool_switches_equal(
+        field(left, "skills").as_ref(),
+        field(right, "skills").as_ref(),
+    )
+}
+
+fn unfinished_work(connection: &Connection, thread_id: &str) -> Result<bool, Refusal> {
+    Ok(runs(connection, thread_id)?.iter().any(|run| {
+        !matches!(
+            run_status(run),
+            "completed" | "failed" | "cancelled" | "interrupted" | "rolled_back"
+        )
+    }) || !pending_requests(connection, thread_id)?.is_empty())
+}
+
+/// `snoozeBlocker`.
+fn snooze_blocker(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<Option<&'static str>, Refusal> {
+    if pending_requests(connection, thread_id)?
+        .iter()
+        .any(|request| str_field(request, "kind") != Some("user_input"))
+    {
+        return Ok(Some("has a pending approval"));
+    }
+    for run in runs(connection, thread_id)?
+        .iter()
+        .filter(|run| run_status(run) == "queued")
+    {
+        let message = read_payload(
+            connection,
+            "orchestration_v2_projection_messages",
+            "message_id",
+            str_field(run, "userMessageId").unwrap_or_default(),
+        )
+        .map_err(sql)?;
+        let automatic = message.as_ref().is_some_and(|message| {
+            message.get("notification").is_some()
+                || message.get("delegatedCompletion").is_some()
+                || message.get("scheduledTaskId").is_some()
+        });
+        if !automatic {
+            return Ok(Some("has a queued run"));
+        }
+    }
+    Ok(None)
+}
+
+fn group_equal(left: Option<&Value>, right: Option<&Value>) -> bool {
+    let id = |value: Option<&Value>| value.and_then(|v| v.get("id")).cloned();
+    let name = |value: Option<&Value>| value.and_then(|v| v.get("name")).cloned();
+    id(left) == id(right) && name(left) == name(right)
+}
+
+/// Normalized pull request identity: forges compare host and repository case-insensitively.
+fn pr_key(link: &Value) -> (String, String, i64) {
+    (
+        str_field(link, "host")
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase(),
+        str_field(link, "repository")
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase(),
+        link["number"].as_i64().unwrap_or_default(),
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn pull_request_links(cmd: &Cmd<'_>, thread: &Value, now: &str) -> Result<Option<Value>, Refusal> {
+    if !is_null(thread, "linkedPullRequest") || !is_null(thread, "branchPullRequest") {
+        return refuse(format!(
+            "{} on a thread with a branch pull request is not supported by this server yet.",
+            cmd.kind
+        ));
+    }
+    let key = pr_key(cmd.value);
+    let links: Vec<Value> = thread
+        .get("pullRequests")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let existing = links.iter().position(|link| pr_key(link) == key);
+    let pull_requests = if cmd.kind == "thread.pull-request.link" {
+        let source = cmd.str("source").unwrap_or_default();
+        let undismisses = existing.is_some_and(|i| {
+            str_field(&links[i], "source") == Some("stack-dismissed")
+                && source != "stack"
+                && source != "stack-dismissed"
+        });
+        if existing.is_some() && !undismisses {
+            return Ok(None);
+        }
+        let url = cmd.str("url").unwrap_or_default();
+        if existing.is_none()
+            && links.iter().any(|link| {
+                str_field(link, "source") != Some("stack-dismissed")
+                    && str_field(link, "url") == Some(url)
+            })
+        {
+            return Ok(None);
+        }
+        let link = match existing {
+            Some(index) => {
+                let mut link = links[index].clone();
+                link["source"] = json!(source);
+                link["url"] = json!(url);
+                if let Some(web) = cmd.get("repositoryWebUrl") {
+                    link["repositoryWebUrl"] = web.clone();
+                }
+                link
+            }
+            None => {
+                let mut link = json!({
+                    "host": key.0,
+                    "repository": key.1,
+                    "number": key.2,
+                    "url": url,
+                });
+                if let Some(web) = cmd.get("repositoryWebUrl") {
+                    link["repositoryWebUrl"] = web.clone();
+                }
+                link["source"] = json!(source);
+                link["linkedAt"] = json!(now);
+                link["snapshot"] = Value::Null;
+                link["stack"] = Value::Null;
+                link
+            }
+        };
+        let mut next: Vec<Value> = links
+            .iter()
+            .filter(|entry| pr_key(entry) != key)
+            .cloned()
+            .collect();
+        next.push(link);
+        next
+    } else {
+        let Some(index) = existing else {
+            return Ok(None);
+        };
+        let link = &links[index];
+        let keeps_tombstone = str_field(link, "source") == Some("stack")
+            || !is_null(link, "stack")
+            || links.iter().any(|other| {
+                str_field(other, "source") == Some("stack-dismissed") && pr_key(other) == key
+            })
+            || links.iter().any(|other| {
+                let other_key = pr_key(other);
+                other_key.0 == key.0
+                    && other_key.1 == key.1
+                    && other["stack"]["layers"]
+                        .as_array()
+                        .is_some_and(|layers| layers.iter().any(|l| l["number"] == json!(key.2)))
+            });
+        links
+            .iter()
+            .enumerate()
+            .filter(|(i, other)| *i == index || pr_key(other) != key)
+            .flat_map(|(i, other)| {
+                if i != index {
+                    vec![other.clone()]
+                } else if keeps_tombstone {
+                    let mut tombstone = without_watch(other);
+                    tombstone["source"] = json!("stack-dismissed");
+                    vec![tombstone]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect()
+    };
+    let mut next = thread.clone();
+    next["pullRequests"] = Value::Array(pull_requests);
+    next["linkedPullRequest"] = Value::Null;
+    next["updatedAt"] = json!(now);
+    Ok(Some(next))
+}
+
+fn issue_key(link: &Value) -> String {
+    format!(
+        "{}\u{0}{}\u{0}{}\u{0}{}",
+        str_field(link, "tracker").unwrap_or_default(),
+        str_field(link, "host")
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase(),
+        str_field(link, "scope")
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase(),
+        str_field(link, "key").unwrap_or_default().trim()
+    )
+}
+
+/// Archive cancels the work that has not reached the provider: queued and preparing runs, their
+/// attempts, nodes and workspace preparation, and pending questions.
+fn archive_cancellations(
+    connection: &Connection,
+    thread_id: &str,
+    now: &str,
+) -> Result<Vec<Event>, Refusal> {
+    let runs = runs(connection, thread_id)?;
+    let cancelled: Vec<&Value> = runs
+        .iter()
+        .filter(|run| matches!(run_status(run), "queued" | "preparing"))
+        .collect();
+    let ids: Vec<&str> = cancelled
+        .iter()
+        .filter_map(|run| str_field(run, "id"))
+        .collect();
+    let mut events = Vec::new();
+    let cancel = |mut value: Value| {
+        value["status"] = json!("cancelled");
+        value["completedAt"] = json!(now);
+        value
+    };
+    for run in &cancelled {
+        let mut payload = (*run).clone();
+        payload["status"] = json!("cancelled");
+        payload["queuePosition"] = Value::Null;
+        payload["completedAt"] = json!(now);
+        events.push(
+            Event::new(thread_id, "run.updated", now, payload)
+                .run(str_field(run, "id"))
+                .instance(str_field(run, "providerInstanceId")),
+        );
+    }
+    for run in cancelled
+        .iter()
+        .filter(|run| run_status(run) == "preparing")
+    {
+        let run_id = str_field(run, "id").unwrap_or_default();
+        for mut item in rows(
+            connection,
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items
+             WHERE run_id = ?1 AND type = 'command_execution' ORDER BY ordinal",
+            run_id,
+        )? {
+            if str_field(&item, "input") != Some("Preparing workspace")
+                || str_field(&item, "status") != Some("running")
+            {
+                continue;
+            }
+            let node = str_field(&item, "nodeId").map(str::to_owned);
+            item["status"] = json!("cancelled");
+            item["title"] = json!("Workspace preparation cancelled");
+            item["completedAt"] = json!(now);
+            item["updatedAt"] = json!(now);
+            events.push(
+                Event::new(thread_id, "turn-item.updated", now, item)
+                    .run(Some(run_id))
+                    .node(node.as_deref())
+                    .instance(str_field(run, "providerInstanceId")),
+            );
+            break;
+        }
+    }
+    let instance_of = |run_id: &str| {
+        cancelled
+            .iter()
+            .find(|run| str_field(run, "id") == Some(run_id))
+            .and_then(|run| str_field(run, "providerInstanceId"))
+            .map(str::to_owned)
+    };
+    for attempt in rows(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_run_attempts WHERE thread_id = ?1
+         ORDER BY run_id, attempt_ordinal",
+        thread_id,
+    )? {
+        let run_id = str_field(&attempt, "runId").unwrap_or_default().to_owned();
+        if !ids.contains(&run_id.as_str())
+            || !matches!(str_field(&attempt, "status"), Some("pending" | "running"))
+        {
+            continue;
+        }
+        let node = str_field(&attempt, "rootNodeId").map(str::to_owned);
+        events.push(
+            Event::new(thread_id, "run-attempt.updated", now, cancel(attempt))
+                .run(Some(&run_id))
+                .node(node.as_deref())
+                .instance(instance_of(&run_id).as_deref()),
+        );
+    }
+    let nodes = rows(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_nodes WHERE thread_id = ?1
+         ORDER BY node_id",
+        thread_id,
+    )?;
+    let live = |node: &Value| {
+        matches!(
+            str_field(node, "status"),
+            Some("pending" | "running" | "waiting")
+        )
+    };
+    for node in nodes
+        .iter()
+        .filter(|node| str_field(node, "runId").is_some_and(|run| ids.contains(&run)) && live(node))
+    {
+        let run_id = str_field(node, "runId").unwrap_or_default().to_owned();
+        let node_id = str_field(node, "id").map(str::to_owned);
+        events.push(
+            Event::new(thread_id, "node.updated", now, cancel(node.clone()))
+                .run(Some(&run_id))
+                .node(node_id.as_deref())
+                .instance(instance_of(&run_id).as_deref()),
+        );
+    }
+    let pending = pending_requests(connection, thread_id)?;
+    for request in &pending {
+        let mut payload = request.clone();
+        payload["status"] = json!("cancelled");
+        payload["responseCapability"] =
+            json!({"type": "not_resumable", "reason": "The thread was archived."});
+        payload["resolvedAt"] = json!(now);
+        events.push(
+            Event::new(thread_id, "runtime-request.updated", now, payload)
+                .node(str_field(request, "nodeId")),
+        );
+    }
+    let request_nodes: Vec<&str> = pending
+        .iter()
+        .filter_map(|r| str_field(r, "nodeId"))
+        .collect();
+    for node in nodes.iter().filter(|node| {
+        str_field(node, "id").is_some_and(|id| request_nodes.contains(&id))
+            && str_field(node, "runId").is_none_or(|run| !ids.contains(&run))
+            && live(node)
+    }) {
+        events.push(
+            Event::new(thread_id, "node.updated", now, cancel(node.clone()))
+                .run(str_field(node, "runId"))
+                .node(str_field(node, "id")),
+        );
+    }
+    for request in &pending {
+        let request_id = str_field(request, "id").unwrap_or_default();
+        let items = rows(
+            connection,
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = ?1 AND type IN ('approval_request', 'user_input_request')
+             ORDER BY ordinal",
+            thread_id,
+        )?;
+        for mut item in items {
+            if str_field(&item, "requestId") != Some(request_id) || !live(&item) {
+                continue;
+            }
+            let run = str_field(&item, "runId").map(str::to_owned);
+            let node = str_field(&item, "nodeId").map(str::to_owned);
+            item["status"] = json!("cancelled");
+            item["completedAt"] = json!(now);
+            item["updatedAt"] = json!(now);
+            events.push(
+                Event::new(thread_id, "turn-item.updated", now, item)
+                    .run(run.as_deref())
+                    .node(node.as_deref()),
+            );
+        }
+    }
+    Ok(events)
+}
+
+/// `dispatchThreadMutation` for the organization, read-state, rename and link commands.
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+pub fn decide_thread_mutation(
+    connection: &Connection,
+    cmd: &Cmd<'_>,
+    settings: &Map<String, Value>,
+    now: &str,
+) -> Result<Plan, Refusal> {
+    let tid = cmd.thread_id;
+    let thread = load_thread(connection, tid)?;
+    let now_ms = parse_iso(now).unwrap_or_default();
+    if !is_null(&thread, "deletedAt") {
+        return refuse(format!("Thread {tid} is deleted."));
+    }
+    let archived = !is_null(&thread, "archivedAt");
+    if cmd.kind == "thread.group.set" {
+        if settings.get("threadGroupsEnabled") != Some(&json!(true)) {
+            return refuse(
+                "Thread groups is off on this machine. Turn it on in its Settings → Labs.",
+            );
+        }
+        if let Some(expected) = cmd.get("expectedGroup")
+            && !group_equal(Some(expected).filter(|g| !g.is_null()), thread.get("group"))
+        {
+            return refuse("The thread group changed. Review its membership and try again.");
+        }
+        if group_equal(
+            cmd.get("group").filter(|g| !g.is_null()),
+            thread.get("group").filter(|g| !g.is_null()),
+        ) {
+            return Ok(Plan::default());
+        }
+    }
+    if cmd.kind == "thread.metadata.update" {
+        for unsupported in ["limitRecovery", "continuation", "linkedPullRequest"] {
+            if cmd.get(unsupported).is_some() {
+                return refuse(format!(
+                    "thread.metadata.update with {unsupported} is not supported by this server yet."
+                ));
+            }
+        }
+        if let Some(expected) = cmd.get("expectedWorktreePath")
+            && *expected != or_null(&thread, "worktreePath")
+        {
+            return refuse(format!(
+                "Thread {tid} worktree changed before the metadata update could be applied."
+            ));
+        }
+        if let Some(expected) = cmd.get("expectedBranch")
+            && *expected != or_null(&thread, "branch")
+        {
+            return refuse(format!(
+                "Thread {tid} branch changed before the metadata update could be applied."
+            ));
+        }
+        if cmd.bool("expectedEmpty") == Some(true) {
+            let messages: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM orchestration_v2_projection_messages WHERE thread_id = ?1",
+                    [tid],
+                    |row| row.get(0),
+                )
+                .map_err(sql)?;
+            if messages > 0 || !runs(connection, tid)?.is_empty() {
+                return refuse(format!("Thread {tid} is no longer empty."));
+            }
+        }
+    }
+    if cmd.kind == "thread.archive" && archived {
+        return refuse(format!("Thread {tid} is already archived."));
+    }
+    if cmd.kind == "thread.unarchive" && !archived {
+        return refuse(format!("Thread {tid} is not archived."));
+    }
+    if matches!(
+        cmd.kind,
+        "thread.settle"
+            | "thread.unsettle"
+            | "thread.snooze"
+            | "thread.unsnooze"
+            | "thread.auto-settle.set"
+            | "thread.pin"
+            | "thread.unpin"
+            | "thread.pin.reorder"
+            | "thread.active.reorder"
+    ) && archived
+    {
+        return refuse(format!("Thread {tid} is archived."));
+    }
+    if cmd.kind == "thread.pin.reorder" && is_null(&thread, "pinnedAt") {
+        return refuse(format!(
+            "Thread {tid} is not pinned and cannot be reordered."
+        ));
+    }
+    if cmd.kind == "thread.active.reorder"
+        && (!is_null(&thread, "pinnedAt")
+            || str_field(&thread, "settledOverride") == Some("settled"))
+    {
+        return refuse(format!(
+            "Thread {tid} is not active and cannot be reordered."
+        ));
+    }
+    let mut events = Vec::new();
+    let mut effects = Vec::new();
+    if cmd.kind == "thread.settle" {
+        let all_runs = runs(connection, tid)?;
+        if let Some(expected) = cmd.str("expectedLatestRunId")
+            && all_runs
+                .iter()
+                .max_by_key(|run| run["ordinal"].as_i64())
+                .and_then(|run| str_field(run, "id"))
+                != Some(expected)
+        {
+            return refuse("The thread received another run before settlement.");
+        }
+        let running = all_runs.iter().any(|run| {
+            matches!(
+                run_status(run),
+                "preparing" | "starting" | "running" | "waiting"
+            )
+        });
+        let queued = all_runs.iter().any(|run| run_status(run) == "queued");
+        let pending = pending_requests(connection, tid)?;
+        let blocking = pending.iter().any(|request| {
+            str_field(request, "kind") != Some("user_input")
+                || str_field(&request["responseCapability"], "type") != Some("message")
+        });
+        let blocker = if blocking {
+            Some("is waiting on an approval or question. Answer it before settling.")
+        } else if running {
+            Some("is still running. Stop it before settling.")
+        } else if queued {
+            Some("has a queued message. Send it or remove it from the queue before settling.")
+        } else {
+            None
+        };
+        if let Some(blocker) = blocker {
+            return refuse(format!("Thread {tid} {blocker}"));
+        }
+        for request in &pending {
+            events.extend(cancel_message_request(connection, tid, request, now)?);
+        }
+    }
+    let workspace_changed = cmd.kind == "thread.metadata.update"
+        && cmd
+            .get("worktreePath")
+            .is_some_and(|path| *path != or_null(&thread, "worktreePath"));
+    let tool_overrides_changed = cmd.kind == "thread.tool-overrides.set"
+        && !tool_overrides_equal(cmd.get("toolOverrides"), thread.get("toolOverrides"));
+    let detaching = match cmd.kind {
+        "thread.archive" | "thread.settle" => true,
+        // Agent sessions cannot switch runtime mode in place.
+        "thread.runtime-mode.set" => true,
+        _ => workspace_changed || tool_overrides_changed,
+    };
+    let sessions = if detaching {
+        live_sessions(connection, tid)?
+    } else {
+        Vec::new()
+    };
+    if cmd.kind == "thread.metadata.update"
+        && !sessions.is_empty()
+        && cmd.get("expectedWorktreePath").is_none()
+        && runs(connection, tid)?
+            .iter()
+            .any(|run| matches!(run_status(run), "starting" | "running"))
+    {
+        return refuse(format!(
+            "Thread {tid} has an active turn. Stop the current turn to switch worktrees."
+        ));
+    }
+    if tool_overrides_changed && unfinished_work(connection, tid)? {
+        return refuse("Tools can change once the thread's current work finishes.");
+    }
+    let mut restored_unsettled_at: Option<Value> = None;
+    if cmd.kind == "thread.unsettle"
+        && let Some(anchor) = cmd.get("restoreUnsettledAt")
+    {
+        restored_unsettled_at = Some(match anchor.as_str() {
+            None => Value::Null,
+            Some(text) => match parse_iso(text) {
+                Some(ms) => json!(format_iso(ms)),
+                None => {
+                    return refuse(format!(
+                        "Thread {tid} unsettle anchor {text} is not a valid time."
+                    ));
+                }
+            },
+        });
+    }
+    let mut snoozed_until = Value::Null;
+    if cmd.kind == "thread.snooze" {
+        let raw = cmd.str("snoozedUntil").unwrap_or_default();
+        match parse_iso(raw) {
+            Some(ms) if ms > now_ms => snoozed_until = json!(format_iso(ms)),
+            _ => {
+                return refuse(format!(
+                    "Thread {tid} snooze wake time {raw} is not in the future."
+                ));
+            }
+        }
+        if let Some(blocker) = snooze_blocker(connection, tid)? {
+            return refuse(format!("Thread {tid} {blocker} and cannot be snoozed."));
+        }
+    }
+    let mut mark_unread_visited_at = Value::Null;
+    if cmd.kind == "thread.mark-unread" {
+        let Some(completed) = latest_run_completed_at(connection, tid)? else {
+            return refuse(format!("Thread {tid} has no completed run to mark unread."));
+        };
+        mark_unread_visited_at = json!(format_iso(parse_iso(&completed).unwrap_or_default() - 1));
+    }
+    let snoozed = |t: &Value| !is_null(t, "snoozedUntil");
+    let mut updated = thread.clone();
+    let t = &mut updated;
+    let event_type: &'static str = match cmd.kind {
+        "thread.archive" => {
+            t["archivedAt"] = json!(now);
+            t["titleRegeneration"] = Value::Null;
+            t["guestShare"] = Value::Null;
+            set_or_remove(t, "pullRequests", without_watches(&thread));
+            t["updatedAt"] = json!(now);
+            "thread.archived"
+        }
+        "thread.unarchive" => {
+            t["archivedAt"] = Value::Null;
+            t["updatedAt"] = json!(now);
+            "thread.unarchived"
+        }
+        "thread.settle" => {
+            let was_pinned = !is_null(&thread, "pinnedAt");
+            let already = str_field(&thread, "settledOverride") == Some("settled")
+                && !is_null(&thread, "settledAt")
+                && !was_pinned;
+            t["settledOverride"] = json!("settled");
+            t["settledAt"] = if already {
+                thread["settledAt"].clone()
+            } else {
+                cmd.str("settledAt")
+                    .and_then(parse_iso)
+                    .map_or_else(|| json!(now), |ms| json!(format_iso(ms)))
+            };
+            if let Some(recovery) = thread.get("limitRecovery").filter(|r| r.is_object()) {
+                let mut recovery = recovery.clone();
+                recovery["autoResume"] = json!(false);
+                recovery["snooze"] = json!(false);
+                t["limitRecovery"] = recovery;
+            }
+            set_or_remove(t, "pullRequests", without_watches(&thread));
+            for key in [
+                "unsettledAt",
+                "pinnedAt",
+                "pinOrderKey",
+                "activeOrderKey",
+                "activeOrderAt",
+                "snoozedUntil",
+                "snoozedAt",
+            ] {
+                t[key] = Value::Null;
+            }
+            t["updatedAt"] =
+                if already && is_null(&thread, "snoozedUntil") && is_null(&thread, "snoozedAt") {
+                    thread["updatedAt"].clone()
+                } else {
+                    json!(now)
+                };
+            "thread.settled"
+        }
+        "thread.unsettle" => {
+            let already_active = str_field(&thread, "settledOverride") == Some("active");
+            t["settledOverride"] = json!("active");
+            t["settledAt"] = Value::Null;
+            t["unsettledAt"] = if already_active {
+                or_null(&thread, "unsettledAt")
+            } else {
+                restored_unsettled_at.unwrap_or_else(|| json!(now))
+            };
+            t["updatedAt"] = if already_active {
+                thread["updatedAt"].clone()
+            } else {
+                json!(now)
+            };
+            "thread.unsettled"
+        }
+        "thread.snooze" => {
+            t["snoozedUntil"] = snoozed_until;
+            t["limitRecovery"] = match thread.get("limitRecovery").filter(|r| r.is_object()) {
+                Some(recovery) => {
+                    let mut recovery = recovery.clone();
+                    recovery["snooze"] = json!(false);
+                    recovery
+                }
+                None => Value::Null,
+            };
+            t["snoozedAt"] = json!(now);
+            t["updatedAt"] = json!(now);
+            "thread.snoozed"
+        }
+        "thread.unsnooze" => {
+            let awake = !snoozed(&thread);
+            t["snoozedUntil"] = Value::Null;
+            t["snoozedAt"] = Value::Null;
+            t["lastSnoozeWakeAt"] = if awake {
+                thread
+                    .get("lastSnoozeWakeAt")
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            } else {
+                json!(now)
+            };
+            if awake && thread.get("lastSnoozeWakeAt").is_none() {
+                set_or_remove(t, "lastSnoozeWakeAt", None);
+            }
+            t["updatedAt"] = if awake {
+                thread["updatedAt"].clone()
+            } else {
+                json!(now)
+            };
+            "thread.unsnoozed"
+        }
+        "thread.auto-settle.set" => {
+            let enabled = cmd.bool("enabled") == Some(true);
+            let unchanged = enabled == is_null(&thread, "autoSettleDisabledAt");
+            t["autoSettleDisabledAt"] = if enabled {
+                Value::Null
+            } else if is_null(&thread, "autoSettleDisabledAt") {
+                json!(now)
+            } else {
+                thread["autoSettleDisabledAt"].clone()
+            };
+            if unchanged {
+                t["updatedAt"] = thread["updatedAt"].clone();
+            } else {
+                t["updatedAt"] = json!(now);
+            }
+            "thread.auto-settle-set"
+        }
+        "thread.pin" => {
+            let already = !is_null(&thread, "pinnedAt");
+            let settled = str_field(&thread, "settledOverride") == Some("settled");
+            let promotes = settled || snoozed(&thread);
+            if !already {
+                t["pinnedAt"] = json!(now);
+                if let Some(key) = cmd.get("orderKey") {
+                    t["pinOrderKey"] = key.clone();
+                }
+            }
+            if settled {
+                t["settledOverride"] = json!("active");
+                t["settledAt"] = Value::Null;
+                t["unsettledAt"] = json!(now);
+            }
+            t["snoozedUntil"] = Value::Null;
+            t["snoozedAt"] = Value::Null;
+            if snoozed(&thread) {
+                t["lastSnoozeWakeAt"] = json!(now);
+            } else {
+                set_or_remove(
+                    t,
+                    "lastSnoozeWakeAt",
+                    thread.get("lastSnoozeWakeAt").cloned(),
+                );
+                if thread.get("lastSnoozeWakeAt").is_none() {
+                    // `{...thread, lastSnoozeWakeAt: undefined}` encodes without the key.
+                }
+            }
+            t["updatedAt"] = if already && !promotes {
+                thread["updatedAt"].clone()
+            } else {
+                json!(now)
+            };
+            "thread.pinned"
+        }
+        "thread.unpin" => {
+            let already = is_null(&thread, "pinnedAt");
+            t["pinnedAt"] = Value::Null;
+            t["pinOrderKey"] = Value::Null;
+            t["updatedAt"] = if already {
+                thread["updatedAt"].clone()
+            } else {
+                json!(now)
+            };
+            "thread.unpinned"
+        }
+        "thread.pin.reorder" => {
+            let key = or_null(cmd.value, "orderKey");
+            let unchanged = thread.get("pinOrderKey") == Some(&key);
+            t["pinOrderKey"] = key;
+            t["updatedAt"] = if unchanged {
+                thread["updatedAt"].clone()
+            } else {
+                json!(now)
+            };
+            "thread.pin-reordered"
+        }
+        "thread.active.reorder" => {
+            t["activeOrderKey"] = or_null(cmd.value, "orderKey");
+            t["activeOrderAt"] = json!(now);
+            "thread.active-reordered"
+        }
+        "thread.tool-overrides.set" => {
+            t["toolOverrides"] = or_null(cmd.value, "toolOverrides");
+            "thread.tool-overrides-updated"
+        }
+        "thread.group.set" => {
+            t["group"] = or_null(cmd.value, "group");
+            "thread.tags-updated"
+        }
+        "thread.tag.set" => {
+            let tag = cmd.str("tag").unwrap_or_default().to_owned();
+            let mut tags: Vec<Value> = thread
+                .get("tags")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if cmd.bool("tagged") == Some(true) {
+                if !tags.iter().any(|t| t == &json!(tag)) {
+                    tags.push(json!(tag));
+                }
+            } else {
+                tags.retain(|t| t != &json!(tag));
+            }
+            t["tags"] = Value::Array(tags);
+            "thread.tags-updated"
+        }
+        "thread.mark-unread" => {
+            let expired = date_ms(&thread, "snoozedUntil").is_some_and(|until| until <= now_ms);
+            t["lastVisitedAt"] = mark_unread_visited_at;
+            if expired {
+                t["snoozedUntil"] = Value::Null;
+                t["snoozedAt"] = Value::Null;
+                t["lastSnoozeWakeAt"] = thread["snoozedUntil"].clone();
+            }
+            "thread.marked-unread"
+        }
+        "thread.metadata.update" => {
+            if let Some(title) = cmd.get("title") {
+                t["title"] = title.clone();
+                t["titleRenamed"] = json!(true);
+            }
+            if let Some(branch) = cmd.get("branch") {
+                t["branch"] = branch.clone();
+            }
+            if let Some(path) = cmd.get("worktreePath") {
+                t["worktreePath"] = path.clone();
+            }
+            match cmd.bool("regenerateTitle") {
+                Some(true) => {
+                    t["titleRegeneration"] = json!({"requestId": cmd.id, "startedAt": now});
+                }
+                Some(false) => t["titleRegeneration"] = Value::Null,
+                None if cmd.get("title").is_some() => t["titleRegeneration"] = Value::Null,
+                None => {}
+            }
+            t["updatedAt"] = json!(now);
+            "thread.metadata-updated"
+        }
+        "thread.pull-request.link" | "thread.pull-request.unlink" => {
+            if let Some(next) = pull_request_links(cmd, &thread, now)? {
+                *t = next;
+            }
+            "thread.pull-request-synced"
+        }
+        "thread.issue.link" | "thread.issue.unlink" => {
+            let mut links: Vec<Value> = thread
+                .get("issues")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let key = issue_key(cmd.value);
+            let existing = links.iter().position(|link| issue_key(link) == key);
+            if cmd.kind == "thread.issue.unlink" {
+                if let Some(index) = existing {
+                    links.remove(index);
+                    t["issues"] = Value::Array(links);
+                    t["updatedAt"] = json!(now);
+                }
+            } else if existing.is_none() {
+                links.push(json!({
+                    "tracker": cmd.get("tracker"),
+                    "host": cmd.str("host").unwrap_or_default().trim().to_lowercase(),
+                    "scope": cmd.str("scope").unwrap_or_default().trim(),
+                    "key": cmd.str("key").unwrap_or_default().trim(),
+                    "projectId": cmd.get("projectId"),
+                    "url": cmd.get("url"),
+                    "displayKey": cmd.get("displayKey"),
+                    "title": cmd.get("title"),
+                    "source": cmd.get("source"),
+                    "linkedAt": now,
+                }));
+                t["issues"] = Value::Array(links);
+                t["updatedAt"] = json!(now);
+            }
+            "thread.issue-synced"
+        }
+        "thread.runtime-mode.set" => {
+            t["runtimeMode"] = or_null(cmd.value, "runtimeMode");
+            t["updatedAt"] = json!(now);
+            "thread.runtime-mode-updated"
+        }
+        "thread.interaction-mode.set" => {
+            t["interactionMode"] = or_null(cmd.value, "interactionMode");
+            t["updatedAt"] = json!(now);
+            "thread.interaction-mode-updated"
+        }
+        other => return refuse(format!("{other} is not supported by this server yet.")),
+    };
+    events.push(thread_event(tid, event_type, now, updated.clone()));
+    if cmd.kind == "thread.metadata.update" && updated["title"] != thread["title"] {
+        effects.push(cmd.effect(
+            "provider-session.apply-thread-title",
+            json!({"type": "provider-session.apply-thread-title", "title": updated["title"]}),
+        ));
+    }
+    if cmd.kind == "thread.metadata.update" && cmd.bool("regenerateTitle") == Some(true) {
+        effects.push(cmd.effect(
+            "thread-title.generate",
+            json!({"type": "thread-title.generate", "kind": {"type": "regenerate"}}),
+        ));
+    }
+    if cmd.kind == "thread.archive" {
+        events.extend(archive_cancellations(connection, tid, now)?);
+    }
+    if !sessions.is_empty() {
+        let reason = match cmd.kind {
+            "thread.archive" => "Thread archived.",
+            "thread.settle" => "Thread settled.",
+            _ if workspace_changed => "Workspace changed.",
+            "thread.runtime-mode.set" => "Runtime mode changed.",
+            "thread.tool-overrides.set" => "Tools changed.",
+            _ => "Provider or model selection changed.",
+        };
+        let (detached, detach_effects) =
+            detach_events(cmd, &sessions, now, reason, cmd.kind == "thread.archive");
+        events.extend(detached);
+        effects.extend(detach_effects);
+    }
+    if cmd.kind == "thread.archive" {
+        effects.push(cmd.effect("terminal.cleanup", json!({"type": "terminal.cleanup"})));
+    }
+    Ok(Plan { events, effects })
+}
+
+/// `thread.auto-settle`: the sweep's settle, refused when the thread changed since its snapshot.
+pub fn decide_auto_settle(
+    connection: &Connection,
+    cmd: &Cmd<'_>,
+    settings: &Map<String, Value>,
+    now: &str,
+) -> Result<Plan, Refusal> {
+    let tid = cmd.thread_id;
+    let thread = load_thread(connection, tid)?;
+    let snapshot = cmd
+        .str("snapshotAt")
+        .and_then(parse_iso)
+        .unwrap_or_default();
+    if !is_null(&thread, "settledOverride")
+        || date_ms(&thread, "updatedAt").is_some_and(|at| at > snapshot)
+    {
+        return refuse(format!("Thread {tid} changed before automatic settlement."));
+    }
+    if !pending_requests(connection, tid)?.is_empty() {
+        return refuse("The thread is waiting for a runtime request.");
+    }
+    let mut settle = json!({"type": "thread.settle", "commandId": cmd.id, "threadId": tid});
+    if let Some(at) = cmd.get("settledAt") {
+        settle["settledAt"] = at.clone();
+    }
+    decide_thread_mutation(connection, &Cmd::new(&settle, tid), settings, now)
+}
+
+// ---------------------------------------------------------------------------------------------
+// thread.delete
+
+fn attachment_ids(connection: &Connection, thread_id: &str) -> Result<Vec<String>, Refusal> {
+    let mut statement = connection
+        .prepare(
+            "SELECT DISTINCT json_extract(a.value, '$.id')
+             FROM orchestration_v2_projection_messages m, json_each(m.payload_json, '$.attachments') a
+             WHERE m.thread_id = ?1 AND json_extract(a.value, '$.id') IS NOT NULL",
+        )
+        .map_err(sql)?;
+    let ids = statement
+        .query_map([thread_id], |row| row.get::<_, String>(0))
+        .map_err(sql)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql)?;
+    let mut unique = Vec::new();
+    for id in ids {
+        if !unique.contains(&id) {
+            unique.push(id);
+        }
+    }
+    Ok(unique)
+}
+
+/// Live side chats forked from this thread: they go with it.
+pub fn live_side_chats(connection: &Connection, thread_id: &str) -> rusqlite::Result<Vec<String>> {
+    let mut statement = connection.prepare(
+        "SELECT t.thread_id FROM orchestration_v2_projection_context_transfers c
+         JOIN orchestration_v2_projection_threads t ON t.thread_id = c.target_thread_id
+         WHERE c.source_thread_id = ?1 AND c.type = 'fork' AND t.deleted_at IS NULL
+           AND json_extract(t.payload_json, '$.lineage.sideChat') = 1
+         ORDER BY c.updated_at",
+    )?;
+    statement
+        .query_map([thread_id], |row| row.get(0))?
+        .collect()
+}
+
+/// `planThreadDeletion` for one thread.
+fn plan_deletion(
+    connection: &Connection,
+    cmd: &Cmd<'_>,
+    now: &str,
+) -> Result<(Vec<Event>, Vec<Effect>), Refusal> {
+    let tid = cmd.thread_id;
+    let thread = load_thread(connection, tid)?;
+    let mut deleted = thread.clone();
+    if is_null(&thread, "deletedAt") {
+        deleted["deletedAt"] = json!(now);
+    }
+    deleted["titleRegeneration"] = Value::Null;
+    deleted["updatedAt"] = json!(now);
+    let mut events = vec![thread_event(tid, "thread.deleted", now, deleted)];
+    let all_runs = runs(connection, tid)?;
+    let active: Vec<&Value> = all_runs
+        .iter()
+        .filter(|run| {
+            matches!(
+                run_status(run),
+                "preparing" | "queued" | "starting" | "running" | "waiting"
+            )
+        })
+        .collect();
+    let active_ids: Vec<&str> = active.iter().filter_map(|r| str_field(r, "id")).collect();
+    let cancel = |mut value: Value| {
+        value["status"] = json!("cancelled");
+        value["completedAt"] = json!(now);
+        value
+    };
+    for run in &active {
+        let mut payload = (*run).clone();
+        payload["status"] = json!("cancelled");
+        payload["queuePosition"] = Value::Null;
+        payload["completedAt"] = json!(now);
+        events.push(
+            Event::new(tid, "run.updated", now, payload)
+                .run(str_field(run, "id"))
+                .instance(str_field(run, "providerInstanceId")),
+        );
+    }
+    let instance_of = |run_id: &str| {
+        active
+            .iter()
+            .find(|run| str_field(run, "id") == Some(run_id))
+            .and_then(|run| str_field(run, "providerInstanceId"))
+            .map(str::to_owned)
+    };
+    for attempt in rows(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_run_attempts WHERE thread_id = ?1
+         ORDER BY run_id, attempt_ordinal",
+        tid,
+    )? {
+        let run_id = str_field(&attempt, "runId").unwrap_or_default().to_owned();
+        if active_ids.contains(&run_id.as_str())
+            && matches!(str_field(&attempt, "status"), Some("pending" | "running"))
+        {
+            let node = str_field(&attempt, "rootNodeId").map(str::to_owned);
+            events.push(
+                Event::new(tid, "run-attempt.updated", now, cancel(attempt))
+                    .run(Some(&run_id))
+                    .node(node.as_deref())
+                    .instance(instance_of(&run_id).as_deref()),
+            );
+        }
+    }
+    for node in rows(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_nodes WHERE thread_id = ?1
+         ORDER BY node_id",
+        tid,
+    )? {
+        let run_id = str_field(&node, "runId").unwrap_or_default().to_owned();
+        if active_ids.contains(&run_id.as_str())
+            && matches!(
+                str_field(&node, "status"),
+                Some("pending" | "running" | "waiting")
+            )
+        {
+            let node_id = str_field(&node, "id").map(str::to_owned);
+            events.push(
+                Event::new(tid, "node.updated", now, cancel(node))
+                    .run(Some(&run_id))
+                    .node(node_id.as_deref())
+                    .instance(instance_of(&run_id).as_deref()),
+            );
+        }
+    }
+    for request in pending_requests(connection, tid)? {
+        let node = str_field(&request, "nodeId").map(str::to_owned);
+        let mut payload = request;
+        payload["status"] = json!("cancelled");
+        payload["responseCapability"] =
+            json!({"type": "not_resumable", "reason": "The thread was deleted."});
+        payload["resolvedAt"] = json!(now);
+        events.push(Event::new(tid, "runtime-request.updated", now, payload).node(node.as_deref()));
+    }
+    let sessions: Vec<Value> = rows(
+        connection,
+        "SELECT s.payload_json FROM orchestration_v2_projection_provider_sessions s
+         JOIN orchestration_v2_projection_provider_session_bindings b
+           ON b.provider_session_id = s.provider_session_id
+         WHERE b.thread_id = ?1 ORDER BY s.provider_session_id",
+        tid,
+    )?
+    .into_iter()
+    .filter(|session| str_field(session, "status") != Some("stopped"))
+    .collect();
+    let (detached, mut effects) = detach_events(cmd, &sessions, now, "Thread deleted.", true);
+    events.extend(detached);
+    for kind in [
+        "scheduled-tasks.cleanup",
+        "terminal.cleanup",
+        "preview.cleanup",
+    ] {
+        effects.push(cmd.effect(kind, json!({"type": kind})));
+    }
+    let attachments = attachment_ids(connection, tid)?;
+    if !attachments.is_empty() {
+        effects.push(cmd.effect(
+            "attachment.cleanup",
+            json!({"type": "attachment.cleanup", "attachmentIds": attachments}),
+        ));
+    }
+    effects.push(cmd.effect(
+        "thread-content.purge",
+        json!({"type": "thread-content.purge"}),
+    ));
+    Ok((events, effects))
+}
+
+/// The effect types a delete cancels on its threads (`cancelUnsettledEffects`).
+pub const DELETE_CANCELS: &[&str] = &[
+    "provider-runtime.continue",
+    "thread-title.generate",
+    "provider-turn.start",
+    "provider-turn.restart",
+    "provider-thread.rollback",
+];
+
+pub fn decide_delete(
+    connection: &Connection,
+    cmd: &Cmd<'_>,
+    cascade: &[String],
+    now: &str,
+) -> Result<Plan, Refusal> {
+    if cmd.bool("onlyIfUnused") == Some(true) {
+        let messages: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM orchestration_v2_projection_messages WHERE thread_id = ?1",
+                [cmd.thread_id],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        load_thread(connection, cmd.thread_id)?;
+        if messages > 0 || !runs(connection, cmd.thread_id)?.is_empty() {
+            return Ok(Plan::default());
+        }
+    }
+    let (mut events, mut effects) = plan_deletion(connection, cmd, now)?;
+    for thread_id in cascade {
+        let command_id = format!("{}:cascade:{thread_id}", cmd.id);
+        let cascaded = Cmd {
+            value: cmd.value,
+            id: &command_id,
+            kind: cmd.kind,
+            thread_id,
+        };
+        let (more_events, more_effects) = plan_deletion(connection, &cascaded, now)?;
+        events.extend(more_events);
+        effects.extend(more_effects);
+    }
+    let mut threads = vec![cmd.thread_id.to_owned()];
+    threads.extend(cascade.iter().cloned());
+    cancel_unsettled(connection, &threads, DELETE_CANCELS, "Thread deleted.", now)?;
+    Ok(Plan { events, effects })
+}
+
+/// `EffectOutbox.cancelUnsettled`, inside the command's transaction.
+pub fn cancel_unsettled(
+    connection: &Connection,
+    thread_ids: &[String],
+    effect_types: &[&str],
+    reason: &str,
+    now: &str,
+) -> Result<(), Refusal> {
+    for thread_id in thread_ids {
+        for effect_type in effect_types {
+            connection
+                .execute(
+                    "UPDATE orchestration_v2_effect_outbox SET status = 'cancelled', lease_owner = NULL,
+                       completed_at = ?3, updated_at = ?3, last_error = ?4
+                     WHERE thread_id = ?1 AND status IN ('pending', 'running') AND effect_type = ?2",
+                    params![thread_id, effect_type, now, reason],
+                )
+                .map_err(sql)?;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// thread.fork
+
+/// `runForSourcePoint`.
+fn fork_source_run(
+    connection: &Connection,
+    source_id: &str,
+    point: &Value,
+) -> Result<Option<Value>, Refusal> {
+    let all = runs(connection, source_id)?;
+    Ok(match str_field(point, "type") {
+        Some("latest_stable") => all
+            .into_iter()
+            .filter(|run| run_status(run) == "completed" && !is_null(run, "checkpointId"))
+            .max_by_key(|run| run["ordinal"].as_i64()),
+        Some("run") => {
+            let id = str_field(point, "runId");
+            all.into_iter().find(|run| str_field(run, "id") == id)
+        }
+        Some("checkpoint") => {
+            let checkpoint = read_payload(
+                connection,
+                "orchestration_v2_projection_checkpoints",
+                "checkpoint_id",
+                str_field(point, "checkpointId").unwrap_or_default(),
+            )
+            .map_err(sql)?;
+            let run_id = checkpoint
+                .as_ref()
+                .and_then(|c| str_field(c, "runId"))
+                .map(str::to_owned);
+            all.into_iter()
+                .find(|run| run_id.is_some() && str_field(run, "id") == run_id.as_deref())
+        }
+        _ => None,
+    })
+}
+
+/// `dispatchThreadFork` + `ThreadForkService.plan`.
+#[allow(clippy::too_many_lines)]
+pub fn decide_fork(
+    connection: &Connection,
+    cmd: &Cmd<'_>,
+    settings: &Map<String, Value>,
+    now: &str,
+) -> Result<Plan, Refusal> {
+    let source_id = cmd.str("sourceThreadId").unwrap_or_default();
+    let target_id = cmd.thread_id;
+    let source = load_thread(connection, source_id).map_err(|_| {
+        Refusal(format!(
+            "Failed to load orchestration projection for thread {source_id}."
+        ))
+    })?;
+    if !is_null(&source, "deletedAt") {
+        return refuse(format!("Thread {source_id} was deleted."));
+    }
+    let side_chat = cmd.bool("sideChat") == Some(true);
+    if read_payload(
+        connection,
+        "orchestration_v2_projection_threads",
+        "thread_id",
+        target_id,
+    )
+    .map_err(sql)?
+    .is_some()
+    {
+        return refuse(format!(
+            "Thread {target_id} already exists. Use a new thread id."
+        ));
+    }
+    let point = cmd.get("sourcePoint").cloned().unwrap_or(Value::Null);
+    let run = fork_source_run(connection, source_id, &point)?;
+    if run.is_none() && !(side_chat && str_field(&point, "type") == Some("latest_stable")) {
+        return refuse(format!(
+            "No stable source run was found for fork source {}.",
+            str_field(&point, "type").unwrap_or_default()
+        ));
+    }
+    if let Some(run) = &run
+        && !matches!(
+            run_status(run),
+            "completed" | "waiting" | "failed" | "interrupted" | "cancelled"
+        )
+    {
+        return refuse(format!(
+            "Fork source run {} is {}; in-progress and rolled-back runs cannot be forked.",
+            str_field(run, "id").unwrap_or_default(),
+            run_status(run)
+        ));
+    }
+    let lineage = &source["lineage"];
+    if side_chat && lineage.get("sideChat") == Some(&json!(true)) {
+        return refuse("A side chat cannot start another side chat.");
+    }
+    if side_chat
+        && (str_field(lineage, "relationshipToParent") == Some("subagent")
+            || !is_null(&source, "delegatedFrom"))
+    {
+        return refuse("A subagent cannot start a side chat.");
+    }
+    if source.get("group").is_some_and(|g| !g.is_null()) && !side_chat {
+        // Reusing the source's group needs the Thread groups setting, as Node reads it.
+    }
+    let groups = !side_chat && settings.get("threadGroupsEnabled") == Some(&json!(true));
+    if groups && is_null(&source, "group") {
+        return refuse("Forking into a new thread group is not supported by this server yet.");
+    }
+    let mut target = source.clone();
+    if let Value::Object(object) = &mut target {
+        for key in ["delegatedFrom", "workflowRun", "handoff", "group"] {
+            object.remove(key);
+        }
+    }
+    if groups {
+        target["group"] = source["group"].clone();
+    }
+    set_or_remove(&mut target, "pullRequests", without_watches(&source));
+    let created_by = cmd.str("createdBy").unwrap_or("user");
+    let creation_source = cmd.str("creationSource").unwrap_or("web");
+    target["createdBy"] = json!(created_by);
+    target["creationSource"] = json!(creation_source);
+    target["id"] = json!(target_id);
+    target["title"] = cmd.get("title").cloned().unwrap_or_else(|| {
+        json!(format!(
+            "{} fork",
+            str_field(&source, "title").unwrap_or_default()
+        ))
+    });
+    target["titleRegeneration"] = Value::Null;
+    target["titleRenamed"] = json!(false);
+    target["activeProviderThreadId"] = Value::Null;
+    let mut new_lineage = json!({
+        "parentThreadId": source_id,
+        "relationshipToParent": "fork",
+        "rootThreadId": lineage.get("rootThreadId").cloned().unwrap_or(Value::Null),
+    });
+    if side_chat {
+        new_lineage["sideChat"] = json!(true);
+    }
+    target["lineage"] = new_lineage;
+    target["forkedFrom"] = match &run {
+        Some(run) => json!({"type": "run", "threadId": source_id, "runId": run["id"]}),
+        None => Value::Null,
+    };
+    let created_at = cmd
+        .str("createdAt")
+        .and_then(parse_iso)
+        .map_or_else(|| now.to_owned(), format_iso);
+    target["createdAt"] = json!(created_at);
+    target["updatedAt"] = json!(created_at);
+    for key in [
+        "archivedAt",
+        "settledOverride",
+        "settledAt",
+        "snoozedUntil",
+        "snoozedAt",
+        "lastSnoozeWakeAt",
+        "pinnedAt",
+        "pinOrderKey",
+        "activeOrderKey",
+        "activeOrderAt",
+        "autoSettleDisabledAt",
+        "guestShare",
+        "lastVisitedAt",
+        "opens",
+        "deletedAt",
+    ] {
+        target[key] = Value::Null;
+    }
+    let source_instance = str_field(&source, "providerInstanceId").map(str::to_owned);
+    let run_instance = run
+        .as_ref()
+        .and_then(|run| str_field(run, "providerInstanceId"))
+        .map(str::to_owned)
+        .or_else(|| source_instance.clone());
+    let mut source_point = json!({"threadId": source_id});
+    let mut strong = false;
+    let mut token_usage = None;
+    if let Some(run) = &run {
+        source_point["runId"] = run["id"].clone();
+        if let Some(checkpoint) = run.get("checkpointId").filter(|c| !c.is_null()) {
+            source_point["checkpointId"] = checkpoint.clone();
+        }
+        let provider_thread = read_payload(
+            connection,
+            "orchestration_v2_projection_provider_threads",
+            "provider_thread_id",
+            str_field(run, "providerThreadId").unwrap_or_default(),
+        )
+        .map_err(sql)?;
+        if let Some(reference) = provider_thread
+            .as_ref()
+            .and_then(|t| t.get("nativeThreadRef"))
+            .filter(|r| !r.is_null())
+        {
+            source_point["providerThreadRef"] = reference.clone();
+            strong = str_field(reference, "strength") == Some("strong");
+        }
+        let turn: Option<Value> = connection
+            .query_row(
+                "SELECT payload_json FROM orchestration_v2_projection_provider_turns
+                 WHERE run_attempt_id = ?1 ORDER BY ordinal DESC LIMIT 1",
+                [str_field(run, "activeAttemptId").unwrap_or_default()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(sql)?
+            .map(|text| parse_payload(&text))
+            .transpose()
+            .map_err(sql)?;
+        if let Some(turn) = &turn {
+            if let Some(reference) = turn.get("nativeTurnRef").filter(|r| !r.is_null()) {
+                source_point["providerTurnRef"] = reference.clone();
+            }
+            if strong && matches!(run_status(run), "completed" | "waiting") {
+                token_usage = turn.get("tokenUsage").cloned();
+            }
+        }
+    }
+    let transfer_id = format!(
+        "context-transfer:type:fork:source-thread:{}:target-thread:{}:{}",
+        ids::enc(source_id),
+        ids::enc(target_id),
+        ids::uuid()
+    );
+    let mut transfer = json!({
+        "id": transfer_id,
+        "type": "fork",
+        "sourceThreadId": source_id,
+        "targetThreadId": target_id,
+        "sourcePoint": source_point,
+        "basePoint": null,
+        "sourceProviderInstanceId": run_instance,
+    });
+    if let Some(usage) = token_usage {
+        transfer["sourceTokenUsage"] = usage;
+    }
+    for (key, value) in [
+        ("targetProviderInstanceId", Value::Null),
+        ("targetRunId", Value::Null),
+        ("status", json!("pending")),
+        ("resolution", Value::Null),
+        ("createdBy", json!(created_by)),
+        (
+            "error",
+            if strong {
+                Value::Null
+            } else {
+                json!("Source provider thread does not expose a strong native thread ref.")
+            },
+        ),
+        ("createdAt", json!(created_at)),
+        ("updatedAt", json!(created_at)),
+        ("consumedAt", Value::Null),
+    ] {
+        transfer[key] = value;
+    }
+    let target_instance = str_field(&target, "providerInstanceId").map(str::to_owned);
+    let transfer_instance = str_field(&transfer, "sourceProviderInstanceId")
+        .map(str::to_owned)
+        .or(target_instance);
+    Ok(Plan {
+        events: vec![
+            thread_event(target_id, "thread.created", &created_at, target),
+            Event::new(target_id, "context-transfer.created", &created_at, transfer)
+                .instance(transfer_instance.as_deref()),
+        ],
+        effects: Vec::new(),
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// checkpoint.rollback
+
+/// `dispatchCheckpointRollback`: the refusals and the request; the provider-side rewind runs on
+/// the `provider-thread.rollback` effect.
+#[allow(clippy::too_many_lines)]
+pub fn decide_rollback(connection: &Connection, cmd: &Cmd<'_>, now: &str) -> Result<Plan, Refusal> {
+    let tid = cmd.thread_id;
+    let thread = load_thread(connection, tid)?;
+    if !is_null(&thread, "deletedAt") {
+        return refuse(format!("Thread {tid} is deleted."));
+    }
+    if !is_null(&thread, "archivedAt") {
+        return refuse(format!("Thread {tid} is archived."));
+    }
+    let provider_thread = str_field(&thread, "activeProviderThreadId")
+        .map(|id| {
+            read_payload(
+                connection,
+                "orchestration_v2_projection_provider_threads",
+                "provider_thread_id",
+                id,
+            )
+            .map_err(sql)
+        })
+        .transpose()?
+        .flatten()
+        .ok_or_else(|| Refusal("No active provider thread exists for rollback.".into()))?;
+    let provider_thread_id = str_field(&provider_thread, "id")
+        .unwrap_or_default()
+        .to_owned();
+    if is_null(&provider_thread, "providerSessionId") {
+        return refuse(format!(
+            "Provider thread {provider_thread_id} has no provider session."
+        ));
+    }
+    let checkpoint_id = cmd.str("checkpointId").unwrap_or_default();
+    let scope_id = cmd.str("scopeId").unwrap_or_default();
+    let checkpoint = read_payload(
+        connection,
+        "orchestration_v2_projection_checkpoints",
+        "checkpoint_id",
+        checkpoint_id,
+    )
+    .map_err(sql)?
+    .filter(|c| str_field(c, "threadId").is_none_or(|t| t == tid))
+    .ok_or_else(|| Refusal(format!("Checkpoint {checkpoint_id} was not found.")))?;
+    let restore_files = cmd.bool("restoreFiles");
+    let app_ordinal = checkpoint["appRunOrdinal"].as_i64();
+    let within = checkpoint["ordinalWithinScope"]
+        .as_i64()
+        .unwrap_or_default();
+    let baseline = app_ordinal.is_none() && is_null(&checkpoint, "runId");
+    if baseline && within > 0 {
+        if restore_files != Some(false) {
+            return refuse(
+                "The preceding run has no file checkpoint. Rewind the conversation and keep file changes.",
+            );
+        }
+        return refuse(
+            "The provider conversation cannot be restored to the start of this handoff.",
+        );
+    }
+    let status = str_field(&checkpoint, "status").unwrap_or_default();
+    let restorable = status == "ready"
+        || (status == "error" && restore_files == Some(false))
+        || (status == "missing" && restore_files == Some(false));
+    if !restorable {
+        return refuse(format!(
+            "Checkpoint {checkpoint_id} is {status} and cannot be restored."
+        ));
+    }
+    let scope = read_payload(
+        connection,
+        "orchestration_v2_projection_checkpoint_scopes",
+        "scope_id",
+        scope_id,
+    )
+    .map_err(sql)?
+    .ok_or_else(|| Refusal(format!("Checkpoint scope {scope_id} was not found.")))?;
+    let actual = str_field(&checkpoint, "scopeId").unwrap_or_default();
+    if actual != scope_id {
+        return refuse(format!(
+            "Checkpoint {checkpoint_id} belongs to scope {actual}, not {scope_id}."
+        ));
+    }
+    if str_field(&scope, "kind") == Some("repository") {
+        return refuse(format!(
+            "Checkpoint {checkpoint_id} belongs to a tracked repository; roll back to the thread's own checkpoint instead."
+        ));
+    }
+    if restore_files != Some(false) {
+        return refuse(
+            "File restore requires an isolated worktree. This workspace may contain changes from another thread or a side chat. Rewind the conversation without restoring files instead, or delete side chats you no longer need.",
+        );
+    }
+    let target = app_ordinal.unwrap_or(within);
+    if !baseline && target > 0 {
+        let run = runs(connection, tid)?
+            .into_iter()
+            .find(|run| run["ordinal"].as_i64() == Some(target));
+        let turn: Option<Value> = match &run {
+            Some(run) if run_status(run) != "rolled_back" => connection
+                .query_row(
+                    "SELECT payload_json FROM orchestration_v2_projection_provider_turns
+                     WHERE run_attempt_id = ?1 ORDER BY ordinal DESC LIMIT 1",
+                    [str_field(run, "activeAttemptId").unwrap_or_default()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(sql)?
+                .map(|text| parse_payload(&text))
+                .transpose()
+                .map_err(sql)?,
+            _ => None,
+        };
+        let Some(turn) = turn else {
+            return refuse(format!(
+                "Cannot roll back to checkpoint {checkpoint_id}: its provider turn is unavailable."
+            ));
+        };
+        let owner = str_field(&turn, "providerThreadId").unwrap_or_default();
+        if owner != provider_thread_id {
+            return refuse(format!(
+                "Cannot roll back provider thread {provider_thread_id} to checkpoint {checkpoint_id}: target provider turn {} belongs to provider thread {owner}.",
+                str_field(&turn, "id").unwrap_or_default()
+            ));
+        }
+    }
+    let mut updated = thread.clone();
+    updated["rollbackRequestId"] = json!(cmd.id);
+    updated["rollbackFailure"] = Value::Null;
+    updated["rollbackUnrestored"] = Value::Null;
+    updated["updatedAt"] = json!(now);
+    let mut request = json!({"type": "provider-thread.rollback"});
+    if let Some(restore) = restore_files {
+        request["restoreFiles"] = json!(restore);
+    }
+    request["providerThreadId"] = json!(provider_thread_id);
+    request["checkpointId"] = json!(checkpoint_id);
+    request["scopeId"] = json!(scope_id);
+    Ok(Plan {
+        events: vec![
+            thread_event(tid, "thread.metadata-updated", now, updated),
+            Event::new(
+                tid,
+                "checkpoint.rollback-requested",
+                now,
+                json!({"scopeId": scope_id, "checkpointId": checkpoint_id, "requestedAt": now}),
+            )
+            .instance(str_field(&thread["modelSelection"], "instanceId")),
+        ],
+        effects: vec![cmd.effect(
+            &format!("provider-thread.rollback:{provider_thread_id}:{checkpoint_id}"),
+            request,
+        )],
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Queued runs
+
+fn queued_run(connection: &Connection, cmd: &Cmd<'_>) -> Result<Value, Refusal> {
+    let run_id = cmd.str("runId").unwrap_or_default();
+    read_payload(
+        connection,
+        "orchestration_v2_projection_runs",
+        "run_id",
+        run_id,
+    )
+    .map_err(sql)?
+    .filter(|run| run_status(run) == "queued" && str_field(run, "threadId") == Some(cmd.thread_id))
+    .ok_or_else(|| Refusal(format!("Run {run_id} is not queued.")))
+}
+
+/// `queued-run.cancel`.
+pub fn decide_queued_cancel(
+    connection: &Connection,
+    cmd: &Cmd<'_>,
+    now: &str,
+) -> Result<Plan, Refusal> {
+    let run = queued_run(connection, cmd)?;
+    let run_id = str_field(&run, "id").unwrap_or_default().to_owned();
+    let node_id = str_field(&run, "rootNodeId").map(str::to_owned);
+    let instance = str_field(&run, "providerInstanceId").map(str::to_owned);
+    let tag = |event: Event| {
+        event
+            .run(Some(&run_id))
+            .node(node_id.as_deref())
+            .instance(instance.as_deref())
+    };
+    let cancel = |mut value: Value| {
+        value["status"] = json!("cancelled");
+        value["completedAt"] = json!(now);
+        value
+    };
+    let mut payload = run.clone();
+    payload["status"] = json!("cancelled");
+    payload["queuePosition"] = Value::Null;
+    payload["completedAt"] = json!(now);
+    let mut events = vec![tag(Event::new(cmd.thread_id, "run.updated", now, payload))];
+    if let Some(attempt) = read_payload(
+        connection,
+        "orchestration_v2_projection_run_attempts",
+        "attempt_id",
+        str_field(&run, "activeAttemptId").unwrap_or_default(),
+    )
+    .map_err(sql)?
+    {
+        events.push(tag(Event::new(
+            cmd.thread_id,
+            "run-attempt.updated",
+            now,
+            cancel(attempt),
+        )));
+    }
+    if let Some(root) = read_payload(
+        connection,
+        "orchestration_v2_projection_nodes",
+        "node_id",
+        node_id.as_deref().unwrap_or_default(),
+    )
+    .map_err(sql)?
+    {
+        events.push(tag(Event::new(
+            cmd.thread_id,
+            "node.updated",
+            now,
+            cancel(root),
+        )));
+    }
+    Ok(Plan {
+        events,
+        effects: Vec::new(),
+    })
+}
+
+/// `queued-run.edit`.
+pub fn decide_queued_edit(
+    connection: &Connection,
+    cmd: &Cmd<'_>,
+    now: &str,
+) -> Result<Plan, Refusal> {
+    let run_id = cmd.str("runId").unwrap_or_default();
+    let text = cmd.str("text").unwrap_or_default();
+    let attachments_empty = cmd
+        .get("attachments")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    let run = queued_run(connection, cmd)?;
+    let message = read_payload(
+        connection,
+        "orchestration_v2_projection_messages",
+        "message_id",
+        str_field(&run, "userMessageId").unwrap_or_default(),
+    )
+    .map_err(sql)?
+    .ok_or_else(|| Refusal(format!("Queued run {run_id} has no user message.")))?;
+    let keeps_attachments = cmd.get("attachments").is_none()
+        && message["attachments"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty());
+    if text.trim().is_empty() && attachments_empty && !keeps_attachments {
+        return refuse(format!(
+            "Queued run {run_id} cannot be edited to an empty message."
+        ));
+    }
+    if message.get("delegatedCompletion").is_some() || message.get("notification").is_some() {
+        return refuse("Automatic completion deliveries cannot be edited.");
+    }
+    if message
+        .get("context")
+        .and_then(|c| c.get("guest"))
+        .is_some()
+    {
+        return refuse("A guest's message cannot be edited. Cancel it instead.");
+    }
+    let node_id = str_field(&run, "rootNodeId").map(str::to_owned);
+    let instance_of = |run: &Value| str_field(run, "providerInstanceId").map(str::to_owned);
+    let mut events = Vec::new();
+    if let Some(selection) = cmd.get("modelSelection") {
+        let mut payload = run.clone();
+        payload["modelSelection"] = selection.clone();
+        payload["providerInstanceId"] = or_null(selection, "instanceId");
+        let instance = instance_of(&payload);
+        events.push(
+            Event::new(cmd.thread_id, "run.updated", now, payload)
+                .run(Some(run_id))
+                .node(node_id.as_deref())
+                .instance(instance.as_deref()),
+        );
+    }
+    let mut edited = message.clone();
+    edited["text"] = json!(text);
+    if let Some(attachments) = cmd.get("attachments") {
+        edited["attachments"] = attachments.clone();
+    }
+    if let Some(context) = cmd.get("context") {
+        edited["context"] = context.clone();
+    }
+    if cmd.get("modelSelection").is_some()
+        && let Value::Object(object) = &mut edited
+    {
+        object.remove("followsThreadSelection");
+    }
+    edited["updatedAt"] = json!(now);
+    let instance = cmd
+        .get("modelSelection")
+        .and_then(|s| str_field(s, "instanceId"))
+        .map(str::to_owned)
+        .or_else(|| instance_of(&run));
+    events.push(
+        Event::new(cmd.thread_id, "message.updated", now, edited)
+            .run(Some(run_id))
+            .node(node_id.as_deref())
+            .instance(instance.as_deref()),
+    );
+    let mut effects = Vec::new();
+    if let Some(new) = cmd.get("attachments").and_then(Value::as_array) {
+        let kept: Vec<&Value> = new.iter().filter_map(|a| a.get("id")).collect();
+        let dropped: Vec<Value> = message["attachments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a.get("id"))
+            .filter(|id| !kept.contains(id))
+            .cloned()
+            .collect();
+        if !dropped.is_empty() {
+            effects.push(cmd.effect(
+                "attachment.cleanup",
+                json!({"type": "attachment.cleanup", "attachmentIds": dropped, "skipReferenced": true}),
+            ));
+        }
+    }
+    Ok(Plan { events, effects })
+}
+
+/// `queue.resume`: releases held queued runs; the start follows the commit.
+pub fn decide_queue_resume(
+    connection: &Connection,
+    cmd: &Cmd<'_>,
+    now: &str,
+) -> Result<Plan, Refusal> {
+    let thread = load_thread(connection, cmd.thread_id)?;
+    if !is_null(&thread, "archivedAt") || !is_null(&thread, "deletedAt") {
+        return refuse(format!("Thread {} is not active.", cmd.thread_id));
+    }
+    let queued: Vec<Value> = runs(connection, cmd.thread_id)?
+        .into_iter()
+        .filter(|run| run_status(run) == "queued")
+        .collect();
+    let mut events = Vec::new();
+    for mut run in queued {
+        run["queueHeld"] = json!(false);
+        let run_id = str_field(&run, "id").map(str::to_owned);
+        let instance = str_field(&run, "providerInstanceId").map(str::to_owned);
+        events.push(
+            Event::new(cmd.thread_id, "run.updated", now, run)
+                .run(run_id.as_deref())
+                .instance(instance.as_deref()),
+        );
+    }
+    if events.is_empty() {
+        events.push(thread_event(
+            cmd.thread_id,
+            "thread.metadata-updated",
+            now,
+            thread,
+        ));
+    }
+    Ok(Plan {
+        events,
+        effects: Vec::new(),
+    })
+}
