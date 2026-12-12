@@ -489,9 +489,8 @@ pub(crate) async fn start_turn(
         return Ok(());
     }
     let mut events = Vec::new();
-    if lock(&session.phase).take().is_some() {
-        events.push(phase_event(&start.thread_id, &session.payload, None));
-    }
+    // Claude's first frame after the prompt clears the startup phase, after the turn opened.
+    let clears_phase = lock(&session.phase).take().is_some();
     let ctx = ClaudeContext {
         thread_id: start.thread_id.clone(),
         run_id: run_id.to_owned(),
@@ -526,6 +525,9 @@ pub(crate) async fn start_turn(
             ))
             .driver(Some("claudeAgent")),
     );
+    if clears_phase {
+        events.push(phase_event(&start.thread_id, &session.payload, None));
+    }
     providers
         .engine()
         .write(events, Vec::new())

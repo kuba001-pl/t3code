@@ -341,6 +341,10 @@ impl CodexTurn {
 
     /// Emits every text with deltas since its last update.
     pub fn flush_text(&mut self) -> Vec<Event> {
+        // Stopped text is written once, cut off, when the turn settles.
+        if self.interrupted {
+            return Vec::new();
+        }
         let dirty: Vec<String> = self
             .texts
             .iter()

@@ -89,7 +89,56 @@ pub struct ClaudeTurn {
     native_ref_strong: bool,
     model: Option<String>,
     token_usage: Option<Value>,
+    /// The root message's streamed usage (`streamUsage`): its id, usage, and request start.
+    stream_usage: Option<StreamUsage>,
     pub interrupted: bool,
+}
+
+struct StreamUsage {
+    message_id: String,
+    usage: Value,
+    requested_at: Option<std::time::SystemTime>,
+}
+
+/// `optionalClaudeUsageTokenCount`.
+fn token_count(value: &Value) -> Option<i64> {
+    value
+        .as_f64()
+        .filter(|count| count.is_finite() && *count >= 0.0)
+        .map(|count| count.round() as i64)
+}
+
+/// `claudeMessageInputTokens`.
+fn message_input_tokens(usage: &Value) -> i64 {
+    [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ]
+    .iter()
+    .map(|key| token_count(&usage[*key]).unwrap_or(0))
+    .sum()
+}
+
+/// `mergeClaudeStreamUsage`: message_delta usage is cumulative per message; absent fields keep
+/// the message_start values.
+fn merge_stream_usage(current: &Value, delta: &Value) -> Value {
+    let mut merged = current.clone();
+    let pick = |key: &str, fallback: Value| {
+        token_count(&delta[key])
+            .or_else(|| token_count(&current[key]))
+            .map_or(fallback, |count| json!(count))
+    };
+    merged["iterations"] = if delta["iterations"].is_null() {
+        current["iterations"].clone()
+    } else {
+        delta["iterations"].clone()
+    };
+    merged["input_tokens"] = pick("input_tokens", json!(0));
+    merged["cache_creation_input_tokens"] = pick("cache_creation_input_tokens", Value::Null);
+    merged["cache_read_input_tokens"] = pick("cache_read_input_tokens", Value::Null);
+    merged["output_tokens"] = pick("output_tokens", json!(0));
+    merged
 }
 
 fn native_ref(native_id: &str, strength: &str) -> Value {
@@ -150,6 +199,7 @@ impl ClaudeTurn {
             native_ref_strong: false,
             model: None,
             token_usage: None,
+            stream_usage: None,
             interrupted: false,
         }
     }
@@ -252,8 +302,26 @@ impl ClaudeTurn {
                     .as_str()
                     .unwrap_or_default()
                     .to_owned();
-                self.current_message = Some(id);
-                Vec::new()
+                let usage = if event["message"]["usage"].is_object() {
+                    event["message"]["usage"].clone()
+                } else {
+                    json!({})
+                };
+                self.current_message = Some(id.clone());
+                self.stream_usage = Some(StreamUsage {
+                    message_id: id,
+                    usage: usage.clone(),
+                    requested_at: Some(std::time::SystemTime::now()),
+                });
+                self.context_usage(&usage)
+            }
+            Some("message_delta") if !event["usage"].is_null() => {
+                let Some(stream) = self.stream_usage.as_mut() else {
+                    return Vec::new();
+                };
+                stream.usage = merge_stream_usage(&stream.usage, &event["usage"]);
+                let usage = stream.usage.clone();
+                self.context_usage(&usage)
             }
             Some("content_block_start") => {
                 let Some(message_id) = self.current_message.clone() else {
@@ -292,35 +360,67 @@ impl ClaudeTurn {
         }
     }
 
-    fn usage_snapshot(&self, usage: &Value) -> Value {
-        let int = |key: &str| usage[key].as_i64().unwrap_or(0).max(0);
-        let input = int("input_tokens")
-            + int("cache_creation_input_tokens")
-            + int("cache_read_input_tokens");
-        let output = int("output_tokens");
+    /// `claudeProviderTurnTokenUsage`.
+    fn usage_snapshot(&self, usage: &Value, requested_at: Option<std::time::SystemTime>) -> Value {
+        // After an advisor call, the response totals can count the same context twice.
+        let sample = usage["iterations"]
+            .as_array()
+            .and_then(|iterations| iterations.iter().rev().find(|i| i["type"] == "message"))
+            .unwrap_or(usage);
+        let input = message_input_tokens(sample);
+        let output = token_count(&sample["output_tokens"]).unwrap_or(0);
         let mut snapshot = json!({
             "usedTokens": input + output,
             "maxTokens": super::status::claude_context_window(&self.ctx.model),
             "inputTokens": input,
-            "cachedInputTokens": int("cache_read_input_tokens"),
+            "cachedInputTokens": token_count(&sample["cache_read_input_tokens"]).unwrap_or(0),
             "outputTokens": output,
             "reasoningOutputTokens": 0,
         });
-        if usage["cache_creation"]["ephemeral_1h_input_tokens"]
-            .as_i64()
-            .unwrap_or(0)
-            > 0
+        let creation = &usage["cache_creation"];
+        let ttl_ms: Option<u64> = if creation["ephemeral_1h_input_tokens"]
+            .as_f64()
+            .unwrap_or(0.0)
+            > 0.0
         {
-            snapshot["promptCacheTtlMs"] = json!(3_600_000);
-        } else if usage["cache_creation"]["ephemeral_5m_input_tokens"]
-            .as_i64()
-            .unwrap_or(0)
-            > 0
+            Some(3_600_000)
+        } else if creation["ephemeral_5m_input_tokens"]
+            .as_f64()
+            .unwrap_or(0.0)
+            > 0.0
         {
-            snapshot["promptCacheTtlMs"] = json!(300_000);
+            Some(300_000)
+        } else {
+            None
+        };
+        if let Some(ttl) = ttl_ms {
+            snapshot["promptCacheTtlMs"] = json!(ttl);
+            // The cache lifetime starts with the request, not when its response ends.
+            if let Some(at) = requested_at {
+                let expires = at + std::time::Duration::from_millis(ttl);
+                let ms = expires
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_millis() as i64);
+                snapshot["promptCacheExpiresAt"] = json!(crate::time::format_iso(ms));
+            }
         }
         snapshot["updatedAt"] = json!(now_iso());
         snapshot
+    }
+
+    /// `emitContextUsage`: usage without input is a placeholder, not a context measurement.
+    fn context_usage(&mut self, usage: &Value) -> Vec<Event> {
+        let requested_at = self
+            .stream_usage
+            .as_ref()
+            .and_then(|stream| stream.requested_at);
+        let snapshot = self.usage_snapshot(usage, requested_at);
+        if snapshot["inputTokens"].as_i64().unwrap_or(0) <= 0 {
+            return Vec::new();
+        }
+        self.native_ref_strong = true;
+        self.token_usage = Some(snapshot);
+        vec![self.turn_event(self.provider_turn())]
     }
 
     fn on_assistant(&mut self, message: &Value) -> Vec<Event> {
@@ -370,10 +470,33 @@ impl ClaudeTurn {
         if let Some(model) = message["model"].as_str().filter(|m| *m != "<synthetic>") {
             self.model = Some(model.to_owned());
         }
-        if message["usage"].is_object() {
-            self.native_ref_strong = true;
-            self.token_usage = Some(self.usage_snapshot(&message["usage"]));
-            events.push(self.turn_event(self.provider_turn()));
+        // CLI-generated <synthetic> frames report zero usage, not context usage.
+        if message["usage"].is_object() && message["model"] != "<synthetic>" {
+            let snapshot = &message["usage"];
+            match self.stream_usage.as_mut() {
+                Some(stream) if stream.message_id == message_id => {
+                    if message_input_tokens(&stream.usage) <= 0
+                        && message_input_tokens(snapshot) > 0
+                    {
+                        let output = token_count(&snapshot["output_tokens"])
+                            .unwrap_or(0)
+                            .max(token_count(&stream.usage["output_tokens"]).unwrap_or(0));
+                        let mut usage = snapshot.clone();
+                        usage["output_tokens"] = json!(output);
+                        stream.usage = usage.clone();
+                        events.extend(self.context_usage(&usage));
+                    }
+                }
+                _ => {
+                    // An assistant snapshot arrives after generation: the cache expiry is unknown.
+                    self.stream_usage = Some(StreamUsage {
+                        message_id: message_id.clone(),
+                        usage: snapshot.clone(),
+                        requested_at: None,
+                    });
+                    events.extend(self.context_usage(snapshot));
+                }
+            }
         }
         events
     }
@@ -493,6 +616,10 @@ impl ClaudeTurn {
     }
 
     pub fn flush_text(&mut self) -> Vec<Event> {
+        // Stopped text is written once, cut off, when the turn settles.
+        if self.interrupted {
+            return Vec::new();
+        }
         let dirty: Vec<String> = self
             .segments
             .iter()
