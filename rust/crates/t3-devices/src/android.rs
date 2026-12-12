@@ -303,7 +303,7 @@ impl DeviceBackend for AndroidBackend {
     }
 
     async fn boot(&self, id: &str) -> Result<Device> {
-        tokio::fs::create_dir_all(&self.state_dir).await?;
+        process::create_private_dir(&self.state_dir)?;
         let log = self
             .state_dir
             .join(format!("emulator-{}.log", sanitize(id)));
@@ -353,7 +353,15 @@ impl DeviceBackend for AndroidBackend {
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let mut child = cmd.spawn()?;
         let serial = format!("emulator-{port}");
-        self.wait_booted(&serial, Some(&mut child), &log).await?;
+        if let Err(error) = self.wait_booted(&serial, Some(&mut child), &log).await {
+            // Don't leave a half-booted headless emulator holding its port.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        // The emulator outlives this call; reap it when it exits so a long-lived host (the
+        // desktop app) never collects zombies.
+        std::thread::spawn(move || child.wait());
         self.running(&serial).await
     }
 
@@ -409,9 +417,8 @@ impl DeviceBackend for AndroidBackend {
             xml = dump(serial.clone()).await?;
         }
         let snapshot = parse_uiautomator(&xml)?;
-        tokio::fs::create_dir_all(&self.state_dir).await?;
         let json = serde_json::to_vec(&snapshot).map_err(|e| Error::Io(e.into()))?;
-        tokio::fs::write(self.snapshot_path(&serial), json).await?;
+        process::write_state_atomically(&self.state_dir, &self.snapshot_path(&serial), &json)?;
         Ok(snapshot)
     }
 
