@@ -33,6 +33,8 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/auth/pairing-token", post(pairing_token))
         .route("/api/orchestration/shell", get(orchestration_shell))
         .route("/ws", get(crate::ws::upgrade))
+        .merge(crate::device::http::routes())
+        .merge(crate::mcp::routes())
         .fallback(fallback)
         .layer(middleware::from_fn_with_state(state.clone(), cors))
         .with_state(state)

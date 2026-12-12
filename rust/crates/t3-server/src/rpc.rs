@@ -16,6 +16,8 @@ pub enum Reply {
     Exit(Exit),
     /// Opens a stream: these values as its first chunk, then it stays open.
     Stream(Vec<Value>),
+    /// Opens a stream whose chunks arrive on this channel.
+    Live(tokio::sync::mpsc::Receiver<Vec<Value>>),
 }
 
 pub fn die(defect: impl Into<String>) -> Exit {
@@ -71,6 +73,9 @@ fn snapshot_error(message: impl std::fmt::Display) -> Value {
 }
 
 pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload: Value) -> Reply {
+    if let Some(reply) = crate::device::rpc::dispatch(state, session, tag, &payload).await {
+        return reply;
+    }
     let Some((scope, _kind)) = method(tag) else {
         eprintln!("rpc: {tag} is not implemented by this server");
         return Reply::Exit(die(format!("Unknown request tag: {tag}")));

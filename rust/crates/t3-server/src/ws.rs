@@ -291,5 +291,24 @@ async fn run_request(
             // live updates arrive with the command slices.
             std::future::pending::<()>().await;
         }
+        Reply::Live(mut chunks) => {
+            while let Some(values) = chunks.recv().await {
+                send(
+                    &tx,
+                    &ServerMessage::Chunk {
+                        request_id: id.clone(),
+                        values,
+                    },
+                );
+            }
+            lock(&tasks).remove(&id);
+            send(
+                &tx,
+                &ServerMessage::Exit {
+                    request_id: id,
+                    exit: Exit::Success { value: Value::Null },
+                },
+            );
+        }
     }
 }

@@ -7,8 +7,10 @@
 
 pub mod auth;
 pub mod config;
+pub mod device;
 pub mod environment;
 pub mod http;
+pub mod mcp;
 pub mod orchestration;
 pub mod ownership;
 pub mod pair;
@@ -46,6 +48,7 @@ pub struct AppState {
     pub auth: Auth,
     pub environment_id: String,
     pub descriptor: Value,
+    pub devices: device::DeviceService,
 }
 
 pub type SharedState = Arc<AppState>;
