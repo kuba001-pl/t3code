@@ -98,11 +98,35 @@ pub(crate) fn data_home() -> Option<PathBuf> {
         .or_else(|| Some(home()?.join(".local/share")))
 }
 
-/// Where backends keep per-device state between CLI runs.
+/// Where backends keep per-device state between CLI runs. Never a shared directory like `/tmp`:
+/// the cached refs decide where taps land.
 pub(crate) fn state_dir() -> PathBuf {
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| Some(home()?.join(".local/state")))
-        .unwrap_or_else(std::env::temp_dir)
+        .unwrap_or_else(|| PathBuf::from(".t3-devices-state"))
         .join("t3-devices")
+}
+
+/// Writes `path` (inside `dir`) via a private temp file and rename, so a concurrent reader never
+/// sees a half-written file. `dir` is created owner-only.
+pub(crate) fn write_state_atomically(dir: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    create_private_dir(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::Write::write_all(&mut file, bytes)?;
+    file.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Creates `dir` (and parents) readable by this user only.
+pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)?;
+    // `mode` only applies to directories this call created.
+    #[cfg(unix)]
+    std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    Ok(())
 }

@@ -255,15 +255,16 @@ async fn stream_chunks_are_acked_and_split_frames_joined() {
     for part in parts {
         connection.send_text(part).await;
     }
-    assert_eq!(
-        connection.expect().await,
-        json!({"_tag":"Ack","requestId":id})
-    );
+    // Backpressure: the ack goes out only once the consumer takes the chunk.
     let Some(Ok(StreamEvent::Item(ShellStreamItem::Snapshot { snapshot, .. }))) =
         shell.next().await
     else {
         panic!("snapshot expected")
     };
+    assert_eq!(
+        connection.expect().await,
+        json!({"_tag":"Ack","requestId":id})
+    );
     assert_eq!(snapshot.snapshot_sequence, 41);
     assert_eq!(
         snapshot.projects[0].extra["notes"].as_str().unwrap().len(),
@@ -277,12 +278,13 @@ async fn stream_chunks_are_acked_and_split_frames_joined() {
     connection
         .send(json!({"_tag":"Chunk","requestId":id,"values":[{"kind":"cursor","sequence":42}]}))
         .await;
+    let cursor = shell.next().await;
     assert_eq!(
         connection.expect().await,
         json!({"_tag":"Ack","requestId":id})
     );
     assert!(matches!(
-        shell.next().await,
+        cursor,
         Some(Ok(StreamEvent::Item(ShellStreamItem::Cursor {
             sequence: 42
         })))
@@ -406,9 +408,9 @@ async fn reconnects_and_resubscribes_open_streams() {
     second
         .send(json!({"_tag":"Chunk","requestId":resubscribe["id"],"values":[{"kind":"synchronized"}]}))
         .await;
-    assert_eq!(second.expect().await["_tag"], "Ack");
     assert!(matches!(
         thread.next().await,
         Some(Ok(StreamEvent::Item(_)))
     ));
+    assert_eq!(second.expect().await["_tag"], "Ack");
 }

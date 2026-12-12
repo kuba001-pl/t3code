@@ -126,7 +126,16 @@ async fn main() -> Result<(), Error> {
                 issued.token_type, issued.expires_in, issued.scope
             );
             if let Some(path) = token_file {
-                std::fs::write(path, &issued.access_token)?;
+                // A full-scope bearer token: readable by this user only.
+                use std::io::Write as _;
+                use std::os::unix::fs::OpenOptionsExt as _;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(path)?
+                    .write_all(issued.access_token.as_bytes())?;
             }
             issued.access_token
         }

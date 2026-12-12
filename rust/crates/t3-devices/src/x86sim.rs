@@ -190,7 +190,9 @@ impl DeviceBackend for X86SimBackend {
     }
 
     async fn launch(&self, id: &str, app: &str) -> Result<()> {
-        self.on(id, &["launch", app], SHORT).await.map(drop)
+        self.on(id, &["launch", bundle_id(app)?], SHORT)
+            .await
+            .map(drop)
     }
 
     async fn snapshot(&self, id: &str) -> Result<Snapshot> {
@@ -198,18 +200,26 @@ impl DeviceBackend for X86SimBackend {
     }
 
     async fn input(&self, id: &str, input: &Input) -> Result<()> {
-        let point = |x: f64, y: f64| [x.round().to_string(), y.round().to_string()];
+        // Device pixels are never negative, and a leading `-` would read as a flag.
+        let point = |x: f64, y: f64| {
+            [
+                x.round().max(0.0).to_string(),
+                y.round().max(0.0).to_string(),
+            ]
+        };
         let args: Vec<String> = match input {
             Input::Tap {
                 target: Target::Ref(r),
-            } => vec!["tap".into(), r.clone()],
+            } => vec!["tap".into(), target_ref(r)?.to_owned()],
             Input::Tap {
                 target: Target::Point { x, y },
             } => [vec!["tap".into()], point(*x, *y).to_vec()].concat(),
             Input::Type { text, into } => {
                 let mut args = vec!["type".to_owned()];
                 match into {
-                    Some(Target::Ref(r)) => args.extend(["--into".into(), r.clone()]),
+                    Some(Target::Ref(r)) => {
+                        args.extend(["--into".into(), target_ref(r)?.to_owned()]);
+                    }
                     Some(target @ Target::Point { .. }) => {
                         let tap = Input::Tap {
                             target: target.clone(),
@@ -276,6 +286,27 @@ impl DeviceBackend for X86SimBackend {
 }
 
 /// x86sim device names: `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`.
+/// An app's bundle id (`com.example.app`); anything else could be read as a launch flag.
+fn bundle_id(app: &str) -> Result<&str> {
+    let valid = app.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && app
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    if valid {
+        Ok(app)
+    } else {
+        Err(Error::Invalid(format!("{app:?} is not a bundle id")))
+    }
+}
+
+/// An element target (`@e3` or a label); never one that looks like a flag.
+fn target_ref(target: &str) -> Result<&str> {
+    if target.is_empty() || target.starts_with('-') {
+        return Err(Error::Invalid(format!("invalid target {target:?}")));
+    }
+    Ok(target)
+}
+
 fn phone(id: &str) -> Result<&str> {
     let valid = id.len() <= 64
         && id.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -446,6 +477,15 @@ fn parse_frame(v: &Value) -> Option<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flag_like_values_never_reach_x86sim() {
+        assert!(bundle_id("com.apple.Preferences").is_ok());
+        assert!(bundle_id("--console").is_err());
+        assert!(bundle_id("com.x y").is_err());
+        assert!(target_ref("@e3").is_ok());
+        assert!(target_ref("-w").is_err());
+    }
 
     #[test]
     fn validates_device_names() {

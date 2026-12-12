@@ -20,8 +20,19 @@ pub enum HttpRequestError {
     },
 }
 
+/// Appends to the base path the same way the socket URL does, so `https://host/base` serves both
+/// `/base/api/...` and `/base/ws`.
 fn endpoint(base: &Url, path: &str) -> Result<Url, url::ParseError> {
-    base.join(path.trim_start_matches('/'))
+    let mut url = base.clone();
+    let joined = format!(
+        "{}/{}",
+        url.path().trim_end_matches('/'),
+        path.trim_start_matches('/')
+    );
+    url.set_path(&joined);
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url)
 }
 
 /// Unauthenticated `GET /.well-known/t3/environment`.
@@ -66,4 +77,23 @@ async fn decode<T: serde::de::DeserializeOwned>(
     }
     let body = response.json().await.ok().map(Box::new);
     Err(HttpRequestError::Status { status, body })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoints_keep_the_base_path() {
+        let base = Url::parse("https://host/base").unwrap();
+        assert_eq!(
+            endpoint(&base, "/api/auth/session").unwrap().as_str(),
+            "https://host/base/api/auth/session"
+        );
+        let root = Url::parse("http://127.0.0.1:3773/").unwrap();
+        assert_eq!(
+            endpoint(&root, "/oauth/token").unwrap().as_str(),
+            "http://127.0.0.1:3773/oauth/token"
+        );
+    }
 }

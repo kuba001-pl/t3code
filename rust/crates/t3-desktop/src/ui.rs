@@ -26,8 +26,6 @@ pub enum ButtonKind {
     Primary,
     /// `variant="outline"`.
     Outline,
-    /// `variant="ghost"`.
-    Ghost,
 }
 
 /// A `size="sm"` button: 28px tall, text-sm, rounded-md.
@@ -66,11 +64,6 @@ pub fn button(
                 .text_color(theme.foreground)
                 .hover(move |style| style.bg(hover))
         }
-        ButtonKind::Ghost => {
-            let hover = theme.accent;
-            base.text_color(theme.muted_foreground)
-                .hover(move |style| style.bg(hover))
-        }
     }
 }
 
@@ -94,16 +87,6 @@ pub fn indicator_style(
     })
 }
 
-/// The collapsed-folder dot color for the most urgent thread in a project.
-pub fn indicator_dot(indicator: ThreadIndicator, theme: &Theme) -> Option<Hsla> {
-    match indicator {
-        ThreadIndicator::Approval | ThreadIndicator::Input => Some(theme.warning),
-        ThreadIndicator::Failed => Some(theme.destructive),
-        ThreadIndicator::Done => Some(theme.success),
-        ThreadIndicator::Working | ThreadIndicator::Preparing => Some(theme.info),
-        ThreadIndicator::Idle => None,
-    }
-}
 
 /// The provider mark the web app draws for a thread's agent (`ProviderInstanceIcon.tsx`).
 pub fn provider_icon(

@@ -19,7 +19,10 @@ so the standalone crates under `native/` stay independent.
 ```sh
 cd rust
 cargo run -p t3-desktop          # native window (Wayland or X11)
-cargo run -p t3-server --bin t3  # prints the server version
+# serve a T3 home (never ~/.t3 while the real app runs: the home's lock admits one server,
+# Node or Rust); `t3 pair --base-dir <home>` mints a pairing link for a running server
+cargo run -p t3-server --bin t3 -- serve --base-dir <home> --port 3774
+# point the web dev client at it: in apps/web, T3CODE_PORT=3774 T3CODE_SINGLE_ORIGIN_DEV=1 vp dev
 # pair with a running T3 server, list threads, follow or start one
 cargo run -p t3-client --example t3-probe -- --url http://127.0.0.1:3773 \
   --pair '<pairing link>' --token-file /tmp/t3-token

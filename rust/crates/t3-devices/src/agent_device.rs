@@ -61,14 +61,26 @@ impl AgentDeviceBackend {
         Ok(cmd)
     }
 
-    /// Runs one command, against `device` when given, and returns its `data`.
-    async fn call(&self, args: &[&str], device: Option<&str>, timeout: Duration) -> Result<Value> {
+    /// Runs one command, against `device` when given, and returns its `data`. `values` (app names,
+    /// refs, typed text, paths) go after `--` so agent-device never reads one as a flag.
+    async fn call(
+        &self,
+        args: &[&str],
+        values: &[&str],
+        device: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value> {
         let mut cmd = self.command()?;
         cmd.args(args);
         if let Some(id) = device {
-            cmd.args(select(id)).args(["--session", &session(id)]);
+            cmd.args(select(flag_value(id)?))
+                .args(["--session", &session(id)]);
         }
-        let out = output_any(cmd.arg("--json"), timeout).await?;
+        cmd.arg("--json");
+        if !values.is_empty() {
+            cmd.arg("--").args(values);
+        }
+        let out = output_any(&mut cmd, timeout).await?;
         let Ok(doc) = serde_json::from_str::<Value>(&stdout(&out)) else {
             return Err(failure("agent-device", &out));
         };
@@ -117,7 +129,7 @@ impl DeviceBackend for AgentDeviceBackend {
     }
 
     async fn list(&self) -> Result<Vec<Device>> {
-        let data = self.call(&["devices"], None, SHORT).await?;
+        let data = self.call(&["devices"], &[], None, SHORT).await?;
         let devices = data
             .get("devices")
             .and_then(Value::as_array)
@@ -132,13 +144,14 @@ impl DeviceBackend for AgentDeviceBackend {
             return Ok(device.clone());
         }
         // Before boot an AVD is known by name only; agent-device selects it with --device.
+        let id = flag_value(id)?;
         let mut args = vec!["boot", "--headless", "--timeout", "300000"];
         if is_udid(id) {
             args.extend(["--platform", "ios", "--udid", id]);
         } else {
             args.extend(["--platform", "android", "--device", id]);
         }
-        self.call(&args, None, BOOT).await?;
+        self.call(&args, &[], None, BOOT).await?;
         self.list()
             .await?
             .into_iter()
@@ -152,17 +165,19 @@ impl DeviceBackend for AgentDeviceBackend {
     }
 
     async fn shutdown(&self, id: &str) -> Result<()> {
-        self.call(&["shutdown"], Some(id), BOOT).await.map(drop)
+        self.call(&["close", "--shutdown"], &[], Some(id), BOOT)
+            .await
+            .map(drop)
     }
 
     async fn launch(&self, id: &str, app: &str) -> Result<()> {
-        self.call(&["open", app, "--no-snapshot"], Some(id), SHORT)
+        self.call(&["open", "--no-snapshot"], &[app], Some(id), SHORT)
             .await
             .map(drop)
     }
 
     async fn snapshot(&self, id: &str) -> Result<Snapshot> {
-        parse_snapshot(&self.call(&["snapshot", "-i"], Some(id), SHORT).await?)
+        parse_snapshot(&self.call(&["snapshot", "-i"], &[], Some(id), SHORT).await?)
     }
 
     async fn input(&self, id: &str, input: &Input) -> Result<()> {
@@ -171,44 +186,45 @@ impl DeviceBackend for AgentDeviceBackend {
             Target::Ref(r) => vec![r.clone()],
             Target::Point { x, y } => point(x, y),
         };
-        let args: Vec<String> = match input {
-            Input::Tap { target: t } => [vec!["press".into()], target(t)].concat(),
+        // The command word, then its user-supplied values (passed after `--`).
+        let (command, values): (Vec<&str>, Vec<String>) = match input {
+            Input::Tap { target: t } => (vec!["press"], target(t)),
             Input::Type {
                 text,
                 into: Some(t),
-            } => [vec!["fill".into()], target(t), vec![text.clone()]].concat(),
-            Input::Type { text, into: None } => vec!["type".into(), text.clone()],
+            } => (vec!["fill"], [target(t), vec![text.clone()]].concat()),
+            Input::Type { text, into: None } => (vec!["type"], vec![text.clone()]),
             // `scroll` names where the content goes; a swipe names where the finger goes.
             Input::Swipe { swipe } => match swipe {
-                Swipe::Up => vec!["scroll".into(), "down".into()],
-                Swipe::Down => vec!["scroll".into(), "up".into()],
-                Swipe::Left => vec!["scroll".into(), "right".into()],
-                Swipe::Right => vec!["scroll".into(), "left".into()],
-                Swipe::Line { from, to, .. } => [
-                    vec!["swipe".into()],
-                    point(&from.0, &from.1),
-                    point(&to.0, &to.1),
-                ]
-                .concat(),
+                Swipe::Up => (vec!["scroll", "down"], vec![]),
+                Swipe::Down => (vec!["scroll", "up"], vec![]),
+                Swipe::Left => (vec!["scroll", "right"], vec![]),
+                Swipe::Right => (vec!["scroll", "left"], vec![]),
+                Swipe::Line { from, to, .. } => (
+                    vec!["swipe"],
+                    [point(&from.0, &from.1), point(&to.0, &to.1)].concat(),
+                ),
             },
             Input::Press { button } => match button {
-                Button::Home => vec!["home".into()],
-                Button::Back => vec!["back".into()],
-                Button::AppSwitcher => vec!["app-switcher".into()],
-                Button::Lock => vec!["hardware-button".into(), "power".into()],
-                Button::VolumeUp => vec!["hardware-button".into(), "volume-up".into()],
-                Button::VolumeDown => vec!["hardware-button".into(), "volume-down".into()],
-                Button::Enter => vec!["keyboard".into(), "enter".into()],
+                Button::Home => (vec!["home"], vec![]),
+                Button::Back => (vec!["back"], vec![]),
+                Button::AppSwitcher => (vec!["app-switcher"], vec![]),
+                Button::Lock => (vec!["hardware-button", "power"], vec![]),
+                Button::VolumeUp => (vec!["hardware-button", "volume-up"], vec![]),
+                Button::VolumeDown => (vec!["hardware-button", "volume-down"], vec![]),
+                Button::Enter => (vec!["keyboard", "enter"], vec![]),
             },
         };
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        self.call(&args, Some(id), SHORT).await.map(drop)
+        let values: Vec<&str> = values.iter().map(String::as_str).collect();
+        self.call(&command, &values, Some(id), SHORT)
+            .await
+            .map(drop)
     }
 
     async fn screenshot(&self, id: &str) -> Result<Frame> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("screen.png");
-        self.call(&["screenshot", &path.to_string_lossy()], Some(id), SHORT)
+        self.call(&["screenshot"], &[&path.to_string_lossy()], Some(id), SHORT)
             .await?;
         Frame::from_png(tokio::fs::read(&path).await?)
     }
@@ -217,13 +233,14 @@ impl DeviceBackend for AgentDeviceBackend {
         let out = std::path::absolute(out)?;
         let out_str = out.to_string_lossy();
         self.call(
-            &["record", "start", &out_str, "--scope", "device"],
+            &["record", "start", "--scope", "device"],
+            &[&out_str],
             Some(id),
             SHORT,
         )
         .await?;
         tokio::time::sleep(Duration::from_secs(u64::from(secs.clamp(1, 300)))).await;
-        self.call(&["record", "stop"], Some(id), SHORT).await?;
+        self.call(&["record", "stop"], &[], Some(id), SHORT).await?;
         if out.exists() {
             Ok(())
         } else {
@@ -368,9 +385,23 @@ fn parse_snapshot(data: &Value) -> Result<Snapshot> {
     })
 }
 
+/// A device id travels as a flag value; one starting with `-` would be read as a flag.
+fn flag_value(id: &str) -> Result<&str> {
+    if id.starts_with('-') {
+        return Err(Error::Invalid(format!("invalid device id {id:?}")));
+    }
+    Ok(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_ids_are_never_flags() {
+        assert!(flag_value("emulator-5554").is_ok());
+        assert!(flag_value("--session").is_err());
+    }
 
     #[test]
     fn tells_udids_from_serials() {

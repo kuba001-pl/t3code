@@ -24,6 +24,8 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 /// Wire shapes this client understands (`C/environment.ts:19-24`).
 const CLIENT_CAPABILITIES: &str = "settingsSecretReferences,httpUsageLimitSources";
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
+/// A relay can accept TCP and then stall the TLS or upgrade step; never wait on it forever.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// `ws(s)://host[/base]/ws?orchestrationProtocol=2&clientCapabilities=…&frameParts=1`. No
 /// `ackWindow`, so the server expects one Ack per chunk.
@@ -50,7 +52,13 @@ pub(crate) fn socket_url(base: &Url) -> Result<Url, ConnectError> {
     Ok(url)
 }
 
-pub(crate) async fn open(options: &ConnectOptions) -> Result<Socket, ConnectError> {
+pub(crate) async fn open_with_timeout(options: &ConnectOptions) -> Result<Socket, ConnectError> {
+    tokio::time::timeout(CONNECT_TIMEOUT, open(options))
+        .await
+        .unwrap_or_else(|_| Err(ConnectError::Transport("connect timed out".into())))
+}
+
+async fn open(options: &ConnectOptions) -> Result<Socket, ConnectError> {
     let url = socket_url(&options.base_url)?;
     let mut request = url
         .as_str()
@@ -91,6 +99,8 @@ struct OpenStream {
 struct State {
     calls: HashMap<u64, oneshot::Sender<Result<Value, CallError>>>,
     streams: HashMap<u64, OpenStream>,
+    /// Bumped per socket so acks for chunks from a replaced socket are dropped.
+    generation: u64,
 }
 
 impl State {
@@ -136,6 +146,7 @@ pub(crate) async fn run(
             }
         };
         status.send_replace(ConnectionStatus::Connected);
+        state.generation += 1;
         let mut resubscribed = true;
         for (&id, stream) in &mut state.streams {
             let request = request_message(id, &stream.method, &stream.payload);
@@ -173,13 +184,28 @@ async fn reconnect(
                 () = sleep_until(deadline) => break,
             }
         }
-        match open(options).await {
+        let attempt = open_with_timeout(options);
+        tokio::pin!(attempt);
+        let result = loop {
+            tokio::select! {
+                result = &mut attempt => break result,
+                op = ops.recv() => match op {
+                    None => return None,
+                    Some(op) => queue_offline(op, state),
+                },
+            }
+        };
+        match result {
             Ok(socket) => return Some(socket),
-            Err(ConnectError::Rejected { .. } | ConnectError::Url(_)) => {
-                state.end_streams(&CallError::Disconnected);
+            Err(error) if error.is_final() => {
+                let reason = match error {
+                    ConnectError::Rejected { status, .. } => CallError::Refused(status),
+                    _ => CallError::Disconnected,
+                };
+                state.end_streams(&reason);
                 return None;
             }
-            Err(ConnectError::Transport(_)) => {}
+            Err(_) => {}
         }
     }
     None
@@ -220,7 +246,9 @@ fn queue_offline(op: Op, state: &mut State) {
         }
         Op::Interrupt { id } => {
             state.streams.remove(&id);
+            state.calls.remove(&id);
         }
+        Op::Ack { .. } => {}
     }
 }
 
@@ -263,10 +291,15 @@ async fn drive(
                 if let Some(tap) = &options.frame_tap {
                     tap(Direction::Received, &frame);
                 }
-                let Ok(messages) = rpc::decode_frame::<ServerMessage>(&frame) else {
+                // One message we can't read (e.g. a tag from a newer server) must not take the
+                // rest of its frame with it.
+                let Ok(values) = rpc::decode_frame::<Value>(&frame) else {
                     continue;
                 };
-                for message in messages {
+                for value in values {
+                    let Ok(message) = serde_json::from_value::<ServerMessage>(value) else {
+                        continue;
+                    };
                     if handle(options, socket, state, message).await.is_err() {
                         return Outcome::SocketLost;
                     }
@@ -329,13 +362,22 @@ async fn send_op(
             send(options, socket, &request).await
         }
         Op::Interrupt { id } => {
-            if state.streams.remove(&id).is_none() {
+            if state.streams.remove(&id).is_none() && state.calls.remove(&id).is_none() {
                 return Ok(());
             }
             let interrupt = ClientMessage::Interrupt {
                 request_id: RequestId::Number(id),
             };
             send(options, socket, &interrupt).await
+        }
+        Op::Ack { id, generation } => {
+            if generation != state.generation || !state.streams.contains_key(&id) {
+                return Ok(());
+            }
+            let ack = ClientMessage::Ack {
+                request_id: RequestId::Number(id),
+            };
+            send(options, socket, &ack).await
         }
     }
 }
@@ -348,14 +390,20 @@ async fn handle(
 ) -> Result<(), SocketGone> {
     match message {
         ServerMessage::Chunk { request_id, values } => {
+            // The TS server holds the next chunk until it is acked; the subscription acks once
+            // its consumer takes this one. A chunk nobody wants is acked here so nothing stalls.
             if let RequestId::Number(id) = request_id
                 && let Some(stream) = state.streams.get(&id)
+                && stream
+                    .items
+                    .send(StreamMsg::Chunk {
+                        values,
+                        generation: state.generation,
+                    })
+                    .is_ok()
             {
-                for value in values {
-                    let _ = stream.items.send(StreamMsg::Item(value));
-                }
+                return Ok(());
             }
-            // The TS server holds the next chunk until this arrives.
             send(options, socket, &ClientMessage::Ack { request_id }).await?;
         }
         ServerMessage::Exit { request_id, exit } => {

@@ -10,6 +10,7 @@ mod connection;
 pub mod http;
 pub mod store;
 
+use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -96,6 +97,19 @@ pub enum ConnectError {
     Transport(String),
 }
 
+impl ConnectError {
+    /// Retrying can't help: bad credentials, missing permission, or a protocol mismatch. Every
+    /// other refusal (e.g. a relay's 502 while the server restarts) is transient, as in the TS
+    /// driver.
+    fn is_final(&self) -> bool {
+        match self {
+            Self::Url(_) => true,
+            Self::Rejected { status, .. } => matches!(status, 401 | 403 | 426),
+            Self::Transport(_) => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum CallError {
     /// A typed failure from the method's error schema.
@@ -109,6 +123,9 @@ pub enum CallError {
     /// The socket dropped while the call was in flight.
     #[error("disconnected")]
     Disconnected,
+    /// Reconnecting was refused for good (401, 403 or 426); the client stopped.
+    #[error("server refused the connection with HTTP {0}")]
+    Refused(u16),
     /// The client shut down.
     #[error("client closed")]
     Closed,
@@ -155,13 +172,15 @@ enum Op {
         payload: Value,
         items: mpsc::UnboundedSender<StreamMsg>,
     },
-    Interrupt {
-        id: u64,
-    },
+    /// Drop a call or stream; the server is told to stop it.
+    Interrupt { id: u64 },
+    /// The consumer took a chunk: let the server send the next one. Stale generations (chunks from
+    /// a socket that has since been replaced) are dropped.
+    Ack { id: u64, generation: u64 },
 }
 
 enum StreamMsg {
-    Item(Value),
+    Chunk { values: Vec<Value>, generation: u64 },
     Resubscribed,
     End(Result<(), CallError>),
 }
@@ -186,7 +205,7 @@ pub struct Client {
 impl Client {
     /// Opens the socket. Fails if the first upgrade fails; later drops reconnect in the background.
     pub async fn connect(options: ConnectOptions) -> Result<Self, ConnectError> {
-        let socket = connection::open(&options).await?;
+        let socket = connection::open_with_timeout(&options).await?;
         let (ops, rx) = mpsc::unbounded_channel();
         let (status_tx, status) = watch::channel(ConnectionStatus::Connected);
         tokio::spawn(connection::run(options, socket, rx, status_tx));
@@ -207,15 +226,23 @@ impl Client {
         let payload =
             serde_json::to_value(payload).map_err(|e| CallError::Decode(e.to_string()))?;
         let (reply, response) = oneshot::channel();
+        let id = next_request_id();
         self.ops
             .send(Op::Call {
-                id: next_request_id(),
+                id,
                 method: method.to_owned(),
                 payload,
                 reply,
             })
             .map_err(|_| CallError::Closed)?;
-        let value = response.await.map_err(|_| CallError::Closed)??;
+        let mut guard = InterruptOnDrop {
+            ops: &self.ops,
+            id,
+            armed: true,
+        };
+        let value = response.await;
+        guard.armed = false;
+        let value = value.map_err(|_| CallError::Closed)??;
         serde_json::from_value(value).map_err(|e| CallError::Decode(e.to_string()))
     }
 
@@ -241,6 +268,7 @@ impl Client {
             id,
             rx,
             ops: self.ops.clone(),
+            buffered: VecDeque::new(),
             done: false,
             item: PhantomData,
         })
@@ -296,6 +324,21 @@ impl Client {
     }
 }
 
+/// Tells the server to stop a call whose caller went away before it finished.
+struct InterruptOnDrop<'a> {
+    ops: &'a mpsc::UnboundedSender<Op>,
+    id: u64,
+    armed: bool,
+}
+
+impl Drop for InterruptOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.ops.send(Op::Interrupt { id: self.id });
+        }
+    }
+}
+
 /// What a subscription yields.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamEvent<T> {
@@ -308,6 +351,9 @@ pub struct Subscription<T> {
     id: u64,
     rx: mpsc::UnboundedReceiver<StreamMsg>,
     ops: mpsc::UnboundedSender<Op>,
+    /// The rest of the chunk being consumed. The next chunk is acked (and so sent by the server)
+    /// only once this one is taken, which bounds memory like the TS client's 16-item queue.
+    buffered: VecDeque<Value>,
     done: bool,
     item: PhantomData<fn() -> T>,
 }
@@ -316,23 +362,40 @@ impl<T: DeserializeOwned> Subscription<T> {
     /// The next event; `None` once the stream ended. A failure is reported once, then `None`.
     /// An item that fails to decode is reported as [`CallError::Decode`] and the stream goes on.
     pub async fn next(&mut self) -> Option<Result<StreamEvent<T>, CallError>> {
-        if self.done {
-            return None;
-        }
-        let Some(message) = self.rx.recv().await else {
-            self.done = true;
-            return Some(Err(CallError::Closed));
-        };
-        match message {
-            StreamMsg::Item(value) => Some(
-                serde_json::from_value(value)
-                    .map(StreamEvent::Item)
-                    .map_err(|e| CallError::Decode(e.to_string())),
-            ),
-            StreamMsg::Resubscribed => Some(Ok(StreamEvent::Resubscribed)),
-            StreamMsg::End(result) => {
+        loop {
+            if let Some(value) = self.buffered.pop_front() {
+                return Some(
+                    serde_json::from_value(value)
+                        .map(StreamEvent::Item)
+                        .map_err(|e| CallError::Decode(e.to_string())),
+                );
+            }
+            if self.done {
+                return None;
+            }
+            let Some(message) = self.rx.recv().await else {
                 self.done = true;
-                result.err().map(Err)
+                return Some(Err(CallError::Closed));
+            };
+            match message {
+                StreamMsg::Chunk { values, generation } => {
+                    self.buffered.extend(values);
+                    let _ = self.ops.send(Op::Ack {
+                        id: self.id,
+                        generation,
+                    });
+                }
+                StreamMsg::Resubscribed => {
+                    // Items left from the old socket are superseded by the fresh snapshot.
+                    self.buffered.clear();
+                    return Some(Ok(StreamEvent::Resubscribed));
+                }
+                StreamMsg::End(result) => {
+                    self.done = true;
+                    if let Err(error) = result {
+                        return Some(Err(error));
+                    }
+                }
             }
         }
     }

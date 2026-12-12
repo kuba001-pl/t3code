@@ -38,8 +38,6 @@ pub enum Row {
 
 /// What [`derive`] needs besides the detail.
 pub struct Context<'a> {
-    /// Workspace root, for `m5-scratch/package.json` style paths.
-    pub workspace_root: &'a str,
     pub expanded: &'a HashSet<String>,
 }
 

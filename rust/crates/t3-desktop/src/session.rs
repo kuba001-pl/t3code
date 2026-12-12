@@ -333,6 +333,21 @@ impl Session {
             match event {
                 Ok(StreamEvent::Item(item)) => changed |= self.shell.apply(item),
                 Ok(StreamEvent::Resubscribed) => self.shell.resubscribed(),
+                Err(CallError::Refused(status)) => {
+                    // The server refused the credential on reconnect (401/403) or the protocol
+                    // (426): the client gave up for good, so pair again.
+                    credentials::clear();
+                    self.disconnect();
+                    self.connection = Connection::Pairing {
+                        error: Some(
+                            format!("The server refused this device (HTTP {status}). Pair again.")
+                                .into(),
+                        ),
+                        busy: false,
+                    };
+                    cx.notify();
+                    return;
+                }
                 Err(CallError::Decode(error)) => {
                     self.notice = Some(format!("Skipped a shell update: {error}").into());
                 }
@@ -745,7 +760,6 @@ impl ThreadModel {
         let rows = timeline::derive(
             detail,
             &timeline::Context {
-                workspace_root: &self.workspace_root,
                 expanded: &self.expanded,
             },
         );

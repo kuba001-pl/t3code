@@ -1,0 +1,169 @@
+//! `t3 serve`: boot order follows `apps/server/src/server.ts` — take the ownership lock before
+//! anything opens the database, open it, load secrets and identity, bind, mint the startup
+//! pairing credential, publish `server-runtime.json`, serve until SIGINT/SIGTERM.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use crate::auth::{self, Auth};
+use crate::config::{DEFAULT_PORT, ServerConfig, is_loopback_host};
+use crate::ownership::{Ownership, OwnershipError};
+use crate::persistence::Db;
+use crate::secrets::SecretStore;
+use crate::{AppState, environment, http, server_config};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServeError {
+    #[error(transparent)]
+    Ownership(#[from] OwnershipError),
+    #[error("database: {0}")]
+    Db(#[from] crate::persistence::DbError),
+    #[error("{context}: {source}")]
+    Io {
+        context: String,
+        source: std::io::Error,
+    },
+    #[error("startup pairing credential: {0}")]
+    Pairing(#[from] rusqlite::Error),
+}
+
+fn io(context: impl Into<String>) -> impl FnOnce(std::io::Error) -> ServeError {
+    let context = context.into();
+    move |source| ServeError::Io { context, source }
+}
+
+async fn bind(config: &ServerConfig) -> Result<tokio::net::TcpListener, ServeError> {
+    let host = config.bind_host();
+    let port = config.port.unwrap_or(DEFAULT_PORT);
+    match tokio::net::TcpListener::bind((host.as_str(), port)).await {
+        Ok(listener) => Ok(listener),
+        // The web default picks 3773 when free, else any free port (`findAvailablePort`).
+        Err(_) if config.port.is_none() => tokio::net::TcpListener::bind((host.as_str(), 0))
+            .await
+            .map_err(io(format!("bind {host}:0"))),
+        Err(error) => Err(io(format!("bind {host}:{port}"))(error)),
+    }
+}
+
+pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
+    for dir in [
+        config.state_dir.clone(),
+        config.logs_dir(),
+        config.caches_dir(),
+    ] {
+        std::fs::create_dir_all(&dir).map_err(io(format!("create {}", dir.display())))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&config.state_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let ownership = Ownership::acquire(&config.state_dir)?;
+    let db = Arc::new(Db::open(&config.db_path())?);
+    let signing_key = SecretStore::new(config.secrets_dir())
+        .get_or_create_random("server-signing-key", 32)
+        .map_err(io("read secrets/server-signing-key.bin"))?;
+    let environment_id = environment::load_or_create_environment_id(&config.state_dir)
+        .map_err(io("read environment-id"))?;
+    let settings = server_config::read_settings(&config.settings_path());
+    let label = settings
+        .get("environmentName")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| environment::machine_label(&config.cwd), str::to_owned);
+    let descriptor = environment::descriptor(&environment_id, &label);
+
+    let listener = bind(&config).await?;
+    let port = listener.local_addr().map_err(io("local address"))?.port();
+    let auth = Auth::new(&config, port, &environment_id, signing_key);
+    let state = Arc::new(AppState {
+        config: config.clone(),
+        port,
+        db,
+        auth,
+        environment_id,
+        descriptor,
+    });
+
+    let ttl = if config.is_dev() {
+        auth::DEV_STARTUP_PAIRING_TTL_MS
+    } else {
+        auth::PAIRING_TTL_MS
+    };
+    let inner = state.clone();
+    let link = state
+        .write(move |connection| {
+            inner.auth.create_pairing_link(
+                connection,
+                &auth::administrative_scopes(),
+                "administrative-bootstrap",
+                None,
+                ttl,
+            )
+        })
+        .await?;
+    let origin = config.origin(port);
+    let connection_string = config.dev_url.clone().unwrap_or_else(|| origin.clone());
+    let pairing_url = auth::pairing_url(&connection_string, &link.credential);
+    println!("T3 Code server is ready.");
+    println!("Connection string: {connection_string}");
+    println!("Token: {}", link.credential);
+    println!("Pairing URL: {pairing_url}");
+    println!("App link: {}", auth::pairing_app_link(&pairing_url));
+    let host = config.host.as_deref().unwrap_or("127.0.0.1");
+    if !connection_string.starts_with("https:") && !is_loopback_host(host) {
+        println!();
+        println!("This connection is plain HTTP: anyone on the network path can read the");
+        println!("pairing token and the session. Use it only on a network you trust, or put");
+        println!("the server behind HTTPS (for example Tailscale Serve).");
+    }
+    ownership.publish(
+        config.host.as_deref(),
+        port,
+        &origin,
+        config.dev_url.as_deref(),
+    );
+
+    let app = http::router(state).into_make_service_with_connect_info::<SocketAddr>();
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let stopped = stop.clone();
+    let mut server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move { stopped.notified().await })
+            .await
+    });
+    tokio::select! {
+        result = &mut server => {
+            result.expect("server task panicked").map_err(io("serve"))?;
+        }
+        () = shutdown_signal() => {
+            stop.notify_one();
+            // Open subscriptions never end on their own; give requests a moment, then exit.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server).await;
+        }
+    }
+    drop(ownership);
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let interrupt = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = interrupt => {}
+        () = terminate => {}
+    }
+}
