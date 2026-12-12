@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::common::{
-    Actor, ApprovalDecision, ChatAttachment, CommandId, CreationSource, InteractionMode, MessageId,
-    ModelSelection, ProjectId, RunId, RuntimeMode, RuntimeRequestId, ThreadId,
+    Actor, ApprovalDecision, ChatAttachment, CommandId, CreationSource, InteractionMode,
+    IsoDateTime, MessageId, ModelSelection, ProjectId, RunId, RuntimeMode, RuntimeRequestId,
+    ThreadId,
 };
 use crate::serde_util::Extra;
 use crate::thread::ThreadProjection;
@@ -56,6 +57,19 @@ pub enum Command {
         command_id: CommandId,
         thread_id: ThreadId,
     },
+    /// Moves the thread's read watermark (`lastVisitedAt`), which clears its Done badge.
+    #[serde(rename = "thread.visit", rename_all = "camelCase")]
+    ThreadVisit {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        visited_at: IsoDateTime,
+        /// The user opened the thread, as opposed to new activity on an open one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opened: Option<bool>,
+        /// At most 200 UTF-16 units.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search_query: Option<String>,
+    },
 }
 
 impl Command {
@@ -67,7 +81,8 @@ impl Command {
             Self::RunInterrupt { command_id, .. }
             | Self::ThreadStop { command_id, .. }
             | Self::ThreadUserInputDismiss { command_id, .. }
-            | Self::ThreadArchive { command_id, .. } => command_id,
+            | Self::ThreadArchive { command_id, .. }
+            | Self::ThreadVisit { command_id, .. } => command_id,
         }
     }
 }
@@ -321,6 +336,27 @@ mod tests {
                 "threadId":"thr","messageId":"m1","text":"hi","attachments":[],
                 "dispatchMode":{"type":"start_immediately"},"deliveryIntent":"auto"})
         );
+    }
+
+    #[test]
+    fn thread_visit_matches_the_contract() {
+        let visit = Command::ThreadVisit {
+            command_id: "c".into(),
+            thread_id: "t".into(),
+            visited_at: "2026-12-12T12:30:35.394Z".into(),
+            opened: Some(true),
+            search_query: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&visit).unwrap(),
+            json!({"type":"thread.visit","commandId":"c","threadId":"t",
+                "visitedAt":"2026-12-12T12:30:35.394Z","opened":true})
+        );
+        let decoded: Command = serde_json::from_value(
+            json!({"type":"thread.visit","commandId":"c","threadId":"t","visitedAt":"2026-12-12T12:30:35.394Z"}),
+        )
+        .unwrap();
+        assert!(matches!(decoded, Command::ThreadVisit { opened: None, .. }));
     }
 
     #[test]

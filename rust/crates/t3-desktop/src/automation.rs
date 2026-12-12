@@ -9,7 +9,6 @@ use std::io::BufRead;
 use gpui_kit::{AnyWindowHandle, App, AppContext, Entity, WeakEntity, Window};
 use t3_client::store::item_request_id;
 use t3_client::t3_protocol::common::{ApprovalDecision, ModelSelection};
-use t3_client::t3_protocol::thread::TurnItemBody;
 
 use crate::workspace::Workspace;
 
@@ -23,16 +22,21 @@ pub fn start(
     std::thread::Builder::new()
         .name("t3-automation".into())
         .spawn(move || {
-            // Reopen after each writer closes, so commands can be sent one `echo` at a time.
+            // A FIFO is reopened after each writer closes, so commands can be sent one `echo` at
+            // a time. A regular file is read once: reopening it would replay it forever.
             loop {
                 let Ok(file) = std::fs::File::open(&path) else {
                     return;
                 };
+                let fifo = is_fifo(&file);
                 for line in std::io::BufReader::new(file).lines() {
                     let Ok(line) = line else { break };
                     if tx.send(line).is_err() {
                         return;
                     }
+                }
+                if !fifo {
+                    return;
                 }
             }
         })
@@ -47,14 +51,37 @@ pub fn start(
             let result = cx.update_window(window, |_, window, cx| {
                 workspace.update(cx, |workspace, cx| run(&line, workspace, window, cx))
             });
+            let shown = loggable(&line);
             match result {
-                Ok(Ok(Ok(()))) => eprintln!("[automation] ok: {line}"),
-                Ok(Ok(Err(error))) => eprintln!("[automation] failed: {line}: {error}"),
+                Ok(Ok(Ok(()))) => eprintln!("[automation] ok: {shown}"),
+                Ok(Ok(Err(error))) => eprintln!("[automation] failed: {shown}: {error}"),
                 _ => return,
             }
         }
     })
     .detach();
+}
+
+fn is_fifo(file: &std::fs::File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        file.metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_fifo())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        false
+    }
+}
+
+/// The line as logged: a pairing link or token never reaches stderr.
+fn loggable(line: &str) -> &str {
+    match line.split_once(' ') {
+        Some(("pair", _)) => "pair <redacted>",
+        _ => line,
+    }
 }
 
 fn run(
@@ -122,28 +149,10 @@ fn run(
             });
         }
         "choose" => {
-            let index: usize = rest.parse().map_err(|_| "choose <option number>")?;
-            let (question_id, value) = {
-                let model = session.read(cx).thread.read(cx);
-                let (_, item) = model
-                    .detail
-                    .as_ref()
-                    .and_then(|detail| detail.pending_question())
-                    .ok_or("no pending question")?;
-                let TurnItemBody::UserInputRequest { questions, .. } = &item.body else {
-                    return Err("not a question".into());
-                };
-                let question = questions.first().ok_or("no questions")?;
-                let option = question
-                    .options
-                    .get(index.saturating_sub(1))
-                    .ok_or("no such option")?;
-                (
-                    question.id.clone(),
-                    option.value.clone().unwrap_or_else(|| option.label.clone()),
-                )
-            };
-            composer.update(cx, |composer, cx| composer.choose(question_id, value, cx));
+            let number: usize = rest.parse().map_err(|_| "choose <option number>")?;
+            composer.update(cx, |composer, cx| {
+                composer.choose_option(number, window, cx)
+            })?;
         }
         "theme" => {
             let appearance = match rest {
@@ -193,10 +202,10 @@ fn run(
             }
             if let Some(detail) = &session.thread.read(cx).detail {
                 eprintln!(
-                    "[automation] open thread {} rows={} active_run={:?} pending={}",
+                    "[automation] open thread {} rows={} activity_run={:?} pending={}",
                     detail.thread.id,
                     detail.rows.len(),
-                    detail.active_run().map(|run| run.status),
+                    detail.activity_run().map(|run| run.status),
                     detail.pending_cards().count()
                 );
             }

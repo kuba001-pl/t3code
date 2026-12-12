@@ -5,6 +5,7 @@
 //! config, shell, selection) and [`ThreadModel`] (the open thread's detail and list state).
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::time::Duration;
 
 use gpui_kit::{
@@ -18,8 +19,8 @@ use t3_client::t3_protocol::commands::{
     WorkspaceStrategy,
 };
 use t3_client::t3_protocol::common::{
-    ApprovalDecision, CreationSource, InteractionMode, ModelSelection, ProjectId, RuntimeMode,
-    ThreadId, new_id,
+    ApprovalDecision, CreationSource, InteractionMode, ModelSelection, ProjectId, RunId,
+    RuntimeMode, ThreadId, new_id,
 };
 use t3_client::t3_protocol::config::{ServerConfigEvent, ServerProvider};
 use t3_client::t3_protocol::http::parse_pairing_url;
@@ -27,13 +28,25 @@ use t3_client::t3_protocol::serde_util::Extra;
 use t3_client::t3_protocol::shell::ShellStreamItem;
 use t3_client::t3_protocol::thread::{ThreadSnapshot, ThreadStreamItem};
 use t3_client::{
-    CallError, Client, ConnectError, ConnectOptions, ConnectionStatus, StreamEvent, http,
+    CallError, Client, ConnectError, ConnectOptions, ConnectionStatus, ResumeCursor, StreamEvent,
+    ThreadSubscribeOptions, http,
 };
+use tokio::sync::watch;
 use url::Url;
 
 use crate::bridge::{self, Batch, Pump};
 use crate::credentials::{self, SavedServer};
-use crate::timeline::{self, Row};
+use crate::timeline::{self, Row, Timeline};
+
+/// The web app waits this long before it calls a dropped socket "reconnecting".
+const RECONNECT_WARNING_GRACE: Duration = Duration::from_secs(2);
+/// A command lost with its socket is re-sent (same command id) at most this often
+/// (`commands.ts` `MAX_LOST_TRANSPORT_RESENDS`).
+const MAX_LOST_TRANSPORT_RESENDS: usize = 2;
+/// Stop ignores repeat presses for the run it is stopping this long (`STOP_PENDING_MAX_MS`).
+const STOP_PENDING_MAX: Duration = Duration::from_secs(10);
+/// `acceptTextDeltas` is dropped after this many deltas failed to line up (`threads.ts`).
+const MAX_DELTA_MISMATCHES: u8 = 2;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Connection {
@@ -61,6 +74,13 @@ pub enum Selection {
 /// Emitted when the open thread changes, so the composer can reset.
 pub struct SelectionChanged;
 
+/// A send failed after the composer cleared its text: put `text` back if the user is still on
+/// `selection`.
+pub struct DraftRestored {
+    pub selection: Selection,
+    pub text: String,
+}
+
 pub struct Session {
     pub connection: Connection,
     pub server_url: Option<SharedString>,
@@ -69,20 +89,37 @@ pub struct Session {
     /// The server's environment label, shown on every sidebar card.
     pub environment_label: Option<String>,
     pub shell: ShellState,
+    /// Bumped whenever `shell` changes, so views can skip unrelated notifications.
+    pub shell_version: u64,
+    /// Bumped whenever `providers` or `environment_label` change.
+    pub config_version: u64,
     pub selection: Selection,
     pub thread: Entity<ThreadModel>,
     /// The permission mode a new thread starts in (the draft's "Full access" control).
     pub draft_runtime_mode: RuntimeMode,
     /// The last failed action, shown until the next one.
     pub notice: Option<SharedString>,
+    /// Approvals and questions answered (or being answered) this connection; their buttons are
+    /// disabled so one click sends one response (`respondingRequestIds`).
+    pub responding: HashSet<String>,
+    /// The run Stop is stopping, so repeat presses send nothing until it ends or times out.
+    interrupting: Option<(RunId, Task<()>)>,
+    /// The socket has been reconnecting longer than the grace period.
+    pub reconnect_warning: bool,
+    reconnect_timer: Option<Task<()>>,
+    /// The thread whose "opened" visit waits for its shell row, and the last visit sent.
+    open_visit: Option<ThreadId>,
+    last_visit: Option<(ThreadId, String)>,
+    /// Dropped on disconnect, which ends commands still waiting for a reconnect to re-send.
+    epoch: watch::Sender<()>,
     /// Connection-lifetime work; dropping it unsubscribes.
-    streams: Vec<Pump>,
+    config_stream: Option<Pump>,
+    shell_stream: Option<(Pump, Task<()>)>,
     connection_tasks: Vec<Task<()>>,
-    /// One-shot requests (pairing, commands).
-    tasks: Vec<Task<()>>,
 }
 
 impl EventEmitter<SelectionChanged> for Session {}
+impl EventEmitter<DraftRestored> for Session {}
 
 impl Session {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -97,13 +134,22 @@ impl Session {
             providers: Vec::new(),
             environment_label: None,
             shell: ShellState::default(),
+            shell_version: 0,
+            config_version: 0,
             selection: Selection::None,
             thread,
             draft_runtime_mode: RuntimeMode::FullAccess,
             notice: None,
-            streams: Vec::new(),
+            responding: HashSet::new(),
+            interrupting: None,
+            reconnect_warning: false,
+            reconnect_timer: None,
+            open_visit: None,
+            last_visit: None,
+            epoch: watch::channel(()).0,
+            config_stream: None,
+            shell_stream: None,
             connection_tasks: Vec::new(),
-            tasks: Vec::new(),
         };
         if let Some(saved) = credentials::load() {
             session.connect(saved, cx);
@@ -118,6 +164,9 @@ impl Session {
     /// Pairs with `pairing` (a pairing link, or a bare code with `url`), saves the credential,
     /// and connects.
     pub fn pair(&mut self, url: String, pairing: String, cx: &mut Context<Self>) {
+        if matches!(self.connection, Connection::Pairing { busy: true, .. }) {
+            return;
+        }
         let pairing = pairing.trim().to_owned();
         let (base, credential) = match parse_pairing_url(&pairing) {
             Some((link_base, credential)) if url.trim().is_empty() => (link_base, credential),
@@ -144,7 +193,7 @@ impl Session {
             let base = base.clone();
             async move { http::pair(&base, &credential, Some("T3 Code desktop")).await }
         });
-        self.tasks.push(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let result = request.await;
             let _ = this.update(cx, |this, cx| match result {
                 Some(Ok(issued)) => {
@@ -168,11 +217,12 @@ impl Session {
                 }
                 None => {}
             });
-        }));
+        })
+        .detach();
     }
 
     pub fn connect(&mut self, saved: SavedServer, cx: &mut Context<Self>) {
-        self.disconnect();
+        self.disconnect(cx);
         let Ok(base) = Url::parse(&saved.url) else {
             credentials::clear();
             return;
@@ -219,7 +269,7 @@ impl Session {
     /// Forgets the credential and returns to pairing.
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
         credentials::clear();
-        self.disconnect();
+        self.disconnect(cx);
         self.connection = Connection::Pairing {
             error: None,
             busy: false,
@@ -227,12 +277,29 @@ impl Session {
         cx.notify();
     }
 
-    fn disconnect(&mut self) {
-        self.streams.clear();
+    /// Drops everything tied to the connection: streams, the client, the open thread (its client
+    /// clone, stream and timer) and the selection.
+    fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.config_stream = None;
+        self.shell_stream = None;
         self.connection_tasks.clear();
+        self.epoch = watch::channel(()).0;
         self.client = None;
         self.shell = ShellState::default();
+        self.shell_version += 1;
         self.providers.clear();
+        self.config_version += 1;
+        self.responding.clear();
+        self.interrupting = None;
+        self.reconnect_warning = false;
+        self.reconnect_timer = None;
+        self.open_visit = None;
+        self.last_visit = None;
+        self.thread.update(cx, ThreadModel::close);
+        if self.selection != Selection::None {
+            self.selection = Selection::None;
+            cx.emit(SelectionChanged);
+        }
     }
 
     fn connected(&mut self, client: Client, cx: &mut Context<Self>) {
@@ -242,16 +309,7 @@ impl Session {
             while status.changed().await.is_ok() {
                 let current = *status.borrow_and_update();
                 let alive = this
-                    .update(cx, |this, cx| {
-                        this.connection = match current {
-                            ConnectionStatus::Connected => Connection::Connected,
-                            ConnectionStatus::Reconnecting => Connection::Reconnecting,
-                            ConnectionStatus::Closed => {
-                                Connection::Failed("Disconnected from the server.".into())
-                            }
-                        };
-                        cx.notify();
-                    })
+                    .update(cx, |this, cx| this.status_changed(current, cx))
                     .is_ok();
                 if !alive {
                     break;
@@ -261,7 +319,7 @@ impl Session {
         match client.subscribe_server_config() {
             Ok(config) => {
                 let (pump, mut batches) = bridge::pump(config);
-                self.streams.push(pump);
+                self.config_stream = Some(pump);
                 self.connection_tasks.push(cx.spawn(async move |this, cx| {
                     while let Some(batch) = batches.recv().await {
                         if this
@@ -275,11 +333,56 @@ impl Session {
             }
             Err(error) => self.notice = Some(error.to_string().into()),
         }
+        self.client = Some(client);
+        self.subscribe_shell(cx);
+        if let Selection::Thread(id) = self.selection.clone() {
+            self.open_thread(id, cx);
+        }
+        cx.notify();
+    }
+
+    fn status_changed(&mut self, status: ConnectionStatus, cx: &mut Context<Self>) {
+        self.connection = match status {
+            ConnectionStatus::Connected => Connection::Connected,
+            ConnectionStatus::Reconnecting => Connection::Reconnecting,
+            ConnectionStatus::Closed => Connection::Failed("Disconnected from the server.".into()),
+        };
+        if status == ConnectionStatus::Reconnecting {
+            if self.reconnect_timer.is_none() {
+                self.reconnect_timer = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(RECONNECT_WARNING_GRACE)
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.reconnect_warning = this.connection == Connection::Reconnecting;
+                        cx.notify();
+                    });
+                }));
+            }
+        } else {
+            self.reconnect_timer = None;
+            self.reconnect_warning = false;
+        }
+        cx.notify();
+    }
+
+    /// Whether a send can go out now. The web app refuses to send while the socket is down and
+    /// keeps the draft (`useComposerSend`: "Not connected: message not sent").
+    pub fn can_send(&self) -> bool {
+        self.client.is_some() && self.connection == Connection::Connected
+    }
+
+    /// (Re)subscribes to the shell: a fresh snapshot replaces the held rows when it arrives.
+    fn subscribe_shell(&mut self, cx: &mut Context<Self>) {
+        self.shell_stream = None;
+        let Some(client) = &self.client else {
+            return;
+        };
         match client.subscribe_shell() {
             Ok(shell) => {
+                self.shell.resubscribed();
                 let (pump, mut batches) = bridge::pump(shell);
-                self.streams.push(pump);
-                self.connection_tasks.push(cx.spawn(async move |this, cx| {
+                let task = cx.spawn(async move |this, cx| {
                     while let Some(batch) = batches.recv().await {
                         if this
                             .update(cx, |this, cx| this.apply_shell(batch, cx))
@@ -288,15 +391,11 @@ impl Session {
                             break;
                         }
                     }
-                }));
+                });
+                self.shell_stream = Some((pump, task));
             }
             Err(error) => self.notice = Some(error.to_string().into()),
         }
-        self.client = Some(client);
-        if let Selection::Thread(id) = self.selection.clone() {
-            self.open_thread(id, cx);
-        }
-        cx.notify();
     }
 
     fn apply_config(
@@ -325,21 +424,29 @@ impl Session {
             }
         }
         if changed {
+            self.config_version += 1;
             cx.notify();
         }
     }
 
     fn apply_shell(&mut self, batch: Batch<ShellStreamItem>, cx: &mut Context<Self>) {
         let mut changed = false;
+        let mut resync = false;
         for event in batch {
             match event {
-                Ok(StreamEvent::Item(item)) => changed |= self.shell.apply(item),
+                Ok(StreamEvent::Item(item)) => match self.shell.apply(item) {
+                    Ok(applied) => changed |= applied,
+                    Err(NeedsResync) => {
+                        resync = true;
+                        break;
+                    }
+                },
                 Ok(StreamEvent::Resubscribed) => self.shell.resubscribed(),
                 Err(CallError::Refused(status)) => {
                     // The server refused the credential on reconnect (401/403) or the protocol
                     // (426): the client gave up for good, so pair again.
                     credentials::clear();
-                    self.disconnect();
+                    self.disconnect(cx);
                     self.connection = Connection::Pairing {
                         error: Some(
                             format!("The server refused this device (HTTP {status}). Pair again.")
@@ -350,11 +457,20 @@ impl Session {
                     cx.notify();
                     return;
                 }
-                Err(CallError::Decode(error)) => {
-                    self.notice = Some(format!("Skipped a shell update: {error}").into());
+                // An item we can't read leaves the rows behind the server: start over from a
+                // snapshot, like the TS client.
+                Err(CallError::Decode(_)) => {
+                    resync = true;
+                    break;
                 }
                 Err(error) => self.notice = Some(error.to_string().into()),
             }
+        }
+        if resync {
+            self.subscribe_shell(cx);
+        }
+        if changed {
+            self.shell_version += 1;
         }
         if changed && self.selection == Selection::None && self.shell.synchronized {
             // Like the web app's root route: open a new thread in the latest project.
@@ -376,6 +492,7 @@ impl Session {
             }
         }
         if changed {
+            self.visit_open_thread(cx);
             cx.notify();
         }
     }
@@ -386,9 +503,47 @@ impl Session {
         }
         self.selection = Selection::Thread(id.clone());
         self.notice = None;
+        self.open_visit = Some(id.clone());
         self.open_thread(id, cx);
+        self.visit_open_thread(cx);
         cx.emit(SelectionChanged);
         cx.notify();
+    }
+
+    /// `thread.visit` for the open thread (`threadVisits.ts`, simplified): once when it is opened,
+    /// and again when a run finished since the last visit, which clears its Done badge.
+    fn visit_open_thread(&mut self, cx: &mut Context<Self>) {
+        let Selection::Thread(id) = &self.selection else {
+            return;
+        };
+        let Some(thread) = self.shell.threads.get(id) else {
+            return;
+        };
+        let field = |name: &str| thread.extra.get(name).and_then(Value::as_str);
+        let visited_at = thread.updated_at.clone();
+        let opened = self.open_visit.as_ref() == Some(id);
+        let unseen_completion = match (field("latestRunCompletedAt"), field("lastVisitedAt")) {
+            (Some(completed), Some(visited)) => completed > visited,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        let already_sent = self
+            .last_visit
+            .as_ref()
+            .is_some_and(|(sent_id, sent_at)| sent_id == id && *sent_at >= visited_at);
+        if !opened && (!unseen_completion || already_sent) {
+            return;
+        }
+        let command = Command::ThreadVisit {
+            command_id: new_id(),
+            thread_id: id.clone(),
+            visited_at: visited_at.clone(),
+            opened: opened.then_some(true),
+            search_query: None,
+        };
+        self.last_visit = Some((id.clone(), visited_at));
+        self.open_visit = None;
+        self.dispatch(command, cx, |_, _| {});
     }
 
     pub fn start_draft(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
@@ -448,15 +603,29 @@ impl Session {
             .map(|project| project.workspace_root.clone())
     }
 
-    /// Sends the composer text: a turn on the open thread, or a new thread from a draft.
-    pub fn send(&mut self, text: String, model: Option<ModelSelection>, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
+    /// Sends the composer text: a turn on the open thread, or a new thread from a draft. The
+    /// composer has already cleared it; a send that fails hands it back ([`DraftRestored`]).
+    /// `false` when nothing was sent and the caller should keep the text.
+    pub fn send(
+        &mut self,
+        text: String,
+        model: Option<ModelSelection>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.can_send() {
+            self.notice = Some(
+                "Not connected: message not sent. Reconnecting to the environment; try again once \
+                 it is connected."
+                    .into(),
+            );
+            cx.notify();
+            return false;
+        }
         self.notice = None;
-        match self.selection.clone() {
+        let selection = self.selection.clone();
+        match selection.clone() {
             Selection::Thread(thread_id) => {
-                let mut dispatch = MessageDispatch::new(thread_id, text);
+                let mut dispatch = MessageDispatch::new(thread_id, text.clone());
                 let current = self
                     .thread
                     .read(cx)
@@ -466,28 +635,37 @@ impl Session {
                 if model.is_some() && model != current {
                     dispatch.model_selection = model;
                 }
-                self.run_command(client, Command::MessageDispatch(dispatch), cx);
+                self.dispatch(Command::MessageDispatch(dispatch), cx, move |_, cx| {
+                    cx.emit(DraftRestored { selection, text });
+                });
+                true
             }
             Selection::Draft(project_id) => {
                 let Some(model) = model else {
                     self.notice = Some("Pick a model first.".into());
                     cx.notify();
-                    return;
+                    return false;
                 };
-                self.launch(client, project_id, text, model, cx);
+                if self.thread.read(cx).busy {
+                    return false;
+                }
+                self.launch(project_id, text, model, cx);
+                true
             }
-            Selection::None => {}
+            Selection::None => false,
         }
     }
 
     fn launch(
         &mut self,
-        client: Client,
         project_id: ProjectId,
         text: String,
         model: ModelSelection,
         cx: &mut Context<Self>,
     ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         let thread_id = new_id();
         let title: String = text
             .lines()
@@ -496,6 +674,7 @@ impl Session {
             .chars()
             .take(60)
             .collect();
+        let draft = Selection::Draft(project_id.clone());
         let launch = ThreadLaunch {
             command_id: new_id(),
             creation_source: Some(CreationSource::Web),
@@ -509,7 +688,7 @@ impl Session {
             workspace_strategy: WorkspaceStrategy::Root { branch: None },
             initial_message: Some(InitialMessage {
                 message_id: Some(new_id()),
-                text,
+                text: text.clone(),
                 attachments: Vec::new(),
                 extra: Extra::new(),
             }),
@@ -517,14 +696,19 @@ impl Session {
         };
         self.thread
             .update(cx, |thread, cx| thread.set_busy(true, cx));
-        let request = bridge::spawn(async move { client.launch_thread(&launch).await });
-        self.tasks.push(cx.spawn(async move |this, cx| {
+        let epoch = self.epoch.subscribe();
+        let request = bridge::spawn(resend_after_socket_loss(client, epoch, move |client| {
+            let launch = launch.clone();
+            async move { client.launch_thread(&launch).await }
+        }));
+        cx.spawn(async move |this, cx| {
             let result = request.await;
             let _ = this.update(cx, |this, cx| {
                 this.thread
                     .update(cx, |thread, cx| thread.set_busy(false, cx));
                 match result {
-                    Some(Ok(launched)) => {
+                    // Open the new thread only if the user is still on the draft that made it.
+                    Some(Ok(launched)) if this.selection == draft => {
                         this.selection = Selection::Thread(launched.thread_id.clone());
                         let seed = ThreadSnapshot {
                             snapshot_sequence: launched.sequence.unwrap_or_default(),
@@ -535,17 +719,27 @@ impl Session {
                         let root = this
                             .project_root(&seed.projection.thread.project_id)
                             .unwrap_or_default();
+                        this.open_visit = Some(launched.thread_id.clone());
                         this.thread.update(cx, |thread, cx| {
                             thread.open(launched.thread_id, root, client, Some(seed), cx);
                         });
+                        this.visit_open_thread(cx);
                         cx.emit(SelectionChanged);
                     }
-                    Some(Err(error)) => this.notice = Some(error.to_string().into()),
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => {
+                        this.notice = Some(error.to_string().into());
+                        cx.emit(DraftRestored {
+                            selection: draft,
+                            text,
+                        });
+                    }
                     None => {}
                 }
                 cx.notify();
             });
-        }));
+        })
+        .detach();
     }
 
     /// Cycles the draft's permission mode (`runtimeModeConfig.ts` order).
@@ -559,23 +753,48 @@ impl Session {
         cx.notify();
     }
 
-    pub fn interrupt(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone() else {
-            return;
+    /// Whether Stop was pressed for the open thread's live run and hasn't landed yet.
+    pub fn is_interrupting(&self, cx: &App) -> bool {
+        let Some((run_id, _)) = &self.interrupting else {
+            return false;
         };
-        let Some(command) = self.thread.read(cx).detail.as_ref().and_then(|detail| {
-            let run = detail.active_run()?;
-            Some(Command::RunInterrupt {
-                command_id: new_id(),
-                thread_id: detail.thread.id.clone(),
-                run_id: run.id.clone(),
-                reason: None,
-                hold_queue: Some(true),
-            })
+        self.thread
+            .read(cx)
+            .detail
+            .as_ref()
+            .and_then(ThreadDetail::activity_run)
+            .is_some_and(|run| &run.id == run_id)
+    }
+
+    /// Stops the live run: the newest preparing, starting, running or waiting one
+    /// (`interruptThreadTurn`), never a queued follow-up.
+    pub fn interrupt(&mut self, cx: &mut Context<Self>) {
+        if self.is_interrupting(cx) {
+            return;
+        }
+        let Some((thread_id, run_id)) = self.thread.read(cx).detail.as_ref().and_then(|detail| {
+            let run = detail.activity_run()?;
+            Some((detail.thread.id.clone(), run.id.clone()))
         }) else {
             return;
         };
-        self.run_command(client, command, cx);
+        let timeout = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(STOP_PENDING_MAX).await;
+            let _ = this.update(cx, |this, cx| {
+                this.interrupting = None;
+                cx.notify();
+            });
+        });
+        self.interrupting = Some((run_id.clone(), timeout));
+        let command = Command::RunInterrupt {
+            command_id: new_id(),
+            thread_id,
+            run_id,
+            reason: None,
+            hold_queue: Some(true),
+        };
+        self.dispatch(command, cx, |this, _| this.interrupting = None);
+        cx.notify();
     }
 
     pub fn respond_approval(
@@ -584,11 +803,21 @@ impl Session {
         decision: ApprovalDecision,
         cx: &mut Context<Self>,
     ) {
-        let (Some(client), Some(thread_id)) = (self.client.clone(), self.open_thread_id(cx)) else {
+        let Some(thread_id) = self.open_thread_id(cx) else {
             return;
         };
-        let respond = RuntimeRequestRespond::approval(thread_id, request_id, decision);
-        self.run_command(client, Command::RuntimeRequestRespond(respond), cx);
+        if !self.responding.insert(request_id.clone()) {
+            return;
+        }
+        let respond = RuntimeRequestRespond::approval(thread_id, request_id.clone(), decision);
+        self.dispatch(
+            Command::RuntimeRequestRespond(respond),
+            cx,
+            move |this, _| {
+                this.responding.remove(&request_id);
+            },
+        );
+        cx.notify();
     }
 
     pub fn answer(
@@ -597,31 +826,54 @@ impl Session {
         answers: Map<String, Value>,
         cx: &mut Context<Self>,
     ) {
-        let (Some(client), Some(thread_id)) = (self.client.clone(), self.open_thread_id(cx)) else {
+        let Some(thread_id) = self.open_thread_id(cx) else {
             return;
         };
-        let respond = RuntimeRequestRespond::answers(thread_id, request_id, answers);
-        self.run_command(client, Command::RuntimeRequestRespond(respond), cx);
+        if !self.responding.insert(request_id.clone()) {
+            return;
+        }
+        let respond = RuntimeRequestRespond::answers(thread_id, request_id.clone(), answers);
+        self.dispatch(
+            Command::RuntimeRequestRespond(respond),
+            cx,
+            move |this, _| {
+                this.responding.remove(&request_id);
+            },
+        );
+        cx.notify();
     }
 
     fn open_thread_id(&self, cx: &App) -> Option<ThreadId> {
         self.thread.read(cx).thread_id.clone()
     }
 
-    fn run_command(&mut self, client: Client, command: Command, cx: &mut Context<Self>) {
-        let request = bridge::spawn(async move { client.dispatch(&command).await });
-        self.tasks.push(cx.spawn(async move |this, cx| {
+    /// Dispatches `command`, re-sending it after a socket loss; `on_failure` runs (and the error
+    /// shows) if it still fails.
+    fn dispatch(
+        &mut self,
+        command: Command,
+        cx: &mut Context<Self>,
+        on_failure: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        let Some(client) = self.client.clone() else {
+            on_failure(self, cx);
+            return;
+        };
+        let epoch = self.epoch.subscribe();
+        let request = bridge::spawn(resend_after_socket_loss(client, epoch, move |client| {
+            let command = command.clone();
+            async move { client.dispatch(&command).await }
+        }));
+        cx.spawn(async move |this, cx| {
             if let Some(Err(error)) = request.await {
                 let _ = this.update(cx, |this, cx| {
                     this.notice = Some(error.to_string().into());
+                    on_failure(this, cx);
                     cx.notify();
                 });
             }
-        }));
-        // Finished one-shot tasks are cheap; drop them once the list grows.
-        if self.tasks.len() > 64 {
-            self.tasks.drain(..32);
-        }
+        })
+        .detach();
     }
 
     /// Providers a turn can use: enabled, installed and with models.
@@ -629,6 +881,45 @@ impl Session {
         self.providers.iter().filter(|provider| {
             provider.enabled && provider.installed && !provider.models.is_empty()
         })
+    }
+}
+
+/// `resendAfterSocketLoss` (`client-runtime/src/operations/commands.ts`): the socket can drop
+/// after the server took a command but before it answered, so a command lost with its socket
+/// waits for the reconnect and goes again with the same command id, which the server answers
+/// from its receipt. Ends early when the session disconnects (`epoch` drops).
+async fn resend_after_socket_loss<T, F, Fut>(
+    client: Client,
+    mut epoch: watch::Receiver<()>,
+    attempt: F,
+) -> Result<T, CallError>
+where
+    F: Fn(Client) -> Fut,
+    Fut: Future<Output = Result<T, CallError>>,
+{
+    let mut status = client.status();
+    let mut resends = 0;
+    loop {
+        status.borrow_and_update();
+        match attempt(client.clone()).await {
+            Err(CallError::Disconnected) if resends < MAX_LOST_TRANSPORT_RESENDS => {
+                resends += 1;
+                loop {
+                    tokio::select! {
+                        changed = status.changed() => if changed.is_err() {
+                            return Err(CallError::Disconnected);
+                        },
+                        _ = epoch.changed() => return Err(CallError::Disconnected),
+                    }
+                    match *status.borrow_and_update() {
+                        ConnectionStatus::Connected => break,
+                        ConnectionStatus::Closed => return Err(CallError::Disconnected),
+                        ConnectionStatus::Reconnecting => {}
+                    }
+                }
+            }
+            result => return result,
+        }
     }
 }
 
@@ -645,9 +936,8 @@ fn pairing_error(error: &http::HttpRequestError) -> String {
 pub struct ThreadModel {
     pub thread_id: Option<ThreadId>,
     pub detail: Option<ThreadDetail>,
-    /// What the list shows, derived from `detail` (see [`timeline::derive`]).
-    pub rows: Vec<Row>,
-    signatures: Vec<(Row, String)>,
+    /// What the list shows, derived from `detail`.
+    pub timeline: Timeline,
     /// Expanded folds and work groups, by key.
     pub expanded: HashSet<String>,
     pub workspace_root: String,
@@ -658,6 +948,10 @@ pub struct ThreadModel {
     client: Option<Client>,
     pump: Option<Pump>,
     task: Option<Task<()>>,
+    /// The last applied sequence, for resuming after a socket loss.
+    resume: ResumeCursor,
+    /// Text deltas that didn't line up with the held text, for this thread.
+    delta_mismatches: u8,
     /// Repaints the "Working for" row once a second, only while a run is live.
     ticker: Option<Task<()>>,
 }
@@ -667,8 +961,7 @@ impl ThreadModel {
         Self {
             thread_id: None,
             detail: None,
-            rows: Vec::new(),
-            signatures: Vec::new(),
+            timeline: Timeline::default(),
             expanded: HashSet::new(),
             workspace_root: String::new(),
             list: new_list_state(0),
@@ -677,8 +970,14 @@ impl ThreadModel {
             client: None,
             pump: None,
             task: None,
+            resume: ResumeCursor::default(),
+            delta_mismatches: 0,
             ticker: None,
         }
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        &self.timeline.rows
     }
 
     fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
@@ -690,10 +989,10 @@ impl ThreadModel {
         self.pump = None;
         self.task = None;
         self.ticker = None;
+        self.client = None;
         self.thread_id = None;
         self.detail = None;
-        self.rows.clear();
-        self.signatures.clear();
+        self.timeline = Timeline::default();
         self.expanded.clear();
         self.error = None;
         self.list = new_list_state(0);
@@ -709,18 +1008,35 @@ impl ThreadModel {
         seed: Option<ThreadSnapshot>,
         cx: &mut Context<Self>,
     ) {
+        if self.thread_id.as_ref() != Some(&id) {
+            self.delta_mismatches = 0;
+        }
         self.close(cx);
-        self.thread_id = Some(id.clone());
+        self.thread_id = Some(id);
         self.workspace_root = workspace_root;
-        self.client = client.clone();
+        self.client = client;
         if let Some(seed) = seed {
             self.detail = Some(ThreadDetail::from_snapshot(seed));
-            self.rederive(cx);
+            self.rederive(None, true, cx);
         }
-        let Some(client) = client else {
+        self.subscribe(cx);
+        cx.notify();
+    }
+
+    /// (Re)subscribes to the open thread. A fresh subscription always starts with a snapshot; the
+    /// held rows stay up until it replaces them.
+    fn subscribe(&mut self, cx: &mut Context<Self>) {
+        self.pump = None;
+        self.task = None;
+        let (Some(id), Some(client)) = (&self.thread_id, &self.client) else {
             return;
         };
-        match client.subscribe_thread(&id) {
+        self.resume = ResumeCursor::default();
+        let options = ThreadSubscribeOptions {
+            text_deltas: self.delta_mismatches < MAX_DELTA_MISMATCHES,
+            resume: Some(self.resume.clone()),
+        };
+        match client.subscribe_thread_with(id, options) {
             Ok(subscription) => {
                 let (pump, mut batches) = bridge::pump(subscription);
                 self.pump = Some(pump);
@@ -734,66 +1050,81 @@ impl ThreadModel {
             }
             Err(error) => self.error = Some(error.to_string().into()),
         }
-        cx.notify();
     }
 
     fn apply(&mut self, batch: Batch<ThreadStreamItem>, cx: &mut Context<Self>) {
         let mut change = ThreadChange::default();
+        let mut snapshot = false;
         let mut resync = false;
         for event in batch {
             match event {
-                Ok(StreamEvent::Item(item)) => match (&mut self.detail, item) {
-                    (detail @ None, ThreadStreamItem::Snapshot(snapshot)) => {
-                        *detail = Some(ThreadDetail::from_snapshot(*snapshot));
-                        change.merge(ThreadChange {
-                            rows: RowsChange::Reset,
-                            meta: true,
-                        });
+                Ok(StreamEvent::Item(item)) => {
+                    snapshot |= matches!(item, ThreadStreamItem::Snapshot(_));
+                    match (&mut self.detail, item) {
+                        (detail @ None, ThreadStreamItem::Snapshot(item)) => {
+                            *detail = Some(ThreadDetail::from_snapshot(*item));
+                        }
+                        (Some(detail), item) => match detail.apply(item) {
+                            Ok(next) => change.merge(next),
+                            // Only a text delta can be off the held text.
+                            Err(NeedsResync) => {
+                                self.delta_mismatches = self.delta_mismatches.saturating_add(1);
+                                resync = true;
+                                break;
+                            }
+                        },
+                        (None, _) => {}
                     }
-                    (Some(detail), item) => match detail.apply(item) {
-                        Ok(next) => change.merge(next),
-                        Err(NeedsResync) => resync = true,
-                    },
-                    (None, _) => {}
-                },
+                }
                 Ok(StreamEvent::Resubscribed) => {}
+                // An item we can't read leaves the thread behind the server: start over from a
+                // snapshot (`threads.ts` forces one after a decode defect).
+                Err(CallError::Decode(_)) => {
+                    resync = true;
+                    break;
+                }
                 Err(error) => {
                     self.error = Some(error.to_string().into());
                     change.meta = true;
                 }
             }
         }
-        if resync && let Some(id) = self.thread_id.clone() {
-            let (root, client) = (self.workspace_root.clone(), self.client.clone());
-            self.open(id, root, client, None, cx);
+        if resync {
+            self.subscribe(cx);
+        } else if let Some(detail) = &self.detail {
+            self.resume.set(detail.cursor);
+        }
+        if snapshot {
+            self.rederive(None, true, cx);
+        } else if change.meta || change.rows == RowsChange::Reset {
+            self.rederive(None, false, cx);
+        } else if let RowsChange::Splice { old, .. } = &change.rows {
+            self.rederive(Some(old.start), false, cx);
+        } else {
             return;
         }
-        if change.is_empty() {
-            return;
-        }
-        self.rederive(cx);
         cx.notify();
     }
 
-    /// Re-derives the rows and splices only the ones that changed into the list.
-    fn rederive(&mut self, cx: &mut Context<Self>) {
+    /// Re-derives the rows from detail row `from` on (everything when `None`) and splices only
+    /// the ones that changed into the list; `reset` re-measures every row (a new snapshot).
+    fn rederive(&mut self, from: Option<usize>, reset: bool, cx: &mut Context<Self>) {
         let Some(detail) = &self.detail else {
             return;
         };
-        let rows = timeline::derive(
+        let before = self.timeline.rows.len();
+        let splice = self.timeline.update(
             detail,
             &timeline::Context {
                 expanded: &self.expanded,
             },
+            from,
         );
-        let signatures = timeline::signatures(&rows, detail);
-        if self.list.item_count() != self.signatures.len() {
-            self.list.reset(rows.len());
-        } else if let Some((old, new_len)) = timeline::diff(&self.signatures, &signatures) {
+        if reset || self.list.item_count() != before {
+            self.list.reset(self.timeline.rows.len());
+        } else if let Some((old, new_len)) = splice {
             self.list.splice(old, new_len);
         }
-        self.rows = rows;
-        self.signatures = signatures;
         self.ensure_ticker(cx);
     }
 
@@ -802,7 +1133,7 @@ impl ThreadModel {
         if !self.expanded.remove(&key) {
             self.expanded.insert(key);
         }
-        self.rederive(cx);
+        self.rederive(None, false, cx);
         cx.notify();
     }
 
@@ -810,7 +1141,7 @@ impl ThreadModel {
         let live = self
             .detail
             .as_ref()
-            .is_some_and(|detail| detail.active_run().is_some());
+            .is_some_and(|detail| detail.activity_run().is_some());
         if !live {
             self.ticker = None;
             return;
@@ -824,10 +1155,13 @@ impl ThreadModel {
                 let keep = this
                     .update(cx, |this, cx| {
                         let Some(ix) = this
+                            .timeline
                             .rows
                             .iter()
                             .position(|row| matches!(row, Row::Working { .. }))
                         else {
+                            // Let `ensure_ticker` start a new one when a run goes live again.
+                            this.ticker = None;
                             return false;
                         };
                         this.list.splice(ix..ix + 1, 1);

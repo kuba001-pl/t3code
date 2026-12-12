@@ -10,7 +10,8 @@ use gpui_kit::{
     div, px, svg,
 };
 use serde_json::Value;
-use t3_client::store::ThreadIndicator;
+use t3_client::store::{ShellState, ThreadIndicator};
+use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::{ThreadShell, ThreadStatus};
 
 use crate::project_icon::{ICON_SIZE, project_icon};
@@ -27,25 +28,82 @@ pub struct Sidebar {
     search: Entity<InputState>,
     settled_open: bool,
     working_open: bool,
+    /// The listed threads by shelf, sorted; rebuilt only when the shell or the search changes.
+    shelves: Shelves,
+    shelves_for: Option<(u64, String)>,
+    /// The session state cards show (shell, providers, selection); other changes don't redraw.
+    seen: (u64, u64, Selection),
     _subscriptions: Vec<Subscription>,
+}
+
+/// Thread ids, most recently returned first.
+#[derive(Default)]
+struct Shelves {
+    active: Vec<ThreadId>,
+    working: Vec<ThreadId>,
+    settled: Vec<ThreadId>,
+}
+
+impl Shelves {
+    fn of(shell: &ShellState, query: &str) -> Self {
+        let mut visible: Vec<&ThreadShell> = shell
+            .threads
+            .values()
+            .filter(|thread| {
+                thread.is_listed() && thread.archived_at.is_none() && thread.deleted_at.is_none()
+            })
+            .filter(|thread| query.is_empty() || thread.title.to_lowercase().contains(query))
+            .collect();
+        visible.sort_by_cached_key(|thread| std::cmp::Reverse(returned_at(thread)));
+        let mut shelves = Self::default();
+        for thread in visible {
+            let shelf = if is_settled(thread) {
+                &mut shelves.settled
+            } else if is_working(thread) {
+                &mut shelves.working
+            } else {
+                &mut shelves.active
+            };
+            shelf.push(thread.id.clone());
+        }
+        shelves
+    }
+}
+
+fn session_key(session: &Session) -> (u64, u64, Selection) {
+    (
+        session.shell_version,
+        session.config_version,
+        session.selection.clone(),
+    )
 }
 
 impl Sidebar {
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let subscriptions = vec![
-            cx.observe(&session, |_, _, cx| cx.notify()),
+            cx.observe(&session, |this: &mut Self, session, cx| {
+                let seen = session_key(session.read(cx));
+                if seen != this.seen {
+                    this.seen = seen;
+                    cx.notify();
+                }
+            }),
             cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
             }),
         ];
+        let seen = session_key(session.read(cx));
         Self {
             session,
             search,
             settled_open: false,
             working_open: true,
+            shelves: Shelves::default(),
+            shelves_for: None,
+            seen,
             _subscriptions: subscriptions,
         }
     }
@@ -425,18 +483,21 @@ impl Render for Sidebar {
         let query = self.search.read(cx).value().trim().to_lowercase();
         let session = self.session.read(cx);
         let now = time::now();
-        let mut visible: Vec<&ThreadShell> = session
-            .shell
-            .threads
-            .values()
-            .filter(|thread| {
-                thread.is_listed() && thread.archived_at.is_none() && thread.deleted_at.is_none()
-            })
-            .filter(|thread| query.is_empty() || thread.title.to_lowercase().contains(&query))
-            .collect();
-        visible.sort_by_cached_key(|thread| std::cmp::Reverse(returned_at(thread)));
-        let (settled, rest): (Vec<_>, Vec<_>) = visible.into_iter().partition(|t| is_settled(t));
-        let (working, active): (Vec<_>, Vec<_>) = rest.into_iter().partition(|t| is_working(t));
+        let key = (session.shell_version, query);
+        if self.shelves_for.as_ref() != Some(&key) {
+            self.shelves = Shelves::of(&session.shell, &key.1);
+            self.shelves_for = Some(key);
+        }
+        let threads = |ids: &[ThreadId]| -> Vec<&ThreadShell> {
+            ids.iter()
+                .filter_map(|id| session.shell.threads.get(id))
+                .collect()
+        };
+        let (active, working, settled) = (
+            threads(&self.shelves.active),
+            threads(&self.shelves.working),
+            threads(&self.shelves.settled),
+        );
 
         let mut list = div()
             .id("sidebar-threads")

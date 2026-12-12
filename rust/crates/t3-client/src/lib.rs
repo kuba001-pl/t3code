@@ -330,7 +330,9 @@ impl Client {
     ) -> Result<Subscription<ThreadStreamItem>, CallError> {
         let mut input = SubscribeThreadInput::new(thread_id);
         if options.text_deltas {
-            input.extra.insert("acceptTextDeltas".into(), Value::Bool(true));
+            input
+                .extra
+                .insert("acceptTextDeltas".into(), Value::Bool(true));
         }
         self.stream_resumable(methods::SUBSCRIBE_THREAD, input, options.resume)
     }

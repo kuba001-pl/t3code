@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 use t3_client::store::{
-    DraftAnswer, NeedsResync, RowsChange, ShellState, ThreadDetail, ThreadIndicator,
-    build_answers, is_option_selected, resolve_answer, set_custom_answer, toggle_option,
+    DraftAnswer, NeedsResync, RowsChange, ShellState, ThreadDetail, ThreadIndicator, build_answers,
+    is_option_selected, resolve_answer, set_custom_answer, toggle_option,
 };
 use t3_client::t3_protocol::common::RunStatus;
 use t3_client::t3_protocol::methods;
@@ -317,7 +317,8 @@ fn rows_change_merges_into_one_splice() {
 }
 
 fn first_snapshot(fixture: &str) -> ThreadDetail {
-    let Some(ThreadStreamItem::Snapshot(snapshot)) = thread_items(fixture).into_iter().next() else {
+    let Some(ThreadStreamItem::Snapshot(snapshot)) = thread_items(fixture).into_iter().next()
+    else {
         panic!("{fixture}: snapshot expected")
     };
     ThreadDetail::from_snapshot(*snapshot)
@@ -406,7 +407,10 @@ fn typed_text_wins_over_a_chosen_option() {
     // Picking again clears the text.
     assert!(toggle_option(&single, &mut draft, "beta-value"));
     assert_eq!(draft.custom, "");
-    assert_eq!(resolve_answer(&single, Some(&draft)), Some(json!("beta-value")));
+    assert_eq!(
+        resolve_answer(&single, Some(&draft)),
+        Some(json!("beta-value"))
+    );
     // An option value is exact; a label only matches options without one.
     assert!(!toggle_option(&single, &mut draft, "Beta"));
 }
@@ -424,7 +428,10 @@ fn multi_select_answers_with_an_array() {
         Some(json!(["Alpha", "beta-value"]))
     );
     toggle_option(&multi, &mut draft, "Alpha");
-    assert_eq!(resolve_answer(&multi, Some(&draft)), Some(json!(["beta-value"])));
+    assert_eq!(
+        resolve_answer(&multi, Some(&draft)),
+        Some(json!(["beta-value"]))
+    );
 
     let required = question(
         "r",
@@ -451,7 +458,11 @@ fn custom_text_is_per_question() {
         drafts.entry("first".into()).or_default(),
         "typed for the first",
     );
-    assert_eq!(build_answers(&questions, &drafts), None, "second unanswered");
+    assert_eq!(
+        build_answers(&questions, &drafts),
+        None,
+        "second unanswered"
+    );
     toggle_option(
         &questions[1],
         drafts.entry("second".into()).or_default(),
@@ -463,7 +474,10 @@ fn custom_text_is_per_question() {
 
     // An optional question left blank gets no entry.
     let optional = [question("opt", json!({"required": false}))];
-    assert_eq!(build_answers(&optional, &HashMap::new()), Some(Default::default()));
+    assert_eq!(
+        build_answers(&optional, &HashMap::new()),
+        Some(Default::default())
+    );
 }
 
 #[test]
@@ -549,7 +563,10 @@ fn text_deltas_append_in_place_and_resync_when_off() {
     assert!(!change.is_empty());
     let item = &detail.rows[row].item;
     assert_eq!(item.base.status, ItemStatus::Completed);
-    assert_eq!(item.base.updated_at, format!("2026-12-12T13:00:0{}.000Z", base + 2));
+    assert_eq!(
+        item.base.updated_at,
+        format!("2026-12-12T13:00:0{}.000Z", base + 2)
+    );
     assert_eq!(item.base.completed_at.as_ref(), Some(&item.base.updated_at));
     let TurnItemBody::AssistantMessage {
         text, streaming, ..
@@ -560,5 +577,8 @@ fn text_deltas_append_in_place_and_resync_when_off() {
     assert_eq!((text.as_str(), *streaming), ("héllo wörld!", false));
     assert_eq!(detail.items.iter().find(|i| i.base.id == id), Some(item));
     // A delta for a reply that stopped streaming means the client is out of sync.
-    assert_eq!(detail.apply(delta(base + 3, 12, "?", false)), Err(NeedsResync));
+    assert_eq!(
+        detail.apply(delta(base + 3, 12, "?", false)),
+        Err(NeedsResync)
+    );
 }

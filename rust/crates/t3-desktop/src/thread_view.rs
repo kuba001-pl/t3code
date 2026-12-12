@@ -5,6 +5,8 @@
 //! and an update splices just the rows whose items changed. The only timer is the one-second
 //! "Working for" tick while a run is live; an idle thread draws no frames.
 
+use std::collections::HashSet;
+
 use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -14,7 +16,8 @@ use gpui_kit::{
 };
 use serde_json::Value;
 use t3_client::store::ThreadDetail;
-use t3_client::t3_protocol::common::ApprovalDecision;
+use t3_client::t3_protocol::common::{ApprovalDecision, RuntimeMode};
+use t3_client::t3_protocol::shell::ProjectShell;
 use t3_client::t3_protocol::thread::{RuntimeRequestStatus, TurnItem, TurnItemBody};
 
 use crate::assets::MONO_FONT;
@@ -36,6 +39,49 @@ pub struct ThreadView {
     model: Entity<ThreadModel>,
     composer: AnyView,
     pub sidebar_open: bool,
+    /// What this view reads from the session; other session changes don't redraw it.
+    seen: SessionView,
+}
+
+/// The session state the thread view shows: the selection, its header and the approvals being
+/// answered.
+#[derive(PartialEq)]
+struct SessionView {
+    selection: Selection,
+    project: Option<ProjectShell>,
+    shell_title: Option<String>,
+    draft_runtime_mode: RuntimeMode,
+    responding: HashSet<String>,
+}
+
+impl SessionView {
+    fn of(session: &Session) -> Self {
+        let (project_id, shell_title) = match &session.selection {
+            Selection::Thread(id) => {
+                let shell = session.shell.threads.get(id);
+                (
+                    shell.map(|thread| thread.project_id.clone()),
+                    shell.map(|thread| thread.title.clone()),
+                )
+            }
+            Selection::Draft(project_id) => (Some(project_id.clone()), None),
+            Selection::None => (None, None),
+        };
+        Self {
+            selection: session.selection.clone(),
+            project: project_id.and_then(|id| {
+                session
+                    .shell
+                    .projects
+                    .iter()
+                    .find(|project| project.id == id)
+                    .cloned()
+            }),
+            shell_title,
+            draft_runtime_mode: session.draft_runtime_mode,
+            responding: session.responding.clone(),
+        }
+    }
 }
 
 impl ThreadView {
@@ -46,12 +92,21 @@ impl ThreadView {
     ) -> Self {
         let model = session.read(cx).thread.clone();
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
-        cx.observe(&session, |_, _, cx| cx.notify()).detach();
+        cx.observe(&session, |this, session, cx| {
+            let seen = SessionView::of(session.read(cx));
+            if seen != this.seen {
+                this.seen = seen;
+                cx.notify();
+            }
+        })
+        .detach();
+        let seen = SessionView::of(session.read(cx));
         Self {
             session,
             model,
             composer: AnyView::from(composer),
             sidebar_open: true,
+            seen,
         }
     }
 
@@ -272,7 +327,7 @@ impl Render for ThreadView {
                 } else {
                     SharedString::from(detail.thread.title.clone())
                 };
-                let body = if model.rows.is_empty() {
+                let body = if model.rows().is_empty() {
                     self.no_messages(cx)
                 } else {
                     self.timeline(model)
@@ -324,11 +379,11 @@ fn render_row(
     let theme = theme(cx).clone();
     let model_entity = model.clone();
     let model = model.read(cx);
-    let (Some(detail), Some(row)) = (&model.detail, model.rows.get(ix)) else {
+    let (Some(detail), Some(row)) = (&model.detail, model.rows().get(ix)) else {
         return div().into_any_element();
     };
     let next_is_work = matches!(
-        model.rows.get(ix + 1),
+        model.rows().get(ix + 1),
         Some(Row::Entry(_) | Row::Group { .. } | Row::Interrupted(_) | Row::Approval(_))
     );
     let root = &model.workspace_root;
@@ -338,7 +393,7 @@ fn render_row(
             // Only a finished run's last reply carries the (hover) footer row.
             let item_ref = &detail.rows[*item].item;
             let terminal = !is_live(item_ref, detail)
-                && matches!(model.rows.get(ix + 1), None | Some(Row::User(_)));
+                && matches!(model.rows().get(ix + 1), None | Some(Row::User(_)));
             (
                 assistant_message(&detail.rows[*item].item, terminal, &theme),
                 px(if terminal { 16. } else { 8. }),
@@ -458,7 +513,7 @@ fn render_row(
             )
         }
         Row::Approval(item) => (
-            approval_card(&detail.rows[*item].item, detail, session, &theme),
+            approval_card(&detail.rows[*item].item, detail, session, &theme, cx),
             px(16.),
         ),
         Row::Answered(item) => {
@@ -759,6 +814,7 @@ fn approval_card(
     detail: &ThreadDetail,
     session: &Entity<Session>,
     theme: &Theme,
+    cx: &App,
 ) -> AnyElement {
     let TurnItemBody::ApprovalRequest {
         request_id,
@@ -771,6 +827,8 @@ fn approval_card(
     let pending = detail
         .runtime_request(request_id)
         .is_some_and(|request| request.status == RuntimeRequestStatus::Pending);
+    // One click sends one response: the buttons go inert once it is on its way.
+    let responding = session.read(cx).responding.contains(request_id);
     let subject = extra
         .get("command")
         .or_else(|| extra.get("prompt"))
@@ -842,7 +900,11 @@ fn approval_card(
                             ButtonKind::Outline,
                             theme,
                         )
-                        .on_click(respond(ApprovalDecision::Decline)),
+                        .when_else(
+                            responding,
+                            |button| button.opacity(0.64),
+                            |button| button.on_click(respond(ApprovalDecision::Decline)),
+                        ),
                     )
                     .child(
                         button(
@@ -851,7 +913,11 @@ fn approval_card(
                             ButtonKind::Primary,
                             theme,
                         )
-                        .on_click(respond(ApprovalDecision::Accept)),
+                        .when_else(
+                            responding,
+                            |button| button.opacity(0.64),
+                            |button| button.on_click(respond(ApprovalDecision::Accept)),
+                        ),
                     )
                     .child(
                         div()

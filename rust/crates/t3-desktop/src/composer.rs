@@ -11,14 +11,16 @@ use gpui_kit::{
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
     deferred, div, px,
 };
-use serde_json::{Map, Value};
+use t3_client::store::{
+    DraftAnswer, build_answers, is_option_selected, set_custom_answer, toggle_option,
+};
 use t3_client::t3_protocol::common::{ModelSelection, OptionValue, RuntimeMode};
 use t3_client::t3_protocol::config::{
     ProviderOptionDescriptor, ServerProvider, ServerProviderModel,
 };
 use t3_client::t3_protocol::thread::{TurnItemBody, UserInputQuestion};
 
-use crate::session::{Selection, SelectionChanged, Session};
+use crate::session::{Connection, DraftRestored, Selection, SelectionChanged, Session};
 use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, Theme};
 use crate::ui::{icon, provider_icon, theme};
 
@@ -39,8 +41,13 @@ pub struct Composer {
     picker_open: bool,
     /// The provider tab the picker shows.
     picker_provider: Option<String>,
-    /// Question id → chosen answer, for the pending question.
-    choices: HashMap<String, String>,
+    /// The pending question's request, its draft answers by question id, and the question the
+    /// banner shows. The text box is that question's typed answer.
+    question_request: Option<String>,
+    drafts: HashMap<String, DraftAnswer>,
+    question_index: usize,
+    /// The prompt typed before a question took the text box; it comes back after.
+    stashed_prompt: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -60,7 +67,10 @@ impl Composer {
                 cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
                     match event {
                         InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
-                        InputEvent::Change => cx.notify(),
+                        InputEvent::Change => {
+                            this.typed_answer(cx);
+                            cx.notify();
+                        }
                         _ => {}
                     }
                 }),
@@ -71,10 +81,10 @@ impl Composer {
                 }),
                 cx.subscribe(&session, |this, _, _: &SelectionChanged, cx| {
                     this.model = None;
-                    this.choices.clear();
                     this.picker_open = false;
                     cx.notify();
                 }),
+                cx.subscribe_in(&session, window, Self::restore_draft),
                 cx.observe(&session, |_, _, cx| cx.notify()),
                 cx.observe(&thread, |_, _, cx| cx.notify()),
             ];
@@ -86,7 +96,10 @@ impl Composer {
             model: None,
             picker_open: false,
             picker_provider: None,
-            choices: HashMap::new(),
+            question_request: None,
+            drafts: HashMap::new(),
+            question_index: 0,
+            stashed_prompt: None,
             _subscriptions: subscriptions,
         }
     }
@@ -138,9 +151,125 @@ impl Composer {
         cx.notify();
     }
 
-    /// Picks the answer for one question (option `value ?? label`).
-    pub fn choose(&mut self, question_id: String, value: String, cx: &mut Context<Self>) {
-        self.choices.insert(question_id, value);
+    /// A send failed after the text was cleared: put it back, ahead of anything typed since.
+    fn restore_draft(
+        &mut self,
+        session: &Entity<Session>,
+        event: &DraftRestored,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if session.read(cx).selection != event.selection {
+            return;
+        }
+        let merge = |current: &str| {
+            if current.trim().is_empty() {
+                event.text.clone()
+            } else {
+                format!("{}\n\n{current}", event.text)
+            }
+        };
+        if self.question_request.is_some() {
+            let stashed = self.stashed_prompt.take().unwrap_or_default();
+            self.stashed_prompt = Some(merge(&stashed));
+        } else {
+            let current = self.input.read(cx).value().to_string();
+            self.set_text(&merge(&current), window, cx);
+        }
+    }
+
+    /// The question the banner shows, with its request id and the question count.
+    fn active_question(&self, cx: &App) -> Option<(String, Vec<UserInputQuestion>, usize)> {
+        let (request_id, questions) = self.pending_question(cx)?;
+        let index = self.question_index.min(questions.len().checked_sub(1)?);
+        Some((request_id, questions, index))
+    }
+
+    /// Follows the pending question: a new one takes the text box (stashing the prompt), and the
+    /// prompt comes back once it is answered.
+    fn sync_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.pending_question(cx).map(|(request_id, _)| request_id);
+        if current == self.question_request {
+            return;
+        }
+        let left = self.question_request.is_some();
+        self.question_request = current.clone();
+        self.drafts.clear();
+        self.question_index = 0;
+        if left {
+            let prompt = self.stashed_prompt.take().unwrap_or_default();
+            self.set_text(&prompt, window, cx);
+        }
+        if current.is_some() {
+            self.stashed_prompt
+                .get_or_insert_with(|| self.input.read(cx).value().to_string());
+            self.set_text("", window, cx);
+        }
+    }
+
+    /// The text box changed: it is the shown question's typed answer.
+    fn typed_answer(&mut self, cx: &mut Context<Self>) {
+        let Some((request_id, questions, index)) = self.active_question(cx) else {
+            return;
+        };
+        if self.question_request.as_ref() != Some(&request_id) {
+            return;
+        }
+        let text = self.input.read(cx).value().to_string();
+        let question = &questions[index];
+        set_custom_answer(
+            question,
+            self.drafts.entry(question.id.clone()).or_default(),
+            &text,
+        );
+    }
+
+    /// Checks or picks an option (`value ?? label`) of the shown question; picking clears the
+    /// typed answer.
+    pub fn choose(&mut self, value: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, questions, index)) = self.active_question(cx) else {
+            return;
+        };
+        let question = &questions[index];
+        let draft = self.drafts.entry(question.id.clone()).or_default();
+        if toggle_option(question, draft, &value) {
+            self.set_text("", window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Picks option `number` (1-based) of the shown question.
+    #[cfg(debug_assertions)]
+    pub fn choose_option(
+        &mut self,
+        number: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let (_, questions, index) = self.active_question(cx).ok_or("no pending question")?;
+        let option = questions[index]
+            .options
+            .get(number.saturating_sub(1))
+            .ok_or("no such option")?;
+        let value = option.value.clone().unwrap_or_else(|| option.label.clone());
+        self.choose(value, window, cx);
+        Ok(())
+    }
+
+    fn show_question(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, questions, _)) = self.active_question(cx) else {
+            return;
+        };
+        let Some(question) = questions.get(index) else {
+            return;
+        };
+        let text = self
+            .drafts
+            .get(&question.id)
+            .map(|draft| draft.custom.clone())
+            .unwrap_or_default();
+        self.question_index = index;
+        self.set_text(&text, window, cx);
         cx.notify();
     }
 
@@ -148,7 +277,7 @@ impl Composer {
         let model = self.session.read(cx).thread.read(cx);
         let (request, item) = model.detail.as_ref()?.pending_question()?;
         match &item.body {
-            TurnItemBody::UserInputRequest { questions, .. } => {
+            TurnItemBody::UserInputRequest { questions, .. } if !questions.is_empty() => {
                 Some((request.id.clone(), questions.clone()))
             }
             _ => None,
@@ -170,38 +299,45 @@ impl Composer {
             || model
                 .detail
                 .as_ref()
-                .is_some_and(|d| d.active_run().is_some())
+                .is_some_and(|d| d.activity_run().is_some())
     }
 
-    /// Enter or the primary button: answer the pending question, or send the prompt.
+    /// Enter or the primary button: answer the pending question (or go to its next one), or
+    /// send the prompt. The text stays until the send is on its way, and comes back if it fails.
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).value().trim().to_owned();
-        if let Some((request_id, questions)) = self.pending_question(cx) {
-            let mut answers = Map::new();
-            for question in &questions {
-                let answer = self
-                    .choices
-                    .get(&question.id)
-                    .cloned()
-                    .or_else(|| (!text.is_empty()).then(|| text.clone()));
-                let Some(answer) = answer else {
-                    return;
-                };
-                answers.insert(question.id.clone(), Value::String(answer));
+        let session = self.session.read(cx);
+        // A new thread is being launched from this draft; one send makes one thread.
+        if session.thread.read(cx).busy {
+            return;
+        }
+        if let Some((request_id, questions, index)) = self.active_question(cx) {
+            if self.session.read(cx).responding.contains(&request_id) {
+                return;
             }
-            self.choices.clear();
-            self.set_text("", window, cx);
+            if index + 1 < questions.len() {
+                if build_answers(&questions[index..=index], &self.drafts).is_some() {
+                    self.show_question(index + 1, window, cx);
+                }
+                return;
+            }
+            let Some(answers) = build_answers(&questions, &self.drafts) else {
+                return;
+            };
             self.session
                 .update(cx, |session, cx| session.answer(request_id, answers, cx));
             return;
         }
+        let text = self.input.read(cx).value().trim().to_owned();
         if text.is_empty() {
             return;
         }
         let model = self.effective_model(cx);
-        self.set_text("", window, cx);
-        self.session
+        let sent = self
+            .session
             .update(cx, |session, cx| session.send(text, model, cx));
+        if sent {
+            self.set_text("", window, cx);
+        }
     }
 
     pub fn interrupt(&mut self, cx: &mut Context<Self>) {
@@ -227,10 +363,14 @@ impl Composer {
     fn question_banner(
         &self,
         questions: &[UserInputQuestion],
+        index: usize,
         theme: &Theme,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let mut banner = div()
+        let question = &questions[index];
+        let draft = self.drafts.get(&question.id);
+        let multi = question.multi_select == Some(true);
+        let banner = div()
             .flex()
             .flex_col()
             .mx(px(12.))
@@ -239,94 +379,142 @@ impl Composer {
             .border_1()
             .border_b_0()
             .border_color(theme.border)
-            .bg(theme.card);
-        for (number, question) in questions.iter().enumerate() {
-            let chosen = self.choices.get(&question.id);
-            banner = banner
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_4()
-                        .py(px(6.))
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(div().flex_1().child(question.header.clone()))
-                        .child(icon("chevron-down", px(14.), theme.muted_foreground))
-                        .when(questions.len() > 1, |row| {
-                            row.child(format!("{}/{}", number + 1, questions.len()))
-                        }),
-                )
-                .child(
-                    div()
-                        .pl_6()
-                        .pr_4()
-                        .pb_1()
-                        .text_sm()
-                        .line_height(px(22.75))
-                        .text_color(theme.foreground.opacity(0.85))
-                        .child(question.question.clone()),
-                );
-            let mut options = div().flex().flex_col().pl(px(16.)).pr_4();
-            for (index, option) in question.options.iter().enumerate() {
-                let value = option.value.clone().unwrap_or_else(|| option.label.clone());
-                let selected = chosen == Some(&value);
-                let question_id = question.id.clone();
-                let hover = theme.muted.opacity(0.3);
-                options = options.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "option-{}-{index}",
-                            question.id
-                        )))
-                        .flex()
-                        .items_start()
-                        .gap(px(10.))
-                        .rounded(px(6.))
-                        .py(px(6.))
-                        .pl_2()
-                        .pr_2()
-                        .cursor_pointer()
-                        .hover(move |style| style.bg(hover))
-                        .text_color(if selected {
-                            theme.foreground
-                        } else {
-                            theme.foreground.opacity(0.7)
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.choose(question_id.clone(), value.clone(), cx);
-                        }))
-                        .child(radio(selected, theme))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(option.label.clone()),
-                                )
-                                .children(
-                                    (!option.description.is_empty()
-                                        && option.description != option.label)
-                                        .then(|| {
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.secondary_label)
-                                                .child(option.description.clone())
-                                        }),
-                                ),
-                        )
-                        .child(kbd(&(index + 1).to_string(), theme)),
-                );
-            }
-            banner = banner.child(options);
+            .bg(theme.card)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py(px(6.))
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(div().flex_1().child(question.header.clone()))
+                    .when(questions.len() > 1, |row| {
+                        row.child(format!("{}/{}", index + 1, questions.len()))
+                    })
+                    .child(icon("chevron-down", px(14.), theme.muted_foreground)),
+            )
+            .child(
+                div()
+                    .pl_6()
+                    .pr_4()
+                    .pb_1()
+                    .text_sm()
+                    .line_height(px(22.75))
+                    .text_color(theme.foreground.opacity(0.85))
+                    .child(question.question.clone()),
+            );
+        let mut options = div().flex().flex_col().pl(px(16.)).pr_4();
+        for (number, option) in question.options.iter().enumerate() {
+            let value = option.value.clone().unwrap_or_else(|| option.label.clone());
+            let selected = is_option_selected(question, draft, &value);
+            let hover = theme.muted.opacity(0.3);
+            options = options.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "option-{}-{number}",
+                        question.id
+                    )))
+                    .flex()
+                    .items_start()
+                    .gap(px(10.))
+                    .rounded(px(6.))
+                    .py(px(6.))
+                    .pl_2()
+                    .pr_2()
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .text_color(if selected {
+                        theme.foreground
+                    } else {
+                        theme.foreground.opacity(0.7)
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.choose(value.clone(), window, cx);
+                    }))
+                    .child(radio(selected, multi, theme))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(option.label.clone()),
+                            )
+                            .children(
+                                (!option.description.is_empty()
+                                    && option.description != option.label)
+                                    .then(|| {
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.secondary_label)
+                                            .child(option.description.clone())
+                                    }),
+                            ),
+                    )
+                    .child(kbd(&(number + 1).to_string(), theme)),
+            );
         }
-        banner.into_any_element()
+        banner.child(options).into_any_element()
+    }
+
+    /// The composer banner for a connection that is down (`useSystemComposerBanners`): "is
+    /// reconnecting" after a grace period, "is offline" once the client gave up.
+    fn connection_banner(&self, theme: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
+        let session = self.session.read(cx);
+        let label = session
+            .environment_label
+            .clone()
+            .unwrap_or_else(|| "The server".into());
+        let (title, offline) = match &session.connection {
+            Connection::Reconnecting if session.reconnect_warning => {
+                (format!("{label} is reconnecting"), false)
+            }
+            Connection::Failed(_) => (format!("{label} is offline"), true),
+            _ => return None,
+        };
+        let hover = theme.accent;
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .mb_2()
+                .px_3()
+                .py_2()
+                .rounded(RADIUS)
+                .border_1()
+                .border_color(theme.warning.opacity(0.3))
+                .bg(theme.warning.opacity(0.08))
+                .text_sm()
+                .text_color(theme.foreground)
+                .child(icon("wifi-off", px(16.), theme.warning))
+                .child(div().flex_1().min_w_0().truncate().child(title))
+                .when(offline, |banner| {
+                    banner.child(
+                        div()
+                            .id("reconnect")
+                            .px_2()
+                            .h(px(24.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(6.))
+                            .text_xs()
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .child("Reconnect")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.session.update(cx, Session::retry);
+                            })),
+                    )
+                })
+                .into_any_element(),
+        )
     }
 
     fn model_picker(&self, theme: &Theme, cx: &Context<Self>) -> AnyElement {
@@ -652,7 +840,8 @@ fn chosen_effort(selection: &ModelSelection) -> Option<String> {
     })
 }
 
-fn radio(selected: bool, theme: &Theme) -> AnyElement {
+/// A radio dot, or a checkbox for a multi-select question.
+fn radio(selected: bool, multi: bool, theme: &Theme) -> AnyElement {
     div()
         .flex()
         .flex_none()
@@ -660,7 +849,7 @@ fn radio(selected: bool, theme: &Theme) -> AnyElement {
         .justify_center()
         .mt(px(2.))
         .size(px(16.))
-        .rounded_full()
+        .when_else(multi, |mark| mark.rounded(px(4.)), Styled::rounded_full)
         .border_1()
         .border_color(if selected {
             theme.primary
@@ -669,10 +858,15 @@ fn radio(selected: bool, theme: &Theme) -> AnyElement {
         })
         .when(selected, |radio| radio.bg(theme.primary))
         .children(selected.then(|| {
-            div()
-                .size(px(6.))
-                .rounded_full()
-                .bg(theme.primary_foreground)
+            if multi {
+                icon("check", px(12.), theme.primary_foreground).into_any_element()
+            } else {
+                div()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(theme.primary_foreground)
+                    .into_any_element()
+            }
         }))
         .into_any_element()
 }
@@ -713,7 +907,8 @@ fn ghost_icon_button(
         .child(icon(name, px(16.), theme.muted_foreground))
 }
 
-fn stop_button(theme: &Theme, cx: &Context<Composer>) -> AnyElement {
+/// Stop; inert while the stop it already sent lands (`stopPhase` "pending").
+fn stop_button(theme: &Theme, stopping: bool, cx: &Context<Composer>) -> AnyElement {
     let destructive = theme.destructive;
     div()
         .id("stop")
@@ -723,9 +918,16 @@ fn stop_button(theme: &Theme, cx: &Context<Composer>) -> AnyElement {
         .size(px(32.))
         .rounded_full()
         .bg(destructive.opacity(0.9))
-        .cursor_pointer()
-        .hover(move |style| style.bg(destructive))
-        .on_click(cx.listener(|this, _, _, cx| this.interrupt(cx)))
+        .when_else(
+            stopping,
+            |button| button.opacity(0.64),
+            |button| {
+                button
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(destructive))
+                    .on_click(cx.listener(|this, _, _, cx| this.interrupt(cx)))
+            },
+        )
         .child(div().size(px(8.)).rounded(px(1.5)).bg(gpui_kit::white()))
         .into_any_element()
 }
@@ -733,10 +935,15 @@ fn stop_button(theme: &Theme, cx: &Context<Composer>) -> AnyElement {
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
-        let question = self.pending_question(cx);
-        let placeholder = if let Some((_, questions)) = &question {
-            let has_options = questions.iter().any(|q| !q.options.is_empty());
-            let chosen = questions.iter().any(|q| self.choices.contains_key(&q.id));
+        self.sync_question(window, cx);
+        let question = self.active_question(cx);
+        let placeholder = if let Some((_, questions, index)) = &question {
+            let active = &questions[*index];
+            let has_options = !active.options.is_empty();
+            let chosen = self
+                .drafts
+                .get(&active.id)
+                .is_some_and(|draft| !draft.selected.is_empty());
             match (has_options, chosen) {
                 (false, _) => QUESTION_PLACEHOLDER,
                 (true, false) => CHOOSE_PLACEHOLDER,
@@ -759,6 +966,8 @@ impl Render for Composer {
         }
         let notice = session.notice.clone();
         let running = self.is_running(cx);
+        let stopping = session.is_interrupting(cx);
+        let can_send = session.can_send() && !session.thread.read(cx).busy;
         let has_text = !self.input.read(cx).value().trim().is_empty();
         let selection = self.effective_model(cx);
         let catalog = selection
@@ -772,14 +981,26 @@ impl Render for Composer {
                 .as_ref()
                 .is_some_and(|detail| detail.thread.runtime_mode == RuntimeMode::ApprovalRequired);
 
-        let primary: AnyElement = if let Some((_, questions)) = &question {
-            let ready = questions
-                .iter()
-                .all(|q| self.choices.contains_key(&q.id) || has_text);
-            let label = if questions.len() > 1 {
-                "Submit all"
+        let primary: AnyElement = if let Some((request_id, questions, index)) = &question {
+            let index = *index;
+            let last = index + 1 >= questions.len();
+            let responding = session.responding.contains(request_id);
+            let ready = !responding
+                && can_send
+                && if last {
+                    build_answers(questions, &self.drafts).is_some()
+                } else {
+                    build_answers(&questions[index..=index], &self.drafts).is_some()
+                };
+            // `formatPendingPrimaryActionLabel`.
+            let label = if responding {
+                "Submitting..."
+            } else if !last {
+                "Next question"
+            } else if index > 0 {
+                "Submit answers"
             } else {
-                "Submit"
+                "Submit answer"
             };
             let hover = theme.primary_hover;
             div()
@@ -802,7 +1023,7 @@ impl Render for Composer {
                 .child(label)
                 .into_any_element()
         } else if running && !has_text {
-            stop_button(&theme, cx)
+            stop_button(&theme, stopping, cx)
         } else {
             let hover = theme.primary_hover;
             div()
@@ -814,7 +1035,7 @@ impl Render for Composer {
                 .rounded_full()
                 .bg(theme.primary)
                 .when_else(
-                    has_text,
+                    has_text && can_send,
                     |button| button.cursor_pointer().hover(move |style| style.bg(hover)),
                     |button| button.opacity(0.5),
                 )
@@ -822,8 +1043,32 @@ impl Render for Composer {
                 .child(icon("arrow-up", px(14.), theme.primary_foreground))
                 .into_any_element()
         };
-        // A question keeps the stop button beside its submit pill.
-        let stop = (question.is_some() && running).then(|| stop_button(&theme, cx));
+        // A question keeps the stop button beside its submit pill, and Previous before it.
+        let stop = (question.is_some() && running).then(|| stop_button(&theme, stopping, cx));
+        let previous = question
+            .as_ref()
+            .is_some_and(|(_, _, index)| *index > 0)
+            .then(|| {
+                let hover = theme.accent;
+                div()
+                    .id("previous-question")
+                    .flex()
+                    .items_center()
+                    .h(px(28.))
+                    .px_3()
+                    .mr_2()
+                    .rounded(RADIUS)
+                    .border_1()
+                    .border_color(theme.input)
+                    .text_sm()
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .child("Previous")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let index = this.question_index.saturating_sub(1);
+                        this.show_question(index, window, cx);
+                    }))
+            });
 
         let hover = theme.accent;
         let (model_name, effort_label) = match catalog {
@@ -942,6 +1187,7 @@ impl Render for Composer {
                         .child(div().w(px(4.)))
                         .child(ghost_icon_button("voice", "mic", &theme))
                         .child(div().w(px(8.)))
+                        .children(previous)
                         .child(primary)
                         .children(stop.map(|stop| div().ml_2().child(stop))),
                 );
@@ -958,6 +1204,7 @@ impl Render for Composer {
                     .flex_col()
                     .w_full()
                     .max_w(CONTENT_MAX_WIDTH)
+                    .children(self.connection_banner(&theme, cx))
                     .children(notice.map(|notice| {
                         div()
                             .mb_2()
@@ -969,11 +1216,9 @@ impl Render for Composer {
                             .text_color(theme.error_foreground)
                             .child(notice)
                     }))
-                    .children(
-                        question
-                            .as_ref()
-                            .map(|(_, questions)| self.question_banner(questions, &theme, cx)),
-                    )
+                    .children(question.as_ref().map(|(_, questions, index)| {
+                        self.question_banner(questions, *index, &theme, cx)
+                    }))
                     .child(card),
             )
             .into_any_element()

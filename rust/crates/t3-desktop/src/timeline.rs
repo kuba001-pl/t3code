@@ -3,10 +3,12 @@
 //! `client-runtime/src/work-log/presentation.ts`): work entries of one run group under a
 //! summary, a finished run folds behind "Worked for …", and the live run shows "Working for …".
 //!
-//! Pure and cheap: rows hold indexes into `ThreadDetail::rows`, so re-deriving after a streamed
-//! token clones no text. [`diff`] turns two derivations into one list splice.
+//! Pure and cheap: rows hold indexes into `ThreadDetail::rows`, so re-deriving clones no text.
+//! [`Timeline`] re-derives only from the run an update touched (a streamed token re-derives the
+//! live run, not the thread) and [`diff`] turns that into one list splice.
 
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 
 use serde_json::Value;
@@ -16,7 +18,7 @@ use t3_client::t3_protocol::thread::{ItemStatus, TurnItem, TurnItemBody};
 
 use crate::time;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Row {
     User(usize),
     Assistant(usize),
@@ -104,9 +106,33 @@ fn visible_in_group(item: &TurnItem, live: bool) -> bool {
     }
 }
 
+/// Every row at once; the app keeps a [`Timeline`] instead.
+#[cfg(test)]
 pub fn derive(detail: &ThreadDetail, context: &Context<'_>) -> Vec<Row> {
-    let live_run = detail.active_run().map(|run| run.id.clone());
-    let mut out: Vec<Row> = Vec::new();
+    let mut timeline = Timeline::default();
+    timeline.update(detail, context, None);
+    timeline.rows
+}
+
+/// The end of the stretch of rows that starts at `start` and shares its run id.
+fn segment_end(detail: &ThreadDetail, start: usize) -> usize {
+    let run = &detail.rows[start].item.base.run_id;
+    detail.rows[start..]
+        .iter()
+        .position(|row| &row.item.base.run_id != run)
+        .map_or(detail.rows.len(), |len| start + len)
+}
+
+/// One run's rows (`range` is a maximal stretch of `detail.rows` with one run id), appended to
+/// `out`. Runs derive independently, so an update re-derives only the runs it touched.
+fn derive_segment(
+    detail: &ThreadDetail,
+    context: &Context<'_>,
+    range: Range<usize>,
+    live_run: Option<&str>,
+    out: &mut Vec<Row>,
+) {
+    let mut seg: Vec<Row> = Vec::new();
     let mut group: Vec<usize> = Vec::new();
     let mut group_run: Option<String> = None;
     // A settled approval in the group: a lone entry then reads as the group's summary.
@@ -138,26 +164,12 @@ pub fn derive(detail: &ThreadDetail, context: &Context<'_>) -> Vec<Row> {
             }
         };
 
-    // Runs that ended get a fold right after their prompt; record where each prompt sits.
-    let mut current_run: Option<String> = None;
+    // A run that ended gets a fold right after its prompt; record where the prompt sits.
+    let run = detail.rows[range.start].item.base.run_id.clone();
+    let live = run.is_some() && run.as_deref() == live_run;
     let mut fold_at: Option<(usize, String)> = None;
-    let mut folds: Vec<(usize, String, usize)> = Vec::new();
-    for (ix, row) in detail.rows.iter().enumerate() {
-        let item = &row.item;
-        let run = item.base.run_id.clone();
-        if run != current_run {
-            flush(&mut out, &mut group, &group_run, &mut group_approved);
-            push_meta(
-                &mut out,
-                last_reply.take(),
-                current_run.as_ref() == live_run.as_ref(),
-            );
-            if let Some((at, run_id)) = fold_at.take() {
-                folds.push((at, run_id, out.len()));
-            }
-            current_run = run.clone();
-        }
-        let live = run.is_some() && run == live_run;
+    for ix in range {
+        let item = &detail.rows[ix].item;
         match &item.body {
             // The answer to a question folds into the question's row.
             TurnItemBody::UserMessage { message_id, .. }
@@ -165,18 +177,20 @@ pub fn derive(detail: &ThreadDetail, context: &Context<'_>) -> Vec<Row> {
             TurnItemBody::UserInputRequest { extra, .. }
                 if extra.contains_key("questionAnswer") =>
             {
-                flush(&mut out, &mut group, &group_run, &mut group_approved);
-                out.push(Row::Answered(ix));
+                flush(&mut seg, &mut group, &group_run, &mut group_approved);
+                seg.push(Row::Answered(ix));
             }
             TurnItemBody::UserMessage { .. } => {
-                flush(&mut out, &mut group, &group_run, &mut group_approved);
-                out.push(Row::User(ix));
+                flush(&mut seg, &mut group, &group_run, &mut group_approved);
+                seg.push(Row::User(ix));
                 if let Some(run_id) = &run
                     && live
                 {
+                    // The live run is among the newest.
                     let started_at = detail
                         .runs
                         .iter()
+                        .rev()
                         .find(|candidate| &candidate.id == run_id)
                         .and_then(|candidate| {
                             candidate
@@ -184,24 +198,24 @@ pub fn derive(detail: &ThreadDetail, context: &Context<'_>) -> Vec<Row> {
                                 .clone()
                                 .or_else(|| Some(candidate.requested_at.clone()))
                         });
-                    out.push(Row::Working { started_at });
+                    seg.push(Row::Working { started_at });
                 } else if let Some(run_id) = &run {
-                    fold_at = Some((out.len(), run_id.clone()));
+                    fold_at = Some((seg.len(), run_id.clone()));
                 }
             }
             TurnItemBody::AssistantMessage { .. } => {
-                flush(&mut out, &mut group, &group_run, &mut group_approved);
-                out.push(Row::Assistant(ix));
+                flush(&mut seg, &mut group, &group_run, &mut group_approved);
+                seg.push(Row::Assistant(ix));
                 last_reply = Some(ix);
             }
             _ if item.body.type_name() == "run_interrupt_result" => {
-                flush(&mut out, &mut group, &group_run, &mut group_approved);
-                out.push(Row::Interrupted(ix));
+                flush(&mut seg, &mut group, &group_run, &mut group_approved);
+                seg.push(Row::Interrupted(ix));
             }
             _ if !is_work(item) => {}
             _ if is_standalone(item, detail) => {
-                flush(&mut out, &mut group, &group_run, &mut group_approved);
-                out.push(match &item.body {
+                flush(&mut seg, &mut group, &group_run, &mut group_approved);
+                seg.push(match &item.body {
                     TurnItemBody::ApprovalRequest { .. } => Row::Approval(ix),
                     _ => Row::Entry(ix),
                 });
@@ -216,28 +230,94 @@ pub fn derive(detail: &ThreadDetail, context: &Context<'_>) -> Vec<Row> {
             }
         }
     }
-    flush(&mut out, &mut group, &group_run, &mut group_approved);
-    push_meta(
-        &mut out,
-        last_reply.take(),
-        current_run.as_ref() == live_run.as_ref(),
-    );
-    if let Some((at, run_id)) = fold_at.take() {
-        folds.push((at, run_id, out.len()));
+    flush(&mut seg, &mut group, &group_run, &mut group_approved);
+    push_meta(&mut seg, last_reply.take(), run.as_deref() == live_run);
+    let folds: Vec<(usize, String, usize)> = fold_at
+        .into_iter()
+        .map(|(at, run_id)| (at, run_id, seg.len()))
+        .collect();
+    out.extend(apply_folds(seg, folds, detail, context));
+}
+
+/// The brain row while the live run has nothing else to show (`last` is the row before it).
+fn thinking_row(detail: &ThreadDetail, last: Option<&Row>, live_run: Option<&str>) -> bool {
+    let Some(live_run) = live_run else {
+        return false;
+    };
+    let has_live_activity =
+        last.is_some_and(|row| !matches!(row, Row::User(_) | Row::Working { .. }));
+    if has_live_activity || detail.pending_cards().next().is_some() {
+        return false;
     }
-    if let Some(live_run) = &live_run {
-        let has_live_activity = out
-            .last()
-            .is_some_and(|row| !matches!(row, Row::User(_) | Row::Working { .. }));
-        let pending_card = detail.pending_cards().next().is_some();
-        let live_rows = detail.rows.iter().any(|row| {
-            row.item.base.run_id.as_deref() == Some(live_run.as_str()) && is_work(&row.item)
-        });
-        if !has_live_activity && !pending_card && !live_rows {
-            out.push(Row::Thinking);
+    // The live run is the newest, so its rows sit after every other run's prompt.
+    let live_rows = detail
+        .rows
+        .iter()
+        .rev()
+        .take_while(|row| {
+            row.item.base.run_id.as_deref() == Some(live_run)
+                || !matches!(row.item.body, TurnItemBody::UserMessage { .. })
+        })
+        .any(|row| row.item.base.run_id.as_deref() == Some(live_run) && is_work(&row.item));
+    !live_rows
+}
+
+/// The derived rows, kept so an update re-derives only from the run it touched and splices just
+/// the rows whose look changed.
+#[derive(Debug, Default)]
+pub struct Timeline {
+    pub rows: Vec<Row>,
+    /// A hash of each row and the versions of the items it shows (see [`signature`]).
+    signatures: Vec<u64>,
+    /// `(detail row, timeline row)` where each run's rows start.
+    starts: Vec<(usize, usize)>,
+}
+
+impl Timeline {
+    /// Re-derives from the run holding detail row `from - 1` (everything when `None`), and returns
+    /// the list splice: rows `old` (before) became `new_len` rows.
+    pub fn update(
+        &mut self,
+        detail: &ThreadDetail,
+        context: &Context<'_>,
+        from: Option<usize>,
+    ) -> Option<(Range<usize>, usize)> {
+        // Rows before `from` are unchanged, so every run that starts before the one holding
+        // `from - 1` derives the same rows; a row at `from` may join that run.
+        let keep = match from {
+            Some(from) if from > 0 => self
+                .starts
+                .iter()
+                .rposition(|&(start, _)| start < from)
+                .unwrap_or(0),
+            _ => 0,
+        };
+        let (detail_start, row_start) = self.starts.get(keep).copied().unwrap_or((0, 0));
+        self.starts.truncate(keep);
+        self.rows.truncate(row_start);
+        let old = self
+            .signatures
+            .split_off(row_start.min(self.signatures.len()));
+
+        let live_run = detail.activity_run().map(|run| run.id.as_str());
+        let mut start = detail_start.min(detail.rows.len());
+        while start < detail.rows.len() {
+            let end = segment_end(detail, start);
+            self.starts.push((start, self.rows.len()));
+            derive_segment(detail, context, start..end, live_run, &mut self.rows);
+            start = end;
         }
+        if thinking_row(detail, self.rows.last(), live_run) {
+            self.rows.push(Row::Thinking);
+        }
+        self.signatures.extend(
+            self.rows[row_start..]
+                .iter()
+                .map(|row| signature(row, detail)),
+        );
+        diff(&old, &self.signatures[row_start..])
+            .map(|(range, new_len)| (range.start + row_start..range.end + row_start, new_len))
     }
-    apply_folds(out, folds, detail, context)
 }
 
 /// A finished run whose last reply is followed by work rows gets that reply's footer last.
@@ -559,21 +639,22 @@ pub fn answered_lines(item: &TurnItem) -> Vec<(String, String)> {
 /// Whether a row's item belongs to the live run.
 pub fn is_live(item: &TurnItem, detail: &ThreadDetail) -> bool {
     detail
-        .active_run()
+        .activity_run()
         .is_some_and(|run| item.base.run_id.as_deref() == Some(run.id.as_str()))
 }
 
-/// A row's identity plus what changes its look, for [`diff`].
-fn signature(row: &Row, detail: &ThreadDetail) -> (Row, String) {
-    let version = |ix: usize| {
+/// A row's identity plus what changes its look (its items' versions and pending state).
+fn signature(row: &Row, detail: &ThreadDetail) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    row.hash(&mut hasher);
+    let mut item = |ix: usize| {
         let item = &detail.rows[ix].item;
-        let pending = item_request_id(item).is_some_and(|id| detail.is_pending(id));
-        format!(
-            "{}:{}:{:?}:{pending}",
-            item.base.id, item.base.updated_at, item.base.status
-        )
+        detail.item_version(&item.base.id).hash(&mut hasher);
+        item_request_id(item)
+            .is_some_and(|id| detail.is_pending(id))
+            .hash(&mut hasher);
     };
-    let stamp = match row {
+    match row {
         Row::User(ix)
         | Row::Assistant(ix)
         | Row::Entry(ix)
@@ -581,19 +662,15 @@ fn signature(row: &Row, detail: &ThreadDetail) -> (Row, String) {
         | Row::Interrupted(ix)
         | Row::Answered(ix)
         | Row::Meta(ix)
-        | Row::Summarized { entry: ix, .. } => version(*ix),
-        Row::Group { entries, .. } => entries
-            .iter()
-            .map(|ix| version(*ix))
-            .collect::<Vec<_>>()
-            .join(","),
-        _ => String::new(),
-    };
-    (row.clone(), stamp)
+        | Row::Summarized { entry: ix, .. } => item(*ix),
+        Row::Group { entries, .. } => entries.iter().for_each(|ix| item(*ix)),
+        Row::Working { .. } | Row::Fold { .. } | Row::Thinking => {}
+    }
+    hasher.finish()
 }
 
-/// The smallest splice that turns `old` into `new` (rows compared with their item versions).
-pub fn diff(old: &[(Row, String)], new: &[(Row, String)]) -> Option<(Range<usize>, usize)> {
+/// The smallest splice that turns `old` into `new`.
+pub fn diff<T: PartialEq>(old: &[T], new: &[T]) -> Option<(Range<usize>, usize)> {
     let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
     if prefix == old.len() && prefix == new.len() {
         return None;
@@ -607,13 +684,10 @@ pub fn diff(old: &[(Row, String)], new: &[(Row, String)]) -> Option<(Range<usize
     Some((prefix..old.len() - suffix, new.len() - suffix - prefix))
 }
 
-pub fn signatures(rows: &[Row], detail: &ThreadDetail) -> Vec<(Row, String)> {
-    rows.iter().map(|row| signature(row, detail)).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use t3_client::store::RowsChange;
     use t3_client::t3_protocol::thread::ThreadStreamItem;
 
     /// The first thread snapshot in a captured fixture (`t3-protocol/tests/fixtures`).
@@ -742,71 +816,127 @@ mod tests {
         detail
     }
 
-    /// Streaming cost over a long thread: store apply plus the timeline update, per delta.
-    /// `cargo test -p t3-desktop --lib streaming_cost -- --ignored --nocapture`
+    /// A text delta on the streaming reply (the last row), as the server sends it.
+    fn delta(detail: &ThreadDetail, offset: u64, chunk: &str) -> ThreadStreamItem {
+        let last = &detail.rows.last().unwrap().item;
+        ThreadStreamItem::TextDelta(t3_client::t3_protocol::thread::TextDelta {
+            sequence: detail.cursor + 1,
+            target: t3_client::t3_protocol::thread::TextDeltaTarget::TurnItem,
+            id: last.base.id.clone(),
+            offset,
+            chunk: chunk.into(),
+            occurred_at: last.base.updated_at.clone(),
+            mirror_item_id: None,
+            updated_at: None,
+            mirror_updated_at: None,
+            done: None,
+        })
+    }
+
+    /// Streaming cost over a long thread: store apply plus the timeline update, per delta. It
+    /// should not grow with the thread.
+    /// `cargo test -p t3-desktop --bin t3-desktop streaming_cost -- --ignored --nocapture`
     #[test]
     #[ignore = "timing measurement, run by hand"]
     fn streaming_cost_on_a_long_thread() {
-        use std::time::Instant;
-        use t3_client::t3_protocol::thread::{TextDelta, TextDeltaTarget};
+        use std::time::{Duration, Instant};
 
-        let mut detail = long_thread(200);
-        let streaming_id = detail.rows.last().unwrap().item.base.id.clone();
-        let occurred_at = detail.rows.last().unwrap().item.base.updated_at.clone();
         let expanded = HashSet::new();
         let context = Context {
             expanded: &expanded,
         };
-        let mut rows = derive(&detail, &context);
-        let mut sigs = signatures(&rows, &detail);
-        println!("rows: {} items, {} timeline rows", detail.rows.len(), rows.len());
-
-        let chunk = "streamed words, ";
-        let (mut store_time, mut timeline_time) = (Default::default(), Default::default());
-        let mut offset = 0u64;
-        for n in 0..200u64 {
-            let delta = TextDelta {
-                sequence: detail.cursor + 1 + n,
-                target: TextDeltaTarget::TurnItem,
-                id: streaming_id.clone(),
-                offset,
-                chunk: chunk.into(),
-                occurred_at: occurred_at.clone(),
-                mirror_item_id: None,
-                updated_at: Some(format!("2026-12-12T13:{:02}:{:02}.000Z", n / 60, n % 60)),
-                mirror_updated_at: None,
-                done: None,
-            };
-            offset += chunk.len() as u64;
-            let started = Instant::now();
-            let _change = detail.apply(ThreadStreamItem::TextDelta(delta)).unwrap();
-            let applied = Instant::now();
-            let next = derive(&detail, &context);
-            let next_sigs = signatures(&next, &detail);
-            let splice = diff(&sigs, &next_sigs);
-            assert!(splice.is_some());
-            rows = next;
-            sigs = next_sigs;
-            store_time += applied - started;
-            timeline_time += applied.elapsed();
+        for runs in [200, 2000] {
+            let mut detail = long_thread(runs);
+            let mut timeline = Timeline::default();
+            timeline.update(&detail, &context, None);
+            let chunk = "streamed words, ";
+            let (mut store_time, mut timeline_time) = (Duration::ZERO, Duration::ZERO);
+            for n in 0..200u64 {
+                let delta = delta(&detail, n * chunk.len() as u64, chunk);
+                let started = Instant::now();
+                let change = detail.apply(delta).unwrap();
+                let applied = Instant::now();
+                let RowsChange::Splice { old, .. } = change.rows else {
+                    panic!("a delta splices its row")
+                };
+                let splice = timeline.update(&detail, &context, Some(old.start));
+                assert_eq!(
+                    splice.map(|(old, new_len)| (old.len(), new_len)),
+                    Some((1, 1))
+                );
+                store_time += applied - started;
+                timeline_time += applied.elapsed();
+            }
+            let per = |total: Duration| total.as_secs_f64() * 1e6 / 200.;
+            println!(
+                "{} items, {} timeline rows: per delta store {:.1} µs, timeline {:.1} µs",
+                detail.rows.len(),
+                timeline.rows.len(),
+                per(store_time),
+                per(timeline_time),
+            );
+            assert_eq!(timeline.rows, derive(&detail, &context));
         }
-        let per = |total: std::time::Duration| total.as_secs_f64() * 1e6 / 200.;
-        println!(
-            "per delta: store {:.1} µs, timeline {:.1} µs (rows {})",
-            per(store_time),
-            per(timeline_time),
-            rows.len()
+    }
+
+    #[test]
+    fn an_update_re_derives_only_the_live_run() {
+        let expanded = HashSet::new();
+        let context = Context {
+            expanded: &expanded,
+        };
+        let mut detail = long_thread(4);
+        let mut timeline = Timeline::default();
+        timeline.update(&detail, &context, None);
+        assert_eq!(timeline.rows, derive(&detail, &context));
+        let before = timeline.rows.clone();
+
+        // A streamed token redraws one row.
+        let change = detail.apply(delta(&detail, 0, "Hi")).unwrap();
+        let RowsChange::Splice { old, .. } = change.rows else {
+            panic!("a delta splices its row")
+        };
+        let (range, new_len) = timeline
+            .update(&detail, &context, Some(old.start))
+            .expect("the streamed row changed");
+        assert_eq!((range.len(), new_len), (1, 1));
+        assert_eq!(timeline.rows, before, "same rows, one redrawn");
+
+        // A new work item in the live run lands where a full derivation puts it.
+        let mut item = serde_json::to_value(&detail.rows[3].item).unwrap();
+        item["id"] = "turn-item:new-command".into();
+        item["ordinal"] = (detail.rows.last().unwrap().item.base.ordinal + 1).into();
+        let event: ThreadStreamItem = serde_json::from_value(serde_json::json!({
+            "kind": "event",
+            "sequence": detail.cursor + 1,
+            "event": {
+                "id": "event:new-command",
+                "threadId": detail.thread.id,
+                "occurredAt": "2026-12-12T13:00:00.000Z",
+                "type": "turn-item.updated",
+                "payload": item,
+            },
+        }))
+        .unwrap();
+        let change = detail.apply(event).unwrap();
+        let RowsChange::Splice { old, .. } = change.rows else {
+            panic!("a new item splices")
+        };
+        assert!(
+            timeline
+                .update(&detail, &context, Some(old.start))
+                .is_some()
         );
+        assert_eq!(timeline.rows, derive(&detail, &context));
     }
 
     #[test]
     fn diff_finds_the_changed_middle() {
-        let row = |n: usize| (Row::Entry(n), String::new());
-        let old = vec![row(0), row(1), row(2)];
+        let old = vec![0u64, 1, 2];
         let mut new = old.clone();
-        new[1].1 = "changed".into();
+        new[1] = 7;
         assert_eq!(diff(&old, &new), Some((1..2, 1)));
-        new.push(row(3));
+        new.push(3);
         assert_eq!(diff(&old, &new), Some((1..3, 3)));
         assert_eq!(diff(&old, &old), None);
     }

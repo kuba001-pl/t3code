@@ -436,7 +436,10 @@ impl ThreadDetail {
                 let Some(mirror) = delta.mirror_item_id.as_deref() else {
                     return Ok(ThreadChange::default());
                 };
-                let updated_at = delta.mirror_updated_at.as_ref().or(delta.updated_at.as_ref());
+                let updated_at = delta
+                    .mirror_updated_at
+                    .as_ref()
+                    .or(delta.updated_at.as_ref());
                 let expected = Expected::AssistantMessage(&delta.id);
                 (mirror, expected, updated_at, delta.done == Some(true))
             }
@@ -461,18 +464,19 @@ impl ThreadDetail {
             .rposition(|item| item.base.id == item_id)
             .ok_or(NeedsResync)?;
         edit.apply(&mut self.items[index])?;
-        let item_id = self.items[index].base.id.clone();
-        self.touch(&item_id);
+        let item = &self.items[index];
+        bump(&mut self.versions, &mut self.next_version, &item.base.id);
         // Visibility doesn't depend on text or status, so the row (if any) takes the same edit.
         let Some(row) = self
             .rows
             .iter()
-            .rposition(|row| row.source_item_id == item_id)
+            .rposition(|row| row.source_item_id == item.base.id)
         else {
             return Ok(ThreadChange::default());
         };
-        if edit.apply(&mut self.rows[row].item).is_err() {
-            self.rows[row].item = self.items[index].clone();
+        let row_item = &mut self.rows[row].item;
+        if !mirror_append(row_item, item, edit.chunk) {
+            *row_item = item.clone();
         }
         Ok(ThreadChange {
             rows: RowsChange::Splice {
@@ -624,7 +628,10 @@ impl ThreadDetail {
         self.newest_run(|status| {
             matches!(
                 status,
-                RunStatus::Preparing | RunStatus::Starting | RunStatus::Running | RunStatus::Waiting
+                RunStatus::Preparing
+                    | RunStatus::Starting
+                    | RunStatus::Running
+                    | RunStatus::Waiting
             )
         })
     }
@@ -653,13 +660,7 @@ impl ThreadDetail {
     }
 
     fn touch(&mut self, item_id: &str) {
-        self.next_version += 1;
-        match self.versions.get_mut(item_id) {
-            Some(version) => *version = self.next_version,
-            None => {
-                self.versions.insert(item_id.to_owned(), self.next_version);
-            }
-        }
+        bump(&mut self.versions, &mut self.next_version, item_id);
     }
 
     pub fn runtime_request(&self, id: &str) -> Option<&RuntimeRequest> {
@@ -693,6 +694,64 @@ impl ThreadDetail {
                     .map(|item| (request, item))
             })
     }
+}
+
+fn bump(versions: &mut HashMap<TurnItemId, u64>, next: &mut u64, item_id: &str) {
+    *next += 1;
+    match versions.get_mut(item_id) {
+        Some(version) => *version = *next,
+        None => {
+            versions.insert(item_id.to_owned(), *next);
+        }
+    }
+}
+
+fn streamed_text(body: &mut TurnItemBody) -> Option<(&mut String, &mut bool)> {
+    match body {
+        TurnItemBody::AssistantMessage {
+            text, streaming, ..
+        }
+        | TurnItemBody::Reasoning {
+            text, streaming, ..
+        }
+        | TurnItemBody::ProposedPlan {
+            markdown: text,
+            streaming,
+            ..
+        } => Some((text, streaming)),
+        _ => None,
+    }
+}
+
+/// Gives `row` (a copy of `item` before `chunk` was appended to it) the same append, without
+/// re-measuring the text; `false` when the copy had drifted.
+fn mirror_append(row: &mut TurnItem, item: &TurnItem, chunk: &str) -> bool {
+    let (text, streaming) = match &item.body {
+        TurnItemBody::AssistantMessage {
+            text, streaming, ..
+        }
+        | TurnItemBody::Reasoning {
+            text, streaming, ..
+        }
+        | TurnItemBody::ProposedPlan {
+            markdown: text,
+            streaming,
+            ..
+        } => (text, *streaming),
+        _ => return false,
+    };
+    let Some((row_text, row_streaming)) = streamed_text(&mut row.body) else {
+        return false;
+    };
+    if row_text.len() + chunk.len() != text.len() || !text.starts_with(row_text.as_str()) {
+        return false;
+    }
+    row_text.push_str(chunk);
+    *row_streaming = streaming;
+    row.base.status = item.base.status;
+    row.base.updated_at.clone_from(&item.base.updated_at);
+    row.base.completed_at.clone_from(&item.base.completed_at);
+    true
 }
 
 /// What a text delta may extend.
@@ -731,7 +790,12 @@ impl TextEdit<'_> {
                 }
                 (text, streaming)
             }
-            (TurnItemBody::Reasoning { text, streaming, .. }, Expected::Any) => (text, streaming),
+            (
+                TurnItemBody::Reasoning {
+                    text, streaming, ..
+                },
+                Expected::Any,
+            ) => (text, streaming),
             (
                 TurnItemBody::ProposedPlan {
                     markdown,
@@ -866,7 +930,10 @@ fn option_value(question: &UserInputQuestion, value: &str) -> Option<String> {
 /// `normalizeSelectedOptionValues`: offered options only, deduplicated, in selection order.
 fn selected_values(question: &UserInputQuestion, selected: &[String]) -> Vec<String> {
     let mut values: Vec<String> = Vec::new();
-    for value in selected.iter().filter_map(|value| option_value(question, value)) {
+    for value in selected
+        .iter()
+        .filter_map(|value| option_value(question, value))
+    {
         if !values.contains(&value) {
             values.push(value);
         }
@@ -981,7 +1048,8 @@ pub fn is_option_selected(
     let Some(draft) = draft else {
         return false;
     };
-    if question_flag(question, "allowCustomAnswer") != Some(false) && !draft.custom.trim().is_empty()
+    if question_flag(question, "allowCustomAnswer") != Some(false)
+        && !draft.custom.trim().is_empty()
     {
         return false;
     }
