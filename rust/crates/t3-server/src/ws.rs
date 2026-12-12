@@ -287,11 +287,39 @@ async fn run_request(
                     },
                 );
             }
-            // These streams stay open until the client interrupts them or the socket closes;
-            // live updates arrive with the command slices.
+            // These streams stay open until the client interrupts them or the socket closes.
             std::future::pending::<()>().await;
         }
-        Reply::Live(mut chunks) => {
+        Reply::Live(values, mut live) => {
+            if !values.is_empty() {
+                send(
+                    &tx,
+                    &ServerMessage::Chunk {
+                        request_id: id.clone(),
+                        values,
+                    },
+                );
+            }
+            while let Some(values) = live.recv().await {
+                send(
+                    &tx,
+                    &ServerMessage::Chunk {
+                        request_id: id.clone(),
+                        values,
+                    },
+                );
+            }
+            // The live source fell behind or stopped: fail the stream so the client resubscribes.
+            lock(&tasks).remove(&id);
+            send(
+                &tx,
+                &ServerMessage::Exit {
+                    request_id: id,
+                    exit: rpc::die("The live stream ended; resubscribe."),
+                },
+            );
+        }
+        Reply::Feed(mut chunks) => {
             while let Some(values) = chunks.recv().await {
                 send(
                     &tx,

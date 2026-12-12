@@ -97,7 +97,7 @@ pub async fn dispatch(
                     }
                 }
             });
-            Reply::Live(rx)
+            Reply::Feed(rx)
         }
         "device.list" => {
             if payload.get("inspectOnly") != Some(&json!(true)) {

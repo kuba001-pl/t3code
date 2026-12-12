@@ -1,0 +1,1035 @@
+//! Provider sessions: one ACP agent process per thread, the turns it runs, and the bridge from
+//! its session updates to committed domain events (`ProviderSessionManager`,
+//! `ProviderTurnStartService`, `RunExecutionService` in `apps/server/src/orchestration-v2`).
+//!
+//! Only the ACP family is served here (`acpRegistry` instances with a local command, which is
+//! how Replay (dev) and other local ACP agents are configured).
+
+pub mod acp;
+pub mod acp_adapter;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::{Map, Value, json};
+use tokio::sync::mpsc;
+
+use self::acp::{AcpClient, Inbound};
+use self::acp_adapter::{AcpTurn, PendingRequest, TurnContext};
+use crate::orchestration::commands::{self, canonical_provider_thread, checkpoint_capture_effect};
+use crate::orchestration::engine::Engine;
+use crate::orchestration::sink::{Effect, Event, read_payload};
+use crate::orchestration::{ids, or_null, parse_payload, str_field};
+use crate::server_config::read_settings;
+use crate::time::now_iso;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProviderError {
+    #[error("{0}")]
+    Failed(String),
+    #[error(transparent)]
+    Acp(#[from] acp::AcpError),
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+}
+
+fn failed(message: impl Into<String>) -> ProviderError {
+    ProviderError::Failed(message.into())
+}
+
+/// `AcpProviderCapabilitiesV2` as the generic ACP adapter reports them.
+fn acp_capabilities() -> Value {
+    json!({
+        "sessions": {"supportsMultipleProviderThreadsPerSession": false, "supportsModelSwitchInSession": true,
+            "supportsProviderSwitchingViaHandoff": true, "supportsRuntimeModeSwitchInSession": false,
+            "pendingRequestsSurviveRestart": false},
+        "threads": {"canCreateEmptyThread": true, "canReadThreadSnapshot": true, "canRollbackThread": true,
+            "canForkThread": false, "canForkFromTurn": false, "canForkFromSubagentThread": false,
+            "exposesNativeThreadId": true},
+        "turns": {"exposesNativeTurnId": false, "emitsTurnStarted": true, "emitsTurnCompleted": true,
+            "supportsInterrupt": true, "supportsNativeResume": false, "supportsActiveSteering": false,
+            "supportsSteeringByInterruptRestart": true, "supportsQueuedMessages": true,
+            "terminalStatusQuality": "strong"},
+        "streaming": {"streamsAssistantText": true, "streamsReasoning": true, "streamsToolOutput": true,
+            "streamsPlanText": false, "emitsMessageCompleted": true},
+        "tools": {"exposesToolItemIds": true, "emitsToolStarted": true, "emitsToolCompleted": true,
+            "emitsToolOutput": true, "supportsMcpTools": true, "supportsDynamicToolCallbacks": false},
+        "approvals": {"supportsCommandApproval": true, "supportsFileReadApproval": true,
+            "supportsFileChangeApproval": true, "supportsApplyPatchApproval": false,
+            "approvalsHaveNativeRequestIds": false, "approvalCallbacksAreLiveOnly": true,
+            "approvalsCanOriginateFromSubagents": false},
+        "planning": {"emitsPlanUpdated": true, "emitsTodoList": true, "emitsProposedPlan": false,
+            "supportsStructuredQuestions": true, "planDeltasHaveItemIds": false},
+        "subagents": {"supportsSubagents": false, "exposesSubagentThreadIds": false,
+            "emitsSubagentLifecycle": false, "canWaitForSubagents": false, "canCloseSubagents": false,
+            "canForkSubagentThread": false},
+        "context": {"acceptsSystemContext": false, "acceptsDeveloperContext": false,
+            "acceptsSyntheticUserContext": true, "canGenerateSummaries": true,
+            "canConsumeHandoffSummaries": true, "supportsDeltaHandoff": true,
+            "supportsFullThreadHandoff": true, "maxRecommendedHandoffChars": null},
+        "checkpointing": {"appCanCheckpointFilesystem": true, "supportsNestedCheckpointScopes": true,
+            "providerCanRollbackConversation": false, "providerRollbackReturnsSnapshot": true,
+            "providerCanReadConversationSnapshot": true},
+        "identity": {"nativeThreadIds": "strong", "nativeTurnIds": "weak", "nativeItemIds": "weak",
+            "nativeRequestIds": "weak"},
+        "runtimePolicy": {"enforcement": "client-boundary"},
+    })
+}
+
+struct Session {
+    client: Arc<AcpClient>,
+    native_id: String,
+    thread_id: String,
+    model: tokio::sync::Mutex<String>,
+    active: Mutex<Option<Arc<ActiveTurn>>>,
+    /// The `provider-session` record as last committed.
+    payload: Mutex<Value>,
+    /// Bumped by every turn start, so an idle stop knows the session stayed idle.
+    turns: AtomicU64,
+}
+
+/// `ProviderSessionManager` stops a resumable session after this long without a turn.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+struct ActiveTurn {
+    provider_turn_id: String,
+    inbound: mpsc::UnboundedSender<Inbound>,
+    interrupt: mpsc::UnboundedSender<()>,
+    pending: Mutex<HashMap<String, PendingRequest>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub struct Providers {
+    engine: Arc<Engine>,
+    sessions: tokio::sync::Mutex<HashMap<String, Arc<Session>>>,
+}
+
+/// Everything a run start reads, in one snapshot.
+struct RunStartContext {
+    thread_id: String,
+    run: Value,
+    attempt: Value,
+    root: Value,
+    provider_thread: Value,
+    session_payload: Option<Value>,
+    cwd: String,
+    text: String,
+    runtime_mode: String,
+    interaction_mode: String,
+    provider_turn_ordinal: i64,
+}
+
+fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartContext, ProviderError> {
+    let need = |table: &str, column: &str, id: &str| -> Result<Value, ProviderError> {
+        read_payload(connection, table, column, id)?
+            .ok_or_else(|| failed(format!("{table} {id} was not found")))
+    };
+    let run = need("orchestration_v2_projection_runs", "run_id", run_id)?;
+    let thread_id = str_field(&run, "threadId").unwrap_or_default().to_owned();
+    let thread = need(
+        "orchestration_v2_projection_threads",
+        "thread_id",
+        &thread_id,
+    )?;
+    let attempt = need(
+        "orchestration_v2_projection_run_attempts",
+        "attempt_id",
+        str_field(&run, "activeAttemptId").unwrap_or_default(),
+    )?;
+    let root = need(
+        "orchestration_v2_projection_nodes",
+        "node_id",
+        str_field(&run, "rootNodeId").unwrap_or_default(),
+    )?;
+    let provider_thread_id = str_field(&run, "providerThreadId").unwrap_or_default();
+    let provider_thread = need(
+        "orchestration_v2_projection_provider_threads",
+        "provider_thread_id",
+        provider_thread_id,
+    )?;
+    let session_payload = match str_field(&provider_thread, "providerSessionId") {
+        Some(id) => read_payload(
+            connection,
+            "orchestration_v2_projection_provider_sessions",
+            "provider_session_id",
+            id,
+        )?,
+        None => None,
+    };
+    let root_dir = commands::project_root(
+        connection,
+        str_field(&thread, "projectId").unwrap_or_default(),
+    )
+    .map_err(|refusal| failed(refusal.0))?;
+    let cwd = str_field(&thread, "worktreePath").map_or(root_dir, str::to_owned);
+    let text: String = connection
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id = ?1",
+            [str_field(&run, "userMessageId").unwrap_or_default()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|payload| parse_payload(&payload).ok())
+        .and_then(|message| str_field(&message, "text").map(str::to_owned))
+        .unwrap_or_default();
+    let provider_turn_ordinal: i64 = connection.query_row(
+        "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM orchestration_v2_projection_provider_turns
+         WHERE provider_thread_id = ?1",
+        [provider_thread_id],
+        |row| row.get(0),
+    )?;
+    Ok(RunStartContext {
+        thread_id,
+        runtime_mode: str_field(&thread, "runtimeMode")
+            .unwrap_or_default()
+            .to_owned(),
+        interaction_mode: str_field(&thread, "interactionMode")
+            .unwrap_or_default()
+            .to_owned(),
+        run,
+        attempt,
+        root,
+        provider_thread,
+        session_payload,
+        cwd,
+        text,
+        provider_turn_ordinal,
+    })
+}
+
+/// What finalization restores: the snapshots the run started from.
+struct TurnStart {
+    ctx: TurnContext,
+    run: Value,
+    attempt: Value,
+    root: Value,
+    provider_thread: Value,
+    turn_thread: Value,
+    provider_turn: Value,
+}
+
+impl Providers {
+    pub fn new(engine: Arc<Engine>) -> Self {
+        Self {
+            engine,
+            sessions: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn launch_command(&self, instance_id: &str) -> Result<(String, Vec<String>), ProviderError> {
+        let settings = read_settings(&self.engine.config.settings_path());
+        let config = settings
+            .get("providerInstances")
+            .and_then(|instances| instances.get(instance_id))
+            .and_then(|instance| instance.get("config"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let command = str_field(&config, "commandPath").ok_or_else(|| {
+            failed(format!(
+                "Provider instance {instance_id} has no local ACP command; this server runs \
+                 ACP agents configured with source \"local\"."
+            ))
+        })?;
+        let args = config["commandArgs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|arg| arg.as_str().map(str::to_owned))
+            .collect();
+        Ok((command.to_owned(), args))
+    }
+
+    /// The `provider-turn.start` effect: open or reuse the thread's agent session, mark the run
+    /// running, and start the turn. Returns once the prompt is sent; the turn continues alone.
+    pub async fn start_turn(self: &Arc<Self>, run_id: &str) -> Result<(), ProviderError> {
+        let run_id_owned = run_id.to_owned();
+        let start = self
+            .engine
+            .read(move |connection| Ok(load_run_start(connection, &run_id_owned)))
+            .await??;
+        let instance_id = str_field(&start.run, "providerInstanceId")
+            .unwrap_or_default()
+            .to_owned();
+        let driver = str_field(&start.provider_thread, "driver")
+            .unwrap_or("acpRegistry")
+            .to_owned();
+        let provider_session_id = str_field(&start.provider_thread, "providerSessionId")
+            .map(str::to_owned)
+            .unwrap_or_else(|| ids::provider_session(&instance_id, &start.thread_id));
+        let model = str_field(&start.run["modelSelection"], "model")
+            .unwrap_or_default()
+            .to_owned();
+        let mut events = Vec::new();
+        let now = now_iso();
+        let existing = self
+            .sessions
+            .lock()
+            .await
+            .get(&provider_session_id)
+            .cloned();
+        let session = match existing {
+            Some(session) => {
+                if let Some(payload) = &start.session_payload {
+                    events.push(
+                        Event::new(
+                            &start.thread_id,
+                            "provider-session.updated",
+                            &now,
+                            payload.clone(),
+                        )
+                        .driver(Some(&driver))
+                        .instance(Some(&instance_id)),
+                    );
+                }
+                session
+            }
+            None => {
+                let (session, payload) = self
+                    .open_session(&start, &instance_id, &driver, &provider_session_id, &model)
+                    .await?;
+                for kind in ["provider-session.attached", "provider-session.updated"] {
+                    events.push(
+                        Event::new(&start.thread_id, kind, &now_iso(), payload.clone())
+                            .driver(Some(&driver))
+                            .instance(Some(&instance_id)),
+                    );
+                }
+                session
+            }
+        };
+        {
+            let mut current = session.model.lock().await;
+            if *current != model {
+                session
+                    .client
+                    .request(
+                        "session/set_model",
+                        json!({"sessionId": session.native_id, "modelId": model}),
+                    )
+                    .await?;
+                *current = model.clone();
+            }
+        }
+        let now = now_iso();
+        let mut provider_thread = start.provider_thread.clone();
+        provider_thread["providerSessionId"] = json!(provider_session_id);
+        provider_thread["nativeThreadRef"] =
+            json!({"driver": driver, "nativeId": session.native_id, "strength": "strong"});
+        provider_thread["status"] = json!("active");
+        if provider_thread.get("contextUsage").is_none() {
+            provider_thread["contextUsage"] = Value::Null;
+        }
+        if provider_thread.get("nativeMetadata").is_none() {
+            provider_thread["nativeMetadata"] = json!({"itemIdentityVersion": 2});
+        }
+        provider_thread["updatedAt"] = json!(now);
+        let provider_thread = canonical_provider_thread(provider_thread);
+        let mut run = start.run.clone();
+        run["status"] = json!("running");
+        run["startedAt"] = json!(now);
+        let mut attempt = start.attempt.clone();
+        attempt["nativeThreadId"] = json!(session.native_id);
+        attempt["status"] = json!("running");
+        attempt["startedAt"] = json!(now);
+        attempt["startedModes"] =
+            json!({"runtimeMode": start.runtime_mode, "interactionMode": start.interaction_mode});
+        let attempt = commands::reorder(
+            attempt,
+            &[
+                "id",
+                "nativeThreadId",
+                "runId",
+                "attemptOrdinal",
+                "rootNodeId",
+                "providerInstanceId",
+                "providerThreadId",
+                "providerTurnId",
+                "reason",
+                "status",
+                "startedAt",
+                "completedAt",
+                "startedModes",
+            ],
+        );
+        let mut root = start.root.clone();
+        root["status"] = json!("running");
+        root["startedAt"] = json!(now);
+        let root_node_id = str_field(&root, "id").unwrap_or_default().to_owned();
+        let provider_thread_id = str_field(&provider_thread, "id")
+            .unwrap_or_default()
+            .to_owned();
+        let tag = |event: Event| {
+            event
+                .run(Some(run_id))
+                .node(Some(&root_node_id))
+                .instance(Some(&instance_id))
+        };
+        events.push(
+            Event::new(
+                &start.thread_id,
+                "provider-thread.updated",
+                &now,
+                provider_thread.clone(),
+            )
+            .driver(Some(&driver))
+            .instance(Some(&instance_id)),
+        );
+        events.push(tag(Event::new(
+            &start.thread_id,
+            "run.updated",
+            &now,
+            run.clone(),
+        )));
+        events.push(tag(Event::new(
+            &start.thread_id,
+            "run-attempt.updated",
+            &now,
+            attempt.clone(),
+        )));
+        events.push(tag(Event::new(
+            &start.thread_id,
+            "node.updated",
+            &now,
+            root.clone(),
+        )));
+
+        let native_turn_id = format!("{}:turn:{}", session.native_id, start.provider_turn_ordinal);
+        let provider_turn_id =
+            ids::provider_turn(&driver, &ids::native_key(&instance_id, &native_turn_id));
+        let turn_started = now_iso();
+        let provider_turn = json!({
+            "id": provider_turn_id,
+            "providerThreadId": provider_thread_id,
+            "nodeId": root_node_id,
+            "runAttemptId": attempt["id"],
+            "nativeTurnRef": {"driver": driver, "nativeId": native_turn_id, "strength": "weak"},
+            "ordinal": start.provider_turn_ordinal,
+            "status": "running",
+            "startedAt": turn_started,
+            "completedAt": null,
+        });
+        let mut turn_thread = provider_thread.clone();
+        turn_thread["pendingBackgroundTasks"] = json!([]);
+        turn_thread["goal"] = Value::Null;
+        turn_thread["updatedAt"] = json!(turn_started);
+        let turn_thread = canonical_provider_thread(turn_thread);
+        let adapter_tag = |event: Event| tag(event).driver(Some(&driver));
+        events.push(adapter_tag(Event::new(
+            &start.thread_id,
+            "provider-turn.updated",
+            &turn_started,
+            provider_turn.clone(),
+        )));
+        events.push(adapter_tag(Event::new(
+            &start.thread_id,
+            "provider-thread.updated",
+            &turn_started,
+            turn_thread.clone(),
+        )));
+        self.engine
+            .write(events, Vec::new())
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+
+        let ctx = TurnContext {
+            thread_id: start.thread_id.clone(),
+            run_id: run_id.to_owned(),
+            root_node_id,
+            provider_thread_id,
+            provider_turn_id: provider_turn_id.clone(),
+            provider_session_id,
+            instance_id,
+            driver,
+            native_turn_id,
+            native_thread_id: session.native_id.clone(),
+            runtime_mode: start.runtime_mode.clone(),
+        };
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        let (interrupt_tx, interrupt_rx) = mpsc::unbounded_channel();
+        let active = Arc::new(ActiveTurn {
+            provider_turn_id,
+            inbound: inbound_tx,
+            interrupt: interrupt_tx,
+            pending: Mutex::new(HashMap::new()),
+        });
+        *lock(&session.active) = Some(active.clone());
+        let turn = TurnStart {
+            ctx,
+            run,
+            attempt,
+            root,
+            provider_thread,
+            turn_thread,
+            provider_turn,
+        };
+        session.turns.fetch_add(1, Ordering::Relaxed);
+        let text = start.text.clone();
+        tokio::spawn(run_turn(
+            self.clone(),
+            session,
+            active,
+            inbound_rx,
+            interrupt_rx,
+            turn,
+            text,
+        ));
+        Ok(())
+    }
+
+    async fn open_session(
+        self: &Arc<Self>,
+        start: &RunStartContext,
+        instance_id: &str,
+        driver: &str,
+        provider_session_id: &str,
+        model: &str,
+    ) -> Result<(Arc<Session>, Value), ProviderError> {
+        let (command, args) = self.launch_command(instance_id)?;
+        let cwd = PathBuf::from(&start.cwd);
+        let (client, mut inbound) = AcpClient::spawn(&command, &args, &cwd)?;
+        client
+            .request(
+                "initialize",
+                json!({"protocolVersion": 1, "clientCapabilities": {
+                    "fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false}}),
+            )
+            .await?;
+        // A provider thread that already has a native session resumes it.
+        let resume = start.provider_thread["nativeThreadRef"]["nativeId"]
+            .as_str()
+            .map(str::to_owned);
+        let (native_id, current_model) = match resume {
+            Some(native_id) => {
+                let result = client
+                    .request(
+                        "session/load",
+                        json!({"sessionId": native_id, "cwd": start.cwd, "mcpServers": []}),
+                    )
+                    .await?;
+                (
+                    native_id,
+                    result["models"]["currentModelId"]
+                        .as_str()
+                        .map(str::to_owned),
+                )
+            }
+            None => {
+                let result = client
+                    .request("session/new", json!({"cwd": start.cwd, "mcpServers": []}))
+                    .await?;
+                let native_id = str_field(&result, "sessionId")
+                    .ok_or_else(|| failed("session/new returned no sessionId"))?
+                    .to_owned();
+                (
+                    native_id,
+                    result["models"]["currentModelId"]
+                        .as_str()
+                        .map(str::to_owned),
+                )
+            }
+        };
+        let now = now_iso();
+        let payload = json!({
+            "id": provider_session_id,
+            "driver": driver,
+            "providerInstanceId": instance_id,
+            "status": "ready",
+            "cwd": start.cwd,
+            "model": model,
+            "capabilities": acp_capabilities(),
+            "createdAt": now,
+            "updatedAt": now,
+            "lastError": null,
+        });
+        let session = Arc::new(Session {
+            client,
+            native_id,
+            thread_id: start.thread_id.clone(),
+            model: tokio::sync::Mutex::new(current_model.unwrap_or_default()),
+            active: Mutex::new(None),
+            payload: Mutex::new(payload.clone()),
+            turns: AtomicU64::new(0),
+        });
+        // Route the agent's own traffic to whichever turn is running.
+        let routed = Arc::downgrade(&session);
+        let providers = Arc::downgrade(self);
+        let routed_session_id = provider_session_id.to_owned();
+        tokio::spawn(async move {
+            while let Some(message) = inbound.recv().await {
+                let Some(session) = routed.upgrade() else {
+                    break;
+                };
+                let active = lock(&session.active).clone();
+                match (active, message) {
+                    (Some(active), message) => {
+                        let _ = active.inbound.send(message);
+                    }
+                    (None, Inbound::Request { id, .. }) => {
+                        let _ = session
+                            .client
+                            .respond(id, json!({"outcome": {"outcome": "cancelled"}}))
+                            .await;
+                    }
+                    (None, _) => {}
+                }
+            }
+            // The agent exited: forget the session so the next turn starts a new one.
+            if let Some(providers) = providers.upgrade() {
+                providers.sessions.lock().await.remove(&routed_session_id);
+            }
+        });
+        self.sessions
+            .lock()
+            .await
+            .insert(provider_session_id.to_owned(), session.clone());
+        Ok((session, payload))
+    }
+
+    /// The `runtime-request.respond` effect: deliver the answer the user recorded.
+    pub async fn respond(
+        &self,
+        provider_session_id: &str,
+        request_id: &str,
+        decision: Option<&str>,
+        answers: Option<&Map<String, Value>>,
+    ) -> Result<(), ProviderError> {
+        let session = self
+            .sessions
+            .lock()
+            .await
+            .get(provider_session_id)
+            .cloned()
+            .ok_or_else(|| {
+                failed(format!(
+                    "Provider session {provider_session_id} is not live."
+                ))
+            })?;
+        let active = lock(&session.active)
+            .clone()
+            .ok_or_else(|| failed("No turn is waiting for this answer."))?;
+        let pending = lock(&active.pending)
+            .remove(request_id)
+            .ok_or_else(|| failed(format!("Runtime request {request_id} is not pending.")))?;
+        let result = acp_adapter::answer_result(&pending, decision, answers);
+        session
+            .client
+            .respond(pending.transport_id.clone(), result)
+            .await?;
+        Ok(())
+    }
+
+    /// The `provider-turn.interrupt` effect.
+    pub async fn interrupt(
+        &self,
+        provider_session_id: &str,
+        provider_turn_id: &str,
+    ) -> Result<(), ProviderError> {
+        let session = self.sessions.lock().await.get(provider_session_id).cloned();
+        if let Some(active) = session.and_then(|session| lock(&session.active).clone())
+            && active.provider_turn_id == provider_turn_id
+        {
+            let _ = active.interrupt.send(());
+        }
+        Ok(())
+    }
+
+    /// Stops a session that ran no turn since `generation` (`idle_timeout`).
+    async fn stop_idle(&self, session: &Arc<Session>, generation: u64) {
+        if session.turns.load(Ordering::Relaxed) != generation || lock(&session.active).is_some() {
+            return;
+        }
+        let mut payload = lock(&session.payload).clone();
+        let Some(id) = str_field(&payload, "id").map(str::to_owned) else {
+            return;
+        };
+        let mut sessions = self.sessions.lock().await;
+        if !sessions
+            .get(&id)
+            .is_some_and(|live| Arc::ptr_eq(live, session))
+        {
+            return;
+        }
+        sessions.remove(&id);
+        drop(sessions);
+        session.client.kill().await;
+        let now = now_iso();
+        payload["status"] = json!("stopped");
+        payload["updatedAt"] = json!(now);
+        let driver = str_field(&payload, "driver").map(str::to_owned);
+        let instance = str_field(&payload, "providerInstanceId").map(str::to_owned);
+        let event = Event::new(
+            &session.thread_id,
+            "provider-session.updated",
+            &now,
+            payload,
+        )
+        .driver(driver.as_deref())
+        .instance(instance.as_deref());
+        if let Err(error) = self.engine.write(vec![event], Vec::new()).await {
+            eprintln!("provider: failed to record the idle stop: {error}");
+        }
+    }
+
+    /// Stops every agent process (server shutdown).
+    pub async fn shutdown(&self) {
+        for (_, session) in self.sessions.lock().await.drain() {
+            session.client.kill().await;
+        }
+    }
+}
+
+/// `ProviderCommitBatch.coalesce`: an earlier snapshot is dropped when a later one of the same
+/// entity follows with no first appearance of another entity in between.
+fn coalesce(events: Vec<Event>) -> Vec<Event> {
+    let keys: Vec<String> = events
+        .iter()
+        .enumerate()
+        .map(|(index, event)| match event.kind {
+            "node.updated" | "message.updated" | "turn-item.updated" | "plan.updated" => {
+                event.entity_key().unwrap_or_else(|| format!("#{index}"))
+            }
+            _ => format!("#{index}"),
+        })
+        .collect();
+    let mut first_seen: HashMap<&str, usize> = HashMap::new();
+    for (index, key) in keys.iter().enumerate() {
+        first_seen.entry(key.as_str()).or_insert(index);
+    }
+    let mut survivor: Vec<usize> = (0..events.len()).collect();
+    let mut next_of_key: HashMap<&str, usize> = HashMap::new();
+    for index in (0..events.len()).rev() {
+        let key = keys[index].as_str();
+        let next = next_of_key.insert(key, index);
+        let Some(next) = next else { continue };
+        let replaced = (index + 1..next).all(|between| first_seen[keys[between].as_str()] <= index);
+        if replaced {
+            survivor[index] = survivor[next];
+        }
+    }
+    events
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| survivor[*index] == *index)
+        .map(|(_, event)| event)
+        .collect()
+}
+
+/// Commits a turn's events in order, coalescing what queued while the previous write ran.
+async fn write_loop(
+    engine: Arc<Engine>,
+    mut rx: mpsc::UnboundedReceiver<(Vec<Event>, Vec<Effect>)>,
+) {
+    while let Some((mut events, mut effects)) = rx.recv().await {
+        while let Ok((more_events, more_effects)) = rx.try_recv() {
+            events.extend(more_events);
+            effects.extend(more_effects);
+        }
+        if let Err(error) = engine.write(coalesce(events), effects).await {
+            eprintln!("provider: failed to commit turn events: {error}");
+        }
+    }
+}
+
+async fn run_turn(
+    providers: Arc<Providers>,
+    session: Arc<Session>,
+    active: Arc<ActiveTurn>,
+    mut inbound: mpsc::UnboundedReceiver<Inbound>,
+    mut interrupts: mpsc::UnboundedReceiver<()>,
+    start: TurnStart,
+    text: String,
+) {
+    let engine = providers.engine.clone();
+    let (writer, writer_rx) = mpsc::unbounded_channel();
+    let write_task = tokio::spawn(write_loop(engine.clone(), writer_rx));
+    let emit = |events: Vec<Event>| {
+        if !events.is_empty() {
+            let _ = writer.send((events, Vec::new()));
+        }
+    };
+    let mut turn = AcpTurn::new(start.ctx.clone());
+    let client = session.client.clone();
+    let native_id = session.native_id.clone();
+    let prompt_params = json!({"sessionId": native_id, "prompt": [{"type": "text", "text": text}]});
+    // Its answer arrives on `inbound` after every update the agent sent before it.
+    let prompt = client
+        .request_in_order("session/prompt", prompt_params)
+        .await;
+    let mut flush_at: Option<tokio::time::Instant> = None;
+    let outcome = loop {
+        let prompt_id = match &prompt {
+            Ok(id) => *id,
+            Err(_) => break Err(acp::AcpError::Closed),
+        };
+        let flush = async {
+            match flush_at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            message = inbound.recv() => match message {
+                Some(Inbound::Response { id, result }) if id == prompt_id => break result,
+                Some(Inbound::Exited) | None => break Err(acp::AcpError::Closed),
+                Some(message) => {
+                    handle_inbound(&mut turn, &active, &client, &native_id, message, &emit).await;
+                }
+            },
+            Some(()) = interrupts.recv() => {
+                turn.interrupted = true;
+                let _ = client.notify("session/cancel", json!({"sessionId": native_id})).await;
+                let pending: Vec<PendingRequest> = lock(&active.pending).drain().map(|(_, p)| p).collect();
+                for request in pending {
+                    let _ = client
+                        .respond(request.transport_id.clone(), acp_adapter::cancelled_result(&request))
+                        .await;
+                    emit(turn.cancel_events(&request));
+                }
+            }
+            () = flush => {
+                flush_at = None;
+                emit(turn.flush_text());
+            }
+        }
+        if flush_at.is_none() && turn.has_dirty_text() {
+            flush_at = Some(
+                tokio::time::Instant::now()
+                    + Duration::from_millis(acp_adapter::TEXT_FLUSH_INTERVAL_MS),
+            );
+        }
+    };
+    *lock(&session.active) = None;
+    let status = match &outcome {
+        Ok(result) => match result["stopReason"].as_str() {
+            Some("end_turn") | None => "completed",
+            Some("cancelled") if turn.interrupted => "interrupted",
+            Some("cancelled") => "cancelled",
+            Some(_) => "failed",
+        },
+        Err(_) => "failed",
+    };
+    let mut events = turn.close_all_text();
+    if status == "interrupted" {
+        events.extend(turn.interrupt_open_tools());
+    }
+    events.extend(finalize(&engine, &start, status).await);
+    let effects = start.root["checkpointScopeId"]
+        .as_str()
+        .map(|scope| checkpoint_capture_effect(&start.ctx.thread_id, &start.ctx.run_id, scope))
+        .into_iter()
+        .collect();
+    let _ = writer.send((events, effects));
+    drop(writer);
+    let _ = write_task.await;
+    let generation = session.turns.load(Ordering::Relaxed);
+    tokio::spawn(async move {
+        tokio::time::sleep(IDLE_TIMEOUT).await;
+        providers.stop_idle(&session, generation).await;
+    });
+}
+
+async fn handle_inbound(
+    turn: &mut AcpTurn,
+    active: &ActiveTurn,
+    client: &AcpClient,
+    native_id: &str,
+    message: Inbound,
+    emit: &impl Fn(Vec<Event>),
+) {
+    match message {
+        Inbound::Notification { method, params } => {
+            if method == "session/update" && params["sessionId"].as_str() == Some(native_id) {
+                emit(turn.on_update(&params["update"]));
+            }
+        }
+        Inbound::Request { id, method, params } => match method.as_str() {
+            "session/request_permission" => match turn.begin_approval(id.clone(), &params) {
+                Ok((pending, events)) => {
+                    let request_id = str_field(&pending.request, "id")
+                        .unwrap_or_default()
+                        .to_owned();
+                    lock(&active.pending).insert(request_id, pending);
+                    emit(events);
+                }
+                Err(option) => {
+                    let result = match option {
+                        Some(option_id) => {
+                            json!({"outcome": {"outcome": "selected", "optionId": option_id}})
+                        }
+                        None => json!({"outcome": {"outcome": "cancelled"}}),
+                    };
+                    let _ = client.respond(id, result).await;
+                }
+            },
+            "elicitation/create" => match turn.begin_question(id.clone(), &params) {
+                Some((pending, events)) => {
+                    let request_id = str_field(&pending.request, "id")
+                        .unwrap_or_default()
+                        .to_owned();
+                    lock(&active.pending).insert(request_id, pending);
+                    emit(events);
+                }
+                None => {
+                    let _ = client.respond(id, json!({"action": "decline"})).await;
+                }
+            },
+            _ => {
+                let _ = client
+                    .respond(id, json!({"error": "unsupported by this client"}))
+                    .await;
+            }
+        },
+        Inbound::Response { .. } | Inbound::Exited => {}
+    }
+}
+
+/// The adapter's terminal provider-turn update and `RunExecutionService.finalizeRun`.
+async fn finalize(engine: &Engine, start: &TurnStart, status: &str) -> Vec<Event> {
+    let ctx = &start.ctx;
+    let tag = |event: Event| {
+        event
+            .run(Some(&ctx.run_id))
+            .node(Some(&ctx.root_node_id))
+            .instance(Some(&ctx.instance_id))
+    };
+    let completed_at = now_iso();
+    let mut provider_turn = start.provider_turn.clone();
+    provider_turn["status"] = json!(status);
+    provider_turn["completedAt"] = json!(completed_at);
+    provider_turn["turnTokenUsage"] =
+        json!({"usageScope": "main_agent", "hasSubagents": false, "usageStatus": "unavailable"});
+    let mut turn_thread = start.turn_thread.clone();
+    turn_thread["updatedAt"] = json!(completed_at);
+    let mut events = vec![
+        tag(Event::new(
+            &ctx.thread_id,
+            "provider-turn.updated",
+            &completed_at,
+            provider_turn,
+        ))
+        .driver(Some(&ctx.driver)),
+        tag(Event::new(
+            &ctx.thread_id,
+            "provider-thread.updated",
+            &completed_at,
+            turn_thread,
+        ))
+        .driver(Some(&ctx.driver)),
+    ];
+    let run_status = status;
+    let settled_at = now_iso();
+    let settle = |mut value: Value| {
+        value["status"] = json!(run_status);
+        value["completedAt"] = json!(settled_at);
+        value
+    };
+    events.push(tag(Event::new(
+        &ctx.thread_id,
+        "run-attempt.updated",
+        &settled_at,
+        settle(start.attempt.clone()),
+    )));
+    if run_status == "interrupted" {
+        let run_id = ctx.run_id.clone();
+        let thread_id = ctx.thread_id.clone();
+        let reason = engine
+            .read(move |connection| {
+                read_payload(
+                    connection,
+                    "orchestration_v2_projection_turn_items",
+                    "turn_item_id",
+                    &ids::run_signal_item(&run_id, "interrupt-request"),
+                )
+                .map(|item| item.and_then(|item| str_field(&item, "message").map(str::to_owned)))
+                .map(|reason| (reason, thread_id))
+            })
+            .await
+            .ok()
+            .and_then(|(reason, _)| reason);
+        events.push(tag(Event::new(
+            &ctx.thread_id,
+            "turn-item.updated",
+            &settled_at,
+            json!({
+                "id": ids::run_signal_item(&ctx.run_id, "interrupt-result"),
+                "threadId": ctx.thread_id,
+                "runId": ctx.run_id,
+                "nodeId": ctx.root_node_id,
+                "providerThreadId": ctx.provider_thread_id,
+                "providerTurnId": null,
+                "nativeItemRef": null,
+                "parentItemId": ids::run_signal_item(&ctx.run_id, "interrupt-request"),
+                "ordinal": 0,
+                "status": "interrupted",
+                "title": "Interrupted",
+                "startedAt": settled_at,
+                "completedAt": settled_at,
+                "updatedAt": settled_at,
+                "type": "run_interrupt_result",
+                "message": reason.unwrap_or_else(|| commands::RUN_STOPPED_BY_USER.to_owned()),
+            }),
+        )));
+    }
+    let mut run = settle(start.run.clone());
+    if let Value::Object(run) = &mut run {
+        run.remove("delegatedCompletion");
+    }
+    events.push(tag(Event::new(
+        &ctx.thread_id,
+        "run.updated",
+        &settled_at,
+        run,
+    )));
+    let mut root = settle(start.root.clone());
+    root["checkpointScopeId"] = or_null(&start.root, "checkpointScopeId");
+    events.push(tag(Event::new(
+        &ctx.thread_id,
+        "node.updated",
+        &settled_at,
+        root,
+    )));
+    let mut idle = start.provider_thread.clone();
+    idle["status"] = json!("idle");
+    idle["updatedAt"] = json!(settled_at);
+    events.push(
+        Event::new(&ctx.thread_id, "provider-thread.updated", &settled_at, idle)
+            .instance(Some(&ctx.instance_id)),
+    );
+    events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(id: &str) -> Event {
+        Event::new(
+            "t",
+            "node.updated",
+            "2026-01-01T00:00:00.000Z",
+            json!({"id": id}),
+        )
+    }
+
+    #[test]
+    fn coalesce_keeps_first_appearances_in_order() {
+        // a1 b1 a2: b first appears between a1 and a2, so a1 survives.
+        let kept = coalesce(vec![node("a"), node("b"), node("a")]);
+        assert_eq!(kept.len(), 3);
+        // a1 a2 b1: a1 is superseded by a2.
+        let kept = coalesce(vec![node("a"), node("a"), node("b")]);
+        assert_eq!(kept.len(), 2);
+        // a1 b1 a2 b2: b1 then a2 — a1 kept (b first appears after it), b1 replaced by b2.
+        let kept = coalesce(vec![node("a"), node("b"), node("a"), node("b")]);
+        assert_eq!(kept.len(), 3);
+    }
+}

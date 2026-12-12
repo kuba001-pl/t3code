@@ -7089,6 +7089,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "similar",
  "t3-client",
  "t3-devices",
  "t3-protocol",

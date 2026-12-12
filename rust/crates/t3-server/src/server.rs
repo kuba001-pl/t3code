@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::auth::{self, Auth};
 use crate::config::{DEFAULT_PORT, ServerConfig, is_loopback_host};
+use crate::orchestration::runtime::Orchestrator;
 use crate::ownership::{Ownership, OwnershipError};
 use crate::persistence::Db;
 use crate::secrets::SecretStore;
@@ -98,6 +99,8 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     let listener = bind(&config).await?;
     let port = listener.local_addr().map_err(io("local address"))?.port();
     let auth = Auth::new(&config, port, &environment_id, signing_key);
+    let orchestrator = Orchestrator::new(db.clone(), config.clone());
+    orchestrator.start().await?;
     let state = Arc::new(AppState {
         config: config.clone(),
         port,
@@ -106,6 +109,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         environment_id,
         descriptor,
         devices: crate::device::DeviceService::new(config.state_dir.clone()),
+        orchestrator: orchestrator.clone(),
     });
 
     let ttl = if config.is_dev() {
@@ -150,6 +154,10 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     let app = http::router(state).into_make_service_with_connect_info::<SocketAddr>();
     let stop = Arc::new(tokio::sync::Notify::new());
     let stopped = stop.clone();
+    // Live stream frames are small; Nagle would hold each one for the peer's delayed ACK.
+    let listener = axum::serve::ListenerExt::tap_io(listener, |stream| {
+        let _ = stream.set_nodelay(true);
+    });
     let mut server = tokio::spawn(async move {
         axum::serve(listener, app)
             .with_graceful_shutdown(async move { stopped.notified().await })
@@ -165,6 +173,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server).await;
         }
     }
+    orchestrator.shutdown().await;
     drop(ownership);
     Ok(())
 }

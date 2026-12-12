@@ -7,8 +7,9 @@ use t3_protocol::rpc::{CauseReason, Exit};
 
 use crate::SharedState;
 use crate::auth::{Session, legacy_parent};
-use crate::orchestration::shell;
+use crate::orchestration::engine::CommitError;
 use crate::orchestration::thread::{ThreadReadError, read_thread_snapshot};
+use crate::orchestration::{live, shell};
 use crate::server_config;
 
 pub enum Reply {
@@ -16,8 +17,11 @@ pub enum Reply {
     Exit(Exit),
     /// Opens a stream: these values as its first chunk, then it stays open.
     Stream(Vec<Value>),
-    /// Opens a stream whose chunks arrive on this channel.
-    Live(tokio::sync::mpsc::Receiver<Vec<Value>>),
+    /// Opens a stream: these values as its first chunk, then one chunk per received batch.
+    Live(Vec<Value>, live::Chunks),
+    /// Opens a stream whose chunks arrive on this channel; it ends successfully when the channel
+    /// closes (device state and frames).
+    Feed(tokio::sync::mpsc::Receiver<Vec<Value>>),
 }
 
 pub fn die(defect: impl Into<String>) -> Exit {
@@ -55,6 +59,9 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
         "subscribeServerConfig"
         | "orchestration.subscribeShell"
         | "orchestration.subscribeThread" => (READ, Kind::Stream),
+        "orchestration.dispatchCommand" | "orchestration.launchThread" | "projects.mutate" => {
+            ("orchestration:operate", Kind::Unary)
+        }
         _ => return None,
     })
 }
@@ -102,18 +109,37 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             &state.config_inputs(session.settings_client),
             &payload,
         )]),
-        "orchestration.subscribeShell" => match state.read(shell::read_shell_snapshot).await {
-            Ok(snapshot) => {
-                let mut values = vec![json!({"kind": "snapshot", "snapshot": snapshot})];
-                if payload.get("requestCompletionMarker") == Some(&json!(true)) {
-                    values.push(json!({"kind": "synchronized"}));
+        "orchestration.subscribeShell" => {
+            // Subscribed before the snapshot read, so no commit falls between them.
+            let published = state.orchestrator.engine.subscribe();
+            match state.read(shell::read_shell_snapshot).await {
+                Ok(snapshot) => {
+                    let after = snapshot["snapshotSequence"].as_i64().unwrap_or_default();
+                    let mut values = vec![json!({"kind": "snapshot", "snapshot": snapshot})];
+                    if payload.get("requestCompletionMarker") == Some(&json!(true)) {
+                        values.push(json!({"kind": "synchronized"}));
+                    }
+                    let engine = state.orchestrator.engine.clone();
+                    Reply::Live(values, live::shell(engine, published, after))
                 }
-                Reply::Stream(values)
+                Err(error) => Reply::Exit(fail(snapshot_error(format!(
+                    "Failed to load the orchestration shell: {error}"
+                )))),
             }
-            Err(error) => Reply::Exit(fail(snapshot_error(format!(
-                "Failed to load the orchestration shell: {error}"
-            )))),
-        },
+        }
+        "orchestration.dispatchCommand" => dispatch_command(state, payload).await,
+        "orchestration.launchThread" => launch_thread(state, payload).await,
+        "projects.mutate" => {
+            let command_id = payload.get("commandId").cloned().unwrap_or(Value::Null);
+            match state.orchestrator.mutate_project(payload).await {
+                Ok(project) => success(project),
+                Err(message) => Reply::Exit(fail(json!({
+                    "_tag": "ProjectMutationError",
+                    "commandId": command_id,
+                    "message": message,
+                }))),
+            }
+        }
         "orchestration.getArchivedShellSnapshot" => {
             match state.read(shell::read_archived_shell_snapshot).await {
                 Ok(snapshot) => success(snapshot),
@@ -137,6 +163,7 @@ async fn subscribe_thread(state: &SharedState, payload: Value) -> Reply {
         ));
     };
     let read_id = thread_id.clone();
+    let published = state.orchestrator.engine.subscribe();
     let result = state
         .read(move |connection| Ok(read_thread_snapshot(connection, &read_id)))
         .await
@@ -144,6 +171,7 @@ async fn subscribe_thread(state: &SharedState, payload: Value) -> Reply {
         .and_then(|inner| inner);
     match result {
         Ok(snapshot) => {
+            let after = snapshot.snapshot_sequence;
             let mut values = vec![json!({
                 "kind": "snapshot",
                 "snapshotSequence": snapshot.snapshot_sequence,
@@ -152,13 +180,68 @@ async fn subscribe_thread(state: &SharedState, payload: Value) -> Reply {
             if payload.get("requestCompletionMarker") == Some(&json!(true)) {
                 values.push(json!({"kind": "synchronized"}));
             }
-            Reply::Stream(values)
+            Reply::Live(values, live::thread(published, thread_id.clone(), after))
         }
         Err(error) => Reply::Exit(fail(json!({
             "_tag": "OrchestrationV2GetThreadProjectionError",
             "threadId": thread_id,
             "message": format!("Failed to load orchestration V2 thread {thread_id}"),
             "cause": {"name": "OrchestratorProjectionError", "message": error.to_string()},
+        }))),
+    }
+}
+
+fn dispatch_error(command: &Value, error: &CommitError) -> Value {
+    json!({
+        "_tag": "OrchestrationV2DispatchCommandError",
+        "commandId": command.get("commandId").cloned().unwrap_or(Value::Null),
+        "commandType": command.get("type").cloned().unwrap_or(Value::Null),
+        "message": match error {
+            CommitError::Refused(refusal) => refusal.0.clone(),
+            CommitError::Storage(_) => "Failed to dispatch orchestration V2 command".to_owned(),
+        },
+        "detail": error.to_string(),
+    })
+}
+
+async fn dispatch_command(state: &SharedState, payload: Value) -> Reply {
+    let command = match serde_json::from_value::<t3_protocol::commands::Command>(payload.clone()) {
+        Ok(command) => command,
+        Err(error) => {
+            return Reply::Exit(die(format!(
+                "Expected OrchestrationV2Command, got an undecodable payload: {error}"
+            )));
+        }
+    };
+    match state.orchestrator.dispatch(command).await {
+        Ok(sequence) => success(json!({"sequence": sequence})),
+        Err(error) => Reply::Exit(fail(dispatch_error(&payload, &error))),
+    }
+}
+
+async fn launch_thread(state: &SharedState, payload: Value) -> Reply {
+    let launch =
+        match serde_json::from_value::<t3_protocol::commands::ThreadLaunch>(payload.clone()) {
+            Ok(launch) => launch,
+            Err(error) => {
+                return Reply::Exit(die(format!(
+                    "Expected OrchestrationV2ThreadLaunchInput, got an undecodable payload: {error}"
+                )));
+            }
+        };
+    match state.orchestrator.launch(launch).await {
+        Ok(launched) => success(json!({
+            "threadId": launched.thread_id,
+            "projection": launched.projection,
+            "resumed": launched.resumed,
+            "sequence": launched.sequence,
+        })),
+        Err(error) => Reply::Exit(fail(json!({
+            "_tag": "OrchestrationV2ThreadLaunchError",
+            "commandId": payload.get("commandId").cloned().unwrap_or(Value::Null),
+            "projectId": payload.get("projectId").cloned().unwrap_or(Value::Null),
+            "message": "Failed to launch thread",
+            "detail": error.to_string(),
         }))),
     }
 }

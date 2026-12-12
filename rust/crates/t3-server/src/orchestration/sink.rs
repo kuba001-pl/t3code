@@ -1,0 +1,876 @@
+//! The only writer of orchestration state (`apps/server/src/orchestration-v2/EventSink.ts`): one
+//! transaction appends the events, applies them to the projection tables, records the command
+//! receipt and enqueues outbox effects, so the log, read model and outbox never disagree.
+//!
+//! Rows are written exactly as Node writes them (`ProjectionStore.apply`,
+//! `OrchestrationEventStore.append`, `EffectOutbox.enqueue`), so either server can open the
+//! database the other left behind.
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Map, Value, json};
+
+use super::{parse_payload, str_field};
+
+/// A domain event (`OrchestrationV2DomainEvent`) before it has a sequence.
+#[derive(Debug, Clone)]
+pub struct Event {
+    pub id: String,
+    pub thread_id: String,
+    pub kind: &'static str,
+    pub run_id: Option<String>,
+    pub node_id: Option<String>,
+    pub driver: Option<String>,
+    pub provider_instance_id: Option<String>,
+    pub occurred_at: String,
+    pub payload: Value,
+}
+
+impl Event {
+    pub fn new(thread_id: &str, kind: &'static str, occurred_at: &str, payload: Value) -> Self {
+        Self {
+            id: super::ids::event(),
+            thread_id: thread_id.to_owned(),
+            kind,
+            run_id: None,
+            node_id: None,
+            driver: None,
+            provider_instance_id: None,
+            occurred_at: occurred_at.to_owned(),
+            payload,
+        }
+    }
+
+    pub fn run(mut self, run_id: Option<&str>) -> Self {
+        self.run_id = run_id.map(str::to_owned);
+        self
+    }
+
+    pub fn node(mut self, node_id: Option<&str>) -> Self {
+        self.node_id = node_id.map(str::to_owned);
+        self
+    }
+
+    pub fn driver(mut self, driver: Option<&str>) -> Self {
+        self.driver = driver.map(str::to_owned);
+        self
+    }
+
+    pub fn instance(mut self, instance_id: Option<&str>) -> Self {
+        self.provider_instance_id = instance_id.map(str::to_owned);
+        self
+    }
+
+    /// `metadataForV2Event`.
+    fn metadata(&self) -> Value {
+        let mut metadata = Map::new();
+        for (key, value) in [
+            ("runId", &self.run_id),
+            ("nodeId", &self.node_id),
+            ("driver", &self.driver),
+            ("providerInstanceId", &self.provider_instance_id),
+        ] {
+            if let Some(value) = value {
+                metadata.insert(key.to_owned(), json!(value));
+            }
+        }
+        Value::Object(metadata)
+    }
+
+    /// The event as thread streams carry it.
+    pub fn wire(&self) -> Value {
+        let mut wire = Map::new();
+        wire.insert("id".into(), json!(self.id));
+        wire.insert("threadId".into(), json!(self.thread_id));
+        if let Value::Object(metadata) = self.metadata() {
+            wire.extend(metadata);
+        }
+        wire.insert("occurredAt".into(), json!(self.occurred_at));
+        wire.insert("type".into(), json!(self.kind));
+        wire.insert("payload".into(), self.payload.clone());
+        Value::Object(wire)
+    }
+
+    /// Entity key for coalescing superseded snapshots (`ProviderCommitBatch`).
+    pub fn entity_key(&self) -> Option<String> {
+        let id = str_field(&self.payload, "id")?;
+        Some(format!("{}:{id}", self.kind))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Stored {
+    pub sequence: i64,
+    pub event: Event,
+}
+
+/// An outbox row (`PendingOrchestrationEffectV2`).
+#[derive(Debug, Clone)]
+pub struct Effect {
+    pub id: String,
+    pub command_id: String,
+    pub thread_id: String,
+    pub request: Value,
+}
+
+/// A client or internal command, recorded with a receipt so a retry replays its result.
+pub struct CommandMeta<'a> {
+    pub command_id: &'a str,
+    pub command_type: &'a str,
+    pub thread_id: &'a str,
+    pub accepted_at: &'a str,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SinkError {
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("{0}")]
+    Conflict(String),
+}
+
+pub enum Outcome {
+    Committed(Vec<Stored>),
+    /// The command id already has a receipt; its original result sequence.
+    Replayed(i64),
+}
+
+/// The receipt of a command that already ran, checked before deciding it again.
+pub fn existing_receipt(
+    connection: &Connection,
+    command: &CommandMeta<'_>,
+) -> Result<Option<i64>, SinkError> {
+    let row: Option<(String, String, String, i64, String, Option<String>)> = connection
+        .query_row(
+            "SELECT aggregate_kind, aggregate_id, command_type, result_sequence, status, error
+             FROM orchestration_command_receipts WHERE command_id = ?1",
+            [command.command_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((kind, aggregate, command_type, sequence, status, error)) = row else {
+        return Ok(None);
+    };
+    if kind != "thread" {
+        return Err(SinkError::Conflict(format!(
+            "Command {} was already used by a project command.",
+            command.command_id
+        )));
+    }
+    if aggregate != command.thread_id || command_type != command.command_type {
+        return Err(SinkError::Conflict(format!(
+            "Command {} was already used by {command_type} for {aggregate}.",
+            command.command_id
+        )));
+    }
+    if status == "rejected" {
+        return Err(SinkError::Conflict(
+            error.unwrap_or_else(|| "The command was previously rejected.".into()),
+        ));
+    }
+    Ok(Some(sequence))
+}
+
+/// `EventSink.commitCommand` (with a command) or `EventSink.write` (provider events).
+pub fn commit(
+    connection: &Connection,
+    command: Option<&CommandMeta<'_>>,
+    events: Vec<Event>,
+    effects: &[Effect],
+) -> Result<Outcome, SinkError> {
+    if let Some(command) = command {
+        let reserved = connection.execute(
+            "INSERT INTO orchestration_command_receipts (command_id, aggregate_kind, aggregate_id,
+               command_type, accepted_at, result_sequence, status, error)
+             VALUES (?1, 'thread', ?2, ?3, ?4, 0, 'accepted', NULL)
+             ON CONFLICT(command_id) DO NOTHING",
+            params![
+                command.command_id,
+                command.thread_id,
+                command.command_type,
+                command.accepted_at
+            ],
+        )?;
+        if reserved == 0 {
+            let sequence = existing_receipt(connection, command)?.unwrap_or_default();
+            return Ok(Outcome::Replayed(sequence));
+        }
+    }
+    let events = normalize_ordinals(connection, events)?;
+    let mut stored = Vec::with_capacity(events.len());
+    for event in events {
+        let sequence = append(connection, &event, command.map(|c| c.command_id))?;
+        stored.push(Stored { sequence, event });
+    }
+    for entry in &stored {
+        apply(connection, &entry.event)?;
+    }
+    if let Some(last) = stored.last() {
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_metadata (projection_name, schema_version,
+               last_sequence, updated_at)
+             VALUES ('thread-projections', ?1, ?2, ?3)
+             ON CONFLICT(projection_name) DO UPDATE SET schema_version = excluded.schema_version,
+               last_sequence = excluded.last_sequence, updated_at = excluded.updated_at",
+            params![
+                super::PROJECTION_SCHEMA_VERSION,
+                last.sequence,
+                crate::time::now_iso()
+            ],
+        )?;
+    }
+    enqueue(connection, effects)?;
+    if let Some(command) = command {
+        let sequence = match stored.last() {
+            Some(last) => last.sequence,
+            None => latest_thread_sequence(connection, command.thread_id)?,
+        };
+        connection.execute(
+            "UPDATE orchestration_command_receipts SET result_sequence = ?2 WHERE command_id = ?1",
+            params![command.command_id, sequence],
+        )?;
+    }
+    Ok(Outcome::Committed(stored))
+}
+
+pub fn latest_thread_sequence(connection: &Connection, thread_id: &str) -> rusqlite::Result<i64> {
+    connection.query_row(
+        "SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events
+         WHERE aggregate_kind = 'thread' AND stream_id = ?1",
+        [thread_id],
+        |row| row.get(0),
+    )
+}
+
+fn append(
+    connection: &Connection,
+    event: &Event,
+    command_id: Option<&str>,
+) -> rusqlite::Result<i64> {
+    connection.query_row(
+        "INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version,
+           event_type, occurred_at, command_id, causation_event_id, correlation_id, actor_kind,
+           payload_json, metadata_json, application_event_version)
+         VALUES (?1, 'thread', ?2,
+           COALESCE((SELECT MAX(stream_version) + 1 FROM orchestration_events
+                     WHERE aggregate_kind = 'thread' AND stream_id = ?2), 0),
+           ?3, ?4, ?5, NULL, ?5, 'server', ?6, ?7, 2)
+         RETURNING sequence",
+        params![
+            event.id,
+            event.thread_id,
+            event.kind,
+            event.occurred_at,
+            command_id,
+            event.payload.to_string(),
+            event.metadata().to_string(),
+        ],
+        |row| row.get(0),
+    )
+}
+
+fn enqueue(connection: &Connection, effects: &[Effect]) -> rusqlite::Result<()> {
+    let now = crate::time::now_iso();
+    for effect in effects {
+        let effect_type = str_field(&effect.request, "type").unwrap_or_default();
+        connection.execute(
+            "INSERT INTO orchestration_v2_effect_outbox (effect_id, command_id, thread_id,
+               effect_type, payload_json, status, attempt_count, available_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, ?6, ?6)
+             ON CONFLICT(effect_id) DO NOTHING",
+            params![
+                effect.id,
+                effect.command_id,
+                effect.thread_id,
+                effect_type,
+                effect.request.to_string(),
+                now
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// `TurnItemPositionStore.normalize`: each turn item gets a stable timeline position inside its
+/// run's range (`runOrdinal * 1_000_000 + n`).
+fn normalize_ordinals(connection: &Connection, events: Vec<Event>) -> rusqlite::Result<Vec<Event>> {
+    let run_ordinals: std::collections::HashMap<String, i64> = events
+        .iter()
+        .filter(|e| e.kind == "run.created" || e.kind == "run.updated")
+        .filter_map(|e| {
+            Some((
+                str_field(&e.payload, "id")?.to_owned(),
+                e.payload.get("ordinal")?.as_i64()?,
+            ))
+        })
+        .collect();
+    events
+        .into_iter()
+        .map(|mut event| {
+            if event.kind == "turn-item.updated" {
+                let run_id = str_field(&event.payload, "runId").map(str::to_owned);
+                let run_ordinal = run_id.as_ref().and_then(|id| run_ordinals.get(id).copied());
+                let ordinal = allocate_position(
+                    connection,
+                    &event.thread_id,
+                    str_field(&event.payload, "id").unwrap_or_default(),
+                    run_id.as_deref(),
+                    run_ordinal,
+                    str_field(&event.payload, "status") == Some("pending"),
+                )?;
+                event.payload["ordinal"] = json!(ordinal);
+            }
+            Ok(event)
+        })
+        .collect()
+}
+
+pub fn allocate_position(
+    connection: &Connection,
+    thread_id: &str,
+    item_id: &str,
+    run_id: Option<&str>,
+    run_ordinal: Option<i64>,
+    keep_existing: bool,
+) -> rusqlite::Result<i64> {
+    let existing: Option<i64> = connection
+        .query_row(
+            "SELECT ordinal FROM orchestration_v2_turn_item_positions
+             WHERE thread_id = ?1 AND turn_item_id = ?2",
+            params![thread_id, item_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let run_ordinal = match (run_ordinal, run_id) {
+        (Some(ordinal), _) => Some(ordinal),
+        (None, Some(run_id)) => connection
+            .query_row(
+                "SELECT ordinal FROM orchestration_v2_projection_runs
+                 WHERE thread_id = ?1 AND run_id = ?2",
+                params![thread_id, run_id],
+                |row| row.get(0),
+            )
+            .optional()?,
+        (None, None) => None,
+    };
+    let lower = run_ordinal.map_or(0, |ordinal| ordinal * 1_000_000);
+    let upper = run_ordinal.map_or(999_999, |_| lower + 999_999);
+    if let Some(current) = existing {
+        if keep_existing || run_ordinal.is_none() || (lower..=upper).contains(&current) {
+            return Ok(current);
+        }
+        connection.execute(
+            "UPDATE orchestration_v2_turn_item_positions SET ordinal = (
+               SELECT CASE WHEN MAX(ordinal) = ?3 THEN ?3 ELSE COALESCE(MAX(ordinal), ?4) + 1 END
+               FROM orchestration_v2_turn_item_positions
+               WHERE thread_id = ?1 AND ordinal >= ?4 AND ordinal <= ?5)
+             WHERE thread_id = ?1 AND turn_item_id = ?2",
+            params![thread_id, item_id, current, lower, upper],
+        )?;
+    } else {
+        connection.execute(
+            "INSERT INTO orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal)
+             SELECT ?1, ?2, COALESCE(MAX(ordinal), ?3) + 1
+             FROM orchestration_v2_turn_item_positions
+             WHERE thread_id = ?1 AND ordinal >= ?3 AND ordinal <= ?4
+             ON CONFLICT(thread_id, turn_item_id) DO NOTHING",
+            params![thread_id, item_id, lower, upper],
+        )?;
+    }
+    connection.query_row(
+        "SELECT ordinal FROM orchestration_v2_turn_item_positions
+         WHERE thread_id = ?1 AND turn_item_id = ?2",
+        params![thread_id, item_id],
+        |row| row.get(0),
+    )
+}
+
+fn text(payload: &Value, key: &str) -> Option<String> {
+    str_field(payload, key).map(str::to_owned)
+}
+
+fn int(payload: &Value, key: &str) -> Option<i64> {
+    payload.get(key).and_then(Value::as_i64)
+}
+
+fn bool_int(payload: &Value, key: &str) -> i64 {
+    i64::from(payload.get(key).and_then(Value::as_bool) == Some(true))
+}
+
+/// Events that rewrite the whole thread row, or only touch sessions, leave `updatedAt` alone.
+fn touches_thread(kind: &str) -> bool {
+    !(kind.starts_with("thread.") || kind.starts_with("provider-session."))
+}
+
+/// `ProjectionStore.apply` for the event types this server emits.
+pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
+    let p = &event.payload;
+    let json = p.to_string();
+    match event.kind {
+        kind if kind.starts_with("thread.") => {
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title,
+                   default_provider, provider_instance_id, runtime_mode, interaction_mode,
+                   active_provider_thread_id, created_at, updated_at, archived_at, deleted_at,
+                   payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(thread_id) DO UPDATE SET project_id = excluded.project_id,
+                   title = excluded.title, default_provider = excluded.default_provider,
+                   provider_instance_id = excluded.provider_instance_id,
+                   runtime_mode = excluded.runtime_mode, interaction_mode = excluded.interaction_mode,
+                   active_provider_thread_id = excluded.active_provider_thread_id,
+                   created_at = excluded.created_at, updated_at = excluded.updated_at,
+                   archived_at = excluded.archived_at, deleted_at = excluded.deleted_at,
+                   payload_json = excluded.payload_json",
+                params![
+                    text(p, "id"),
+                    text(p, "projectId"),
+                    text(p, "title"),
+                    text(p, "providerInstanceId"),
+                    text(p, "runtimeMode"),
+                    text(p, "interactionMode"),
+                    text(p, "activeProviderThreadId"),
+                    text(p, "createdAt"),
+                    text(p, "updatedAt"),
+                    text(p, "archivedAt"),
+                    text(p, "deletedAt"),
+                    json
+                ],
+            )?;
+        }
+        "run.created" | "run.updated" => {
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider,
+                   provider_instance_id, provider_thread_id, status, requested_at, completed_at,
+                   payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(run_id) DO UPDATE SET thread_id = excluded.thread_id,
+                   ordinal = excluded.ordinal, provider = excluded.provider,
+                   provider_instance_id = excluded.provider_instance_id,
+                   provider_thread_id = excluded.provider_thread_id, status = excluded.status,
+                   requested_at = excluded.requested_at, completed_at = excluded.completed_at,
+                   payload_json = excluded.payload_json",
+                params![
+                    text(p, "id"),
+                    text(p, "threadId"),
+                    int(p, "ordinal"),
+                    text(p, "providerInstanceId"),
+                    text(p, "providerThreadId"),
+                    text(p, "status"),
+                    text(p, "requestedAt"),
+                    text(p, "completedAt"),
+                    json
+                ],
+            )?;
+        }
+        "run-attempt.created" | "run-attempt.updated" => {
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_run_attempts (attempt_id, thread_id, run_id,
+                   attempt_ordinal, root_node_id, provider, provider_instance_id, provider_thread_id,
+                   provider_turn_id, status, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(attempt_id) DO UPDATE SET thread_id = excluded.thread_id,
+                   run_id = excluded.run_id, attempt_ordinal = excluded.attempt_ordinal,
+                   root_node_id = excluded.root_node_id, provider = excluded.provider,
+                   provider_instance_id = excluded.provider_instance_id,
+                   provider_thread_id = excluded.provider_thread_id,
+                   provider_turn_id = excluded.provider_turn_id, status = excluded.status,
+                   payload_json = excluded.payload_json",
+                params![
+                    text(p, "id"),
+                    event.thread_id,
+                    text(p, "runId"),
+                    int(p, "attemptOrdinal"),
+                    text(p, "rootNodeId"),
+                    text(p, "providerInstanceId"),
+                    text(p, "providerThreadId"),
+                    text(p, "providerTurnId"),
+                    text(p, "status"),
+                    json
+                ],
+            )?;
+        }
+        "node.updated" => {
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_nodes (node_id, thread_id, run_id,
+                   parent_node_id, root_node_id, kind, status, provider_thread_id, provider_turn_id,
+                   started_at, completed_at, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(node_id) DO UPDATE SET thread_id = excluded.thread_id,
+                   run_id = excluded.run_id, parent_node_id = excluded.parent_node_id,
+                   root_node_id = excluded.root_node_id, kind = excluded.kind,
+                   status = excluded.status, provider_thread_id = excluded.provider_thread_id,
+                   provider_turn_id = excluded.provider_turn_id, started_at = excluded.started_at,
+                   completed_at = excluded.completed_at, payload_json = excluded.payload_json",
+                params![
+                    text(p, "id"),
+                    text(p, "threadId"),
+                    text(p, "runId"),
+                    text(p, "parentNodeId"),
+                    text(p, "rootNodeId"),
+                    text(p, "kind"),
+                    text(p, "status"),
+                    text(p, "providerThreadId"),
+                    text(p, "providerTurnId"),
+                    text(p, "startedAt"),
+                    text(p, "completedAt"),
+                    json
+                ],
+            )?;
+        }
+        "provider-session.attached" | "provider-session.updated" => {
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_provider_sessions (provider_session_id,
+                   thread_id, provider, driver, provider_instance_id, status, updated_at, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?3, ?5, ?6, ?7)
+                 ON CONFLICT(provider_session_id) DO UPDATE SET thread_id = excluded.thread_id,
+                   provider = excluded.provider, driver = excluded.driver,
+                   provider_instance_id = excluded.provider_instance_id, status = excluded.status,
+                   updated_at = excluded.updated_at, payload_json = excluded.payload_json",
+                params![
+                    text(p, "id"),
+                    event.thread_id,
+                    text(p, "providerInstanceId"),
+                    text(p, "driver"),
+                    text(p, "status"),
+                    text(p, "updatedAt"),
+                    session_row(p).to_string()
+                ],
+            )?;
+            if event.kind == "provider-session.attached" {
+                connection.execute(
+                    "INSERT OR IGNORE INTO orchestration_v2_projection_provider_session_bindings
+                       (provider_session_id, thread_id) VALUES (?1, ?2)",
+                    params![text(p, "id"), event.thread_id],
+                )?;
+            }
+        }
+        "provider-thread.updated" => {
+            apply_provider_thread(connection, p, &provider_thread_row(p).to_string())?;
+        }
+        "provider-turn.updated" => {
+            // A terminal update without usage keeps usage an earlier report stored.
+            let mut turn = p.clone();
+            if p.get("tokenUsage").is_none()
+                && let Some(previous) = read_payload(
+                    connection,
+                    "orchestration_v2_projection_provider_turns",
+                    "provider_turn_id",
+                    str_field(p, "id").unwrap_or_default(),
+                )?
+                && let Some(usage) = previous.get("tokenUsage")
+            {
+                turn["tokenUsage"] = usage.clone();
+            }
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_provider_turns (provider_turn_id, thread_id,
+                   provider_thread_id, node_id, run_attempt_id, ordinal, status, started_at,
+                   completed_at, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(provider_turn_id) DO UPDATE SET thread_id = excluded.thread_id,
+                   provider_thread_id = excluded.provider_thread_id, node_id = excluded.node_id,
+                   run_attempt_id = excluded.run_attempt_id, ordinal = excluded.ordinal,
+                   status = excluded.status, started_at = excluded.started_at,
+                   completed_at = excluded.completed_at, payload_json = excluded.payload_json",
+                params![
+                    text(&turn, "id"),
+                    event.thread_id,
+                    text(&turn, "providerThreadId"),
+                    text(&turn, "nodeId"),
+                    text(&turn, "runAttemptId"),
+                    int(&turn, "ordinal"),
+                    text(&turn, "status"),
+                    text(&turn, "startedAt"),
+                    text(&turn, "completedAt"),
+                    turn.to_string()
+                ],
+            )?;
+        }
+        "runtime-request.updated" => {
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_runtime_requests (runtime_request_id,
+                   thread_id, node_id, provider_turn_id, kind, status, created_at, resolved_at,
+                   payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(runtime_request_id) DO UPDATE SET thread_id = excluded.thread_id,
+                   node_id = excluded.node_id, provider_turn_id = excluded.provider_turn_id,
+                   kind = excluded.kind, status = excluded.status, created_at = excluded.created_at,
+                   resolved_at = excluded.resolved_at, payload_json = excluded.payload_json",
+                params![
+                    text(p, "id"),
+                    event.thread_id,
+                    text(p, "nodeId"),
+                    text(p, "providerTurnId"),
+                    text(p, "kind"),
+                    text(p, "status"),
+                    text(p, "createdAt"),
+                    text(p, "resolvedAt"),
+                    json
+                ],
+            )?;
+        }
+        "message.updated" => {
+            let streaming = p.get("streaming").and_then(Value::as_bool) == Some(true);
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, run_id,
+                   node_id, role, streaming, created_at, updated_at, payload_json, search_text)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(message_id) DO UPDATE SET thread_id = excluded.thread_id,
+                   run_id = excluded.run_id, node_id = excluded.node_id, role = excluded.role,
+                   streaming = excluded.streaming, created_at = excluded.created_at,
+                   updated_at = excluded.updated_at, payload_json = excluded.payload_json,
+                   search_text = excluded.search_text",
+                params![
+                    text(p, "id"),
+                    text(p, "threadId"),
+                    text(p, "runId"),
+                    text(p, "nodeId"),
+                    text(p, "role"),
+                    i64::from(streaming),
+                    text(p, "createdAt"),
+                    text(p, "updatedAt"),
+                    json,
+                    // `readableSearchText` stores text only when link/citation markup changes it;
+                    // markup-free text indexes from the payload.
+                    Option::<String>::None
+                ],
+            )?;
+        }
+        "plan.updated" => {
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_plans (plan_id, thread_id, run_id, node_id,
+                   kind, status, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(plan_id) DO UPDATE SET thread_id = excluded.thread_id,
+                   run_id = excluded.run_id, node_id = excluded.node_id, kind = excluded.kind,
+                   status = excluded.status, payload_json = excluded.payload_json",
+                params![
+                    text(p, "id"),
+                    text(p, "threadId"),
+                    text(p, "runId"),
+                    text(p, "nodeId"),
+                    text(p, "kind"),
+                    text(p, "status"),
+                    json
+                ],
+            )?;
+        }
+        "turn-item.updated" => {
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id,
+                   node_id, provider_thread_id, provider_turn_id, parent_item_id, ordinal, type,
+                   status, updated_at, payload_json, inline_work_output)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0)
+                 ON CONFLICT(turn_item_id) DO UPDATE SET thread_id = excluded.thread_id,
+                   run_id = excluded.run_id, node_id = excluded.node_id,
+                   provider_thread_id = excluded.provider_thread_id,
+                   provider_turn_id = excluded.provider_turn_id,
+                   parent_item_id = excluded.parent_item_id, ordinal = excluded.ordinal,
+                   type = excluded.type, status = excluded.status, updated_at = excluded.updated_at,
+                   payload_json = excluded.payload_json,
+                   inline_work_output = excluded.inline_work_output",
+                params![
+                    text(p, "id"),
+                    text(p, "threadId"),
+                    text(p, "runId"),
+                    text(p, "nodeId"),
+                    text(p, "providerThreadId"),
+                    text(p, "providerTurnId"),
+                    text(p, "parentItemId"),
+                    int(p, "ordinal"),
+                    text(p, "type"),
+                    text(p, "status"),
+                    text(p, "updatedAt"),
+                    json
+                ],
+            )?;
+        }
+        "checkpoint-scope.created" => {
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_checkpoint_scopes (scope_id, thread_id,
+                   run_id, node_id, provider_thread_id, kind, ordinal_within_parent,
+                   advances_app_run_count, created_at, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(scope_id) DO UPDATE SET thread_id = excluded.thread_id,
+                   run_id = excluded.run_id, node_id = excluded.node_id,
+                   provider_thread_id = excluded.provider_thread_id, kind = excluded.kind,
+                   ordinal_within_parent = excluded.ordinal_within_parent,
+                   advances_app_run_count = excluded.advances_app_run_count,
+                   created_at = excluded.created_at, payload_json = excluded.payload_json",
+                params![
+                    text(p, "id"),
+                    text(p, "threadId"),
+                    text(p, "runId"),
+                    text(p, "nodeId"),
+                    text(p, "providerThreadId"),
+                    text(p, "kind"),
+                    int(p, "ordinalWithinParent"),
+                    bool_int(p, "advancesAppRunCount"),
+                    text(p, "createdAt"),
+                    json
+                ],
+            )?;
+        }
+        "checkpoint.captured" => {
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_checkpoints (checkpoint_id, thread_id,
+                   scope_id, run_id, node_id, ordinal_within_scope, app_run_ordinal, status,
+                   captured_at, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(checkpoint_id) DO UPDATE SET thread_id = excluded.thread_id,
+                   scope_id = excluded.scope_id, run_id = excluded.run_id,
+                   node_id = excluded.node_id, ordinal_within_scope = excluded.ordinal_within_scope,
+                   app_run_ordinal = excluded.app_run_ordinal, status = excluded.status,
+                   captured_at = excluded.captured_at, payload_json = excluded.payload_json",
+                params![
+                    text(p, "id"),
+                    text(p, "threadId"),
+                    text(p, "scopeId"),
+                    text(p, "runId"),
+                    text(p, "nodeId"),
+                    int(p, "ordinalWithinScope"),
+                    int(p, "appRunOrdinal"),
+                    text(p, "status"),
+                    text(p, "capturedAt"),
+                    json
+                ],
+            )?;
+        }
+        _ => {}
+    }
+    if touches_thread(event.kind) {
+        connection.execute(
+            "UPDATE orchestration_v2_projection_threads
+             SET updated_at = ?2, payload_json = json_set(payload_json, '$.updatedAt', ?2)
+             WHERE thread_id = ?1",
+            params![event.thread_id, event.occurred_at],
+        )?;
+    }
+    Ok(())
+}
+
+fn apply_provider_thread(connection: &Connection, p: &Value, json: &str) -> rusqlite::Result<()> {
+    connection.execute(
+        "INSERT INTO orchestration_v2_projection_provider_threads (provider_thread_id, thread_id,
+           owner_node_id, provider, driver, provider_instance_id, provider_session_id, status,
+           first_run_ordinal, last_run_ordinal, updated_at, payload_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?4, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(provider_thread_id) DO UPDATE SET thread_id = excluded.thread_id,
+           owner_node_id = excluded.owner_node_id, provider = excluded.provider,
+           driver = excluded.driver, provider_instance_id = excluded.provider_instance_id,
+           provider_session_id = excluded.provider_session_id, status = excluded.status,
+           first_run_ordinal = excluded.first_run_ordinal,
+           last_run_ordinal = excluded.last_run_ordinal, updated_at = excluded.updated_at,
+           payload_json = excluded.payload_json",
+        params![
+            text(p, "id"),
+            text(p, "appThreadId"),
+            text(p, "ownerNodeId"),
+            text(p, "providerInstanceId"),
+            text(p, "driver"),
+            text(p, "providerSessionId"),
+            text(p, "status"),
+            int(p, "firstRunOrdinal"),
+            int(p, "lastRunOrdinal"),
+            text(p, "updatedAt"),
+            json
+        ],
+    )?;
+    let placeholder = str_field(p, "status") == Some("not_loaded")
+        && p.get("firstRunOrdinal").is_none_or(Value::is_null)
+        && p.get("nativeThreadRef").is_none_or(Value::is_null)
+        && p.get("providerSessionId").is_none_or(Value::is_null);
+    let Some(thread_id) = str_field(p, "appThreadId") else {
+        return Ok(());
+    };
+    if placeholder {
+        return Ok(());
+    }
+    // The thread follows its active provider thread.
+    if let Some(mut thread) = read_payload(
+        connection,
+        "orchestration_v2_projection_threads",
+        "thread_id",
+        thread_id,
+    )? {
+        let updated_at = or_null(p, "updatedAt");
+        thread["activeProviderThreadId"] = or_null(p, "id");
+        thread["updatedAt"] = updated_at.clone();
+        connection.execute(
+            "UPDATE orchestration_v2_projection_threads
+             SET active_provider_thread_id = ?2, updated_at = ?3, payload_json = ?4
+             WHERE thread_id = ?1",
+            params![
+                thread_id,
+                text(p, "id"),
+                updated_at.as_str(),
+                thread.to_string()
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Rows hold the schema-encoded form, which fills the decoding defaults event payloads omit.
+pub fn session_row(payload: &Value) -> Value {
+    let mut row = payload.clone();
+    if row.get("extensionStatuses").is_none() {
+        row["extensionStatuses"] = json!([]);
+    }
+    super::commands::reorder(
+        row,
+        &[
+            "id",
+            "driver",
+            "providerInstanceId",
+            "status",
+            "cwd",
+            "model",
+            "capabilities",
+            "extensionStatuses",
+            "createdAt",
+            "updatedAt",
+            "lastError",
+        ],
+    )
+}
+
+fn provider_thread_row(payload: &Value) -> Value {
+    let mut row = payload.clone();
+    if row.get("pendingBackgroundTasks").is_none() {
+        row["pendingBackgroundTasks"] = json!([]);
+    }
+    if row.get("goal").is_none() {
+        row["goal"] = Value::Null;
+    }
+    super::commands::canonical_provider_thread(row)
+}
+
+fn or_null(value: &Value, key: &str) -> Value {
+    value.get(key).cloned().unwrap_or(Value::Null)
+}
+
+/// One projection row's payload.
+pub fn read_payload(
+    connection: &Connection,
+    table: &str,
+    id_column: &str,
+    id: &str,
+) -> rusqlite::Result<Option<Value>> {
+    let text: Option<String> = connection
+        .query_row(
+            &format!("SELECT payload_json FROM {table} WHERE {id_column} = ?1"),
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    text.map(|text| parse_payload(&text)).transpose()
+}

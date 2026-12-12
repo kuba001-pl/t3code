@@ -2,8 +2,9 @@
 //! (same `statev2.sqlite`, secrets, ownership lock) and speaks the same HTTP + Effect RPC
 //! WebSocket protocol, so existing web, desktop and mobile clients connect unchanged.
 //!
-//! Current slices: transport, auth/pairing, server config, and the read-only orchestration
-//! shell and thread streams. Mutations, providers and live events come later.
+//! Current slices: transport, auth/pairing, server config, the orchestration shell and thread
+//! streams with live deltas, projects, the command core (launch, turns, approvals, questions,
+//! interrupt) and ACP providers.
 
 pub mod auth;
 pub mod config;
@@ -15,6 +16,7 @@ pub mod orchestration;
 pub mod ownership;
 pub mod pair;
 pub mod persistence;
+pub mod provider;
 pub mod rpc;
 pub mod secrets;
 pub mod server;
@@ -49,6 +51,7 @@ pub struct AppState {
     pub environment_id: String,
     pub descriptor: Value,
     pub devices: device::DeviceService,
+    pub orchestrator: Arc<orchestration::runtime::Orchestrator>,
 }
 
 pub type SharedState = Arc<AppState>;

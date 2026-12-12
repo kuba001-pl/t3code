@@ -1508,7 +1508,33 @@ pub fn read_thread_shells(
     connection: &Connection,
     location: Location,
 ) -> rusqlite::Result<Vec<Value>> {
-    let target_rows = select_rows(connection, &RowFilter::Location(location))?;
+    read_shells(connection, &RowFilter::Location(location), Some(location))
+}
+
+/// One thread's shell row in either location, for live shell deltas; `None` once it is deleted.
+pub fn read_thread_shell(
+    connection: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<Option<Value>> {
+    let live: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_threads
+         WHERE thread_id = ?1 AND deleted_at IS NULL)",
+        [thread_id],
+        |row| row.get(0),
+    )?;
+    if !live {
+        return Ok(None);
+    }
+    let ids = [thread_id.to_owned()];
+    Ok(read_shells(connection, &RowFilter::Ids(&ids), None)?.pop())
+}
+
+fn read_shells(
+    connection: &Connection,
+    filter: &RowFilter<'_>,
+    location: Option<Location>,
+) -> rusqlite::Result<Vec<Value>> {
+    let target_rows = select_rows(connection, filter)?;
     let target_ids: Vec<String> = target_rows.iter().map(|r| r.thread_id.clone()).collect();
     let mut requested: HashSet<String> = target_ids.iter().cloned().collect();
     let mut all_rows = target_rows;
@@ -1576,7 +1602,7 @@ pub fn read_thread_shells(
         let mut shell = state.shell.clone();
         shell.insert("visibleItemCount".into(), json!(visible));
         let archived = shell.get("archivedAt").is_some_and(|a| !a.is_null());
-        if archived == (location == Location::Archive) {
+        if location.is_none_or(|location| archived == (location == Location::Archive)) {
             shells.push(Value::Object(shell));
         }
     }
