@@ -621,6 +621,10 @@ async fn run_turn(
     let client = session.client.clone();
     let mut inbound = session.inbound.lock().await;
     let mut flush_at: Option<tokio::time::Instant> = None;
+    // Stop that found no provider turn settles the run itself; the turn then stops at once.
+    let stopped = super::settled_by_command(&engine, &started.run_id);
+    tokio::pin!(stopped);
+    let mut settled_by_stop = false;
     let (status, result) = loop {
         let flush = async {
             match flush_at {
@@ -670,6 +674,10 @@ async fn run_turn(
                 }
                 let _ = client.control(json!({"subtype": "interrupt"})).await;
             }
+            () = &mut stopped, if !settled_by_stop => {
+                settled_by_stop = true;
+                let _ = active.interrupt.send(());
+            }
             () = flush => {
                 flush_at = None;
                 writer.emit(turn.flush_text());
@@ -702,7 +710,7 @@ async fn run_turn(
             ))
             .driver(Some("claudeAgent")),
     );
-    if run_settled(&engine, &started.run_id).await {
+    if settled_by_stop || run_settled(&engine, &started.run_id).await {
         // The command that stopped the run already settled it and captured its checkpoint.
         writer.finish(terminal, Vec::new()).await;
     } else {

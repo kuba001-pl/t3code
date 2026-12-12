@@ -14,6 +14,7 @@
 //! `--approve <decision>`, `--answer <text>`, `--interrupt` (stop the run once it is running),
 //! `--interrupt-on-request` (stop the run while its first approval or question waits),
 //! `--interrupt-on-text` (stop the run once assistant text streams),
+//! `--interrupt-after-ms <ms>` (stop the run that long after it starts running),
 //! `--errors` (provoke typed failures and defects), `--idle <secs>` (sit idle with streams open),
 //! `--ping-idle <secs>`, `--capture <file.ndjson>`, `--timeout <secs>`.
 
@@ -62,6 +63,7 @@ struct Args {
     interrupt: bool,
     interrupt_on_request: bool,
     interrupt_on_text: bool,
+    interrupt_after_ms: Option<u64>,
     errors: bool,
     idle: u64,
     ping_idle: Option<u64>,
@@ -93,6 +95,7 @@ fn parse_args() -> Result<Args, Error> {
             "--interrupt" => args.interrupt = true,
             "--interrupt-on-request" => args.interrupt_on_request = true,
             "--interrupt-on-text" => args.interrupt_on_text = true,
+            "--interrupt-after-ms" => args.interrupt_after_ms = Some(value()?.parse()?),
             "--errors" => args.errors = true,
             "--idle" => args.idle = value()?.parse()?,
             "--ping-idle" => args.ping_idle = Some(value()?.parse()?),
@@ -357,12 +360,33 @@ async fn main() -> Result<(), Error> {
     let mut pending_questions = HashSet::new();
     let mut questions_by_request: HashMap<String, Vec<UserInputQuestion>> = HashMap::new();
     let mut interrupted = false;
+    let mut interrupt_at: Option<tokio::time::Instant> = None;
     let mut current_run: Option<String> = None;
     let mut saw_activity = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(args.timeout);
     loop {
-        let next = tokio::time::timeout_at(deadline, thread.next()).await;
+        let wake = interrupt_at.map_or(deadline, |at: tokio::time::Instant| at.min(deadline));
+        let next = tokio::time::timeout_at(wake, thread.next()).await;
         let Ok(next) = next else {
+            if let Some(at) = interrupt_at.take()
+                && at <= deadline
+            {
+                interrupted = true;
+                let run_id = current_run.clone().unwrap_or_default();
+                let interrupt = Command::RunInterrupt {
+                    command_id: new_id(),
+                    thread_id: thread_id.clone(),
+                    run_id: run_id.clone(),
+                    reason: None,
+                    hold_queue: Some(true),
+                };
+                let result = client.dispatch(&interrupt).await?;
+                println!(
+                    "  dispatched run.interrupt {run_id} after the delay: sequence {}",
+                    result.sequence
+                );
+                continue;
+            }
             println!("timeout after {}s", args.timeout);
             break;
         };
@@ -539,6 +563,15 @@ async fn main() -> Result<(), Error> {
                             }
                             questions_by_request.insert(request_id.clone(), questions.clone());
                         }
+                    }
+                    DomainEventBody::RunUpdated(run)
+                        if run.status == RunStatus::Running
+                            && interrupt_at.is_none()
+                            && !interrupted
+                            && let Some(delay) = args.interrupt_after_ms =>
+                    {
+                        interrupt_at =
+                            Some(tokio::time::Instant::now() + Duration::from_millis(delay));
                     }
                     DomainEventBody::RunUpdated(run)
                         if args.interrupt && !interrupted && run.status == RunStatus::Running =>

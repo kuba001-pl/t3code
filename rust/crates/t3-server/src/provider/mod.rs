@@ -18,6 +18,7 @@ pub mod stream_json;
 pub mod streaming;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,7 +31,7 @@ use tokio::sync::mpsc;
 use self::acp::{AcpClient, Inbound};
 use self::acp_adapter::{AcpTurn, PendingRequest, TurnContext};
 use crate::orchestration::commands::{self, canonical_provider_thread, checkpoint_capture_effect};
-use crate::orchestration::engine::Engine;
+use crate::orchestration::engine::{Engine, Published};
 use crate::orchestration::sink::{Effect, Event, read_payload};
 use crate::orchestration::{ids, or_null, parse_payload, str_field};
 use crate::server_config::read_settings;
@@ -1033,6 +1034,55 @@ pub(crate) fn canonical_session(value: Value) -> Value {
     )
 }
 
+fn settled_status(status: Option<&str>) -> bool {
+    matches!(
+        status,
+        Some("interrupted" | "cancelled" | "completed" | "failed")
+    )
+}
+
+/// Resolves once a command settles the run while its provider turn is still starting: Stop
+/// found no provider turn and settled the run itself (Node also cancels the start effect), so
+/// the turn must stop. Subscribes before reading, so a commit in between is not missed.
+pub(crate) fn settled_by_command(
+    engine: &Arc<Engine>,
+    run_id: &str,
+) -> impl Future<Output = ()> + Send + 'static {
+    let mut commits = engine.subscribe();
+    let engine = engine.clone();
+    let run_id = run_id.to_owned();
+    async move {
+        if run_settled(&engine, &run_id).await {
+            return;
+        }
+        loop {
+            match commits.recv().await {
+                Ok(published) => {
+                    let Published::Thread { events, .. } = &*published else {
+                        continue;
+                    };
+                    let settles = events.iter().any(|stored| {
+                        stored.event.kind == "run.updated"
+                            && str_field(&stored.event.payload, "id") == Some(run_id.as_str())
+                            && settled_status(str_field(&stored.event.payload, "status"))
+                    });
+                    if settles {
+                        return;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if run_settled(&engine, &run_id).await {
+                        return;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
+}
+
 /// Whether a command already settled the run (Stop before the provider turn started).
 pub(crate) async fn run_settled(engine: &Engine, run_id: &str) -> bool {
     let run_id = run_id.to_owned();
@@ -1048,12 +1098,7 @@ pub(crate) async fn run_settled(engine: &Engine, run_id: &str) -> bool {
         .await
         .ok()
         .flatten()
-        .is_some_and(|run| {
-            matches!(
-                str_field(&run, "status"),
-                Some("interrupted" | "cancelled" | "completed" | "failed")
-            )
-        })
+        .is_some_and(|run| settled_status(str_field(&run, "status")))
 }
 
 /// The checkpoint the run's root scope captures once it settles.
@@ -1086,6 +1131,10 @@ async fn run_turn(
         .request_in_order("session/prompt", prompt_params)
         .await;
     let mut flush_at: Option<tokio::time::Instant> = None;
+    // Stop that found no provider turn settles the run itself; the turn then stops at once.
+    let stopped = settled_by_command(&engine, &start.started.run_id);
+    tokio::pin!(stopped);
+    let mut settled_by_stop = false;
     let outcome = loop {
         let prompt_id = match &prompt {
             Ok(id) => *id,
@@ -1115,6 +1164,10 @@ async fn run_turn(
                         .await;
                     emit(turn.cancel_events(&request));
                 }
+            }
+            () = &mut stopped, if !settled_by_stop => {
+                settled_by_stop = true;
+                let _ = active.interrupt.send(());
             }
             () = flush => {
                 flush_at = None;
@@ -1170,8 +1223,14 @@ async fn run_turn(
             ))
             .driver(Some(&started.driver)),
     ];
-    events.extend(finalize(&engine, started, status, terminal).await);
-    writer.finish(events, checkpoint_effects(started)).await;
+    if settled_by_stop || run_settled(&engine, &started.run_id).await {
+        // The command that stopped the run already settled it and captured its checkpoint.
+        events.extend(terminal);
+        writer.finish(events, Vec::new()).await;
+    } else {
+        events.extend(finalize(&engine, started, status, terminal).await);
+        writer.finish(events, checkpoint_effects(started)).await;
+    }
     let generation = session.turns.load(Ordering::Relaxed);
     tokio::spawn(async move {
         tokio::time::sleep(IDLE_TIMEOUT).await;

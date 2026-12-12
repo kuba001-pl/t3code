@@ -165,13 +165,44 @@ pub struct CodexSession {
     payload: Mutex<Value>,
     /// Inbound traffic routed by native thread id.
     routes: Mutex<HashMap<String, mpsc::UnboundedSender<Inbound>>>,
-    /// App threads this session already reported attached to.
-    bound: Mutex<HashSet<String>>,
+    /// App threads attached to this session, in attach order (`attachedThreadIds`).
+    bound: Mutex<Vec<String>>,
+    phase: Mutex<PhaseState>,
     /// Native threads loaded in this app-server.
     loaded: Mutex<HashSet<String>>,
     turns: Mutex<HashMap<String, Arc<ActiveTurn>>>,
     /// Turns started per app thread; the idle detach only fires if none started since.
     thread_turns: Mutex<HashMap<String, u64>>,
+}
+
+/// What `startupPhase` describes (`currentStartupPhase`): a thread resuming, else the latest
+/// thread whose MCP servers are still starting before its first turn opens.
+#[derive(Default)]
+struct PhaseState {
+    app_by_native: HashMap<String, String>,
+    /// Native threads with MCP servers still starting, in insertion order.
+    starting: Vec<(String, HashSet<String>)>,
+    resuming: Vec<String>,
+    /// Native threads with an open turn.
+    open: HashSet<String>,
+    reported: Option<(&'static str, String)>,
+}
+
+impl PhaseState {
+    fn current(&self) -> Option<(&'static str, String)> {
+        if let Some(thread) = self.resuming.last() {
+            return Some(("resume", thread.clone()));
+        }
+        self.starting.iter().rev().find_map(|(native, _)| {
+            self.app_by_native
+                .get(native)
+                .map(|thread| ("mcp", thread.clone()))
+        })
+    }
+
+    fn forget_starting(&mut self, native: &str) {
+        self.starting.retain(|(starting, _)| starting != native);
+    }
 }
 
 struct ActiveTurn {
@@ -322,7 +353,8 @@ async fn open_session(
             "lastError": null,
         })),
         routes: Mutex::new(HashMap::new()),
-        bound: Mutex::new(HashSet::new()),
+        bound: Mutex::new(Vec::new()),
+        phase: Mutex::new(PhaseState::default()),
         loaded: Mutex::new(HashSet::new()),
         turns: Mutex::new(HashMap::new()),
         thread_turns: Mutex::new(HashMap::new()),
@@ -345,6 +377,17 @@ async fn open_session(
                 Inbound::Exited => None,
                 Inbound::Response { .. } => continue,
             };
+            if let Inbound::Notification { method, params } = &message
+                && method == "mcpServer/startupStatus/updated"
+            {
+                let events = session.on_mcp_startup(params);
+                if let Some(providers) = weak_providers.upgrade()
+                    && !events.is_empty()
+                {
+                    let _ = providers.engine().write(events, Vec::new()).await;
+                }
+                continue;
+            }
             if matches!(message, Inbound::Exited) {
                 for (_, route) in lock(&session.routes).drain() {
                     let _ = route.send(Inbound::Exited);
@@ -444,32 +487,38 @@ pub(crate) async fn start_turn(
     let recorded = start.provider_thread["nativeThreadRef"]["nativeId"]
         .as_str()
         .map(str::to_owned);
-    let attached = lock(&session.bound).insert(start.thread_id.clone());
-    let loads_thread = !recorded
-        .as_ref()
-        .is_some_and(|native| lock(&session.loaded).contains(native));
-    if loads_thread {
-        // Starting or resuming a thread waits on its MCP servers (`startupPhase: "mcp"`).
-        let mut pre = Vec::new();
+    let attached = {
+        let mut bound = lock(&session.bound);
+        let attached = !bound.contains(&start.thread_id);
         if attached {
-            let payload = lock(&session.payload).clone();
-            pre.push(
-                Event::new(
-                    &start.thread_id,
-                    "provider-session.attached",
-                    &now_iso(),
-                    payload,
-                )
-                .driver(Some("codex"))
-                .instance(Some(&instance_id)),
-            );
+            bound.push(start.thread_id.clone());
         }
-        pre.extend(session.set_phase(Some(&start.thread_id)));
+        attached
+    };
+    let write = |events: Vec<Event>| async {
+        if events.is_empty() {
+            return Ok(());
+        }
         providers
             .engine()
-            .write(pre, Vec::new())
+            .write(events, Vec::new())
             .await
-            .map_err(|error| failed(error.to_string()))?;
+            .map(|_| ())
+            .map_err(|error| failed(error.to_string()))
+    };
+    if attached {
+        let payload = lock(&session.payload).clone();
+        write(vec![
+            Event::new(
+                &start.thread_id,
+                "provider-session.attached",
+                &now_iso(),
+                payload,
+            )
+            .driver(Some("codex"))
+            .instance(Some(&instance_id)),
+        ])
+        .await?;
     }
     let (route_tx, mut route_rx) = mpsc::unbounded_channel();
     let native_thread_id = match recorded {
@@ -491,7 +540,20 @@ pub(crate) async fn start_turn(
             } else {
                 "read-only"
             });
-            client.request("thread/resume", params).await?;
+            {
+                let mut phase = lock(&session.phase);
+                phase
+                    .app_by_native
+                    .insert(native.clone(), start.thread_id.clone());
+                phase.resuming.push(start.thread_id.clone());
+            }
+            write(session.report_phase()).await?;
+            let resumed = client.request("thread/resume", params).await;
+            lock(&session.phase)
+                .resuming
+                .retain(|thread| *thread != start.thread_id);
+            write(session.report_phase()).await?;
+            resumed?;
             native
         }
         None => {
@@ -510,6 +572,10 @@ pub(crate) async fn start_turn(
             let native = str_field(&result["thread"], "id")
                 .ok_or_else(|| failed("Codex thread/start returned no thread id."))?
                 .to_owned();
+            lock(&session.phase)
+                .app_by_native
+                .insert(native.clone(), start.thread_id.clone());
+            write(session.report_phase()).await?;
             if !start.thread_title.is_empty() {
                 let _ = client
                     .request(
@@ -529,20 +595,19 @@ pub(crate) async fn start_turn(
 
     // Turn start republishes the session record.
     let payload = lock(&session.payload).clone();
-    let mut events = session_events(
-        &start.thread_id,
-        "codex",
-        &instance_id,
-        &payload,
-        attached && !loads_thread,
-    );
+    let mut events = session_events(&start.thread_id, "codex", &instance_id, &payload, false);
     let (started, begun) = begin_run(
         &start,
         run_id,
         "codex",
         &session.provider_session_id,
         &native_thread_id,
-        |_| {},
+        |thread| {
+            // Codex threads carry no adapter metadata (`withAdapterNativeMetadata`).
+            if thread.get("nativeMetadata").is_none() {
+                thread["nativeMetadata"] = Value::Null;
+            }
+        },
     );
     events.extend(begun);
     providers
@@ -646,25 +711,22 @@ async fn run_turn(
 ) {
     let engine = providers.engine().clone();
     let writer = Writer::new(engine.clone(), started.streaming);
-    // The turn started: the startup phase ends.
-    let mut opening = session.set_phase(None);
+    // The opening turn ends its thread's startup phase.
+    {
+        let mut phase = lock(&session.phase);
+        phase.open.insert(native_thread_id.clone());
+        phase.forget_starting(&native_thread_id);
+    }
+    let mut opening = session.report_phase();
     opening.push(turn.started_event());
     writer.emit(opening);
     let client = session.client.clone();
     let mut flush_at: Option<tokio::time::Instant> = None;
     let mut interrupting = false;
-    // Stop arrived before the turn existed and already settled the run: stop the turn now.
-    let settled_early = run_settled(&engine, &started.run_id).await;
-    if settled_early {
-        interrupting = true;
-        turn.interrupted = true;
-        let _ = client
-            .request(
-                "turn/interrupt",
-                json!({"threadId": native_thread_id, "turnId": turn.ctx.native_turn_id}),
-            )
-            .await;
-    }
+    // Stop that found no provider turn settles the run itself; the turn then stops at once.
+    let stopped = super::settled_by_command(&engine, &started.run_id);
+    tokio::pin!(stopped);
+    let mut settled_by_stop = false;
     let (status, completed_at) = loop {
         let flush = async {
             match flush_at {
@@ -717,6 +779,16 @@ async fn run_turn(
                     writer.emit(turn.cancel_events(&request));
                 }
             }
+            () = &mut stopped, if !settled_by_stop => {
+                settled_by_stop = true;
+                if !interrupting {
+                    interrupting = true;
+                    turn.interrupted = true;
+                    let _ = client
+                        .request("turn/interrupt", json!({"threadId": native_thread_id, "turnId": turn.ctx.native_turn_id}))
+                        .await;
+                }
+            }
             () = flush => {
                 flush_at = None;
                 writer.emit(turn.flush_text());
@@ -730,13 +802,14 @@ async fn run_turn(
         }
     };
     lock(&session.turns).remove(&turn.ctx.provider_turn_id);
+    lock(&session.phase).open.remove(&native_thread_id);
     let pending: Vec<Pending> = lock(&active.pending).drain().map(|(_, p)| p).collect();
     let mut events = Vec::new();
     for request in pending {
         events.extend(turn.cancel_events(&request));
     }
     events.extend(turn.finish(status, &completed_at));
-    if settled_early || run_settled(&engine, &started.run_id).await {
+    if settled_by_stop || run_settled(&engine, &started.run_id).await {
         // The command that stopped the run already settled it and captured its checkpoint.
         writer.finish(events, Vec::new()).await;
     } else {
@@ -780,7 +853,12 @@ async fn detach_idle(
         .await;
     lock(&session.loaded).remove(native_thread_id);
     lock(&session.routes).remove(native_thread_id);
-    lock(&session.bound).remove(thread_id);
+    lock(&session.bound).retain(|bound| bound != thread_id);
+    {
+        let mut phase = lock(&session.phase);
+        phase.app_by_native.remove(native_thread_id);
+        phase.forget_starting(native_thread_id);
+    }
     lock(&session.thread_turns).remove(thread_id);
     let now = now_iso();
     let event = Event::new(
@@ -801,27 +879,28 @@ async fn detach_idle(
 }
 
 impl CodexSession {
-    /// Sets or clears the session's startup phase and republishes the session to every thread
-    /// bound to it.
-    fn set_phase(&self, thread_id: Option<&str>) -> Vec<Event> {
+    /// Republishes the session to every attached thread when its startup phase changed
+    /// (`reportStartupPhase`).
+    fn report_phase(&self) -> Vec<Event> {
         let payload = {
+            let mut phase = lock(&self.phase);
+            let next = phase.current();
+            if next == phase.reported {
+                return Vec::new();
+            }
+            phase.reported.clone_from(&next);
             let mut payload = lock(&self.payload);
             if let Value::Object(object) = &mut *payload {
-                match thread_id {
-                    Some(thread_id) => {
-                        object.insert("startupPhase".into(), json!("mcp"));
-                        object.insert("startupPhaseThreadId".into(), json!(thread_id));
-                    }
-                    None => {
-                        if object.remove("startupPhase").is_none() {
-                            return Vec::new();
-                        }
-                        object.remove("startupPhaseThreadId");
-                    }
+                object.remove("startupPhase");
+                object.remove("startupPhaseThreadId");
+                if let Some((name, thread)) = next {
+                    object.insert("startupPhase".into(), json!(name));
+                    object.insert("startupPhaseThreadId".into(), json!(thread));
                 }
                 object.insert("updatedAt".into(), json!(now_iso()));
             }
-            canonical_session(payload.clone())
+            *payload = canonical_session(payload.clone());
+            payload.clone()
         };
         let instance = str_field(&payload, "providerInstanceId")
             .unwrap_or_default()
@@ -839,6 +918,36 @@ impl CodexSession {
                 .instance(Some(&instance))
             })
             .collect()
+    }
+
+    /// `mcpServer/startupStatus/updated`: a thread's servers are starting until each reports in
+    /// or its turn opens.
+    fn on_mcp_startup(&self, params: &Value) -> Vec<Event> {
+        let (Some(native), Some(name)) = (str_field(params, "threadId"), str_field(params, "name"))
+        else {
+            return Vec::new();
+        };
+        {
+            let mut phase = lock(&self.phase);
+            let index = phase
+                .starting
+                .iter()
+                .position(|(starting, _)| starting == native);
+            let mut servers =
+                index.map_or_else(HashSet::new, |index| phase.starting.remove(index).1);
+            if str_field(params, "status") == Some("starting") {
+                servers.insert(name.to_owned());
+            } else {
+                servers.remove(name);
+            }
+            if !servers.is_empty() && !phase.open.contains(native) {
+                match index {
+                    Some(index) => phase.starting.insert(index, (native.to_owned(), servers)),
+                    None => phase.starting.push((native.to_owned(), servers)),
+                }
+            }
+        }
+        self.report_phase()
     }
 }
 
