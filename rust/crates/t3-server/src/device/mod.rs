@@ -563,7 +563,9 @@ impl DeviceService {
 }
 
 fn summary(device: t3_devices::Device, backend: BackendKind) -> DeviceSummary {
-    let physical = device.platform == Platform::Android && !device.id.starts_with("emulator-");
+    let physical = device.platform == Platform::Android
+        && device.booted
+        && !device.id.starts_with("emulator-");
     let version = match (device.platform, device.os_version) {
         (Platform::Android, Some(v)) if !v.starts_with("Android") => format!("Android {v}"),
         (_, Some(v)) => v,

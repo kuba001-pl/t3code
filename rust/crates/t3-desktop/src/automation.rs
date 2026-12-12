@@ -201,6 +201,81 @@ fn run(
                 );
             }
         }
+        // The right panel and its Device surface, through the same handlers as the UI.
+        "right-panel" => {
+            if workspace.right_panel_open != (rest != "close") {
+                workspace.toggle_right_panel(cx);
+            }
+        }
+        "device-surface" => workspace
+            .device_panel
+            .update(cx, crate::device_panel::DevicePanel::open_surface),
+        "device-refresh" => workspace
+            .device_panel
+            .update(cx, crate::device_panel::DevicePanel::refresh),
+        "device-open" => workspace
+            .device_panel
+            .update(cx, |panel, cx| panel.open_device(rest, cx)),
+        "device-stop" => workspace
+            .device_panel
+            .update(cx, |panel, cx| panel.stop_device(rest, cx)),
+        "device-close" => {
+            let power_off = rest == "power-off";
+            workspace
+                .device_panel
+                .update(cx, |panel, cx| panel.close_device(power_off, cx));
+        }
+        "device-button" => workspace
+            .device_panel
+            .update(cx, |panel, cx| panel.press(rest, cx)),
+        "device-type" => workspace
+            .device_panel
+            .update(cx, |panel, cx| panel.type_text(rest, cx)),
+        "device-key" => workspace
+            .device_panel
+            .update(cx, |panel, cx| panel.press_key(rest, cx)),
+        // `device-tap X Y` and `device-swipe X1 Y1 X2 Y2 [ms]` in normalized 0..1 coordinates.
+        "device-tap" | "device-swipe" => {
+            let numbers: Vec<f32> = rest
+                .split_whitespace()
+                .map(str::parse)
+                .collect::<Result<_, _>>()
+                .map_err(|_| "coordinates are numbers from 0 to 1")?;
+            let (from, to, ms) = match (command, numbers.as_slice()) {
+                ("device-tap", [x, y]) => ((*x, *y), (*x, *y), 60),
+                ("device-swipe", [x1, y1, x2, y2]) => ((*x1, *y1), (*x2, *y2), 400),
+                ("device-swipe", [x1, y1, x2, y2, ms]) => ((*x1, *y1), (*x2, *y2), *ms as u64),
+                _ => return Err("device-tap X Y | device-swipe X1 Y1 X2 Y2 [ms]".into()),
+            };
+            let panel = workspace.device_panel.clone();
+            panel.update(cx, |panel, cx| {
+                panel.touch(crate::device_stream::Phase::Begin, from.0, from.1, cx);
+            });
+            // A real gesture spans time: the move and release follow on a timer.
+            cx.spawn(async move |_, cx| {
+                const STEPS: u64 = 4;
+                for step in 1..=STEPS {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(ms / STEPS))
+                        .await;
+                    let t = step as f32 / STEPS as f32;
+                    let (x, y) = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+                    let phase = if step == STEPS {
+                        crate::device_stream::Phase::End
+                    } else {
+                        crate::device_stream::Phase::Move
+                    };
+                    let _ = panel.update(cx, |panel, cx| panel.touch(phase, x, y, cx));
+                }
+            })
+            .detach();
+        }
+        "device-screenshot" => workspace
+            .device_panel
+            .update(cx, crate::device_panel::DevicePanel::screenshot),
+        "device-record" => workspace
+            .device_panel
+            .update(cx, crate::device_panel::DevicePanel::record),
         other => return Err(format!("unknown command {other}")),
     }
     Ok(())

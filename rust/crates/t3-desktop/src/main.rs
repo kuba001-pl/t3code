@@ -6,6 +6,8 @@ mod automation;
 mod bridge;
 mod composer;
 mod credentials;
+mod device_panel;
+mod device_stream;
 mod model_name;
 mod project_icon;
 mod session;
@@ -24,7 +26,7 @@ use gpui_kit::{
 use theme::{Appearance, Theme};
 use workspace::Workspace;
 
-actions!(t3, [ToggleAppearance, ToggleSidebar]);
+actions!(t3, [ToggleAppearance, ToggleSidebar, ToggleRightPanel]);
 
 pub fn set_appearance(appearance: Appearance, cx: &mut App) {
     let theme = Theme::new(appearance);

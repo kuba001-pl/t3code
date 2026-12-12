@@ -7037,10 +7037,13 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "gpui-kit",
+ "image",
+ "reqwest",
  "serde",
  "serde_json",
  "t3-client",
  "tokio",
+ "tokio-tungstenite 0.30.0",
  "url",
 ]
 

@@ -24,7 +24,7 @@ use crate::session::{Selection, Session, ThreadModel};
 use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, RADIUS_XL, TOPBAR_HEIGHT, Theme};
 use crate::timeline::{Row, answered_lines, entry_label, is_live};
 use crate::ui::{ButtonKind, button, icon, theme};
-use crate::{ToggleSidebar, time};
+use crate::{ToggleRightPanel, ToggleSidebar, time};
 
 /// `text-sm leading-relaxed`.
 const BODY_LINE: gpui_kit::Pixels = px(22.75);
@@ -130,7 +130,16 @@ impl ThreadView {
                     .gap_1()
                     .child(tool("square-menu"))
                     .child(tool("panel-bottom"))
-                    .child(tool("panel-right")),
+                    .child(
+                        tool("panel-right")
+                            .id("toggle-right-panel")
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(ToggleRightPanel), cx);
+                            }),
+                    ),
             )
             .into_any_element()
     }
