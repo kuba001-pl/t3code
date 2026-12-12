@@ -1678,6 +1678,140 @@ pub fn cancel_unsettled(
     Ok(())
 }
 
+/// Titles default to the first message, so a tombstone cannot keep the real one.
+const DELETED_THREAD_TITLE: &str = "Deleted thread";
+
+/// Thread tables that hold conversation text (`DELETED_THREAD_CONTENT_TABLES`).
+const DELETED_THREAD_CONTENT_TABLES: &[&str] = &[
+    "orchestration_v2_turn_item_positions",
+    "orchestration_v2_projection_turn_items",
+    "orchestration_v2_projection_messages",
+    "orchestration_v2_projection_nodes",
+    "orchestration_v2_projection_runs",
+    "orchestration_v2_projection_subagents",
+    "orchestration_v2_projection_context_handoffs",
+    "orchestration_v2_projection_runtime_requests",
+    "orchestration_v2_projection_plans",
+    "mcp_app_model_context",
+    "projection_thread_messages",
+];
+
+/// The `thread-content.purge` effect (`ProjectionMaintenance.purgeDeletedThread`): a deleted
+/// thread nothing live still shows keeps only its tombstone row, its created/deleted events and
+/// the metadata storage cleanup reads.
+pub fn purge_deleted_thread(
+    connection: &Connection,
+    thread_id: &str,
+    now: &str,
+) -> rusqlite::Result<()> {
+    let purgeable: bool = connection.query_row(
+        "WITH RECURSIVE shown(thread_id) AS (
+           SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL
+           UNION
+           SELECT transfer.source_thread_id
+           FROM orchestration_v2_projection_context_transfers AS transfer
+           JOIN orchestration_v2_projection_threads AS target
+             ON target.thread_id = transfer.target_thread_id
+           WHERE transfer.type = 'merge_back' AND transfer.status = 'pending'
+             AND target.deleted_at IS NULL
+           UNION
+           SELECT json_extract(fork.payload_json, '$.forkedFrom.threadId')
+           FROM shown
+           JOIN orchestration_v2_projection_threads AS fork ON fork.thread_id = shown.thread_id
+           WHERE json_extract(fork.payload_json, '$.forkedFrom.type') = 'run'
+         )
+         SELECT EXISTS (
+           SELECT 1 FROM orchestration_v2_projection_threads AS thread
+           WHERE thread.thread_id = ?1 AND thread.deleted_at IS NOT NULL
+             AND thread.thread_id NOT IN (SELECT thread_id FROM shown WHERE thread_id IS NOT NULL)
+             AND NOT EXISTS (
+               SELECT 1 FROM orchestration_v2_effect_outbox AS effect
+               WHERE effect.thread_id = thread.thread_id
+                 AND effect.status IN ('pending', 'running')
+                 AND effect.effect_type NOT IN ('thread-content.purge', 'thread-title.generate'))
+             AND NOT EXISTS (
+               SELECT 1 FROM orchestration_v2_projection_subagents AS task
+               JOIN orchestration_v2_projection_threads AS parent
+                 ON parent.thread_id = task.thread_id
+               WHERE task.child_thread_id = thread.thread_id
+                 AND task.status IN ('idle', 'pending', 'running', 'waiting')
+                 AND parent.deleted_at IS NULL))",
+        [thread_id],
+        |row| row.get(0),
+    )?;
+    if !purgeable {
+        return Ok(());
+    }
+    let tombstone = "(SELECT json_remove(json_set(payload_json, '$.title', ?2), '$.guestShare')
+                      FROM orchestration_v2_projection_threads WHERE thread_id = ?1)";
+    connection.execute(
+        "UPDATE orchestration_events
+         SET payload_json = json_remove(json_set(payload_json, '$.title', ?2), '$.guestShare')
+         WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ?1
+           AND event_type IN ('thread.created', 'thread.deleted')",
+        params![thread_id, DELETED_THREAD_TITLE],
+    )?;
+    connection.execute(
+        &format!(
+            "UPDATE orchestration_events
+             SET event_type = 'thread.deleted', payload_json = {tombstone}, metadata_json = '{{}}'
+             WHERE sequence = (SELECT MAX(sequence) FROM orchestration_events
+                               WHERE application_event_version = 2 AND aggregate_kind = 'thread'
+                                 AND stream_id = ?1)
+               AND event_type NOT IN ('thread.created', 'thread.deleted')
+               AND NOT (event_type = 'run.updated'
+                        AND json_extract(payload_json, '$.status') = 'running')"
+        ),
+        params![thread_id, DELETED_THREAD_TITLE],
+    )?;
+    for table in DELETED_THREAD_CONTENT_TABLES {
+        connection.execute(&format!("DELETE FROM {table} WHERE thread_id = ?1"), [thread_id])?;
+    }
+    connection.execute(
+        "DELETE FROM orchestration_events
+         WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ?1
+           AND event_type NOT IN ('thread.created', 'thread.deleted')
+           AND NOT (event_type = 'run.updated'
+                    AND json_extract(payload_json, '$.status') = 'running')
+           AND sequence < (SELECT MAX(sequence) FROM orchestration_events
+                           WHERE application_event_version = 2 AND aggregate_kind = 'thread'
+                             AND stream_id = ?1)",
+        [thread_id],
+    )?;
+    connection.execute(
+        "DELETE FROM orchestration_v2_effect_outbox
+         WHERE thread_id = ?1 AND status IN ('succeeded', 'cancelled')",
+        [thread_id],
+    )?;
+    connection.execute(
+        "UPDATE orchestration_v2_effect_outbox
+         SET payload_json = CASE
+               WHEN json_type(payload_json, '$.title') = 'text'
+                 THEN json_set(payload_json, '$.title', ?2)
+               ELSE json_remove(payload_json, '$.feedback', '$.answers') END,
+             last_error = NULL
+         WHERE thread_id = ?1 AND status = 'failed'",
+        params![thread_id, DELETED_THREAD_TITLE],
+    )?;
+    connection.execute(
+        "UPDATE orchestration_v2_legacy_imports SET transcript_imported_at = ?2
+         WHERE thread_id = ?1 AND transcript_imported_at IS NULL",
+        params![thread_id, now],
+    )?;
+    connection.execute(
+        "UPDATE projection_threads SET title = ?2 WHERE thread_id = ?1",
+        params![thread_id, DELETED_THREAD_TITLE],
+    )?;
+    connection.execute(
+        &format!(
+            "UPDATE orchestration_v2_projection_threads SET title = ?2, payload_json = {tombstone}
+             WHERE thread_id = ?1 AND deleted_at IS NOT NULL"
+        ),
+        params![thread_id, DELETED_THREAD_TITLE],
+    )?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------------------
 // thread.fork
 
@@ -2105,6 +2239,40 @@ pub fn decide_rollback(connection: &Connection, cmd: &Cmd<'_>, now: &str) -> Res
             &format!("provider-thread.rollback:{provider_thread_id}:{checkpoint_id}"),
             request,
         )],
+    })
+}
+
+/// `ROLLBACK_FAILED_MESSAGE`.
+pub const ROLLBACK_FAILED: &str = "The provider could not roll back this conversation. Try again; if it keeps failing, check the provider and server logs.";
+
+/// `checkpoint.rollback.fail` (`dispatchCheckpointRollbackFail`): the thread shows the failure.
+pub fn decide_rollback_fail(
+    connection: &Connection,
+    thread_id: &str,
+    request_id: &str,
+    message: &str,
+    now: &str,
+) -> Result<Plan, Refusal> {
+    let thread = load_thread(connection, thread_id)?;
+    if !is_null(&thread, "deletedAt") {
+        return refuse(NO_EVENTS);
+    }
+    if str_field(&thread, "rollbackRequestId") != Some(request_id) {
+        return refuse(format!(
+            "Rollback {request_id} is no longer the thread's current rollback."
+        ));
+    }
+    let mut updated = thread;
+    updated["rollbackFailure"] = json!({"requestId": request_id, "message": message});
+    updated["updatedAt"] = json!(now);
+    Ok(Plan {
+        events: vec![thread_event(
+            thread_id,
+            "thread.metadata-updated",
+            now,
+            updated,
+        )],
+        effects: Vec::new(),
     })
 }
 

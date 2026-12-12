@@ -237,6 +237,10 @@ pub fn commit(
             "UPDATE orchestration_command_receipts SET result_sequence = ?2 WHERE command_id = ?1",
             params![command.command_id, sequence],
         )?;
+        if stored.is_empty() {
+            // Nothing to publish: the receipt answers with the thread's latest sequence.
+            return Ok(Outcome::Replayed(sequence));
+        }
     }
     Ok(Outcome::Committed(stored))
 }

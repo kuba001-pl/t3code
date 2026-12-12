@@ -1355,6 +1355,20 @@ pub fn decide_respond(
             Event::new(thread_id, "turn-item.updated", &now, item).node(item_node.as_deref())
         ));
     }
+    // An answered question wakes a snoozed thread.
+    if str_field(&request, "kind") == Some("user_input") && resolved_status == "completed" {
+        let thread = super::mutations::load_thread(connection, thread_id)?;
+        if thread.get("snoozedUntil").is_some_and(|s| !s.is_null()) {
+            let mut awake = thread;
+            awake["snoozedUntil"] = Value::Null;
+            awake["snoozedAt"] = Value::Null;
+            awake["updatedAt"] = json!(now);
+            let instance = str_field(&awake, "providerInstanceId").map(str::to_owned);
+            events.push(
+                Event::new(thread_id, "thread.unsnoozed", &now, awake).instance(instance.as_deref()),
+            );
+        }
+    }
     let mut request_effect = json!({
         "type": "runtime-request.respond",
         "providerSessionId": provider_session_id,
