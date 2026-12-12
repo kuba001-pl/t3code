@@ -17,6 +17,9 @@ base64 = "0.22"
 futures-util.workspace = true
 getrandom = "0.3"
 hmac = "0.12"
+# Thread open picks fold queries like the palette (NFKD, marks, NFC).
+icu_normalizer = "2"
+icu_properties = "2"
 # Device frames: decode PNG stills, encode JPEG for viewers.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 regex = "1"

@@ -11,6 +11,8 @@ pub mod engine;
 pub mod ids;
 pub mod live;
 pub mod mcp_tools;
+pub mod mutations;
+pub mod opens;
 pub mod runtime;
 pub mod shell;
 pub mod sink;

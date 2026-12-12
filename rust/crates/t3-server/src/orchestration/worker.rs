@@ -393,7 +393,56 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
                 .map(|_| ())
                 .map_err(|error| error.to_string())
         }
-        "delegated-tasks.stop" => Ok(()),
+        "provider-thread.rollback" => {
+            // Rewinding an agent session (a fresh session replaying the kept history) is not
+            // ported; the thread reports the failed rollback as Node does when it gives up.
+            let thread_id = effect.thread_id.clone();
+            let request_id = effect.command_id.clone();
+            let _ = orchestrator
+                .engine
+                .command(
+                    OwnedCommand {
+                        command_id: format!("{}:rollback-failed", effect.command_id),
+                        command_type: "checkpoint.rollback.fail".into(),
+                        thread_id: thread_id.clone(),
+                    },
+                    move |connection| {
+                        super::mutations::decide_rollback_fail(
+                            connection,
+                            &thread_id,
+                            &request_id,
+                            super::mutations::ROLLBACK_FAILED,
+                            &now_iso(),
+                        )
+                    },
+                )
+                .await;
+            Err("conversation rollback is not supported by this server yet".into())
+        }
+        "thread-content.purge" => {
+            let thread_id = effect.thread_id.clone();
+            orchestrator
+                .engine
+                .write_raw(move |connection| {
+                    super::mutations::purge_deleted_thread(connection, &thread_id, &now_iso())?;
+                    Ok(((), None))
+                })
+                .await
+                .map_err(|error| error.to_string())
+        }
+        "provider-session.detach" => {
+            orchestrator
+                .providers
+                .detach(str_field(payload, "providerSessionId").unwrap_or_default())
+                .await;
+            Ok(())
+        }
+        // No terminals, previews, scheduled tasks or session titles exist on this server.
+        "delegated-tasks.stop"
+        | "terminal.cleanup"
+        | "preview.cleanup"
+        | "scheduled-tasks.cleanup"
+        | "provider-session.apply-thread-title" => Ok(()),
         other => Err(format!("{other} effects are not supported by this server")),
     };
     let effect_id = effect.effect_id.clone();
@@ -408,6 +457,10 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
         .engine
         .write_raw(move |connection| Ok((settle(connection, &effect_id, error.as_deref())?, None)))
         .await;
+    if effect.effect_type == "checkpoint.capture" {
+        // The run-end reaction waits for the capture to settle, then starts the next queued run.
+        orchestrator.start_next_queued_run(&effect.thread_id).await;
+    }
     orchestrator.engine.work.notify_one();
 }
 

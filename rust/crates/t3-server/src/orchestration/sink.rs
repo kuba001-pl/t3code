@@ -237,6 +237,10 @@ pub fn commit(
             "UPDATE orchestration_command_receipts SET result_sequence = ?2 WHERE command_id = ?1",
             params![command.command_id, sequence],
         )?;
+        if stored.is_empty() {
+            // Nothing to publish: the receipt answers with the thread's latest sequence.
+            return Ok(Outcome::Replayed(sequence));
+        }
     }
     Ok(Outcome::Committed(stored))
 }
@@ -412,6 +416,17 @@ fn touches_thread(kind: &str) -> bool {
 
 /// `ProjectionStore.apply` for the event types this server emits.
 pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
+    if event.kind == "thread.visit-recorded" {
+        // A partial payload: the row takes the visit merged into the stored thread.
+        let Ok(mut thread) = super::mutations::load_thread(connection, &event.thread_id) else {
+            return Ok(());
+        };
+        super::mutations::apply_visit(&mut thread, &event.payload);
+        let mut visited = event.clone();
+        visited.kind = "thread.visited";
+        visited.payload = super::mutations::canonical_thread(thread);
+        return apply(connection, &visited);
+    }
     let p = &event.payload;
     let json = p.to_string();
     match event.kind {
@@ -442,6 +457,55 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
                     text(p, "updatedAt"),
                     text(p, "archivedAt"),
                     text(p, "deletedAt"),
+                    json
+                ],
+            )?;
+            if event.kind == "thread.created" && str_field(&p["forkedFrom"], "type") == Some("run")
+            {
+                connection.execute(
+                    "UPDATE orchestration_v2_projection_threads
+                     SET fork_run_ids_json = (
+                       SELECT json_group_array(run_id) FROM orchestration_v2_projection_runs
+                       WHERE thread_id = ?2
+                         AND ordinal <= (SELECT ordinal FROM orchestration_v2_projection_runs
+                                         WHERE thread_id = ?2 AND run_id = ?3)
+                         AND status <> 'rolled_back')
+                     WHERE thread_id = ?1 AND fork_run_ids_json IS NULL",
+                    params![
+                        event.thread_id,
+                        text(&p["forkedFrom"], "threadId"),
+                        text(&p["forkedFrom"], "runId")
+                    ],
+                )?;
+            }
+        }
+        "provider-session.detached" => {
+            connection.execute(
+                "DELETE FROM orchestration_v2_projection_provider_session_bindings
+                 WHERE provider_session_id = ?1 AND thread_id = ?2",
+                params![text(p, "providerSessionId"), event.thread_id],
+            )?;
+        }
+        "context-transfer.created" | "context-transfer.updated" => {
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_context_transfers (context_transfer_id,
+                   source_thread_id, target_thread_id, target_run_id, type, status, updated_at,
+                   payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(context_transfer_id) DO UPDATE SET
+                   source_thread_id = excluded.source_thread_id,
+                   target_thread_id = excluded.target_thread_id,
+                   target_run_id = excluded.target_run_id, type = excluded.type,
+                   status = excluded.status, updated_at = excluded.updated_at,
+                   payload_json = excluded.payload_json",
+                params![
+                    text(p, "id"),
+                    text(p, "sourceThreadId"),
+                    text(p, "targetThreadId"),
+                    text(p, "targetRunId"),
+                    text(p, "type"),
+                    text(p, "status"),
+                    text(p, "updatedAt"),
                     json
                 ],
             )?;

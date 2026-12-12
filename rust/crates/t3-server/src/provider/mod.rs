@@ -679,6 +679,15 @@ impl Providers {
         }
     }
 
+    /// The `provider-session.detach` effect: an agent session serves one thread, so detaching
+    /// it releases the process. Nothing is recorded for the detached thread.
+    pub async fn detach(&self, provider_session_id: &str) {
+        let session = self.sessions.lock().await.remove(provider_session_id);
+        if let Some(session) = session {
+            session.client.kill().await;
+        }
+    }
+
     /// Stops every agent process (server shutdown).
     pub async fn shutdown(&self) {
         for (_, session) in self.sessions.lock().await.drain() {

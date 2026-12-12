@@ -14,7 +14,11 @@
 //! `--approve <decision>`, `--answer <text>`, `--interrupt` (stop the run once it is running),
 //! `--interrupt-on-request` (stop the run while its first approval or question waits),
 //! `--errors` (provoke typed failures and defects), `--idle <secs>` (sit idle with streams open),
-//! `--ping-idle <secs>`, `--capture <file.ndjson>`, `--timeout <secs>`.
+//! `--ping-idle <secs>`, `--capture <file.ndjson>`, `--timeout <secs>`,
+//! `--dispatch <json>` (repeatable: raw commands sent once the thread stream synchronized,
+//! `$THREAD` replaced and a missing `commandId` filled; the stream then settles for 2s),
+//! `--queue <text>` / `--queue-auto <text>` (once the run is running, send a follow-up as the web
+//! composer's queue or auto mode, then wait for both runs).
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -23,7 +27,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use t3_client::t3_protocol::commands::{
-    Command, InitialMessage, MessageDispatch, RuntimeRequestRespond, ThreadLaunch,
+    Command, DispatchMode, InitialMessage, MessageDispatch, RuntimeRequestRespond, ThreadLaunch,
     WorkspaceStrategy,
 };
 use t3_client::t3_protocol::common::{
@@ -63,6 +67,8 @@ struct Args {
     idle: u64,
     ping_idle: Option<u64>,
     timeout: u64,
+    dispatch: Vec<String>,
+    queue: Option<(String, bool)>,
 }
 
 fn parse_args() -> Result<Args, Error> {
@@ -93,6 +99,9 @@ fn parse_args() -> Result<Args, Error> {
             "--idle" => args.idle = value()?.parse()?,
             "--ping-idle" => args.ping_idle = Some(value()?.parse()?),
             "--timeout" => args.timeout = value()?.parse()?,
+            "--dispatch" => args.dispatch.push(value()?),
+            "--queue" => args.queue = Some((value()?, false)),
+            "--queue-auto" => args.queue = Some((value()?, true)),
             other => return Err(format!("unknown flag {other}").into()),
         }
     }
@@ -355,7 +364,9 @@ async fn main() -> Result<(), Error> {
     let mut interrupted = false;
     let mut current_run: Option<String> = None;
     let mut saw_activity = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(args.timeout);
+    let mut queued = false;
+    let mut finished_runs = HashSet::new();
+    let mut deadline = tokio::time::Instant::now() + Duration::from_secs(args.timeout);
     loop {
         let next = tokio::time::timeout_at(deadline, thread.next()).await;
         let Ok(next) = next else {
@@ -411,7 +422,21 @@ async fn main() -> Result<(), Error> {
             }
             ThreadStreamItem::Synchronized => {
                 println!("thread synchronized");
-                if !sent && let Some(text) = &args.send {
+                if !args.dispatch.is_empty() && !sent {
+                    for raw in &args.dispatch {
+                        let mut command: Value =
+                            serde_json::from_str(&raw.replace("$THREAD", &thread_id))?;
+                        if command.get("commandId").is_none() {
+                            command["commandId"] = json!(new_id());
+                        }
+                        let result = client
+                            .call::<Value>("orchestration.dispatchCommand", command.clone())
+                            .await;
+                        println!("dispatch {}: {result:?}", command["type"]);
+                    }
+                    sent = true;
+                    deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                } else if !sent && let Some(text) = &args.send {
                     let dispatch = Command::MessageDispatch(MessageDispatch::new(&thread_id, text));
                     let result = client.dispatch(&dispatch).await?;
                     println!("dispatched message.dispatch: sequence {}", result.sequence);
@@ -516,6 +541,22 @@ async fn main() -> Result<(), Error> {
                         }
                     }
                     DomainEventBody::RunUpdated(run)
+                        if args.queue.is_some() && !queued && run.status == RunStatus::Running =>
+                    {
+                        queued = true;
+                        let (text, auto) = args.queue.clone().unwrap_or_default();
+                        let mut dispatch = MessageDispatch::new(&thread_id, &text);
+                        if !auto {
+                            dispatch.dispatch_mode = DispatchMode::QueueAfterActive;
+                            dispatch.delivery_intent = None;
+                        }
+                        let result = client.dispatch(&Command::MessageDispatch(dispatch)).await?;
+                        println!(
+                            "  queued a follow-up behind {}: sequence {}",
+                            run.id, result.sequence
+                        );
+                    }
+                    DomainEventBody::RunUpdated(run)
                         if args.interrupt && !interrupted && run.status == RunStatus::Running =>
                     {
                         interrupted = true;
@@ -543,9 +584,15 @@ async fn main() -> Result<(), Error> {
                 }
                 if let DomainEventBody::RunUpdated(run) = &event.body {
                     saw_activity |= run.status.is_active();
-                    if saw_activity && !run.status.is_active() {
+                    if saw_activity
+                        && !run.status.is_active()
+                        && run.status != RunStatus::Queued
+                        && finished_runs.insert(run.id.clone())
+                    {
                         println!("run finished: {:?}", run.status);
-                        break;
+                        if finished_runs.len() > usize::from(queued) {
+                            break;
+                        }
                     }
                 }
             }

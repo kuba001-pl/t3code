@@ -43,6 +43,9 @@ pub enum CommitError {
     Refused(#[from] Refusal),
     #[error("{0}")]
     Storage(String),
+    /// The payload does not decode as the command's schema.
+    #[error("{0}")]
+    Invalid(String),
 }
 
 impl From<SinkError> for CommitError {
