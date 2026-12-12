@@ -1014,6 +1014,28 @@ pub fn decide_thread_mutation(
             .is_some_and(|path| *path != or_null(&thread, "worktreePath"));
     let tool_overrides_changed = cmd.kind == "thread.tool-overrides.set"
         && !tool_overrides_equal(cmd.get("toolOverrides"), thread.get("toolOverrides"));
+    let mut selection_sessions = Vec::new();
+    if cmd.kind == "thread.model-selection.set" {
+        let target = cmd.get("modelSelection").cloned().unwrap_or(Value::Null);
+        let instance = str_field(&target, "instanceId").unwrap_or_default();
+        if Some(instance) != str_field(&thread, "providerInstanceId") {
+            return refuse(
+                "Switching a thread to another provider instance is not supported by this server yet.",
+            );
+        }
+        // A session that cannot switch models in place restarts for the new one.
+        selection_sessions = live_sessions(connection, tid)?
+            .into_iter()
+            .filter(|session| {
+                session["capabilities"]["sessions"]["supportsModelSwitchInSession"] != json!(true)
+            })
+            .collect();
+        if !selection_sessions.is_empty() && runs(connection, tid)?.iter().any(is_active_run) {
+            return refuse(format!(
+                "Thread {tid} has an active turn. Wait for it to finish, then retry the provider selection change."
+            ));
+        }
+    }
     let detaching = match cmd.kind {
         "thread.archive" | "thread.settle" => true,
         // Agent sessions cannot switch runtime mode in place.
@@ -1023,7 +1045,7 @@ pub fn decide_thread_mutation(
     let sessions = if detaching {
         live_sessions(connection, tid)?
     } else {
-        Vec::new()
+        selection_sessions
     };
     if cmd.kind == "thread.metadata.update"
         && !sessions.is_empty()
@@ -1369,6 +1391,13 @@ pub fn decide_thread_mutation(
             t["interactionMode"] = or_null(cmd.value, "interactionMode");
             t["updatedAt"] = json!(now);
             "thread.interaction-mode-updated"
+        }
+        "thread.model-selection.set" => {
+            let selection = or_null(cmd.value, "modelSelection");
+            t["providerInstanceId"] = or_null(&selection, "instanceId");
+            t["modelSelection"] = selection;
+            t["updatedAt"] = json!(now);
+            "thread.model-selection-updated"
         }
         other => return refuse(format!("{other} is not supported by this server yet.")),
     };

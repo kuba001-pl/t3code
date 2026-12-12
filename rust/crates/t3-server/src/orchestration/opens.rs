@@ -153,7 +153,8 @@ pub fn record_thread_open(previous: Option<&Value>, at_ms: i64, query: Option<&s
             next["scoredAt"] = number(last);
         }
         next["picks"] = Value::Array(picks);
-        return next;
+        // Encoded in `OrchestrationV2ThreadOpens` field order.
+        return super::commands::reorder(next, &["openedAt", "scoredAt", "score", "picks"]);
     }
     let score = match (previous, last_scored_at) {
         (Some(previous), Some(last)) => {

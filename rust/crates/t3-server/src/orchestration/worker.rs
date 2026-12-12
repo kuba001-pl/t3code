@@ -392,8 +392,6 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
                 .await
                 .map(|_| ())
                 .map_err(|error| error.to_string());
-            // The run-end reaction waits for the capture, then starts the next queued run.
-            orchestrator.start_next_queued_run(&effect.thread_id).await;
             captured
         }
         "provider-thread.rollback" => {
@@ -460,6 +458,10 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
         .engine
         .write_raw(move |connection| Ok((settle(connection, &effect_id, error.as_deref())?, None)))
         .await;
+    if effect.effect_type == "checkpoint.capture" {
+        // The run-end reaction waits for the capture to settle, then starts the next queued run.
+        orchestrator.start_next_queued_run(&effect.thread_id).await;
+    }
     orchestrator.engine.work.notify_one();
 }
 

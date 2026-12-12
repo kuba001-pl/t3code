@@ -337,17 +337,24 @@ impl Orchestrator {
                 thread_id,
                 run_id,
                 reason,
-                ..
+                hold_queue,
             } => {
                 self.engine
                     .command(owned, move |connection| {
-                        commands::decide_interrupt(
+                        let mut plan = commands::decide_interrupt(
                             connection,
                             &command_id,
                             &thread_id,
                             Some(&run_id),
                             reason.as_deref(),
-                        )
+                        )?;
+                        // Only the Stop button (`holdQueue`) also stops delegated tasks.
+                        if hold_queue != Some(true) {
+                            plan.effects.retain(|effect| {
+                                effect.request["type"] != json!("delegated-tasks.stop")
+                            });
+                        }
+                        Ok(plan)
                     })
                     .await
             }
@@ -451,6 +458,7 @@ const MUTATIONS: &[&str] = &[
     "thread.issue.unlink",
     "thread.runtime-mode.set",
     "thread.interaction-mode.set",
+    "thread.model-selection.set",
 ];
 
 /// The client command union (`OrchestrationV2Command`): every member, so an unknown type fails
@@ -580,6 +588,7 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
         "thread.tag.set" => &["tagged"],
         "thread.group.set" => &["group"],
         "thread.tool-overrides.set" => &["toolOverrides"],
+        "thread.model-selection.set" => &["modelSelection"],
         "thread.pull-request.link" | "thread.pull-request.unlink" => &["number"],
         "thread.fork" => &["sourcePoint"],
         _ => &[],
