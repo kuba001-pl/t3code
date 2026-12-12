@@ -31,7 +31,7 @@ pub enum Gesture {
 }
 
 pub struct InputQueue {
-    tx: mpsc::UnboundedSender<Gesture>,
+    tx: mpsc::Sender<Gesture>,
     task: AbortHandle,
 }
 
@@ -44,10 +44,13 @@ impl Drop for InputQueue {
 /// A touch that ends within this distance (a fraction of the screen) and time is a tap.
 const TAP_SLOP: f64 = 0.02;
 const LONG_PRESS: Duration = Duration::from_millis(500);
+/// Gestures waiting for the backend. Each backend call takes tens of milliseconds, so a client
+/// sending faster than that (pointer moves, a held key) fills this and the rest are dropped.
+const QUEUE: usize = 64;
 
 impl InputQueue {
     pub fn start(backend: Arc<dyn DeviceBackend>, device: String) -> Arc<Self> {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Gesture>();
+        let (tx, mut rx) = mpsc::channel::<Gesture>(QUEUE);
         let task = tokio::spawn(async move {
             let mut worker = Worker {
                 backend,
@@ -71,8 +74,10 @@ impl InputQueue {
         })
     }
 
+    /// Queues a gesture, or drops it while the queue is full. A dropped move only loses a
+    /// point the swipe passed through: a swipe runs from its begin to its end.
     pub fn send(&self, gesture: Gesture) {
-        let _ = self.tx.send(gesture);
+        let _ = self.tx.try_send(gesture);
     }
 }
 

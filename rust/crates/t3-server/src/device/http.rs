@@ -29,7 +29,7 @@ use t3_devices::Button;
 use super::input::{Gesture, Phase};
 use super::{DeviceError, HUB_BASE_PATH};
 use crate::SharedState;
-use crate::auth::{CredentialFailure, Session};
+use crate::auth::{CredentialFailure, MCP_CLIENT_SUBJECT, Session};
 
 const READ: &str = "orchestration:read";
 const OPERATE: &str = "orchestration:operate";
@@ -78,7 +78,18 @@ async fn authenticate(
     let session = state
         .read(move |connection| {
             Ok(match ticket {
-                Some(ticket) => inner.auth.verify_ticket_for(connection, &ticket, "media"),
+                // `authenticate` refuses MCP and peer-link sessions; a ticket minted for one is
+                // refused the same way.
+                Some(ticket) => inner
+                    .auth
+                    .verify_ticket_for(connection, &ticket, "media")
+                    .and_then(|session| {
+                        if session.subject == MCP_CLIENT_SUBJECT {
+                            Err(CredentialFailure::Invalid)
+                        } else {
+                            Ok(session)
+                        }
+                    }),
                 None => inner.auth.authenticate(connection, &headers),
             })
         })
