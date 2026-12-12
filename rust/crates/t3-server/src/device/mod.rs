@@ -513,6 +513,14 @@ impl DeviceService {
         Ok(hub)
     }
 
+    /// The live view of a device someone is already watching, without starting one.
+    pub fn watching(&self, device_id: &str) -> Option<watch::Receiver<live::LiveState>> {
+        lock(&self.live)
+            .get(device_id)
+            .and_then(Weak::upgrade)
+            .map(|hub| hub.state())
+    }
+
     /// The device's input queue, shared by every panel driving it.
     async fn input(&self, device_id: &str) -> Result<Arc<input::InputQueue>, DeviceError> {
         if let Some(queue) = lock(&self.inputs).get(device_id).and_then(Weak::upgrade) {

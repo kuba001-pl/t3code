@@ -420,6 +420,9 @@ mod proto {
         /// 0 PNG, 1 RGBA8888, 2 RGB888.
         #[prost(int32, tag = "1")]
         pub format: i32,
+        /// Output only: how the emulator already turned the image (its sensor's rotation).
+        #[prost(message, optional, tag = "2")]
+        pub rotation: Option<Rotation>,
         #[prost(uint32, tag = "3")]
         pub width: u32,
         #[prost(uint32, tag = "4")]
@@ -438,11 +441,58 @@ mod proto {
         pub seq: u32,
     }
 
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Rotation {
+        /// Quarter turns: 0 portrait, 1 landscape, 2 reverse portrait, 3 reverse landscape.
+        #[prost(int32, tag = "1")]
+        pub rotation: i32,
+    }
+
     pub const RGB888: i32 = 2;
 }
 
-/// Streams the emulator's screen scaled to fit `max_side` pixels.
-pub(crate) async fn stream_emulator(grpc: EmulatorGrpc, max_side: u32) -> Result<LiveFrames> {
+/// Turns an RGB888 image `quarters` quarter turns counter-clockwise. Returns the new size.
+pub(crate) fn rotate_rgb(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    quarters: u32,
+) -> (u32, u32, Vec<u8>) {
+    let (w, h) = (width as usize, height as usize);
+    let quarters = quarters % 4;
+    if quarters == 0 {
+        return (width, height, data[..w * h * 3].to_vec());
+    }
+    let (nw, nh) = if quarters == 2 { (w, h) } else { (h, w) };
+    let mut out = vec![0u8; w * h * 3];
+    for ny in 0..nh {
+        for nx in 0..nw {
+            let (x, y) = match quarters {
+                1 => (w - 1 - ny, nx),
+                2 => (w - 1 - nx, h - 1 - ny),
+                _ => (ny, h - 1 - nx),
+            };
+            let from = (y * w + x) * 3;
+            let to = (ny * nw + nx) * 3;
+            out[to..to + 3].copy_from_slice(&data[from..from + 3]);
+        }
+    }
+    (nw as u32, nh as u32, out)
+}
+
+/// Streams the emulator's screen scaled to fit `max_side` pixels, upright.
+///
+/// The emulator turns its image by its sensor's rotation only. When Android rotates its display
+/// on its own (an app locked to landscape, the rotation setting), the content lies sideways in
+/// the image, so it is turned by `display` (Android's display rotation, in quarter turns) less
+/// the sensor's. `activity` is notified on each new image, so whoever keeps `display` current
+/// only reads it while the screen changes.
+pub(crate) async fn stream_emulator(
+    grpc: EmulatorGrpc,
+    max_side: u32,
+    mut display: tokio::sync::watch::Receiver<u32>,
+    activity: Arc<tokio::sync::Notify>,
+) -> Result<LiveFrames> {
     use tonic::codegen::http::uri::PathAndQuery;
 
     let unavailable = |e: &dyn std::fmt::Display| {
@@ -459,6 +509,7 @@ pub(crate) async fn stream_emulator(grpc: EmulatorGrpc, max_side: u32) -> Result
     client.ready().await.map_err(|e| unavailable(&e))?;
     let mut request = tonic::Request::new(proto::ImageFormat {
         format: proto::RGB888,
+        rotation: None,
         width: max_side,
         height: max_side,
         display: 0,
@@ -482,10 +533,36 @@ pub(crate) async fn stream_emulator(grpc: EmulatorGrpc, max_side: u32) -> Result
         // The emulator also resends an unchanged screen every few seconds; those are dropped
         // here rather than re-encoded and re-sent to every viewer.
         let mut last: Vec<u8> = Vec::new();
+        let mut last_size = (0, 0);
+        let mut sensor = 0;
+        let mut turned = 0;
         loop {
             let next = tokio::select! {
                 next = stream.message() => next,
                 () = tx.closed() => return,
+                changed = display.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    // A rotation with nothing else changing still needs the image turned.
+                    let quarters = (4 + *display.borrow_and_update() - sensor) % 4;
+                    if quarters == turned || last.is_empty() {
+                        continue;
+                    }
+                    turned = quarters;
+                    let (width, height, data) = rotate_rgb(&last, last_size.0, last_size.1, quarters);
+                    let frame = LiveFrame::Raw {
+                        width,
+                        height,
+                        stride: width * 3,
+                        format: PixelFormat::Rgb,
+                        data: data.into(),
+                    };
+                    if !offer(&tx, Ok(frame)) {
+                        return;
+                    }
+                    continue;
+                }
             };
             let image = match next {
                 Ok(Some(image)) => image,
@@ -505,16 +582,28 @@ pub(crate) async fn stream_emulator(grpc: EmulatorGrpc, max_side: u32) -> Result
             if width == 0 || image.image.len() < (width * height * 3) as usize {
                 continue;
             }
-            if image.image == last {
+            activity.notify_one();
+            sensor = format
+                .rotation
+                .map_or(0, |r| u32::try_from(r.rotation).unwrap_or(0) % 4);
+            let quarters = (4 + *display.borrow_and_update() - sensor) % 4;
+            if image.image == last && quarters == turned {
                 continue;
             }
             last.clone_from(&image.image);
+            last_size = (width, height);
+            turned = quarters;
+            let (width, height, data) = if quarters == 0 {
+                (width, height, image.image)
+            } else {
+                rotate_rgb(&image.image, width, height, quarters)
+            };
             let frame = LiveFrame::Raw {
                 width,
                 height,
                 stride: width * 3,
                 format: PixelFormat::Rgb,
-                data: image.image.into(),
+                data: data.into(),
             };
             if !offer(&tx, Ok(frame)) {
                 return;
@@ -545,6 +634,18 @@ mod tests {
     }
 
     const FILE_LEN: u64 = RING_HDR + 4 * 64;
+
+    #[test]
+    fn turns_sideways_frames_upright() {
+        // 3x2, pixels numbered row by row (one byte each, repeated for RGB).
+        let px = |v: &[u8]| v.iter().flat_map(|&b| [b, b, b]).collect::<Vec<_>>();
+        let image = px(&[1, 2, 3, 4, 5, 6]);
+        // Counter-clockwise: the right column becomes the top row.
+        assert_eq!(rotate_rgb(&image, 3, 2, 1), (2, 3, px(&[3, 6, 2, 5, 1, 4])));
+        assert_eq!(rotate_rgb(&image, 3, 2, 2), (3, 2, px(&[6, 5, 4, 3, 2, 1])));
+        assert_eq!(rotate_rgb(&image, 3, 2, 3), (2, 3, px(&[4, 1, 5, 2, 6, 3])));
+        assert_eq!(rotate_rgb(&image, 3, 2, 4), (3, 2, image.clone()));
+    }
 
     #[test]
     fn reads_a_consistent_ring_header() {

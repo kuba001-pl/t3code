@@ -222,7 +222,21 @@ impl AndroidBackend {
         Ok(frame.center())
     }
 
+    /// The screen in its current orientation: `dumpsys window displays` gives the rotated size
+    /// (`cur=2400x1080` in landscape), which `input tap` coordinates follow; `wm size` gives
+    /// the portrait one whatever the rotation.
     async fn screen_size(&self, serial: &str) -> Result<(f64, f64)> {
+        let current = self
+            .shell(
+                serial,
+                "dumpsys window displays | grep -o 'cur=[0-9]*x[0-9]*'",
+            )
+            .await
+            .ok()
+            .and_then(|out| parse_current_size(&out));
+        if let Some(size) = current {
+            return Ok(size);
+        }
         let out = self.shell(serial, "wm size").await?;
         // "Override size" (when set) follows "Physical size" and wins.
         out.lines()
@@ -232,6 +246,45 @@ impl AndroidBackend {
                 Some((w.parse().ok()?, h.parse().ok()?))
             })
             .ok_or_else(|| Error::parse("wm size", out.trim()))
+    }
+
+    /// Android's display rotation in quarter turns (`ROTATION_90` is 1).
+    async fn display_rotation(&self, serial: &str) -> Option<u32> {
+        let out = self
+            .shell(
+                serial,
+                "dumpsys display | grep -o 'mCurrentOrientation=[0-3]'",
+            )
+            .await
+            .ok()?;
+        parse_rotation(&out)
+    }
+
+    /// Keeps `display` at the display's rotation while the screen changes: a rotation always
+    /// repaints, so it is read a moment after images arrive and never while the screen is still.
+    fn follow_rotation(
+        self: Arc<Self>,
+        serial: String,
+        display: tokio::sync::watch::Sender<u32>,
+        activity: Arc<tokio::sync::Notify>,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        const SETTLE: Duration = Duration::from_millis(600);
+        async move {
+            loop {
+                tokio::select! {
+                    () = activity.notified() => {}
+                    () = display.closed() => return,
+                }
+                tokio::time::sleep(SETTLE).await;
+                if let Some(rotation) = self.display_rotation(&serial).await {
+                    display.send_if_modified(|current| {
+                        let changed = *current != rotation;
+                        *current = rotation;
+                        changed
+                    });
+                }
+            }
+        }
     }
 
     async fn tap(&self, serial: &str, (x, y): (f64, f64)) -> Result<()> {
@@ -698,8 +751,14 @@ impl DeviceBackend for AndroidBackend {
             .and_then(|port| port.parse().ok())
             .and_then(live::find_emulator_grpc);
         if let Some(grpc) = grpc {
-            match live::stream_emulator(grpc, max_side).await {
-                Ok(frames) => return Ok(frames),
+            let rotation = self.display_rotation(&serial).await.unwrap_or(0);
+            let (display, rotations) = tokio::sync::watch::channel(rotation);
+            let activity = Arc::new(tokio::sync::Notify::new());
+            match live::stream_emulator(grpc, max_side, rotations, activity.clone()).await {
+                Ok(frames) => {
+                    tokio::spawn(self.follow_rotation(serial, display, activity));
+                    return Ok(frames);
+                }
                 Err(error) => eprintln!("t3-devices: {error}; polling screenshots instead"),
             }
         }
@@ -765,6 +824,25 @@ fn sanitize(id: &str) -> String {
             }
         })
         .collect()
+}
+
+/// `mCurrentOrientation=N` from `dumpsys display`.
+fn parse_rotation(out: &str) -> Option<u32> {
+    out.lines()
+        .find_map(|l| l.trim().strip_prefix("mCurrentOrientation="))?
+        .parse()
+        .ok()
+        .filter(|r| *r < 4)
+}
+
+/// The first `cur=WxH` in `dumpsys window displays`.
+fn parse_current_size(out: &str) -> Option<(f64, f64)> {
+    let (w, h) = out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("cur="))?
+        .split_once('x')?;
+    let (w, h) = (w.parse::<f64>().ok()?, h.parse::<f64>().ok()?);
+    (w > 0.0 && h > 0.0).then_some((w, h))
 }
 
 /// A device path no other recording uses: this process, a counter and the time.
@@ -1052,6 +1130,19 @@ mod tests {
     fn rejects_dump_errors() {
         let err = parse_uiautomator("ERROR: could not get idle state.").unwrap_err();
         assert_eq!(err.kind(), "invalid_payload");
+    }
+
+    #[test]
+    fn reads_the_rotated_screen_size() {
+        assert_eq!(
+            parse_current_size("cur=2400x1080\ncur=2400x1080\n"),
+            Some((2400.0, 1080.0))
+        );
+        assert_eq!(parse_current_size("cur=1080x2400"), Some((1080.0, 2400.0)));
+        assert_eq!(parse_current_size(""), None);
+        assert_eq!(parse_rotation("mCurrentOrientation=1\n"), Some(1));
+        assert_eq!(parse_rotation("mCurrentOrientation=7"), None);
+        assert_eq!(parse_current_size("cur=0x0"), None);
     }
 
     #[test]

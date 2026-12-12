@@ -15,6 +15,8 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use tokio::sync::watch;
+
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -35,6 +37,8 @@ const READ: &str = "orchestration:read";
 const OPERATE: &str = "orchestration:operate";
 const KEEPALIVE: Duration = Duration::from_secs(5);
 const RECORD_MAX_SECONDS: u32 = 60;
+/// How often an input socket looks for a live view to follow rotations by, while none runs.
+const RELOOK: Duration = Duration::from_secs(2);
 
 const TAG_SEED: u8 = 4;
 const TAG_TOUCH: u8 = 0x03;
@@ -272,9 +276,28 @@ async fn input_socket(
     };
     let unavailable = state.devices.input_unavailable(summary.platform);
     upgrade.on_upgrade(move |socket| async move {
-        let (width, height) = backend.display_size(&summary.id).await.unwrap_or((0, 0));
-        input_connection(socket, queue, width, height, unavailable).await;
+        input_connection(socket, state, summary.id, backend, queue, unavailable).await;
     })
+}
+
+/// The 0x82 screen config: the screen's size in its current orientation.
+fn screen_config(width: u32, height: u32, unavailable: bool) -> Value {
+    let mut config = json!({
+        "width": width,
+        "height": height,
+        "orientation": if width > height { "landscape_left" } else { "portrait" },
+    });
+    if unavailable {
+        config["inputUnavailable"] = json!(true);
+    }
+    config
+}
+
+/// Whether a frame is wider than tall; a change means the screen rotated.
+fn frame_landscape(frames: &watch::Receiver<super::live::LiveState>) -> Option<bool> {
+    let state = frames.borrow();
+    let frame = state.frame.as_ref()?;
+    Some(frame.screen_width > frame.screen_height)
 }
 
 fn tagged(tag: u8, payload: &Value) -> Message {
@@ -283,29 +306,61 @@ fn tagged(tag: u8, payload: &Value) -> Message {
     Message::Binary(bytes.into())
 }
 
+/// Input for one client. The device's live frames, while someone watches it, tell when it
+/// rotates: then the size is read again, the client gets a new 0x82 config, and touches map onto
+/// the rotated screen.
 async fn input_connection(
     socket: WebSocket,
+    state: SharedState,
+    device: String,
+    backend: std::sync::Arc<dyn t3_devices::DeviceBackend>,
     queue: std::sync::Arc<super::input::InputQueue>,
-    width: u32,
-    height: u32,
     unavailable: Option<String>,
 ) {
     let (mut sink, mut stream) = socket.split();
+    let (width, height) = backend.display_size(&device).await.unwrap_or((0, 0));
     if width > 0 && height > 0 {
-        let mut config = json!({
-            "width": width,
-            "height": height,
-            "orientation": if width > height { "landscape_left" } else { "portrait" },
-        });
-        if unavailable.is_some() {
-            config["inputUnavailable"] = json!(true);
-        }
+        let config = screen_config(width, height, unavailable.is_some());
         let _ = sink.send(tagged(TAG_SCREEN_CONFIG, &config)).await;
     }
     let _ = sink
         .send(Message::Binary(vec![TAG_INPUT_ADMITTED].into()))
         .await;
-    while let Some(Ok(message)) = stream.next().await {
+    let mut landscape = (width > 0 && height > 0).then_some(width > height);
+    let mut frames = state.devices.watching(&device);
+    let mut look = tokio::time::interval(RELOOK);
+    loop {
+        let message = tokio::select! {
+            message = stream.next() => message,
+            changed = async {
+                match frames.as_mut() {
+                    Some(frames) => frames.changed().await.is_ok(),
+                    None => std::future::pending().await,
+                }
+            } => {
+                if !changed {
+                    frames = None;
+                    continue;
+                }
+                let now = frames.as_ref().and_then(frame_landscape);
+                if now.is_some() && now != landscape {
+                    landscape = now;
+                    queue.resized();
+                    if let Ok((width, height)) = backend.display_size(&device).await {
+                        let config = screen_config(width, height, unavailable.is_some());
+                        if sink.send(tagged(TAG_SCREEN_CONFIG, &config)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                continue;
+            }
+            _ = look.tick(), if frames.is_none() => {
+                frames = state.devices.watching(&device);
+                continue;
+            }
+        };
+        let Some(Ok(message)) = message else { break };
         let Message::Binary(bytes) = message else {
             if matches!(message, Message::Close(_)) {
                 break;
@@ -382,6 +437,28 @@ mod tests {
             })
         );
         assert_eq!(parse_gesture(&[0x10, b'{', b'}']), None);
+    }
+
+    #[test]
+    fn screen_config_follows_rotation() {
+        assert_eq!(
+            screen_config(2400, 1080, false),
+            json!({"width": 2400, "height": 1080, "orientation": "landscape_left"})
+        );
+        assert_eq!(screen_config(1080, 2400, true)["orientation"], "portrait");
+        assert_eq!(screen_config(1080, 2400, true)["inputUnavailable"], true);
+        let frame = |w, h| super::super::live::LiveState {
+            frame: Some(std::sync::Arc::new(super::super::LiveFrame {
+                jpeg: Vec::new(),
+                screen_width: w,
+                screen_height: h,
+            })),
+            error: None,
+        };
+        let (tx, rx) = watch::channel(frame(540, 1200));
+        assert_eq!(frame_landscape(&rx), Some(false));
+        tx.send_replace(frame(1200, 540));
+        assert_eq!(frame_landscape(&rx), Some(true));
     }
 
     #[test]

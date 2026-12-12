@@ -2,6 +2,7 @@
 //! order, one backend call at a time. Keys that arrive together are typed in one call.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use t3_devices::{Button, DeviceBackend, Input, Swipe, Target};
@@ -33,6 +34,8 @@ pub enum Gesture {
 pub struct InputQueue {
     tx: mpsc::Sender<Gesture>,
     task: AbortHandle,
+    /// The screen's size changed (it rotated): the next touch reads it again.
+    resized: Arc<AtomicBool>,
 }
 
 impl Drop for InputQueue {
@@ -51,10 +54,13 @@ const QUEUE: usize = 64;
 impl InputQueue {
     pub fn start(backend: Arc<dyn DeviceBackend>, device: String) -> Arc<Self> {
         let (tx, mut rx) = mpsc::channel::<Gesture>(QUEUE);
+        let resized = Arc::new(AtomicBool::new(false));
+        let worker_resized = resized.clone();
         let task = tokio::spawn(async move {
             let mut worker = Worker {
                 backend,
                 device,
+                resized: worker_resized,
                 size: None,
                 touch: None,
                 shift: false,
@@ -71,7 +77,13 @@ impl InputQueue {
         Arc::new(Self {
             tx,
             task: task.abort_handle(),
+            resized,
         })
+    }
+
+    /// The screen's size changed; touches map onto the new size from now on.
+    pub fn resized(&self) {
+        self.resized.store(true, Ordering::Relaxed);
     }
 
     /// Queues a gesture, or drops it while the queue is full. A dropped move only loses a
@@ -84,6 +96,7 @@ impl InputQueue {
 struct Worker {
     backend: Arc<dyn DeviceBackend>,
     device: String,
+    resized: Arc<AtomicBool>,
     size: Option<(f64, f64)>,
     touch: Option<(f64, f64, f64, f64, Instant)>,
     shift: bool,
@@ -98,6 +111,9 @@ impl Worker {
     }
 
     async fn size(&mut self) -> Option<(f64, f64)> {
+        if self.resized.swap(false, Ordering::Relaxed) {
+            self.size = None;
+        }
         if self.size.is_none() {
             match self.backend.display_size(&self.device).await {
                 Ok((w, h)) => self.size = Some((f64::from(w), f64::from(h))),
