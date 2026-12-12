@@ -1,0 +1,907 @@
+//! Environment auth, interoperable with the Node server's rows and tokens
+//! (`apps/server/src/auth/*`, `apps/server/src/persistence/Auth*.ts`).
+//!
+//! Tokens are `base64url(claims JSON).base64url(HMAC-SHA256(key, <that base64url string>))`,
+//! unpadded, keyed by `secrets/server-signing-key.bin`. Sessions live in `auth_sessions`, one-time
+//! pairing credentials in `auth_pairing_links`. A token issued by either server verifies on the
+//! other. DPoP-bound tokens are refused (this server issues bearer and cookie sessions only and
+//! does not advertise `accessTokenRenewal`).
+
+use std::collections::HashMap;
+
+use axum::http::HeaderMap;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use hmac::{Hmac, Mac};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::config::{Mode, ServerConfig};
+use crate::time;
+
+pub const SESSION_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+pub const WEBSOCKET_TICKET_TTL_MS: i64 = 5 * 60 * 1000;
+pub const PAIRING_TTL_MS: i64 = 5 * 60 * 1000;
+pub const DEV_STARTUP_PAIRING_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+pub const PAIRING_CODE_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+const PAIRING_CODE_LENGTH: usize = 12;
+
+/// `AuthStandardClientScopes` in contract order (`packages/contracts/src/auth.ts:156-173`).
+pub const STANDARD_SCOPES: [&str; 16] = [
+    "orchestration:read",
+    "orchestration:operate",
+    "settings:write",
+    "providers:manage",
+    "environment:maintain",
+    "preview:operate",
+    "diagnostics:read",
+    "terminal:read",
+    "terminal:operate",
+    "source-control:write",
+    "filesystem:read",
+    "filesystem:write",
+    "relay:read",
+    "access:read",
+    "access:write",
+    "relay:write",
+];
+
+/// Grantable scopes (every scope but the legacy `review:write`).
+const GRANT_SCOPES: [&str; 17] = [
+    "orchestration:read",
+    "orchestration:operate",
+    "settings:write",
+    "providers:manage",
+    "environment:maintain",
+    "preview:operate",
+    "diagnostics:read",
+    "terminal:read",
+    "terminal:operate",
+    "source-control:write",
+    "filesystem:read",
+    "filesystem:write",
+    "relay:read",
+    "access:read",
+    "access:write",
+    "relay:write",
+    "relay:configure",
+];
+
+const LEGACY_SCOPES: [&str; 8] = [
+    "orchestration:read",
+    "orchestration:operate",
+    "terminal:operate",
+    "review:write",
+    "access:read",
+    "access:write",
+    "relay:read",
+    "relay:write",
+];
+
+pub fn administrative_scopes() -> Vec<String> {
+    STANDARD_SCOPES
+        .iter()
+        .copied()
+        .chain(["relay:configure"])
+        .map(str::to_owned)
+        .collect()
+}
+
+pub fn standard_scopes() -> Vec<String> {
+    STANDARD_SCOPES.iter().copied().map(str::to_owned).collect()
+}
+
+pub fn is_grant_scope(scope: &str) -> bool {
+    GRANT_SCOPES.contains(&scope)
+}
+
+/// The legacy scope old clients know for a required permission (`authScopeRequiredResponse`).
+pub fn legacy_parent(scope: &str) -> &str {
+    match scope {
+        "filesystem:read" | "diagnostics:read" => "orchestration:read",
+        "settings:write"
+        | "providers:manage"
+        | "environment:maintain"
+        | "preview:operate"
+        | "source-control:write"
+        | "filesystem:write" => "orchestration:operate",
+        "terminal:read" => "terminal:operate",
+        "relay:configure" => "relay:write",
+        other => other,
+    }
+}
+
+/// `authScopeResponse`: `scopes` is the legacy subset old clients decode; `permissions` is exact.
+pub fn scope_response(scopes: &[String]) -> (Vec<String>, Vec<String>) {
+    let legacy = scopes
+        .iter()
+        .filter(|scope| LEGACY_SCOPES.contains(&scope.as_str()))
+        .cloned()
+        .collect();
+    (legacy, scopes.to_vec())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMethod {
+    BrowserCookie,
+    Bearer,
+}
+
+impl SessionMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BrowserCookie => "browser-session-cookie",
+            Self::Bearer => "bearer-access-token",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub session_id: String,
+    pub subject: String,
+    pub scopes: Vec<String>,
+    pub method: String,
+    pub expires_at_ms: i64,
+}
+
+impl Session {
+    pub fn has_scope(&self, scope: &str) -> bool {
+        self.scopes.iter().any(|held| held == scope)
+    }
+}
+
+/// Why a presented credential failed (`EnvironmentAuthInvalidError`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialFailure {
+    Missing,
+    Invalid,
+    Expired,
+    Revoked,
+}
+
+impl CredentialFailure {
+    pub fn body(self) -> Value {
+        let reason = if self == Self::Missing {
+            "missing_credential"
+        } else {
+            "invalid_credential"
+        };
+        let mut body = json!({
+            "_tag": "EnvironmentAuthInvalidError",
+            "code": "auth_invalid",
+            "reason": reason,
+        });
+        match self {
+            Self::Expired => body["credentialFailureReason"] = json!("session_expired"),
+            Self::Revoked => body["credentialFailureReason"] = json!("session_revoked"),
+            _ => {}
+        }
+        body["traceId"] = json!(trace_id());
+        body
+    }
+}
+
+/// Effect's trace ids are 32 hex characters.
+pub fn trace_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ClientMetadata {
+    pub label: Option<String>,
+    pub ip_address: Option<String>,
+    pub user_agent: Option<String>,
+    pub device_type: Option<String>,
+    pub os: Option<String>,
+    pub browser: Option<String>,
+}
+
+pub struct IssuedSession {
+    pub token: String,
+    pub session_id: String,
+    pub expires_at_ms: i64,
+}
+
+pub struct PairingLink {
+    pub id: String,
+    pub credential: String,
+    pub expires_at_ms: i64,
+}
+
+pub struct PairingGrant {
+    pub scopes: Vec<String>,
+    pub subject: String,
+    pub label: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConsumeFailure {
+    Invalid,
+    ScopeNotGranted,
+}
+
+pub struct Auth {
+    key: Vec<u8>,
+    pub cookie_name: String,
+    legacy_cookie_name: Option<&'static str>,
+    pub descriptor: Value,
+    trusted_origins: Vec<String>,
+}
+
+type HmacSha256 = Hmac<Sha256>;
+
+fn sha256_hex(input: &str) -> String {
+    Sha256::digest(input.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+impl Auth {
+    pub fn new(config: &ServerConfig, port: u16, environment_id: &str, key: Vec<u8>) -> Self {
+        let remote = !config.is_loopback();
+        let policy = match (remote, config.mode) {
+            (true, _) => "remote-reachable",
+            (false, Mode::Desktop) => "desktop-managed-local",
+            (false, Mode::Web) => "loopback-browser",
+        };
+        let bootstrap_methods = match (config.mode, remote) {
+            (Mode::Desktop, false) => json!(["desktop-bootstrap"]),
+            (Mode::Desktop, true) => json!(["desktop-bootstrap", "one-time-token"]),
+            (Mode::Web, _) => json!(["one-time-token"]),
+        };
+        // `auth/utils.ts:23-59`.
+        let (cookie_name, legacy_cookie_name) = match config.mode {
+            Mode::Desktop => (format!("t3_session_{port}"), None),
+            Mode::Web if remote && !config.is_dev() => (
+                format!("t3_session_{}", &sha256_hex(environment_id)[..12]),
+                Some("t3_session"),
+            ),
+            Mode::Web => (
+                format!(
+                    "t3_session_{port}_{}",
+                    &sha256_hex(&config.state_dir.display().to_string())[..12]
+                ),
+                None,
+            ),
+        };
+        let descriptor = json!({
+            "policy": policy,
+            "bootstrapMethods": bootstrap_methods,
+            "sessionMethods": ["browser-session-cookie", "bearer-access-token"],
+            "sessionCookieName": cookie_name,
+            "serverUpdateScope": "environment:maintain",
+        });
+        let mut trusted_origins = vec!["t3code://app".to_owned(), "t3code-dev://app".to_owned()];
+        if let Some(origin) = config.dev_url.as_deref().and_then(url_origin) {
+            trusted_origins.push(origin);
+        }
+        trusted_origins.extend(config.dev_allowed_origins.iter().cloned());
+        Self {
+            key,
+            cookie_name,
+            legacy_cookie_name,
+            descriptor,
+            trusted_origins,
+        }
+    }
+
+    pub fn trusted_origins(&self) -> &[String] {
+        &self.trusted_origins
+    }
+
+    fn sign(&self, payload: &str) -> String {
+        let mut mac = HmacSha256::new_from_slice(&self.key).expect("HMAC takes any key length");
+        mac.update(payload.as_bytes());
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    }
+
+    fn encode_token(&self, claims: &Value) -> String {
+        let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+        let signature = self.sign(&payload);
+        format!("{payload}.{signature}")
+    }
+
+    /// Splits and verifies a signed token, returning its claims.
+    fn decode_token(&self, token: &str) -> Option<Value> {
+        let mut parts = token.split('.');
+        let (payload, signature) = (parts.next()?, parts.next()?);
+        if parts.next().is_some() || payload.is_empty() || signature.is_empty() {
+            return None;
+        }
+        let tag = URL_SAFE_NO_PAD.decode(signature).ok()?;
+        if URL_SAFE_NO_PAD.encode(&tag) != signature {
+            return None;
+        }
+        let mut mac = HmacSha256::new_from_slice(&self.key).expect("HMAC takes any key length");
+        mac.update(payload.as_bytes());
+        mac.verify_slice(&tag).ok()?;
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()
+    }
+
+    pub fn issue_session(
+        &self,
+        connection: &Connection,
+        subject: &str,
+        scopes: &[String],
+        method: SessionMethod,
+        client: &ClientMetadata,
+    ) -> rusqlite::Result<IssuedSession> {
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let issued_at = time::now_ms();
+        let expires_at = issued_at + SESSION_TTL_MS;
+        let claims = json!({
+            "v": 1,
+            "kind": "session",
+            "sid": session_id,
+            "sub": subject,
+            "scopes": scopes,
+            "method": method.as_str(),
+            "iat": issued_at,
+            "exp": expires_at,
+        });
+        connection.execute(
+            "INSERT INTO auth_sessions (session_id, subject, scopes, method, client_label,
+               client_ip_address, client_user_agent, client_device_type, client_os, client_browser,
+               issued_at, expires_at, revoked_at, proof_key_thumbprint)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL)",
+            params![
+                session_id,
+                subject,
+                Value::from(scopes.to_vec()).to_string(),
+                method.as_str(),
+                client.label,
+                client.ip_address,
+                client.user_agent,
+                client.device_type.as_deref().unwrap_or("unknown"),
+                client.os,
+                client.browser,
+                time::format_iso(issued_at),
+                time::format_iso(expires_at),
+            ],
+        )?;
+        Ok(IssuedSession {
+            token: self.encode_token(&claims),
+            session_id,
+            expires_at_ms: expires_at,
+        })
+    }
+
+    /// Verifies a session token against its signature and its `auth_sessions` row.
+    pub fn verify_session_token(
+        &self,
+        connection: &Connection,
+        token: &str,
+    ) -> Result<Session, CredentialFailure> {
+        let claims = self.decode_token(token).ok_or(CredentialFailure::Invalid)?;
+        let version = claims.get("v").and_then(Value::as_i64);
+        if !matches!(version, Some(1 | 2)) || claims.get("kind") != Some(&json!("session")) {
+            return Err(CredentialFailure::Invalid);
+        }
+        // DPoP-bound tokens need a proof this server does not verify.
+        if claims.get("jkt").is_some() {
+            return Err(CredentialFailure::Invalid);
+        }
+        let session_id = claims
+            .get("sid")
+            .and_then(Value::as_str)
+            .ok_or(CredentialFailure::Invalid)?;
+        let exp = claims
+            .get("exp")
+            .and_then(Value::as_i64)
+            .ok_or(CredentialFailure::Invalid)?;
+        let peer_link = claims.get("plk") == Some(&json!(1));
+        let row = self.session_row(connection, session_id)?;
+        let now = time::now_ms();
+        if !peer_link && exp <= now {
+            return Err(CredentialFailure::Expired);
+        }
+        Ok(Session {
+            session_id: session_id.to_owned(),
+            subject: claims
+                .get("sub")
+                .and_then(Value::as_str)
+                .unwrap_or(&row.subject)
+                .to_owned(),
+            scopes: row.scopes,
+            method: claims
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or(&row.method)
+                .to_owned(),
+            expires_at_ms: if peer_link { row.expires_at_ms } else { exp },
+        })
+    }
+
+    fn session_row(
+        &self,
+        connection: &Connection,
+        session_id: &str,
+    ) -> Result<SessionRow, CredentialFailure> {
+        let row = connection
+            .query_row(
+                "SELECT subject, scopes, method, expires_at, revoked_at FROM auth_sessions WHERE session_id = ?1",
+                [session_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| CredentialFailure::Invalid)?
+            .ok_or(CredentialFailure::Invalid)?;
+        let (subject, scopes, method, expires_at, revoked_at) = row;
+        if revoked_at.is_some() {
+            return Err(CredentialFailure::Revoked);
+        }
+        let expires_at_ms = time::parse_iso(&expires_at).ok_or(CredentialFailure::Invalid)?;
+        if expires_at_ms <= time::now_ms() {
+            return Err(CredentialFailure::Expired);
+        }
+        Ok(SessionRow {
+            subject,
+            scopes: serde_json::from_str(&scopes).map_err(|_| CredentialFailure::Invalid)?,
+            method,
+            expires_at_ms,
+        })
+    }
+
+    pub fn issue_websocket_ticket(
+        &self,
+        session_id: &str,
+        audience: Option<&str>,
+    ) -> (String, i64) {
+        let issued_at = time::now_ms();
+        let expires_at = issued_at + WEBSOCKET_TICKET_TTL_MS;
+        let mut claims = serde_json::Map::new();
+        claims.insert("v".into(), json!(1));
+        claims.insert("kind".into(), json!("websocket"));
+        claims.insert("sid".into(), json!(session_id));
+        if let Some(audience) = audience {
+            claims.insert("aud".into(), json!(audience));
+        }
+        claims.insert("iat".into(), json!(issued_at));
+        claims.insert("exp".into(), json!(expires_at));
+        (self.encode_token(&Value::Object(claims)), expires_at)
+    }
+
+    /// Verifies a `wsTicket` for the RPC socket: its audience must be `rpc` or unset.
+    pub fn verify_websocket_ticket(
+        &self,
+        connection: &Connection,
+        ticket: &str,
+    ) -> Result<Session, CredentialFailure> {
+        let claims = self
+            .decode_token(ticket)
+            .ok_or(CredentialFailure::Invalid)?;
+        if claims.get("kind") != Some(&json!("websocket")) || claims.get("jkt").is_some() {
+            return Err(CredentialFailure::Invalid);
+        }
+        if claims.get("aud").is_some_and(|aud| aud != "rpc") {
+            return Err(CredentialFailure::Invalid);
+        }
+        let exp = claims
+            .get("exp")
+            .and_then(Value::as_i64)
+            .ok_or(CredentialFailure::Invalid)?;
+        if exp <= time::now_ms() {
+            return Err(CredentialFailure::Expired);
+        }
+        let session_id = claims
+            .get("sid")
+            .and_then(Value::as_str)
+            .ok_or(CredentialFailure::Invalid)?;
+        let row = self.session_row(connection, session_id)?;
+        Ok(Session {
+            session_id: session_id.to_owned(),
+            subject: row.subject,
+            scopes: row.scopes,
+            method: row.method,
+            expires_at_ms: row.expires_at_ms,
+        })
+    }
+
+    /// The credential a request presents, in `selectRequestCredential` order: the session cookie,
+    /// `Authorization: Bearer`, `Authorization: DPoP` (refused), then the legacy cookie. Cookie
+    /// credentials also pass the Origin check.
+    pub fn authenticate(
+        &self,
+        connection: &Connection,
+        headers: &HeaderMap,
+    ) -> Result<Session, CredentialFailure> {
+        let cookies = parse_cookies(headers);
+        let authorization = header(headers, "authorization").map(str::trim);
+        let bearer = authorization.and_then(|value| strip_scheme(value, "bearer"));
+        let dpop = authorization.and_then(|value| strip_scheme(value, "dpop"));
+        if let Some(token) = cookies.get(&self.cookie_name).filter(|t| !t.is_empty()) {
+            self.check_cookie_origin(headers)?;
+            return self.verify_session_token(connection, token);
+        }
+        if let Some(token) = bearer {
+            return self.verify_session_token(connection, token);
+        }
+        if dpop.is_some() {
+            return Err(CredentialFailure::Invalid);
+        }
+        if let Some(token) = self
+            .legacy_cookie_name
+            .and_then(|name| cookies.get(name))
+            .filter(|t| !t.is_empty())
+        {
+            self.check_cookie_origin(headers)?;
+            return self.verify_session_token(connection, token);
+        }
+        Err(CredentialFailure::Missing)
+    }
+
+    /// `EnvironmentAuth.ts:835-854`: a cookie is honoured cross-origin only for trusted origins.
+    fn check_cookie_origin(&self, headers: &HeaderMap) -> Result<(), CredentialFailure> {
+        let Some(origin) = header(headers, "origin") else {
+            return Ok(());
+        };
+        if header(headers, "sec-fetch-site") == Some("same-origin")
+            || self.trusted_origins.iter().any(|trusted| trusted == origin)
+        {
+            return Ok(());
+        }
+        let origin_host = url_host(origin).map(str::to_ascii_lowercase);
+        let request_host = header(headers, "x-forwarded-host")
+            .or_else(|| header(headers, "host"))
+            .and_then(|value| value.split(',').next())
+            .map(|value| value.trim().to_ascii_lowercase());
+        if origin_host.is_some() && origin_host == request_host {
+            Ok(())
+        } else {
+            Err(CredentialFailure::Invalid)
+        }
+    }
+
+    pub fn create_pairing_link(
+        &self,
+        connection: &Connection,
+        scopes: &[String],
+        subject: &str,
+        label: Option<&str>,
+        ttl_ms: i64,
+    ) -> rusqlite::Result<PairingLink> {
+        create_pairing_link(connection, scopes, subject, label, ttl_ms)
+    }
+
+    /// Consumes a one-time pairing credential (`PairingGrantStore.consume`).
+    pub fn consume_pairing_credential(
+        &self,
+        connection: &Connection,
+        credential: &str,
+        requested_scopes: Option<&[String]>,
+    ) -> Result<PairingGrant, ConsumeFailure> {
+        let normalized: String = credential
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '-')
+            .collect();
+        let is_code = normalized.len() == PAIRING_CODE_LENGTH
+            && normalized
+                .bytes()
+                .all(|b| PAIRING_CODE_ALPHABET.contains(&b.to_ascii_uppercase()));
+        let lookup = if is_code {
+            normalized.to_ascii_uppercase()
+        } else {
+            credential.trim().to_owned()
+        };
+        let now = time::now_iso();
+        let requested_json = requested_scopes.map(|s| Value::from(s.to_vec()).to_string());
+        let row = connection
+            .query_row(
+                "UPDATE auth_pairing_links SET consumed_at = ?1
+                 WHERE credential = ?2 AND revoked_at IS NULL AND consumed_at IS NULL
+                   AND expires_at > ?1
+                   AND subject NOT LIKE 'mcp-approval:%'
+                   AND proof_key_thumbprint IS NULL
+                   AND requires_connect_approval = 0
+                   AND (?3 IS NULL OR EXISTS (
+                     SELECT 1 FROM json_each(?3) AS requested
+                     WHERE requested.value IN (SELECT value FROM json_each(auth_pairing_links.scopes))))
+                 RETURNING scopes, subject, label",
+                params![now, lookup, requested_json],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| ConsumeFailure::Invalid)?;
+        let Some((scopes, subject, label)) = row else {
+            return Err(ConsumeFailure::Invalid);
+        };
+        let grant_scopes: Vec<String> =
+            serde_json::from_str(&scopes).map_err(|_| ConsumeFailure::Invalid)?;
+        let scopes = match requested_scopes {
+            None => grant_scopes,
+            Some(requested) => {
+                let mut granted = Vec::new();
+                for scope in requested {
+                    if grant_scopes.contains(scope) && !granted.contains(scope) {
+                        granted.push(scope.clone());
+                    }
+                }
+                granted
+            }
+        };
+        if scopes.is_empty() {
+            return Err(ConsumeFailure::ScopeNotGranted);
+        }
+        Ok(PairingGrant {
+            scopes,
+            subject,
+            label,
+        })
+    }
+}
+
+struct SessionRow {
+    subject: String,
+    scopes: Vec<String>,
+    method: String,
+    expires_at_ms: i64,
+}
+
+/// 12 characters from the pairing alphabet; `byte % 32` is unbiased for a 32-letter alphabet.
+pub fn generate_pairing_code() -> String {
+    let mut bytes = [0u8; PAIRING_CODE_LENGTH];
+    getrandom::fill(&mut bytes).expect("system randomness");
+    bytes
+        .iter()
+        .map(|byte| PAIRING_CODE_ALPHABET[usize::from(byte % 32)] as char)
+        .collect()
+}
+
+/// Inserts a one-time pairing link (`AuthPairingLinks.ts:196-224`). Shared by the server and
+/// `t3 pair`, which writes straight into the live database like the Node CLI does.
+pub fn create_pairing_link(
+    connection: &Connection,
+    scopes: &[String],
+    subject: &str,
+    label: Option<&str>,
+    ttl_ms: i64,
+) -> rusqlite::Result<PairingLink> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let credential = generate_pairing_code();
+    let created_at = time::now_ms();
+    let expires_at = created_at + ttl_ms;
+    connection.execute(
+        "INSERT INTO auth_pairing_links (id, credential, method, scopes, subject, label,
+           proof_key_thumbprint, requires_connect_approval, created_at, expires_at, consumed_at, revoked_at)
+         VALUES (?1, ?2, 'one-time-token', ?3, ?4, ?5, NULL, 0, ?6, ?7, NULL, NULL)",
+        params![
+            id,
+            credential,
+            Value::from(scopes.to_vec()).to_string(),
+            subject,
+            label,
+            time::format_iso(created_at),
+            time::format_iso(expires_at),
+        ],
+    )?;
+    Ok(PairingLink {
+        id,
+        credential,
+        expires_at_ms: expires_at,
+    })
+}
+
+/// `buildPairingUrl`: `<base>/pair#token=<credential>`.
+pub fn pairing_url(base: &str, credential: &str) -> String {
+    format!("{}/pair#token={credential}", base.trim_end_matches('/'))
+}
+
+/// `t3code://pair?pairingUrl=<encoded>`.
+pub fn pairing_app_link(pairing_url: &str) -> String {
+    format!(
+        "t3code://pair?pairingUrl={}",
+        encode_uri_component(pairing_url)
+    )
+}
+
+pub fn encode_uri_component(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn decode_uri_component(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && let Some(value) = text
+                .get(index + 1..index + 3)
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        {
+            out.push(value);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+fn strip_scheme<'a>(value: &'a str, scheme: &str) -> Option<&'a str> {
+    let (head, rest) = value.split_once(' ')?;
+    head.eq_ignore_ascii_case(scheme)
+        .then(|| rest.trim())
+        .filter(|token| !token.is_empty())
+}
+
+pub fn parse_cookies(headers: &HeaderMap) -> HashMap<String, String> {
+    let mut cookies = HashMap::new();
+    for value in headers.get_all("cookie") {
+        let Ok(text) = value.to_str() else { continue };
+        for pair in text.split(';') {
+            if let Some((name, value)) = pair.split_once('=') {
+                cookies
+                    .entry(name.trim().to_owned())
+                    .or_insert_with(|| decode_uri_component(value.trim()));
+            }
+        }
+    }
+    cookies
+}
+
+fn url_origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    Some(format!("{scheme}://{authority}"))
+}
+
+fn url_host(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
+    rest.split(['/', '?', '#']).next()
+}
+
+/// `utils.ts:216-232`: the client's self-description, else what its user agent implies.
+pub fn client_metadata(
+    headers: &HeaderMap,
+    peer_ip: Option<std::net::IpAddr>,
+    label: Option<String>,
+    device_type: Option<String>,
+    os: Option<String>,
+) -> ClientMetadata {
+    let user_agent = header(headers, "user-agent").map(str::to_owned);
+    let ua = user_agent.clone().unwrap_or_default().to_ascii_lowercase();
+    let ip_address = match peer_ip {
+        Some(ip) if ip.is_loopback() => header(headers, "x-forwarded-for")
+            .and_then(|list| list.rsplit(',').next())
+            .map(|ip| ip.trim().to_owned())
+            .filter(|ip| !ip.is_empty())
+            .or_else(|| Some(ip.to_string())),
+        other => other.map(|ip| ip.to_string()),
+    };
+    let inferred_device = if ua.is_empty() {
+        None
+    } else if ua.contains("bot") || ua.contains("crawler") || ua.contains("spider") {
+        Some("bot")
+    } else if ua.contains("ipad") || ua.contains("tablet") {
+        Some("tablet")
+    } else if ua.contains("mobi") || ua.contains("iphone") || ua.contains("android") {
+        Some("mobile")
+    } else if ua.contains("windows") || ua.contains("macintosh") || ua.contains("linux") {
+        Some("desktop")
+    } else {
+        None
+    };
+    let inferred_os = if ua.contains("iphone") || ua.contains("ipad") {
+        Some("iOS")
+    } else if ua.contains("android") {
+        Some("Android")
+    } else if ua.contains("mac os") || ua.contains("macintosh") {
+        Some("macOS")
+    } else if ua.contains("windows") {
+        Some("Windows")
+    } else if ua.contains("linux") {
+        Some("Linux")
+    } else {
+        None
+    };
+    let browser = if ua.contains("edg/") {
+        Some("Edge")
+    } else if ua.contains("opr/") || ua.contains("opera") {
+        Some("Opera")
+    } else if ua.contains("firefox/") {
+        Some("Firefox")
+    } else if ua.contains("electron/") {
+        Some("Electron")
+    } else if ua.contains("chrome/") {
+        Some("Chrome")
+    } else if ua.contains("safari/") {
+        Some("Safari")
+    } else {
+        None
+    };
+    ClientMetadata {
+        label,
+        ip_address,
+        user_agent,
+        device_type: device_type.or_else(|| inferred_device.map(str::to_owned)),
+        os: os.or_else(|| inferred_os.map(str::to_owned)),
+        browser: browser.map(str::to_owned),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn auth() -> Auth {
+        let config = ServerConfig {
+            mode: Mode::Web,
+            port: Some(23901),
+            host: None,
+            base_dir: "/tmp/m4/fresh-home".into(),
+            state_dir: "/tmp/m4/fresh-home/userdata".into(),
+            dev_url: None,
+            dev_allowed_origins: vec![],
+            cwd: "/".into(),
+        };
+        Auth::new(
+            &config,
+            23901,
+            "env",
+            b"0123456789abcdef0123456789abcdef".to_vec(),
+        )
+    }
+
+    #[test]
+    fn cookie_name_matches_the_node_server() {
+        // Captured from a Node server on the same home and port.
+        assert_eq!(auth().cookie_name, "t3_session_23901_36eb876a3b27");
+    }
+
+    #[test]
+    fn tokens_round_trip_and_reject_tampering() {
+        let auth = auth();
+        let token = auth.encode_token(&json!({"v":1,"kind":"session","sid":"s"}));
+        assert_eq!(auth.decode_token(&token).unwrap()["sid"], "s");
+        let (payload, _) = token.split_once('.').unwrap();
+        assert!(auth.decode_token(&format!("{payload}.AAAA")).is_none());
+        assert!(auth.decode_token(&format!("{token}.x")).is_none());
+        assert!(!token.contains('='));
+    }
+
+    #[test]
+    fn pairing_codes_use_the_alphabet() {
+        let code = generate_pairing_code();
+        assert_eq!(code.len(), 12);
+        assert!(code.bytes().all(|b| PAIRING_CODE_ALPHABET.contains(&b)));
+    }
+
+    #[test]
+    fn app_link_encodes_like_encode_uri_component() {
+        assert_eq!(
+            pairing_app_link("http://127.0.0.1:23901/pair#token=8JFXHMHEHADQ"),
+            "t3code://pair?pairingUrl=http%3A%2F%2F127.0.0.1%3A23901%2Fpair%23token%3D8JFXHMHEHADQ"
+        );
+    }
+}

@@ -1,0 +1,59 @@
+//! Orchestration v2 read side: the projection tables the Node server writes, served in the exact
+//! wire shapes of `packages/contracts/src/orchestrationV2.ts`.
+//!
+//! Stored `payload_json` is already the Effect-encoded form, so rows pass through as JSON values.
+//! What the TS server adds on top (decoding defaults, DateTime re-encoding, derived shell fields,
+//! wire-only omissions) is reproduced here explicitly.
+
+pub mod mcp_tools;
+pub mod shell;
+pub mod thread;
+pub mod wire;
+
+use serde_json::{Map, Value};
+
+pub const PROJECTION_SCHEMA_VERSION: i64 = 2;
+
+pub fn parse_payload(text: &str) -> rusqlite::Result<Value> {
+    serde_json::from_str(text).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+    })
+}
+
+/// JS `value ?? null`: a missing key or `null` both read as `null`.
+pub fn or_null(object: &Value, key: &str) -> Value {
+    object.get(key).cloned().unwrap_or(Value::Null)
+}
+
+pub fn str_field<'a>(object: &'a Value, key: &str) -> Option<&'a str> {
+    object.get(key).and_then(Value::as_str)
+}
+
+/// Epoch millis of a `DateTimeUtc` field, for the comparisons the TS code makes on decoded dates.
+pub fn date_ms(object: &Value, key: &str) -> Option<i64> {
+    str_field(object, key).and_then(crate::time::parse_iso)
+}
+
+/// Re-encodes the listed `DateTimeUtc` keys the way Effect does (`toISOString`).
+pub fn normalize_dates(object: &mut Map<String, Value>, keys: &[&str]) {
+    for key in keys {
+        if let Some(Value::String(text)) = object.get_mut(*key) {
+            *text = crate::time::normalize_iso(text);
+        }
+    }
+}
+
+/// Inserts `default` for an absent key (`Schema.withDecodingDefault`).
+pub fn default_key(object: &mut Map<String, Value>, key: &str, default: Value) {
+    if !object.contains_key(key) {
+        object.insert(key.to_owned(), default);
+    }
+}
+
+/// `left.localeCompare(right)` for the ASCII ids it is used on. ICU collation differs from a byte
+/// compare only for non-ASCII or mixed-case punctuation-heavy ids.
+pub fn locale_compare(left: &str, right: &str) -> std::cmp::Ordering {
+    left.to_lowercase()
+        .cmp(&right.to_lowercase())
+        .then_with(|| right.cmp(left))
+}

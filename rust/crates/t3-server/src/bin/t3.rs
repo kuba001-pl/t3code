@@ -1,3 +1,88 @@
+//! `t3`: `serve` runs the server; `pair` mints a pairing credential for a running one.
+
+use t3_server::config::{ServeFlags, ServerConfig};
+use t3_server::ownership::{EXIT_CODE_STATE_DIR_OWNED, OwnershipError};
+use t3_server::pair::PairFlags;
+use t3_server::server::ServeError;
+
+const USAGE: &str = "usage:
+  t3 serve [--port <n>] [--host <host>] [--base-dir <dir>] [--dev-url <url>] [--mode web|desktop]
+  t3 pair  [--base-dir <dir>] [--label <text>] [--scope <scope>]...
+  t3 --version
+
+Environment: T3CODE_PORT, T3CODE_HOST, T3CODE_HOME, T3CODE_MODE, VITE_DEV_SERVER_URL,
+T3CODE_DEV_ALLOWED_ORIGINS, T3CODE_ENVIRONMENT_LABEL.";
+
+fn fail(message: impl std::fmt::Display, code: i32) -> ! {
+    eprintln!("t3: {message}");
+    std::process::exit(code);
+}
+
+/// Splits `--flag value` and `--flag=value` pairs.
+fn flag_pairs(args: &[String]) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let Some(name) = arg.strip_prefix("--") else {
+            fail(format!("unexpected argument {arg:?}\n{USAGE}"), 2);
+        };
+        let (name, value) = match name.split_once('=') {
+            Some((name, value)) => (name.to_owned(), value.to_owned()),
+            None => match iter.next() {
+                Some(value) => (name.to_owned(), value.clone()),
+                None => fail(format!("--{name} needs a value\n{USAGE}"), 2),
+            },
+        };
+        pairs.push((name, value));
+    }
+    pairs
+}
+
 fn main() {
-    println!("t3 {}", t3_server::VERSION);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--version" | "-v") => println!("{}", t3_server::server_version()),
+        Some("serve") => {
+            let mut flags = ServeFlags::default();
+            for (name, value) in flag_pairs(&args[1..]) {
+                match name.as_str() {
+                    "port" => flags.port = Some(value),
+                    "host" => flags.host = Some(value),
+                    "base-dir" => flags.base_dir = Some(value),
+                    "dev-url" => flags.dev_url = Some(value),
+                    "mode" => flags.mode = Some(value),
+                    other => fail(format!("unknown flag --{other}\n{USAGE}"), 2),
+                }
+            }
+            let config = ServerConfig::resolve(flags).unwrap_or_else(|error| fail(error, 2));
+            let runtime = tokio::runtime::Runtime::new().unwrap_or_else(|error| fail(error, 1));
+            if let Err(error) = runtime.block_on(t3_server::server::run(config)) {
+                let code = match error {
+                    ServeError::Ownership(OwnershipError::AlreadyRunning(_)) => {
+                        EXIT_CODE_STATE_DIR_OWNED
+                    }
+                    _ => 1,
+                };
+                fail(error, code);
+            }
+            // Open WebSocket subscriptions may still hold runtime tasks; do not wait for them.
+            runtime.shutdown_background();
+        }
+        Some("pair") => {
+            let mut flags = PairFlags::default();
+            for (name, value) in flag_pairs(&args[1..]) {
+                match name.as_str() {
+                    "base-dir" => flags.base_dir = Some(value),
+                    "label" => flags.label = Some(value),
+                    "scope" => flags.scopes.push(value),
+                    other => fail(format!("unknown flag --{other}\n{USAGE}"), 2),
+                }
+            }
+            if let Err(error) = t3_server::pair::run(flags) {
+                fail(error, 1);
+            }
+        }
+        Some("help" | "--help" | "-h") | None => println!("{USAGE}"),
+        Some(other) => fail(format!("unknown command {other:?}\n{USAGE}"), 2),
+    }
 }

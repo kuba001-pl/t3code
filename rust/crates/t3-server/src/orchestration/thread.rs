@@ -1,0 +1,560 @@
+//! One thread's full projection (`ProjectionStore.getThreadSnapshot` → `readCanonicalProjection`
+//! with no window), its `visibleTurnItems`, and the wire projection the socket sends to a client
+//! that opted into none of the compact forms.
+
+use std::collections::{HashMap, HashSet};
+
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::{Value, json};
+
+use super::shell::{decode_app_thread, inherited_run_fork};
+use super::wire::{project_context_handoff, project_rewind_checkpoint, project_turn_item};
+use super::{default_key, locale_compare, normalize_dates, parse_payload, str_field};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ThreadReadError {
+    #[error("No orchestration projection exists for thread {0}.")]
+    NotFound(String),
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+}
+
+pub struct ThreadSnapshot {
+    pub snapshot_sequence: i64,
+    pub projection: Value,
+}
+
+/// `ProviderThread` decoding defaults.
+pub fn decode_provider_thread(provider_thread: &mut Value) {
+    if let Some(object) = provider_thread.as_object_mut() {
+        default_key(object, "pendingBackgroundTasks", json!([]));
+        default_key(object, "contextUsage", Value::Null);
+        default_key(object, "nativeMetadata", Value::Null);
+        default_key(object, "goal", Value::Null);
+        normalize_dates(object, &["createdAt", "updatedAt"]);
+    }
+}
+
+fn decode_provider_session(session: &mut Value) {
+    if let Some(object) = session.as_object_mut() {
+        default_key(object, "extensionStatuses", json!([]));
+        if let Some(Value::Object(capabilities)) = object.get_mut("capabilities") {
+            default_key(
+                capabilities,
+                "runtimePolicy",
+                json!({"enforcement": "client-boundary"}),
+            );
+        }
+        normalize_dates(object, &["createdAt", "updatedAt"]);
+    }
+}
+
+fn payloads(connection: &Connection, sql: &str, thread_id: &str) -> rusqlite::Result<Vec<Value>> {
+    let mut statement = connection.prepare(sql)?;
+    let rows = statement.query_map([thread_id], |row| row.get::<_, String>(0))?;
+    rows.map(|text| parse_payload(&text?)).collect()
+}
+
+/// `createOrchestrationV2TurnItemVisibility` (`packages/shared/src/orchestrationV2Timeline.ts`).
+struct Visibility {
+    statuses: HashMap<String, String>,
+    superseded: HashMap<String, HashSet<String>>,
+    interrupt_runs: HashSet<String>,
+}
+
+fn visibility<'a>(
+    runs: impl Iterator<Item = (&'a str, &'a str, bool)>,
+    attempts: &[Value],
+    items: &[Value],
+) -> Visibility {
+    let mut statuses: HashMap<String, String> = HashMap::new();
+    for (id, status, started) in runs {
+        let held = status == "queued" || (status == "cancelled" && !started);
+        if status == "rolled_back" || held {
+            statuses.insert(id.to_owned(), status.to_owned());
+        } else {
+            statuses.remove(id);
+        }
+    }
+    let mut superseded: HashMap<String, HashSet<String>> = HashMap::new();
+    for attempt in attempts {
+        if str_field(attempt, "status") != Some("superseded") {
+            continue;
+        }
+        if let (Some(run), Some(root)) = (
+            str_field(attempt, "runId"),
+            str_field(attempt, "rootNodeId"),
+        ) {
+            superseded
+                .entry(run.to_owned())
+                .or_default()
+                .insert(root.to_owned());
+        }
+    }
+    let mut interrupt_runs: HashSet<String> = HashSet::new();
+    if !superseded.is_empty() {
+        for item in items {
+            if str_field(item, "type") == Some("run_interrupt_request")
+                && str_field(item, "status") != Some("cancelled")
+                && let Some(run) = str_field(item, "runId")
+            {
+                interrupt_runs.insert(run.to_owned());
+            }
+        }
+    }
+    Visibility {
+        statuses,
+        superseded,
+        interrupt_runs,
+    }
+}
+
+impl Visibility {
+    fn is_visible(&self, item: &Value) -> bool {
+        let Self {
+            statuses,
+            superseded,
+            interrupt_runs,
+        } = self;
+        if statuses.is_empty() && superseded.is_empty() {
+            return true;
+        }
+        let run_id = str_field(item, "runId");
+        let status = run_id.and_then(|id| statuses.get(id)).map(String::as_str);
+        if status == Some("rolled_back") {
+            return false;
+        }
+        let item_type = str_field(item, "type");
+        if matches!(status, Some("queued" | "cancelled"))
+            && item_type == Some("user_message")
+            && str_field(item, "inputIntent") == Some("queued_turn")
+        {
+            return false;
+        }
+        !(item_type == Some("run_interrupt_result")
+            && run_id.is_some_and(|run| {
+                str_field(item, "nodeId").is_some_and(|node| {
+                    superseded
+                        .get(run)
+                        .is_some_and(|roots| roots.contains(node))
+                }) && !interrupt_runs.contains(run)
+            }))
+    }
+}
+
+fn run_fields(run: &Value) -> (&str, &str, bool) {
+    (
+        str_field(run, "id").unwrap_or_default(),
+        str_field(run, "status").unwrap_or_default(),
+        run.get("startedAt").is_some_and(|s| !s.is_null()),
+    )
+}
+
+static EMPTY: Vec<Value> = Vec::new();
+
+fn local_visible_items(projection: &Value) -> Vec<&Value> {
+    let runs = projection["runs"].as_array().unwrap_or(&EMPTY);
+    let attempts = projection["attempts"].as_array().unwrap_or(&EMPTY);
+    let items = projection["turnItems"].as_array().unwrap_or(&EMPTY);
+    let visible = visibility(runs.iter().map(run_fields), attempts, items);
+    items
+        .iter()
+        .filter(|item| visible.is_visible(item))
+        .collect()
+}
+
+fn projected_row(visibility: &str, source_thread_id: &Value, item: &Value) -> Value {
+    json!({
+        "visibility": visibility,
+        "sourceThreadId": source_thread_id,
+        "sourceItemId": item.get("id").cloned().unwrap_or(Value::Null),
+        "item": item,
+    })
+}
+
+fn renumber(rows: Vec<Value>) -> Vec<Value> {
+    rows.into_iter()
+        .enumerate()
+        .map(|(position, row)| {
+            let mut object = serde_json::Map::new();
+            object.insert("position".into(), json!(position));
+            object.extend(row.as_object().cloned().unwrap_or_default());
+            Value::Object(object)
+        })
+        .collect()
+}
+
+fn sort_messages(messages: &mut [Value], turn_items: &[Value]) {
+    let mut ordinals: HashMap<String, i64> = HashMap::new();
+    for item in turn_items {
+        if !matches!(
+            str_field(item, "type"),
+            Some("user_message" | "assistant_message")
+        ) {
+            continue;
+        }
+        let (Some(message_id), Some(ordinal)) = (
+            str_field(item, "messageId"),
+            item.get("ordinal").and_then(Value::as_i64),
+        ) else {
+            continue;
+        };
+        let entry = ordinals.entry(message_id.to_owned()).or_insert(ordinal);
+        *entry = (*entry).min(ordinal);
+    }
+    const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
+    messages.sort_by(|left, right| {
+        let ordinal = |m: &Value| {
+            str_field(m, "id")
+                .and_then(|id| ordinals.get(id).copied())
+                .unwrap_or(MAX_SAFE_INTEGER)
+        };
+        ordinal(left)
+            .cmp(&ordinal(right))
+            .then_with(|| {
+                super::date_ms(left, "createdAt").cmp(&super::date_ms(right, "createdAt"))
+            })
+            .then_with(|| {
+                locale_compare(
+                    str_field(left, "id").unwrap_or_default(),
+                    str_field(right, "id").unwrap_or_default(),
+                )
+            })
+    });
+}
+
+/// `readProjection`: the canonical projection plus `visibleTurnItems`, following run forks.
+fn read_projection(
+    connection: &Connection,
+    thread_id: &str,
+    seen: &HashSet<String>,
+) -> Result<Value, ThreadReadError> {
+    let thread_payload: Option<String> = connection
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?1 LIMIT 1",
+            [thread_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let mut thread = parse_payload(
+        &thread_payload.ok_or_else(|| ThreadReadError::NotFound(thread_id.to_owned()))?,
+    )?;
+    decode_app_thread(&mut thread);
+
+    let turn_items = payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1 ORDER BY ordinal ASC, turn_item_id ASC",
+        thread_id,
+    )?;
+    let runs = payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ?1 ORDER BY ordinal ASC",
+        thread_id,
+    )?;
+    let attempts = payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_run_attempts WHERE thread_id = ?1 ORDER BY run_id ASC, attempt_ordinal ASC",
+        thread_id,
+    )?;
+    let nodes = payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_nodes AS node WHERE node.thread_id = ?1 ORDER BY COALESCE(node.started_at, ''), node.node_id ASC",
+        thread_id,
+    )?;
+    let subagents = payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_subagents AS subagent WHERE thread_id = ?1 ORDER BY COALESCE(started_at, ''), subagent_id ASC",
+        thread_id,
+    )?;
+    let mut provider_sessions = payloads(
+        connection,
+        "SELECT sessions.payload_json FROM orchestration_v2_projection_provider_sessions AS sessions
+         INNER JOIN orchestration_v2_projection_provider_session_bindings AS bindings
+           ON bindings.provider_session_id = sessions.provider_session_id
+         WHERE bindings.thread_id = ?1
+         ORDER BY sessions.updated_at ASC, sessions.provider_session_id ASC",
+        thread_id,
+    )?;
+    provider_sessions
+        .iter_mut()
+        .for_each(decode_provider_session);
+    let mut provider_threads = payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_provider_threads
+         WHERE (thread_id = ?1
+            OR owner_node_id IN (
+              SELECT owner.node_id FROM orchestration_v2_projection_provider_threads AS owned
+                INDEXED BY orchestration_v2_projection_provider_threads_owner_idx
+              CROSS JOIN orchestration_v2_projection_nodes AS owner ON owner.node_id = owned.owner_node_id
+              WHERE owned.owner_node_id IS NOT NULL AND owner.thread_id = ?1)
+            OR provider_thread_id IN (
+              SELECT provider_thread_id FROM orchestration_v2_projection_subagents
+              WHERE thread_id = ?1 AND provider_thread_id IS NOT NULL))
+         ORDER BY COALESCE(first_run_ordinal, 0), provider_thread_id ASC",
+        thread_id,
+    )?;
+    provider_threads.iter_mut().for_each(decode_provider_thread);
+    let provider_turns = payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_provider_turns WHERE thread_id = ?1 ORDER BY provider_thread_id ASC, ordinal ASC",
+        thread_id,
+    )?;
+    let runtime_requests = payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_runtime_requests WHERE thread_id = ?1 ORDER BY created_at ASC, runtime_request_id ASC",
+        thread_id,
+    )?;
+    let mut messages = payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_messages WHERE thread_id = ?1 ORDER BY created_at ASC, message_id ASC",
+        thread_id,
+    )?;
+    sort_messages(&mut messages, &turn_items);
+    let plans = payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_plans WHERE thread_id = ?1 ORDER BY plan_id ASC",
+        thread_id,
+    )?;
+    let checkpoint_scopes = payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_checkpoint_scopes WHERE thread_id = ?1 ORDER BY ordinal_within_parent ASC, scope_id ASC",
+        thread_id,
+    )?;
+    let checkpoints = payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_checkpoints WHERE thread_id = ?1 ORDER BY scope_id ASC, ordinal_within_scope ASC",
+        thread_id,
+    )?;
+    let context_handoffs = payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_context_handoffs WHERE thread_id = ?1 ORDER BY rowid ASC",
+        thread_id,
+    )?;
+    let context_transfers = payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_context_transfers WHERE (source_thread_id = ?1 OR target_thread_id = ?1) ORDER BY rowid ASC",
+        thread_id,
+    )?;
+    let updated_at = thread.get("updatedAt").cloned().unwrap_or(Value::Null);
+    let mut projection = json!({
+        "thread": thread,
+        "runs": runs,
+        "attempts": attempts,
+        "nodes": nodes,
+        "subagents": subagents,
+        "providerSessions": provider_sessions,
+        "providerThreads": provider_threads,
+        "providerTurns": provider_turns,
+        "runtimeRequests": runtime_requests,
+        "messages": messages,
+        "plans": plans,
+        "turnItems": turn_items,
+        "checkpointScopes": checkpoint_scopes,
+        "checkpoints": checkpoints,
+        "contextHandoffs": context_handoffs,
+        "contextTransfers": context_transfers,
+        "visibleTurnItems": [],
+        "updatedAt": updated_at,
+    });
+    let visible = visible_turn_items(connection, thread_id, &projection, seen)?;
+    projection["visibleTurnItems"] = Value::from(visible);
+    Ok(projection)
+}
+
+fn visible_turn_items(
+    connection: &Connection,
+    thread_id: &str,
+    projection: &Value,
+    seen: &HashSet<String>,
+) -> Result<Vec<Value>, ThreadReadError> {
+    let local: Vec<Value> = local_visible_items(projection)
+        .into_iter()
+        .map(|item| projected_row("local", item.get("threadId").unwrap_or(&Value::Null), item))
+        .collect();
+    let thread = &projection["thread"];
+    let Some(forked_from) = inherited_run_fork(thread) else {
+        return Ok(renumber(local));
+    };
+    let Some(source_id) = str_field(forked_from, "threadId") else {
+        return Ok(renumber(local));
+    };
+    if seen.contains(source_id) {
+        return Ok(renumber(local));
+    }
+    let source_run_id = str_field(forked_from, "runId").unwrap_or_default();
+    let inherited_run_ids: Vec<String> = connection
+        .query_row(
+            "SELECT COALESCE(fork.fork_run_ids_json, (
+               SELECT json_group_array(run.run_id) FROM orchestration_v2_projection_runs AS run
+               WHERE run.thread_id = json_extract(fork.payload_json, '$.forkedFrom.threadId')
+                 AND run.ordinal <= (SELECT ordinal FROM orchestration_v2_projection_runs
+                   WHERE run_id = json_extract(fork.payload_json, '$.forkedFrom.runId'))
+                 AND NOT COALESCE(run.status = 'rolled_back'
+                   AND julianday(run.completed_at) < julianday(fork.created_at), 0)))
+             FROM orchestration_v2_projection_threads AS fork WHERE fork.thread_id = ?1",
+            [thread_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    let mut seen_next = seen.clone();
+    seen_next.insert(thread_id.to_owned());
+    let source = read_projection(connection, source_id, &seen_next)?;
+    let inherited = visible_items_through_run(&source, source_run_id, &inherited_run_ids);
+    let marker = json!({
+        "id": format!("turn-item:fork:{}", str_field(thread, "id").unwrap_or(thread_id)),
+        "threadId": thread.get("id").cloned().unwrap_or(Value::Null),
+        "runId": null,
+        "nodeId": null,
+        "providerTurnId": null,
+        "nativeItemRef": null,
+        "parentItemId": null,
+        "ordinal": 0,
+        "status": "completed",
+        "title": "Forked from conversation",
+        "startedAt": null,
+        "completedAt": thread.get("createdAt").cloned().unwrap_or(Value::Null),
+        "updatedAt": thread.get("createdAt").cloned().unwrap_or(Value::Null),
+        "type": "fork",
+        "source": {"type": "run", "threadId": source_id, "runId": source_run_id},
+        "targetThreadId": thread.get("id").cloned().unwrap_or(Value::Null),
+    });
+    let mut rows = inherited;
+    rows.push(projected_row("synthetic", &json!(source_id), &marker));
+    rows.extend(local);
+    Ok(renumber(rows))
+}
+
+/// `visibleTurnItemsThroughRun`: the source's visible history up to the fork run.
+fn visible_items_through_run(
+    source: &Value,
+    source_run_id: &str,
+    inherited_run_ids: &[String],
+) -> Vec<Value> {
+    let empty = Vec::new();
+    let runs = source["runs"].as_array().unwrap_or(&empty);
+    let Some(source_run) = runs
+        .iter()
+        .find(|run| str_field(run, "id") == Some(source_run_id))
+    else {
+        return Vec::new();
+    };
+    let source_ordinal = source_run
+        .get("ordinal")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let ordinal_by_run: HashMap<&str, i64> = runs
+        .iter()
+        .filter(|run| {
+            str_field(run, "id").is_some_and(|id| inherited_run_ids.iter().any(|i| i == id))
+        })
+        .filter_map(|run| Some((str_field(run, "id")?, run.get("ordinal")?.as_i64()?)))
+        .collect();
+    let attempts = source["attempts"].as_array().unwrap_or(&empty);
+    let items = source["turnItems"].as_array().unwrap_or(&empty);
+    // `createInheritedTurnItemVisibility`: rolled-back runs count as cancelled if an attempt was.
+    let cancelled_runs: HashSet<&str> = attempts
+        .iter()
+        .filter(|a| str_field(a, "status") == Some("cancelled"))
+        .filter_map(|a| str_field(a, "runId"))
+        .collect();
+    let adjusted = runs.iter().filter_map(|run| {
+        let (id, status, started) = run_fields(run);
+        if status != "rolled_back" {
+            Some((id, status, started))
+        } else if cancelled_runs.contains(id) {
+            Some((id, "cancelled", started))
+        } else {
+            None
+        }
+    });
+    let is_visible = visibility(adjusted, attempts, items);
+    let source_thread_id = str_field(&source["thread"], "id").unwrap_or_default();
+    let history_origin_v1 = str_field(&source["thread"], "historyOrigin") == Some("v1_import");
+    let mut rows: Vec<Value> = source["visibleTurnItems"]
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .filter(|row| {
+            str_field(&row["item"], "threadId") != Some(source_thread_id)
+                || str_field(&row["item"], "type") == Some("fork")
+        })
+        .map(|row| {
+            json!({
+                "visibility": "inherited",
+                "sourceThreadId": row["sourceThreadId"],
+                "sourceItemId": row["sourceItemId"],
+                "item": row["item"],
+            })
+        })
+        .collect();
+    rows.extend(
+        items
+            .iter()
+            .filter(|item| {
+                is_visible.is_visible(item)
+                    && match str_field(item, "runId") {
+                        None => history_origin_v1,
+                        Some(run) => ordinal_by_run
+                            .get(run)
+                            .is_some_and(|o| *o <= source_ordinal),
+                    }
+            })
+            .map(|item| {
+                projected_row(
+                    "inherited",
+                    item.get("threadId").unwrap_or(&Value::Null),
+                    item,
+                )
+            }),
+    );
+    rows
+}
+
+/// `projectThreadProjectionForWire` with every compaction off.
+fn project_for_wire(mut projection: Value) -> Value {
+    let map = |projection: &mut Value, key: &str, f: &dyn Fn(&Value) -> Value| {
+        if let Some(Value::Array(rows)) = projection.get_mut(key) {
+            for row in rows.iter_mut() {
+                *row = f(row);
+            }
+        }
+    };
+    map(&mut projection, "checkpoints", &project_rewind_checkpoint);
+    map(&mut projection, "contextHandoffs", &project_context_handoff);
+    map(&mut projection, "turnItems", &project_turn_item);
+    if let Some(Value::Array(rows)) = projection.get_mut("visibleTurnItems") {
+        for row in rows.iter_mut() {
+            if let Some(item) = row.get_mut("item") {
+                *item = project_turn_item(item);
+            }
+        }
+    }
+    projection
+}
+
+/// The first `subscribeThread` snapshot for a thread: its full projection, wire-projected.
+pub fn read_thread_snapshot(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<ThreadSnapshot, ThreadReadError> {
+    let projection = read_projection(connection, thread_id, &HashSet::new())?;
+    if projection["thread"]
+        .get("deletedAt")
+        .is_some_and(|d| !d.is_null())
+    {
+        return Err(ThreadReadError::NotFound(thread_id.to_owned()));
+    }
+    let snapshot_sequence: i64 = connection.query_row(
+        "SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events
+         WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ?1",
+        [thread_id],
+        |row| row.get(0),
+    )?;
+    Ok(ThreadSnapshot {
+        snapshot_sequence,
+        projection: project_for_wire(projection),
+    })
+}
