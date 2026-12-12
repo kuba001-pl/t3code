@@ -1,25 +1,227 @@
-//! Dark theme tokens for the desktop shell. The single place colors and sizes live.
+//! Design tokens, ported from the web app's `apps/web/src/index.css` (`:root` and its dark
+//! variant, plus the `[data-app-sidebar]` overrides). The single place colors and sizes live.
 
-use gpui_kit::{Hsla, Pixels, px, rgb};
+use gpui_kit::{Global, Hsla, Pixels, Rgba, px, rgb};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Appearance {
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone)]
 pub struct Theme {
+    pub appearance: Appearance,
     pub background: Hsla,
-    pub sidebar: Hsla,
-    pub border: Hsla,
     pub foreground: Hsla,
+    pub card: Hsla,
+    pub popover: Hsla,
+    pub muted: Hsla,
     pub muted_foreground: Hsla,
-    pub sidebar_width: Pixels,
+    pub accent: Hsla,
+    pub border: Hsla,
+    pub input: Hsla,
+    pub primary: Hsla,
+    pub primary_hover: Hsla,
+    pub primary_foreground: Hsla,
+    /// `--message-surface`: the user bubble.
+    pub message_surface: Hsla,
+    pub icon_muted: Hsla,
+    pub destructive: Hsla,
+    pub error_foreground: Hsla,
+    pub warning: Hsla,
+    pub warning_foreground: Hsla,
+    pub warning_surface: Hsla,
+    pub info: Hsla,
+    pub info_foreground: Hsla,
+    pub success: Hsla,
+    pub success_foreground: Hsla,
+    /// The sidebar's "Input" status (`text-indigo-600 dark:text-indigo-300`).
+    pub question_foreground: Hsla,
+    pub sidebar: Hsla,
+    pub sidebar_foreground: Hsla,
+    pub sidebar_muted_foreground: Hsla,
+    pub sidebar_row_hover: Hsla,
+    pub sidebar_row_selected: Hsla,
+    /// `--sidebar-row-active`: the open thread's card.
+    pub sidebar_row_active: Hsla,
+    /// `--secondary-label`: card metadata lines.
+    pub secondary_label: Hsla,
+    /// `--sidebar-icon-color`.
+    pub sidebar_icon: Hsla,
+    pub sidebar_border: Hsla,
+    pub code_background: Hsla,
+    pub shadow: bool,
+}
+
+/// 16rem.
+pub const SIDEBAR_WIDTH: Pixels = px(256.);
+/// `--workspace-topbar-height`.
+pub const TOPBAR_HEIGHT: Pixels = px(52.);
+/// `--chat-content-max-width` (46rem).
+pub const CONTENT_MAX_WIDTH: Pixels = px(736.);
+/// `--control-radius` and `--radius` (0.5rem).
+pub const RADIUS: Pixels = px(8.);
+/// `rounded-xl`: cards.
+pub const RADIUS_XL: Pixels = px(12.);
+/// `rounded-2xl`: the composer and the user bubble.
+pub const RADIUS_2XL: Pixels = px(16.);
+
+impl Global for Theme {}
+
+fn hex(value: u32) -> Hsla {
+    rgb(value).into()
+}
+
+fn alpha(value: u32, opacity: f32) -> Hsla {
+    let mut color: Hsla = Rgba::from(rgb(value)).into();
+    color.a = opacity;
+    color
 }
 
 impl Theme {
+    pub fn new(appearance: Appearance) -> Self {
+        match appearance {
+            Appearance::Dark => Self::dark(),
+            Appearance::Light => Self::light(),
+        }
+    }
+
+    pub fn is_dark(&self) -> bool {
+        self.appearance == Appearance::Dark
+    }
+
+    /// `@variant dark`: a true-black canvas, raised surfaces at neutral-950 + 3% white.
     pub fn dark() -> Self {
         Self {
-            background: rgb(0x0a_0a_0a).into(),
-            sidebar: rgb(0x14_14_14).into(),
-            border: rgb(0x26_26_26).into(),
-            foreground: rgb(0xfa_fa_fa).into(),
-            muted_foreground: rgb(0xa1_a1_a1).into(),
-            sidebar_width: px(260.),
+            appearance: Appearance::Dark,
+            background: hex(0x00_00_00),
+            foreground: hex(0xf5_f5_f5),
+            card: hex(0x11_11_11),
+            popover: hex(0x11_11_11),
+            muted: alpha(0xff_ff_ff, 0.03),
+            muted_foreground: hex(0xa3_a3_a3),
+            accent: alpha(0xff_ff_ff, 0.06),
+            border: alpha(0xff_ff_ff, 0.08),
+            input: alpha(0xff_ff_ff, 0.11),
+            primary: hex(0x34_6b_f1),
+            primary_hover: hex(0x2f_60_d9),
+            primary_foreground: hex(0xff_ff_ff),
+            message_surface: hex(0x1e_1e_1e),
+            icon_muted: hex(0xa3_a3_a3),
+            destructive: hex(0xf0_58_58),
+            error_foreground: hex(0xf8_71_71),
+            warning: hex(0xf5_9e_0b),
+            warning_foreground: hex(0xfb_bf_24),
+            warning_surface: alpha(0xf5_9e_0b, 0.16),
+            info: hex(0x3b_82_f6),
+            info_foreground: hex(0x60_a5_fa),
+            success: hex(0x10_b9_81),
+            success_foreground: hex(0x34_d3_99),
+            question_foreground: hex(0xa5_b4_fc),
+            sidebar: hex(0x00_00_00),
+            sidebar_foreground: hex(0xf1_f3_f7),
+            sidebar_muted_foreground: hex(0xa3_a3_a3),
+            sidebar_row_hover: alpha(0xf1_f3_f7, 0.08),
+            sidebar_row_selected: alpha(0xf1_f3_f7, 0.07),
+            sidebar_row_active: alpha(0xf1_f3_f7, 0.11),
+            secondary_label: hex(0x8f_8f_8f),
+            sidebar_icon: hex(0x8b_8b_8b),
+            sidebar_border: alpha(0xff_ff_ff, 0.08),
+            code_background: hex(0x0f_0f_0f),
+            shadow: false,
         }
+    }
+
+    /// `:root`: a near-white zinc canvas with white raised surfaces.
+    pub fn light() -> Self {
+        Self {
+            appearance: Appearance::Light,
+            background: hex(0xfc_fc_fc),
+            foreground: hex(0x18_18_1b),
+            card: hex(0xff_ff_ff),
+            popover: hex(0xff_ff_ff),
+            muted: hex(0xfa_fa_fa),
+            muted_foreground: hex(0x71_71_7a),
+            accent: hex(0xf4_f4_f5),
+            border: hex(0xe4_e4_e7),
+            input: hex(0xd4_d4_d8),
+            primary: hex(0x1b_4e_d8),
+            primary_hover: hex(0x2a_5a_dc),
+            primary_foreground: hex(0xff_ff_ff),
+            message_surface: hex(0xeb_eb_ed),
+            icon_muted: hex(0x71_71_7a),
+            destructive: hex(0xef_44_44),
+            error_foreground: hex(0xb9_1c_1c),
+            warning: hex(0xf5_9e_0b),
+            warning_foreground: hex(0xb4_53_09),
+            warning_surface: alpha(0xf5_9e_0b, 0.08),
+            info: hex(0x3b_82_f6),
+            info_foreground: hex(0x1d_4e_d8),
+            success: hex(0x10_b9_81),
+            success_foreground: hex(0x04_78_57),
+            question_foreground: hex(0x4f_46_e5),
+            sidebar: hex(0xfa_fa_fa),
+            sidebar_foreground: hex(0x18_18_1b),
+            sidebar_muted_foreground: hex(0x71_71_7a),
+            sidebar_row_hover: hex(0xfc_fc_fc),
+            sidebar_row_selected: hex(0xff_ff_ff),
+            sidebar_row_active: hex(0xff_ff_ff),
+            secondary_label: hex(0x71_71_7a),
+            sidebar_icon: hex(0x7e_7e_86),
+            sidebar_border: hex(0xe4_e4_e7),
+            code_background: hex(0xf7_f7_f8),
+            shadow: true,
+        }
+    }
+
+    /// Points gpui-component's controls (text inputs, markdown, scrollbars) at these tokens.
+    pub fn apply_to_components(&self, cx: &mut gpui_kit::App) {
+        use gpui_kit::component::{Theme as ComponentTheme, ThemeMode};
+        let mode = if self.is_dark() {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        ComponentTheme::change(mode, None, cx);
+        let tokens = self.clone();
+        ComponentTheme::update(cx, move |theme| {
+            // The web app's rem: Tailwind's text-sm is 0.875rem = 14px.
+            theme.font_size = px(16.);
+            theme.font_family = crate::assets::UI_FONT.into();
+            theme.mono_font_family = crate::assets::MONO_FONT.into();
+            theme.radius = RADIUS;
+            theme.radius_lg = RADIUS_XL;
+            theme.shadow = tokens.shadow;
+            theme.focus_ring = false;
+            // A steady caret: nothing repaints while the composer sits focused.
+            theme.cursor_blink = gpui_kit::component::input::CursorBlink::steady();
+            theme.background = tokens.background;
+            theme.foreground = tokens.foreground;
+            theme.border = tokens.border;
+            theme.input = tokens.input;
+            theme.muted = tokens.code_background;
+            theme.muted_foreground = tokens.muted_foreground;
+            theme.accent = tokens.accent;
+            theme.accent_foreground = tokens.foreground;
+            theme.popover = tokens.popover;
+            theme.popover_foreground = tokens.foreground;
+            theme.primary = tokens.primary;
+            theme.primary_hover = tokens.primary_hover;
+            theme.primary_foreground = tokens.primary_foreground;
+            theme.ring = tokens.primary;
+            theme.caret = tokens.foreground;
+            theme.link = tokens.info_foreground;
+            theme.link_hover = tokens.info_foreground;
+            theme.selection = alpha(0x34_6b_f1, 0.3);
+            theme.scrollbar = gpui_kit::transparent_black();
+            // `ChatMarkdown` tables: no fill, hairline row rules.
+            theme.table = gpui_kit::transparent_black();
+            theme.table_even = gpui_kit::transparent_black();
+            theme.table_head = gpui_kit::transparent_black();
+            theme.table_head_foreground = tokens.foreground.opacity(0.9);
+            theme.table_hover = gpui_kit::transparent_black();
+            theme.table_row_border = tokens.foreground.opacity(0.048);
+        });
     }
 }

@@ -6850,7 +6850,13 @@ dependencies = [
 name = "t3-desktop"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "gpui-kit",
+ "serde",
+ "serde_json",
+ "t3-client",
+ "tokio",
+ "url",
 ]
 
 [[package]]

@@ -1,0 +1,140 @@
+//! Relative timestamps for sidebar rows ("5m", "2h", "3d"), from the server's ISO-8601 UTC times.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Seconds since the epoch for `YYYY-MM-DDTHH:MM:SS[.fff]Z`.
+pub fn parse_iso(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 19 || bytes[4] != b'-' || bytes[10] != b'T' {
+        return None;
+    }
+    let number = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();
+    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// Howard Hinnant's `days_from_civil`.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// Milliseconds since the epoch, keeping the fraction the server writes.
+pub fn parse_iso_ms(text: &str) -> Option<i64> {
+    let seconds = parse_iso(text)?;
+    let millis = text
+        .get(19..)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .map(|rest| {
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).take(3).collect();
+            format!("{digits:0<3}").parse::<i64>().unwrap_or(0)
+        })
+        .unwrap_or(0);
+    Some(seconds * 1000 + millis)
+}
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as i64)
+}
+
+/// `formatDuration` (`packages/shared/src/orchestrationTimingCopy.ts`).
+pub fn format_duration(seconds: f64) -> String {
+    if seconds < 1. {
+        return format!("{}ms", ((seconds * 1000.).round() as i64).max(1));
+    }
+    if seconds < 10. {
+        let tenths = (seconds * 10.).round() / 10.;
+        return if tenths.fract() == 0. {
+            format!("{}s", tenths as i64)
+        } else {
+            format!("{tenths:.1}s")
+        };
+    }
+    if seconds < 60. {
+        return format!("{}s", seconds.round() as i64);
+    }
+    let total = seconds.round() as i64;
+    let (hours, minutes, secs) = (total / 3600, (total % 3600) / 60, total % 60);
+    if hours == 0 {
+        return format!("{minutes}m {secs}s");
+    }
+    let mut parts = vec![format!("{hours}h")];
+    if minutes > 0 {
+        parts.push(format!("{minutes}m"));
+    }
+    if secs > 0 {
+        parts.push(format!("{secs}s"));
+    }
+    parts.join(" ")
+}
+
+/// The live "Working for" timer: whole seconds, then `format_duration` from a minute.
+pub fn format_timer(elapsed_ms: i64) -> String {
+    let seconds = elapsed_ms.max(0) / 1000;
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else {
+        format_duration(seconds as f64)
+    }
+}
+
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
+/// The web sidebar's compact age: "now", "5m", "2h", "3d", "6w".
+pub fn relative(iso: &str, now: i64) -> String {
+    let Some(at) = parse_iso(iso) else {
+        return String::new();
+    };
+    let seconds = (now - at).max(0);
+    match seconds {
+        0..60 => "now".into(),
+        60..3_600 => format!("{}m", seconds / 60),
+        3_600..86_400 => format!("{}h", seconds / 3_600),
+        86_400..604_800 => format!("{}d", seconds / 86_400),
+        _ => format!("{}w", seconds / 604_800),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_server_timestamps() {
+        assert_eq!(parse_iso("1970-01-01T00:00:00.000Z"), Some(0));
+        assert_eq!(parse_iso("2026-12-12T12:30:29.965Z"), Some(1_797_078_629));
+        assert_eq!(parse_iso("garbage"), None);
+    }
+
+    #[test]
+    fn formats_durations_like_the_web() {
+        assert_eq!(format_duration(0.45), "450ms");
+        assert_eq!(format_duration(5.21), "5.2s");
+        assert_eq!(format_duration(5.0), "5s");
+        assert_eq!(format_duration(42.4), "42s");
+        assert_eq!(format_duration(78.), "1m 18s");
+        assert_eq!(format_duration(3605.), "1h 5s");
+        assert_eq!(format_timer(28_900), "28s");
+        assert_eq!(parse_iso_ms("1970-01-01T00:00:01.250Z"), Some(1250));
+    }
+
+    #[test]
+    fn formats_compact_ages() {
+        let at = parse_iso("2026-12-12T12:00:00Z").unwrap();
+        assert_eq!(relative("2026-12-12T12:00:00Z", at + 30), "now");
+        assert_eq!(relative("2026-12-12T12:00:00Z", at + 300), "5m");
+        assert_eq!(relative("2026-12-12T12:00:00Z", at + 7_200), "2h");
+        assert_eq!(relative("2026-12-12T12:00:00Z", at + 3 * 86_400), "3d");
+    }
+}

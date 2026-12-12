@@ -8,6 +8,7 @@
 
 mod connection;
 pub mod http;
+pub mod store;
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -25,7 +26,7 @@ use t3_protocol::methods;
 use t3_protocol::rpc::CauseReason;
 use t3_protocol::shell::{ShellStreamItem, SubscribeShellInput};
 use t3_protocol::thread::{SubscribeThreadInput, ThreadStreamItem};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use url::Url;
 
 pub use t3_protocol;
@@ -165,10 +166,21 @@ enum StreamMsg {
     End(Result<(), CallError>),
 }
 
+/// The socket's state, for showing a reconnect in the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionStatus {
+    Connected,
+    /// The socket dropped; the client is retrying with backoff.
+    Reconnecting,
+    /// The client gave up (credentials refused, or reconnect off) or shut down.
+    Closed,
+}
+
 /// A connected client. Cheap to clone; the connection closes when every clone is dropped.
 #[derive(Clone)]
 pub struct Client {
     ops: mpsc::UnboundedSender<Op>,
+    status: watch::Receiver<ConnectionStatus>,
 }
 
 impl Client {
@@ -176,8 +188,14 @@ impl Client {
     pub async fn connect(options: ConnectOptions) -> Result<Self, ConnectError> {
         let socket = connection::open(&options).await?;
         let (ops, rx) = mpsc::unbounded_channel();
-        tokio::spawn(connection::run(options, socket, rx));
-        Ok(Self { ops })
+        let (status_tx, status) = watch::channel(ConnectionStatus::Connected);
+        tokio::spawn(connection::run(options, socket, rx, status_tx));
+        Ok(Self { ops, status })
+    }
+
+    /// Follows the socket's state. The first value is the current one.
+    pub fn status(&self) -> watch::Receiver<ConnectionStatus> {
+        self.status.clone()
     }
 
     /// A unary call.

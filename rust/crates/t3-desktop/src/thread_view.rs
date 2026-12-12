@@ -1,0 +1,730 @@
+//! The open thread: header, virtualized timeline, and the composer (`ChatView.tsx`,
+//! `MessagesTimeline.tsx`).
+//!
+//! The timeline is GPUI's `list`: only rows near the viewport are laid out, heights are cached,
+//! and an update splices just the rows whose items changed. The only timer is the one-second
+//! "Working for" tick while a run is live; an idle thread draws no frames.
+
+use gpui_kit::component::text::{TextView, TextViewStyle};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, AnyView, App, Context, ElementId, Entity, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, StyleRefinement,
+    Styled, Window,
+    div, list, px,
+};
+use serde_json::Value;
+use t3_client::store::ThreadDetail;
+use t3_client::t3_protocol::common::ApprovalDecision;
+use t3_client::t3_protocol::thread::{RuntimeRequestStatus, TurnItem, TurnItemBody};
+
+use crate::assets::MONO_FONT;
+use crate::composer::Composer;
+use crate::project_icon::project_icon;
+use crate::session::{Selection, Session, ThreadModel};
+use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, RADIUS_XL, TOPBAR_HEIGHT, Theme};
+use crate::timeline::{Row, entry_label, is_live};
+use crate::ui::{ButtonKind, button, icon, theme};
+use crate::{ToggleSidebar, time};
+
+/// `text-sm leading-relaxed`.
+const BODY_LINE: gpui_kit::Pixels = px(22.75);
+/// The chat column's side gutter at `sm` and up (`--workspace-gutter`, 3rem).
+const GUTTER: gpui_kit::Pixels = px(48.);
+
+pub struct ThreadView {
+    session: Entity<Session>,
+    model: Entity<ThreadModel>,
+    composer: AnyView,
+    pub sidebar_open: bool,
+}
+
+impl ThreadView {
+    pub fn new(
+        session: Entity<Session>,
+        composer: Entity<Composer>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let model = session.read(cx).thread.clone();
+        cx.observe(&model, |_, _, cx| cx.notify()).detach();
+        cx.observe(&session, |_, _, cx| cx.notify()).detach();
+        Self {
+            session,
+            model,
+            composer: AnyView::from(composer),
+            sidebar_open: true,
+        }
+    }
+
+    fn header(
+        &self,
+        title: SharedString,
+        project_id: Option<&str>,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = theme(cx);
+        let session = self.session.read(cx);
+        let project = project_id.and_then(|id| session.shell.projects.iter().find(|p| p.id == id));
+        let hover = theme.accent;
+        let tool = |name: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(28.))
+                .child(icon(name, px(16.), theme.muted_foreground))
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(TOPBAR_HEIGHT)
+            .pl(px(20.))
+            .pr(px(13.))
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
+            .when(!self.sidebar_open, |header| {
+                header.pl(px(10.)).child(
+                    div()
+                        .id("show-sidebar")
+                        .mr(px(10.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(28.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hover))
+                        .child(icon("panel-left", px(16.), theme.foreground))
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(ToggleSidebar), cx);
+                        }),
+                )
+            })
+            .children(project.map(|project| {
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1p5()
+                    .text_color(theme.muted_foreground)
+                    .child(project_icon(Some(project), &project.title, px(14.), theme))
+                    .child(project.title.clone())
+            }))
+            .when(project.is_some(), |header| {
+                header.child(
+                    div()
+                        .flex_none()
+                        .mx_3()
+                        .text_color(theme.muted_foreground)
+                        .font_weight(FontWeight::NORMAL)
+                        .child("/"),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme.foreground)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap_1()
+                    .child(tool("square-menu"))
+                    .child(tool("panel-bottom"))
+                    .child(tool("panel-right")),
+            )
+            .into_any_element()
+    }
+
+    fn no_messages(&self, cx: &App) -> AnyElement {
+        let theme = theme(cx);
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(36.))
+                    .mb_3()
+                    .rounded(RADIUS_XL)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.card)
+                    .child(icon("message-square", px(16.), theme.foreground)),
+            )
+            .child(
+                div()
+                    .text_base()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .child("No messages yet"),
+            )
+            .child(
+                div()
+                    .mt_1()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Send a message to start the conversation."),
+            )
+            .into_any_element()
+    }
+
+    fn draft(&self, project_title: Option<SharedString>, cx: &App) -> AnyElement {
+        let theme = theme(cx);
+        let headline = div()
+            .flex()
+            .justify_center()
+            .mb(px(16.))
+            .text_3xl()
+            .line_height(px(36.))
+            .text_color(theme.foreground)
+            .child("What should we build")
+            .children(project_title.map(|project| {
+                div()
+                    .flex()
+                    .child(div().ml(px(8.)).child("in"))
+                    .child(
+                        div()
+                            .ml(px(8.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(project),
+                    )
+            }))
+            .child("?");
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .justify_center()
+            .pb(px(68.))
+            .child(content_lane(headline))
+            .child(self.composer.clone())
+            .child(content_lane(
+                div()
+                    .flex()
+                    .justify_end()
+                    .pt(px(8.))
+                    .pr(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .h(px(24.))
+                            .px_2()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(icon("shield-off", px(14.), theme.muted_foreground))
+                            .child("Full access"),
+                    ),
+            ))
+            .into_any_element()
+    }
+
+    fn timeline(&self, model: &ThreadModel) -> AnyElement {
+        let model_entity = self.model.clone();
+        let session = self.session.clone();
+        list(model.list.clone(), move |ix, _window, cx| {
+            render_row(ix, &model_entity, &session, cx)
+        })
+        .flex_1()
+        .w_full()
+        .into_any_element()
+    }
+}
+
+impl Render for ThreadView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = theme(cx).clone();
+        let session = self.session.read(cx);
+        let model = self.model.read(cx);
+        let project_title = |project_id: &str| {
+            session
+                .shell
+                .projects
+                .iter()
+                .find(|project| project.id == project_id)
+                .map(|project| SharedString::from(project.title.clone()))
+        };
+        let root = div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground);
+        match (&session.selection, &model.detail) {
+            (Selection::None, _) => root
+                .child(self.header("No active thread".into(), None, cx))
+                .child(self.no_messages(cx)),
+            (Selection::Draft(project_id), _) => root
+                .child(self.header("New thread".into(), Some(project_id), cx))
+                .child(self.draft(project_title(project_id), cx)),
+            (Selection::Thread(_), Some(detail)) => {
+                let title = if detail.thread.title.trim().is_empty() {
+                    "New thread".into()
+                } else {
+                    SharedString::from(detail.thread.title.clone())
+                };
+                let body = if model.rows.is_empty() {
+                    self.no_messages(cx)
+                } else {
+                    self.timeline(model)
+                };
+                root.child(self.header(title, Some(&detail.thread.project_id), cx))
+                    .child(body)
+                    .child(self.composer.clone())
+            }
+            (Selection::Thread(id), None) => {
+                let shell = session.shell.threads.get(id);
+                let title = shell.map_or_else(
+                    || SharedString::from("New thread"),
+                    |thread| SharedString::from(thread.title.clone()),
+                );
+                let project = shell.map(|thread| thread.project_id.clone());
+                root.child(self.header(title, project.as_deref(), cx))
+                    .child(div().flex_1().children(model.error.clone().map(|error| {
+                        div()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(error)
+                    })))
+                    .child(self.composer.clone())
+            }
+        }
+    }
+}
+
+/// Centers `child` in the chat column (`.chat-content-lane`, 46rem, 3rem gutters).
+pub fn content_lane(child: impl IntoElement) -> gpui_kit::Div {
+    div()
+        .flex()
+        .w_full()
+        .justify_center()
+        .px(GUTTER)
+        .child(div().w_full().max_w(CONTENT_MAX_WIDTH).child(child))
+}
+
+fn render_row(
+    ix: usize,
+    model: &Entity<ThreadModel>,
+    session: &Entity<Session>,
+    cx: &mut App,
+) -> AnyElement {
+    let theme = theme(cx).clone();
+    let model_entity = model.clone();
+    let model = model.read(cx);
+    let (Some(detail), Some(row)) = (&model.detail, model.rows.get(ix)) else {
+        return div().into_any_element();
+    };
+    let next_is_work = matches!(
+        model.rows.get(ix + 1),
+        Some(Row::Entry(_) | Row::Group { .. } | Row::Interrupted(_))
+    );
+    let root = &model.workspace_root;
+    let (content, bottom): (AnyElement, gpui_kit::Pixels) = match row {
+        Row::User(item) => (user_message(&detail.rows[*item].item, &theme), px(16.)),
+        Row::Assistant(item) => {
+            let terminal = !matches!(model.rows.get(ix + 1), Some(Row::Assistant(_)));
+            (assistant_message(&detail.rows[*item].item, terminal, &theme), px(if terminal { 16. } else { 8. }))
+        }
+        Row::Working { started_at } => {
+            let elapsed = started_at
+                .as_deref()
+                .and_then(time::parse_iso_ms)
+                .map(|started| time::now_ms() - started);
+            let label = match elapsed {
+                Some(elapsed) => format!("Working for {}", time::format_timer(elapsed)),
+                None => "Working...".to_owned(),
+            };
+            (
+                div()
+                    .pt_1()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.6))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(24.))
+                            .px_1()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(label),
+                    )
+                    .into_any_element(),
+                px(6.),
+            )
+        }
+        Row::Thinking => (
+            work_line("brain", "Thinking".into(), None, theme.muted_foreground, &theme),
+            px(8.),
+        ),
+        Row::Fold { run_id, label, expanded } => {
+            let key = format!("fold:{run_id}");
+            (
+                toggle_line(
+                    SharedString::from(key.clone()),
+                    label.clone(),
+                    *expanded,
+                    &theme,
+                    move |cx| model_entity.update(cx, |model, cx| model.toggle(key.clone(), cx)),
+                ),
+                px(12.),
+            )
+        }
+        Row::Entry(item) => {
+            let item = &detail.rows[*item].item;
+            let live = is_live(item, detail);
+            let (icon_name, label, extra) = entry_label(item, live, root);
+            let color = if item.body.type_name() == "reasoning" {
+                theme.secondary_label
+            } else {
+                theme.foreground.opacity(0.8)
+            };
+            (
+                work_line(icon_name, label, extra, color, &theme),
+                px(if next_is_work { 0. } else { 8. }),
+            )
+        }
+        Row::Group { key, entries, summary, expanded } => {
+            let key = key.clone();
+            let mut column = div().flex().flex_col().child(toggle_line(
+                SharedString::from(key.clone()),
+                summary.clone(),
+                *expanded,
+                &theme,
+                move |cx| model_entity.update(cx, |model, cx| model.toggle(key.clone(), cx)),
+            ));
+            if *expanded {
+                let mut inner = div().flex().flex_col().pl_4();
+                for entry in entries {
+                    let item = &detail.rows[*entry].item;
+                    let (icon_name, label, extra) = entry_label(item, is_live(item, detail), root);
+                    inner = inner.child(work_line(icon_name, label, extra, theme.secondary_label, &theme));
+                }
+                column = column.child(inner);
+            }
+            (column.into_any_element(), px(if next_is_work { 0. } else { 8. }))
+        }
+        Row::Approval(item) => (approval_card(&detail.rows[*item].item, detail, session, &theme), px(16.)),
+        Row::Interrupted(item) => {
+            let item = &detail.rows[*item].item;
+            let reason = match &item.body {
+                TurnItemBody::Other(fields) => fields.get("message").and_then(Value::as_str).map(str::to_owned),
+                _ => None,
+            };
+            (
+                work_line("circle-stop", "Run interrupted".into(), reason, theme.foreground.opacity(0.8), &theme),
+                px(16.),
+            )
+        }
+    };
+    content_lane(content)
+        .when(ix == 0, |lane| lane.pt(px(24.)))
+        .pb(bottom)
+        .into_any_element()
+}
+
+fn user_message(item: &TurnItem, theme: &Theme) -> AnyElement {
+    let TurnItemBody::UserMessage { text, .. } = &item.body else {
+        return div().into_any_element();
+    };
+    div()
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap_1()
+        .child(
+            div()
+                .max_w(gpui_kit::relative(0.8))
+                .rounded(RADIUS_2XL)
+                .bg(theme.message_surface)
+                .p_3()
+                .text_sm()
+                .line_height(BODY_LINE)
+                .text_color(theme.foreground)
+                .child(text.clone()),
+        )
+        // The hover-only time and actions row still takes its space (`TimelineUserMessageRow`).
+        .child(div().h(px(24.)))
+        .into_any_element()
+}
+
+/// `ChatMarkdown` typography: 14px body with 10.4px paragraph gaps, 18px semibold `h2`,
+/// borderless tables with a semibold header, 13px code blocks.
+fn chat_markdown_style(theme: &Theme) -> TextViewStyle {
+    let mut table = StyleRefinement::default();
+    table.border_widths.top = Some(px(0.).into());
+    table.border_widths.bottom = Some(px(0.).into());
+    table.border_widths.left = Some(px(0.).into());
+    table.border_widths.right = Some(px(0.).into());
+    let table_head = StyleRefinement::default()
+        .bg(gpui_kit::transparent_black())
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.foreground.opacity(0.9));
+    let table_cell = StyleRefinement::default()
+        .py(px(7.2))
+        .pl(px(12.))
+        .border_color(theme.foreground.opacity(0.048));
+    let code_block = StyleRefinement::default()
+        .bg(theme.code_background)
+        .px(px(14.4))
+        .py(px(12.8))
+        .text_size(px(13.))
+        .line_height(px(17.875))
+        .font_family(MONO_FONT);
+    TextViewStyle::default()
+        .paragraph_gap(gpui_kit::rems(0.65))
+        .heading_font_size(|level, _| match level {
+            1 => px(20.),
+            2 => px(18.),
+            3 => px(16.),
+            _ => px(14.),
+        })
+        .code_block(code_block)
+        .table(table)
+        .table_head(table_head)
+        .table_cell(table_cell)
+}
+
+fn inline_code_style(theme: &Theme) -> StyleRefinement {
+    StyleRefinement::default()
+        .bg(theme.foreground.opacity(0.1))
+        .rounded(px(4.))
+        .px(px(4.165))
+        .py(px(1.19))
+        .text_size(px(11.9))
+        .font_family(MONO_FONT)
+}
+
+fn assistant_message(item: &TurnItem, terminal: bool, theme: &Theme) -> AnyElement {
+    let TurnItemBody::AssistantMessage { text, .. } = &item.body else {
+        return div().into_any_element();
+    };
+    div()
+        .px_1()
+        .py(px(2.))
+        .text_sm()
+        .line_height(BODY_LINE)
+        .text_color(theme.foreground.opacity(0.9))
+        .child(
+            TextView::markdown(ElementId::Name(item.base.id.clone().into()), text.clone())
+                .style(chat_markdown_style(theme))
+                .inline_code_style(inline_code_style(theme)),
+        )
+        // The footer (copy, fork, reply, time) shows on hover; its row keeps its space.
+        .when(terminal, |message| message.child(div().mt(px(6.)).h(px(24.))))
+        .into_any_element()
+}
+
+/// A work-log line (`chat/WorkLog.tsx`): 24px icon slot, label, muted detail.
+fn work_line(
+    icon_name: &'static str,
+    label: String,
+    detail: Option<String>,
+    color: gpui_kit::Hsla,
+    theme: &Theme,
+) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .min_h(px(24.))
+        .py(px(2.))
+        .px(px(2.))
+        .text_sm()
+        .line_height(BODY_LINE)
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .w(px(24.))
+                .justify_center()
+                .child(icon(icon_name, px(16.), theme.icon_muted)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(div().min_w_0().truncate().text_color(color).child(label))
+                .children(detail.filter(|d| !d.is_empty()).map(|detail| {
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(color.opacity(0.7))
+                        .child(detail)
+                })),
+        )
+        .into_any_element()
+}
+
+/// A fold or group header: muted label and a chevron, toggles on click.
+fn toggle_line(
+    id: SharedString,
+    label: String,
+    expanded: bool,
+    theme: &Theme,
+    on_toggle: impl Fn(&mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_1()
+        .h(px(23.))
+        .text_sm()
+        .text_color(theme.muted_foreground)
+        .cursor_pointer()
+        .child(label)
+        .child(icon(
+            if expanded { "chevron-down" } else { "chevron-right" },
+            px(14.),
+            theme.muted_foreground,
+        ))
+        .on_click(move |_, _, cx| on_toggle(cx))
+        .into_any_element()
+}
+
+fn approval_title(kind: &str) -> &'static str {
+    match kind {
+        "command" => "Command approval",
+        "file-change" => "File change approval",
+        "file-read" => "File read approval",
+        "mcp-elicitation" => "App access approval",
+        _ => "App permission approval",
+    }
+}
+
+/// `chat/TimelinePendingApprovalRow.tsx`.
+fn approval_card(
+    item: &TurnItem,
+    detail: &ThreadDetail,
+    session: &Entity<Session>,
+    theme: &Theme,
+) -> AnyElement {
+    let TurnItemBody::ApprovalRequest {
+        request_id,
+        request_kind,
+        extra,
+    } = &item.body
+    else {
+        return div().into_any_element();
+    };
+    let pending = detail
+        .runtime_request(request_id)
+        .is_some_and(|request| request.status == RuntimeRequestStatus::Pending);
+    let subject = extra
+        .get("command")
+        .or_else(|| extra.get("prompt"))
+        .or_else(|| extra.get("reason"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| item.base.title.clone());
+    let mono = matches!(request_kind.as_str(), "command" | "file-change" | "file-read");
+    let respond = |decision: ApprovalDecision| {
+        let session = session.clone();
+        let id = request_id.clone();
+        move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
+            session.update(cx, |session, cx| {
+                session.respond_approval(id.clone(), decision, cx);
+            });
+        }
+    };
+    let outline_hover = theme.accent;
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .my(px(6.))
+        .rounded(RADIUS_XL)
+        .border_1()
+        .border_color(theme.border.opacity(0.6))
+        .bg(theme.card)
+        .p_3()
+        .text_xs()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(icon("shield", px(16.), theme.warning))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child(approval_title(request_kind)),
+                ),
+        )
+        .children(subject.map(|subject| {
+            div()
+                .rounded(RADIUS)
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .px(px(10.))
+                .py_2()
+                .text_color(theme.foreground)
+                .when(mono, |text| text.font_family(MONO_FONT))
+                .child(subject)
+        }))
+        .when(pending, |card| {
+            card.child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        button(
+                            SharedString::from(format!("decline-{request_id}")),
+                            "Decline",
+                            ButtonKind::Outline,
+                            theme,
+                        )
+                        .on_click(respond(ApprovalDecision::Decline)),
+                    )
+                    .child(
+                        button(
+                            SharedString::from(format!("approve-{request_id}")),
+                            "Approve",
+                            ButtonKind::Primary,
+                            theme,
+                        )
+                        .on_click(respond(ApprovalDecision::Accept)),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("approval-more-{request_id}")))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(28.))
+                            .rounded(RADIUS)
+                            .border_1()
+                            .border_color(theme.input)
+                            .bg(theme.background)
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(outline_hover))
+                            .child(icon("ellipsis", px(16.), theme.foreground)),
+                    ),
+            )
+        })
+        .into_any_element()
+}

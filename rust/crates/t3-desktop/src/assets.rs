@@ -1,0 +1,49 @@
+//! Icons, images and fonts. The SVGs are the Lucide icons and provider marks the web app draws
+//! (`assets/icons`, embedded by `build.rs`); the fonts are static cuts of the web app's Inter
+//! Variable (`@fontsource-variable/inter`, latin subset), one per weight the UI uses, because
+//! GPUI selects faces by weight rather than setting the variation axis.
+
+use std::borrow::Cow;
+
+use gpui_kit::{App, AssetSource, Result, SharedString};
+
+include!(concat!(env!("OUT_DIR"), "/embedded.rs"));
+
+const INTER: [&[u8]; 4] = [
+    include_bytes!("../assets/fonts/Inter-Regular.ttf"),
+    include_bytes!("../assets/fonts/Inter-Medium.ttf"),
+    include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/Inter-Bold.ttf"),
+];
+pub const UI_FONT: &str = "Inter";
+/// `ui-monospace, …, "Liberation Mono", monospace` resolves to Liberation Mono on Linux.
+pub const MONO_FONT: &str = "Liberation Mono";
+
+pub fn load_fonts(cx: &mut App) {
+    let faces = INTER.iter().map(|bytes| Cow::Borrowed(*bytes)).collect();
+    if let Err(error) = cx.text_system().add_fonts(faces) {
+        eprintln!("could not load Inter: {error}");
+    }
+}
+
+pub struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some((_, bytes)) = EMBEDDED.iter().find(|(name, _)| *name == path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut names = gpui_kit::assets::Assets.list(path)?;
+        names.extend(
+            EMBEDDED
+                .iter()
+                .filter(|(name, _)| name.starts_with(path))
+                .map(|(name, _)| SharedString::from(*name)),
+        );
+        Ok(names)
+    }
+}

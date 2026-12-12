@@ -9,7 +9,7 @@ use t3_protocol::frame_parts::FramePartJoiner;
 use t3_protocol::http::{ORCHESTRATION_PROTOCOL_VERSION, WEBSOCKET_PATH};
 use t3_protocol::rpc::{self, ClientMessage, Exit, Request, RequestId, ServerMessage};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
@@ -17,7 +17,7 @@ use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use url::Url;
 
-use crate::{CallError, ConnectError, ConnectOptions, Direction, Op, StreamMsg};
+use crate::{CallError, ConnectError, ConnectOptions, ConnectionStatus, Direction, Op, StreamMsg};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -110,6 +110,7 @@ pub(crate) async fn run(
     options: ConnectOptions,
     mut socket: Socket,
     mut ops: mpsc::UnboundedReceiver<Op>,
+    status: watch::Sender<ConnectionStatus>,
 ) {
     let mut state = State::default();
     loop {
@@ -118,16 +119,23 @@ pub(crate) async fn run(
             let _ = reply.send(Err(CallError::Disconnected));
         }
         if matches!(outcome, Outcome::ClientGone) {
+            status.send_replace(ConnectionStatus::Closed);
             return;
         }
         if !options.reconnect {
             state.end_streams(&CallError::Disconnected);
+            status.send_replace(ConnectionStatus::Closed);
             return;
         }
+        status.send_replace(ConnectionStatus::Reconnecting);
         socket = match reconnect(&options, &mut ops, &mut state).await {
             Some(socket) => socket,
-            None => return,
+            None => {
+                status.send_replace(ConnectionStatus::Closed);
+                return;
+            }
         };
+        status.send_replace(ConnectionStatus::Connected);
         let mut resubscribed = true;
         for (&id, stream) in &mut state.streams {
             let request = request_message(id, &stream.method, &stream.payload);
