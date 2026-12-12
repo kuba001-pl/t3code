@@ -17,6 +17,7 @@ pub mod rpc;
 pub mod secrets;
 pub mod server;
 pub mod server_config;
+pub mod settings_redaction;
 pub mod time;
 pub mod ws;
 
@@ -50,11 +51,15 @@ pub struct AppState {
 pub type SharedState = Arc<AppState>;
 
 impl AppState {
-    pub fn config_inputs(&self) -> server_config::ConfigInputs<'_> {
+    pub fn config_inputs(
+        &self,
+        client: settings_redaction::SettingsClient,
+    ) -> server_config::ConfigInputs<'_> {
         server_config::ConfigInputs {
             config: &self.config,
             descriptor: &self.descriptor,
             auth_descriptor: &self.auth.descriptor,
+            client,
         }
     }
 

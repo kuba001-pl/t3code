@@ -12,6 +12,7 @@ use std::path::Path;
 use serde_json::{Map, Value, json};
 
 use crate::config::ServerConfig;
+use crate::settings_redaction::{self, SettingsClient};
 use crate::time;
 
 /// Built-in drivers with a default instance (`builtInDrivers.ts`; acpRegistry has none).
@@ -48,16 +49,6 @@ const DEFAULT_DISABLED_DRIVERS: [&str; 7] = [
     "antigravity",
 ];
 
-/// Keys left out of `sparseSettings` until this server materializes and redacts secrets the way
-/// `redactServerSettingsForClient` does.
-const SECRET_BEARING_SETTINGS: [&str; 5] = [
-    "cloudSpeechCredentials",
-    "secretProviders",
-    "mcpServers",
-    "usageLimitSources",
-    "observability",
-];
-
 fn display_name(driver: &str) -> &str {
     match driver {
         "antigravity" => "Antigravity",
@@ -84,12 +75,9 @@ pub fn read_settings(path: &Path) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
-fn client_settings(settings: &Map<String, Value>) -> Value {
-    let mut sparse = settings.clone();
-    for key in SECRET_BEARING_SETTINGS {
-        sparse.remove(key);
-    }
-    Value::Object(sparse)
+/// Settings as a client may see them: every credential redacted.
+pub fn client_settings(settings: &Map<String, Value>, client: SettingsClient) -> Value {
+    Value::Object(settings_redaction::redact(settings, client))
 }
 
 /// `resolveProviderInstanceEnabled` / the unconfigured-default rule.
@@ -235,6 +223,7 @@ pub struct ConfigInputs<'a> {
     pub config: &'a ServerConfig,
     pub descriptor: &'a Value,
     pub auth_descriptor: &'a Value,
+    pub client: SettingsClient,
 }
 
 /// Feature advertisements this server honours (`ServerConfig` optKey booleans).
@@ -277,7 +266,7 @@ pub fn build_config(inputs: &ConfigInputs<'_>, compact: bool) -> Value {
             "otlpLogsEnabled": false,
         }),
     );
-    let settings = client_settings(&settings);
+    let settings = client_settings(&settings, inputs.client);
     if compact {
         object.insert("sparseSettings".into(), settings);
     } else {

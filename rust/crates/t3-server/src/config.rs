@@ -168,8 +168,16 @@ impl ServerConfig {
     }
 }
 
+/// `isLoopbackHost`: `localhost` or a loopback IP literal. A name like `127.example.com` is not.
 pub fn is_loopback_host(host: &str) -> bool {
-    host == "localhost" || host.starts_with("127.") || host == "::1" || host == "[::1]"
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 pub fn is_wildcard_host(host: &str) -> bool {

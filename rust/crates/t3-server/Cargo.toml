@@ -11,6 +11,7 @@ name = "t3"
 path = "src/bin/t3.rs"
 
 [dependencies]
+url.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws", "form"] }
 base64 = "0.22"
 futures-util.workspace = true

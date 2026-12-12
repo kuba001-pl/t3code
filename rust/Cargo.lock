@@ -7050,6 +7050,7 @@ dependencies = [
  "t3-protocol",
  "thiserror 2.0.21",
  "tokio",
+ "url",
  "uuid",
 ]
 
