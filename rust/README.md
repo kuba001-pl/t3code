@@ -12,6 +12,7 @@ so the standalone crates under `native/` stay independent.
 | `crates/t3-client`   | lib       | WebSocket RPC client for any T3 server             |
 | `crates/t3-server`   | lib + bin | The server; binary `t3`                            |
 | `crates/t3-desktop`  | bin       | GPUI desktop client; colors live in `src/theme.rs` |
+| `crates/t3-devices`  | lib + bin | Simulator/emulator driver; binary `t3-device`      |
 
 ## Run
 

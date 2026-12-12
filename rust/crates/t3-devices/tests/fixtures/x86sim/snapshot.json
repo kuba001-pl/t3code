@@ -1,0 +1,280 @@
+{
+  "schema": 1,
+  "phone": "iphone-18-pro",
+  "platform": "ios",
+  "screen": [
+    402.0,
+    874.0
+  ],
+  "front": [
+    "com.apple.springboard"
+  ],
+  "overlay": false,
+  "elements": [
+    {
+      "ref": "e7",
+      "role": "icon",
+      "label": "Calendar",
+      "value": "Saturday, December 12",
+      "id": "Calendar",
+      "frame": [
+        26.0,
+        88.0,
+        72.0,
+        90.7
+      ],
+      "app": "com.apple.springboard",
+      "pid": 139,
+      "layer": "home",
+      "window": "SBHomeScreenWindow",
+      "oid": "300643e00"
+    },
+    {
+      "ref": "e8",
+      "role": "icon",
+      "label": "Photos",
+      "id": "Photos",
+      "frame": [
+        120.7,
+        88.0,
+        68.0,
+        90.7
+      ],
+      "app": "com.apple.springboard",
+      "pid": 139,
+      "layer": "home",
+      "window": "SBHomeScreenWindow",
+      "oid": "30063fc00"
+    },
+    {
+      "ref": "e9",
+      "role": "icon",
+      "label": "Maps",
+      "id": "Maps",
+      "frame": [
+        213.7,
+        88.0,
+        68.0,
+        90.7
+      ],
+      "app": "com.apple.springboard",
+      "pid": 139,
+      "layer": "home",
+      "window": "SBHomeScreenWindow",
+      "oid": "30063ba00"
+    },
+    {
+      "ref": "e10",
+      "role": "icon",
+      "label": "News",
+      "id": "News",
+      "frame": [
+        306.0,
+        88.0,
+        68.0,
+        90.7
+      ],
+      "app": "com.apple.springboard",
+      "pid": 139,
+      "layer": "home",
+      "window": "SBHomeScreenWindow",
+      "oid": "300642c00"
+    },
+    {
+      "ref": "e11",
+      "role": "icon",
+      "label": "Health",
+      "id": "Health",
+      "frame": [
+        28.3,
+        188.3,
+        68.0,
+        90.7
+      ],
+      "app": "com.apple.springboard",
+      "pid": 139,
+      "layer": "home",
+      "window": "SBHomeScreenWindow",
+      "oid": "30063ea00"
+    },
+    {
+      "ref": "e12",
+      "role": "icon",
+      "label": "Wallet",
+      "id": "Wallet",
+      "frame": [
+        120.7,
+        188.3,
+        68.0,
+        90.7
+      ],
+      "app": "com.apple.springboard",
+      "pid": 139,
+      "layer": "home",
+      "window": "SBHomeScreenWindow",
+      "oid": "30062f400"
+    },
+    {
+      "ref": "e13",
+      "role": "icon",
+      "label": "Siri",
+      "id": "Siri",
+      "frame": [
+        213.7,
+        188.3,
+        68.0,
+        90.7
+      ],
+      "app": "com.apple.springboard",
+      "pid": 139,
+      "layer": "home",
+      "window": "SBHomeScreenWindow",
+      "oid": "30063a800"
+    },
+    {
+      "ref": "e14",
+      "role": "icon",
+      "label": "Settings",
+      "id": "Settings",
+      "frame": [
+        305.7,
+        188.3,
+        68.3,
+        90.7
+      ],
+      "app": "com.apple.springboard",
+      "pid": 139,
+      "layer": "home",
+      "window": "SBHomeScreenWindow",
+      "oid": "300645c00"
+    },
+    {
+      "ref": "e15",
+      "role": "adjustable",
+      "label": "Search",
+      "value": "Page 1 of 2",
+      "id": "spotlight-pill",
+      "hint": "Activate to open Spotlight.",
+      "frame": [
+        162.0,
+        703.7,
+        78.0,
+        30.0
+      ],
+      "app": "com.apple.springboard",
+      "pid": 139,
+      "layer": "home",
+      "window": "SBHomeScreenWindow",
+      "oid": "302885200"
+    },
+    {
+      "ref": "e16",
+      "role": "icon",
+      "label": "Safari",
+      "id": "Safari",
+      "frame": [
+        123.0,
+        771.3,
+        68.0,
+        68.0
+      ],
+      "app": "com.apple.springboard",
+      "pid": 139,
+      "layer": "home",
+      "window": "SBHomeScreenWindow",
+      "oid": "30063de00",
+      "container": "Dock"
+    },
+    {
+      "ref": "e17",
+      "role": "icon",
+      "label": "Messages",
+      "id": "Messages",
+      "frame": [
+        211.0,
+        771.3,
+        68.0,
+        68.0
+      ],
+      "app": "com.apple.springboard",
+      "pid": 139,
+      "layer": "home",
+      "window": "SBHomeScreenWindow",
+      "oid": "300639c00",
+      "container": "Dock"
+    },
+    {
+      "ref": "e19",
+      "role": "text",
+      "label": "1:34 PM",
+      "hint": "Swipe down with three fingers to reveal notifications., Swipe up with three fingers to reveal the control center, Double-tap to scroll to top",
+      "frame": [
+        63.3,
+        21.7,
+        37.0,
+        21.7
+      ],
+      "app": "com.apple.springboard",
+      "pid": 139,
+      "layer": "status",
+      "window": "SBStatusBarWindow",
+      "oid": "30286a900"
+    },
+    {
+      "ref": "e4",
+      "role": "element",
+      "label": "Cellular",
+      "value": "No signal",
+      "hint": "Swipe down with three fingers to reveal notifications., Swipe up with three fingers to reveal the control center, Double-tap to scroll to top",
+      "frame": [
+        277.0,
+        25.0,
+        20.7,
+        13.7
+      ],
+      "app": "com.apple.springboard",
+      "pid": 139,
+      "layer": "status",
+      "window": "SBStatusBarWindow",
+      "oid": "302863380"
+    },
+    {
+      "ref": "e5",
+      "role": "icon",
+      "value": "SSID, 3 of 3 Wi-Fi bars",
+      "id": "3 of 3 Wi-Fi bars",
+      "hint": "Swipe down with three fingers to reveal notifications., Swipe up with three fingers to reveal the control center, Double-tap to scroll to top",
+      "frame": [
+        306.7,
+        26.0,
+        17.3,
+        12.7
+      ],
+      "app": "com.apple.springboard",
+      "pid": 139,
+      "layer": "status",
+      "window": "SBStatusBarWindow",
+      "oid": "30285a780"
+    },
+    {
+      "ref": "e6",
+      "role": "element",
+      "label": "100% battery power",
+      "value": "Not charging",
+      "hint": "Swipe down with three fingers to reveal notifications., Swipe up with three fingers to reveal the control center, Double-tap to scroll to top",
+      "frame": [
+        333.0,
+        25.3,
+        29.3,
+        13.7
+      ],
+      "app": "com.apple.springboard",
+      "pid": 139,
+      "layer": "status",
+      "window": "SBStatusBarWindow",
+      "oid": "3028c3000"
+    }
+  ],
+  "ms": 48,
+  "rev": "1e82a9da2d2c22f2"
+}

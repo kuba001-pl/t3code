@@ -1,0 +1,119 @@
+{
+  "schema": 1,
+  "ready": false,
+  "checks": [
+    {
+      "name": "Processor",
+      "level": "ok",
+      "detail": "Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz, 20 threads"
+    },
+    {
+      "name": "Linux kernel",
+      "level": "ok",
+      "detail": "7.3.7-2-cachyos"
+    },
+    {
+      "name": "Memory",
+      "level": "ok",
+      "detail": "31 GB"
+    },
+    {
+      "name": "Disk space",
+      "level": "ok",
+      "detail": "102 GB free in /home/kuba001/.local/share/x86sim"
+    },
+    {
+      "name": "Graphics (Vulkan)",
+      "level": "ok",
+      "detail": "drivers: nvidia"
+    },
+    {
+      "name": "Programs",
+      "level": "ok",
+      "detail": "curl, openssl, setsid, ip, ipsw, 7-Zip"
+    },
+    {
+      "name": "Resource limits",
+      "level": "ok",
+      "detail": "systemd user manager: devices get a disk IO cap and low CPU priority"
+    },
+    {
+      "name": "Apple's simulator parts",
+      "level": "fail",
+      "detail": "Apple's simulator parts (SimulatorHID, CoreSimulatorBridge) are not set up: x86sim dev setup sdk --xip <Xcode.xip> (or x86sim account download-xcode)",
+      "fix": "Phones need Apple's SimulatorHID and CoreSimulatorBridge from Xcode.xip (a free Apple ID): x86sim dev setup sdk --xip <Xcode.xip> (or x86sim account download-xcode)."
+    },
+    {
+      "name": "Darling",
+      "level": "ok",
+      "detail": "runs without root (user namespace)"
+    },
+    {
+      "name": "GPU for phones",
+      "level": "warn",
+      "detail": "mtlvk --list-gpus: ",
+      "fix": "x86sim gpu lists the GPUs the helper sees."
+    },
+    {
+      "name": "Translator",
+      "level": "ok",
+      "detail": "installed, uses the AOT images"
+    },
+    {
+      "name": "Runtimes",
+      "level": "fail",
+      "detail": "none installed",
+      "fix": "Download one: x86sim runtime list, then x86sim runtime fetch BUILD (or the launcher's Versions page)."
+    },
+    {
+      "name": "Runtime iOS 27.2",
+      "level": "warn",
+      "detail": "incomplete (an interrupted download)",
+      "fix": "Fetch it again (x86sim runtime fetch BUILD) or delete it (x86sim runtime delete BUILD)."
+    },
+    {
+      "name": "Limits",
+      "level": "ok",
+      "detail": "0 devices (no limit), 19.5 GB free (needs 3.0), load 8.3 (under 40.0)"
+    }
+  ],
+  "phones": [],
+  "limits": {
+    "schema": 1,
+    "limits": {
+      "max_devices": 0,
+      "count_watches": true,
+      "min_free_mb": 3072,
+      "max_load": 40.0,
+      "total_mem_max": "",
+      "device_swap": true,
+      "device_swap_why": "auto: zram only",
+      "settings": {
+        "X86SIM_COUNT_WATCHES": "1",
+        "X86SIM_DEVICE_SWAP": "auto",
+        "X86SIM_MAX_DEVICES": "0",
+        "X86SIM_MAX_LOAD": "2x",
+        "X86SIM_MIN_FREE_MEM": "3G",
+        "X86SIM_TOTAL_MEM_MAX": ""
+      }
+    },
+    "usage": {
+      "devices": 0,
+      "running": [],
+      "starting": [],
+      "watches": [],
+      "mem_available_mb": 19956,
+      "load1": 8.32,
+      "nproc": 20,
+      "slice": {
+        "memory_current": null,
+        "memory_max": null
+      },
+      "gpu_helpers": []
+    },
+    "can_boot": true,
+    "reasons": [],
+    "held": [],
+    "waiting": []
+  }
+}

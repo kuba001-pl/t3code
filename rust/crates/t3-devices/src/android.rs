@@ -1,0 +1,790 @@
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use tokio::process::Command;
+
+use crate::ax::{AxNode, Rect, Snapshot, non_empty};
+use crate::process::{self, command, output, stdout};
+use crate::{
+    Button, Check, Device, DeviceBackend, Error, Frame, Input, Level, Platform, Readiness, Result,
+    Swipe, Target,
+};
+
+const SHORT: Duration = Duration::from_secs(30);
+const BOOT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Android emulators and phones through the SDK's `adb` and `emulator`.
+pub struct AndroidBackend {
+    sdk: Option<PathBuf>,
+    state_dir: PathBuf,
+}
+
+impl AndroidBackend {
+    pub fn discover() -> Self {
+        Self {
+            sdk: find_sdk(),
+            state_dir: process::state_dir().join("android"),
+        }
+    }
+
+    pub fn sdk(&self) -> Option<&Path> {
+        self.sdk.as_deref()
+    }
+
+    /// `<sdk>/<dir>/<name>`, else `name` on `PATH`.
+    pub(crate) fn tool(&self, dir: &str, name: &str) -> Option<PathBuf> {
+        self.sdk
+            .as_ref()
+            .map(|sdk| {
+                sdk.join(dir)
+                    .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+            })
+            .filter(|p| process::is_executable(p))
+            .or_else(|| process::which(name))
+    }
+
+    fn adb(&self) -> Result<Command> {
+        let adb = self.tool("platform-tools", "adb").ok_or_else(|| {
+            Error::Unavailable(
+                "Android Platform-Tools (adb) not found. Install them with sdkmanager or set ANDROID_HOME."
+                    .into(),
+            )
+        })?;
+        Ok(command(adb))
+    }
+
+    async fn adb_out(
+        &self,
+        serial: Option<&str>,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        let mut cmd = self.adb()?;
+        if let Some(serial) = serial {
+            cmd.args(["-s", serial]);
+        }
+        Ok(output(cmd.args(args), timeout).await?.stdout)
+    }
+
+    async fn shell(&self, serial: &str, script: &str) -> Result<String> {
+        let out = self
+            .adb_out(Some(serial), &["shell", script], SHORT)
+            .await?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    async fn serials(&self) -> Result<Vec<String>> {
+        let out = self.adb_out(None, &["devices"], SHORT).await?;
+        Ok(String::from_utf8_lossy(&out)
+            .lines()
+            .skip(1)
+            .filter_map(
+                |line| match line.split_whitespace().collect::<Vec<_>>()[..] {
+                    [serial, "device"] => Some(serial.to_owned()),
+                    _ => None,
+                },
+            )
+            .collect())
+    }
+
+    async fn avd_name(&self, serial: &str) -> Option<String> {
+        if !serial.starts_with("emulator-") {
+            return None;
+        }
+        let out = self
+            .adb_out(Some(serial), &["emu", "avd", "name"], SHORT)
+            .await
+            .ok()?;
+        non_empty(String::from_utf8_lossy(&out).lines().next())
+    }
+
+    async fn avds(&self) -> Result<Vec<String>> {
+        let Some(emulator) = self.tool("emulator", "emulator") else {
+            return Ok(Vec::new());
+        };
+        let out = output(command(emulator).arg("-list-avds"), SHORT).await?;
+        Ok(stdout(&out)
+            .lines()
+            .map(str::trim)
+            // The emulator prints INFO/WARNING lines to stdout too.
+            .filter(|l| !l.is_empty() && !l.contains(' '))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// The adb serial for a running device named by serial or AVD name.
+    async fn serial(&self, id: &str) -> Result<String> {
+        let serials = self.serials().await?;
+        if serials.iter().any(|s| s == id) {
+            return Ok(id.to_owned());
+        }
+        for serial in serials {
+            if self.avd_name(&serial).await.as_deref() == Some(id) {
+                return Ok(serial);
+            }
+        }
+        Err(Error::Invalid(format!(
+            "{id} is not running; boot it first"
+        )))
+    }
+
+    async fn running(&self, serial: &str) -> Result<Device> {
+        let props = self
+            .shell(
+                serial,
+                "getprop ro.build.version.release; getprop ro.product.model",
+            )
+            .await?;
+        let mut props = props.lines();
+        let os_version = non_empty(props.next());
+        let model = non_empty(props.next());
+        let name = match self.avd_name(serial).await {
+            Some(avd) => avd,
+            None => model.clone().unwrap_or_else(|| serial.to_owned()),
+        };
+        Ok(Device {
+            id: serial.to_owned(),
+            name,
+            platform: Platform::Android,
+            model,
+            os_version,
+            booted: true,
+        })
+    }
+
+    async fn wait_booted(
+        &self,
+        serial: &str,
+        emulator: Option<&mut std::process::Child>,
+        log: &Path,
+    ) -> Result<()> {
+        let deadline = Instant::now() + BOOT_TIMEOUT;
+        let mut emulator = emulator;
+        loop {
+            if let Some(child) = emulator.as_deref_mut()
+                && let Some(status) = child.try_wait()?
+            {
+                return Err(Error::Command {
+                    program: "emulator".into(),
+                    code: status.code(),
+                    detail: log_tail(log),
+                });
+            }
+            let booted = self
+                .adb_out(
+                    Some(serial),
+                    &["shell", "getprop", "sys.boot_completed"],
+                    SHORT,
+                )
+                .await
+                .is_ok_and(|out| out.trim_ascii() == b"1");
+            if booted {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(Error::Timeout(format!("waiting for {serial} to boot")));
+            }
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+    }
+
+    fn snapshot_path(&self, serial: &str) -> PathBuf {
+        self.state_dir
+            .join(format!("{}.snapshot.json", sanitize(serial)))
+    }
+
+    async fn point(&self, serial: &str, target: &Target) -> Result<(f64, f64)> {
+        let reference = match target {
+            Target::Point { x, y } => return Ok((*x, *y)),
+            Target::Ref(reference) => reference,
+        };
+        let stale = || {
+            Error::Invalid(format!(
+                "{reference} is not in the last snapshot of {serial}; take a new snapshot"
+            ))
+        };
+        let saved = tokio::fs::read(self.snapshot_path(serial))
+            .await
+            .map_err(|_| stale())?;
+        let snapshot: Snapshot = serde_json::from_slice(&saved).map_err(|_| stale())?;
+        let node = snapshot.find(reference).ok_or_else(stale)?;
+        let frame = node
+            .frame
+            .ok_or_else(|| Error::Invalid(format!("{reference} has no frame")))?;
+        Ok(frame.center())
+    }
+
+    async fn screen_size(&self, serial: &str) -> Result<(f64, f64)> {
+        let out = self.shell(serial, "wm size").await?;
+        // "Override size" (when set) follows "Physical size" and wins.
+        out.lines()
+            .rev()
+            .find_map(|l| {
+                let (w, h) = l.split_once(':')?.1.trim().split_once('x')?;
+                Some((w.parse().ok()?, h.parse().ok()?))
+            })
+            .ok_or_else(|| Error::parse("wm size", out.trim()))
+    }
+
+    async fn tap(&self, serial: &str, (x, y): (f64, f64)) -> Result<()> {
+        self.shell(serial, &format!("input tap {} {}", x.round(), y.round()))
+            .await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl DeviceBackend for AndroidBackend {
+    fn name(&self) -> &'static str {
+        "android"
+    }
+
+    async fn readiness(&self) -> Readiness {
+        let mut checks = Vec::new();
+        checks.push(match &self.sdk {
+            Some(sdk) => Check::new("Android SDK", Level::Ok, sdk.display().to_string()),
+            None => Check::new("Android SDK", Level::Warn, "not found")
+                .fix("Install Android Studio or the command-line tools, or set ANDROID_HOME."),
+        });
+        checks.push(match self.tool("platform-tools", "adb") {
+            Some(adb) => Check::new("Platform-Tools", Level::Ok, adb.display().to_string()),
+            None => Check::new("Platform-Tools", Level::Fail, "adb not found")
+                .fix("sdkmanager platform-tools"),
+        });
+        checks.push(match self.tool("emulator", "emulator") {
+            Some(emulator) => Check::new("Emulator", Level::Ok, emulator.display().to_string()),
+            None => Check::new(
+                "Emulator",
+                Level::Warn,
+                "not installed: physical devices only",
+            )
+            .fix("sdkmanager emulator"),
+        });
+        checks.push(match self.avds().await {
+            Ok(avds) if !avds.is_empty() => Check::new("AVDs", Level::Ok, avds.join(", ")),
+            Ok(_) => Check::new("AVDs", Level::Warn, "none").fix(
+                "sdkmanager \"system-images;android-37.0;google_apis;x86_64\", then avdmanager create avd -n NAME -k <that image>",
+            ),
+            Err(err) => Check::new("AVDs", Level::Warn, err.to_string()),
+        });
+        if cfg!(target_os = "linux") {
+            let kvm = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/kvm");
+            checks.push(match kvm {
+                Ok(_) => Check::new("KVM", Level::Ok, "/dev/kvm is accessible"),
+                Err(err) => Check::new("KVM", Level::Warn, format!("/dev/kvm: {err}"))
+                    .fix("Add yourself to the kvm group; without it the emulator is very slow."),
+            });
+        }
+        Readiness::from_checks(self.name(), checks)
+    }
+
+    async fn list(&self) -> Result<Vec<Device>> {
+        let mut devices = Vec::new();
+        for serial in self.serials().await? {
+            devices.push(self.running(&serial).await?);
+        }
+        for avd in self.avds().await? {
+            if !devices.iter().any(|d| d.name == avd) {
+                devices.push(Device {
+                    id: avd.clone(),
+                    name: avd,
+                    platform: Platform::Android,
+                    model: None,
+                    os_version: None,
+                    booted: false,
+                });
+            }
+        }
+        Ok(devices)
+    }
+
+    async fn boot(&self, id: &str) -> Result<Device> {
+        tokio::fs::create_dir_all(&self.state_dir).await?;
+        let log = self
+            .state_dir
+            .join(format!("emulator-{}.log", sanitize(id)));
+        if let Ok(serial) = self.serial(id).await {
+            self.wait_booted(&serial, None, &log).await?;
+            return self.running(&serial).await;
+        }
+        let emulator = self.tool("emulator", "emulator").ok_or_else(|| {
+            Error::Unavailable("The Android Emulator is not installed: sdkmanager emulator".into())
+        })?;
+        let avds = self.avds().await?;
+        if !avds.iter().any(|a| a == id) {
+            return Err(Error::Invalid(format!(
+                "no AVD named {id} (have: {})",
+                avds.join(", ")
+            )));
+        }
+        let taken = self.serials().await?;
+        let port = (5554..=5682)
+            .step_by(2)
+            .find(|p| {
+                !taken.contains(&format!("emulator-{p}"))
+                    && std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok()
+                    && std::net::TcpListener::bind(("127.0.0.1", p + 1)).is_ok()
+            })
+            .ok_or_else(|| Error::Unavailable("no free emulator console port".into()))?;
+        let log_file = std::fs::File::create(&log)?;
+        let mut cmd = std::process::Command::new(emulator);
+        cmd.args([
+            "-avd",
+            id,
+            "-port",
+            &port.to_string(),
+            "-no-window",
+            "-no-audio",
+            "-no-boot-anim",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(log_file.try_clone()?)
+        .stderr(log_file);
+        if let Some(sdk) = &self.sdk {
+            cmd.env("ANDROID_HOME", sdk).env("ANDROID_SDK_ROOT", sdk);
+        }
+        // The emulator outlives this call (and the t3-device process), so keep
+        // it out of our process group: a Ctrl-C here must not kill the device.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let mut child = cmd.spawn()?;
+        let serial = format!("emulator-{port}");
+        self.wait_booted(&serial, Some(&mut child), &log).await?;
+        self.running(&serial).await
+    }
+
+    async fn shutdown(&self, id: &str) -> Result<()> {
+        let serial = self.serial(id).await?;
+        self.adb_out(Some(&serial), &["emu", "kill"], SHORT).await?;
+        let deadline = Instant::now() + SHORT;
+        while self.serials().await?.contains(&serial) {
+            if Instant::now() > deadline {
+                return Err(Error::Timeout(format!("waiting for {serial} to shut down")));
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Ok(())
+    }
+
+    async fn launch(&self, id: &str, app: &str) -> Result<()> {
+        let serial = self.serial(id).await?;
+        let quoted = shell_quote(app);
+        let script = if app.contains('/') {
+            format!("am start -W -n {quoted}")
+        } else {
+            format!("monkey -p {quoted} -c android.intent.category.LAUNCHER 1")
+        };
+        let out = self.shell(&serial, &script).await?;
+        if out.contains("No activities found") || out.contains("Error:") || out.contains("aborted")
+        {
+            return Err(Error::Command {
+                program: "adb shell".into(),
+                code: None,
+                detail: out.trim().to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn snapshot(&self, id: &str) -> Result<Snapshot> {
+        let serial = self.serial(id).await?;
+        let dump = |s: String| async move {
+            let out = self
+                .adb_out(
+                    Some(&s),
+                    &["exec-out", "uiautomator", "dump", "/dev/tty"],
+                    SHORT,
+                )
+                .await?;
+            Ok::<_, Error>(String::from_utf8_lossy(&out).into_owned())
+        };
+        // uiautomator gives up while the screen animates ("could not get idle state").
+        let mut xml = dump(serial.clone()).await?;
+        if !xml.contains("</hierarchy>") {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            xml = dump(serial.clone()).await?;
+        }
+        let snapshot = parse_uiautomator(&xml)?;
+        tokio::fs::create_dir_all(&self.state_dir).await?;
+        let json = serde_json::to_vec(&snapshot).map_err(|e| Error::Io(e.into()))?;
+        tokio::fs::write(self.snapshot_path(&serial), json).await?;
+        Ok(snapshot)
+    }
+
+    async fn input(&self, id: &str, input: &Input) -> Result<()> {
+        let serial = self.serial(id).await?;
+        match input {
+            Input::Tap { target } => {
+                let point = self.point(&serial, target).await?;
+                self.tap(&serial, point).await?;
+            }
+            Input::Type { text, into } => {
+                if !text.is_ascii() {
+                    return Err(Error::Invalid(
+                        "adb input text takes ASCII only; use the agent-device backend for other text".into(),
+                    ));
+                }
+                if let Some(target) = into {
+                    let point = self.point(&serial, target).await?;
+                    self.tap(&serial, point).await?;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                let escaped = shell_quote(&text.replace(' ', "%s"));
+                self.shell(&serial, &format!("input text {escaped}"))
+                    .await?;
+            }
+            Input::Swipe { swipe } => {
+                let ((x1, y1), (x2, y2), ms) = match swipe {
+                    Swipe::Line { from, to, ms } => (*from, *to, *ms),
+                    direction => {
+                        let (w, h) = self.screen_size(&serial).await?;
+                        let (cx, cy) = (w / 2.0, h / 2.0);
+                        let (dx, dy) = (w * 0.3, h * 0.25);
+                        let (from, to) = match direction {
+                            Swipe::Up => ((cx, cy + dy), (cx, cy - dy)),
+                            Swipe::Down => ((cx, cy - dy), (cx, cy + dy)),
+                            Swipe::Left => ((cx + dx, cy), (cx - dx, cy)),
+                            _ => ((cx - dx, cy), (cx + dx, cy)),
+                        };
+                        (from, to, 300)
+                    }
+                };
+                let script = format!(
+                    "input swipe {} {} {} {} {ms}",
+                    x1.round(),
+                    y1.round(),
+                    x2.round(),
+                    y2.round()
+                );
+                self.shell(&serial, &script).await?;
+            }
+            Input::Press { button } => {
+                let key = match button {
+                    Button::Home => "KEYCODE_HOME",
+                    Button::Back => "KEYCODE_BACK",
+                    Button::AppSwitcher => "KEYCODE_APP_SWITCH",
+                    Button::Lock => "KEYCODE_POWER",
+                    Button::VolumeUp => "KEYCODE_VOLUME_UP",
+                    Button::VolumeDown => "KEYCODE_VOLUME_DOWN",
+                    Button::Enter => "KEYCODE_ENTER",
+                };
+                self.shell(&serial, &format!("input keyevent {key}"))
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn screenshot(&self, id: &str) -> Result<Frame> {
+        let serial = self.serial(id).await?;
+        let png = self
+            .adb_out(Some(&serial), &["exec-out", "screencap", "-p"], SHORT)
+            .await?;
+        Frame::from_png(png)
+    }
+
+    async fn record(&self, id: &str, out: &Path, secs: u32) -> Result<()> {
+        let serial = self.serial(id).await?;
+        let secs = secs.clamp(1, 180);
+        let remote = format!("/sdcard/t3-record-{}.mp4", std::process::id());
+        let timeout = Duration::from_secs(u64::from(secs) + 30);
+        let record = [
+            "shell",
+            "screenrecord",
+            "--time-limit",
+            &secs.to_string(),
+            &remote,
+        ];
+        self.adb_out(Some(&serial), &record, timeout).await?;
+        let out = out.to_string_lossy();
+        let pulled = self
+            .adb_out(Some(&serial), &["pull", &remote, &out], SHORT)
+            .await;
+        self.shell(&serial, &format!("rm -f {remote}")).await?;
+        pulled.map(drop)
+    }
+}
+
+/// `ANDROID_HOME`, `ANDROID_SDK_ROOT`, the default install paths, then the SDK
+/// around `adb` on `PATH`. Prefers one that has both adb and the emulator.
+pub(crate) fn find_sdk() -> Option<PathBuf> {
+    let home = process::home();
+    let candidates = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
+        .into_iter()
+        .filter_map(|var| {
+            std::env::var_os(var)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .chain(
+            home.iter()
+                .flat_map(|h| [h.join("Android/Sdk"), h.join("Library/Android/sdk")]),
+        )
+        .chain(std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Android/Sdk")))
+        .chain([PathBuf::from("/opt/android-sdk")])
+        .chain(
+            process::which("adb")
+                .and_then(|adb| adb.canonicalize().ok())
+                .and_then(|adb| {
+                    let dir = adb.parent()?;
+                    (dir.file_name()? == "platform-tools")
+                        .then(|| dir.parent().map(Path::to_path_buf))?
+                }),
+        )
+        .collect::<Vec<_>>();
+    let has = |sdk: &Path, dir: &str, name: &str| {
+        process::is_executable(
+            &sdk.join(dir)
+                .join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
+        )
+    };
+    candidates
+        .iter()
+        .find(|sdk| has(sdk, "platform-tools", "adb") && has(sdk, "emulator", "emulator"))
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|sdk| has(sdk, "platform-tools", "adb"))
+        })
+        .cloned()
+}
+
+fn sanitize(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+fn log_tail(log: &Path) -> String {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(15)..].join("\n")
+}
+
+/// Turns `uiautomator dump` XML into a snapshot. Layout wrappers that carry no
+/// text and take no input are dropped and their children hoisted, so refs
+/// (assigned in document order) land on things an agent can read or act on.
+pub(crate) fn parse_uiautomator(xml: &str) -> Result<Snapshot> {
+    let start = xml.find("<?xml").or_else(|| xml.find("<hierarchy"));
+    let end = xml.rfind("</hierarchy>").map(|i| i + "</hierarchy>".len());
+    let (Some(start), Some(end)) = (start, end) else {
+        return Err(Error::parse(
+            "uiautomator",
+            xml.trim().chars().take(300).collect::<String>(),
+        ));
+    };
+    let doc =
+        roxmltree::Document::parse(&xml[start..end]).map_err(|e| Error::parse("uiautomator", e))?;
+    let mut snapshot = Snapshot {
+        app: doc
+            .descendants()
+            .find(|n| n.has_tag_name("node"))
+            .and_then(|n| non_empty(n.attribute("package"))),
+        nodes: Vec::new(),
+    };
+    let mut next = 0;
+    convert(doc.root_element(), &mut snapshot.nodes, &mut next);
+    Ok(snapshot)
+}
+
+fn convert(parent: roxmltree::Node<'_, '_>, out: &mut Vec<AxNode>, next: &mut usize) {
+    for node in parent.children().filter(|n| n.has_tag_name("node")) {
+        let attr = |name| node.attribute(name).unwrap_or_default();
+        let flag = |name| attr(name) == "true";
+        let class = attr("class");
+        let short = class.rsplit('.').next().unwrap_or(class);
+        let editable = short.contains("EditText") || short == "AutoCompleteTextView";
+        let text = non_empty(Some(attr("text")));
+        let desc = non_empty(Some(attr("content-desc")));
+        let acts =
+            flag("clickable") || flag("long-clickable") || flag("checkable") || flag("scrollable");
+        if text.is_none() && desc.is_none() && !acts && !editable {
+            convert(node, out, next);
+            continue;
+        }
+        *next += 1;
+        let role = match short {
+            "Button" | "ImageButton" | "MaterialButton" => "button",
+            _ if editable => "textfield",
+            "TextView" | "MaterialTextView" => "text",
+            "ImageView" => "image",
+            "Switch" | "SwitchCompat" | "SwitchMaterial" | "MaterialSwitch" => "switch",
+            "CheckBox" | "MaterialCheckBox" => "checkbox",
+            "RadioButton" => "radio",
+            "SeekBar" => "slider",
+            "ScrollView"
+            | "HorizontalScrollView"
+            | "NestedScrollView"
+            | "RecyclerView"
+            | "ListView" => "scroll",
+            "WebView" => "webview",
+            "ProgressBar" => "progress",
+            _ if flag("clickable") => "button",
+            _ => "group",
+        };
+        let (label, value) = if editable {
+            (desc.or_else(|| non_empty(Some(attr("hint")))), text)
+        } else if text.is_none() && desc.is_none() && flag("clickable") {
+            (descendant_text(node), None)
+        } else {
+            (text.or(desc), None)
+        };
+        let mut flags = Vec::new();
+        for (attr_name, name) in [
+            ("clickable", "clickable"),
+            ("long-clickable", "long-clickable"),
+            ("scrollable", "scrollable"),
+            ("checked", "checked"),
+            ("selected", "selected"),
+            ("focused", "focused"),
+            ("password", "password"),
+        ] {
+            if flag(attr_name) {
+                flags.push(name.to_owned());
+            }
+        }
+        if attr("enabled") == "false" {
+            flags.push("disabled".to_owned());
+        }
+        let mut ax = AxNode {
+            reference: format!("@e{next}"),
+            role: role.to_owned(),
+            label,
+            value,
+            id: non_empty(Some(attr("resource-id"))),
+            frame: parse_bounds(attr("bounds")),
+            flags,
+            children: Vec::new(),
+        };
+        convert(node, &mut ax.children, next);
+        out.push(ax);
+    }
+}
+
+/// The texts under a labelless control, as a screen reader would join them.
+fn descendant_text(node: roxmltree::Node<'_, '_>) -> Option<String> {
+    let parts: Vec<&str> = node
+        .descendants()
+        .skip(1)
+        .filter_map(|n| {
+            [n.attribute("text"), n.attribute("content-desc")]
+                .into_iter()
+                .flatten()
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// `[x1,y1][x2,y2]`.
+fn parse_bounds(bounds: &str) -> Option<Rect> {
+    let nums: Vec<f64> = bounds
+        .split(|c: char| !c.is_ascii_digit() && c != '-')
+        .filter(|s| !s.is_empty())
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let [x1, y1, x2, y2] = nums[..] else {
+        return None;
+    };
+    Some(Rect {
+        x: x1,
+        y: y1,
+        width: x2 - x1,
+        height: y2 - y1,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SETTINGS: &str = include_str!("../tests/fixtures/uiautomator-settings.xml");
+
+    #[test]
+    fn parses_real_settings_dump() {
+        let snapshot = parse_uiautomator(SETTINGS).unwrap();
+        assert_eq!(snapshot.app.as_deref(), Some("com.android.settings"));
+        let text = snapshot.to_text();
+        // Layout wrappers are gone; the first kept node is the search bar.
+        assert!(
+            text.starts_with("App: com.android.settings\n@e1 [button] \"Search Settings\""),
+            "{text}"
+        );
+        // Only clickable rows borrow their children's texts, not scroll views.
+        assert!(
+            text.contains("[scroll] id=com.android.settings:id/main_content_scrollable_container"),
+            "{text}"
+        );
+        let network = text
+            .lines()
+            .find(|l| l.contains("\"Network & internet\""))
+            .expect("Network & internet row");
+        assert!(network.contains("[text]"), "{network}");
+        // A clickable row with no text of its own takes its children's texts.
+        assert!(
+            text.lines()
+                .any(|l| l.contains("[button] \"Network & internet, ") && l.contains("[clickable]")),
+            "{text}"
+        );
+        let first = snapshot.find("@e1").unwrap();
+        assert_eq!(
+            first.id.as_deref(),
+            Some("com.android.settings:id/search_action_bar")
+        );
+        assert_eq!(first.frame.unwrap().center(), (540.0, 247.5));
+    }
+
+    #[test]
+    fn refs_follow_document_order_and_skip_wrappers() {
+        let xml = r#"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0">
+            <node class="android.widget.FrameLayout" package="com.example" bounds="[0,0][100,200]" text="" content-desc="">
+              <node class="android.widget.EditText" text="hi" hint="Search" focused="true" clickable="true" bounds="[0,0][100,50]" resource-id="com.example:id/q"/>
+              <node class="android.widget.LinearLayout" clickable="true" enabled="false" bounds="[0,50][100,100]">
+                <node class="android.widget.TextView" text="Row" bounds="[0,50][100,100]"/>
+              </node>
+            </node></hierarchy>UI hierchary dumped to: /dev/tty"#;
+        let snapshot = parse_uiautomator(xml).unwrap();
+        assert_eq!(
+            snapshot.to_text(),
+            "App: com.example\n\
+             @e1 [textfield] \"Search\" value=\"hi\" id=com.example:id/q [clickable focused] (50,25)\n\
+             @e2 [button] \"Row\" [clickable disabled] (50,75)\n  @e3 [text] \"Row\" (50,75)\n"
+        );
+    }
+
+    #[test]
+    fn rejects_dump_errors() {
+        let err = parse_uiautomator("ERROR: could not get idle state.").unwrap_err();
+        assert_eq!(err.kind(), "invalid_payload");
+    }
+
+    #[test]
+    fn parses_bounds() {
+        assert_eq!(
+            parse_bounds("[42,153][1038,342]"),
+            Some(Rect {
+                x: 42.0,
+                y: 153.0,
+                width: 996.0,
+                height: 189.0
+            })
+        );
+        assert_eq!(parse_bounds("garbage"), None);
+    }
+}
