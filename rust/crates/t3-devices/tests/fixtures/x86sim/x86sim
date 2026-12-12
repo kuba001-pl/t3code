@@ -1,0 +1,31 @@
+#!/bin/sh
+# Stand-in for the x86sim engine: logs its argv to calls.log next to itself and
+# answers like x86sim 0.13 does. check.json is a real `x86sim check --json`
+# from a host without Xcode; snapshot.json follows the documented element shape.
+dir=$(dirname "$0")
+echo "$*" >> "$dir/calls.log"
+
+phones() {
+  state=off
+  [ -f "$dir/booted" ] && state=running
+  if [ -f "$dir/created" ]; then
+    printf '{"schema":1,"phones":[{"id":"device-a64-iphone-18-pro","name":"iphone-18-pro","model":"iPhone 18 Pro","os":"27.2","installed":true,"state":"%s","home":true,"responsive":true,"hung":false}],"limits":null}\n' "$state"
+  else
+    printf '{"schema":1,"phones":[],"limits":null}\n'
+  fi
+}
+
+case "$*" in
+  "check --json") cat "$dir/check.json"; exit 1 ;;
+  "device list --json") phones ;;
+  "device create --model iPhone 18 Pro iphone-18-pro") touch "$dir/created" ;;
+  "start iphone-18-pro") touch "$dir/booted"; echo "iphone-18-pro: starting" ;;
+  "stop iphone-18-pro") rm -f "$dir/booted"; echo "iphone-18-pro: stopped" ;;
+  "--phone iphone-18-pro wait home "*) echo home ;;
+  "--phone iphone-18-pro snapshot --json") cat "$dir/snapshot.json" ;;
+  "--phone iphone-18-pro screenshot "*) cp "$dir/tiny.png" "$4" ;;
+  "record iphone-18-pro start "*) cp "$dir/tiny.png" "$4"; echo '{"schema":1,"recording":true}' ;;
+  "record iphone-18-pro stop") echo '{"schema":1,"recording":false}' ;;
+  "--phone iphone-18-pro "*) echo ok ;;
+  *) echo "x86sim: no device" >&2; exit 2 ;;
+esac

@@ -1,0 +1,496 @@
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::Value;
+
+use crate::ax::{AxNode, Rect, Snapshot, non_empty};
+use crate::process::{self, command, failure, output_any, stdout};
+use crate::{
+    Button, Check, Device, DeviceBackend, Error, Frame, Input, Level, Platform, Readiness, Result,
+    Swipe, Target,
+};
+
+const SHORT: Duration = Duration::from_secs(60);
+const BOOT: Duration = Duration::from_secs(600);
+
+/// A device model to create on first boot: `t3-device boot -d iphone-18-pro`.
+/// Mirrors simbox's preset table (`simbox native presets`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Preset {
+    pub alias: &'static str,
+    /// The model name `x86sim device create --model` takes.
+    pub model: &'static str,
+    pub platform: &'static str,
+    /// The runtime build it needs (`x86sim runtime fetch BUILD`).
+    pub runtime: &'static str,
+}
+
+const IOS: &str = "24B8117";
+const WATCHOS: &str = "24S118";
+const TVOS: &str = "24K150";
+const VISIONOS: &str = "24N120";
+
+macro_rules! presets {
+    ($($alias:literal, $model:literal, $platform:literal, $runtime:expr;)*) => {
+        &[$(Preset { alias: $alias, model: $model, platform: $platform, runtime: $runtime }),*]
+    };
+}
+
+pub const PRESETS: &[Preset] = presets![
+    "iphone-18-pro", "iPhone 18 Pro", "ios", IOS;
+    "iphone-18-pro-max", "iPhone 18 Pro Max", "ios", IOS;
+    "iphone-duo", "iPhone Duo", "ios", "24B91016s";
+    "ipad-pro-13", "iPad Pro 13-inch (M5)", "ipados", IOS;
+    "ipad-pro-11", "iPad Pro 11-inch (M5)", "ipados", IOS;
+    "ipad-air", "iPad Air 13-inch (M4)", "ipados", IOS;
+    "ipad-air-11", "iPad Air 11-inch (M4)", "ipados", IOS;
+    "ipad-mini", "iPad mini (A20 Pro)", "ipados", IOS;
+    "watch-ultra-4", "Apple Watch Ultra 4 (49mm)", "watchos", WATCHOS;
+    "watch-12-46", "Apple Watch Series 12 (46mm)", "watchos", WATCHOS;
+    "watch-12-42", "Apple Watch Series 12 (42mm)", "watchos", WATCHOS;
+    "apple-tv-4k", "Apple TV 4K (4th generation)", "tvos", TVOS;
+    "apple-tv-4k-1080p", "Apple TV 4K (4th generation) (at 1080p)", "tvos", TVOS;
+    "apple-tv-4k-3rd", "Apple TV 4K (3rd generation)", "tvos", TVOS;
+    "vision-pro", "Apple Vision Pro", "visionos", VISIONOS;
+    "vision-pro-1080p", "Apple Vision Pro (at 1080p)", "visionos", VISIONOS;
+];
+
+/// Apple simulators on Linux through simbox's zero-VM `x86sim` engine. Devices
+/// are addressed by name.
+pub struct X86SimBackend {
+    bin: Option<PathBuf>,
+}
+
+impl X86SimBackend {
+    pub fn discover() -> Self {
+        Self { bin: find_binary() }
+    }
+
+    pub fn with_binary(bin: impl Into<PathBuf>) -> Self {
+        Self {
+            bin: Some(bin.into()),
+        }
+    }
+
+    pub fn binary(&self) -> Option<&Path> {
+        self.bin.as_deref()
+    }
+
+    async fn exec(&self, args: &[&str], timeout: Duration) -> Result<Output> {
+        let bin = self.bin.as_ref().ok_or_else(|| {
+            Error::Unavailable(
+                "x86sim is not installed: run `simbox engine install --backend x86sim` or set SIMBOX_X86SIM_BIN"
+                    .into(),
+            )
+        })?;
+        let appimage = bin
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("appimage"));
+        let mut extract = appimage && !Path::new("/dev/fuse").exists();
+        loop {
+            let mut cmd = command(bin);
+            if appimage {
+                cmd.arg("x86sim");
+            }
+            cmd.args(args).env("LC_ALL", "C");
+            if extract {
+                cmd.env("APPIMAGE_EXTRACT_AND_RUN", "1");
+            }
+            let out = output_any(&mut cmd, timeout).await?;
+            if !out.status.success() && appimage && !extract && is_fuse_error(&out) {
+                extract = true;
+                continue;
+            }
+            return Ok(out);
+        }
+    }
+
+    async fn run(&self, args: &[&str], timeout: Duration) -> Result<String> {
+        let out = self.exec(args, timeout).await?;
+        if !out.status.success() {
+            return Err(failure("x86sim", &out));
+        }
+        Ok(stdout(&out))
+    }
+
+    async fn on(&self, id: &str, args: &[&str], timeout: Duration) -> Result<String> {
+        let mut argv = vec!["--phone", phone(id)?];
+        argv.extend_from_slice(args);
+        self.run(&argv, timeout).await
+    }
+}
+
+#[async_trait]
+impl DeviceBackend for X86SimBackend {
+    fn name(&self) -> &'static str {
+        "x86sim"
+    }
+
+    async fn readiness(&self) -> Readiness {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            let check = Check::new("Host", Level::Fail, "x86sim runs on Linux x86_64 only")
+                .fix("On macOS use the agent-device backend with Xcode's simulators.");
+            return Readiness::from_checks(self.name(), vec![check]);
+        }
+        let Some(bin) = &self.bin else {
+            let check = Check::new("x86sim engine", Level::Fail, "not installed")
+                .fix("simbox engine install --backend x86sim (or set SIMBOX_X86SIM_BIN)");
+            return Readiness::from_checks(self.name(), vec![check]);
+        };
+        let mut checks = vec![Check::new(
+            "x86sim engine",
+            Level::Ok,
+            bin.display().to_string(),
+        )];
+        // `check` exits 1 when something fails; its JSON says what.
+        match self.exec(&["check", "--json"], SHORT).await {
+            Ok(out) => match parse_checks(&stdout(&out)) {
+                Ok(found) => checks.extend(found),
+                Err(err) => checks.push(Check::new("x86sim check", Level::Fail, err.to_string())),
+            },
+            Err(err) => checks.push(Check::new("x86sim check", Level::Fail, err.to_string())),
+        }
+        Readiness::from_checks(self.name(), checks)
+    }
+
+    async fn list(&self) -> Result<Vec<Device>> {
+        parse_devices(&self.run(&["device", "list", "--json"], SHORT).await?)
+    }
+
+    async fn boot(&self, id: &str) -> Result<Device> {
+        let name = phone(id)?;
+        let mut device = self.list().await?.into_iter().find(|d| d.id == name);
+        if device.is_none() {
+            let preset = PRESETS.iter().find(|p| p.alias == name).ok_or_else(|| {
+                let aliases: Vec<_> = PRESETS.iter().map(|p| p.alias).collect();
+                Error::Invalid(format!(
+                    "no x86sim device named {name}; boot a preset to create it: {}",
+                    aliases.join(", ")
+                ))
+            })?;
+            self.run(&["device", "create", "--model", preset.model, name], BOOT)
+                .await?;
+        }
+        if !device.as_ref().is_some_and(|d| d.booted) {
+            self.run(&["start", name], BOOT).await?;
+        }
+        let secs = BOOT.as_secs().to_string();
+        self.on(name, &["wait", "home", &secs], BOOT + SHORT)
+            .await?;
+        device = self.list().await?.into_iter().find(|d| d.id == name);
+        device.ok_or_else(|| {
+            Error::parse("x86sim device list", format!("{name} vanished after boot"))
+        })
+    }
+
+    async fn shutdown(&self, id: &str) -> Result<()> {
+        self.run(&["stop", phone(id)?], BOOT).await.map(drop)
+    }
+
+    async fn launch(&self, id: &str, app: &str) -> Result<()> {
+        self.on(id, &["launch", app], SHORT).await.map(drop)
+    }
+
+    async fn snapshot(&self, id: &str) -> Result<Snapshot> {
+        parse_snapshot(&self.on(id, &["snapshot", "--json"], SHORT).await?)
+    }
+
+    async fn input(&self, id: &str, input: &Input) -> Result<()> {
+        let point = |x: f64, y: f64| [x.round().to_string(), y.round().to_string()];
+        let args: Vec<String> = match input {
+            Input::Tap {
+                target: Target::Ref(r),
+            } => vec!["tap".into(), r.clone()],
+            Input::Tap {
+                target: Target::Point { x, y },
+            } => [vec!["tap".into()], point(*x, *y).to_vec()].concat(),
+            Input::Type { text, into } => {
+                let mut args = vec!["type".to_owned()];
+                match into {
+                    Some(Target::Ref(r)) => args.extend(["--into".into(), r.clone()]),
+                    Some(target @ Target::Point { .. }) => {
+                        let tap = Input::Tap {
+                            target: target.clone(),
+                        };
+                        self.input(id, &tap).await?;
+                    }
+                    None => {}
+                }
+                args.extend(["--".into(), text.clone()]);
+                args
+            }
+            Input::Swipe { swipe } => match swipe {
+                Swipe::Up => vec!["swipe".into(), "up".into()],
+                Swipe::Down => vec!["swipe".into(), "down".into()],
+                Swipe::Left => vec!["swipe".into(), "left".into()],
+                Swipe::Right => vec!["swipe".into(), "right".into()],
+                Swipe::Line { from, to, ms } => {
+                    let mut args = vec!["swipe".to_owned()];
+                    args.extend(point(from.0, from.1));
+                    args.extend(point(to.0, to.1));
+                    args.push(ms.to_string());
+                    args
+                }
+            },
+            Input::Press { button } => match button {
+                Button::Home => vec!["button".into(), "home".into()],
+                Button::Lock => vec!["button".into(), "lock".into()],
+                Button::VolumeUp => vec!["button".into(), "volup".into()],
+                Button::VolumeDown => vec!["button".into(), "voldown".into()],
+                Button::Back => vec!["swipe".into(), "back".into()],
+                Button::AppSwitcher => vec!["appswitcher".into()],
+                Button::Enter => vec!["key".into(), "return".into()],
+            },
+        };
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.on(id, &args, SHORT).await.map(drop)
+    }
+
+    async fn screenshot(&self, id: &str) -> Result<Frame> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("screen.png");
+        self.on(id, &["screenshot", &path.to_string_lossy()], SHORT)
+            .await?;
+        Frame::from_png(tokio::fs::read(&path).await?)
+    }
+
+    async fn record(&self, id: &str, out: &Path, secs: u32) -> Result<()> {
+        let name = phone(id)?;
+        let secs = secs.clamp(1, 300);
+        let out = std::path::absolute(out)?;
+        let out_str = out.to_string_lossy();
+        let max = secs.to_string();
+        self.run(&["record", name, "start", &out_str, "--max", &max], SHORT)
+            .await?;
+        tokio::time::sleep(Duration::from_secs(u64::from(secs))).await;
+        let stopped = self.run(&["record", name, "stop"], SHORT).await;
+        // `--max` may already have ended it, in which case stop has nothing to do.
+        if out.exists() {
+            Ok(())
+        } else {
+            stopped.map(drop)
+        }
+    }
+}
+
+/// x86sim device names: `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`.
+fn phone(id: &str) -> Result<&str> {
+    let valid = id.len() <= 64
+        && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if valid {
+        Ok(id)
+    } else {
+        Err(Error::Invalid(format!(
+            "{id:?} is not an x86sim device name"
+        )))
+    }
+}
+
+fn is_fuse_error(out: &Output) -> bool {
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    )
+    .to_lowercase();
+    [
+        "libfuse.so.2",
+        "appimages require fuse",
+        "cannot mount appimage",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+/// `$SIMBOX_X86SIM_BIN` (authoritative when set), simbox's managed engine,
+/// `x86sim` on `PATH`, then the launcher's own AppImage.
+fn find_binary() -> Option<PathBuf> {
+    if let Some(bin) = std::env::var_os("SIMBOX_X86SIM_BIN").filter(|v| !v.is_empty()) {
+        let bin = PathBuf::from(bin);
+        return process::is_executable(&bin).then_some(bin);
+    }
+    let simbox_home = std::env::var_os("SIMBOX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(process::data_home()?.join("simbox")));
+    let current = simbox_home.map(|h| h.join("engine/x86sim/current"));
+    current
+        .iter()
+        .flat_map(|dir| [dir.join("x86sim.AppImage"), dir.join("x86sim")])
+        .find(|p| process::is_executable(p))
+        .or_else(|| process::which("x86sim"))
+        .or_else(|| {
+            Some(process::data_home()?.join("x86sim/x86sim.AppImage"))
+                .filter(|p| process::is_executable(p))
+        })
+}
+
+fn json(program: &str, text: &str) -> Result<Value> {
+    serde_json::from_str(text).map_err(|e| Error::parse(program, e))
+}
+
+fn str_field(v: &Value, key: &str) -> Option<String> {
+    non_empty(v.get(key).and_then(Value::as_str))
+}
+
+/// `x86sim check --json`: `{schema: 1, ready, checks: [{name, level, detail, fix?}]}`.
+fn parse_checks(text: &str) -> Result<Vec<Check>> {
+    let doc = json("x86sim check", text)?;
+    let checks = doc
+        .get("checks")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Error::parse("x86sim check", "no checks"))?;
+    Ok(checks
+        .iter()
+        .map(|c| Check {
+            name: str_field(c, "name").unwrap_or_default(),
+            level: match c.get("level").and_then(Value::as_str) {
+                Some("ok") => Level::Ok,
+                Some("warn") => Level::Warn,
+                _ => Level::Fail,
+            },
+            detail: str_field(c, "detail").unwrap_or_default(),
+            fix: str_field(c, "fix"),
+        })
+        .collect())
+}
+
+/// `x86sim device list --json`: `{schema: 1, phones: [{id, name, model, os, state, ...}]}`.
+fn parse_devices(text: &str) -> Result<Vec<Device>> {
+    let doc = json("x86sim device list", text)?;
+    if doc.get("schema").and_then(Value::as_u64) != Some(1) {
+        return Err(Error::parse("x86sim device list", "unsupported schema"));
+    }
+    let phones = doc
+        .get("phones")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Error::parse("x86sim device list", "no phones"))?;
+    Ok(phones
+        .iter()
+        .filter_map(|p| {
+            let name = str_field(p, "name")?;
+            Some(Device {
+                id: name.clone(),
+                name,
+                platform: Platform::Ios,
+                model: str_field(p, "model"),
+                os_version: str_field(p, "os"),
+                booted: p.get("state").and_then(Value::as_str) == Some("running"),
+            })
+        })
+        .collect())
+}
+
+/// `x86sim --phone N snapshot --json`: `{schema: 1, front: [bundle], elements:
+/// [{ref: "e7", role, label, value, id, frame: [x, y, w, h]}]}`, flat. x86sim
+/// keeps refs stable across snapshots and `tap @e7` takes them back.
+fn parse_snapshot(text: &str) -> Result<Snapshot> {
+    let doc = json("x86sim snapshot", text)?;
+    let elements = doc
+        .get("elements")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Error::parse("x86sim snapshot", "no elements"))?;
+    let nodes = elements
+        .iter()
+        .filter_map(|e| {
+            Some(AxNode {
+                reference: format!("@{}", str_field(e, "ref")?.trim_start_matches('@')),
+                role: str_field(e, "role").unwrap_or_else(|| "element".into()),
+                label: str_field(e, "label"),
+                value: str_field(e, "value"),
+                id: str_field(e, "id"),
+                frame: e.get("frame").and_then(parse_frame),
+                flags: e
+                    .get("states")
+                    .and_then(Value::as_array)
+                    .map(|s| s.iter().filter_map(|v| non_empty(v.as_str())).collect())
+                    .unwrap_or_default(),
+                children: Vec::new(),
+            })
+        })
+        .collect();
+    Ok(Snapshot {
+        app: doc
+            .get("front")
+            .and_then(Value::as_array)
+            .and_then(|front| non_empty(front.first()?.as_str())),
+        nodes,
+    })
+}
+
+/// `[x, y, w, h]` or `{x, y, width|w, height|h}`, in points.
+fn parse_frame(v: &Value) -> Option<Rect> {
+    let n = |v: Option<&Value>| v.and_then(Value::as_f64);
+    let [x, y, width, height] = match v {
+        Value::Array(a) if a.len() == 4 => [n(a.first()), n(a.get(1)), n(a.get(2)), n(a.get(3))],
+        Value::Object(o) => [
+            n(o.get("x")),
+            n(o.get("y")),
+            n(o.get("width").or(o.get("w"))),
+            n(o.get("height").or(o.get("h"))),
+        ],
+        _ => return None,
+    };
+    Some(Rect {
+        x: x?,
+        y: y?,
+        width: width?,
+        height: height?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_device_names() {
+        assert!(phone("iphone-18-pro").is_ok());
+        assert!(phone("QA_1.2").is_ok());
+        assert!(phone("-rf").is_err());
+        assert!(phone("a b").is_err());
+        assert!(phone("").is_err());
+    }
+
+    #[test]
+    fn parses_real_check_output() {
+        let checks = parse_checks(include_str!("../tests/fixtures/x86sim/check.json")).unwrap();
+        let parts = checks
+            .iter()
+            .find(|c| c.name == "Apple's simulator parts")
+            .unwrap();
+        assert_eq!(parts.level, Level::Fail);
+        assert!(parts.fix.as_deref().unwrap().contains("Xcode.xip"));
+        assert_eq!(
+            checks.iter().find(|c| c.name == "Darling").unwrap().level,
+            Level::Ok
+        );
+    }
+
+    #[test]
+    fn parses_frames_either_way() {
+        let rect = Rect {
+            x: 1.0,
+            y: 2.0,
+            width: 3.0,
+            height: 4.0,
+        };
+        assert_eq!(parse_frame(&serde_json::json!([1, 2, 3, 4])), Some(rect));
+        assert_eq!(
+            parse_frame(&serde_json::json!({"x": 1, "y": 2, "w": 3, "h": 4})),
+            Some(rect)
+        );
+        assert_eq!(parse_frame(&serde_json::json!([1, 2])), None);
+    }
+
+    #[test]
+    fn presets_cover_every_apple_platform() {
+        for platform in ["ios", "ipados", "watchos", "tvos", "visionos"] {
+            assert!(PRESETS.iter().any(|p| p.platform == platform), "{platform}");
+        }
+    }
+}
