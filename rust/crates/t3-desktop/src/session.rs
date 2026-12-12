@@ -99,6 +99,8 @@ pub struct Session {
     pub draft_runtime_mode: RuntimeMode,
     /// The last failed action, shown until the next one.
     pub notice: Option<SharedString>,
+    /// `notice` says a send was refused while offline; it clears once the socket is back.
+    notice_offline: bool,
     /// Approvals and questions answered (or being answered) this connection; their buttons are
     /// disabled so one click sends one response (`respondingRequestIds`).
     pub responding: HashSet<String>,
@@ -140,6 +142,7 @@ impl Session {
             thread,
             draft_runtime_mode: RuntimeMode::FullAccess,
             notice: None,
+            notice_offline: false,
             responding: HashSet::new(),
             interrupting: None,
             reconnect_warning: false,
@@ -362,6 +365,9 @@ impl Session {
         } else {
             self.reconnect_timer = None;
             self.reconnect_warning = false;
+            if status == ConnectionStatus::Connected && std::mem::take(&mut self.notice_offline) {
+                self.notice = None;
+            }
         }
         cx.notify();
     }
@@ -618,10 +624,12 @@ impl Session {
                  it is connected."
                     .into(),
             );
+            self.notice_offline = true;
             cx.notify();
             return false;
         }
         self.notice = None;
+        self.notice_offline = false;
         let selection = self.selection.clone();
         match selection.clone() {
             Selection::Thread(thread_id) => {

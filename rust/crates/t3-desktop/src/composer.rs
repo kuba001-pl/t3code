@@ -207,7 +207,8 @@ impl Composer {
         }
     }
 
-    /// The text box changed: it is the shown question's typed answer.
+    /// The text box is the shown question's typed answer. Read on every change, render and
+    /// submit: a value set in code (`set_value`) emits no change event.
     fn typed_answer(&mut self, cx: &mut Context<Self>) {
         let Some((request_id, questions, index)) = self.active_question(cx) else {
             return;
@@ -310,6 +311,7 @@ impl Composer {
         if session.thread.read(cx).busy {
             return;
         }
+        self.typed_answer(cx);
         if let Some((request_id, questions, index)) = self.active_question(cx) {
             if self.session.read(cx).responding.contains(&request_id) {
                 return;
@@ -936,6 +938,7 @@ impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
         self.sync_question(window, cx);
+        self.typed_answer(cx);
         let question = self.active_question(cx);
         let placeholder = if let Some((_, questions, index)) = &question {
             let active = &questions[*index];
@@ -944,10 +947,16 @@ impl Render for Composer {
                 .drafts
                 .get(&active.id)
                 .is_some_and(|draft| !draft.selected.is_empty());
-            match (has_options, chosen) {
-                (false, _) => QUESTION_PLACEHOLDER,
-                (true, false) => CHOOSE_PLACEHOLDER,
-                (true, true) => CHOSEN_PLACEHOLDER,
+            // Typed text doesn't count when the question takes only its options.
+            let typed_allowed = active
+                .extra
+                .get("allowCustomAnswer")
+                .and_then(serde_json::Value::as_bool)
+                != Some(false);
+            match (has_options, chosen, typed_allowed) {
+                (false, _, _) => QUESTION_PLACEHOLDER,
+                (true, false, _) | (true, true, false) => CHOOSE_PLACEHOLDER,
+                (true, true, true) => CHOSEN_PLACEHOLDER,
             }
         } else if self.pending_approval(cx) {
             APPROVAL_PLACEHOLDER

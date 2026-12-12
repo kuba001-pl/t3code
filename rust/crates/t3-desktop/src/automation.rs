@@ -208,6 +208,17 @@ fn run(
                     detail.activity_run().map(|run| run.status),
                     detail.pending_cards().count()
                 );
+                let runs: Vec<String> = detail
+                    .runs
+                    .iter()
+                    .map(|run| format!("{}:{:?}", run.ordinal, run.status))
+                    .collect();
+                eprintln!(
+                    "[automation] runs [{}] responding={} rows={}",
+                    runs.join(" "),
+                    session.responding.len(),
+                    session.thread.read(cx).rows().len()
+                );
             }
         }
         other => return Err(format!("unknown command {other}")),
