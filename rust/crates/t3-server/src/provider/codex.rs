@@ -15,8 +15,8 @@ use tokio::sync::mpsc;
 use super::acp::{AcpClient, Inbound, Spawn};
 use super::codex_adapter::{self, CodexContext, CodexTurn, Pending};
 use super::{
-    ProviderError, Providers, RunStartContext, Writer, begin_run, checkpoint_effects, failed,
-    finalize, instance_config, lock, session_events,
+    Event, ProviderError, Providers, RunStartContext, Writer, begin_run, canonical_session,
+    checkpoint_effects, failed, finalize, instance_config, lock, run_settled, session_events,
 };
 use crate::orchestration::str_field;
 use crate::time::now_iso;
@@ -170,6 +170,8 @@ pub struct CodexSession {
     /// Native threads loaded in this app-server.
     loaded: Mutex<HashSet<String>>,
     turns: Mutex<HashMap<String, Arc<ActiveTurn>>>,
+    /// Turns started per app thread; the idle detach only fires if none started since.
+    thread_turns: Mutex<HashMap<String, u64>>,
 }
 
 struct ActiveTurn {
@@ -323,6 +325,7 @@ async fn open_session(
         bound: Mutex::new(HashSet::new()),
         loaded: Mutex::new(HashSet::new()),
         turns: Mutex::new(HashMap::new()),
+        thread_turns: Mutex::new(HashMap::new()),
     });
     let routed = Arc::downgrade(&session);
     let weak_providers = Arc::downgrade(providers);
@@ -441,6 +444,33 @@ pub(crate) async fn start_turn(
     let recorded = start.provider_thread["nativeThreadRef"]["nativeId"]
         .as_str()
         .map(str::to_owned);
+    let attached = lock(&session.bound).insert(start.thread_id.clone());
+    let loads_thread = !recorded
+        .as_ref()
+        .is_some_and(|native| lock(&session.loaded).contains(native));
+    if loads_thread {
+        // Starting or resuming a thread waits on its MCP servers (`startupPhase: "mcp"`).
+        let mut pre = Vec::new();
+        if attached {
+            let payload = lock(&session.payload).clone();
+            pre.push(
+                Event::new(
+                    &start.thread_id,
+                    "provider-session.attached",
+                    &now_iso(),
+                    payload,
+                )
+                .driver(Some("codex"))
+                .instance(Some(&instance_id)),
+            );
+        }
+        pre.extend(session.set_phase(Some(&start.thread_id)));
+        providers
+            .engine()
+            .write(pre, Vec::new())
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+    }
     let (route_tx, mut route_rx) = mpsc::unbounded_channel();
     let native_thread_id = match recorded {
         Some(native) if lock(&session.loaded).contains(&native) => native,
@@ -493,10 +523,19 @@ pub(crate) async fn start_turn(
     };
     lock(&session.loaded).insert(native_thread_id.clone());
     lock(&session.routes).insert(native_thread_id.clone(), route_tx);
+    *lock(&session.thread_turns)
+        .entry(start.thread_id.clone())
+        .or_default() += 1;
 
-    let attached = lock(&session.bound).insert(start.thread_id.clone());
+    // Turn start republishes the session record.
     let payload = lock(&session.payload).clone();
-    let mut events = session_events(&start.thread_id, "codex", &instance_id, &payload, attached);
+    let mut events = session_events(
+        &start.thread_id,
+        "codex",
+        &instance_id,
+        &payload,
+        attached && !loads_thread,
+    );
     let (started, begun) = begin_run(
         &start,
         run_id,
@@ -607,10 +646,25 @@ async fn run_turn(
 ) {
     let engine = providers.engine().clone();
     let writer = Writer::new(engine.clone());
-    writer.emit(vec![turn.started_event()]);
+    // The turn started: the startup phase ends.
+    let mut opening = session.set_phase(None);
+    opening.push(turn.started_event());
+    writer.emit(opening);
     let client = session.client.clone();
     let mut flush_at: Option<tokio::time::Instant> = None;
     let mut interrupting = false;
+    // Stop arrived before the turn existed and already settled the run: stop the turn now.
+    let settled_early = run_settled(&engine, &started.run_id).await;
+    if settled_early {
+        interrupting = true;
+        turn.interrupted = true;
+        let _ = client
+            .request(
+                "turn/interrupt",
+                json!({"threadId": native_thread_id, "turnId": turn.ctx.native_turn_id}),
+            )
+            .await;
+    }
     let (status, completed_at) = loop {
         let flush = async {
             match flush_at {
@@ -682,12 +736,109 @@ async fn run_turn(
         events.extend(turn.cancel_events(&request));
     }
     events.extend(turn.finish(status, &completed_at));
-    let terminal = std::mem::take(&mut events);
-    let settled = finalize(&engine, &started, status, terminal).await;
-    writer.finish(settled, checkpoint_effects(&started)).await;
+    if settled_early || run_settled(&engine, &started.run_id).await {
+        // The command that stopped the run already settled it and captured its checkpoint.
+        writer.finish(events, Vec::new()).await;
+    } else {
+        let settled = finalize(&engine, &started, status, events).await;
+        writer.finish(settled, checkpoint_effects(&started)).await;
+    }
     // A turn that ended with the app-server gone leaves no route behind.
     if status == "failed" && lock(&session.routes).get(&native_thread_id).is_none() {
         lock(&session.loaded).remove(&native_thread_id);
+    }
+    let generation = lock(&session.thread_turns).get(&started.thread_id).copied();
+    tokio::spawn(async move {
+        tokio::time::sleep(super::IDLE_TIMEOUT).await;
+        detach_idle(
+            &providers,
+            &session,
+            &started,
+            &native_thread_id,
+            generation,
+        )
+        .await;
+    });
+}
+
+/// Unloads a thread that ran no turn for [`super::IDLE_TIMEOUT`] from the shared app-server
+/// (`thread/unsubscribe`) and records `provider-session.detached`; its next turn resumes it.
+async fn detach_idle(
+    providers: &Providers,
+    session: &CodexSession,
+    started: &super::Started,
+    native_thread_id: &str,
+    generation: Option<u64>,
+) {
+    let thread_id = &started.thread_id;
+    if lock(&session.thread_turns).get(thread_id).copied() != generation {
+        return;
+    }
+    let _ = session
+        .client
+        .request("thread/unsubscribe", json!({"threadId": native_thread_id}))
+        .await;
+    lock(&session.loaded).remove(native_thread_id);
+    lock(&session.routes).remove(native_thread_id);
+    lock(&session.bound).remove(thread_id);
+    lock(&session.thread_turns).remove(thread_id);
+    let now = now_iso();
+    let event = Event::new(
+        thread_id,
+        "provider-session.detached",
+        &now,
+        json!({
+            "providerSessionId": session.provider_session_id,
+            "detachedAt": now,
+            "reason": "Idle thread unloaded from the shared provider session.",
+        }),
+    )
+    .driver(Some("codex"))
+    .instance(Some(&started.instance_id));
+    if let Err(error) = providers.engine().write(vec![event], Vec::new()).await {
+        eprintln!("codex: failed to record the idle detach: {error}");
+    }
+}
+
+impl CodexSession {
+    /// Sets or clears the session's startup phase and republishes the session to every thread
+    /// bound to it.
+    fn set_phase(&self, thread_id: Option<&str>) -> Vec<Event> {
+        let payload = {
+            let mut payload = lock(&self.payload);
+            if let Value::Object(object) = &mut *payload {
+                match thread_id {
+                    Some(thread_id) => {
+                        object.insert("startupPhase".into(), json!("mcp"));
+                        object.insert("startupPhaseThreadId".into(), json!(thread_id));
+                    }
+                    None => {
+                        if object.remove("startupPhase").is_none() {
+                            return Vec::new();
+                        }
+                        object.remove("startupPhaseThreadId");
+                    }
+                }
+                object.insert("updatedAt".into(), json!(now_iso()));
+            }
+            canonical_session(payload.clone())
+        };
+        let instance = str_field(&payload, "providerInstanceId")
+            .unwrap_or_default()
+            .to_owned();
+        lock(&self.bound)
+            .iter()
+            .map(|thread| {
+                Event::new(
+                    thread,
+                    "provider-session.updated",
+                    &now_iso(),
+                    payload.clone(),
+                )
+                .driver(Some("codex"))
+                .instance(Some(&instance))
+            })
+            .collect()
     }
 }
 

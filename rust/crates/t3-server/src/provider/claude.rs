@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,8 +16,8 @@ use tokio::sync::mpsc;
 use super::claude_adapter::{self, ClaudeContext, ClaudeTurn, Pending};
 use super::stream_json::StreamJsonClient;
 use super::{
-    ProviderError, Providers, RunStartContext, Started, Writer, begin_run, checkpoint_effects,
-    failed, finalize, instance_config, lock, session_events,
+    ProviderError, Providers, RunStartContext, Started, Writer, begin_run, canonical_session,
+    checkpoint_effects, failed, finalize, instance_config, lock, run_settled, session_events,
 };
 use crate::orchestration::{ids, str_field};
 
@@ -195,11 +196,16 @@ fn session_args(
 
 pub struct ClaudeSession {
     client: Arc<StreamJsonClient>,
+    thread_id: String,
     native_id: String,
     model: tokio::sync::Mutex<String>,
     payload: Value,
     inbound: tokio::sync::Mutex<super::stream_json::Inbound>,
     active: Mutex<Option<Arc<ActiveTurn>>>,
+    /// The startup phase last reported (`reportedStartupPhase`); cleared once a turn runs.
+    phase: Mutex<Option<&'static str>>,
+    /// Turns started; the idle stop only fires if none started since.
+    turns: AtomicU64,
 }
 
 struct ActiveTurn {
@@ -279,28 +285,64 @@ impl Sessions {
     }
 }
 
+/// The session record (`OrchestrationV2ProviderSession`) for this thread's Claude CLI.
+fn session_payload(start: &RunStartContext, provider_session_id: &str) -> Value {
+    let now = crate::time::now_iso();
+    json!({
+        "id": provider_session_id,
+        "driver": "claudeAgent",
+        "providerInstanceId": start.instance_id(),
+        "status": "ready",
+        "cwd": start.cwd,
+        "model": start.model(),
+        "capabilities": capabilities(),
+        "createdAt": now,
+        "updatedAt": now,
+        "lastError": null,
+    })
+}
+
+/// `provider-session.updated` carrying `phase` (`reportStartupPhase`).
+fn phase_event(thread_id: &str, payload: &Value, phase: Option<&str>) -> Event {
+    let now = crate::time::now_iso();
+    let mut payload = payload.clone();
+    if let Some(phase) = phase {
+        payload["startupPhase"] = json!(phase);
+    }
+    payload["updatedAt"] = json!(now);
+    let instance = str_field(&payload, "providerInstanceId")
+        .unwrap_or_default()
+        .to_owned();
+    Event::new(
+        thread_id,
+        "provider-session.updated",
+        &now,
+        canonical_session(payload),
+    )
+    .driver(Some("claudeAgent"))
+    .instance(Some(&instance))
+}
+
+/// Spawns the CLI and runs the SDK's `initialize`, reporting the open phase (`launch`, or
+/// `resume` for a recorded session) and `mcp` around MCP registration like the TS adapter.
 async fn open_session(
     providers: &Arc<Providers>,
     start: &RunStartContext,
-    provider_session_id: &str,
-) -> Result<(Arc<ClaudeSession>, bool), ProviderError> {
-    if let Some(session) = providers
-        .claude
-        .by_session
-        .lock()
+    payload: Value,
+    native_id: String,
+    resume: bool,
+) -> Result<Arc<ClaudeSession>, ProviderError> {
+    let base = launch_base(&instance_config(providers.engine(), start.instance_id()));
+    let open_phase = if resume { "resume" } else { "launch" };
+    let write = |phase| {
+        providers.engine().write(
+            vec![phase_event(&start.thread_id, &payload, Some(phase))],
+            Vec::new(),
+        )
+    };
+    write(open_phase)
         .await
-        .get(provider_session_id)
-        .cloned()
-    {
-        return Ok((session, false));
-    }
-    let instance_id = start.instance_id();
-    let base = launch_base(&instance_config(providers.engine(), instance_id));
-    let recorded = start.provider_thread["nativeThreadRef"]["nativeId"]
-        .as_str()
-        .map(str::to_owned);
-    let resume = recorded.is_some();
-    let native_id = recorded.unwrap_or_else(ids::uuid);
+        .map_err(|error| failed(error.to_string()))?;
     let attachments = providers.engine().config.state_dir.join("attachments");
     let mut args = session_args(
         start,
@@ -325,46 +367,36 @@ async fn open_session(
     }
     initialize["promptSuggestions"] = json!(false);
     initialize["supportedDialogKinds"] = json!(["resume_return"]);
-    let initialized = tokio::time::timeout(Duration::from_secs(60), client.control(initialize))
-        .await
-        .map_err(|_| failed("Claude Code did not answer initialize within 60 seconds."))?;
+    let initialized =
+        match tokio::time::timeout(Duration::from_secs(60), client.control(initialize)).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) => Err(failed(error.to_string())),
+            Err(_) => Err(failed(
+                "Claude Code did not answer initialize within 60 seconds.",
+            )),
+        };
     if let Err(error) = initialized {
         client.kill().await;
-        return Err(failed(error.to_string()));
+        return Err(error);
     }
     if let Some(servers) = t3_mcp_servers(&start.thread_id) {
+        let _ = write("mcp").await;
         let _ = client
             .control(json!({"subtype": "mcp_set_servers", "servers": servers}))
             .await;
+        let _ = write(open_phase).await;
     }
-    let now = crate::time::now_iso();
-    let payload = json!({
-        "id": provider_session_id,
-        "driver": "claudeAgent",
-        "providerInstanceId": instance_id,
-        "status": "ready",
-        "cwd": start.cwd,
-        "model": start.model(),
-        "capabilities": capabilities(),
-        "createdAt": now,
-        "updatedAt": now,
-        "lastError": null,
-    });
-    let session = Arc::new(ClaudeSession {
+    Ok(Arc::new(ClaudeSession {
         client,
+        thread_id: start.thread_id.clone(),
         native_id,
         model: tokio::sync::Mutex::new(start.model().to_owned()),
         payload,
         inbound: tokio::sync::Mutex::new(inbound),
         active: Mutex::new(None),
-    });
-    providers
-        .claude
-        .by_session
-        .lock()
-        .await
-        .insert(provider_session_id.to_owned(), session.clone());
-    Ok((session, true))
+        phase: Mutex::new(Some(open_phase)),
+        turns: AtomicU64::new(0),
+    }))
 }
 
 /// The `provider-turn.start` effect for a Claude run.
@@ -377,7 +409,69 @@ pub(crate) async fn start_turn(
     let provider_session_id = str_field(&start.provider_thread, "providerSessionId")
         .map(str::to_owned)
         .unwrap_or_else(|| super::session_id_for("claudeAgent", &instance_id, &start.thread_id));
-    let (session, attached) = open_session(providers, &start, &provider_session_id).await?;
+    let live = providers
+        .claude
+        .by_session
+        .lock()
+        .await
+        .get(&provider_session_id)
+        .cloned();
+    let recorded = start.provider_thread["nativeThreadRef"]["nativeId"]
+        .as_str()
+        .map(str::to_owned);
+    let resume = live.is_none() && recorded.is_some();
+    let native_id = live
+        .as_ref()
+        .map(|session| session.native_id.clone())
+        .or(recorded)
+        .unwrap_or_else(ids::uuid);
+    let payload = live.as_ref().map_or_else(
+        || session_payload(&start, &provider_session_id),
+        |session| session.payload.clone(),
+    );
+    // With no CLI running the record shows the next turn's `launch` (`nextTurnLaunches`).
+    let mut shown = payload.clone();
+    if live.is_none() {
+        shown["startupPhase"] = json!("launch");
+    }
+    let title = start.thread_title.clone();
+    let mut events = session_events(
+        &start.thread_id,
+        "claudeAgent",
+        &instance_id,
+        &canonical_session(shown),
+        live.is_none(),
+    );
+    let (started, begun) = begin_run(
+        &start,
+        run_id,
+        "claudeAgent",
+        &provider_session_id,
+        &native_id,
+        |thread| {
+            thread["nativeMetadata"] = json!({"title": title});
+        },
+    );
+    events.extend(begun);
+    providers
+        .engine()
+        .write(events, Vec::new())
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+    let session = match live {
+        Some(session) => session,
+        None => {
+            let session = open_session(providers, &start, payload, native_id, resume).await?;
+            providers
+                .claude
+                .by_session
+                .lock()
+                .await
+                .insert(provider_session_id.clone(), session.clone());
+            session
+        }
+    };
+    let generation = session.turns.fetch_add(1, Ordering::Relaxed) + 1;
     {
         let mut model = session.model.lock().await;
         if *model != start.model() {
@@ -389,25 +483,15 @@ pub(crate) async fn start_turn(
             *model = start.model().to_owned();
         }
     }
-    let title = start.thread_title.clone();
-    let mut events = session_events(
-        &start.thread_id,
-        "claudeAgent",
-        &instance_id,
-        &session.payload,
-        attached,
-    );
-    let (started, begun) = begin_run(
-        &start,
-        run_id,
-        "claudeAgent",
-        &provider_session_id,
-        &session.native_id,
-        |thread| {
-            thread["nativeMetadata"] = json!({"title": title});
-        },
-    );
-    events.extend(begun);
+    // Stop arrived while the CLI opened and already settled the run: the prompt is dropped.
+    if run_settled(providers.engine(), run_id).await {
+        schedule_idle_stop(providers.clone(), session, provider_session_id, generation);
+        return Ok(());
+    }
+    let mut events = Vec::new();
+    if lock(&session.phase).take().is_some() {
+        events.push(phase_event(&start.thread_id, &session.payload, None));
+    }
     let ctx = ClaudeContext {
         thread_id: start.thread_id.clone(),
         run_id: run_id.to_owned(),
@@ -472,12 +556,56 @@ pub(crate) async fn start_turn(
         turn,
         final_thread,
         provider_session_id,
+        generation,
     ));
     Ok(())
 }
 
+fn schedule_idle_stop(
+    providers: Arc<Providers>,
+    session: Arc<ClaudeSession>,
+    provider_session_id: String,
+    generation: u64,
+) {
+    tokio::spawn(async move {
+        tokio::time::sleep(super::IDLE_TIMEOUT).await;
+        stop_idle(&providers, &session, &provider_session_id, generation).await;
+    });
+}
+
+/// Closes a CLI that ran no turn for [`super::IDLE_TIMEOUT`] and records the session `stopped`;
+/// the thread's next turn resumes the Claude session in a new process.
+async fn stop_idle(
+    providers: &Providers,
+    session: &Arc<ClaudeSession>,
+    provider_session_id: &str,
+    generation: u64,
+) {
+    if session.turns.load(Ordering::Relaxed) != generation || lock(&session.active).is_some() {
+        return;
+    }
+    {
+        let mut sessions = providers.claude.by_session.lock().await;
+        if !sessions
+            .get(provider_session_id)
+            .is_some_and(|live| Arc::ptr_eq(live, session))
+        {
+            return;
+        }
+        sessions.remove(provider_session_id);
+    }
+    session.client.close().await;
+    let mut payload = session.payload.clone();
+    payload["status"] = json!("stopped");
+    let event = phase_event(&session.thread_id, &payload, None);
+    if let Err(error) = providers.engine().write(vec![event], Vec::new()).await {
+        eprintln!("claude: failed to record the idle stop: {error}");
+    }
+}
+
 use crate::orchestration::sink::Event;
 
+#[allow(clippy::too_many_arguments)]
 async fn run_turn(
     providers: Arc<Providers>,
     session: Arc<ClaudeSession>,
@@ -486,6 +614,7 @@ async fn run_turn(
     mut turn: ClaudeTurn,
     started: Started,
     provider_session_id: String,
+    generation: u64,
 ) {
     let engine = providers.engine().clone();
     let writer = Writer::new(engine.clone());
@@ -573,8 +702,13 @@ async fn run_turn(
             ))
             .driver(Some("claudeAgent")),
     );
-    let settled = finalize(&engine, &started, status, terminal).await;
-    writer.finish(settled, checkpoint_effects(&started)).await;
+    if run_settled(&engine, &started.run_id).await {
+        // The command that stopped the run already settled it and captured its checkpoint.
+        writer.finish(terminal, Vec::new()).await;
+    } else {
+        let settled = finalize(&engine, &started, status, terminal).await;
+        writer.finish(settled, checkpoint_effects(&started)).await;
+    }
     if result.is_none() {
         // The CLI exited: the next turn resumes the session in a new process.
         providers
@@ -583,6 +717,8 @@ async fn run_turn(
             .lock()
             .await
             .remove(&provider_session_id);
+    } else {
+        schedule_idle_stop(providers.clone(), session, provider_session_id, generation);
     }
 }
 

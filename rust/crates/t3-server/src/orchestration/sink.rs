@@ -553,6 +553,13 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
                 )?;
             }
         }
+        "provider-session.detached" => {
+            connection.execute(
+                "DELETE FROM orchestration_v2_projection_provider_session_bindings
+                 WHERE provider_session_id = ?1 AND thread_id = ?2",
+                params![text(p, "providerSessionId"), event.thread_id],
+            )?;
+        }
         "provider-thread.updated" => {
             apply_provider_thread(connection, p, &provider_thread_row(p).to_string())?;
         }

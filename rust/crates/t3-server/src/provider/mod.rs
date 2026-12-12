@@ -930,6 +930,50 @@ async fn write_loop(
     }
 }
 
+/// The session record's key order (`OrchestrationV2ProviderSession`).
+pub(crate) fn canonical_session(value: Value) -> Value {
+    commands::reorder(
+        value,
+        &[
+            "id",
+            "driver",
+            "providerInstanceId",
+            "status",
+            "cwd",
+            "model",
+            "capabilities",
+            "startupPhase",
+            "startupPhaseThreadId",
+            "createdAt",
+            "updatedAt",
+            "lastError",
+        ],
+    )
+}
+
+/// Whether a command already settled the run (Stop before the provider turn started).
+pub(crate) async fn run_settled(engine: &Engine, run_id: &str) -> bool {
+    let run_id = run_id.to_owned();
+    engine
+        .read(move |connection| {
+            read_payload(
+                connection,
+                "orchestration_v2_projection_runs",
+                "run_id",
+                &run_id,
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|run| {
+            matches!(
+                str_field(&run, "status"),
+                Some("interrupted" | "cancelled" | "completed" | "failed")
+            )
+        })
+}
+
 /// The checkpoint the run's root scope captures once it settles.
 pub(crate) fn checkpoint_effects(started: &Started) -> Vec<Effect> {
     started.root["checkpointScopeId"]

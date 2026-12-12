@@ -35,6 +35,134 @@ fn manifest() -> &'static Value {
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
 
+/// Each driver's presentation and static defaults (`*_PRESENTATION`, `buildServerProvider`
+/// inputs that do not come from a probe).
+pub fn apply_presentation(provider: &mut Value, instance_id: &str, driver: &str) {
+    let modes = |list: &[&str]| json!(list);
+    let fields = match driver {
+        "codex" | "claudeAgent" => {
+            json!({"showInteractionModeToggle": true, "reportsContextWindow": true})
+        }
+        "cursor" => {
+            json!({"supportsConversationRollback": true, "showInteractionModeToggle": true})
+        }
+        "fx" => json!({"showInteractionModeToggle": false,
+            "supportedRuntimeModes": modes(&["approval-required", "auto"]),
+            "supportsTextGeneration": false}),
+        "kiro" => json!({"showInteractionModeToggle": false,
+            "supportedRuntimeModes": modes(&["approval-required", "full-access"])}),
+        "muse" => json!({"showInteractionModeToggle": false, "reportsContextWindow": true,
+            "supportedRuntimeModes": modes(&["approval-required", "auto", "full-access"])}),
+        "pi" => json!({"showInteractionModeToggle": false, "reportsContextWindow": true,
+            "supportedRuntimeModes": modes(&["approval-required", "auto-accept-edits", "full-access"])}),
+        "antigravity" => {
+            json!({"showInteractionModeToggle": false, "supportsConversationRollback": true,
+            "supportsTextGeneration": false,
+            "supportedRuntimeModes": modes(&["approval-required", "auto-accept-edits", "auto", "full-access"])})
+        }
+        _ => json!({"showInteractionModeToggle": false}),
+    };
+    let Value::Object(object) = provider else {
+        return;
+    };
+    if let Value::Object(fields) = fields {
+        for (key, value) in fields {
+            object.entry(key).or_insert(value);
+        }
+    }
+    match driver {
+        "fx" if object["models"].as_array().is_some_and(Vec::is_empty) => {
+            let efforts = [
+                ("auto", "Auto"),
+                ("low", "Low"),
+                ("medium", "Medium"),
+                ("high", "High"),
+                ("xhigh", "Extra High"),
+                ("max", "Max"),
+            ];
+            let options: Vec<Value> = efforts
+                .iter()
+                .map(|(id, label)| {
+                    let mut option = json!({"id": id, "label": label});
+                    if *id == "medium" {
+                        option["isDefault"] = json!(true);
+                    }
+                    option
+                })
+                .collect();
+            object.insert(
+                "models".into(),
+                json!([{"slug": "default", "name": "Default", "isCustom": false, "isDefault": true,
+                    "capabilities": {"optionDescriptors": [{"id": "effort", "label": "Effort",
+                        "type": "select", "options": options}]}}]),
+            );
+        }
+        "kiro" | "pi" if object["models"].as_array().is_some_and(Vec::is_empty) => {
+            let name = if driver == "kiro" {
+                "Kiro default"
+            } else {
+                "Pi default"
+            };
+            object.insert(
+                "models".into(),
+                json!([{"slug": "default", "name": name, "isCustom": false,
+                    "capabilities": {"optionDescriptors": []}}]),
+            );
+        }
+        _ => {}
+    }
+    if driver == "kiro"
+        && object["slashCommands"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    {
+        object.insert(
+            "slashCommands".into(),
+            json!([{"name": "compact", "description": "Summarize the conversation and reduce context usage"}]),
+        );
+    }
+    if driver == "cursor" {
+        object.insert(
+            "setup".into(),
+            json!({"canAuthenticate": true, "canInstall": false}),
+        );
+        if let Some(Value::Object(auth)) = object.get_mut("auth") {
+            auth.insert("canLogout".into(), json!(true));
+        }
+    }
+    if driver == "opencode" && !object.contains_key("usageLimits") {
+        object.insert(
+            "usageLimits".into(),
+            json!({"checkedAt": now_iso(), "windows": [], "needsUsageAccess": true}),
+        );
+    }
+    if !matches!(driver, "codex" | "claudeAgent") {
+        object
+            .entry("continuation")
+            .or_insert_with(|| json!({"groupKey": format!("{driver}:instance:{instance_id}")}));
+    }
+}
+
+/// Manifest models a provider marks legacy.
+fn mark_legacy(driver: &str, models: &mut [Value]) {
+    let legacy: Vec<&str> = manifest()["providers"][driver]["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|model| model["status"] == "legacy")
+        .filter_map(|model| model["slug"].as_str())
+        .collect();
+    for model in models {
+        if model["slug"]
+            .as_str()
+            .is_some_and(|slug| legacy.contains(&slug))
+            && let Value::Object(object) = model
+        {
+            object.insert("isLegacy".into(), json!(true));
+        }
+    }
+}
+
 /// The last snapshot a probe wrote for an instance.
 pub fn cached_snapshot(caches_dir: &Path, instance_id: &str) -> Option<Value> {
     std::fs::read_to_string(caches_dir.join(format!("{instance_id}.json")))
@@ -143,6 +271,9 @@ async fn probe_instance(placeholder: Value, config: &Value, cwd: &Path) -> Value
         snapshot.insert("checkedAt".into(), json!(now_iso()));
         snapshot.insert("instanceId".into(), json!(instance_id));
         snapshot.insert("driver".into(), json!(driver));
+    }
+    if let Some(models) = snapshot["models"].as_array_mut() {
+        mark_legacy(&driver, models);
     }
     snapshot
 }
