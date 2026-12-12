@@ -203,12 +203,17 @@ fn latest_slot(header: &[u8], file_len: u64, seen: u64) -> Option<Slot> {
     if seq == 0 || seq == seen {
         return None;
     }
+    // The slot count (x86sim's rings have 3); a header that leaves it 0 means all four records.
+    let slots = match le_u32(header, 8) as usize {
+        0 => SLOT_RECS,
+        n => n,
+    };
     let slot_bytes = u64::from(le_u32(header, 12));
     let latest = le_u32(header, 40) as usize;
-    if slot_bytes == 0 || latest >= SLOT_RECS {
+    if slot_bytes == 0 || slots > SLOT_RECS || latest >= slots {
         return None;
     }
-    if RING_HDR + slot_bytes * SLOT_RECS as u64 > file_len {
+    if RING_HDR + slot_bytes * slots as u64 > file_len {
         return None;
     }
     let record = 64 + 32 * latest;
@@ -653,6 +658,11 @@ mod tests {
         assert_eq!((slot.seq, slot.offset), (7, RING_HDR + 64));
         assert_eq!((slot.width, slot.height, slot.stride), (4, 2, 16));
         assert_eq!(latest_slot(&header(), FILE_LEN, 7), None, "already seen");
+        // x86sim's three-slot ring is as long as its three slots.
+        let mut three = header();
+        three[8..12].copy_from_slice(&3u32.to_le_bytes());
+        assert!(latest_slot(&three, RING_HDR + 3 * 64, 0).is_some());
+        assert_eq!(latest_slot(&three, RING_HDR + 2 * 64, 0), None);
     }
 
     #[test]
