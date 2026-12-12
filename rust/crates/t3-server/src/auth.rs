@@ -7,8 +7,7 @@
 //! other. DPoP-bound tokens are refused (this server issues bearer and cookie sessions only and
 //! does not advertise `accessTokenRenewal`).
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::collections::HashMap;
 
 use axum::http::HeaderMap;
 use base64::Engine;
@@ -236,34 +235,8 @@ pub struct Auth {
     legacy_cookie_name: Option<&'static str>,
     pub descriptor: Value,
     trusted_origins: Vec<String>,
-    revoked: Mutex<Revoked>,
-}
-
-/// How long a thread credential works. The TS registry ends one after a day idle; these are
-/// signed, not stored, so they end a day after issue and a provider session re-issues its own.
-pub const THREAD_CREDENTIAL_TTL_MS: i64 = 24 * 60 * 60 * 1000;
-
-/// A `/mcp` credential bound to one thread, as `McpSessionRegistry.issue` gives an agent the
-/// T3 Code launched (`apps/server/src/mcp/McpSessionRegistry.ts`). It is a signed token of kind
-/// `mcp-thread`, which the TS server's session decoder refuses, so it works nowhere else.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ThreadCredential {
-    pub provider_session_id: String,
-    pub thread_id: String,
-    pub provider_instance_id: String,
-    /// `McpCapability` names: `device`, `preview`, `orchestration`, ...
-    pub capabilities: Vec<String>,
-    pub subagent: bool,
-    pub issued_at_ms: i64,
-    pub expires_at_ms: i64,
-}
-
-/// Thread credentials revoked while this server runs: by provider session, and by thread for
-/// every credential issued until then.
-#[derive(Default)]
-struct Revoked {
-    provider_sessions: HashSet<String>,
-    threads: HashMap<String, i64>,
+    /// `McpSessionRegistry`: launched agents' thread-bound `/mcp` credentials.
+    pub thread_credentials: crate::mcp::registry::Registry,
 }
 
 type HmacSha256 = Hmac<Sha256>;
@@ -319,86 +292,8 @@ impl Auth {
             legacy_cookie_name,
             descriptor,
             trusted_origins,
-            revoked: Mutex::default(),
+            thread_credentials: crate::mcp::registry::Registry::new(),
         }
-    }
-
-    pub fn issue_thread_credential(&self, credential: &ThreadCredential) -> String {
-        self.encode_token(&json!({
-            "v": 1,
-            "kind": "mcp-thread",
-            "psid": credential.provider_session_id,
-            "tid": credential.thread_id,
-            "pid": credential.provider_instance_id,
-            "caps": credential.capabilities,
-            "sa": credential.subagent,
-            "iat": credential.issued_at_ms,
-            "exp": credential.expires_at_ms,
-        }))
-    }
-
-    /// The thread credential `token` carries, unless it is not one, expired, or revoked.
-    pub fn verify_thread_credential(&self, token: &str) -> Option<ThreadCredential> {
-        let claims = self.decode_token(token)?;
-        if claims.get("v") != Some(&json!(1)) || claims.get("kind") != Some(&json!("mcp-thread")) {
-            return None;
-        }
-        let text = |key: &str| {
-            claims
-                .get(key)
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        };
-        let credential = ThreadCredential {
-            provider_session_id: text("psid")?,
-            thread_id: text("tid")?,
-            provider_instance_id: text("pid")?,
-            capabilities: claims
-                .get("caps")?
-                .as_array()?
-                .iter()
-                .filter_map(|c| c.as_str().map(str::to_owned))
-                .collect(),
-            subagent: claims.get("sa") == Some(&json!(true)),
-            issued_at_ms: claims.get("iat")?.as_i64()?,
-            expires_at_ms: claims.get("exp")?.as_i64()?,
-        };
-        if credential.expires_at_ms <= time::now_ms() {
-            return None;
-        }
-        let revoked = self
-            .revoked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if revoked
-            .provider_sessions
-            .contains(&credential.provider_session_id)
-            || revoked
-                .threads
-                .get(&credential.thread_id)
-                .is_some_and(|until| credential.issued_at_ms <= *until)
-        {
-            return None;
-        }
-        Some(credential)
-    }
-
-    pub fn revoke_thread_provider_session(&self, provider_session_id: &str) {
-        self.revoked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .provider_sessions
-            .insert(provider_session_id.to_owned());
-    }
-
-    /// Ends every credential issued for `thread_id` so far.
-    pub fn revoke_thread_credentials(&self, thread_id: &str) {
-        self.revoked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .threads
-            .insert(thread_id.to_owned(), time::now_ms());
     }
 
     /// A session token issued to another environment's peer link (`plk`).
@@ -1040,50 +935,6 @@ mod tests {
         assert!(auth.decode_token(&format!("{payload}.AAAA")).is_none());
         assert!(auth.decode_token(&format!("{token}.x")).is_none());
         assert!(!token.contains('='));
-    }
-
-    fn credential(thread: &str, issued_at_ms: i64) -> ThreadCredential {
-        ThreadCredential {
-            provider_session_id: format!("ps-{thread}-{issued_at_ms}"),
-            thread_id: thread.into(),
-            provider_instance_id: "codex".into(),
-            capabilities: vec!["orchestration".into(), "device".into()],
-            subagent: false,
-            issued_at_ms,
-            expires_at_ms: issued_at_ms + THREAD_CREDENTIAL_TTL_MS,
-        }
-    }
-
-    #[test]
-    fn thread_credentials_round_trip_expire_and_revoke() {
-        let auth = auth();
-        let now = time::now_ms();
-        let issued = credential("thread-1", now - 10);
-        let token = auth.issue_thread_credential(&issued);
-        assert_eq!(auth.verify_thread_credential(&token), Some(issued.clone()));
-        // Not a session token anywhere else.
-        let empty = Connection::open_in_memory().unwrap();
-        assert!(auth.verify_session_token(&empty, &token).is_err());
-        assert!(auth.verify_ticket_for(&empty, &token, "media").is_err());
-
-        let stale = credential("thread-1", now - THREAD_CREDENTIAL_TTL_MS - 1);
-        assert!(
-            auth.verify_thread_credential(&auth.issue_thread_credential(&stale))
-                .is_none()
-        );
-
-        auth.revoke_thread_provider_session(&issued.provider_session_id);
-        assert!(auth.verify_thread_credential(&token).is_none());
-
-        let other = auth.issue_thread_credential(&credential("thread-2", now - 5));
-        auth.revoke_thread_credentials("thread-2");
-        assert!(auth.verify_thread_credential(&other).is_none());
-        let later = credential("thread-2", time::now_ms() + 5);
-        assert!(
-            auth.verify_thread_credential(&auth.issue_thread_credential(&later))
-                .is_some(),
-            "a credential issued after the revoke works"
-        );
     }
 
     #[test]

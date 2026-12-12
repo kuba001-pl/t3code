@@ -7,7 +7,8 @@
 //! Only these credentials reach thread tools such as the device toolkit; an outside MCP client's
 //! session never does.
 
-use crate::auth::{Auth, THREAD_CREDENTIAL_TTL_MS, ThreadCredential};
+use super::registry::{Registry, ThreadCredential};
+use crate::auth::Auth;
 use crate::config::ServerConfig;
 
 /// What a provider session's credential is for.
@@ -65,32 +66,55 @@ pub fn endpoint(config: &ServerConfig, port: u16) -> String {
 }
 
 /// Issues a new credential. Revoke the thread's previous one first
-/// ([`Auth::revoke_thread_credentials`]) when it replaces it, as `prepareMcpSession` does.
+/// (`Registry::revoke_provider_session`) when it replaces it, as `prepareMcpSession` does.
 pub fn issue(
     auth: &Auth,
     environment_id: &str,
     endpoint: &str,
     request: &CredentialRequest<'_>,
 ) -> McpProviderSessionConfig {
-    let issued_at_ms = crate::time::now_ms();
-    let credential = ThreadCredential {
+    let scope = scope(request);
+    let token = auth.thread_credentials.issue(scope.clone());
+    config(scope, environment_id, endpoint, &token)
+}
+
+/// [`issue`] from another process (`t3 mcp-token --thread`): the running server adopts it.
+pub fn stage(
+    connection: &rusqlite::Connection,
+    environment_id: &str,
+    endpoint: &str,
+    request: &CredentialRequest<'_>,
+) -> rusqlite::Result<McpProviderSessionConfig> {
+    let scope = scope(request);
+    let token = Registry::stage(connection, &scope)?;
+    Ok(config(scope, environment_id, endpoint, &token))
+}
+
+fn scope(request: &CredentialRequest<'_>) -> ThreadCredential {
+    ThreadCredential {
         provider_session_id: uuid::Uuid::new_v4().to_string(),
         thread_id: request.thread_id.to_owned(),
         provider_instance_id: request.provider_instance_id.to_owned(),
         capabilities: capabilities(request),
         subagent: request.subagent,
-        issued_at_ms,
-        expires_at_ms: issued_at_ms + THREAD_CREDENTIAL_TTL_MS,
-    };
-    let token = auth.issue_thread_credential(&credential);
+        issued_at_ms: crate::time::now_ms(),
+    }
+}
+
+fn config(
+    scope: ThreadCredential,
+    environment_id: &str,
+    endpoint: &str,
+    token: &str,
+) -> McpProviderSessionConfig {
     McpProviderSessionConfig {
         environment_id: environment_id.to_owned(),
-        thread_id: credential.thread_id,
-        provider_session_id: credential.provider_session_id,
-        provider_instance_id: credential.provider_instance_id,
+        thread_id: scope.thread_id,
+        provider_session_id: scope.provider_session_id,
+        provider_instance_id: scope.provider_instance_id,
         endpoint: endpoint.to_owned(),
         authorization_header: format!("Bearer {token}"),
-        capabilities: credential.capabilities,
+        capabilities: scope.capabilities,
     }
 }
 
@@ -134,15 +158,16 @@ mod tests {
             ]
         );
         assert!(issued.authorization_header.starts_with("Bearer "));
-        let verified = auth.verify_thread_credential(issued.token()).unwrap();
+        let verified = auth.thread_credentials.resolve(issued.token()).unwrap();
         assert_eq!(verified.thread_id, "thread-1");
         assert_eq!(verified.provider_session_id, issued.provider_session_id);
         assert_eq!(verified.capabilities, issued.capabilities);
         // Each provider session gets its own credential.
         let again = issue(&auth, "env-1", &endpoint, &request);
         assert_ne!(again.provider_session_id, issued.provider_session_id);
-        auth.revoke_thread_provider_session(&issued.provider_session_id);
-        assert!(auth.verify_thread_credential(issued.token()).is_none());
-        assert!(auth.verify_thread_credential(again.token()).is_some());
+        auth.thread_credentials
+            .revoke_provider_session(&issued.provider_session_id);
+        assert!(auth.thread_credentials.resolve(issued.token()).is_none());
+        assert!(auth.thread_credentials.resolve(again.token()).is_some());
     }
 }

@@ -9,7 +9,7 @@ use crate::ax::{AxNode, Rect, Snapshot, non_empty};
 use crate::process::{self, command, output, stdout};
 use crate::{
     Button, Check, Device, DeviceBackend, Error, Frame, Input, Level, LiveFrames, Platform,
-    Readiness, Result, Setting, Swipe, Target, live,
+    Readiness, Result, Setting, Settings, Swipe, Target, live, text_size_from_android,
 };
 
 const SHORT: Duration = Duration::from_secs(30);
@@ -670,6 +670,45 @@ impl DeviceBackend for AndroidBackend {
         Ok(())
     }
 
+    async fn read_settings(&self, id: &str) -> Result<Settings> {
+        let serial = self.serial(id).await?;
+        let out = self
+            .shell(
+                &serial,
+                "cmd uimode night; echo '|'; settings get system font_scale",
+            )
+            .await?;
+        Ok(parse_android_settings(&out))
+    }
+
+    /// `setOrientation` in `DeviceActions.ts`: an emulator turns by tilting its accelerometer
+    /// (a user-rotation lock leaves the captured display put), a phone by a rotation lock.
+    async fn orient(&self, id: &str, orientation: &str) -> Result<()> {
+        let serial = self.serial(id).await?;
+        let wm = self.shell(&serial, "wm size").await.unwrap_or_default();
+        let (gravity, rotation) = android_orientation(orientation, landscape_native(&wm))?;
+        if serial.starts_with("emulator-") {
+            self.shell(
+                &serial,
+                "settings put system accelerometer_rotation 1; cmd window user-rotation free",
+            )
+            .await?;
+            self.adb_out(
+                Some(&serial),
+                &["emu", "sensor", "set", "acceleration", gravity],
+                SHORT,
+            )
+            .await?;
+        } else {
+            self.shell(
+                &serial,
+                &format!("cmd window user-rotation lock {rotation}"),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Runs `screenrecord` in the background on the device, so it outlives this process.
     async fn record_start(&self, id: &str, out: &Path) -> Result<()> {
         let serial = self.serial(id).await?;
@@ -886,10 +925,62 @@ impl Drop for RemoteRecording {
 }
 
 /// `font_scale` for a text size name, or a number as given.
+/// `cmd uimode night` and `settings get system font_scale`, split by a `|` line.
+fn parse_android_settings(out: &str) -> Settings {
+    let (night, scale) = out.split_once('|').unwrap_or((out, ""));
+    Settings {
+        appearance: if night.contains("yes") {
+            Some("dark")
+        } else if night.contains("no") {
+            Some("light")
+        } else {
+            None
+        },
+        text_size: scale
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|s| s.is_finite())
+            .map(text_size_from_android),
+    }
+}
+
+/// `wm size` reports the natural size; an `Override size:` line follows and wins.
+fn landscape_native(wm_size: &str) -> bool {
+    wm_size
+        .lines()
+        .rev()
+        .filter_map(|line| line.split_once("size: ")?.1.trim().split_once('x'))
+        .filter_map(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+        .next()
+        .is_some_and(|(w, h)| w > h)
+}
+
+/// The emulator gravity and rotation lock for an orientation (`ANDROID_GRAVITY`,
+/// `ANDROID_ROTATION`); a landscape-native tablet sits a quarter turn further along.
+fn android_orientation(orientation: &str, landscape_native: bool) -> Result<(&'static str, u8)> {
+    const ORDER: [&str; 4] = [
+        "portrait",
+        "landscape_left",
+        "portrait_upside_down",
+        "landscape_right",
+    ];
+    const GRAVITY: [&str; 4] = ["0:9.81:0", "9.81:0:0", "0:-9.81:0", "-9.81:0:0"];
+    let index = ORDER
+        .iter()
+        .position(|o| *o == orientation)
+        .ok_or_else(|| Error::Invalid(format!("unknown orientation {orientation:?}")))?;
+    let index = if landscape_native {
+        (index + 3) % 4
+    } else {
+        index
+    };
+    Ok((GRAVITY[index], index as u8))
+}
+
 fn font_scale(size: &str) -> Result<f64> {
     Ok(match size {
-        "extra-small" | "xs" => 0.85,
-        "small" => 0.9,
+        "extra-small" | "xs" | "small" => 0.85,
         "default" | "medium" | "normal" => 1.0,
         "large" => 1.15,
         "extra-large" | "xl" => 1.3,
@@ -1169,6 +1260,38 @@ mod tests {
         assert_eq!(font_scale("large").unwrap(), 1.15);
         assert_eq!(font_scale("1.3").unwrap(), 1.3);
         assert!(font_scale("huge").is_err());
+        assert_eq!(
+            parse_android_settings("Night mode: yes\n|\n1.15\n"),
+            Settings {
+                appearance: Some("dark"),
+                text_size: Some("large"),
+            }
+        );
+        assert_eq!(
+            parse_android_settings("Night mode: no\n|\nnull\n"),
+            Settings {
+                appearance: Some("light"),
+                text_size: None,
+            }
+        );
+    }
+
+    #[test]
+    fn rotates_like_the_ts_server() {
+        assert_eq!(
+            android_orientation("landscape_left", false).unwrap(),
+            ("9.81:0:0", 1)
+        );
+        assert!(landscape_native(
+            "Physical size: 1080x2400\nOverride size: 2560x1600"
+        ));
+        assert!(!landscape_native("Physical size: 1080x2400"));
+        // A landscape-native tablet's portrait is rotation 3.
+        assert_eq!(
+            android_orientation("portrait", true).unwrap(),
+            ("-9.81:0:0", 3)
+        );
+        assert!(android_orientation("sideways", false).is_err());
     }
 
     #[test]

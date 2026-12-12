@@ -4,8 +4,9 @@
 //!   `orchestration:read` and `orchestration:operate`), as an outside client gets. Like `t3 pair`,
 //!   it writes straight into the home's `statev2.sqlite`.
 //! - With `--thread <id>`: the thread credential a launched agent in that thread gets
-//!   ([`super::sessions`]), with the thread tools (devices) that come with it. It is signed with
-//!   the home's key and stored nowhere, and works for a day.
+//!   ([`super::sessions`]), with the thread tools (devices) that come with it. The running server
+//!   adopts it on first use ([`super::registry`]); like the agents' own, it ends after a day
+//!   idle or when that server restarts.
 
 use crate::auth::{Auth, ClientMetadata, MCP_CLIENT_SUBJECT, SessionMethod};
 use crate::config::{ServeFlags, ServerConfig};
@@ -36,6 +37,10 @@ pub fn run(
     let environment_id = crate::environment::load_or_create_environment_id(&config.state_dir)
         .map_err(|e| format!("read environment-id: {e}"))?;
     let auth = Auth::new(&config, 0, &environment_id, key);
+    let connection = rusqlite::Connection::open(&db).map_err(|e| e.to_string())?;
+    connection
+        .execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| e.to_string())?;
     if let Some(thread) = thread.map(|t| t.trim().to_owned()) {
         if thread.is_empty() {
             return Err("--thread needs a thread id".into());
@@ -49,13 +54,10 @@ pub fn run(
             subagent: false,
         };
         let endpoint = sessions::endpoint(&config, config.port.unwrap_or(0));
-        let issued = sessions::issue(&auth, &environment_id, &endpoint, &request);
-        return Ok(issued.token().to_owned());
+        let staged = sessions::stage(&connection, &environment_id, &endpoint, &request)
+            .map_err(|e| e.to_string())?;
+        return Ok(staged.token().to_owned());
     }
-    let connection = rusqlite::Connection::open(&db).map_err(|e| e.to_string())?;
-    connection
-        .execute_batch("PRAGMA busy_timeout = 5000;")
-        .map_err(|e| e.to_string())?;
     let client = ClientMetadata {
         label: Some(label.unwrap_or_else(|| "t3 mcp-token".into())),
         ..ClientMetadata::default()

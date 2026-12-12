@@ -10,7 +10,7 @@ use crate::ax::{AxNode, Rect, Snapshot, non_empty};
 use crate::process::{self, command, failure, output_any, stdout};
 use crate::{
     Button, Check, Device, DeviceBackend, Error, Frame, Input, Level, LiveFrames, Platform,
-    Readiness, Result, Setting, Swipe, Target, live,
+    Readiness, Result, Setting, Settings, Swipe, Target, live, text_size_from_ios,
 };
 
 const SHORT: Duration = Duration::from_secs(60);
@@ -335,7 +335,7 @@ impl DeviceBackend for X86SimBackend {
             Setting::Appearance { dark } => {
                 vec!["ui", "appearance", if *dark { "dark" } else { "light" }]
             }
-            Setting::TextSize(size) => vec!["ui", "content_size", target_ref(size)?],
+            Setting::TextSize(size) => vec!["ui", "content_size", ios_content_size(size)?],
             Setting::Permission { grant, name, app } => vec![
                 "privacy",
                 if *grant { "grant" } else { "revoke" },
@@ -344,6 +344,26 @@ impl DeviceBackend for X86SimBackend {
             ],
         };
         self.on(id, &args, SHORT).await.map(drop)
+    }
+
+    async fn read_settings(&self, id: &str) -> Result<Settings> {
+        let read = |what: &'static str| async move {
+            self.on(id, &["ui", what], SHORT)
+                .await
+                .map(|out| out.trim().to_lowercase())
+                .ok()
+        };
+        let (appearance, size) = tokio::join!(read("appearance"), read("content_size"));
+        Ok(Settings {
+            appearance: match appearance.as_deref() {
+                Some("light") => Some("light"),
+                Some("dark") => Some("dark"),
+                _ => None,
+            },
+            text_size: size
+                .filter(|s| !s.is_empty())
+                .map(|s| text_size_from_ios(&s)),
+        })
     }
 
     async fn record_start(&self, id: &str, out: &Path) -> Result<()> {
@@ -430,6 +450,18 @@ fn bundle_id(app: &str) -> Result<&str> {
 }
 
 /// An element target (`@e3` or a label); never one that looks like a flag.
+/// The panel's text sizes as Dynamic Type sizes (`IOS_TEXT_SIZES` in `DeviceActions.ts`); other
+/// values pass through to `x86sim ui content_size`.
+fn ios_content_size(size: &str) -> Result<&str> {
+    Ok(match size {
+        "small" => "small",
+        "default" => "large",
+        "large" => "extra-extra-large",
+        "extra-large" => "accessibility-large",
+        other => target_ref(other)?,
+    })
+}
+
 fn target_ref(target: &str) -> Result<&str> {
     if target.is_empty() || target.starts_with('-') {
         return Err(Error::Invalid(format!("invalid target {target:?}")));

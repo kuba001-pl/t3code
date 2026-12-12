@@ -26,16 +26,11 @@ use crate::session::{Selection, Session};
 use crate::theme::{RADIUS, RADIUS_XL, TOPBAR_HEIGHT, Theme};
 use crate::ui::{ButtonKind, button, icon, theme};
 
-/// Seconds the rail's record button captures.
-pub const RECORD_SECONDS: u32 = 3;
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlatformAvailability {
     pub platform: String,
     pub available: bool,
-    #[serde(default)]
-    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -57,9 +52,6 @@ pub struct Device {
     pub version: String,
     pub booted: bool,
     pub physical: bool,
-    /// This server's driver for it; absent from the TS server.
-    #[serde(default)]
-    pub backend: Option<String>,
     #[serde(default)]
     pub thread_id: Option<String>,
 }
@@ -85,7 +77,25 @@ pub struct DeviceState {
     pub sessions: Vec<DeviceSession>,
     #[serde(default)]
     pub booting_devices: Vec<Device>,
+    #[serde(default)]
+    pub host_statuses: HashMap<String, Value>,
 }
+
+/// The rail's open menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RailMenu {
+    Rotate,
+    TextSize,
+    More,
+}
+
+/// The text size menu's choices (`DeviceTextSize`), as the web labels them.
+const TEXT_SIZES: [(&str, &str); 4] = [
+    ("small", "Small"),
+    ("default", "Default"),
+    ("large", "Large"),
+    ("extra-large", "Extra large"),
+];
 
 pub struct DevicePanel {
     session: Entity<Session>,
@@ -106,11 +116,15 @@ pub struct DevicePanel {
     user_opens: HashSet<String>,
     pending: Option<Device>,
     error: Option<SharedString>,
-    notice: Option<SharedString>,
+    /// A screenshot or device-control failure, shown above the screen (`DeviceWorkspace.tsx`).
+    workspace_error: Option<SharedString>,
     stopping: HashSet<String>,
     capturing: bool,
-    recording: bool,
-    menu_open: bool,
+    /// The shown device's `DeviceDetail.settings`, by device id (`useDeviceControls`).
+    detail: Option<(String, Value)>,
+    /// A device action is running; the controls wait for it to settle.
+    acting: bool,
+    menu: Option<RailMenu>,
     pointer_down: bool,
     focus: FocusHandle,
     view_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -212,11 +226,12 @@ impl DevicePanel {
             user_opens: HashSet::new(),
             pending: None,
             error: None,
-            notice: None,
+            workspace_error: None,
             stopping: HashSet::new(),
             capturing: false,
-            recording: false,
-            menu_open: false,
+            detail: None,
+            acting: false,
+            menu: None,
             pointer_down: false,
             focus: cx.focus_handle(),
             view_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -336,7 +351,7 @@ impl DevicePanel {
 
     /// Runs the stream of the device shown now and nothing else: a different device (a thread
     /// switch, another device opened) replaces the stream, so frames and input never reach the
-    /// device that was shown before. A notice about the old device goes with it.
+    /// device that was shown before. Errors and settings of the old device go with it.
     fn sync_stream(&mut self, cx: &mut Context<Self>) {
         let wanted = self
             .visible
@@ -349,9 +364,11 @@ impl DevicePanel {
             return;
         }
         if current.is_some() || wanted.is_some() {
-            self.notice = None;
             self.error = None;
+            self.workspace_error = None;
         }
+        self.detail = None;
+        self.menu = None;
         self.stream = None;
         let Some(id) = wanted else {
             eprintln!("device: stream stopped");
@@ -363,7 +380,66 @@ impl DevicePanel {
         eprintln!("device: stream -> {id}");
         let stream = cx.new(|cx| DeviceStream::new(base, token, id.clone(), cx));
         cx.observe(&stream, |_, _, cx| cx.notify()).detach();
-        self.stream = Some((id, stream));
+        self.stream = Some((id.clone(), stream));
+        self.load_detail(&id, cx);
+    }
+
+    /// Reads the shown device's settings, which the rail's appearance and text size controls show.
+    fn load_detail(&mut self, device_id: &str, cx: &mut Context<Self>) {
+        let Some(client) = self.session.read(cx).client().cloned() else {
+            return;
+        };
+        let input = json!({"deviceId": device_id});
+        let call = bridge::spawn(async move { client.call::<Value>("device.detail", input).await });
+        let id = device_id.to_owned();
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            if let Some(Ok(detail)) = call.await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.stream.as_ref().is_some_and(|(shown, _)| *shown == id) {
+                        this.detail = Some((id, settings_of(&detail)));
+                        cx.notify();
+                    }
+                });
+            }
+        }));
+    }
+
+    /// `useDeviceControls().act`: one `device.action` at a time; its reply is the new detail.
+    pub fn act(&mut self, body: Value, cx: &mut Context<Self>) {
+        self.menu = None;
+        let Some(device) = self.active_device(cx) else {
+            return;
+        };
+        let known = self.detail.as_ref().is_some_and(|(id, _)| *id == device.id);
+        let Some(client) = self.session.read(cx).client().cloned() else {
+            return;
+        };
+        if self.acting || !known {
+            cx.notify();
+            return;
+        }
+        let mut input = body;
+        input["hostId"] = json!(device.host_id);
+        input["deviceId"] = json!(device.id);
+        self.acting = true;
+        self.workspace_error = None;
+        cx.notify();
+        let call = bridge::spawn(async move { client.call::<Value>("device.action", input).await });
+        let id = device.id;
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = call.await;
+            let _ = this.update(cx, |this, cx| {
+                this.acting = false;
+                if this.detail.as_ref().is_some_and(|(shown, _)| *shown == id) {
+                    match result {
+                        Some(Ok(detail)) => this.detail = Some((id, settings_of(&detail))),
+                        Some(Err(error)) => this.workspace_error = Some(error_message(&error)),
+                        None => {}
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
 
     /// The live stream of the device shown now.
@@ -437,7 +513,7 @@ impl DevicePanel {
                             seen.insert((thread.to_owned(), opened.clone()));
                         }
                         this.set_active(opened, cx);
-                        this.menu_open = false;
+                        this.menu = None;
                     }
                     Some(Err(error)) => this.error = Some(error_message(&error)),
                     None => {}
@@ -480,7 +556,7 @@ impl DevicePanel {
 
     /// "Close device panel" leaves the device running; "Power off device" shuts it down.
     pub fn close_device(&mut self, power_off: bool, cx: &mut Context<Self>) {
-        self.menu_open = false;
+        self.menu = None;
         let Some(device) = self.active_device(cx) else {
             self.set_active(None, cx);
             self.sync_stream(cx);
@@ -543,60 +619,36 @@ impl DevicePanel {
         }
     }
 
-    fn save_media(&mut self, record: bool, cx: &mut Context<Self>) {
+    /// `saveScreenshot` in `DeviceWorkspace.tsx`. The web offers the PNG as a download, which
+    /// the desktop app saves through the system's Save dialog; this does the same. A capture
+    /// always finishes, even if another device is shown meanwhile: the user asked for it.
+    pub fn screenshot(&mut self, cx: &mut Context<Self>) {
+        if self.capturing {
+            return;
+        }
         let Some(device) = self.active_device(cx) else {
             return;
         };
         let Some((base, token)) = self.session.read(cx).media().cloned() else {
             return;
         };
-        if record {
-            if self.recording {
-                return;
-            }
-            self.recording = true;
-        } else {
-            if self.capturing {
-                return;
-            }
-            self.capturing = true;
-        }
-        self.error = None;
+        self.capturing = true;
+        self.workspace_error = None;
         cx.notify();
-        let (path, ext) = if record {
-            (
-                format!(
-                    "t3/api/record?device={}&seconds={RECORD_SECONDS}",
-                    query(&device.id)
-                ),
-                "mp4",
-            )
-        } else {
-            (
-                format!(
-                    "serve-{}/api/screenshot?device={}",
-                    if device.platform == "ios" {
-                        "sim"
-                    } else {
-                        "emu"
-                    },
-                    query(&device.id)
-                ),
-                "png",
-            )
-        };
-        let url = base.join(&format!("{}/{path}", device_stream::HUB));
-        let name: String = device
-            .name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' {
-                    c
-                } else {
-                    '-'
-                }
-            })
-            .collect();
+        let url = base.join(&format!(
+            "{}/serve-{}/api/screenshot?device={}",
+            device_stream::HUB,
+            if device.platform == "ios" {
+                "sim"
+            } else {
+                "emu"
+            },
+            query(&device.id)
+        ));
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let name = format!("{}-{millis}.png", download_stem(&device.name));
         let call = bridge::spawn(async move {
             let url = url.map_err(|e| e.to_string())?;
             let response = reqwest::Client::new()
@@ -606,68 +658,55 @@ impl DevicePanel {
                 .await
                 .map_err(|e| e.to_string())?;
             if !response.status().is_success() {
-                let body: Value = response.json().await.unwrap_or_default();
-                return Err(body
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("The device request failed.")
-                    .to_owned());
+                return Err(response.status().to_string());
             }
-            let bytes = response.bytes().await.map_err(|e| e.to_string())?;
-            let dir = std::env::var_os("HOME")
-                .map(|home| std::path::PathBuf::from(home).join("Downloads"))
-                .ok_or("no home folder to save into")?;
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let millis = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis());
-            let path = dir.join(format!("{name}-{millis}.{ext}"));
-            std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-            Ok(path)
+            response
+                .bytes()
+                .await
+                .map(|b| b.to_vec())
+                .map_err(|e| e.to_string())
         });
-        let captured = device.id.clone();
+        let captured = device.id;
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = call.await;
-            let _ = this.update(cx, |this, cx| {
-                if record {
-                    this.recording = false;
-                } else {
-                    this.capturing = false;
-                }
-                // A capture that finishes after another device is shown is not about that one.
-                let shown = this.active_device(cx).map(|d| d.id);
-                if shown.as_deref() != Some(captured.as_str()) {
-                    if let Some(Ok(path)) = &result {
-                        eprintln!("device: saved {} (from {captured})", path.display());
-                    }
-                    cx.notify();
-                    return;
-                }
+            let save = this.update(cx, |this, cx| {
+                this.capturing = false;
+                cx.notify();
                 match result {
-                    Some(Ok(path)) => {
-                        eprintln!("device: saved {}", path.display());
-                        this.notice = Some(format!("Saved {}", path.display()).into());
+                    Some(Ok(png)) => {
+                        let downloads = std::env::var_os("HOME")
+                            .map(|home| std::path::PathBuf::from(home).join("Downloads"))
+                            .unwrap_or_default();
+                        Some((png, cx.prompt_for_new_path(&downloads, Some(&name))))
                     }
                     Some(Err(error)) => {
-                        this.error = Some(if record {
-                            format!("Recording failed: {error}").into()
-                        } else {
-                            "Screenshot capture failed. Try again.".into()
-                        });
+                        eprintln!("device: screenshot of {captured} failed: {error}");
+                        if this.active_device(cx).is_some_and(|d| d.id == captured) {
+                            this.workspace_error =
+                                Some("Screenshot capture failed. Try again.".into());
+                        }
+                        None
                     }
-                    None => {}
+                    None => None,
                 }
-                cx.notify();
             });
+            let Ok(Some((png, chosen))) = save else {
+                return;
+            };
+            let Ok(Ok(Some(path))) = chosen.await else {
+                return;
+            };
+            let written = cx
+                .background_spawn({
+                    let path = path.clone();
+                    async move { std::fs::write(path, png) }
+                })
+                .await;
+            match written {
+                Ok(()) => eprintln!("device: saved {}", path.display()),
+                Err(error) => eprintln!("device: saving {} failed: {error}", path.display()),
+            }
         }));
-    }
-
-    pub fn screenshot(&mut self, cx: &mut Context<Self>) {
-        self.save_media(false, cx);
-    }
-
-    pub fn record(&mut self, cx: &mut Context<Self>) {
-        self.save_media(true, cx);
     }
 
     /// Maps a window position into the shown frame, as normalized 0..1 coordinates.
@@ -766,6 +805,23 @@ fn query(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
 
+/// The download name's stem: `name.replace(/[^a-z0-9-]/gi, "-")`.
+fn download_stem(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn settings_of(detail: &Value) -> Value {
+    detail.get("settings").cloned().unwrap_or_default()
+}
+
 fn group_title(platform: &str, physical: bool) -> &'static str {
     match (platform, physical) {
         ("ios", true) => "iOS Devices",
@@ -773,10 +829,6 @@ fn group_title(platform: &str, physical: bool) -> &'static str {
         (_, true) => "Android Devices",
         _ => "Android Emulators",
     }
-}
-
-fn platform_name(platform: &str) -> &'static str {
-    if platform == "ios" { "iOS" } else { "Android" }
 }
 
 /// `Button size="icon-sm" variant="ghost"`: a 28px square icon button.
@@ -897,26 +949,16 @@ fn loading_view(
 }
 
 impl DevicePanel {
-    fn notice_bar(
-        &self,
-        id: &'static str,
-        text: SharedString,
-        destructive: bool,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let color = if destructive {
-            theme.error_foreground
-        } else {
-            theme.muted_foreground
-        };
+    /// `DeviceNotice` in `DevicePanel.tsx`.
+    fn notice_bar(&self, text: SharedString, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let color = theme.error_foreground;
         div()
             .flex()
             .items_start()
             .gap_2()
             .border_b_1()
             .border_color(theme.border)
-            .when(destructive, |d| d.bg(theme.destructive.opacity(0.05)))
+            .bg(theme.destructive.opacity(0.05))
             .px(px(12.))
             .py(px(8.))
             .text_xs()
@@ -924,14 +966,10 @@ impl DevicePanel {
             .child(div().mt(px(2.)).child(icon("circle-alert", px(14.), color)))
             .child(div().flex_1().min_w_0().child(text))
             .child(
-                icon_button(id, "x", color, false, theme)
+                icon_button("dismiss-error", "x", color, false, theme)
                     .size(px(24.))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if destructive {
-                            this.error = None;
-                        } else {
-                            this.notice = None;
-                        }
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.error = None;
                         cx.notify();
                     })),
             )
@@ -964,6 +1002,8 @@ impl DevicePanel {
             }
         }
         let pending = self.pending.as_ref().map(|d| d.id.clone());
+        // `deviceHubReadiness`: this server has only the local host.
+        let host_ready = state.host_status == "ready";
         let mut column = div()
             .flex()
             .flex_col()
@@ -991,7 +1031,7 @@ impl DevicePanel {
                     },
                 ));
         }
-        for (platform, devices) in &groups {
+        for (platform, devices) in groups.iter().filter(|_| host_ready) {
             let physical = devices.iter().any(|d| d.physical);
             let mut list = div()
                 .flex()
@@ -1003,17 +1043,13 @@ impl DevicePanel {
             for (index, device) in devices.iter().enumerate() {
                 let stopping = self.stopping.contains(&device.id);
                 let is_pending = pending.as_deref() == Some(device.id.as_str());
-                let mut meta = vec![host_label(&device.host_id)];
-                if !device.version.is_empty() {
-                    meta.push(device.version.clone());
-                }
-                if device.physical {
-                    meta.push("Physical".into());
-                }
-                if let Some(backend) = &device.backend {
-                    meta.push(backend.clone());
-                }
-                meta.push(if device.booted { "Running" } else { "Stopped" }.into());
+                let meta = format!(
+                    "{} · {} {}· {}",
+                    host_label(&device.host_id),
+                    device.version,
+                    if device.physical { "· Physical " } else { "" },
+                    if device.booted { "Running" } else { "Stopped" }
+                );
                 let open_id = device.id.clone();
                 let stop_id = device.id.clone();
                 let row = div()
@@ -1054,7 +1090,7 @@ impl DevicePanel {
                                     .truncate()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child(meta.join(" · ")),
+                                    .child(meta),
                             ),
                     )
                     .when(device.booted && !device.physical, |row| {
@@ -1130,36 +1166,25 @@ impl DevicePanel {
                     .child(list),
             );
         }
-        // `DeviceHostAvailability.tsx`, with each reason spelled out (the web shows it on hover).
-        for host in &state.hosts {
-            let mut row = div().flex().flex_wrap().gap_x(px(16.)).gap_y_1().text_xs();
-            let mut reasons = div().flex().flex_col().gap_1().text_xs();
-            for platform in &host.platforms {
-                let name = platform_name(&platform.platform);
-                row = row.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(icon(
-                            if platform.available { "check" } else { "x" },
-                            px(12.),
-                            theme.muted_foreground,
-                        ))
-                        .child(format!(
-                            "{name} {}",
-                            if platform.available {
-                                "available"
-                            } else {
-                                "unavailable"
-                            }
-                        )),
-                );
-                if let Some(reason) = &platform.reason {
-                    reasons = reasons.child(format!("{name}: {reason}"));
-                }
-            }
-            column = column.child(div().flex().flex_col().gap_2().child(row).child(reasons));
+        let android_uncertain = state.host_statuses.values().any(|status| {
+            status
+                .get("incompletePlatforms")
+                .and_then(Value::as_array)
+                .is_some_and(|p| p.iter().any(|p| p == "android"))
+        });
+        let android_unavailable = state
+            .hosts
+            .iter()
+            .flat_map(|h| &h.platforms)
+            .any(|p| p.platform == "android" && !p.available);
+        if host_ready
+            && !android_uncertain
+            && !android_unavailable
+            && !state.devices.iter().any(|d| d.platform == "android")
+        {
+            column = column.child(div().max_w(px(384.)).text_xs().child(
+                "No Android virtual devices found. Create one in Android Studio's Device Manager, then refresh.",
+            ));
         }
         let stoppable: Vec<String> = state
             .devices
@@ -1207,10 +1232,29 @@ impl DevicePanel {
             .into_any_element()
     }
 
+    /// `DeviceControlsRail.tsx` for this server's local host: Home, Android's Back, Recents and
+    /// Rotate menu, appearance, text size, Save screenshot and the More menu. Not here: the
+    /// Device tools panel, Float device over chat, the 3D/flat views and iOS rotation (x86sim
+    /// cannot rotate).
     fn rail(&self, device: &Device, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let stream = self.stream().map(|s| s.read(cx));
         let input = stream.is_some_and(|s| s.input_connected);
         let streaming = stream.is_some_and(|s| s.status == Status::Streaming);
+        let settings = self
+            .detail
+            .as_ref()
+            .filter(|(id, _)| *id == device.id)
+            .map(|(_, settings)| settings.clone());
+        let controls_disabled = self.acting || settings.is_none();
+        let setting = |key: &str| {
+            settings
+                .as_ref()
+                .and_then(|s| s.get(key))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        let appearance = setting("appearance");
+        let text_size = setting("textSize");
         let color = theme.foreground;
         let rail_button = |id: &'static str, name: &str, enabled: bool| {
             icon_button(id, name, color, !enabled, theme)
@@ -1222,6 +1266,59 @@ impl DevicePanel {
                 .w(px(20.))
                 .flex_none()
                 .bg(theme.border.opacity(0.7))
+        };
+        let item = |id: SharedString, glyph: Option<&str>, label: &str, destructive: bool| {
+            let color = if destructive {
+                theme.error_foreground
+            } else {
+                theme.foreground
+            };
+            let hover = theme.accent;
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap_2()
+                .h(px(32.))
+                .px(px(8.))
+                .rounded(RADIUS)
+                .text_sm()
+                .text_color(color)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .children(glyph.map(|glyph| icon(glyph, px(16.), color)))
+                .child(div().flex_1().child(label.to_owned()))
+        };
+        // `MenuPopup side="left"`: beside its trigger, painted over the screen.
+        let popup = |align_end: bool| {
+            div()
+                .absolute()
+                .right(px(36.))
+                .when(align_end, Styled::bottom_0)
+                .when(!align_end, Styled::top_0)
+                .flex()
+                .flex_col()
+                .p_1()
+                .rounded(RADIUS)
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.popover)
+                .shadow_md()
+        };
+        let open = self.menu;
+        let menu_trigger = |id: &'static str, glyph: &str, menu: RailMenu, enabled: bool| {
+            rail_button(id, glyph, enabled)
+                .when(open == Some(menu), |b| b.bg(theme.accent))
+                .when(enabled, |b| {
+                    b.on_click(cx.listener(move |this, _, _, cx| {
+                        this.menu = if this.menu == Some(menu) {
+                            None
+                        } else {
+                            Some(menu)
+                        };
+                        cx.notify();
+                    }))
+                })
         };
         let mut pill = div()
             .flex()
@@ -1238,6 +1335,30 @@ impl DevicePanel {
                     .on_click(cx.listener(|this, _, _, cx| this.press("home", cx))),
             );
         if device.platform == "android" {
+            let rotate = (open == Some(RailMenu::Rotate)).then(|| {
+                popup(false)
+                    .min_w(px(128.))
+                    .child(
+                        item("rotate-portrait".into(), None, "Portrait", false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.act(
+                                    json!({"type": "setOrientation", "value": "portrait"}),
+                                    cx,
+                                );
+                            }),
+                        ),
+                    )
+                    .child(
+                        item("rotate-landscape".into(), None, "Landscape", false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.act(
+                                    json!({"type": "setOrientation", "value": "landscape_left"}),
+                                    cx,
+                                );
+                            }),
+                        ),
+                    )
+            });
             pill = pill
                 .child(
                     rail_button("rail-back", "chevron-left", input)
@@ -1246,89 +1367,90 @@ impl DevicePanel {
                 .child(
                     rail_button("rail-recents", "square", input)
                         .on_click(cx.listener(|this, _, _, cx| this.press("app_switcher", cx))),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .child(menu_trigger(
+                            "rail-rotate",
+                            "rotate-ccw",
+                            RailMenu::Rotate,
+                            !controls_disabled,
+                        ))
+                        .children(rotate),
                 );
         }
-        pill = pill
-            .child(divider())
-            .child(
-                rail_button(
-                    "rail-screenshot",
-                    if self.capturing {
-                        "circle-dashed"
-                    } else {
-                        "camera"
-                    },
-                    streaming && !self.capturing,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.screenshot(cx))),
-            )
-            .child(
-                rail_button(
-                    "rail-record",
-                    if self.recording {
-                        "circle-dot"
-                    } else {
-                        "video"
-                    },
-                    streaming && !self.recording,
-                )
-                .when(self.recording, |b| b.bg(theme.accent))
-                .on_click(cx.listener(|this, _, _, cx| this.record(cx))),
-            )
-            .child(
-                rail_button("rail-more", "ellipsis", true)
-                    .when(self.menu_open, |b| b.bg(theme.accent))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.menu_open = !this.menu_open;
-                        cx.notify();
-                    })),
-            );
-        let menu = self.menu_open.then(|| {
-            let item = |id: &'static str, glyph: &str, label: &str, destructive: bool| {
-                let color = if destructive {
-                    theme.error_foreground
-                } else {
-                    theme.foreground
-                };
-                let hover = theme.accent;
-                div()
-                    .id(id)
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .h(px(32.))
-                    .px(px(8.))
-                    .rounded(RADIUS)
-                    .text_sm()
-                    .text_color(color)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .child(icon(glyph, px(16.), color))
-                    .child(label.to_owned())
-            };
-            div()
-                .absolute()
-                .right(px(64.))
-                .bottom(px(12.))
-                .flex()
-                .flex_col()
-                .p_1()
+        let next_dark = appearance.as_deref() != Some("dark");
+        let sizes = (open == Some(RailMenu::TextSize)).then(|| {
+            let mut menu = popup(false).min_w(px(160.));
+            for (value, label) in TEXT_SIZES {
+                let checked = text_size.as_deref() == Some(value);
+                menu = menu.child(
+                    item(format!("text-size-{value}").into(), None, label, false)
+                        .justify_between()
+                        .when(checked, |row| {
+                            row.child(icon("check", px(14.), theme.foreground))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.act(json!({"type": "setTextSize", "value": value}), cx);
+                        })),
+                );
+            }
+            menu
+        });
+        let more = (open == Some(RailMenu::More)).then(|| {
+            popup(true)
                 .min_w(px(200.))
-                .rounded(RADIUS)
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.popover)
-                .shadow_md()
                 .child(
-                    item("menu-close", "x", "Close device panel", false)
+                    item("menu-close".into(), Some("x"), "Close device panel", false)
                         .on_click(cx.listener(|this, _, _, cx| this.close_device(false, cx))),
                 )
                 .child(div().my_1().h(px(1.)).bg(theme.border))
                 .child(
-                    item("menu-power", "power", "Power off device", true)
+                    item("menu-power".into(), Some("power"), "Power off device", true)
                         .on_click(cx.listener(|this, _, _, cx| this.close_device(true, cx))),
                 )
         });
+        pill = pill
+            .child(divider())
+            .child(
+                rail_button(
+                    "rail-appearance",
+                    if appearance.as_deref() == Some("dark") {
+                        "sun"
+                    } else {
+                        "moon"
+                    },
+                    !controls_disabled && appearance.is_some(),
+                )
+                .when(!controls_disabled && appearance.is_some(), |b| {
+                    b.on_click(cx.listener(move |this, _, _, cx| {
+                        let value = if next_dark { "dark" } else { "light" };
+                        this.act(json!({"type": "setAppearance", "value": value}), cx);
+                    }))
+                }),
+            )
+            .child(
+                div()
+                    .relative()
+                    .child(menu_trigger(
+                        "rail-text-size",
+                        "type",
+                        RailMenu::TextSize,
+                        !controls_disabled && text_size.is_some(),
+                    ))
+                    .children(sizes),
+            )
+            .child(
+                rail_button("rail-screenshot", "camera", streaming && !self.capturing)
+                    .on_click(cx.listener(|this, _, _, cx| this.screenshot(cx))),
+            )
+            .child(
+                div()
+                    .relative()
+                    .child(menu_trigger("rail-more", "ellipsis", RailMenu::More, true))
+                    .children(more),
+            );
         div()
             .absolute()
             .top_0()
@@ -1341,7 +1463,6 @@ impl DevicePanel {
             .justify_center()
             .pr(px(8.))
             .child(pill)
-            .children(menu)
             .into_any_element()
     }
 
@@ -1406,7 +1527,7 @@ impl DevicePanel {
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus, cx);
-                    this.menu_open = false;
+                    this.menu = None;
                     if let Some((x, y)) = this.normalized(event.position, cx) {
                         this.pointer_down = true;
                         this.touch(Phase::Begin, x, y, cx);
@@ -1500,13 +1621,28 @@ impl DevicePanel {
                 )
             });
         div()
-            .relative()
             .flex()
+            .flex_col()
             .size_full()
             .min_h_0()
             .bg(theme.background)
-            .child(host_area)
-            .child(self.rail(device, theme, cx))
+            .children(self.workspace_error.clone().map(|error| {
+                div()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .text_xs()
+                    .text_color(theme.error_foreground)
+                    .child(error)
+            }))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(host_area)
+                    .child(self.rail(device, theme, cx)),
+            )
             .into_any_element()
     }
 
@@ -1642,10 +1778,7 @@ impl Render for DevicePanel {
             );
         }
         if let Some(error) = self.error.clone() {
-            root = root.child(self.notice_bar("dismiss-error", error, true, &theme, cx));
-        }
-        if let Some(notice) = self.notice.clone() {
-            root = root.child(self.notice_bar("dismiss-notice", notice, false, &theme, cx));
+            root = root.child(self.notice_bar(error, &theme, cx));
         }
         let body = if thread.is_none() {
             loading_view(
@@ -1728,11 +1861,8 @@ mod tests {
             "hubBasePath": "/api/device-hub", "revision": 3,
         }))
         .unwrap();
-        assert_eq!(state.devices[0].backend.as_deref(), Some("android"));
-        assert_eq!(
-            state.hosts[0].platforms[0].reason.as_deref(),
-            Some("no input")
-        );
+        assert_eq!(state.devices[0].name, "t3-pixel");
+        assert!(state.hosts[0].platforms[0].available);
         assert_eq!(state.sessions[0].device_id, "emulator-5554");
     }
 

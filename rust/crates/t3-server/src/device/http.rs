@@ -8,7 +8,6 @@
 //! - `GET vendor/serve-sim/helper/ws?device=`: input. Client tags 0x03 touch, 0x04 button,
 //!   0x06 HID key; the server sends 0x82 screen config, then 0x83 input admitted.
 //! - `GET|POST vendor/serve-{sim,emu}/api/screenshot?device=`: a PNG.
-//! - `POST vendor/t3/api/record?device=&seconds=`: an MP4 (this server only).
 //!
 //! Auth is the session cookie or bearer, or a `wsTicket` minted for `media`.
 
@@ -36,7 +35,6 @@ use crate::auth::{CredentialFailure, MCP_CLIENT_SUBJECT, Session};
 const READ: &str = "orchestration:read";
 const OPERATE: &str = "orchestration:operate";
 const KEEPALIVE: Duration = Duration::from_secs(5);
-const RECORD_MAX_SECONDS: u32 = 60;
 /// How often an input socket looks for a live view to follow rotations by, while none runs.
 const RELOOK: Duration = Duration::from_secs(2);
 
@@ -61,10 +59,6 @@ pub fn routes() -> Router<SharedState> {
         .route(
             &format!("{base}/vendor/{{vendor}}/api/screenshot"),
             get(screenshot).post(screenshot),
-        )
-        .route(
-            &format!("{base}/vendor/t3/api/record"),
-            axum::routing::post(record),
         )
 }
 
@@ -219,35 +213,6 @@ async fn screenshot(
                 (header::CACHE_CONTROL, "no-store"),
             ],
             frame.png,
-        )
-            .into_response(),
-        Err(error) => device_error(&error),
-    }
-}
-
-async fn record(
-    State(state): State<SharedState>,
-    Query(query): Query<HashMap<String, String>>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(response) = authenticate(&state, &headers, &query, OPERATE).await {
-        return response;
-    }
-    let Some(device) = query.get("device") else {
-        return (StatusCode::BAD_REQUEST, "device is required").into_response();
-    };
-    let seconds = query
-        .get("seconds")
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(3)
-        .clamp(1, RECORD_MAX_SECONDS);
-    match state.devices.record(device, seconds).await {
-        Ok(mp4) => (
-            [
-                (header::CONTENT_TYPE, "video/mp4"),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            mp4,
         )
             .into_response(),
         Err(error) => device_error(&error),

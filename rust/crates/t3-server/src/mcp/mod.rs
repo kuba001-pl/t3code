@@ -14,14 +14,15 @@ use base64::Engine as _;
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
+pub mod registry;
 pub mod sessions;
 pub mod token;
 
 use crate::SharedState;
 use crate::auth::{
-    CredentialFailure, MCP_CLIENT_SUBJECT, Session, SessionMethod, ThreadCredential,
-    header as read_header,
+    CredentialFailure, MCP_CLIENT_SUBJECT, Session, SessionMethod, header as read_header,
 };
+use registry::ThreadCredential;
 
 pub const MCP_PATH: &str = "/mcp";
 const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -154,8 +155,19 @@ async fn authenticate(state: &SharedState, headers: &HeaderMap) -> Result<Caller
     let Some(token) = token else {
         return Err(unauthorized(false));
     };
-    if let Some(credential) = state.auth.verify_thread_credential(&token) {
+    if let Some(credential) = state.auth.thread_credentials.resolve(&token) {
         return Ok(Caller::thread(credential));
+    }
+    if registry::looks_like_token(&token) {
+        let inner = state.clone();
+        let staged = token.clone();
+        if let Ok(Some(credential)) = state
+            .write(move |connection| inner.auth.thread_credentials.adopt(connection, &staged))
+            .await
+        {
+            return Ok(Caller::thread(credential));
+        }
+        return Err(unauthorized(true));
     }
     if state.auth.is_peer_link_token(&token) {
         return Err(unauthorized(true));
@@ -174,6 +186,22 @@ async fn authenticate(state: &SharedState, headers: &HeaderMap) -> Result<Caller
         }
         _ => Err(unauthorized(true)),
     }
+}
+
+/// A tool as `tools/list` advertises it, keys in the TS server's order (`McpHttpServer.ts`).
+pub(crate) fn listing(tool: &ToolDef) -> Value {
+    json!({
+        "name": tool.name,
+        "description": tool.description,
+        "inputSchema": tool.input_schema,
+        "annotations": {
+            "title": tool.title,
+            "readOnlyHint": tool.read_only,
+            "destructiveHint": tool.destructive,
+            "idempotentHint": tool.idempotent,
+            "openWorldHint": tool.open_world,
+        },
+    })
 }
 
 /// The tools `caller` sees.
@@ -236,22 +264,7 @@ async fn handle(State(state): State<SharedState>, headers: HeaderMap, body: Stri
         }
         "ping" => rpc_result(&id, json!({})),
         "tools/list" => {
-            let tools: Vec<Value> = tools_for(&caller)
-                .map(|tool| {
-                    json!({
-                        "name": tool.name,
-                        "description": tool.description,
-                        "inputSchema": tool.input_schema,
-                        "annotations": {
-                            "title": tool.title,
-                            "readOnlyHint": tool.read_only,
-                            "destructiveHint": tool.destructive,
-                            "idempotentHint": tool.idempotent,
-                            "openWorldHint": tool.open_world,
-                        },
-                    })
-                })
-                .collect();
+            let tools: Vec<Value> = tools_for(&caller).map(|tool| listing(&tool)).collect();
             rpc_result(&id, json!({"tools": tools}))
         }
         "tools/call" => {
@@ -342,7 +355,6 @@ mod tests {
             capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
             subagent: false,
             issued_at_ms: 0,
-            expires_at_ms: i64::MAX,
         })
     }
 

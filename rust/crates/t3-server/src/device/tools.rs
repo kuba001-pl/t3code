@@ -449,15 +449,12 @@ mod tests {
             quick_start(&ios, "/my state/agent-device"),
             include_str!("../../tests/fixtures/quickstart-ios.txt")
         );
-        let ts: serde_json::Map<String, Value> = serde_json::from_str(include_str!(
-            "../../tests/fixtures/device-tool-descriptions.json"
-        ))
-        .unwrap();
-        let ours = tools();
-        assert_eq!(ts.len(), ours.len());
-        for tool in ours {
-            assert_eq!(ts[tool.name], tool.description, "{}", tool.name);
-        }
+        // `tools/list` byte for byte: names, descriptions, input schemas and annotations.
+        let ours: Vec<Value> = tools().iter().map(crate::mcp::listing).collect();
+        assert_eq!(
+            serde_json::to_string_pretty(&ours).unwrap() + "\n",
+            include_str!("../../tests/fixtures/device-tools-list.json")
+        );
     }
 
     #[test]

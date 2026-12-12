@@ -246,6 +246,41 @@ pub enum Input {
     },
 }
 
+/// What a device reports of the settings the Device panel shows (`DeviceSettings` in
+/// `packages/contracts/src/device.ts`); `None` where it cannot be read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    /// `light` or `dark`.
+    pub appearance: Option<&'static str>,
+    /// `small`, `default`, `large` or `extra-large`.
+    pub text_size: Option<&'static str>,
+}
+
+/// `textSizeFromAndroid` in `apps/server/src/device/DeviceActions.ts`.
+pub fn text_size_from_android(scale: f64) -> &'static str {
+    if scale <= 0.9 {
+        "small"
+    } else if scale >= 1.25 {
+        "extra-large"
+    } else if scale >= 1.1 {
+        "large"
+    } else {
+        "default"
+    }
+}
+
+/// `textSizeFromIos` in `apps/server/src/device/DeviceActions.ts`.
+pub fn text_size_from_ios(category: &str) -> &'static str {
+    match category {
+        "small" | "extra-small" | "medium" => "small",
+        "large" => "default",
+        "extra-extra-large" => "large",
+        c if c.starts_with("accessibility") => "extra-large",
+        c if c.contains("extra") => "large",
+        _ => "default",
+    }
+}
+
 /// A device setting agents change (agent-device's `settings`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Setting {
@@ -323,6 +358,17 @@ pub trait DeviceBackend: Send + Sync + 'static {
     async fn settings(&self, id: &str, setting: &Setting) -> Result<()> {
         let _ = (id, setting);
         Err(unsupported(self.name(), "settings"))
+    }
+    /// The settings the Device panel shows; what cannot be read stays `None`.
+    async fn read_settings(&self, id: &str) -> Result<Settings> {
+        let _ = id;
+        Ok(Settings::default())
+    }
+    /// Turns the device to `portrait`, `landscape_left`, `portrait_upside_down` or
+    /// `landscape_right` (the panel's rotate menu).
+    async fn orient(&self, id: &str, orientation: &str) -> Result<()> {
+        let _ = (id, orientation);
+        Err(unsupported(self.name(), "rotation"))
     }
     /// Starts recording the screen into an MP4 at `out`; [`Self::record_stop`] finishes it.
     /// The recording outlives this process: its state is kept on disk.

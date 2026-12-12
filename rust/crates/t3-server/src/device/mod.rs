@@ -44,7 +44,8 @@ pub struct DeviceSummary {
     pub version: String,
     pub booted: bool,
     pub physical: bool,
-    /// Which driver owns it. Not in the TS contract; its decoders ignore extra keys.
+    /// Which driver owns it; kept off the wire, which is the TS `DeviceSummary`.
+    #[serde(skip)]
     pub backend: &'static str,
 }
 
@@ -471,22 +472,6 @@ impl DeviceService {
                 operation: "screenshot",
                 error,
             })
-    }
-
-    /// Records `secs` seconds of the screen to an MP4 and returns its bytes.
-    pub async fn record(&self, device_id: &str, secs: u32) -> Result<Vec<u8>, DeviceError> {
-        let (device, backend) = self.locate(device_id).await?;
-        let failed = |error| DeviceError::Operation {
-            operation: "record",
-            error,
-        };
-        let dir = tempfile::tempdir().map_err(|e| failed(e.into()))?;
-        let out = dir.path().join("recording.mp4");
-        backend
-            .record(&device.id, &out, secs)
-            .await
-            .map_err(failed)?;
-        tokio::fs::read(&out).await.map_err(|e| failed(e.into()))
     }
 
     pub fn sessions(&self) -> Vec<DeviceSession> {
