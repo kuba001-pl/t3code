@@ -6,7 +6,7 @@
 //! shown; closing the panel drops both, so a closed panel costs nothing.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui_kit::prelude::FluentBuilder as _;
@@ -94,9 +94,16 @@ pub struct DevicePanel {
     pub surface: bool,
     state: Option<DeviceState>,
     load_error: Option<SharedString>,
-    /// The device shown, by id; it shows while this thread has a session for it.
-    active: Option<String>,
-    stream: Option<Entity<DeviceStream>>,
+    /// Each thread's shown device, by id (the web's per-thread device surface); it shows while
+    /// that thread has a session for it.
+    active: HashMap<String, String>,
+    /// The live screen and the device it belongs to. Input goes wherever this points, so it is
+    /// rebuilt whenever the shown device changes.
+    stream: Option<(String, Entity<DeviceStream>)>,
+    /// Sessions in the last state, so one the agent opens shows in its thread's panel.
+    seen_sessions: Option<HashSet<(String, String)>>,
+    /// Devices this panel is opening; their new sessions are the user's, not an agent's.
+    user_opens: HashSet<String>,
     pending: Option<Device>,
     error: Option<SharedString>,
     notice: Option<SharedString>,
@@ -187,15 +194,22 @@ fn error_message(error: &CallError) -> SharedString {
 
 impl DevicePanel {
     pub fn new(session: Entity<Session>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&session, |_, _, cx| cx.notify()).detach();
+        // A thread switch changes the shown device: the stream (and input) follow it.
+        cx.observe(&session, |this, _, cx| {
+            this.sync_stream(cx);
+            cx.notify();
+        })
+        .detach();
         Self {
             session,
             visible: false,
             surface: false,
             state: None,
             load_error: None,
-            active: None,
+            active: HashMap::new(),
             stream: None,
+            seen_sessions: None,
+            user_opens: HashSet::new(),
             pending: None,
             error: None,
             notice: None,
@@ -267,6 +281,7 @@ impl DevicePanel {
                     for event in batch {
                         match event {
                             Ok(StreamEvent::Item(state)) => {
+                                this.show_agent_opened(&state, cx);
                                 this.state = Some(state);
                                 this.load_error = None;
                             }
@@ -284,39 +299,76 @@ impl DevicePanel {
         }));
     }
 
-    /// The open device for this thread, if its session still exists.
-    fn active_device(&self, cx: &App) -> Option<Device> {
-        let thread = self.thread_id(cx)?;
-        let id = self.active.as_ref()?;
-        let state = self.state.as_ref()?;
-        state
+    /// `applyDeviceSnapshot`: a session that appears without this panel opening it (an agent's
+    /// `device_open`) becomes its thread's shown device. The first state is the baseline.
+    fn show_agent_opened(&mut self, state: &DeviceState, cx: &mut Context<Self>) {
+        let now: HashSet<(String, String)> = state
             .sessions
             .iter()
-            .any(|s| s.thread_id == thread && &s.device_id == id)
-            .then(|| state.devices.iter().find(|d| &d.id == id).cloned())?
+            .filter(|s| state.devices.iter().any(|d| d.id == s.device_id))
+            .map(|s| (s.thread_id.clone(), s.device_id.clone()))
+            .collect();
+        let previous = self.seen_sessions.replace(now.clone());
+        let Some(previous) = previous else { return };
+        let current = self.thread_id(cx);
+        for (thread, device) in agent_opened(&previous, &now, &self.user_opens) {
+            if current.as_ref() == Some(&thread) {
+                self.surface = true;
+            }
+            self.active.insert(thread, device);
+        }
     }
 
-    /// Starts the shown device's stream, or stops it when nothing is shown.
+    /// The open device for this thread, if its session still exists.
+    fn active_device(&self, cx: &App) -> Option<Device> {
+        shown_device(self.state.as_ref()?, &self.active, &self.thread_id(cx)?)
+    }
+
+    fn set_active(&mut self, device: Option<String>, cx: &App) {
+        let Some(thread) = self.thread_id(cx) else {
+            return;
+        };
+        match device {
+            Some(device) => self.active.insert(thread, device),
+            None => self.active.remove(&thread),
+        };
+    }
+
+    /// Runs the stream of the device shown now and nothing else: a different device (a thread
+    /// switch, another device opened) replaces the stream, so frames and input never reach the
+    /// device that was shown before. A notice about the old device goes with it.
     fn sync_stream(&mut self, cx: &mut Context<Self>) {
-        let device = self
+        let wanted = self
             .visible
             .then(|| self.active_device(cx))
             .flatten()
-            .filter(|d| d.booted);
-        let current = self.stream.as_ref().map(|_| self.active.clone());
-        match (device, current) {
-            (Some(_), Some(_)) => {}
-            (Some(device), None) => {
-                let Some((base, token)) = self.session.read(cx).media().cloned() else {
-                    return;
-                };
-                let id = device.id.clone();
-                self.stream = Some(cx.new(|cx| DeviceStream::new(base, token, id, cx)));
-                let stream = self.stream.clone().expect("just set");
-                cx.observe(&stream, |_, _, cx| cx.notify()).detach();
-            }
-            (None, _) => self.stream = None,
+            .filter(|d| d.booted)
+            .map(|d| d.id);
+        let current = self.stream.as_ref().map(|(id, _)| id.clone());
+        if wanted == current {
+            return;
         }
+        if current.is_some() || wanted.is_some() {
+            self.notice = None;
+            self.error = None;
+        }
+        self.stream = None;
+        let Some(id) = wanted else {
+            eprintln!("device: stream stopped");
+            return;
+        };
+        let Some((base, token)) = self.session.read(cx).media().cloned() else {
+            return;
+        };
+        eprintln!("device: stream -> {id}");
+        let stream = cx.new(|cx| DeviceStream::new(base, token, id.clone(), cx));
+        cx.observe(&stream, |_, _, cx| cx.notify()).detach();
+        self.stream = Some((id, stream));
+    }
+
+    /// The live stream of the device shown now.
+    fn stream(&self) -> Option<&Entity<DeviceStream>> {
+        self.stream.as_ref().map(|(_, stream)| stream)
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -356,6 +408,7 @@ impl DevicePanel {
             return;
         };
         self.pending = Some(device.clone());
+        self.user_opens.insert(device.id.clone());
         self.error = None;
         cx.notify();
         let input = json!({
@@ -369,12 +422,21 @@ impl DevicePanel {
             let result = call.await;
             let _ = this.update(cx, |this, cx| {
                 this.pending = None;
+                this.user_opens.remove(&device.id);
                 match result {
                     Some(Ok(session)) => {
-                        this.active = session
+                        let opened = session
                             .get("deviceId")
                             .and_then(Value::as_str)
                             .map(str::to_owned);
+                        // A booted AVD's session is under its new id; that is the user's too.
+                        if let Some(opened) = &opened
+                            && let Some(seen) = this.seen_sessions.as_mut()
+                            && let Some(thread) = session.get("threadId").and_then(Value::as_str)
+                        {
+                            seen.insert((thread.to_owned(), opened.clone()));
+                        }
+                        this.set_active(opened, cx);
                         this.menu_open = false;
                     }
                     Some(Err(error)) => this.error = Some(error_message(&error)),
@@ -420,13 +482,13 @@ impl DevicePanel {
     pub fn close_device(&mut self, power_off: bool, cx: &mut Context<Self>) {
         self.menu_open = false;
         let Some(device) = self.active_device(cx) else {
-            self.active = None;
+            self.set_active(None, cx);
             self.sync_stream(cx);
             cx.notify();
             return;
         };
-        self.active = None;
-        self.stream = None;
+        self.set_active(None, cx);
+        self.sync_stream(cx);
         cx.notify();
         if !power_off {
             return;
@@ -449,21 +511,21 @@ impl DevicePanel {
     }
 
     pub fn press(&mut self, button: &str, cx: &mut Context<Self>) {
-        if let Some(stream) = &self.stream {
+        if let Some(stream) = self.stream() {
             stream.read(cx).button(button);
         }
     }
 
     /// A touch at normalized 0..1 coordinates of the screen.
     pub fn touch(&mut self, phase: Phase, x: f32, y: f32, cx: &mut Context<Self>) {
-        if let Some(stream) = &self.stream {
+        if let Some(stream) = self.stream() {
             stream.read(cx).touch(phase, x, y);
         }
     }
 
     /// Types `text` as HID key presses, the way keys typed on the view are sent.
     pub fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        let Some(stream) = &self.stream else { return };
+        let Some(stream) = self.stream() else { return };
         let stream = stream.read(cx);
         for c in text.chars() {
             let Some((usage, shift)) = device_stream::hid_usage_for_char(c) else {
@@ -475,7 +537,8 @@ impl DevicePanel {
 
     /// A named key (`enter`, `backspace`, `escape`, `tab`, `space`).
     pub fn press_key(&mut self, key: &str, cx: &mut Context<Self>) {
-        if let (Some(stream), Some(usage)) = (&self.stream, device_stream::hid_usage_for_key(key)) {
+        if let (Some(stream), Some(usage)) = (self.stream(), device_stream::hid_usage_for_key(key))
+        {
             send_key(stream.read(cx), usage, false);
         }
     }
@@ -562,6 +625,7 @@ impl DevicePanel {
             std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
             Ok(path)
         });
+        let captured = device.id.clone();
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = call.await;
             let _ = this.update(cx, |this, cx| {
@@ -569,6 +633,15 @@ impl DevicePanel {
                     this.recording = false;
                 } else {
                     this.capturing = false;
+                }
+                // A capture that finishes after another device is shown is not about that one.
+                let shown = this.active_device(cx).map(|d| d.id);
+                if shown.as_deref() != Some(captured.as_str()) {
+                    if let Some(Ok(path)) = &result {
+                        eprintln!("device: saved {} (from {captured})", path.display());
+                    }
+                    cx.notify();
+                    return;
                 }
                 match result {
                     Some(Ok(path)) => {
@@ -599,7 +672,7 @@ impl DevicePanel {
 
     /// Maps a window position into the shown frame, as normalized 0..1 coordinates.
     fn normalized(&self, position: gpui_kit::Point<Pixels>, cx: &App) -> Option<(f32, f32)> {
-        let image = self.stream.as_ref()?.read(cx).image.as_ref()?;
+        let image = self.stream()?.read(cx).image.as_ref()?;
         let size = image.size(0);
         let fitted = fit(
             self.view_bounds.get(),
@@ -616,7 +689,7 @@ impl DevicePanel {
         if keystroke.modifiers.control || keystroke.modifiers.platform || keystroke.modifiers.alt {
             return;
         }
-        let Some(stream) = &self.stream else { return };
+        let Some(stream) = self.stream() else { return };
         let stream = stream.read(cx);
         if let Some(usage) = device_stream::hid_usage_for_key(&keystroke.key) {
             send_key(stream, usage, false);
@@ -630,6 +703,35 @@ impl DevicePanel {
             send_key(stream, usage, shift);
         }
     }
+}
+
+/// The device `thread` shows: its chosen device, while the thread still has a session for it.
+fn shown_device(
+    state: &DeviceState,
+    active: &HashMap<String, String>,
+    thread: &str,
+) -> Option<Device> {
+    let id = active.get(thread)?;
+    state
+        .sessions
+        .iter()
+        .any(|s| s.thread_id == thread && &s.device_id == id)
+        .then(|| state.devices.iter().find(|d| &d.id == id).cloned())?
+}
+
+/// Sessions in `now` but not `previous` that this panel did not open: an agent's.
+fn agent_opened(
+    previous: &HashSet<(String, String)>,
+    now: &HashSet<(String, String)>,
+    user_opens: &HashSet<String>,
+) -> Vec<(String, String)> {
+    let mut opened: Vec<_> = now
+        .difference(previous)
+        .filter(|(_, device)| !user_opens.contains(device))
+        .cloned()
+        .collect();
+    opened.sort();
+    opened
 }
 
 /// The largest rectangle with the image's aspect ratio, centered in `bounds`.
@@ -1106,7 +1208,7 @@ impl DevicePanel {
     }
 
     fn rail(&self, device: &Device, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let stream = self.stream.as_ref().map(|s| s.read(cx));
+        let stream = self.stream().map(|s| s.read(cx));
         let input = stream.is_some_and(|s| s.input_connected);
         let streaming = stream.is_some_and(|s| s.status == Status::Streaming);
         let color = theme.foreground;
@@ -1254,7 +1356,7 @@ impl DevicePanel {
         } else {
             format!("{host} · {}", device.version)
         };
-        let Some(stream) = self.stream.as_ref().map(|s| s.read(cx)) else {
+        let Some(stream) = self.stream().map(|s| s.read(cx)) else {
             return loading_view(
                 &device.name,
                 &description,
@@ -1496,7 +1598,7 @@ impl Render for DevicePanel {
                             .size(px(16.))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.surface = false;
-                                this.active = None;
+                                this.set_active(None, cx);
                                 this.sync(cx);
                             })),
                         ),
@@ -1632,6 +1734,58 @@ mod tests {
             Some("no input")
         );
         assert_eq!(state.sessions[0].device_id, "emulator-5554");
+    }
+
+    fn two_threads() -> DeviceState {
+        serde_json::from_value(json!({
+            "hostStatus": "ready",
+            "devices": [
+                {"hostId": "local", "id": "emulator-5554", "platform": "android",
+                    "name": "t3-pixel", "version": "Android 17", "booted": true, "physical": false},
+                {"hostId": "local", "id": "iphone-18-pro", "platform": "ios",
+                    "name": "iphone-18-pro", "version": "iOS 27.2", "booted": true, "physical": false},
+            ],
+            "sessions": [
+                {"threadId": "a", "deviceId": "emulator-5554"},
+                {"threadId": "b", "deviceId": "iphone-18-pro"},
+            ],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn each_thread_shows_its_own_device() {
+        let state = two_threads();
+        let active: HashMap<String, String> = [
+            ("a".to_owned(), "emulator-5554".to_owned()),
+            ("b".to_owned(), "iphone-18-pro".to_owned()),
+        ]
+        .into();
+        let shown = |thread| shown_device(&state, &active, thread).map(|d| d.id);
+        assert_eq!(shown("a").as_deref(), Some("emulator-5554"));
+        // After a thread switch the panel names, streams and sends input to the other device.
+        assert_eq!(shown("b").as_deref(), Some("iphone-18-pro"));
+        assert_eq!(shown("c"), None);
+        // A device the thread has no session for is not shown, even if it was chosen.
+        let stale: HashMap<String, String> = [("b".to_owned(), "emulator-5554".to_owned())].into();
+        assert!(shown_device(&state, &stale, "b").is_none());
+    }
+
+    #[test]
+    fn sessions_the_panel_did_not_open_are_the_agents() {
+        let pair = |t: &str, d: &str| (t.to_owned(), d.to_owned());
+        let previous: HashSet<_> = [pair("a", "emulator-5554")].into();
+        let now: HashSet<_> = [
+            pair("a", "emulator-5554"),
+            pair("b", "iphone-18-pro"),
+            pair("a", "emulator-5556"),
+        ]
+        .into();
+        let user: HashSet<String> = ["emulator-5556".to_owned()].into();
+        assert_eq!(
+            agent_opened(&previous, &now, &user),
+            [pair("b", "iphone-18-pro")]
+        );
     }
 
     #[test]
