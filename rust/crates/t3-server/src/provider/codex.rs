@@ -645,7 +645,7 @@ async fn run_turn(
     native_thread_id: String,
 ) {
     let engine = providers.engine().clone();
-    let writer = Writer::new(engine.clone());
+    let writer = Writer::new(engine.clone(), started.streaming);
     // The turn started: the startup phase ends.
     let mut opening = session.set_phase(None);
     opening.push(turn.started_event());

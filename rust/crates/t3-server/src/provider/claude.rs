@@ -617,7 +617,7 @@ async fn run_turn(
     generation: u64,
 ) {
     let engine = providers.engine().clone();
-    let writer = Writer::new(engine.clone());
+    let writer = Writer::new(engine.clone(), started.streaming);
     let client = session.client.clone();
     let mut inbound = session.inbound.lock().await;
     let mut flush_at: Option<tokio::time::Instant> = None;

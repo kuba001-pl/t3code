@@ -15,6 +15,7 @@ pub mod codex;
 pub mod codex_adapter;
 pub mod status;
 pub mod stream_json;
+pub mod streaming;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -149,6 +150,9 @@ pub(crate) struct RunStartContext {
     pub runtime_mode: String,
     pub interaction_mode: String,
     pub provider_turn_ordinal: i64,
+    pub project_id: String,
+    /// The project's `responseStreamingMode`.
+    pub streaming: streaming::Mode,
 }
 
 impl RunStartContext {
@@ -246,6 +250,10 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
         cwd,
         text,
         provider_turn_ordinal,
+        project_id: str_field(&thread, "projectId")
+            .unwrap_or_default()
+            .to_owned(),
+        streaming: streaming::Mode::Paragraph,
     })
 }
 
@@ -262,6 +270,7 @@ pub(crate) struct Started {
     pub attempt: Value,
     pub root: Value,
     pub provider_thread: Value,
+    pub streaming: streaming::Mode,
 }
 
 impl Started {
@@ -341,6 +350,7 @@ pub(crate) fn begin_run(
         attempt: attempt.clone(),
         root: root.clone(),
         provider_thread: provider_thread.clone(),
+        streaming: start.streaming,
     };
     let events = vec![
         Event::new(
@@ -450,10 +460,14 @@ impl Providers {
     /// running, and start the turn. Returns once the prompt is sent; the turn continues alone.
     pub async fn start_turn(self: &Arc<Self>, run_id: &str) -> Result<(), ProviderError> {
         let run_id_owned = run_id.to_owned();
-        let start = self
+        let mut start = self
             .engine
             .read(move |connection| Ok(load_run_start(connection, &run_id_owned)))
             .await??;
+        start.streaming = streaming::Mode::from_settings(
+            &read_settings(&self.engine.config.settings_path()),
+            &start.project_id,
+        );
         let driver = str_field(&start.provider_thread, "driver")
             .unwrap_or("acpRegistry")
             .to_owned();
@@ -885,33 +899,101 @@ fn coalesce(events: Vec<Event>) -> Vec<Event> {
         .collect()
 }
 
-/// A turn's commit queue: events go out in order, coalescing what queued while the previous
-/// write ran.
+type Batch = (Vec<Event>, Vec<Effect>);
+type Gate = Arc<Mutex<(streaming::Filter, mpsc::UnboundedSender<Batch>)>>;
+
+/// A turn's commit queue: events pass the run's assistant streaming filter and go out in
+/// order, coalescing what queued while the previous write ran.
 pub(crate) struct Writer {
-    tx: mpsc::UnboundedSender<(Vec<Event>, Vec<Effect>)>,
+    /// The filter and the sender share a lock so filtered events and idle flushes stay ordered.
+    gate: Gate,
+    epoch: tokio::time::Instant,
+    wake: Arc<tokio::sync::Notify>,
+    flusher: tokio::task::JoinHandle<()>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Writer {
-    pub fn new(engine: Arc<Engine>) -> Self {
+    pub fn new(engine: Arc<Engine>, mode: streaming::Mode) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
+        let gate = Arc::new(Mutex::new((streaming::Filter::new(mode), tx)));
+        let epoch = tokio::time::Instant::now();
+        let wake = Arc::new(tokio::sync::Notify::new());
         Self {
-            tx,
+            flusher: tokio::spawn(idle_flushes(gate.clone(), epoch, wake.clone())),
+            gate,
+            epoch,
+            wake,
             task: tokio::spawn(write_loop(engine, rx)),
         }
     }
 
     pub fn emit(&self, events: Vec<Event>) {
         if !events.is_empty() {
-            let _ = self.tx.send((events, Vec::new()));
+            send(&self.gate, self.epoch, &self.wake, events, Vec::new());
         }
     }
 
-    /// Queues the last batch and waits until everything is committed.
+    /// Queues the last batch and waits until everything is committed. Settling the run closes
+    /// its messages, so held snapshots are not flushed after it.
     pub async fn finish(self, events: Vec<Event>, effects: Vec<Effect>) {
-        let _ = self.tx.send((events, effects));
-        drop(self.tx);
-        let _ = self.task.await;
+        let Self {
+            gate,
+            epoch,
+            wake,
+            flusher,
+            task,
+        } = self;
+        flusher.abort();
+        let _ = flusher.await;
+        send(&gate, epoch, &wake, events, effects);
+        drop(gate);
+        let _ = task.await;
+    }
+}
+
+fn send(
+    gate: &Gate,
+    epoch: tokio::time::Instant,
+    wake: &tokio::sync::Notify,
+    events: Vec<Event>,
+    effects: Vec<Effect>,
+) {
+    let now = epoch.elapsed().as_secs_f64() * 1000.0;
+    let mut gate = lock(gate);
+    let due = gate.0.next_idle_flush_at();
+    let events: Vec<Event> = events
+        .into_iter()
+        .filter_map(|event| gate.0.filter(event, now))
+        .collect();
+    if !events.is_empty() || !effects.is_empty() {
+        let _ = gate.1.send((events, effects));
+    }
+    if gate.0.next_idle_flush_at() != due {
+        wake.notify_one();
+    }
+}
+
+/// Writes held snapshots whose message idled (`takeIdleFlushes`).
+async fn idle_flushes(gate: Gate, epoch: tokio::time::Instant, wake: Arc<tokio::sync::Notify>) {
+    loop {
+        let due = lock(&gate).0.next_idle_flush_at();
+        let Some(due) = due else {
+            wake.notified().await;
+            continue;
+        };
+        let at = epoch + Duration::from_secs_f64(due.max(0.0) / 1000.0);
+        tokio::select! {
+            () = tokio::time::sleep_until(at) => {
+                let now = epoch.elapsed().as_secs_f64() * 1000.0;
+                let mut gate = lock(&gate);
+                let events = gate.0.take_idle_flushes(now);
+                if !events.is_empty() {
+                    let _ = gate.1.send((events, Vec::new()));
+                }
+            }
+            () = wake.notified() => {}
+        }
     }
 }
 
@@ -993,7 +1075,7 @@ async fn run_turn(
     text: String,
 ) {
     let engine = providers.engine.clone();
-    let writer = Writer::new(engine.clone());
+    let writer = Writer::new(engine.clone(), start.started.streaming);
     let emit = |events: Vec<Event>| writer.emit(events);
     let mut turn = AcpTurn::new(start.ctx.clone());
     let client = session.client.clone();
