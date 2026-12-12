@@ -13,6 +13,22 @@ publish = false
 # Pinned exactly: gpui-kit pins its own GPUI snapshot (gpui-pre) and re-exports it.
 # See README.md for why this over crates.io `gpui`.
 gpui-kit = "=0.13.0"
+t3-protocol = { path = "crates/t3-protocol" }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+reqwest = { version = "0.13", default-features = false, features = [
+  "json",
+  "form",
+  "rustls",
+  "charset",
+  "http2",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

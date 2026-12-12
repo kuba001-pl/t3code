@@ -6,12 +6,12 @@ so the standalone crates under `native/` stay independent.
 
 ## Layout
 
-| Crate                | Kind      | Purpose                                              |
-| -------------------- | --------- | ---------------------------------------------------- |
-| `crates/t3-protocol` | lib       | Wire types shared by server and clients              |
-| `crates/t3-client`   | lib       | Client connection and domain state                   |
-| `crates/t3-server`   | lib + bin | The server; binary `t3`                              |
-| `crates/t3-desktop`  | bin       | GPUI desktop client; colors live in `src/theme.rs`   |
+| Crate                | Kind      | Purpose                                            |
+| -------------------- | --------- | -------------------------------------------------- |
+| `crates/t3-protocol` | lib       | Wire types: Effect RPC framing and core schemas    |
+| `crates/t3-client`   | lib       | WebSocket RPC client for any T3 server             |
+| `crates/t3-server`   | lib + bin | The server; binary `t3`                            |
+| `crates/t3-desktop`  | bin       | GPUI desktop client; colors live in `src/theme.rs` |
 
 ## Run
 
@@ -19,6 +19,9 @@ so the standalone crates under `native/` stay independent.
 cd rust
 cargo run -p t3-desktop          # native window (Wayland or X11)
 cargo run -p t3-server --bin t3  # prints the server version
+# pair with a running T3 server, list threads, follow or start one
+cargo run -p t3-client --example t3-probe -- --url http://127.0.0.1:3773 \
+  --pair '<pairing link>' --token-file /tmp/t3-token
 ```
 
 Linux needs the usual GPUI system libraries: xkbcommon, wayland, xcb, vulkan,

@@ -1,0 +1,582 @@
+//! Probes a T3 Code server: pair, print config, list projects and threads, follow one thread,
+//! and optionally send a turn.
+//!
+//! ```sh
+//! cargo run -p t3-client --example t3-probe -- --url http://127.0.0.1:3773 \
+//!     --pair 'http://127.0.0.1:5733/pair#token=XXXX' --token-file /tmp/t3-token
+//! cargo run -p t3-client --example t3-probe -- --url … --token-file /tmp/t3-token \
+//!     --launch <projectId> --model devReplay/showcase --send "go" --approve accept
+//! ```
+//!
+//! Flags: `--url`, `--pair <link|credential>`, `--token-file <path>` (written after pairing,
+//! read otherwise), `--create-project <dir>`, `--thread <id>`, `--launch <projectId>`,
+//! `--model <instance>/<model>`, `--runtime-mode <mode>`, `--send <text>`,
+//! `--approve <decision>`, `--answer <text>`, `--interrupt` (stop the run once it is running),
+//! `--errors` (provoke typed failures and defects), `--idle <secs>` (sit idle with streams open),
+//! `--ping-idle <secs>`, `--capture <file.ndjson>`, `--timeout <secs>`.
+
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use t3_client::t3_protocol::commands::{
+    Command, InitialMessage, MessageDispatch, RuntimeRequestRespond, ThreadLaunch,
+    WorkspaceStrategy,
+};
+use t3_client::t3_protocol::common::{
+    ApprovalDecision, CreationSource, InteractionMode, ModelSelection, RunStatus, RuntimeMode,
+    new_id,
+};
+use t3_client::t3_protocol::config::ServerConfigEvent;
+use t3_client::t3_protocol::http::parse_pairing_url;
+use t3_client::t3_protocol::serde_util::Extra;
+use t3_client::t3_protocol::shell::ShellStreamItem;
+use t3_client::t3_protocol::thread::{
+    DomainEventBody, RuntimeRequestStatus, ThreadStreamItem, TurnItemBody, UserInputQuestion,
+};
+use t3_client::{Client, ConnectOptions, Direction, StreamEvent, http};
+use url::Url;
+
+type Error = Box<dyn std::error::Error>;
+
+#[derive(Default)]
+struct Args {
+    url: String,
+    pair: Option<String>,
+    token_file: Option<String>,
+    create_project: Option<String>,
+    thread: Option<String>,
+    launch: Option<String>,
+    model: Option<String>,
+    runtime_mode: Option<String>,
+    send: Option<String>,
+    approve: Option<String>,
+    answer: Option<String>,
+    capture: Option<String>,
+    interrupt: bool,
+    errors: bool,
+    idle: u64,
+    ping_idle: Option<u64>,
+    timeout: u64,
+}
+
+fn parse_args() -> Result<Args, Error> {
+    let mut args = Args {
+        timeout: 90,
+        ..Args::default()
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(flag) = it.next() {
+        let mut value = || it.next().ok_or_else(|| format!("{flag} needs a value"));
+        match flag.as_str() {
+            "--url" => args.url = value()?,
+            "--pair" => args.pair = Some(value()?),
+            "--token-file" => args.token_file = Some(value()?),
+            "--create-project" => args.create_project = Some(value()?),
+            "--thread" => args.thread = Some(value()?),
+            "--launch" => args.launch = Some(value()?),
+            "--model" => args.model = Some(value()?),
+            "--runtime-mode" => args.runtime_mode = Some(value()?),
+            "--send" => args.send = Some(value()?),
+            "--approve" => args.approve = Some(value()?),
+            "--answer" => args.answer = Some(value()?),
+            "--capture" => args.capture = Some(value()?),
+            "--interrupt" => args.interrupt = true,
+            "--errors" => args.errors = true,
+            "--idle" => args.idle = value()?.parse()?,
+            "--ping-idle" => args.ping_idle = Some(value()?.parse()?),
+            "--timeout" => args.timeout = value()?.parse()?,
+            other => return Err(format!("unknown flag {other}").into()),
+        }
+    }
+    if args.url.is_empty() {
+        return Err("--url is required".into());
+    }
+    Ok(args)
+}
+
+fn json_enum<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, Error> {
+    Ok(serde_json::from_value(Value::String(text.to_owned()))?)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Error> {
+    let args = parse_args()?;
+    let base = Url::parse(&args.url)?;
+
+    let descriptor = http::fetch_descriptor(&base).await?;
+    println!(
+        "server: {} ({}), version {}, protocol {}, {}/{}",
+        descriptor.label,
+        descriptor.environment_id,
+        descriptor.server_version,
+        descriptor.protocol_version(),
+        descriptor.platform.os,
+        descriptor.platform.arch,
+    );
+
+    let token = match (&args.pair, &args.token_file) {
+        (Some(pair), token_file) => {
+            let credential = parse_pairing_url(pair).map_or_else(|| pair.clone(), |(_, c)| c);
+            let issued = http::pair(&base, &credential, Some("t3-probe")).await?;
+            println!(
+                "paired: {} token, expires in {}s, scope: {}",
+                issued.token_type, issued.expires_in, issued.scope
+            );
+            if let Some(path) = token_file {
+                std::fs::write(path, &issued.access_token)?;
+            }
+            issued.access_token
+        }
+        (None, Some(path)) => std::fs::read_to_string(path)?.trim().to_owned(),
+        (None, None) => return Err("pass --pair or --token-file".into()),
+    };
+    let session = http::auth_session(&base, &token).await?;
+    println!(
+        "session: authenticated={}, method={:?}, permissions={}",
+        session.authenticated,
+        session.session_method,
+        session.permissions.as_deref().unwrap_or_default().join(" ")
+    );
+
+    let mut options = ConnectOptions::new(base, Some(token));
+    if let Some(secs) = args.ping_idle {
+        options.ping_idle = Duration::from_secs(secs);
+    }
+    if let Some(path) = &args.capture {
+        let file = Arc::new(Mutex::new(std::fs::File::create(path)?));
+        options.frame_tap = Some(Arc::new(move |direction, frame| {
+            let dir = match direction {
+                Direction::Sent => "sent",
+                Direction::Received => "received",
+            };
+            let line = json!({"dir": dir, "frame": frame}).to_string();
+            if let Ok(mut file) = file.lock() {
+                let _ = writeln!(file, "{line}");
+            }
+        }));
+    }
+    let client = Client::connect(options).await?;
+    let probe = client.probe().await?;
+    println!("probe: serverTime={:?}", probe.server_time);
+    if args.errors {
+        probe_errors(&client).await;
+    }
+
+    let mut config_stream = client.subscribe_server_config()?;
+    let config = loop {
+        match config_stream.next().await {
+            Some(Ok(StreamEvent::Item(event))) => match event.event {
+                ServerConfigEvent::Snapshot { config }
+                | ServerConfigEvent::CompactSnapshot { config } => {
+                    break config;
+                }
+                _ => {}
+            },
+            Some(Ok(StreamEvent::Resubscribed)) => {}
+            Some(Err(error)) => return Err(error.into()),
+            None => return Err("config stream ended before a snapshot".into()),
+        }
+    };
+    println!(
+        "config: environment {} matches descriptor: {}; cwd {}; threadSnapshotPagination={}",
+        config.environment.environment_id,
+        config.environment.environment_id == descriptor.environment_id,
+        config.cwd,
+        config.flag("threadSnapshotPagination"),
+    );
+    for provider in &config.providers {
+        let models: Vec<&str> = provider.models.iter().map(|m| m.slug.as_str()).collect();
+        println!(
+            "  provider {} ({}): {:?}, enabled={}, installed={}, auth={}, {} models: {}",
+            provider.instance_id,
+            provider.driver,
+            provider.status,
+            provider.enabled,
+            provider.installed,
+            provider.auth.status,
+            models.len(),
+            models
+                .iter()
+                .take(6)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
+
+    if let Some(root) = &args.create_project {
+        let project: Value = client
+            .call(
+                "projects.mutate",
+                json!({"type":"project.create","commandId":new_id(),"projectId":new_id(),
+                    "title":"t3-probe","workspaceRoot":root,"createWorkspaceRootIfMissing":true}),
+            )
+            .await?;
+        println!("created project {} at {root}", project["id"]);
+    }
+
+    let mut shell = client.subscribe_shell()?;
+    let mut projects = HashMap::new();
+    let mut threads = Vec::new();
+    loop {
+        match shell.next().await {
+            Some(Ok(StreamEvent::Item(ShellStreamItem::Snapshot {
+                snapshot,
+                resolved_repository_identity_roots: None,
+                ..
+            }))) => {
+                println!(
+                    "shell snapshot: sequence {}, schemaVersion {}, {} projects, {} threads",
+                    snapshot.snapshot_sequence,
+                    snapshot.schema_version,
+                    snapshot.projects.len(),
+                    snapshot.threads.len()
+                );
+                projects = snapshot
+                    .projects
+                    .into_iter()
+                    .map(|p| (p.id.clone(), p))
+                    .collect();
+                threads = snapshot.threads;
+            }
+            Some(Ok(StreamEvent::Item(ShellStreamItem::Synchronized { .. }))) => break,
+            Some(Ok(StreamEvent::Item(other))) => {
+                println!("shell item before synchronized: {other:?}");
+            }
+            Some(Ok(StreamEvent::Resubscribed)) => {}
+            Some(Err(error)) => return Err(error.into()),
+            None => return Err("shell stream ended before synchronized".into()),
+        }
+    }
+    println!("shell synchronized");
+    for project in projects.values() {
+        println!(
+            "  project {} \"{}\" at {}",
+            project.id, project.title, project.workspace_root
+        );
+    }
+    threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    for thread in threads.iter().take(15) {
+        println!(
+            "  thread {} \"{}\" [{:?}] project={} listed={} items={}",
+            thread.id,
+            thread.title,
+            thread.status,
+            thread.project_id,
+            thread.is_listed(),
+            thread.item_count
+        );
+    }
+
+    if args.idle > 0 {
+        println!("idling {}s with config and shell open", args.idle);
+        let until = tokio::time::Instant::now() + Duration::from_secs(args.idle);
+        while let Ok(item) = tokio::time::timeout_at(until, shell.next()).await {
+            println!("  shell while idle: {item:?}");
+        }
+        println!(
+            "still connected: probe {:?}",
+            client.probe().await.map(|p| p.server_time)
+        );
+    }
+
+    let model = args.model.as_deref().unwrap_or("devReplay/showcase");
+    let (instance, model_slug) = model
+        .split_once('/')
+        .ok_or("--model is <instance>/<model>")?;
+    let runtime_mode: RuntimeMode =
+        json_enum(args.runtime_mode.as_deref().unwrap_or("approval-required"))?;
+
+    let thread_id = if let Some(project_id) = &args.launch {
+        let text = args.send.clone().unwrap_or_else(|| "go".into());
+        let launch = ThreadLaunch {
+            command_id: new_id(),
+            creation_source: Some(CreationSource::Web),
+            thread_id: Some(new_id()),
+            project_id: project_id.clone(),
+            title: format!("Replay: {model_slug}"),
+            generate_title: None,
+            model_selection: ModelSelection::new(instance, model_slug),
+            runtime_mode,
+            interaction_mode: InteractionMode::Default,
+            workspace_strategy: WorkspaceStrategy::Root { branch: None },
+            initial_message: Some(InitialMessage {
+                message_id: Some(new_id()),
+                text,
+                attachments: vec![],
+                extra: Extra::new(),
+            }),
+            extra: Extra::new(),
+        };
+        let launched = client.launch_thread(&launch).await?;
+        println!(
+            "launched thread {} (resumed={}, sequence={:?}, runs={})",
+            launched.thread_id,
+            launched.resumed,
+            launched.sequence,
+            launched.projection.runs.len()
+        );
+        Some(launched.thread_id)
+    } else {
+        args.thread.clone()
+    };
+    let Some(thread_id) = thread_id else {
+        return Ok(());
+    };
+
+    let mut thread = client.subscribe_thread(&thread_id)?;
+    let mut sent = args.launch.is_some();
+    let mut answered = HashSet::new();
+    let mut pending_questions = HashSet::new();
+    let mut questions_by_request: HashMap<String, Vec<UserInputQuestion>> = HashMap::new();
+    let mut interrupted = false;
+    let mut saw_activity = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(args.timeout);
+    loop {
+        let next = tokio::time::timeout_at(deadline, thread.next()).await;
+        let Ok(next) = next else {
+            println!("timeout after {}s", args.timeout);
+            break;
+        };
+        let item = match next {
+            Some(Ok(StreamEvent::Item(item))) => item,
+            Some(Ok(StreamEvent::Resubscribed)) => {
+                println!("thread resubscribed");
+                continue;
+            }
+            Some(Err(error)) => return Err(error.into()),
+            None => break,
+        };
+        match item {
+            ThreadStreamItem::Snapshot(snapshot) => {
+                let p = &snapshot.projection;
+                println!(
+                    "thread snapshot: sequence {}, \"{}\", {} runs, {} messages, {} turn items, {} visible, {} runtime requests",
+                    snapshot.snapshot_sequence,
+                    p.thread.title,
+                    p.runs.len(),
+                    p.messages.len(),
+                    p.turn_items.len(),
+                    p.visible_turn_items.len(),
+                    p.runtime_requests.len()
+                );
+                for row in &p.visible_turn_items {
+                    println!("  [{}] {}", row.position, describe_item(&row.item.body));
+                }
+            }
+            ThreadStreamItem::Synchronized => {
+                println!("thread synchronized");
+                if !sent && let Some(text) = &args.send {
+                    let dispatch = Command::MessageDispatch(MessageDispatch::new(&thread_id, text));
+                    let result = client.dispatch(&dispatch).await?;
+                    println!("dispatched message.dispatch: sequence {}", result.sequence);
+                    sent = true;
+                } else if !sent {
+                    break;
+                }
+            }
+            ThreadStreamItem::Event { sequence, event } => {
+                let summary = match &event.body {
+                    DomainEventBody::MessageUpdated(m) => format!(
+                        "{:?} message {} streaming={} text={}",
+                        m.role,
+                        m.id,
+                        m.streaming,
+                        preview(&m.text)
+                    ),
+                    DomainEventBody::TurnItemUpdated(item) => {
+                        format!("{:?} {}", item.base.status, describe_item(&item.body))
+                    }
+                    DomainEventBody::RunCreated(run) | DomainEventBody::RunUpdated(run) => {
+                        format!("run {} ordinal {} {:?}", run.id, run.ordinal, run.status)
+                    }
+                    DomainEventBody::RuntimeRequestUpdated(r) => format!(
+                        "request {} kind={} {:?} decision={:?}",
+                        r.id, r.kind, r.status, r.decision
+                    ),
+                    DomainEventBody::Other { .. } => String::new(),
+                };
+                println!("  #{sequence} {} {summary}", event.event_type());
+                let mut respond = None;
+                match &event.body {
+                    DomainEventBody::RuntimeRequestUpdated(request)
+                        if request.status == RuntimeRequestStatus::Pending =>
+                    {
+                        if !request.is_question() {
+                            if let Some(decision) = &args.approve
+                                && answered.insert(request.id.clone())
+                            {
+                                let decision: ApprovalDecision = json_enum(decision)?;
+                                respond = Some(RuntimeRequestRespond::approval(
+                                    &thread_id,
+                                    &request.id,
+                                    decision,
+                                ));
+                            }
+                        } else if let Some(questions) = questions_by_request.get(&request.id) {
+                            respond = answer_questions(
+                                &thread_id,
+                                &request.id,
+                                questions,
+                                &args,
+                                &mut answered,
+                            );
+                        } else {
+                            pending_questions.insert(request.id.clone());
+                        }
+                    }
+                    // Questions come from the item, which may arrive after its request.
+                    DomainEventBody::TurnItemUpdated(item) => {
+                        if let TurnItemBody::UserInputRequest {
+                            request_id,
+                            questions,
+                            ..
+                        } = &item.body
+                        {
+                            if pending_questions.remove(request_id) {
+                                respond = answer_questions(
+                                    &thread_id,
+                                    request_id,
+                                    questions,
+                                    &args,
+                                    &mut answered,
+                                );
+                            }
+                            questions_by_request.insert(request_id.clone(), questions.clone());
+                        }
+                    }
+                    DomainEventBody::RunUpdated(run)
+                        if args.interrupt && !interrupted && run.status == RunStatus::Running =>
+                    {
+                        interrupted = true;
+                        let interrupt = Command::RunInterrupt {
+                            command_id: new_id(),
+                            thread_id: thread_id.clone(),
+                            run_id: run.id.clone(),
+                            reason: None,
+                            hold_queue: Some(true),
+                        };
+                        let result = client.dispatch(&interrupt).await?;
+                        println!(
+                            "  dispatched run.interrupt {}: sequence {}",
+                            run.id, result.sequence
+                        );
+                    }
+                    _ => {}
+                }
+                if let Some(respond) = respond {
+                    let request_id = respond.request_id.clone();
+                    let result = client
+                        .dispatch(&Command::RuntimeRequestRespond(respond))
+                        .await?;
+                    println!("  answered {request_id}: sequence {}", result.sequence);
+                }
+                if let DomainEventBody::RunUpdated(run) = &event.body {
+                    saw_activity |= run.status.is_active();
+                    if saw_activity && !run.status.is_active() {
+                        println!("run finished: {:?}", run.status);
+                        break;
+                    }
+                }
+            }
+            ThreadStreamItem::TextDelta(delta) => println!("  text-delta {:?}", delta.target),
+        }
+    }
+    drop(thread);
+    drop(shell);
+    drop(config_stream);
+    // Let the interrupts reach the server before the socket closes.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    Ok(())
+}
+
+/// Provokes each failure shape: unknown method, undecodable payload, typed domain error.
+async fn probe_errors(client: &Client) {
+    let unknown = client.call::<Value>("server.nope", json!({})).await;
+    println!("unknown method: {unknown:?}");
+    let undecodable = client
+        .call::<Value>(
+            "orchestration.dispatchCommand",
+            json!({"type":"thread.levitate","commandId":new_id()}),
+        )
+        .await;
+    println!("undecodable payload: {undecodable:?}");
+    let missing = client
+        .dispatch(&Command::ThreadArchive {
+            command_id: new_id(),
+            thread_id: "thread-that-does-not-exist".into(),
+        })
+        .await;
+    println!("archive missing thread: {missing:?}");
+    let missing_thread = client.subscribe_thread("thread-that-does-not-exist");
+    if let Ok(mut stream) = missing_thread {
+        println!("subscribe missing thread: {:?}", stream.next().await);
+    }
+}
+
+/// Answers every question with `--answer`, or else its first option (`value ?? label`).
+fn answer_questions(
+    thread_id: &str,
+    request_id: &str,
+    questions: &[UserInputQuestion],
+    args: &Args,
+    answered: &mut HashSet<String>,
+) -> Option<RuntimeRequestRespond> {
+    if !answered.insert(request_id.to_owned()) {
+        return None;
+    }
+    let answers = questions
+        .iter()
+        .map(|question| {
+            let answer = args.answer.clone().or_else(|| {
+                question
+                    .options
+                    .first()
+                    .map(|option| option.value.clone().unwrap_or_else(|| option.label.clone()))
+            });
+            (question.id.clone(), json!(answer.unwrap_or_default()))
+        })
+        .collect();
+    Some(RuntimeRequestRespond::answers(
+        thread_id, request_id, answers,
+    ))
+}
+
+fn describe_item(body: &TurnItemBody) -> String {
+    match body {
+        TurnItemBody::UserMessage { text, .. } => format!("user_message {}", preview(text)),
+        TurnItemBody::AssistantMessage {
+            text, streaming, ..
+        } => {
+            format!("assistant_message streaming={streaming} {}", preview(text))
+        }
+        TurnItemBody::Reasoning { text, .. } => format!("reasoning {}", preview(text)),
+        TurnItemBody::ApprovalRequest {
+            request_id,
+            request_kind,
+            ..
+        } => format!("approval_request {request_kind} {request_id}"),
+        TurnItemBody::UserInputRequest { questions, .. } => {
+            format!("user_input_request {} questions", questions.len())
+        }
+        TurnItemBody::CommandExecution { input, .. } => {
+            format!("command_execution {}", preview(input))
+        }
+        other => other.type_name().to_owned(),
+    }
+}
+
+fn preview(text: &str) -> String {
+    let flat: String = text
+        .chars()
+        .take(60)
+        .map(|c| if c == '\n' { ' ' } else { c })
+        .collect();
+    format!(
+        "{flat:?}{}",
+        if text.chars().count() > 60 { "…" } else { "" }
+    )
+}
