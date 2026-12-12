@@ -250,29 +250,38 @@ async fn oauth_token(
         None => return schema_error("Expected a form-urlencoded token exchange request"),
     };
     let field = |name: &str| form.get(name).map(String::as_str);
+    // `AuthTokenExchangeRequest`: trimmed, non-blank strings, and a known device type. A row
+    // Node can't decode would break its session listing, so nothing else is stored.
+    let text = |name: &str| field(name).map(str::trim);
+    let blank = ["subject_token", "scope", "client_label", "client_os"]
+        .iter()
+        .any(|name| text(name) == Some(""));
     if field("grant_type") != Some(t3_protocol::http::TOKEN_EXCHANGE_GRANT_TYPE)
         || field("requested_token_type") != Some(t3_protocol::http::ACCESS_TOKEN_TYPE)
-        || field("subject_token").is_none()
+        || text("subject_token").is_none()
+        || blank
+        || field("client_device_type").is_some_and(|kind| {
+            !matches!(kind, "desktop" | "mobile" | "tablet" | "bot" | "unknown")
+        })
     {
         return schema_error("Invalid token exchange request");
     }
-    let requested_scopes = match field("scope") {
+    // `parseOAuthScope` then `filter(Schema.is(AuthGrantScope))`: unknown scopes are dropped.
+    let requested_scopes = match text("scope") {
         None => None,
-        Some(scope) => {
-            let mut scopes: Vec<String> = Vec::new();
-            for token in scope.split(' ') {
-                if !auth::is_grant_scope(token) {
+        Some(scope) => match parse_oauth_scope(scope) {
+            Some(scopes) => {
+                let known: Vec<String> = scopes
+                    .into_iter()
+                    .filter(|scope| auth::is_grant_scope(scope))
+                    .collect();
+                if known.is_empty() {
                     return no_store(request_invalid("invalid_scope"));
                 }
-                if !scopes.iter().any(|s| s == token) {
-                    scopes.push(token.to_owned());
-                }
+                Some(known)
             }
-            if scopes.is_empty() {
-                return no_store(request_invalid("invalid_scope"));
-            }
-            Some(scopes)
-        }
+            None => return no_store(request_invalid("invalid_scope")),
+        },
     };
     if headers.contains_key("dpop") {
         // This server does not verify DPoP proofs; it never advertises accessTokenRenewal.
@@ -286,17 +295,24 @@ async fn oauth_token(
         Some(t3_protocol::http::BOOTSTRAP_TOKEN_TYPE) => {}
         // Renewing an access token needs a DPoP proof.
         Some(t3_protocol::http::ACCESS_TOKEN_TYPE) => {
-            return no_store(auth_failure(CredentialFailure::Invalid));
+            if requested_scopes.is_some() {
+                return no_store(request_invalid("invalid_scope"));
+            }
+            let mut response = auth_failure(CredentialFailure::Invalid);
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("DPoP"));
+            return no_store(response);
         }
         _ => return schema_error("Unsupported subject_token_type"),
     }
-    let credential = field("subject_token").unwrap_or_default().to_owned();
+    let credential = text("subject_token").unwrap_or_default().to_owned();
     let client = client_metadata(
         &headers,
         Some(peer.ip()),
-        field("client_label").map(str::to_owned),
+        text("client_label").map(str::to_owned),
         field("client_device_type").map(str::to_owned),
-        field("client_os").map(str::to_owned),
+        text("client_os").map(str::to_owned),
     );
     let inner = state.clone();
     let result = state
@@ -446,8 +462,14 @@ async fn pairing_token(
                         .map(str::to_owned)
                 })
                 .collect();
+            let unique = |scopes: &[String]| {
+                scopes
+                    .iter()
+                    .enumerate()
+                    .all(|(i, scope)| !scopes[..i].contains(scope))
+            };
             match scopes {
-                Some(scopes) if !scopes.is_empty() => scopes,
+                Some(scopes) if !scopes.is_empty() && unique(&scopes) => scopes,
                 _ => return request_invalid("invalid_scope"),
             }
         }
@@ -576,9 +598,39 @@ async fn cors(State(state): State<SharedState>, request: Request, next: Next) ->
     response
 }
 
+/// `parseOAuthScope`: space-separated RFC 6749 scope tokens, deduplicated; `None` if malformed.
+fn parse_oauth_scope(value: &str) -> Option<Vec<String>> {
+    let valid = |token: &str| {
+        !token.is_empty()
+            && token
+                .chars()
+                .all(|c| matches!(c, '\u{21}' | '\u{23}'..='\u{5b}' | '\u{5d}'..='\u{7e}'))
+    };
+    let mut scopes: Vec<String> = Vec::new();
+    for token in value.split(' ') {
+        if !valid(token) {
+            return None;
+        }
+        if !scopes.iter().any(|seen| seen == token) {
+            scopes.push(token.to_owned());
+        }
+    }
+    Some(scopes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oauth_scopes_parse_like_node() {
+        assert_eq!(
+            parse_oauth_scope("a b a").unwrap(),
+            vec!["a".to_owned(), "b".to_owned()]
+        );
+        assert!(parse_oauth_scope("a  b").is_none());
+        assert!(parse_oauth_scope("a\"b").is_none());
+    }
 
     #[test]
     fn http_date_matches_to_utc_string() {

@@ -4,6 +4,7 @@
 //! aborts one. Acks are accepted and ignored (no ack window is advertised, so clients Ack every
 //! chunk and nothing ever waits on them). The server answers `Ping` and also sends an
 //! unsolicited `Pong` after 20 s without an outbound frame so idle proxies keep the socket.
+//! A socket closes when its session is revoked or expires, and when its client stops reading.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -18,14 +19,20 @@ use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use t3_protocol::rpc::{CauseReason, ClientMessage, Exit, RequestId, ServerMessage, encode_frame};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::AbortHandle;
 
-use crate::auth::{CredentialFailure, Session};
+use crate::auth::{CredentialFailure, MCP_CLIENT_SUBJECT, Session};
 use crate::rpc::{self, Reply};
+use crate::settings_redaction::SettingsClient;
 use crate::{SharedState, time};
 
 const HEARTBEAT: Duration = Duration::from_secs(20);
+/// How often an open socket re-checks that its session was not revoked.
+const SESSION_RECHECK: Duration = Duration::from_secs(15);
+/// Frames queued for a client that is not reading; past this the socket is closed.
+const OUTBOX_FRAMES: usize = 1024;
+const MAX_IN_FLIGHT: usize = 512;
 
 pub async fn upgrade(
     State(state): State<SharedState>,
@@ -60,16 +67,19 @@ pub async fn upgrade(
         .unwrap_or(Err(CredentialFailure::Invalid))
         .and_then(|session| {
             // MCP sessions never get the app socket.
-            if session.subject == "mcp-client" {
+            if session.subject == MCP_CLIENT_SUBJECT {
                 Err(CredentialFailure::Invalid)
             } else {
                 Ok(session)
             }
         });
-    let session = match session {
+    let mut session = match session {
         Ok(session) => session,
         Err(failure) => return crate::http::auth_failure(failure),
     };
+    session.settings_client = SettingsClient::from_capabilities(
+        query.get("clientCapabilities").map_or("", String::as_str),
+    );
     let upgrade = match upgrade {
         Ok(upgrade) => upgrade,
         Err(rejection) => return rejection.into_response(),
@@ -88,8 +98,18 @@ pub async fn upgrade(
 
 type Tasks = Arc<Mutex<HashMap<RequestId, AbortHandle>>>;
 
-fn send(tx: &mpsc::UnboundedSender<String>, message: &ServerMessage) {
-    let _ = tx.send(encode_frame(message));
+/// The socket's bounded send queue. A full queue means the client stopped reading: the socket is
+/// closed rather than buffering without limit.
+#[derive(Clone)]
+struct Outbox {
+    tx: mpsc::Sender<String>,
+    overflow: Arc<Notify>,
+}
+
+fn send(outbox: &Outbox, message: &ServerMessage) {
+    if let Err(mpsc::error::TrySendError::Full(_)) = outbox.tx.try_send(encode_frame(message)) {
+        outbox.overflow.notify_one();
+    }
 }
 
 fn lock(tasks: &Tasks) -> std::sync::MutexGuard<'_, HashMap<RequestId, AbortHandle>> {
@@ -100,7 +120,11 @@ fn lock(tasks: &Tasks) -> std::sync::MutexGuard<'_, HashMap<RequestId, AbortHand
 
 async fn connection(socket: WebSocket, state: SharedState, session: Arc<Session>) {
     let (mut sink, mut stream) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let (tx, mut rx) = mpsc::channel::<String>(OUTBOX_FRAMES);
+    let tx = Outbox {
+        tx,
+        overflow: Arc::new(Notify::new()),
+    };
     let writer = tokio::spawn(async move {
         loop {
             let next = tokio::time::timeout(HEARTBEAT, rx.recv()).await;
@@ -118,7 +142,27 @@ async fn connection(socket: WebSocket, state: SharedState, session: Arc<Session>
 
     let tasks: Tasks = Arc::default();
     let mut next_fiber_id: u64 = 1;
-    while let Some(Ok(message)) = stream.next().await {
+    let mut recheck = tokio::time::interval(SESSION_RECHECK);
+    recheck.tick().await;
+    loop {
+        let message = tokio::select! {
+            message = stream.next() => message,
+            () = tx.overflow.notified() => break,
+            _ = recheck.tick() => {
+                let (inner, current) = (state.clone(), session.clone());
+                let live = state
+                    .read(move |connection| Ok(inner.auth.session_is_live(connection, &current)))
+                    .await
+                    .unwrap_or(false);
+                if live {
+                    continue;
+                }
+                break;
+            }
+        };
+        let Some(Ok(message)) = message else {
+            break;
+        };
         let text = match message {
             Message::Text(text) => text,
             Message::Close(_) => break,
@@ -159,13 +203,20 @@ async fn connection(socket: WebSocket, state: SharedState, session: Arc<Session>
                     // Held across the spawn so a fast request cannot finish (and unregister)
                     // before it is registered.
                     let mut guard = lock(&tasks);
-                    if guard.contains_key(&id) {
+                    let refusal = if guard.contains_key(&id) {
+                        Some("Duplicate request id")
+                    } else if guard.len() >= MAX_IN_FLIGHT {
+                        Some("Too many concurrent requests")
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = refusal {
                         drop(guard);
                         send(
                             &tx,
                             &ServerMessage::Exit {
                                 request_id: id,
-                                exit: rpc::die("Duplicate request id"),
+                                exit: rpc::die(reason),
                             },
                         );
                         continue;
@@ -210,7 +261,7 @@ async fn connection(socket: WebSocket, state: SharedState, session: Arc<Session>
 async fn run_request(
     state: SharedState,
     session: Arc<Session>,
-    tx: mpsc::UnboundedSender<String>,
+    tx: Outbox,
     tasks: Tasks,
     request: t3_protocol::rpc::Request,
 ) {

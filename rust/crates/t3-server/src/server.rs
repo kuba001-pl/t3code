@@ -25,6 +25,22 @@ pub enum ServeError {
     },
     #[error("startup pairing credential: {0}")]
     Pairing(#[from] rusqlite::Error),
+    #[error(
+        "a managed policy is installed at {0}; this server does not enforce managed policies yet, \
+         so it will not start"
+    )]
+    ManagedPolicy(String),
+}
+
+/// `managedPolicyPath`: where an administrator installs T3 Code's policy.
+fn managed_policy_path() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "/Library/Application Support/T3Code/policy.json"
+    } else if cfg!(windows) {
+        "C:\\Program Files\\T3Code\\policy.json"
+    } else {
+        "/etc/t3code/policy.json"
+    }
 }
 
 fn io(context: impl Into<String>) -> impl FnOnce(std::io::Error) -> ServeError {
@@ -46,6 +62,11 @@ async fn bind(config: &ServerConfig) -> Result<tokio::net::TcpListener, ServeErr
 }
 
 pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
+    // A policy may forbid remote clients or pairing; refuse rather than run unrestricted.
+    let policy = managed_policy_path();
+    if std::path::Path::new(policy).exists() {
+        return Err(ServeError::ManagedPolicy(policy.to_owned()));
+    }
     for dir in [
         config.state_dir.clone(),
         config.logs_dir(),

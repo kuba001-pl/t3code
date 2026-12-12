@@ -80,17 +80,21 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
     }
     match tag {
         "server.probe" => success(json!({"serverTime": crate::time::now_iso()})),
-        "server.getConfig" => success(server_config::build_config(&state.config_inputs(), false)),
-        "server.getSettings" => success(Value::Object(server_config::read_settings(
-            &state.config.settings_path(),
-        ))),
+        "server.getConfig" => success(server_config::build_config(
+            &state.config_inputs(session.settings_client),
+            false,
+        )),
+        "server.getSettings" => success(server_config::client_settings(
+            &server_config::read_settings(&state.config.settings_path()),
+            session.settings_client,
+        )),
         "server.refreshProviders" => {
             let settings = server_config::read_settings(&state.config.settings_path());
             let providers = server_config::read_providers(&state.config.caches_dir(), &settings);
             success(json!({"providers": providers}))
         }
         "subscribeServerConfig" => Reply::Stream(vec![server_config::first_event(
-            &state.config_inputs(),
+            &state.config_inputs(session.settings_client),
             &payload,
         )]),
         "orchestration.subscribeShell" => match state.read(shell::read_shell_snapshot).await {

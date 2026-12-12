@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::config::{Mode, ServerConfig};
+use crate::settings_redaction::SettingsClient;
 use crate::time;
 
 pub const SESSION_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
@@ -138,6 +139,9 @@ impl SessionMethod {
     }
 }
 
+/// The subject of MCP-client and peer-link sessions (`MCP_CLIENT_SUBJECT`).
+pub const MCP_CLIENT_SUBJECT: &str = "mcp-client";
+
 #[derive(Debug, Clone)]
 pub struct Session {
     pub session_id: String,
@@ -145,6 +149,8 @@ pub struct Session {
     pub scopes: Vec<String>,
     pub method: String,
     pub expires_at_ms: i64,
+    /// What the socket's client can decode; set by `/ws` from `clientCapabilities`.
+    pub settings_client: SettingsClient,
 }
 
 impl Session {
@@ -248,11 +254,9 @@ impl Auth {
             (false, Mode::Desktop) => "desktop-managed-local",
             (false, Mode::Web) => "loopback-browser",
         };
-        let bootstrap_methods = match (config.mode, remote) {
-            (Mode::Desktop, false) => json!(["desktop-bootstrap"]),
-            (Mode::Desktop, true) => json!(["desktop-bootstrap", "one-time-token"]),
-            (Mode::Web, _) => json!(["one-time-token"]),
-        };
+        // No desktop bootstrap credential is accepted yet, so none is advertised; desktop
+        // clients pair with a one-time token like any other.
+        let bootstrap_methods = json!(["one-time-token"]);
         // `auth/utils.ts:23-59`.
         let (cookie_name, legacy_cookie_name) = match config.mode {
             Mode::Desktop => (format!("t3_session_{port}"), None),
@@ -413,6 +417,7 @@ impl Auth {
                 .unwrap_or(&row.method)
                 .to_owned(),
             expires_at_ms: if peer_link { row.expires_at_ms } else { exp },
+            settings_client: SettingsClient::default(),
         })
     }
 
@@ -452,6 +457,12 @@ impl Auth {
             method,
             expires_at_ms,
         })
+    }
+
+    /// Whether a session is still neither revoked nor expired; sockets check this while open.
+    pub fn session_is_live(&self, connection: &Connection, session: &Session) -> bool {
+        session.expires_at_ms > time::now_ms()
+            && self.session_row(connection, &session.session_id).is_ok()
     }
 
     pub fn issue_websocket_ticket(
@@ -506,6 +517,7 @@ impl Auth {
             scopes: row.scopes,
             method: row.method,
             expires_at_ms: row.expires_at_ms,
+            settings_client: SettingsClient::default(),
         })
     }
 
@@ -513,6 +525,22 @@ impl Auth {
     /// `Authorization: Bearer`, `Authorization: DPoP` (refused), then the legacy cookie. Cookie
     /// credentials also pass the Origin check.
     pub fn authenticate(
+        &self,
+        connection: &Connection,
+        headers: &HeaderMap,
+    ) -> Result<Session, CredentialFailure> {
+        // `rejectMcpClientAudience`: MCP and peer-link sessions only work on the MCP endpoint.
+        self.authenticate_any(connection, headers)
+            .and_then(|session| {
+                if session.subject == MCP_CLIENT_SUBJECT {
+                    Err(CredentialFailure::Invalid)
+                } else {
+                    Ok(session)
+                }
+            })
+    }
+
+    fn authenticate_any(
         &self,
         connection: &Connection,
         headers: &HeaderMap,
