@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -7,8 +8,8 @@ use tokio::process::Command;
 use crate::ax::{AxNode, Rect, Snapshot, non_empty};
 use crate::process::{self, command, output, stdout};
 use crate::{
-    Button, Check, Device, DeviceBackend, Error, Frame, Input, Level, Platform, Readiness, Result,
-    Swipe, Target,
+    Button, Check, Device, DeviceBackend, Error, Frame, Input, Level, LiveFrames, Platform,
+    Readiness, Result, Swipe, Target, live,
 };
 
 const SHORT: Duration = Duration::from_secs(30);
@@ -332,6 +333,8 @@ impl DeviceBackend for AndroidBackend {
             .ok_or_else(|| Error::Unavailable("no free emulator console port".into()))?;
         let log_file = std::fs::File::create(&log)?;
         let mut cmd = std::process::Command::new(emulator);
+        // gRPC (loopback, token-guarded) streams the screen as it changes; see `live.rs`.
+        let grpc_port = (port + 3000).to_string();
         cmd.args([
             "-avd",
             id,
@@ -340,6 +343,9 @@ impl DeviceBackend for AndroidBackend {
             "-no-window",
             "-no-audio",
             "-no-boot-anim",
+            "-grpc",
+            &grpc_port,
+            "-grpc-use-token",
         ])
         .stdin(std::process::Stdio::null())
         .stdout(log_file.try_clone()?)
@@ -478,6 +484,7 @@ impl DeviceBackend for AndroidBackend {
                     Button::VolumeUp => "KEYCODE_VOLUME_UP",
                     Button::VolumeDown => "KEYCODE_VOLUME_DOWN",
                     Button::Enter => "KEYCODE_ENTER",
+                    Button::Backspace => "KEYCODE_DEL",
                 };
                 self.shell(&serial, &format!("input keyevent {key}"))
                     .await?;
@@ -513,6 +520,32 @@ impl DeviceBackend for AndroidBackend {
             .await;
         self.shell(&serial, &format!("rm -f {remote}")).await?;
         pulled.map(drop)
+    }
+
+    async fn display_size(&self, id: &str) -> Result<(u32, u32)> {
+        let serial = self.serial(id).await?;
+        let (w, h) = self.screen_size(&serial).await?;
+        Ok((w as u32, h as u32))
+    }
+
+    /// An emulator started with `-grpc` streams its screen; anything else is polled.
+    async fn live(self: Arc<Self>, id: &str, max_side: u32) -> Result<LiveFrames> {
+        let serial = self.serial(id).await?;
+        let grpc = serial
+            .strip_prefix("emulator-")
+            .and_then(|port| port.parse().ok())
+            .and_then(live::find_emulator_grpc);
+        if let Some(grpc) = grpc {
+            match live::stream_emulator(grpc, max_side).await {
+                Ok(frames) => return Ok(frames),
+                Err(error) => eprintln!("t3-devices: {error}; polling screenshots instead"),
+            }
+        }
+        Ok(live::poll_screenshots(
+            self,
+            serial,
+            Duration::from_millis(500),
+        ))
     }
 }
 

@@ -17,15 +17,19 @@ base64 = "0.22"
 futures-util.workspace = true
 getrandom = "0.3"
 hmac = "0.12"
+# Device frames: decode PNG stills, encode JPEG for viewers.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 regex = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde.workspace = true
 # float_roundtrip: stored doubles (e.g. thread `opens.score`) must re-encode bit-exactly.
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"
+t3-devices = { path = "../t3-devices" }
 t3-protocol.workspace = true
+tempfile = "3"
 thiserror.workspace = true
-tokio = { workspace = true, features = ["signal", "io-util"] }
+tokio = { workspace = true, features = ["signal", "io-util", "fs"] }
 uuid.workspace = true
 
 [dev-dependencies]

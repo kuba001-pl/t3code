@@ -490,13 +490,23 @@ impl Auth {
         connection: &Connection,
         ticket: &str,
     ) -> Result<Session, CredentialFailure> {
+        self.verify_ticket_for(connection, ticket, "rpc")
+    }
+
+    /// Verifies a `wsTicket` whose audience is `audience` or unset.
+    pub fn verify_ticket_for(
+        &self,
+        connection: &Connection,
+        ticket: &str,
+        audience: &str,
+    ) -> Result<Session, CredentialFailure> {
         let claims = self
             .decode_token(ticket)
             .ok_or(CredentialFailure::Invalid)?;
         if claims.get("kind") != Some(&json!("websocket")) || claims.get("jkt").is_some() {
             return Err(CredentialFailure::Invalid);
         }
-        if claims.get("aud").is_some_and(|aud| aud != "rpc") {
+        if claims.get("aud").is_some_and(|aud| aud != audience) {
             return Err(CredentialFailure::Invalid);
         }
         let exp = claims

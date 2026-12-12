@@ -213,6 +213,11 @@ impl DeviceBackend for AgentDeviceBackend {
                 Button::VolumeUp => (vec!["hardware-button", "volume-up"], vec![]),
                 Button::VolumeDown => (vec!["hardware-button", "volume-down"], vec![]),
                 Button::Enter => (vec!["keyboard", "enter"], vec![]),
+                Button::Backspace => {
+                    return Err(Error::Invalid(
+                        "agent-device has no backspace key; fill the field again instead".into(),
+                    ));
+                }
             },
         };
         let values: Vec<&str> = values.iter().map(String::as_str).collect();

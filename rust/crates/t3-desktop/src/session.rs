@@ -85,6 +85,8 @@ pub struct Session {
     pub connection: Connection,
     pub server_url: Option<SharedString>,
     client: Option<Client>,
+    /// The server origin and bearer token, for HTTP and WebSocket media (device frames).
+    media: Option<(Url, String)>,
     pub providers: Vec<ServerProvider>,
     /// The server's environment label, shown on every sidebar card.
     pub environment_label: Option<String>,
@@ -133,6 +135,7 @@ impl Session {
             },
             server_url: None,
             client: None,
+            media: None,
             providers: Vec::new(),
             environment_label: None,
             shell: ShellState::default(),
@@ -162,6 +165,10 @@ impl Session {
 
     pub fn client(&self) -> Option<&Client> {
         self.client.as_ref()
+    }
+
+    pub fn media(&self) -> Option<&(Url, String)> {
+        self.media.as_ref()
     }
 
     /// Pairs with `pairing` (a pairing link, or a bare code with `url`), saves the credential,
@@ -231,6 +238,7 @@ impl Session {
             return;
         };
         self.server_url = Some(saved.url.clone().into());
+        self.media = Some((base.clone(), saved.token.clone()));
         self.connection = Connection::Connecting;
         cx.notify();
         let options = ConnectOptions::new(base, Some(saved.token.clone()));

@@ -8,14 +8,15 @@ use gpui_kit::{
     Window, div, px, svg,
 };
 
-use crate::ToggleSidebar;
 use crate::assets::UI_FONT;
 use crate::composer::Composer;
+use crate::device_panel::DevicePanel;
 use crate::session::{Connection, Session};
 use crate::sidebar::Sidebar;
 use crate::theme::{RADIUS, RADIUS_2XL, RADIUS_XL, SIDEBAR_WIDTH};
 use crate::thread_view::ThreadView;
 use crate::ui::{ButtonKind, button, icon, theme};
+use crate::{ToggleRightPanel, ToggleSidebar};
 
 pub struct Workspace {
     pub session: Entity<Session>,
@@ -28,6 +29,8 @@ pub struct Workspace {
     pub server_input: Entity<InputState>,
     pub pairing_input: Entity<InputState>,
     pub sidebar_open: bool,
+    pub device_panel: Entity<DevicePanel>,
+    pub right_panel_open: bool,
 }
 
 impl Workspace {
@@ -36,6 +39,7 @@ impl Workspace {
         let composer = cx.new(|cx| Composer::new(session.clone(), window, cx));
         let sidebar = cx.new(|cx| Sidebar::new(session.clone(), window, cx));
         let thread_view = cx.new(|cx| ThreadView::new(session.clone(), composer.clone(), cx));
+        let device_panel = cx.new(|cx| DevicePanel::new(session.clone(), cx));
         let server_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:3773"));
         let pairing_input = cx.new(|cx| {
@@ -51,7 +55,18 @@ impl Workspace {
             server_input,
             pairing_input,
             sidebar_open: true,
+            device_panel,
+            right_panel_open: false,
         }
+    }
+
+    /// The header's right-panel toggle.
+    pub fn toggle_right_panel(&mut self, cx: &mut Context<Self>) {
+        self.right_panel_open = !self.right_panel_open;
+        let open = self.right_panel_open;
+        self.device_panel
+            .update(cx, |panel, cx| panel.set_visible(open, cx));
+        cx.notify();
     }
 
     pub fn pair(&mut self, cx: &mut Context<Self>) {
@@ -257,6 +272,9 @@ impl Render for Workspace {
                     cx.notify();
                 });
                 cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleRightPanel, _, cx| {
+                this.toggle_right_panel(cx);
             }));
         match connection {
             Connection::Pairing { error, busy } => root.child(self.pairing_screen(error, busy, cx)),
@@ -292,7 +310,19 @@ impl Render for Workspace {
                         self.thread_view
                             .clone()
                             .cached(StyleRefinement::default().flex_1().h_full().min_w_0()),
-                    ),
+                    )
+                    .when(self.right_panel_open, |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .w(gpui_kit::relative(0.4))
+                                .min_w(px(360.))
+                                .h_full()
+                                .border_l_1()
+                                .border_color(theme.border)
+                                .child(self.device_panel.clone()),
+                        )
+                    }),
             ),
         }
     }

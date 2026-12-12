@@ -105,6 +105,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         auth,
         environment_id,
         descriptor,
+        devices: crate::device::DeviceService::new(config.state_dir.clone()),
     });
 
     let ttl = if config.is_dev() {

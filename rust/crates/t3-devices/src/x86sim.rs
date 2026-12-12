@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Output;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -8,8 +9,8 @@ use serde_json::Value;
 use crate::ax::{AxNode, Rect, Snapshot, non_empty};
 use crate::process::{self, command, failure, output_any, stdout};
 use crate::{
-    Button, Check, Device, DeviceBackend, Error, Frame, Input, Level, Platform, Readiness, Result,
-    Swipe, Target,
+    Button, Check, Device, DeviceBackend, Error, Frame, Input, Level, LiveFrames, Platform,
+    Readiness, Result, Swipe, Target, live,
 };
 
 const SHORT: Duration = Duration::from_secs(60);
@@ -252,6 +253,7 @@ impl DeviceBackend for X86SimBackend {
                 Button::Back => vec!["swipe".into(), "back".into()],
                 Button::AppSwitcher => vec!["appswitcher".into()],
                 Button::Enter => vec!["key".into(), "return".into()],
+                Button::Backspace => vec!["key".into(), "delete".into()],
             },
         };
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -283,6 +285,46 @@ impl DeviceBackend for X86SimBackend {
             stopped.map(drop)
         }
     }
+
+    /// The frame ring's size: device pixels, what `tap X Y` takes.
+    async fn display_size(&self, id: &str) -> Result<(u32, u32)> {
+        let path = self.ring(id).await?;
+        live::ring_size(&path)
+            .ok_or_else(|| Error::Unavailable(format!("{id} is not running; boot it first")))
+    }
+
+    /// The device's shared-memory frame ring; x86sim does not scale it.
+    async fn live(self: Arc<Self>, id: &str, _max_side: u32) -> Result<LiveFrames> {
+        Ok(live::follow_ring(self.ring(id).await?))
+    }
+}
+
+impl X86SimBackend {
+    async fn ring(&self, id: &str) -> Result<PathBuf> {
+        let name = phone(id)?;
+        let list = self.run(&["device", "list", "--json"], SHORT).await?;
+        ring_path(&list, name)
+    }
+}
+
+/// `/dev/shm/x86sim-<folder without "device-">-simfb.ring`, as x86sim's launcher names it.
+fn ring_path(device_list: &str, name: &str) -> Result<PathBuf> {
+    let doc = json("x86sim device list", device_list)?;
+    let folder = doc
+        .get("phones")
+        .and_then(Value::as_array)
+        .and_then(|phones| {
+            phones
+                .iter()
+                .find(|p| p.get("name").and_then(Value::as_str) == Some(name))
+        })
+        .and_then(|p| p.get("path").and_then(Value::as_str))
+        .and_then(|path| Path::new(path).file_name()?.to_str().map(str::to_owned))
+        .ok_or_else(|| Error::Invalid(format!("no x86sim device named {name}")))?;
+    let folder = folder.strip_prefix("device-").unwrap_or(&folder);
+    Ok(PathBuf::from(format!(
+        "/dev/shm/x86sim-{folder}-simfb.ring"
+    )))
 }
 
 /// x86sim device names: `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`.

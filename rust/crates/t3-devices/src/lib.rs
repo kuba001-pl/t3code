@@ -15,11 +15,13 @@
 mod agent_device;
 mod android;
 mod ax;
+pub mod live;
 mod process;
 mod x86sim;
 
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::Serialize;
@@ -27,6 +29,7 @@ use serde::Serialize;
 pub use agent_device::AgentDeviceBackend;
 pub use android::AndroidBackend;
 pub use ax::{AxNode, Rect, Snapshot};
+pub use live::{LiveFrame, LiveFrames, PixelFormat};
 pub use x86sim::{PRESETS, Preset, X86SimBackend};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -198,6 +201,8 @@ pub enum Button {
     VolumeUp,
     VolumeDown,
     Enter,
+    /// Deletes the character before the cursor.
+    Backspace,
 }
 
 impl FromStr for Button {
@@ -212,9 +217,10 @@ impl FromStr for Button {
             "volume-up" => Self::VolumeUp,
             "volume-down" => Self::VolumeDown,
             "enter" | "return" => Self::Enter,
+            "backspace" | "delete" => Self::Backspace,
             _ => {
                 return Err(format!(
-                    "unknown button {s:?}: home, back, app-switcher, lock, volume-up, volume-down, enter"
+                    "unknown button {s:?}: home, back, app-switcher, lock, volume-up, volume-down, enter, backspace"
                 ));
             }
         })
@@ -264,7 +270,7 @@ impl Frame {
 }
 
 #[async_trait]
-pub trait DeviceBackend: Send + Sync {
+pub trait DeviceBackend: Send + Sync + 'static {
     fn name(&self) -> &'static str;
     /// Never fails: what is missing shows up as failed checks.
     async fn readiness(&self) -> Readiness;
@@ -280,6 +286,20 @@ pub trait DeviceBackend: Send + Sync {
     async fn screenshot(&self, id: &str) -> Result<Frame>;
     /// Records the screen for `secs` seconds into an MP4 at `out`.
     async fn record(&self, id: &str, out: &Path, secs: u32) -> Result<()>;
+    /// The screen's size in the pixels `Target::Point` and `Swipe::Line` take.
+    async fn display_size(&self, id: &str) -> Result<(u32, u32)> {
+        let frame = self.screenshot(id).await?;
+        Ok((frame.width, frame.height))
+    }
+    /// The screen as it changes, scaled to fit `max_side` pixels where the source can scale.
+    /// Defaults to a screenshot poll that forwards changed images.
+    async fn live(self: Arc<Self>, id: &str, _max_side: u32) -> Result<LiveFrames> {
+        Ok(live::poll_screenshots(
+            self,
+            id.to_owned(),
+            std::time::Duration::from_millis(500),
+        ))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,12 +324,22 @@ impl FromStr for BackendKind {
     }
 }
 
+impl BackendKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::X86Sim => "x86sim",
+            Self::Android => "android",
+            Self::AgentDevice => "agent-device",
+        }
+    }
+}
+
 /// The backend of `kind`, configured from this host's environment.
-pub fn backend(kind: BackendKind) -> Box<dyn DeviceBackend> {
+pub fn backend(kind: BackendKind) -> Arc<dyn DeviceBackend> {
     match kind {
-        BackendKind::X86Sim => Box::new(X86SimBackend::discover()),
-        BackendKind::Android => Box::new(AndroidBackend::discover()),
-        BackendKind::AgentDevice => Box::new(AgentDeviceBackend::discover()),
+        BackendKind::X86Sim => Arc::new(X86SimBackend::discover()),
+        BackendKind::Android => Arc::new(AndroidBackend::discover()),
+        BackendKind::AgentDevice => Arc::new(AgentDeviceBackend::discover()),
     }
 }
 

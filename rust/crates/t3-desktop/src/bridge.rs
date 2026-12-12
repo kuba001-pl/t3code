@@ -36,6 +36,14 @@ where
     runtime().spawn(future).map(Result::ok)
 }
 
+/// Runs `future` on the network runtime until the returned handle is dropped.
+pub fn spawn_task<F>(future: F) -> Pump
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    Pump(runtime().spawn(future).abort_handle())
+}
+
 /// Stops the pumping task (and so unsubscribes) when dropped.
 pub struct Pump(AbortHandle);
 
