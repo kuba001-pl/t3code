@@ -18,9 +18,26 @@ pub(crate) struct Handoffs {
     /// The "Recovered context" item, shown with the running transition.
     pub recovery_item: Option<Value>,
     pub delivery: Option<Delivery>,
+    /// The context usage the running provider thread carries (`contextUsageForHandoff`).
+    pub context_usage: Value,
 }
 
 impl Handoffs {
+    /// The running provider thread as the turn start writes it: its context usage, and for a
+    /// native thread the adapter just created, only the fields the adapter's record has.
+    /// `adapter_record`: the driver hands back its own record for a new native thread (Codex,
+    /// Claude) rather than the stored row.
+    pub fn shape_running_thread(&self, start: &RunStartContext, thread: &mut Value, adapter_record: bool) {
+        thread["contextUsage"] = self.context_usage.clone();
+        if adapter_record
+            && start.provider_thread["nativeThreadRef"].is_null()
+            && let Some(fields) = thread.as_object_mut()
+        {
+            fields.remove("pendingBackgroundTasks");
+            fields.remove("goal");
+        }
+    }
+
     /// Inserts the recovery item after the running provider thread, as Node's running write does.
     pub fn place_recovery_item(&self, start: &RunStartContext, run_id: &str, events: &mut Vec<Event>) {
         let Some(item) = &self.recovery_item else {
@@ -58,6 +75,13 @@ impl Handoffs {
             .collect()
     }
 
+    /// The history as Codex `thread/inject_items` takes it.
+    pub fn injected_items(&self) -> Option<Value> {
+        self.delivery.as_ref().map(|delivery| {
+            handoff::history_response_items(&delivery.selected.messages, &delivery.selected.context)
+        })
+    }
+
     /// The prompt text: inline history ahead of the user's message (`withInlineContext`).
     pub fn prompt(&self, text: &str) -> String {
         match &self.delivery {
@@ -78,13 +102,14 @@ impl Providers {
         start: &RunStartContext,
         native: &str,
         truncates: bool,
+        can_inject: bool,
     ) -> Result<Handoffs, ProviderError> {
         let thread_id = start.thread_id.clone();
         let run = start.run.clone();
         let provider_thread = start.provider_thread.clone();
         let text = start.text.clone();
         let native = native.to_owned();
-        let (events, recovery_item, planned) = self
+        let (events, recovery_item, planned, context_usage) = self
             .engine
             .write_raw(move |connection| {
                 let records = Records::load(connection, &thread_id)?;
@@ -107,6 +132,9 @@ impl Providers {
                     item = Some(recovery.turn_item);
                 }
                 let provider_thread_id = str_field(&provider_thread, "id").unwrap_or_default();
+                let usage = turn::handoff_usage(&records, &run, &provider_thread, Some(&native))
+                    .0
+                    .unwrap_or(Value::Null);
                 let budget = turn::delivery_budget(
                     connection,
                     &records,
@@ -123,10 +151,10 @@ impl Providers {
                     &thread_id,
                     budget,
                     handoff::is_slash_command("user", &text),
-                    false,
+                    can_inject,
                     &delivered,
                 );
-                Ok(((events, item, planned), None))
+                Ok(((events, item, planned, usage), None))
             })
             .await?;
         self.engine
@@ -140,6 +168,7 @@ impl Providers {
         Ok(Handoffs {
             recovery_item,
             delivery,
+            context_usage,
         })
     }
 }

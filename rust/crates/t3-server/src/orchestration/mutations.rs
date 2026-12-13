@@ -225,6 +225,19 @@ fn live_sessions(connection: &Connection, thread_id: &str) -> Result<Vec<Value>,
     .collect())
 }
 
+/// The provider instance a selection names (`ProviderAdapterRegistry.get`), with its driver and
+/// whether it is enabled.
+fn switch_target(settings: &Map<String, Value>, instance: &str) -> Result<Value, Refusal> {
+    crate::server_config::read_providers(std::path::Path::new("/nonexistent"), settings)
+        .into_iter()
+        .find(|provider| str_field(provider, "instanceId") == Some(instance))
+        .ok_or_else(|| {
+            Refusal(format!(
+                "No orchestration provider adapter is registered for {instance}."
+            ))
+        })
+}
+
 fn detach_events(
     cmd: &Cmd<'_>,
     sessions: &[Value],
@@ -1015,22 +1028,37 @@ pub fn decide_thread_mutation(
     let tool_overrides_changed = cmd.kind == "thread.tool-overrides.set"
         && !tool_overrides_equal(cmd.get("toolOverrides"), thread.get("toolOverrides"));
     let mut selection_sessions = Vec::new();
-    if cmd.kind == "thread.model-selection.set" {
+    if matches!(cmd.kind, "thread.model-selection.set" | "provider.switch") {
         let target = cmd.get("modelSelection").cloned().unwrap_or(Value::Null);
         let instance = str_field(&target, "instanceId").unwrap_or_default();
-        if Some(instance) != str_field(&thread, "providerInstanceId") {
-            return refuse(
-                "Switching a thread to another provider instance is not supported by this server yet.",
-            );
-        }
-        // A session that cannot switch models in place restarts for the new one.
-        selection_sessions = live_sessions(connection, tid)?
-            .into_iter()
-            .filter(|session| {
-                session["capabilities"]["sessions"]["supportsModelSwitchInSession"] != json!(true)
-            })
-            .collect();
-        if !selection_sessions.is_empty() && runs(connection, tid)?.iter().any(is_active_run) {
+        let current = str_field(&thread["modelSelection"], "instanceId").unwrap_or_default();
+        let instance_changed = instance != current;
+        selection_sessions = if instance_changed {
+            // `ProviderSwitchService.plan`: another instance never continues this one's native
+            // thread (its continuation key names the instance), so the next turn starts a session
+            // of its own with a handoff and every other instance's session is released.
+            let target_meta = switch_target(settings, instance)?;
+            if target_meta["enabled"] != json!(true) {
+                return refuse("The target provider instance is unavailable.");
+            }
+            live_sessions(connection, tid)?
+                .into_iter()
+                .filter(|session| str_field(session, "providerInstanceId") != Some(instance))
+                .collect()
+        } else {
+            switch_target(settings, instance)?;
+            // A session that cannot switch models in place restarts for the new one.
+            live_sessions(connection, tid)?
+                .into_iter()
+                .filter(|session| {
+                    session["capabilities"]["sessions"]["supportsModelSwitchInSession"]
+                        != json!(true)
+                })
+                .collect()
+        };
+        if (instance_changed || !selection_sessions.is_empty())
+            && runs(connection, tid)?.iter().any(is_active_run)
+        {
             return refuse(format!(
                 "Thread {tid} has an active turn. Wait for it to finish, then retry the provider selection change."
             ));
@@ -1410,12 +1438,17 @@ pub fn decide_thread_mutation(
             t["updatedAt"] = json!(now);
             "thread.interaction-mode-updated"
         }
-        "thread.model-selection.set" => {
+        "thread.model-selection.set" | "provider.switch" => {
             let selection = or_null(cmd.value, "modelSelection");
+            let same_instance = thread["providerInstanceId"] == selection["instanceId"];
             t["providerInstanceId"] = or_null(&selection, "instanceId");
             t["modelSelection"] = selection;
             t["updatedAt"] = json!(now);
-            "thread.model-selection-updated"
+            if cmd.kind == "thread.model-selection.set" && same_instance {
+                "thread.model-selection-updated"
+            } else {
+                "thread.provider-switched"
+            }
         }
         other => return refuse(format!("{other} is not supported by this server yet.")),
     };

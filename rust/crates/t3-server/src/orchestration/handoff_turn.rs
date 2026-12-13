@@ -250,6 +250,25 @@ pub fn history(
     }
 }
 
+/// `getProviderSwitchHistory`: every row of the runs, in timeline order. Rows a handoff cannot
+/// carry still bound its coverage range; they carry no message.
+pub fn switch_history(
+    connection: &Connection,
+    thread_id: &str,
+    run_ids: &[String],
+) -> rusqlite::Result<Vec<Value>> {
+    if run_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_turn_items
+         WHERE thread_id = ?1 AND run_id IN (SELECT value FROM json_each(?2))
+         ORDER BY +ordinal ASC, turn_item_id ASC",
+        params![thread_id, json!(run_ids).to_string()],
+    )
+}
+
 /// `IdAllocator.contextHandoff`.
 pub fn handoff_id(thread_id: &str, from_instance: &str, to_instance: &str) -> String {
     format!(
@@ -433,9 +452,112 @@ pub fn delivered_item_ids(records: &Records, provider_thread_id: &str, native: O
         .collect()
 }
 
-/// `handoffContextForThread(...).budget` with no model window the server knows: the thread's own
-/// usage when it is the same native session on the same selection, else an estimate of what the
-/// native session already holds.
+/// `latestNativeContextUsage`: the newest token report of an accepted turn on this native thread.
+fn latest_native_usage<'a>(records: &'a Records, provider_thread: &Value) -> Option<(Value, &'a Value)> {
+    let native = native_id(provider_thread)?;
+    let provider_thread_id = str_field(provider_thread, "id")?;
+    let mut latest: Option<(Value, &Value, &str)> = None;
+    for turn in &records.provider_turns {
+        let usage = &turn["tokenUsage"];
+        let Some(attempt_id) = str_field(turn, "runAttemptId") else {
+            continue;
+        };
+        if str_field(turn, "providerThreadId") != Some(provider_thread_id) || !usage.is_object() {
+            continue;
+        }
+        let Some(attempt) = records
+            .attempts
+            .iter()
+            .find(|attempt| str_field(attempt, "id") == Some(attempt_id))
+        else {
+            continue;
+        };
+        if str_field(attempt, "nativeThreadId") != Some(native)
+            || str_field(attempt, "providerThreadId") != Some(provider_thread_id)
+            || attempt["rootNodeId"] != turn["nodeId"]
+        {
+            continue;
+        }
+        let Some(run) = records.run(str_field(attempt, "runId").unwrap_or_default()) else {
+            continue;
+        };
+        let reported = str_field(usage, "updatedAt").unwrap_or_default();
+        if str_field(run, "status") == Some("rolled_back")
+            || latest.as_ref().is_some_and(|(_, _, at)| *at >= reported)
+        {
+            continue;
+        }
+        let mut measured = json!({"usedTokens": usage["usedTokens"]});
+        if usage["maxTokens"].as_i64().is_some_and(|max| max > 0) {
+            measured["maxTokens"] = usage["maxTokens"].clone();
+        }
+        latest = Some((measured, &run["modelSelection"], reported));
+    }
+    latest.map(|(usage, selection, _)| (usage, selection))
+}
+
+/// What `handoffContextForThread` derives for a turn on `loaded_native`: the context usage the
+/// running provider thread carries (`contextUsageForHandoff`), whether the run keeps the
+/// previous selection, and the usage it was derived from.
+pub fn handoff_usage(
+    records: &Records,
+    run: &Value,
+    provider_thread: &Value,
+    loaded_native: Option<&str>,
+) -> (Option<Value>, bool, Option<Value>) {
+    let provider_thread_id = str_field(provider_thread, "id").unwrap_or_default();
+    let run_ordinal = run["ordinal"].as_i64().unwrap_or(0);
+    let measured = latest_native_usage(records, provider_thread);
+    let previous_selection = measured.as_ref().map(|(_, selection)| *selection).or_else(|| {
+        records
+            .runs
+            .iter()
+            .rev()
+            .find(|source| {
+                source["ordinal"].as_i64().unwrap_or(0) < run_ordinal
+                    && !source["startedAt"].is_null()
+                    && str_field(source, "providerThreadId") == Some(provider_thread_id)
+            })
+            .map(|source| &source["modelSelection"])
+    });
+    let target = &run["modelSelection"];
+    let same_selection = previous_selection.is_none_or(|selection| {
+        selection["instanceId"] == target["instanceId"]
+            && selection["model"] == target["model"]
+            && selection.get("options").filter(|o| !o.is_null())
+                == target.get("options").filter(|o| !o.is_null())
+    });
+    let same_native = loaded_native == native_id(provider_thread);
+    let thread_usage = provider_thread
+        .get("contextUsage")
+        .filter(|usage| usage.is_object())
+        .cloned();
+    let previous_usage = match measured {
+        Some((measured, _)) => {
+            let mut merged = thread_usage.unwrap_or_else(|| json!({}));
+            for (key, value) in measured.as_object().into_iter().flatten() {
+                merged[key] = value.clone();
+            }
+            Some(merged)
+        }
+        None => thread_usage,
+    };
+    let usage = match &previous_usage {
+        Some(usage) if same_native && same_selection => Some(usage.clone()),
+        Some(usage) if same_native => {
+            let mut kept = json!({"usedTokens": usage["usedTokens"]});
+            if usage["maxTokens"].as_i64().is_some_and(|max| max > 0) {
+                kept["maxTokens"] = usage["maxTokens"].clone();
+            }
+            Some(kept)
+        }
+        _ => None,
+    };
+    (usage, same_selection, previous_usage)
+}
+
+/// `handoffContextForThread(...).budget` with no model window the server knows: the usage the
+/// turn starts with, else an estimate of what the native session already holds.
 pub fn delivery_budget(
     connection: &Connection,
     records: &Records,
@@ -446,33 +568,9 @@ pub fn delivery_budget(
     attachments: &[Value],
 ) -> rusqlite::Result<i64> {
     let provider_thread_id = str_field(provider_thread, "id").unwrap_or_default();
-    let run_ordinal = run["ordinal"].as_i64().unwrap_or(0);
     let same_native = loaded_native == native_id(provider_thread);
-    let previous_selection = records
-        .runs
-        .iter()
-        .rev()
-        .find(|source| {
-            source["ordinal"].as_i64().unwrap_or(0) < run_ordinal
-                && !source["startedAt"].is_null()
-                && str_field(source, "providerThreadId") == Some(provider_thread_id)
-        })
-        .map(|source| &source["modelSelection"]);
-    let same_selection = previous_selection.is_none_or(|selection| *selection == run["modelSelection"]);
-    let previous_usage = provider_thread
-        .get("contextUsage")
-        .filter(|usage| usage.is_object());
-    let usage = match (same_native, previous_usage) {
-        (true, Some(usage)) if same_selection => Some(usage.clone()),
-        (true, Some(usage)) => {
-            let mut kept = json!({"usedTokens": usage["usedTokens"]});
-            if usage["maxTokens"].as_i64().is_some_and(|max| max > 0) {
-                kept["maxTokens"] = usage["maxTokens"].clone();
-            }
-            Some(kept)
-        }
-        _ => None,
-    };
+    let (usage, same_selection, previous_usage) =
+        handoff_usage(records, run, provider_thread, loaded_native);
     let estimate = if usage
         .as_ref()
         .is_some_and(|usage| usage["usedTokens"].is_number())
@@ -506,10 +604,13 @@ pub fn delivery_budget(
             .map(|item| {
                 let natively = str_field(item, "providerThreadId") == Some(provider_thread_id)
                     && str_field(item, "runId").is_some_and(|id| native_runs.contains(id));
-                let text = handoff::historical_message(item)
-                    .map_or(0, |message| handoff::estimate_text_tokens(str_field(&message, "text").unwrap_or_default()));
+                let text = handoff::historical_message(item).map_or(0, |message| {
+                    handoff::estimate_text_tokens(str_field(&message, "text").unwrap_or_default())
+                });
                 let attachments = if natively && str_field(item, "type") == Some("user_message") {
-                    handoff::attachment_allowance(item["attachments"].as_array().map_or(&[][..], Vec::as_slice))
+                    handoff::attachment_allowance(
+                        item["attachments"].as_array().map_or(&[][..], Vec::as_slice),
+                    )
                 } else {
                     0
                 };
@@ -517,8 +618,8 @@ pub fn delivery_budget(
             })
             .sum()
     };
-    // With no measured usage, a matching selection still trusts the window the thread reported.
-    let window = if usage.is_none() && same_selection {
+    // `modelContextWindow`: the reported window when the usage carries over or the selection held.
+    let window = if usage.is_some() || same_selection {
         previous_usage.and_then(|usage| usage["maxTokens"].as_i64())
     } else {
         None

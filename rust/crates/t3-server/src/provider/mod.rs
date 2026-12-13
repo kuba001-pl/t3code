@@ -588,7 +588,7 @@ impl Providers {
         }
         // ACP agents cannot truncate: a rollback left a fresh session the summary must refill.
         let handoffs = self
-            .prepare_handoffs(&start, &session.native_id(), false)
+            .prepare_handoffs(&start, &session.native_id(), false, false)
             .await?;
         let (started, begun) = begin_run(
             &start,
@@ -597,9 +597,10 @@ impl Providers {
             &provider_session_id,
             &session.native_id(),
             |thread| {
-                if thread.get("nativeMetadata").is_none() {
+                if thread.get("nativeMetadata").is_none_or(Value::is_null) {
                     thread["nativeMetadata"] = json!({"itemIdentityVersion": 2});
                 }
+                handoffs.shape_running_thread(&start, thread, false);
             },
         );
         events.extend(begun);

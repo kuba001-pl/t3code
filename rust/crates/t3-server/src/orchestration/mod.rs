@@ -21,6 +21,7 @@ pub mod runtime;
 pub mod shell;
 pub mod sink;
 pub mod steer;
+pub mod switch;
 pub mod thread;
 pub mod titles;
 pub mod wire;

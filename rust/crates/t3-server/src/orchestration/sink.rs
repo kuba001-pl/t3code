@@ -977,8 +977,11 @@ fn provider_thread_row(payload: &Value) -> Value {
     if row.get("pendingBackgroundTasks").is_none() {
         row["pendingBackgroundTasks"] = json!([]);
     }
-    if row.get("goal").is_none() {
-        row["goal"] = Value::Null;
+    // The decoding defaults Node's stored rows carry.
+    for key in ["contextUsage", "nativeMetadata", "goal"] {
+        if row.get(key).is_none() {
+            row[key] = Value::Null;
+        }
     }
     super::commands::canonical_provider_thread(row)
 }
