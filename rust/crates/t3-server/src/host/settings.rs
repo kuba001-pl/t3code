@@ -372,6 +372,20 @@ impl SettingsStore {
         settings
     }
 
+    /// The effective settings with saved credentials read back from the secret store, for the
+    /// server's own use (text generators, checks); never for the wire.
+    pub fn get_hydrated(&self) -> Map<String, Value> {
+        let mut settings = self.get();
+        settings_secrets::hydrate(&mut settings, &|name| {
+            self.secrets
+                .get(name)
+                .ok()
+                .flatten()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+        });
+        settings
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<Map<String, Value>> {
         self.changes.subscribe()
     }

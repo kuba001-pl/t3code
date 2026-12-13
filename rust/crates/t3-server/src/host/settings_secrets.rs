@@ -95,6 +95,24 @@ fn host_suffix(host: Option<&str>) -> String {
     host.map(|h| format!("-{}", encode(h))).unwrap_or_default()
 }
 
+/// `hydrateSettingsSecrets`: each saved credential's marker replaced by the stored value, as the
+/// server's own in-memory settings hold them (never sent to clients).
+pub fn hydrate(settings: &mut Map<String, Value>, read: &dyn Fn(&str) -> Option<String>) {
+    map_secrets(settings, &mut |slot| {
+        if slot.redacted {
+            SlotValue {
+                value: read(&slot.name).unwrap_or_default(),
+                redacted: false,
+            }
+        } else {
+            SlotValue {
+                value: slot.value.clone(),
+                redacted: false,
+            }
+        }
+    });
+}
+
 /// `mapSettingsSecrets`: every credential slot in `settings`, mapped in place.
 pub fn map_secrets(settings: &mut Map<String, Value>, visit: &mut Visitor<'_>) {
     if let Some(Value::Object(instances)) = settings.get_mut("providerInstances") {

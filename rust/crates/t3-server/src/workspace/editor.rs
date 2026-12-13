@@ -160,7 +160,7 @@ pub fn is_known(id: &str) -> bool {
     EDITORS.iter().any(|e| e.id == id)
 }
 
-fn which(command: &str) -> Option<String> {
+pub(crate) fn which(command: &str) -> Option<String> {
     let path = std::env::var("PATH").unwrap_or_default();
     path.split(':')
         .filter(|d| !d.is_empty())

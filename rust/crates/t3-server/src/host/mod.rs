@@ -3,10 +3,16 @@
 //! request answers (`apps/server/src/ws.ts`). Scopes follow `RpcAuthorization.ts`.
 
 pub mod access;
+pub mod agent_mcp;
+pub mod checks;
+pub mod host_resources;
 pub mod lifecycle;
 pub mod settings;
 pub mod settings_patch;
 pub mod settings_secrets;
+pub mod source_control_discovery;
+pub mod storage;
+pub mod tools_list;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -34,6 +40,8 @@ pub struct HostState {
     activity: Mutex<HashMap<(String, String), (Instant, Value)>>,
     preview_themes: Mutex<HashMap<String, Vec<(u64, Value)>>>,
     next_theme: std::sync::atomic::AtomicU64,
+    /// The latest storage cleanup report (`StorageCleanup.reports`).
+    pub cleanup_reports: tokio::sync::watch::Sender<Value>,
 }
 
 impl HostState {
@@ -45,6 +53,10 @@ impl HostState {
             activity: Mutex::new(HashMap::new()),
             preview_themes: Mutex::new(HashMap::new()),
             next_theme: std::sync::atomic::AtomicU64::new(0),
+            cleanup_reports: tokio::sync::watch::Sender::new(storage::empty_report(
+                "automatic",
+                &crate::time::now_iso(),
+            )),
         }
     }
 
@@ -151,7 +163,25 @@ fn scopes(tag: &str, payload: &Value) -> Option<Vec<&'static str>> {
         | "subscribeServerConfig"
         | "subscribeServerLifecycle"
         | "server.reportClientActivity"
-        | "subscribeHtmlPreviewTheme" => vec![READ],
+        | "subscribeHtmlPreviewTheme"
+        | "server.discoverSourceControl"
+        | "server.getNpmRelease"
+        | "server.getProviderRuntimeModeLimits"
+        | "server.getHostResources"
+        | "server.getDatabaseStorage"
+        | "server.getStorageCleanupReport"
+        | "tools.list" => vec![READ],
+        "server.runStorageCleanup" => vec![SETTINGS_WRITE],
+        "server.reclaimDatabaseSpace" => vec!["environment:maintain"],
+        "server.checkSecretSource" | "server.checkOtlpEndpoint" => vec![SETTINGS_WRITE],
+        "server.listTextGeneratorModels" => {
+            if payload.get("config").is_some_and(contains_secret_reference) {
+                vec![SETTINGS_WRITE, PROVIDERS_MANAGE]
+            } else {
+                vec![SETTINGS_WRITE]
+            }
+        }
+        "tools.agentMcpServers" => vec![PROVIDERS_MANAGE],
         "server.updateSettings" => settings_update_scopes(payload),
         "subscribeAuthAccess" => vec!["access:read"],
         "secrets.answerRequest" => {
@@ -263,6 +293,57 @@ async fn handle(
             });
             Reply::Feed(rx)
         }
+        "server.discoverSourceControl" => success(
+            source_control_discovery::discover(&state.config.cwd, &host.settings.get_hydrated())
+                .await,
+        ),
+        "server.checkSecretSource" => {
+            let source = payload.get("source").cloned().unwrap_or(Value::Null);
+            success(checks::check_secret_source(&host.settings.get(), &source).await)
+        }
+        "server.checkOtlpEndpoint" => {
+            success(checks::check_otlp_endpoint(&host.settings.get(), payload).await)
+        }
+        "server.getNpmRelease" => match checks::npm_release(payload).await {
+            Ok(release) => success(release),
+            Err(error) => fail(error),
+        },
+        "server.listTextGeneratorModels" => {
+            match checks::list_text_generator_models(&host.settings.get_hydrated(), payload).await {
+                Ok(result) => success(result),
+                Err(error) => fail(error),
+            }
+        }
+        "server.getProviderRuntimeModeLimits" => {
+            let Some(cwd) = payload.get("cwd").and_then(Value::as_str) else {
+                return Err(die("Missing key\n  at [\"cwd\"]"));
+            };
+            let instance_id = payload
+                .get("instanceId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            success(json!({"limits": checks::runtime_mode_limits(
+                &host.settings.get(),
+                instance_id,
+                std::path::Path::new(cwd),
+            )}))
+        }
+        "tools.agentMcpServers" => success(agent_mcp::list()),
+        "tools.list" => match tools_list::list(state, payload).await {
+            Ok(list) => success(list),
+            Err(error) => fail(error),
+        },
+        "server.getHostResources" => success(
+            host_resources::read_snapshot(
+                &state.config.base_dir,
+                &state.config.base_dir.join("worktrees"),
+            )
+            .await,
+        ),
+        "server.getDatabaseStorage" => storage::subscribe_database_storage(state),
+        "server.reclaimDatabaseSpace" => fail(storage::reclaim_error(&state.config)),
+        "server.getStorageCleanupReport" => storage::subscribe_cleanup_reports(state),
+        "server.runStorageCleanup" => success(storage::run_cleanup(state)),
         "secrets.answerRequest" => answer_request(state, payload, RequestKind::Secret).await,
         "agentFeedback.answerRequest" => {
             answer_request(state, payload, RequestKind::Feedback).await
