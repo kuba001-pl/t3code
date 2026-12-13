@@ -57,6 +57,9 @@ pub struct Run<'a> {
     pub max_output_bytes: Option<usize>,
     pub append_truncation_marker: bool,
     pub not_found_detail: Option<String>,
+    /// `GitVcsDriver.execute` runs git in the host's language (only its "stable diagnostics"
+    /// calls ask for English) and without optional locks; `VcsProcess` forces `LANGUAGE=C`.
+    pub host_language: bool,
 }
 
 impl<'a> Run<'a> {
@@ -291,7 +294,11 @@ async fn run_unbounded(input: &Run<'_>) -> Result<Output, VcsError> {
         for selector in REPOSITORY_SELECTORS {
             command.env_remove(selector);
         }
-        command.env("LANGUAGE", "C");
+        if input.host_language {
+            command.env("GIT_OPTIONAL_LOCKS", "0");
+        } else {
+            command.env("LANGUAGE", "C");
+        }
     }
     for (key, value) in &input.env {
         command.env(key, value);

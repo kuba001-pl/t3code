@@ -257,6 +257,7 @@ pub async fn exec(
         max_output_bytes: opts.max_output_bytes,
         append_truncation_marker: false,
         not_found_detail: None,
+        host_language: true,
     };
     let result = process::run(run)
         .await

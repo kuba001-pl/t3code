@@ -9,6 +9,7 @@ use serde_json::Value;
 use tokio::sync::{broadcast, mpsc};
 
 type CancelHook = Box<dyn FnOnce() + Send>;
+type Shared = (Mutex<Tracker>, broadcast::Sender<(String, Value)>);
 
 #[derive(Default)]
 struct Tracker {
@@ -16,13 +17,16 @@ struct Tracker {
     cancels: HashMap<String, CancelHook>,
 }
 
-fn tracker() -> &'static (Mutex<Tracker>, broadcast::Sender<(String, Value)>) {
-    static TRACKER: OnceLock<(Mutex<Tracker>, broadcast::Sender<(String, Value)>)> = OnceLock::new();
+fn tracker() -> &'static Shared {
+    static TRACKER: OnceLock<Shared> = OnceLock::new();
     TRACKER.get_or_init(|| (Mutex::default(), broadcast::channel(256).0))
 }
 
 fn lock() -> std::sync::MutexGuard<'static, Tracker> {
-    tracker().0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    tracker()
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Publishes a thread's setup snapshot (`WorktreeSetupSnapshot`), with an optional cancel hook

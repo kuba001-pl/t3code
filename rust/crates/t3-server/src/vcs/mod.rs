@@ -11,6 +11,7 @@ pub mod driver;
 pub mod git;
 pub mod process;
 pub mod refs;
+pub mod stacked;
 pub mod status;
 
 use serde_json::{Value, json};
@@ -27,8 +28,13 @@ fn scope(tag: &str) -> Option<&'static str> {
     Some(match tag {
         "subscribeVcsStatus" | "subscribeVcsBranch" | "vcs.refreshBranch" | "vcs.refreshStatus"
         | "vcs.listRefs" => READ,
-        "vcs.pull" | "vcs.createWorktree" | "vcs.removeWorktree" | "vcs.createRef"
-        | "vcs.switchRef" | "vcs.init" => SOURCE_CONTROL,
+        "vcs.pull"
+        | "vcs.createWorktree"
+        | "vcs.removeWorktree"
+        | "vcs.createRef"
+        | "vcs.switchRef"
+        | "vcs.init"
+        | "git.runStackedAction" => SOURCE_CONTROL,
         _ => return None,
     })
 }
@@ -41,7 +47,19 @@ pub async fn dispatch(
     payload: &Value,
 ) -> Option<Reply> {
     let scope = scope(tag)?;
-    if let Some(denied) = require(session, &[scope]) {
+    // `clientRpcRequiredScopes`: a pull request linked to a thread also needs to read it.
+    let links_thread = tag == "git.runStackedAction"
+        && payload.get("threadId").is_some_and(|t| !t.is_null())
+        && matches!(
+            payload["action"].as_str(),
+            Some("create_pr" | "commit_push_pr")
+        );
+    let scopes: &[&str] = if links_thread {
+        &[scope, READ]
+    } else {
+        &[scope]
+    };
+    if let Some(denied) = require(session, scopes) {
         return Some(denied);
     }
     let broadcaster = broadcaster::get();
@@ -91,6 +109,10 @@ async fn handle(state: &SharedState, tag: &str, payload: &Value) -> Result<Reply
                 Ok(result) => success(result),
                 Err(error) => git_error(&error),
             }
+        }
+        "git.runStackedAction" => {
+            let (rx, exit) = stacked::start(payload.clone());
+            Reply::FeedThenExit(rx, exit)
         }
         "vcs.listRefs" => match refs::list_refs(payload).await {
             Ok(result) => success(result),
