@@ -221,6 +221,33 @@ fn run(
                 );
             }
         }
+        // The terminal drawer, through the same handlers as its buttons and keys.
+        "terminal" => workspace.toggle_terminal(window, cx),
+        "terminal-new" => workspace
+            .terminal
+            .update(cx, |drawer, cx| drawer.new_terminal(window, cx)),
+        "terminal-split" => {
+            let split = if rest == "vertical" {
+                crate::terminal::drawer::Split::Vertical
+            } else {
+                crate::terminal::drawer::Split::Horizontal
+            };
+            workspace
+                .terminal
+                .update(cx, |drawer, cx| drawer.split(split, window, cx));
+        }
+        "terminal-close" => workspace
+            .terminal
+            .update(cx, |drawer, cx| drawer.request_close(None, cx)),
+        // `confirm` / `cancel`: answers the open confirmation dialog.
+        "confirm" | "cancel" => workspace.answer_confirm(command == "confirm", window, cx),
+        // `terminal-type <text>`: `\n` becomes Enter.
+        "terminal-type" => {
+            let data = rest.replace("\\n", "\r");
+            workspace
+                .terminal
+                .update(cx, |drawer, cx| drawer.write_active(data, cx));
+        }
         // The right panel and its Device surface, through the same handlers as the UI.
         "right-panel" => {
             if workspace.right_panel_open != (rest != "close") {

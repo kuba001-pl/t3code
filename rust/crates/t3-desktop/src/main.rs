@@ -10,10 +10,12 @@ mod device_frame;
 mod device_panel;
 mod device_stream;
 mod device_video;
+mod dialog;
 mod model_name;
 mod project_icon;
 mod session;
 mod sidebar;
+mod terminal;
 mod theme;
 mod thread_view;
 mod time;
@@ -88,6 +90,7 @@ fn main() {
             gpui_kit::init(cx);
             assets::load_fonts(cx);
             set_appearance(system_appearance(cx), cx);
+            terminal::drawer::bind_keys(cx);
             cx.on_action(|_: &ToggleAppearance, cx| {
                 let next = if cx.global::<Theme>().is_dark() {
                     Appearance::Light

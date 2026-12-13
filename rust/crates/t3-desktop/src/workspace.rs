@@ -13,6 +13,7 @@ use crate::composer::Composer;
 use crate::device_panel::DevicePanel;
 use crate::session::{Connection, Session};
 use crate::sidebar::Sidebar;
+use crate::terminal::drawer::{ConfirmClose, TerminalDrawer, ToggleTerminal};
 use crate::theme::{RADIUS, RADIUS_2XL, RADIUS_XL, SIDEBAR_WIDTH};
 use crate::thread_view::ThreadView;
 use crate::ui::{ButtonKind, button, icon, theme};
@@ -31,6 +32,14 @@ pub struct Workspace {
     pub sidebar_open: bool,
     pub device_panel: Entity<DevicePanel>,
     pub right_panel_open: bool,
+    pub terminal: Entity<TerminalDrawer>,
+    /// A destructive confirmation waiting for an answer (`ConfirmDialogHost`).
+    confirm: Option<PendingConfirm>,
+}
+
+struct PendingConfirm {
+    dialog: crate::dialog::Confirm,
+    on_confirm: Box<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>,
 }
 
 impl Workspace {
@@ -45,6 +54,38 @@ impl Workspace {
         let pairing_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Paste a one-time token or pairing secret")
         });
+        let terminal = cx.new(|cx| TerminalDrawer::new(session.clone(), cx));
+        cx.subscribe(&terminal, |this, _, event: &ConfirmClose, cx| {
+            let thread_id = event.thread_id.clone();
+            let terminal_id = event.terminal_id.clone();
+            this.confirm = Some(PendingConfirm {
+                dialog: crate::dialog::Confirm {
+                    title: format!("Close terminal \"{}\"?", event.label).into(),
+                    description: Some(
+                        "This stops the running process and clears its history.".into(),
+                    ),
+                },
+                on_confirm: Box::new(move |this, window, cx| {
+                    this.terminal.update(cx, |drawer, cx| {
+                        drawer.close(&thread_id, &terminal_id, window, cx);
+                    });
+                }),
+            });
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&terminal, |this, terminal, cx| {
+            let open = terminal.read(cx).is_open(cx);
+            let available = terminal.read(cx).available(cx);
+            this.thread_view_entity.update(cx, |view, cx| {
+                if view.terminal_open != open || view.terminal_available != available {
+                    view.terminal_open = open;
+                    view.terminal_available = available;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         Self {
             session,
@@ -57,7 +98,46 @@ impl Workspace {
             sidebar_open: true,
             device_panel,
             right_panel_open: false,
+            terminal,
+            confirm: None,
         }
+    }
+
+    pub fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_open = self.terminal.read(cx).is_open(cx);
+        self.terminal
+            .update(cx, |drawer, cx| drawer.toggle(window, cx));
+        if was_open {
+            self.composer
+                .update(cx, |composer, cx| composer.focus(window, cx));
+        }
+    }
+
+    /// Answers the pending confirmation: Confirm runs its action, Cancel just dismisses.
+    pub fn answer_confirm(&mut self, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pending) = self.confirm.take()
+            && accept
+        {
+            (pending.on_confirm)(self, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn confirm_dialog(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let pending = self.confirm.as_ref()?;
+        let theme = theme(cx).clone();
+        let cancel = cx.entity().downgrade();
+        let accept = cx.entity().downgrade();
+        Some(crate::dialog::render(
+            &pending.dialog,
+            &theme,
+            move |window, cx| {
+                let _ = cancel.update(cx, |this, cx| this.answer_confirm(false, window, cx));
+            },
+            move |window, cx| {
+                let _ = accept.update(cx, |this, cx| this.answer_confirm(true, window, cx));
+            },
+        ))
     }
 
     /// The header's right-panel toggle.
@@ -261,6 +341,7 @@ impl Render for Workspace {
         let theme = theme(cx).clone();
         let root = div()
             .id("workspace")
+            .relative()
             .size_full()
             .bg(theme.background)
             .font_family(UI_FONT)
@@ -275,6 +356,9 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &ToggleRightPanel, _, cx| {
                 this.toggle_right_panel(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTerminal, window, cx| {
+                this.toggle_terminal(window, cx);
             }));
         match connection {
             Connection::Pairing { error, busy } => root.child(self.pairing_screen(error, busy, cx)),
@@ -306,10 +390,20 @@ impl Render for Workspace {
                             ),
                         )
                     })
+                    // The chat column: thread, then the terminal drawer across its width.
                     .child(
-                        self.thread_view
-                            .clone()
-                            .cached(StyleRefinement::default().flex_1().h_full().min_w_0()),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .h_full()
+                            .min_w_0()
+                            .child(
+                                self.thread_view
+                                    .clone()
+                                    .cached(StyleRefinement::default().flex_1().min_h_0().w_full()),
+                            )
+                            .child(self.terminal.clone()),
                     )
                     .when(self.right_panel_open, |row| {
                         row.child(
@@ -325,5 +419,6 @@ impl Render for Workspace {
                     }),
             ),
         }
+        .children(self.confirm_dialog(cx))
     }
 }
