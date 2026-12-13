@@ -67,7 +67,7 @@ pub fn shape(platform: &str, name: &str, portrait_aspect: f32) -> Shape {
         || word("tablet")
         || (!word("iphone") && !word("phone") && portrait_aspect >= 0.6);
     match (platform == "ios", tablet) {
-        (true, true) | (false, true) => IOS_TABLET,
+        (_, true) => IOS_TABLET,
         (true, false) => IOS_PHONE,
         (false, false) => ANDROID_PHONE,
     }
