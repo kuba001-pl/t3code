@@ -16,6 +16,7 @@ mod agent_device;
 mod android;
 mod ax;
 pub mod live;
+pub mod pixels;
 mod process;
 mod x86sim;
 
@@ -29,7 +30,7 @@ use serde::Serialize;
 pub use agent_device::AgentDeviceBackend;
 pub use android::AndroidBackend;
 pub use ax::{AxNode, Rect, Snapshot};
-pub use live::{LiveFrame, LiveFrames, PixelFormat};
+pub use live::{FrameRing, LiveFrame, LiveFrames, PixelFormat, RingWriter, ring_poll_interval};
 pub use x86sim::{PRESETS, Preset, X86SimBackend};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -405,6 +406,11 @@ pub trait DeviceBackend: Send + Sync + 'static {
             id.to_owned(),
             std::time::Duration::from_millis(500),
         ))
+    }
+    /// A shared-memory frame ring the device itself publishes (x86sim), which a viewer on this
+    /// machine reads directly instead of anything [`DeviceBackend::live`] produces.
+    async fn frame_ring(&self, _id: &str) -> Option<PathBuf> {
+        None
     }
 }
 

@@ -154,8 +154,23 @@ pub(crate) fn poll_screenshots<B: DeviceBackend + ?Sized + 'static>(
 const RING_MAGIC: &[u8; 4] = b"SFBR";
 const RING_HDR: u64 = 4096;
 const SLOT_RECS: usize = 4;
-/// How often the header is checked for a new frame: one 192-byte read.
-const RING_POLL: Duration = Duration::from_millis(16);
+/// How often the header is checked for a new frame (one 192-byte read): often while the screen
+/// moves, so a frame waits at most a couple of milliseconds, and rarely once it has been still.
+const RING_POLL_ACTIVE: Duration = Duration::from_millis(2);
+const RING_POLL_IDLE: Duration = Duration::from_millis(12);
+/// How long after the last new frame the screen counts as moving.
+const RING_ACTIVE_FOR: Duration = Duration::from_millis(500);
+/// Slots a ring this crate writes keeps, like x86sim's.
+const RING_SLOTS: usize = 3;
+
+/// How long a ring reader sleeps before looking again, given when it last saw a new frame.
+pub fn ring_poll_interval(last_frame: Instant) -> Duration {
+    if last_frame.elapsed() < RING_ACTIVE_FOR {
+        RING_POLL_ACTIVE
+    } else {
+        RING_POLL_IDLE
+    }
+}
 /// Readers keep `want_ns` this far ahead so simfb publishes every present, not one a second.
 const WANT_AHEAD: Duration = Duration::from_secs(3);
 
@@ -173,7 +188,9 @@ fn wall_ns() -> u64 {
         .map_or(0, |d| d.as_nanos() as u64)
 }
 
-struct Ring {
+/// A reader of an x86sim frame ring (or one [`RingWriter`] keeps): the newest frame, copied out
+/// with `pread`, so a viewer on this machine gets every frame without any encoding.
+pub struct FrameRing {
     file: File,
     ino: u64,
     len: u64,
@@ -239,8 +256,8 @@ fn latest_slot(header: &[u8], file_len: u64, seen: u64) -> Option<Slot> {
     })
 }
 
-impl Ring {
-    fn open(path: &PathBuf) -> Option<Self> {
+impl FrameRing {
+    pub fn open(path: &std::path::Path) -> Option<Self> {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -257,7 +274,7 @@ impl Ring {
 
     /// The latest frame, if its sequence is not `seen`. A slot rewritten while it was copied is
     /// read again.
-    fn latest(&self, seen: u64) -> std::io::Result<Option<(u64, LiveFrame)>> {
+    pub fn latest(&self, seen: u64) -> std::io::Result<Option<(u64, LiveFrame)>> {
         let mut header = [0u8; 64 + 32 * SLOT_RECS];
         self.file.read_exact_at(&mut header, 0)?;
         let Some(slot) = latest_slot(&header, self.len, seen) else {
@@ -284,9 +301,116 @@ impl Ring {
         Ok(Some((slot.seq, frame)))
     }
 
-    fn want_frames(&self) {
+    /// Asks the simulator to publish every present for the next few seconds; call about once a
+    /// second while watching. Rings this crate writes ignore it.
+    pub fn want_frames(&self) {
         let until = wall_ns() + WANT_AHEAD.as_nanos() as u64;
         let _ = self.file.write_all_at(&until.to_le_bytes(), 48);
+    }
+
+    /// The file at `path` is no longer this ring (a reboot replaced it, or it is gone). Also picks
+    /// up a length change.
+    pub fn replaced(&mut self, path: &std::path::Path) -> bool {
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.ino() == self.ino => {
+                self.len = meta.len();
+                false
+            }
+            _ => true,
+        }
+    }
+}
+
+/// Publishes frames into a ring in x86sim's layout, so a viewer on this machine reads them the way
+/// it reads a simulator's. The file is removed when the writer drops.
+pub struct RingWriter {
+    file: File,
+    path: PathBuf,
+    slot_bytes: u64,
+    seq: u64,
+    latest: u32,
+    scaler: crate::pixels::Scaler,
+}
+
+impl RingWriter {
+    pub fn create(path: PathBuf) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)?;
+        let mut header = vec![0u8; RING_HDR as usize];
+        header[0..4].copy_from_slice(RING_MAGIC);
+        header[4..8].copy_from_slice(&3u32.to_le_bytes());
+        header[8..12].copy_from_slice(&(RING_SLOTS as u32).to_le_bytes());
+        file.write_all_at(&header, 0)?;
+        Ok(Self {
+            file,
+            path,
+            slot_bytes: 0,
+            seq: 0,
+            latest: 0,
+            scaler: crate::pixels::Scaler::default(),
+        })
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// Writes `frame` (as packed BGRA) into a slot readers are not on, then makes it the latest.
+    /// A frame larger than the slots grows the file.
+    pub fn publish(&mut self, frame: crate::pixels::View<'_>) -> std::io::Result<()> {
+        let (width, height) = (frame.width, frame.height);
+        let packed;
+        let bgra: &[u8] = if frame.format == PixelFormat::Bgra && frame.stride == width * 4 {
+            &frame.data[..(width * height * 4) as usize]
+        } else {
+            packed = self
+                .scaler
+                .bgra(frame, width, height)
+                .ok_or_else(|| std::io::Error::other("malformed frame"))?;
+            &packed
+        };
+        let len = bgra.len() as u64;
+        if len > self.slot_bytes {
+            // Readers check every slot against the file's length, so grow before advertising it.
+            let slot_bytes = len.next_multiple_of(4096);
+            self.file
+                .set_len(RING_HDR + slot_bytes * RING_SLOTS as u64)?;
+            self.file
+                .write_all_at(&(slot_bytes as u32).to_le_bytes(), 12)?;
+            self.slot_bytes = slot_bytes;
+        }
+        let slot = (self.latest + 1) % RING_SLOTS as u32;
+        let record = 64 + 32 * u64::from(slot);
+        self.file.write_all_at(&0u64.to_le_bytes(), record)?;
+        self.file
+            .write_all_at(bgra, RING_HDR + u64::from(slot) * self.slot_bytes)?;
+        self.seq += 1;
+        let mut rec = [0u8; 32];
+        rec[0..8].copy_from_slice(&self.seq.to_le_bytes());
+        rec[8..16].copy_from_slice(&wall_ns().to_le_bytes());
+        rec[16..20].copy_from_slice(&width.to_le_bytes());
+        rec[20..24].copy_from_slice(&height.to_le_bytes());
+        rec[24..28].copy_from_slice(&(width * 4).to_le_bytes());
+        self.file.write_all_at(&rec, record)?;
+        let mut size = [0u8; 12];
+        size[0..4].copy_from_slice(&width.to_le_bytes());
+        size[4..8].copy_from_slice(&height.to_le_bytes());
+        size[8..12].copy_from_slice(&(width * 4).to_le_bytes());
+        self.file.write_all_at(&size, 16)?;
+        self.file.write_all_at(&slot.to_le_bytes(), 40)?;
+        self.file.write_all_at(&self.seq.to_le_bytes(), 32)?;
+        self.latest = slot;
+        Ok(())
+    }
+}
+
+impl Drop for RingWriter {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -306,17 +430,18 @@ pub(crate) fn follow_ring(path: PathBuf) -> LiveFrames {
     std::thread::Builder::new()
         .name("t3-x86sim-ring".into())
         .spawn(move || {
-            let mut ring: Option<Ring> = None;
+            let mut ring: Option<FrameRing> = None;
             let mut seen = 0;
             let mut checked = Instant::now() - Duration::from_secs(10);
             let mut missing_since: Option<Instant> = None;
+            let mut last_frame = Instant::now();
             while !tx.is_closed() {
                 if checked.elapsed() >= Duration::from_secs(1) {
                     checked = Instant::now();
                     let meta = std::fs::metadata(&path).ok();
                     let current = meta.as_ref().map(MetadataExt::ino);
                     if current.is_none() || ring.as_ref().map(|r| r.ino) != current {
-                        ring = Ring::open(&path);
+                        ring = FrameRing::open(&path);
                         seen = 0;
                     } else if let (Some(ring), Some(meta)) = (ring.as_mut(), meta) {
                         ring.len = meta.len();
@@ -344,6 +469,7 @@ pub(crate) fn follow_ring(path: PathBuf) -> LiveFrames {
                     match current.latest(seen) {
                         Ok(Some((seq, frame))) => {
                             seen = seq;
+                            last_frame = Instant::now();
                             if !offer(&tx, Ok(frame)) {
                                 return;
                             }
@@ -352,7 +478,7 @@ pub(crate) fn follow_ring(path: PathBuf) -> LiveFrames {
                         Err(_) => ring = None,
                     }
                 }
-                std::thread::sleep(RING_POLL);
+                std::thread::sleep(ring_poll_interval(last_frame));
             }
         })
         .expect("ring thread");

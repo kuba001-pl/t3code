@@ -405,6 +405,10 @@ impl DeviceBackend for X86SimBackend {
     async fn live(self: Arc<Self>, id: &str, _max_side: u32) -> Result<LiveFrames> {
         Ok(live::follow_ring(self.ring(id).await?))
     }
+
+    async fn frame_ring(&self, id: &str) -> Option<PathBuf> {
+        self.ring(id).await.ok()
+    }
 }
 
 impl X86SimBackend {
