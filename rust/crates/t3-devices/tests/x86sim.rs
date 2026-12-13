@@ -9,13 +9,19 @@ use t3_devices::{Button, DeviceBackend, Input, Level, Swipe, Target, X86SimBacke
 /// A 1x1 PNG.
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\rIDATx\x9cc\0\x01\0\0\x05\0\x01\r\n-\xb4\0\0\0\0IEND\xaeB`\x82";
 
+/// Tests run on parallel threads: a stub script still open for writing in one test is inherited
+/// by another test's forked child, and exec then fails with ETXTBSY. One stub at a time.
+static STUBS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct Stub {
     dir: tempfile::TempDir,
     backend: X86SimBackend,
+    _serial: tokio::sync::MutexGuard<'static, ()>,
 }
 
 impl Stub {
-    fn new() -> Self {
+    async fn new() -> Self {
+        let serial = STUBS.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/x86sim");
         for entry in std::fs::read_dir(fixtures).unwrap() {
@@ -30,6 +36,7 @@ impl Stub {
         Self {
             backend: X86SimBackend::with_binary(bin),
             dir,
+            _serial: serial,
         }
     }
 
@@ -48,7 +55,7 @@ impl Stub {
 
 #[tokio::test]
 async fn readiness_reports_missing_xcode_parts() {
-    let stub = Stub::new();
+    let stub = Stub::new().await;
     let readiness = stub.backend.readiness().await;
     assert!(!readiness.ready);
     let failed: Vec<_> = readiness
@@ -62,7 +69,7 @@ async fn readiness_reports_missing_xcode_parts() {
 
 #[tokio::test]
 async fn boot_creates_a_preset_then_waits_for_home() {
-    let stub = Stub::new();
+    let stub = Stub::new().await;
     // Nothing is made yet: every preset is listed, off, ready to be created by its first start.
     let listed = stub.backend.list().await.unwrap();
     assert_eq!(listed.len(), t3_devices::PRESETS.len());
@@ -92,7 +99,7 @@ async fn boot_creates_a_preset_then_waits_for_home() {
 
 #[tokio::test]
 async fn boot_rejects_unknown_names() {
-    let stub = Stub::new();
+    let stub = Stub::new().await;
     let err = stub.backend.boot("my-phone").await.unwrap_err();
     assert!(err.to_string().contains("iphone-18-pro"), "{err}");
     let err = stub.backend.boot("--help").await.unwrap_err();
@@ -101,7 +108,7 @@ async fn boot_rejects_unknown_names() {
 
 #[tokio::test]
 async fn snapshot_keeps_x86sim_refs() {
-    let stub = Stub::new();
+    let stub = Stub::new().await;
     let snapshot = stub.backend.snapshot("iphone-18-pro").await.unwrap();
     // snapshot.json is real output from an iPhone 18 Pro on its home screen.
     assert_eq!(snapshot.app.as_deref(), Some("com.apple.springboard"));
@@ -121,7 +128,7 @@ async fn snapshot_keeps_x86sim_refs() {
 
 #[tokio::test]
 async fn input_maps_to_x86sim_verbs() {
-    let stub = Stub::new();
+    let stub = Stub::new().await;
     let id = "iphone-18-pro";
     let inputs = [
         Input::Tap {
@@ -174,7 +181,7 @@ async fn input_maps_to_x86sim_verbs() {
 
 #[tokio::test]
 async fn screenshot_and_record_write_files() {
-    let stub = Stub::new();
+    let stub = Stub::new().await;
     let frame = stub.backend.screenshot("iphone-18-pro").await.unwrap();
     assert_eq!((frame.width, frame.height), (1, 1));
 
@@ -194,7 +201,7 @@ async fn screenshot_and_record_write_files() {
 
 #[tokio::test]
 async fn failures_carry_x86sim_stderr() {
-    let stub = Stub::new();
+    let stub = Stub::new().await;
     let err = stub
         .backend
         .launch("other", "com.example")
