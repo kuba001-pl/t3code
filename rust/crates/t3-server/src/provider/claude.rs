@@ -14,11 +14,13 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use super::claude_adapter::{self, ClaudeContext, ClaudeTurn, Pending};
+use super::mcp::McpLease;
 use super::stream_json::StreamJsonClient;
 use super::{
     ProviderError, Providers, RunStartContext, Started, Writer, begin_run, canonical_session,
     checkpoint_effects, failed, finalize, instance_config, lock, run_settled, session_events,
 };
+use crate::mcp::sessions::McpProviderSessionConfig;
 use crate::orchestration::{ids, str_field};
 
 /// `ClaudeProviderCapabilitiesV2`, reduced to what this port implements: no fork, rollback,
@@ -124,15 +126,25 @@ pub fn permission_mode(runtime_mode: &str, interaction_mode: &str) -> &'static s
 /// `buildRuntimeInstructions({harness: "Claude Code"})`: the system prompt append.
 const RUNTIME_INSTRUCTIONS: &str = "<runtime_info>In case you're asked: you are running in T3 Code through the Claude Code harness. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>\n\n<pull_request_linking>\nLink each PR you create, take over, or push to: link_pull_request, or link_pull_requests for several, full URL, every stack layer, as your next call. Host tools don't link for you. If linking fails, say so. Skip PRs you only read or review and PRs named only as background. Call watch_pull_request when asked to monitor or babysit, or when work you were asked to do, such as a merge, still waits on checks or reviews, even after an earlier unwatch. Finish any needed branch update and push first, then watch and end your turn. Otherwise act now or hand back. Delegated children never watch, even if the brief says babysit. After PR work, a child's last line is: PR <full URL>, head <SHA>, checks and reviews <state>. Links and watches persist across pushes. For PR waits, no sleep, loops, gh --watch, Monitor or ScheduleWakeup. Before handback, call unwatch_pull_request on any PR you watch. When pull_request_* tools are listed, use them, ci_logs and ci_rerun for PRs and checks, not forge CLIs, unless the user asks. pull_request_create links for you.\nIf available, call link_issue for each issue you take on or file, even via CLI; skip issues you only read.\n</pull_request_linking>";
 
+/// `request_secret` can wait an hour; exceed Claude's default 60 s MCP timeout.
+const T3_MCP_TOOL_TIMEOUT_MS: u64 = 65 * 60 * 1000;
+/// `CLAUDE_T3_MCP_TOOL_WILDCARD`: T3's tools are pre-approved (`claudeMcpQueryOverrides`).
+const T3_MCP_TOOL_WILDCARD: &str = "mcp__t3-code__*";
+/// `CLAUDE_MCP_REGISTRATION_TIMEOUT`.
+const MCP_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// T3 Code's own MCP server for a thread, as the `mcp_set_servers` control request carries it.
-///
-/// This is where the thread-bound MCP server and its token plug in once the server issues
-/// per-session MCP tokens: return `{"t3-code": {"type": "http", "url": "<origin>/mcp",
-/// "headers": {"Authorization": "Bearer <token>"}, "timeout": 3900000}}` (what the TS adapter
-/// sends) and add `--allowedTools=mcp__t3-code__*` in [`session_args`]. Until then turns run
-/// without T3 tools.
-fn t3_mcp_servers(_thread_id: &str) -> Option<Value> {
-    None
+/// It goes over stdin so the credential stays out of argv and inherited environments.
+fn t3_mcp_servers(session: Option<&McpProviderSessionConfig>) -> Option<Value> {
+    let session = session?;
+    Some(json!({
+        "t3-code": {
+            "type": "http",
+            "url": session.endpoint,
+            "headers": {"Authorization": session.authorization_header},
+            "timeout": T3_MCP_TOOL_TIMEOUT_MS,
+        },
+    }))
 }
 
 /// The default effort of a catalog model (`compileClaudeModelSelection`).
@@ -152,11 +164,13 @@ fn default_effort(model: &str) -> Option<String> {
         })
 }
 
+/// The SDK's argv for this session (`ProcessTransport`'s flag order).
 fn session_args(
     start: &RunStartContext,
     attachments: &str,
     native_id: &str,
     resume: bool,
+    t3_mcp: bool,
 ) -> Vec<String> {
     let mut args = stream_json_args();
     args.push("--thinking=adaptive".into());
@@ -172,6 +186,12 @@ fn session_args(
     }
     args.push(format!("--model={}", start.model()));
     args.push("--permission-prompt-tool=stdio".into());
+    if resume {
+        args.push(format!("--resume={native_id}"));
+    }
+    if t3_mcp {
+        args.push(format!("--allowedTools={T3_MCP_TOOL_WILDCARD}"));
+    }
     args.push("--tools=default".into());
     let mode = permission_mode(&start.runtime_mode, &start.interaction_mode);
     args.push(format!("--permission-mode={mode}"));
@@ -181,11 +201,9 @@ fn session_args(
     args.push("--include-partial-messages".into());
     args.push(format!("--add-dir={}", start.cwd));
     args.push(format!("--add-dir={attachments}"));
-    args.push(if resume {
-        format!("--resume={native_id}")
-    } else {
-        format!("--session-id={native_id}")
-    });
+    if !resume {
+        args.push(format!("--session-id={native_id}"));
+    }
     args.extend(["--thinking-display".into(), "summarized".into()]);
     args.extend([
         "--settings".into(),
@@ -211,6 +229,16 @@ pub struct ClaudeSession {
     process_gone: std::sync::atomic::AtomicBool,
     /// The ledger this process's next result grows from.
     ledger: Mutex<Option<claude_adapter::Ledger>>,
+    /// This process's hold on the thread's MCP credential, released when the CLI ends.
+    mcp: Mutex<Option<McpLease>>,
+}
+
+impl ClaudeSession {
+    /// Closes the CLI; the credential it held ends with it.
+    async fn close(&self) {
+        self.client.close().await;
+        lock(&self.mcp).take();
+    }
 }
 
 struct ActiveTurn {
@@ -289,8 +317,18 @@ impl Sessions {
             .map(|(_, s)| s)
             .collect();
         for session in sessions {
-            session.client.close().await;
+            session.close().await;
         }
+    }
+
+    /// `provider-session.detach`: a Claude session serves one thread, so detaching releases its
+    /// CLI. `false` when the session is not a Claude session.
+    pub async fn detach(&self, provider_session_id: &str) -> bool {
+        let Some(session) = self.by_session.lock().await.remove(provider_session_id) else {
+            return false;
+        };
+        session.close().await;
+        true
     }
 }
 
@@ -352,12 +390,20 @@ async fn open_session(
     write(open_phase)
         .await
         .map_err(|error| failed(error.to_string()))?;
+    // `prepareMcpSession` before the process opens; an issued credential that no process
+    // ends up holding is revoked with the failed open.
+    let prepared = start.prepare_mcp(providers, false);
+    let lease = prepared
+        .as_ref()
+        .map(|(credential, _)| providers.mcp.hold(credential));
+    let mcp_servers = t3_mcp_servers(prepared.as_ref().map(|(credential, _)| credential));
     let attachments = providers.engine().config.state_dir.join("attachments");
     let mut args = session_args(
         start,
         &attachments.display().to_string(),
         &native_id,
         resume,
+        mcp_servers.is_some(),
     );
     args.extend(base.launch_args.iter().cloned());
     let mut env = base.env.clone();
@@ -388,12 +434,41 @@ async fn open_session(
         client.kill().await;
         return Err(error);
     }
-    if let Some(servers) = t3_mcp_servers(&start.thread_id) {
+    if let Some(servers) = mcp_servers {
         let _ = write("mcp").await;
-        let _ = client
-            .control(json!({"subtype": "mcp_set_servers", "servers": servers}))
-            .await;
+        let registered = tokio::time::timeout(
+            MCP_REGISTRATION_TIMEOUT,
+            client.control(json!({"subtype": "mcp_set_servers", "servers": servers})),
+        )
+        .await;
         let _ = write(open_phase).await;
+        // Errors can echo headers: only server names are logged.
+        match registered {
+            Err(_) => {
+                client.kill().await;
+                return Err(failed(
+                    "Claude Code did not register T3 Code's MCP server within 90 seconds.",
+                ));
+            }
+            Ok(Ok(result)) => {
+                let failed: Vec<&String> = result["errors"]
+                    .as_object()
+                    .map(|errors| errors.keys().collect())
+                    .unwrap_or_default();
+                if !failed.is_empty() {
+                    eprintln!(
+                        "claude: MCP servers unavailable for thread {}: {failed:?}",
+                        start.thread_id
+                    );
+                }
+            }
+            Ok(Err(_)) => {
+                eprintln!(
+                    "claude: MCP servers unavailable for thread {}: [\"t3-code\"]",
+                    start.thread_id
+                );
+            }
+        }
     }
     let ledger = if resume {
         lock(&providers.claude.ledgers).get(&native_id).cloned()
@@ -413,6 +488,7 @@ async fn open_session(
         resumed: resume,
         process_gone: std::sync::atomic::AtomicBool::new(false),
         ledger: Mutex::new(ledger),
+        mcp: Mutex::new(lease),
     }))
 }
 
@@ -654,7 +730,7 @@ async fn stop_idle(
         }
         sessions.remove(provider_session_id);
     }
-    session.client.close().await;
+    session.close().await;
     let mut payload = session.payload.clone();
     payload["status"] = json!("stopped");
     let event = phase_event(&session.thread_id, &payload, None);
@@ -751,7 +827,7 @@ async fn run_turn(
                 let _ = client.control(json!({"subtype": "interrupt"})).await;
                 // Stop closes the query; the CLI's exit settles the turn.
                 session.process_gone.store(true, Ordering::Relaxed);
-                client.close().await;
+                session.close().await;
             }
             () = &mut stopped, if !settled_by_stop => {
                 settled_by_stop = true;
@@ -814,6 +890,7 @@ async fn run_turn(
     }
     if result.is_none() && !session.process_gone.load(Ordering::Relaxed) {
         // The CLI exited: the next turn resumes the session in a new process.
+        lock(&session.mcp).take();
         providers
             .claude
             .by_session

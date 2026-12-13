@@ -8,7 +8,6 @@
 //! session never does.
 
 use super::registry::{Registry, ThreadCredential};
-use crate::auth::Auth;
 use crate::config::ServerConfig;
 
 /// What a provider session's credential is for.
@@ -68,13 +67,13 @@ pub fn endpoint(config: &ServerConfig, port: u16) -> String {
 /// Issues a new credential. Revoke the thread's previous one first
 /// (`Registry::revoke_provider_session`) when it replaces it, as `prepareMcpSession` does.
 pub fn issue(
-    auth: &Auth,
+    registry: &Registry,
     environment_id: &str,
     endpoint: &str,
     request: &CredentialRequest<'_>,
 ) -> McpProviderSessionConfig {
     let scope = scope(request);
-    let token = auth.thread_credentials.issue(scope.clone());
+    let token = registry.issue(scope.clone());
     config(scope, environment_id, endpoint, &token)
 }
 
@@ -121,6 +120,7 @@ fn config(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::Auth;
 
     #[test]
     fn issues_a_thread_bound_credential_the_server_verifies() {
@@ -145,7 +145,7 @@ mod tests {
         };
         let endpoint = endpoint(&config, 3794);
         assert_eq!(endpoint, "http://127.0.0.1:3794/mcp");
-        let issued = issue(&auth, "env-1", &endpoint, &request);
+        let issued = issue(&auth.thread_credentials, "env-1", &endpoint, &request);
         assert_eq!(
             issued.capabilities,
             [
@@ -163,7 +163,7 @@ mod tests {
         assert_eq!(verified.provider_session_id, issued.provider_session_id);
         assert_eq!(verified.capabilities, issued.capabilities);
         // Each provider session gets its own credential.
-        let again = issue(&auth, "env-1", &endpoint, &request);
+        let again = issue(&auth.thread_credentials, "env-1", &endpoint, &request);
         assert_ne!(again.provider_session_id, issued.provider_session_id);
         auth.thread_credentials
             .revoke_provider_session(&issued.provider_session_id);

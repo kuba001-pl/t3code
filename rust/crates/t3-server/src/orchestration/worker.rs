@@ -486,7 +486,11 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
         "provider-session.detach" => {
             orchestrator
                 .providers
-                .detach(str_field(payload, "providerSessionId").unwrap_or_default())
+                .detach(
+                    &effect.thread_id,
+                    str_field(payload, "providerSessionId").unwrap_or_default(),
+                    payload["revokeMcpCredential"] == true,
+                )
                 .await;
             Ok(())
         }
@@ -557,7 +561,7 @@ async fn execute_rollback(
             .unwrap_or_default()
             .to_owned(),
     );
-    let (session_payload, model) = orchestrator
+    let (session_payload, model, subagent) = orchestrator
         .engine
         .read(move |connection| {
             let session = super::sink::read_payload(
@@ -577,7 +581,10 @@ async fn execute_rollback(
                 .and_then(|thread| str_field(&thread["modelSelection"], "model"))
                 .unwrap_or_default()
                 .to_owned();
-            Ok((session, model))
+            let subagent = thread
+                .as_ref()
+                .is_some_and(|thread| thread["lineage"]["relationshipToParent"] == "subagent");
+            Ok((session, model, subagent))
         })
         .await
         .map_err(|error| error.to_string())?;
@@ -589,6 +596,7 @@ async fn execute_rollback(
             model: &model,
             provider_thread: &prepared.provider_thread,
             session_payload,
+            subagent,
             rewind: prepared.rewinds_provider(),
         })
         .await

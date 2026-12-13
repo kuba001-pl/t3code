@@ -19,6 +19,8 @@ pub struct RollbackTarget<'a> {
     pub model: &'a str,
     pub provider_thread: &'a Value,
     pub session_payload: Option<Value>,
+    /// A delegated child task's thread.
+    pub subagent: bool,
     /// Whether the conversation moves (some runs are discarded and the provider ever started).
     pub rewind: bool,
 }
@@ -67,6 +69,7 @@ impl Providers {
                     provider_turn_ordinal: 0,
                     project_id: String::new(),
                     streaming: streaming::Mode::Paragraph,
+                    subagent: target.subagent,
                 };
                 let (session, payload) = self
                     .open_session(
