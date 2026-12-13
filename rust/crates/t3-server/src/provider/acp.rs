@@ -51,8 +51,24 @@ enum Waiter {
 
 type Pending = Arc<std::sync::Mutex<HashMap<i64, Waiter>>>;
 
+/// How to start an agent process.
+pub struct Spawn<'a> {
+    pub command: &'a str,
+    pub args: &'a [String],
+    pub cwd: &'a Path,
+    /// Variables set on top of the server's environment.
+    pub env: Vec<(String, String)>,
+    /// Variables removed from the inherited environment.
+    pub env_remove: Vec<&'static str>,
+    /// Codex's app-server speaks JSON-RPC without the `"jsonrpc"` member.
+    pub jsonrpc_member: bool,
+    /// Prefix for the agent's stderr lines in the server log.
+    pub log_label: &'static str,
+}
+
 pub struct AcpClient {
-    stdin: Mutex<ChildStdin>,
+    stdin: Mutex<Option<ChildStdin>>,
+    jsonrpc_member: bool,
     next_id: AtomicI64,
     pending: Pending,
     child: Mutex<Child>,
@@ -65,9 +81,28 @@ impl AcpClient {
         args: &[String],
         cwd: &Path,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<Inbound>), AcpError> {
-        let mut child = Command::new(command)
-            .args(args)
-            .current_dir(cwd)
+        Self::spawn_with(&Spawn {
+            command,
+            args,
+            cwd,
+            env: Vec::new(),
+            env_remove: Vec::new(),
+            jsonrpc_member: true,
+            log_label: "acp agent",
+        })
+    }
+
+    pub fn spawn_with(
+        spec: &Spawn<'_>,
+    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<Inbound>), AcpError> {
+        let mut command = Command::new(spec.command);
+        command.args(spec.args).current_dir(spec.cwd);
+        for name in &spec.env_remove {
+            command.env_remove(name);
+        }
+        command.envs(spec.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        let label = spec.log_label;
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -80,7 +115,7 @@ impl AcpClient {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    eprintln!("acp agent: {line}");
+                    eprintln!("{label}: {line}");
                 }
             });
         }
@@ -148,7 +183,8 @@ impl AcpClient {
         });
         Ok((
             Arc::new(Self {
-                stdin: Mutex::new(stdin),
+                stdin: Mutex::new(Some(stdin)),
+                jsonrpc_member: spec.jsonrpc_member,
                 next_id: AtomicI64::new(1),
                 pending,
                 child: Mutex::new(child),
@@ -157,10 +193,16 @@ impl AcpClient {
         ))
     }
 
-    async fn write(&self, message: Value) -> Result<(), AcpError> {
+    async fn write(&self, mut message: Value) -> Result<(), AcpError> {
+        if !self.jsonrpc_member
+            && let Value::Object(object) = &mut message
+        {
+            object.remove("jsonrpc");
+        }
         let mut line = message.to_string();
         line.push('\n');
-        let mut stdin = self.stdin.lock().await;
+        let mut guard = self.stdin.lock().await;
+        let stdin = guard.as_mut().ok_or(AcpError::Closed)?;
         stdin
             .write_all(line.as_bytes())
             .await
@@ -194,7 +236,17 @@ impl AcpClient {
     }
 
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), AcpError> {
-        self.write(json!({"jsonrpc": "2.0", "method": method, "params": params}))
+        let message = if params.is_null() {
+            json!({"jsonrpc": "2.0", "method": method})
+        } else {
+            json!({"jsonrpc": "2.0", "method": method, "params": params})
+        };
+        self.write(message).await
+    }
+
+    /// Answers an agent request with a JSON-RPC error.
+    pub async fn respond_error(&self, id: Value, code: i64, message: &str) -> Result<(), AcpError> {
+        self.write(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}))
             .await
     }
 
@@ -205,5 +257,15 @@ impl AcpClient {
 
     pub async fn kill(&self) {
         let _ = self.child.lock().await.kill().await;
+    }
+
+    /// Closes the agent's input and gives it `grace` to exit on its own before killing it, so
+    /// work it finishes on shutdown (Codex's plugin fetches) is not stranded.
+    pub async fn shutdown(&self, grace: std::time::Duration) {
+        self.stdin.lock().await.take();
+        let mut child = self.child.lock().await;
+        if tokio::time::timeout(grace, child.wait()).await.is_err() {
+            let _ = child.kill().await;
+        }
     }
 }

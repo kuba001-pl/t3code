@@ -104,14 +104,32 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             session.settings_client,
         )),
         "server.refreshProviders" => {
-            let settings = server_config::read_settings(&state.config.settings_path());
-            let providers = server_config::read_providers(&state.config.caches_dir(), &settings);
+            let providers = state.orchestrator.providers.status.refresh().await;
             success(json!({"providers": providers}))
         }
-        "subscribeServerConfig" => Reply::Stream(vec![server_config::first_event(
-            &state.config_inputs(session.settings_client),
-            &payload,
-        )]),
+        "subscribeServerConfig" => {
+            // The snapshot, then the provider list again whenever a probe round finishes.
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            let first =
+                server_config::first_event(&state.config_inputs(session.settings_client), &payload);
+            let mut rounds = state.orchestrator.providers.status.subscribe();
+            let config = state.config.clone();
+            tokio::spawn(async move {
+                if tx.send(vec![first]).await.is_err() {
+                    return;
+                }
+                while rounds.changed().await.is_ok() {
+                    let settings = server_config::read_settings(&config.settings_path());
+                    let providers = server_config::read_providers(&config.caches_dir(), &settings);
+                    let event = json!({"version": 1, "type": "providerStatuses",
+                        "payload": {"providers": providers}});
+                    if tx.send(vec![event]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            Reply::Feed(rx)
+        }
         "orchestration.subscribeShell" => {
             // Subscribed before the snapshot read, so no commit falls between them.
             let published = state.orchestrator.engine.subscribe();

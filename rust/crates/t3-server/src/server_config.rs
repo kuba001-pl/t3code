@@ -201,7 +201,7 @@ fn placeholder(
     } else {
         format!("{name} is disabled in T3 Code settings.")
     };
-    json!({
+    let mut provider = json!({
         "instanceId": instance_id,
         "driver": driver,
         "displayName": name,
@@ -216,7 +216,9 @@ fn placeholder(
         "models": [],
         "slashCommands": [],
         "skills": [],
-    })
+    });
+    crate::provider::status::apply_presentation(&mut provider, instance_id, driver);
+    provider
 }
 
 pub struct ConfigInputs<'a> {
