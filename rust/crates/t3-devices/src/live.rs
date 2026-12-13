@@ -729,6 +729,9 @@ pub(crate) async fn stream_emulator(
         tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", grpc.port))
             .map_err(|e| unavailable(&e))?
             .connect_timeout(Duration::from_secs(3))
+            // Whole frames per HTTP/2 window instead of 64 KB at a time.
+            .initial_stream_window_size(Some(32 << 20))
+            .initial_connection_window_size(Some(64 << 20))
             .connect()
             .await
             .map_err(|e| unavailable(&e))?;
