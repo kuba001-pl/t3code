@@ -791,6 +791,10 @@ async fn run_turn(
     terminal.extend(finished);
     let mut thread = started.provider_thread.clone();
     thread["updatedAt"] = json!(crate::time::now_iso());
+    // A closed query leaves no active turn on the thread.
+    if session.process_gone.load(Ordering::Relaxed) {
+        thread["status"] = json!("idle");
+    }
     terminal.push(
         started
             .tag(Event::new(
