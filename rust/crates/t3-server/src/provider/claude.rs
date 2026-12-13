@@ -206,6 +206,9 @@ pub struct ClaudeSession {
     phase: Mutex<Option<&'static str>>,
     /// Turns started; the idle stop only fires if none started since.
     turns: AtomicU64,
+    resumed: bool,
+    /// The ledger this process's next result grows from.
+    ledger: Mutex<Option<claude_adapter::Ledger>>,
 }
 
 struct ActiveTurn {
@@ -217,6 +220,10 @@ struct ActiveTurn {
 #[derive(Default)]
 pub struct Sessions {
     by_session: tokio::sync::Mutex<HashMap<String, Arc<ClaudeSession>>>,
+    /// Each Claude session's model ledger, kept across its processes (`modelLedgers`).
+    ledgers: Mutex<HashMap<String, claude_adapter::Ledger>>,
+    /// Context windows Claude Code reported, per instance and model.
+    windows: Mutex<HashMap<(String, String), i64>>,
 }
 
 impl Sessions {
@@ -386,6 +393,11 @@ async fn open_session(
             .await;
         let _ = write(open_phase).await;
     }
+    let ledger = if resume {
+        lock(&providers.claude.ledgers).get(&native_id).cloned()
+    } else {
+        Some(Vec::new())
+    };
     Ok(Arc::new(ClaudeSession {
         client,
         thread_id: start.thread_id.clone(),
@@ -396,6 +408,8 @@ async fn open_session(
         active: Mutex::new(None),
         phase: Mutex::new(Some(open_phase)),
         turns: AtomicU64::new(0),
+        resumed: resume,
+        ledger: Mutex::new(ledger),
     }))
 }
 
@@ -563,6 +577,43 @@ pub(crate) async fn start_turn(
     Ok(())
 }
 
+/// `CLAUDE_RESUME_RESTORES_MODEL_LEDGER_VERSION`: resumes restore `modelUsage` from 2.1.280.
+fn restores_model_ledger(version: Option<&str>) -> bool {
+    let parse = |version: &str| -> Vec<u64> {
+        version
+            .split(['.', '-', '+'])
+            .take(3)
+            .map(|part| part.parse().unwrap_or(0))
+            .collect()
+    };
+    version.is_some_and(|version| parse(version) >= vec![2, 1, 280])
+}
+
+impl ClaudeSession {
+    /// Advances the ledger to this result's `modelUsage` and returns its growth.
+    fn record_result(&self, providers: &Providers, result: &Value) -> Option<(i64, i64)> {
+        let current = claude_adapter::model_ledger(&result["modelUsage"]);
+        let mut ledger = lock(&self.ledger);
+        let growth = claude_adapter::ledger_delta(ledger.as_ref(), current.as_ref());
+        // A ledger that went backwards cannot anchor the next turn's growth.
+        *ledger = if growth.is_none() && ledger.is_some() {
+            None
+        } else {
+            current
+        };
+        let mut ledgers = lock(&providers.claude.ledgers);
+        match ledger.as_ref() {
+            Some(ledger) => {
+                ledgers.insert(self.native_id.clone(), ledger.clone());
+            }
+            None => {
+                ledgers.remove(&self.native_id);
+            }
+        }
+        growth
+    }
+}
+
 fn schedule_idle_stop(
     providers: Arc<Providers>,
     session: Arc<ClaudeSession>,
@@ -627,7 +678,7 @@ async fn run_turn(
     let stopped = super::settled_by_command(&engine, &started.run_id);
     tokio::pin!(stopped);
     let mut settled_by_stop = false;
-    let (status, result) = loop {
+    let (status, result, ledger) = loop {
         let flush = async {
             match flush_at {
                 Some(at) => tokio::time::sleep_until(at).await,
@@ -636,7 +687,7 @@ async fn run_turn(
         };
         tokio::select! {
             message = inbound.recv() => match message {
-                None => break ("failed", None),
+                None => break ("failed", None, None),
                 Some(message) => match message["type"].as_str() {
                     Some("result") => {
                         let status = if turn.interrupted {
@@ -646,7 +697,23 @@ async fn run_turn(
                         } else {
                             "completed"
                         };
-                        break (status, Some(message));
+                        let ledger = session.record_result(&providers, &message);
+                        let windows = claude_adapter::reported_windows(&message["modelUsage"]);
+                        let instance = session.payload["providerInstanceId"].as_str().unwrap_or_default().to_owned();
+                        let mut fresh = false;
+                        for (model, window) in windows {
+                            fresh |= lock(&providers.claude.windows).insert((instance.clone(), model), window) != Some(window);
+                        }
+                        if fresh {
+                            writer.emit(turn.republish_usage());
+                        }
+                        break (status, Some(message), ledger);
+                    }
+                    Some("system") if message["subtype"] == "init" => {
+                        // An older CLI's resume starts its ledger from zero.
+                        if session.resumed && !restores_model_ledger(message["claude_code_version"].as_str()) {
+                            *lock(&session.ledger) = Some(Vec::new());
+                        }
                     }
                     Some("control_request") => {
                         let control_id = message["request_id"].as_str().unwrap_or_default().to_owned();
@@ -699,7 +766,7 @@ async fn run_turn(
     for request in pending {
         terminal.extend(turn.cancel_events(&request));
     }
-    terminal.extend(turn.finish(status, result.as_ref()));
+    terminal.extend(turn.finish(status, result.as_ref(), ledger));
     let mut thread = started.provider_thread.clone();
     thread["updatedAt"] = json!(crate::time::now_iso());
     terminal.push(

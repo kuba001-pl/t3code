@@ -91,6 +91,10 @@ pub struct ClaudeTurn {
     token_usage: Option<Value>,
     /// The root message's streamed usage (`streamUsage`): its id, usage, and request start.
     stream_usage: Option<StreamUsage>,
+    /// Models on the turn's root assistant messages, in order (`rootModels`).
+    root_models: Vec<String>,
+    /// The window Claude Code reported for this model, when the catalog has none.
+    pub reported_window: Option<i64>,
     pub interrupted: bool,
 }
 
@@ -118,6 +122,201 @@ fn message_input_tokens(usage: &Value) -> i64 {
     .iter()
     .map(|key| token_count(&usage[*key]).unwrap_or(0))
     .sum()
+}
+
+/// Per-model `(input, output)` totals from the result's `modelUsage`, which grows for the life
+/// of one CLI process (`ClaudeModelLedger`).
+pub type Ledger = Vec<(String, (i64, i64))>;
+
+/// `claudeModelLedger`: unknown when absent or empty.
+pub fn model_ledger(model_usage: &Value) -> Option<Ledger> {
+    let entries = model_usage
+        .as_object()
+        .filter(|entries| !entries.is_empty())?;
+    let mut ledger = Vec::new();
+    for (model, fields) in entries {
+        let input = token_count(&fields["inputTokens"])?;
+        let output = token_count(&fields["outputTokens"])?;
+        let cache_read = token_count(&fields["cacheReadInputTokens"]).unwrap_or(0);
+        let cache_write = token_count(&fields["cacheCreationInputTokens"]).unwrap_or(0);
+        ledger.push((model.clone(), (input + cache_read + cache_write, output)));
+    }
+    Some(ledger)
+}
+
+/// `claudeReportedContextWindows`.
+pub fn reported_windows(model_usage: &Value) -> Vec<(String, i64)> {
+    model_usage
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(model, entry)| {
+            token_count(&entry["contextWindow"])
+                .filter(|window| *window > 0)
+                .map(|window| (model.clone(), window))
+        })
+        .collect()
+}
+
+/// `claudeLedgerDelta`: growth since `previous`; unknown without a baseline or when a counter
+/// goes backwards.
+pub fn ledger_delta(previous: Option<&Ledger>, current: Option<&Ledger>) -> Option<(i64, i64)> {
+    let (previous, current) = (previous?, current?);
+    let find = |ledger: &Ledger, model: &str| {
+        ledger
+            .iter()
+            .find(|(name, _)| name == model)
+            .map(|(_, counts)| *counts)
+    };
+    for (model, before) in previous {
+        let after = find(current, model)?;
+        if after.0 < before.0 || after.1 < before.1 {
+            return None;
+        }
+    }
+    Some(
+        current
+            .iter()
+            .fold((0, 0), |(input, output), (model, after)| {
+                let before = find(previous, model).unwrap_or((0, 0));
+                (input + after.0 - before.0, output + after.1 - before.1)
+            }),
+    )
+}
+
+/// `resolveClaudeReportedModelSlug`, for catalog slugs and their dated ids.
+fn reported_model_slug(reported: &str) -> String {
+    let catalog = |slug: &str| super::status::claude_context_window(slug).is_some();
+    if catalog(reported) {
+        return reported.to_owned();
+    }
+    let undated = reported
+        .rsplit_once('-')
+        .filter(|(_, date)| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()))
+        .map(|(base, _)| base);
+    match undated {
+        Some(base) if catalog(base) => base.to_owned(),
+        _ => reported.to_owned(),
+    }
+}
+
+/// `normalizeClaudeTurnTokenUsage` for a turn without steered segments or subagents.
+pub fn turn_token_usage(
+    result: Option<&Value>,
+    status: &str,
+    root_models: &[String],
+    ledger: Option<(i64, i64)>,
+) -> Value {
+    let mut observed = Map::new();
+    if !root_models.is_empty() {
+        observed.insert("models".into(), json!(root_models));
+    }
+    if result
+        .and_then(|result| result["local_command"].as_str())
+        .is_some_and(|command| !command.is_empty())
+    {
+        observed.insert("localCommand".into(), json!(true));
+    }
+    let empty = json!({});
+    let usage = result
+        .map(|result| &result["usage"])
+        .filter(|usage| usage.is_object())
+        .unwrap_or(&empty);
+    let uncached = token_count(&usage["input_tokens"]);
+    let cached = token_count(&usage["cache_read_input_tokens"]);
+    let creation = token_count(&usage["cache_creation_input_tokens"]);
+    let output = token_count(&usage["output_tokens"]);
+    let thinking = token_count(&usage["output_tokens_details"]["thinking_tokens"]);
+    let contribution =
+        |raw: &Value, count: Option<i64>| if raw.is_null() { Some(0) } else { count };
+    let input = match (
+        uncached,
+        contribution(&usage["cache_read_input_tokens"], cached),
+        contribution(&usage["cache_creation_input_tokens"], creation),
+    ) {
+        (Some(a), Some(b), Some(c)) => Some(a + b + c),
+        _ => None,
+    };
+    let known = uncached.is_some() || cached.is_some() || creation.is_some() || output.is_some();
+    let positive =
+        uncached.unwrap_or(0) + cached.unwrap_or(0) + creation.unwrap_or(0) + output.unwrap_or(0)
+            > 0;
+    let subtype = result.and_then(|result| result["subtype"].as_str());
+    if !known || (subtype != Some("success") && !positive) {
+        let mut unavailable = Map::new();
+        unavailable.insert("usageStatus".into(), json!("unavailable"));
+        unavailable.insert("usageScope".into(), json!("main_agent"));
+        unavailable.insert("hasSubagents".into(), json!(false));
+        unavailable.extend(observed);
+        return schema_order(Value::Object(unavailable));
+    }
+    let mut usage_out = observed;
+    // The result omits subagent and compaction work that the process-wide ledger records.
+    if let (Some((ledger_in, ledger_out)), Some(input), Some(output)) = (ledger, input, output)
+        && ledger_in >= input
+        && ledger_out >= output
+    {
+        usage_out.insert(
+            "otherUsage".into(),
+            json!({"inputTokens": ledger_in - input, "outputTokens": ledger_out - output}),
+        );
+    }
+    usage_out.insert("usageScope".into(), json!("main_agent"));
+    if let Some(cached) = cached {
+        usage_out.insert("cachedInputTokens".into(), json!(cached));
+    }
+    if let Some(creation) = creation {
+        usage_out.insert("cacheCreationTokens".into(), json!(creation));
+    }
+    if let (Some(thinking), Some(output)) = (thinking, output) {
+        usage_out.insert("reasoningTokens".into(), json!(output.min(thinking)));
+    }
+    usage_out.insert("hasSubagents".into(), json!(false));
+    let billed_valid = [
+        "input_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        "output_tokens",
+    ]
+    .iter()
+    .all(|key| usage[*key].is_null() || token_count(&usage[*key]).is_some());
+    let complete = status == "completed"
+        && subtype == Some("success")
+        && uncached.is_some()
+        && output.is_some()
+        && input.is_some()
+        && billed_valid;
+    usage_out.insert(
+        "usageStatus".into(),
+        json!(if complete { "complete" } else { "partial" }),
+    );
+    if let Some(input) = input {
+        usage_out.insert("inputTokens".into(), json!(input));
+    }
+    if let Some(output) = output {
+        usage_out.insert("outputTokens".into(), json!(output));
+    }
+    schema_order(Value::Object(usage_out))
+}
+
+/// `TurnTokenUsage`'s field order, as the event store encodes it.
+fn schema_order(usage: Value) -> Value {
+    crate::orchestration::commands::reorder(
+        usage,
+        &[
+            "usageScope",
+            "cachedInputTokens",
+            "cacheCreationTokens",
+            "reasoningTokens",
+            "hasSubagents",
+            "models",
+            "localCommand",
+            "otherUsage",
+            "usageStatus",
+            "inputTokens",
+            "outputTokens",
+        ],
+    )
 }
 
 /// `mergeClaudeStreamUsage`: message_delta usage is cumulative per message; absent fields keep
@@ -200,6 +399,8 @@ impl ClaudeTurn {
             model: None,
             token_usage: None,
             stream_usage: None,
+            root_models: Vec::new(),
+            reported_window: None,
             interrupted: false,
         }
     }
@@ -371,7 +572,7 @@ impl ClaudeTurn {
         let output = token_count(&sample["output_tokens"]).unwrap_or(0);
         let mut snapshot = json!({
             "usedTokens": input + output,
-            "maxTokens": super::status::claude_context_window(&self.ctx.model),
+            "maxTokens": super::status::claude_context_window(&self.ctx.model).or(self.reported_window),
             "inputTokens": input,
             "cachedInputTokens": token_count(&sample["cache_read_input_tokens"]).unwrap_or(0),
             "outputTokens": output,
@@ -468,7 +669,11 @@ impl ClaudeTurn {
         }
         // Token usage and model ride on every assistant message.
         if let Some(model) = message["model"].as_str().filter(|m| *m != "<synthetic>") {
-            self.model = Some(model.to_owned());
+            let slug = reported_model_slug(model);
+            if !self.root_models.contains(&slug) {
+                self.root_models.push(slug.clone());
+            }
+            self.model = Some(slug);
         }
         // CLI-generated <synthetic> frames report zero usage, not context usage.
         if message["usage"].is_object() && message["model"] != "<synthetic>" {
@@ -875,7 +1080,25 @@ impl ClaudeTurn {
 
     /// The terminal provider turn: open text completes, open tools of a stopped turn show as
     /// interrupted, and the result's usage becomes the turn's usage.
-    pub fn finish(&mut self, status: &str, result: Option<&Value>) -> Vec<Event> {
+    /// A result that reports a model's context window for the first time republishes the
+    /// stream's usage against it.
+    pub fn republish_usage(&mut self) -> Vec<Event> {
+        let Some(usage) = self
+            .stream_usage
+            .as_ref()
+            .map(|stream| stream.usage.clone())
+        else {
+            return Vec::new();
+        };
+        self.context_usage(&usage)
+    }
+
+    pub fn finish(
+        &mut self,
+        status: &str,
+        result: Option<&Value>,
+        ledger: Option<(i64, i64)>,
+    ) -> Vec<Event> {
         let mut events = self.close_text_segments();
         if status != "completed" {
             let open: Vec<String> = self
@@ -901,27 +1124,7 @@ impl ClaudeTurn {
         turn["status"] = json!(status);
         turn["completedAt"] = json!(completed_at);
         turn["nativeTurnRef"] = native_ref(&ids::uuid(), "weak");
-        let models = json!([self.model.clone().unwrap_or_else(|| self.ctx.model.clone())]);
-        turn["turnTokenUsage"] = match result.map(|r| &r["usage"]).filter(|u| u.is_object()) {
-            Some(usage) => {
-                let int = |key: &str| usage[key].as_i64().unwrap_or(0).max(0);
-                json!({
-                    "usageScope": "main_agent",
-                    "cachedInputTokens": int("cache_read_input_tokens"),
-                    "cacheCreationTokens": int("cache_creation_input_tokens"),
-                    "reasoningTokens": usage["output_tokens_details"]["thinking_tokens"].as_i64().unwrap_or(0),
-                    "hasSubagents": false,
-                    "models": models,
-                    "otherUsage": {"inputTokens": 0, "outputTokens": 0},
-                    "usageStatus": "complete",
-                    "inputTokens": int("input_tokens") + int("cache_creation_input_tokens")
-                        + int("cache_read_input_tokens"),
-                    "outputTokens": int("output_tokens"),
-                })
-            }
-            None => json!({"usageScope": "main_agent", "hasSubagents": false, "models": models,
-                "usageStatus": "unavailable"}),
-        };
+        turn["turnTokenUsage"] = turn_token_usage(result, status, &self.root_models, ledger);
         events.push(self.turn_event(turn));
         events
     }
@@ -944,6 +1147,40 @@ pub fn permission_result(pending: &Pending, decision: Option<&str>) -> Value {
 
 #[cfg(test)]
 mod tests {
+    /// Node's recorded plain Haiku turn: its result frame and the turnTokenUsage it stored.
+    #[test]
+    fn turn_usage_matches_the_recorded_node_turn() {
+        let result = json!({"subtype": "success", "usage": {"input_tokens": 2,
+            "cache_creation_input_tokens": 18087, "cache_read_input_tokens": 22725, "output_tokens": 8,
+            "output_tokens_details": {"thinking_tokens": 0}},
+            "modelUsage": {"claude-haiku-5-5": {"inputTokens": 2, "outputTokens": 8,
+            "cacheReadInputTokens": 22725, "cacheCreationInputTokens": 18087, "contextWindow": 1000000}}});
+        let ledger = model_ledger(&result["modelUsage"]);
+        let growth = ledger_delta(Some(&Vec::new()), ledger.as_ref());
+        let usage = turn_token_usage(
+            Some(&result),
+            "completed",
+            &["claude-haiku-5-5".into()],
+            growth,
+        );
+        assert_eq!(
+            serde_json::to_string(&usage).unwrap(),
+            r#"{"usageScope":"main_agent","cachedInputTokens":22725,"cacheCreationTokens":18087,"reasoningTokens":0,"hasSubagents":false,"models":["claude-haiku-5-5"],"otherUsage":{"inputTokens":0,"outputTokens":0},"usageStatus":"complete","inputTokens":40814,"outputTokens":8}"#
+        );
+        assert_eq!(
+            reported_windows(&result["modelUsage"]),
+            vec![("claude-haiku-5-5".to_owned(), 1_000_000)]
+        );
+        // A ledger that went backwards has no growth.
+        assert_eq!(
+            ledger_delta(
+                ledger.as_ref(),
+                Some(&vec![("claude-haiku-5-5".into(), (1, 1))])
+            ),
+            None
+        );
+    }
+
     use super::*;
 
     fn ctx() -> ClaudeContext {
