@@ -4,7 +4,9 @@
 
 pub mod git_pull_requests;
 pub mod github;
+pub mod issue_trackers;
 pub mod kinds;
+pub mod pull_requests;
 pub mod remote;
 
 use serde_json::Value;

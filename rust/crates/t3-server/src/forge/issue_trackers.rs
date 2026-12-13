@@ -60,7 +60,9 @@ async fn list(state: &SharedState) -> Value {
         .read(|conn| {
             let accounts = conn
                 .prepare("SELECT tracker, account_id FROM issue_tracker_accounts")?
-                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let bindings = conn
                 .prepare(
@@ -68,7 +70,13 @@ async fn list(state: &SharedState) -> Value {
                      FROM issue_tracker_bindings",
                 )?
                 .query_map([], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
                 })?
                 .collect::<rusqlite::Result<Vec<Binding>>>()?;
             Ok((accounts, bindings))

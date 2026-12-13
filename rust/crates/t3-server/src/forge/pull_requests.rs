@@ -55,7 +55,11 @@ pub fn emit_refresh(scope: Option<Value>, reason: Option<&str>) {
 fn subscribe_refreshes(scoped: bool) -> Reply {
     let (mut events, initial, stream_id) = {
         let hub = hub().lock().expect("refresh hub");
-        (hub.events.subscribe(), hub.latest.clone(), hub.stream_id.clone())
+        (
+            hub.events.subscribe(),
+            hub.latest.clone(),
+            hub.stream_id.clone(),
+        )
     };
     let shape = move |event: Value| {
         if scoped {
@@ -138,7 +142,24 @@ async fn identity(workspace_root: &str) -> Option<(String, String)> {
     let locator = repository::resolve_for_checkout(workspace_root, Some(&host))
         .await
         .ok()?;
-    Some((locator.host.clone(), locator.repository()))
+    let canonical = locator.repository();
+    // `repositoryPathOf`: the remote's own spelling when it names the same repository.
+    let display = display_path(&context.remote_url)
+        .filter(|path| path.eq_ignore_ascii_case(&canonical))
+        .unwrap_or(canonical);
+    Some((locator.host.clone(), display))
+}
+
+/// `repositoryPathFromRemoteUrl`: the path a remote URL spells, without `.git`.
+fn display_path(remote_url: &str) -> Option<String> {
+    let trimmed = remote_url.trim();
+    let path = match trimmed.split_once("://") {
+        Some((_, rest)) => rest.split_once('/')?.1,
+        None => trimmed.split_once(':')?.1,
+    };
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    (!path.is_empty()).then(|| path.to_owned())
 }
 
 pub async fn supported_project(state: &SharedState, project_id: &str) -> Option<SupportedProject> {
