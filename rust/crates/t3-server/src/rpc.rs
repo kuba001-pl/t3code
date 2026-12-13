@@ -89,7 +89,13 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
     if let Some(reply) = crate::vcs::dispatch(state, session, tag, &payload).await {
         return reply;
     }
+    if let Some(reply) = crate::terminal::dispatch(state, session, tag, &payload).await {
+        return reply;
+    }
     if let Some(reply) = crate::vcs::dispatch(state, session, tag, &payload).await {
+        return reply;
+    }
+    if let Some(reply) = crate::terminal::dispatch(state, session, tag, &payload).await {
         return reply;
     }
     let Some((scope, _kind)) = method(tag) else {

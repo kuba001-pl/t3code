@@ -24,6 +24,8 @@ icu_properties = "2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 # HEAD watches for VCS status (inotify on Linux).
 notify = "9"
+# Integrated terminals (PTY sessions).
+portable-pty = "0.9"
 regex = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde.workspace = true
