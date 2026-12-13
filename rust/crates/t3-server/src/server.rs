@@ -121,6 +121,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         orchestrator: orchestrator.clone(),
         host: crate::host::HostState::new(&config, &descriptor),
     });
+    crate::host::telemetry::start(&state);
 
     let ttl = if config.is_dev() {
         auth::DEV_STARTUP_PAIRING_TTL_MS

@@ -63,7 +63,10 @@ pub const EXTENSION_TO_TYPE: &[(&str, &str)] = &[
     ("def", "text/plain"),
     ("deploy", "application/octet-stream"),
     ("dib", "image/bmp"),
-    ("disposition-notification", "message/disposition-notification"),
+    (
+        "disposition-notification",
+        "message/disposition-notification",
+    ),
     ("dist", "application/octet-stream"),
     ("distz", "application/octet-stream"),
     ("dll", "application/octet-stream"),
@@ -714,7 +717,10 @@ pub const TYPE_TO_EXTENSION: &[(&str, &str)] = &[
     ("image/tiff-fx", "tfx"),
     ("image/webp", "webp"),
     ("image/wmf", "wmf"),
-    ("message/disposition-notification", "disposition-notification"),
+    (
+        "message/disposition-notification",
+        "disposition-notification",
+    ),
     ("message/global", "u8msg"),
     ("message/global-delivery-status", "u8dsn"),
     ("message/global-disposition-notification", "u8mdn"),

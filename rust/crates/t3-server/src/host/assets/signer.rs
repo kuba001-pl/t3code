@@ -84,10 +84,21 @@ mod tests {
         assert!(verify(key, &payload, &signature));
         assert!(!verify(key, &payload, &format!("{signature}=")));
         assert!(!verify(b"another key", &payload, &signature));
-        assert!(!verify(key, &encode_payload(r#"{"version":2}"#), &signature));
+        assert!(!verify(
+            key,
+            &encode_payload(r#"{"version":2}"#),
+            &signature
+        ));
         let mut tampered = signature.clone().into_bytes();
         tampered[0] = if tampered[0] == b'A' { b'B' } else { b'A' };
-        assert!(!verify(key, &payload, &String::from_utf8(tampered).unwrap()));
-        assert_eq!(decode_payload(&payload).as_deref(), Some(r#"{"version":1}"#));
+        assert!(!verify(
+            key,
+            &payload,
+            &String::from_utf8(tampered).unwrap()
+        ));
+        assert_eq!(
+            decode_payload(&payload).as_deref(),
+            Some(r#"{"version":1}"#)
+        );
     }
 }

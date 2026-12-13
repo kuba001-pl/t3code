@@ -261,7 +261,10 @@ mod tests {
         assert_eq!(attachment_file_extension("x.part"), ".bin");
         assert_eq!(attachment_file_extension("noext"), ".bin");
         assert!(create_pending_id(Some(".svg")).ends_with("-svg"));
-        assert_eq!(safe_thread_segment(" Thread #1 ").as_deref(), Some("thread-1"));
+        assert_eq!(
+            safe_thread_segment(" Thread #1 ").as_deref(),
+            Some("thread-1")
+        );
         assert_eq!(safe_thread_segment("pending").as_deref(), Some("_pending"));
         assert_eq!(safe_thread_segment("--"), None);
         let id = deterministic_id("thread-1", "msg:0:abc").unwrap();

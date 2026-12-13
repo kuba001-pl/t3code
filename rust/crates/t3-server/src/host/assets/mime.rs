@@ -164,7 +164,9 @@ pub fn host_preview_mime_type_from_extension(extension: &str) -> Option<&'static
 
 fn ends_with_any(path: &str, extensions: &[&str]) -> bool {
     let lower = path.to_lowercase();
-    extensions.iter().any(|extension| lower.ends_with(extension))
+    extensions
+        .iter()
+        .any(|extension| lower.ends_with(extension))
 }
 
 pub fn is_workspace_image_preview_path(path: &str) -> bool {
@@ -276,7 +278,8 @@ pub fn infer_image_extension(mime_type: &str, file_name: Option<&str>) -> String
     let name = file_name.unwrap_or_default().trim();
     if let Some(index) = name.rfind('.') {
         let extension = &name[index + 1..];
-        if (1..=8).contains(&extension.len()) && extension.bytes().all(|b| b.is_ascii_alphanumeric())
+        if (1..=8).contains(&extension.len())
+            && extension.bytes().all(|b| b.is_ascii_alphanumeric())
         {
             let extension = format!(".{}", extension.to_lowercase());
             if SAFE_IMAGE_FILE_EXTENSIONS.contains(&extension.as_str()) {
@@ -360,7 +363,9 @@ fn read_webp(bytes: &[u8]) -> Option<(u32, u32)> {
         }
         b"VP8X" if bytes.len() >= 30 => {
             let triple = |at: usize| {
-                u32::from(bytes[at]) | (u32::from(bytes[at + 1]) << 8) | (u32::from(bytes[at + 2]) << 16)
+                u32::from(bytes[at])
+                    | (u32::from(bytes[at + 1]) << 8)
+                    | (u32::from(bytes[at + 2]) << 16)
             };
             Some((triple(24) + 1, triple(27) + 1))
         }
@@ -429,7 +434,12 @@ fn tiff_orientation_swaps_axes(bytes: &[u8], tiff: usize, end: usize) -> bool {
         return false;
     }
     let offset = if little {
-        u32::from_le_bytes([bytes[tiff + 4], bytes[tiff + 5], bytes[tiff + 6], bytes[tiff + 7]])
+        u32::from_le_bytes([
+            bytes[tiff + 4],
+            bytes[tiff + 5],
+            bytes[tiff + 6],
+            bytes[tiff + 7],
+        ])
     } else {
         u32_be(bytes, tiff + 4)
     };
@@ -457,9 +467,18 @@ mod tests {
 
     #[test]
     fn classifies_like_shared_file_preview() {
-        assert_eq!(host_preview_mime_type_from_extension(".PNG"), Some("image/png"));
-        assert_eq!(host_preview_mime_type_from_extension(".mp4"), Some("video/mp4"));
-        assert_eq!(host_preview_mime_type_from_extension(".docx").map(|m| m.len() > 0), Some(true));
+        assert_eq!(
+            host_preview_mime_type_from_extension(".PNG"),
+            Some("image/png")
+        );
+        assert_eq!(
+            host_preview_mime_type_from_extension(".mp4"),
+            Some("video/mp4")
+        );
+        assert_eq!(
+            host_preview_mime_type_from_extension(".EPUB"),
+            Some("application/epub+zip")
+        );
         assert_eq!(host_preview_mime_type_from_extension(".txt"), None);
         assert_eq!(host_preview_mime_type_from_extension(""), None);
         assert!(is_workspace_preview_entry_path("a/b.HTML"));
@@ -471,7 +490,10 @@ mod tests {
         assert_eq!(mime_get_type("a/b.mjs"), Some("text/javascript"));
         assert_eq!(mime_get_type("dir/noext"), None);
         assert_eq!(infer_image_extension("image/png", Some("x.bin")), ".png");
-        assert_eq!(infer_image_extension("application/x", Some("pic.JPEG")), ".jpeg");
+        assert_eq!(
+            infer_image_extension("application/x", Some("pic.JPEG")),
+            ".jpeg"
+        );
         assert_eq!(infer_image_extension("application/x", None), ".bin");
     }
 

@@ -9,13 +9,17 @@ pub mod checks;
 pub mod host_resources;
 pub mod keybindings;
 pub mod lifecycle;
+pub mod local_servers;
 pub mod relay_client;
 pub mod settings;
 pub mod settings_patch;
 pub mod settings_secrets;
 pub mod source_control_discovery;
 pub mod storage;
+pub mod telemetry;
 pub mod tools_list;
+pub mod triage;
+pub mod usage;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -194,6 +198,7 @@ fn scopes(tag: &str, payload: &Value) -> Option<Vec<&'static str>> {
             }
         }
         "tools.agentMcpServers" => vec![PROVIDERS_MANAGE],
+        "server.prepareTriage" => vec![OPERATE],
         "cloud.getRelayClientStatus" => vec!["relay:read"],
         "server.updateSettings" => settings_update_scopes(payload),
         "subscribeAuthAccess" => vec!["access:read"],
@@ -217,6 +222,15 @@ pub async fn dispatch(
     payload: &Value,
 ) -> Option<Reply> {
     if let Some(reply) = assets::dispatch(state, session, tag, payload).await {
+        return Some(reply);
+    }
+    if let Some(reply) = telemetry::dispatch(state, session, tag, payload).await {
+        return Some(reply);
+    }
+    if let Some(reply) = usage::dispatch(state, session, tag, payload).await {
+        return Some(reply);
+    }
+    if let Some(reply) = local_servers::dispatch(state, session, tag, payload).await {
         return Some(reply);
     }
     let required = scopes(tag, payload)?;
@@ -345,6 +359,10 @@ async fn handle(
             )}))
         }
         "tools.agentMcpServers" => success(agent_mcp::list()),
+        "server.prepareTriage" => match triage::prepare(state, payload).await {
+            Ok(result) => success(result),
+            Err(error) => fail(error),
+        },
         "cloud.getRelayClientStatus" => {
             success(relay_client::resolve(&state.config.base_dir).await)
         }
