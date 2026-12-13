@@ -19,7 +19,7 @@
 //! `--ping-idle <secs>`, `--capture <file.ndjson>`, `--timeout <secs>`,
 //! `--dispatch <json>` (repeatable: raw commands sent once the thread stream synchronized,
 //! `$THREAD` replaced and a missing `commandId` filled; the stream then settles for 2s),
-//! `--queue <text>` / `--queue-auto <text>` (once the run is running, send a follow-up as the web
+//! `--queue <text>` / `--queue-auto <text>` / `--steer <text>` (once the run is running, send a follow-up as the web
 //! composer's queue or auto mode, then wait for both runs).
 
 use std::collections::{HashMap, HashSet};
@@ -29,8 +29,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use t3_client::t3_protocol::commands::{
-    Command, DispatchMode, InitialMessage, MessageDispatch, RuntimeRequestRespond, ThreadLaunch,
-    WorkspaceStrategy,
+    Command, DeliveryIntent, DispatchMode, InitialMessage, MessageDispatch, RuntimeRequestRespond,
+    ThreadLaunch, WorkspaceStrategy,
 };
 use t3_client::t3_protocol::common::{
     ApprovalDecision, CreationSource, InteractionMode, ModelSelection, RunStatus, RuntimeMode,
@@ -74,6 +74,11 @@ struct Args {
     timeout: u64,
     dispatch: Vec<String>,
     queue: Option<(String, bool)>,
+    steer: bool,
+    /// Send the follow-up once the run is `starting` instead of `running`.
+    early: bool,
+    /// Raw commands sent right after the follow-up (`$THREAD`, `$RUN` substituted).
+    after_queue: Vec<String>,
 }
 
 fn parse_args() -> Result<Args, Error> {
@@ -109,6 +114,16 @@ fn parse_args() -> Result<Args, Error> {
             "--dispatch" => args.dispatch.push(value()?),
             "--queue" => args.queue = Some((value()?, false)),
             "--queue-auto" => args.queue = Some((value()?, true)),
+            "--steer" => {
+                args.queue = Some((value()?, true));
+                args.steer = true;
+            }
+            "--steer-early" => {
+                args.queue = Some((value()?, true));
+                args.steer = true;
+                args.early = true;
+            }
+            "--after-queue" => args.after_queue.push(value()?),
             other => return Err(format!("unknown flag {other}").into()),
         }
     }
@@ -590,7 +605,14 @@ async fn main() -> Result<(), Error> {
                         }
                     }
                     DomainEventBody::RunUpdated(run)
-                        if args.queue.is_some() && !queued && run.status == RunStatus::Running =>
+                        if args.queue.is_some()
+                            && !queued
+                            && run.status
+                                == if args.early {
+                                    RunStatus::Starting
+                                } else {
+                                    RunStatus::Running
+                                } =>
                     {
                         queued = true;
                         let (text, auto) = args.queue.clone().unwrap_or_default();
@@ -599,11 +621,26 @@ async fn main() -> Result<(), Error> {
                             dispatch.dispatch_mode = DispatchMode::QueueAfterActive;
                             dispatch.delivery_intent = None;
                         }
+                        if args.steer {
+                            dispatch.delivery_intent = Some(DeliveryIntent::Steer);
+                        }
                         let result = client.dispatch(&Command::MessageDispatch(dispatch)).await?;
                         println!(
                             "  queued a follow-up behind {}: sequence {}",
                             run.id, result.sequence
                         );
+                        for raw in &args.after_queue {
+                            let mut command: Value = serde_json::from_str(
+                                &raw.replace("$THREAD", &thread_id).replace("$RUN", &run.id),
+                            )?;
+                            if command.get("commandId").is_none() {
+                                command["commandId"] = json!(new_id());
+                            }
+                            let result = client
+                                .call::<Value>("orchestration.dispatchCommand", command.clone())
+                                .await;
+                            println!("  dispatch {}: {result:?}", command["type"]);
+                        }
                     }
                     DomainEventBody::RunUpdated(run)
                         if run.status == RunStatus::Running

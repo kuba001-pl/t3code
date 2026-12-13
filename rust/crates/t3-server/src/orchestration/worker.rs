@@ -339,6 +339,27 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
                 }
             }
         }
+        // `providerTurnControl.interruptAndAwaitTerminal`, then the run's new attempt starts.
+        "provider-turn.restart" => {
+            orchestrator
+                .providers
+                .interrupt_and_await(
+                    str_field(payload, "providerSessionId").unwrap_or_default(),
+                    str_field(payload, "providerTurnId").unwrap_or_default(),
+                )
+                .await;
+            let run_id = str_field(payload, "runId").unwrap_or_default().to_owned();
+            let lock = orchestrator.engine.thread_lock(&effect.thread_id);
+            let _guard = lock.lock().await;
+            match orchestrator.providers.start_turn(&run_id).await {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let message = error.to_string();
+                    fail_run(&orchestrator, &effect.thread_id, &run_id, &message).await;
+                    Err(message)
+                }
+            }
+        }
         "runtime-request.respond" => orchestrator
             .providers
             .respond(
@@ -394,30 +415,71 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
                 .map_err(|error| error.to_string())
         }
         "provider-thread.rollback" => {
-            // Rewinding an agent session (a fresh session replaying the kept history) is not
-            // ported; the thread reports the failed rollback as Node does when it gives up.
+            let outcome = execute_rollback(&orchestrator, &effect.thread_id, payload).await;
+            // Every failure here gets the generic message (`rollbackFailureClientMessage`).
             let thread_id = effect.thread_id.clone();
             let request_id = effect.command_id.clone();
-            let _ = orchestrator
-                .engine
-                .command(
-                    OwnedCommand {
-                        command_id: format!("{}:rollback-failed", effect.command_id),
-                        command_type: "checkpoint.rollback.fail".into(),
-                        thread_id: thread_id.clone(),
-                    },
-                    move |connection| {
-                        super::mutations::decide_rollback_fail(
-                            connection,
-                            &thread_id,
-                            &request_id,
-                            super::mutations::ROLLBACK_FAILED,
-                            &now_iso(),
-                        )
-                    },
-                )
-                .await;
-            Err("conversation rollback is not supported by this server yet".into())
+            if outcome.is_err() {
+                let _ = orchestrator
+                    .engine
+                    .command(
+                        OwnedCommand {
+                            command_id: format!("{}:rollback-failed", effect.command_id),
+                            command_type: "checkpoint.rollback.fail".into(),
+                            thread_id: thread_id.clone(),
+                        },
+                        move |connection| {
+                            super::mutations::decide_rollback_fail(
+                                connection,
+                                &thread_id,
+                                &request_id,
+                                super::mutations::ROLLBACK_FAILED,
+                                &now_iso(),
+                            )
+                        },
+                    )
+                    .await;
+            }
+            outcome
+        }
+        "thread-title.generate" => {
+            execute_title(
+                &orchestrator,
+                &effect.thread_id,
+                &effect.command_id,
+                payload,
+            )
+            .await
+        }
+        "attachment.cleanup" => {
+            let ids: Vec<String> = payload["attachmentIds"]
+                .as_array()
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(|id| id.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            // Another message or answer may share the file, or a stale queued edit may restore it.
+            let referenced = if payload["skipReferenced"].as_bool() == Some(true) {
+                let thread_id = effect.thread_id.clone();
+                orchestrator
+                    .engine
+                    .read(move |connection| super::attachments::referenced(connection, &thread_id))
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let ids: Vec<String> = ids
+                .into_iter()
+                .filter(|id| !referenced.contains(id))
+                .collect();
+            let dir = orchestrator.engine.config.attachments_dir();
+            tokio::task::spawn_blocking(move || super::attachments::cleanup(&dir, &ids))
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result.map_err(|error| error.to_string()))
         }
         "thread-content.purge" => {
             let thread_id = effect.thread_id.clone();
@@ -451,6 +513,7 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
     };
     let effect_id = effect.effect_id.clone();
     let error = result.err();
+    let succeeded = error.is_none();
     if let Some(error) = &error {
         eprintln!(
             "effect {} ({}) failed: {error}",
@@ -461,6 +524,15 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
         .engine
         .write_raw(move |connection| Ok((settle(connection, &effect_id, error.as_deref())?, None)))
         .await;
+    if matches!(
+        effect.effect_type.as_str(),
+        "provider-turn.start" | "provider-turn.restart"
+    ) && succeeded
+    {
+        orchestrator
+            .deliver_deferred_steers(&effect.thread_id)
+            .await;
+    }
     if effect.effect_type == "checkpoint.capture" {
         // The run-end reaction waits for the capture to settle, then starts the next queued run.
         orchestrator.start_next_queued_run(&effect.thread_id).await;
@@ -469,6 +541,139 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
 }
 
 /// A run whose provider turn could not start settles as failed.
+/// `ThreadTitleRegenerationService.execute`: the request ends with a completion unless another
+/// one replaced it. This server has no title model, so a request with something to title fails
+/// as Node's does when text generation fails.
+async fn execute_title(
+    orchestrator: &Arc<Orchestrator>,
+    thread_id: &str,
+    request_id: &str,
+    request: &Value,
+) -> Result<(), String> {
+    let kind = request["kind"].clone();
+    let (owned_thread, owned_request, owned_kind) =
+        (thread_id.to_owned(), request_id.to_owned(), kind.clone());
+    let prepared = orchestrator
+        .engine
+        .read(move |connection| {
+            super::titles::prepare(connection, &owned_thread, &owned_request, &owned_kind)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    let failure = match prepared {
+        super::titles::Prepared::Stale => return Ok(()),
+        super::titles::Prepared::Failed(message) => message,
+        super::titles::Prepared::Generate => "Title generation failed.",
+    };
+    let command =
+        super::titles::complete_command(thread_id, request_id, &kind, None, Some(failure));
+    let settings = crate::server_config::read_settings(&orchestrator.engine.config.settings_path());
+    let owned_thread = thread_id.to_owned();
+    orchestrator
+        .engine
+        .command(
+            OwnedCommand {
+                command_id: format!("{request_id}:title-complete"),
+                command_type: "thread.title.regeneration.complete".into(),
+                thread_id: thread_id.to_owned(),
+            },
+            move |connection| {
+                super::mutations::decide_thread_mutation(
+                    connection,
+                    &super::mutations::Cmd::new(&command, &owned_thread),
+                    &settings,
+                    &now_iso(),
+                )
+            },
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// `CheckpointRollbackService.execute` (conversation rewind): validate, move the provider
+/// conversation, then record the rewind in one write under the thread's lock.
+async fn execute_rollback(
+    orchestrator: &Arc<Orchestrator>,
+    thread_id: &str,
+    request: &Value,
+) -> Result<(), String> {
+    let (owned_thread, owned_request) = (thread_id.to_owned(), request.clone());
+    let prepared = orchestrator
+        .engine
+        .read(move |connection| {
+            Ok(super::rollback::prepare(
+                connection,
+                &owned_thread,
+                &owned_request,
+            ))
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|invalid| format!("rollback refused: {}", invalid.0))?;
+    let Some(prepared) = prepared else {
+        return Ok(());
+    };
+    let (owned_thread, session_id) = (
+        thread_id.to_owned(),
+        str_field(&prepared.provider_thread, "providerSessionId")
+            .unwrap_or_default()
+            .to_owned(),
+    );
+    let (session_payload, model, subagent) = orchestrator
+        .engine
+        .read(move |connection| {
+            let session = super::sink::read_payload(
+                connection,
+                "orchestration_v2_projection_provider_sessions",
+                "provider_session_id",
+                &session_id,
+            )?;
+            let thread = super::sink::read_payload(
+                connection,
+                "orchestration_v2_projection_threads",
+                "thread_id",
+                &owned_thread,
+            )?;
+            let model = thread
+                .as_ref()
+                .and_then(|thread| str_field(&thread["modelSelection"], "model"))
+                .unwrap_or_default()
+                .to_owned();
+            let subagent = thread
+                .as_ref()
+                .is_some_and(|thread| thread["lineage"]["relationshipToParent"] == "subagent");
+            Ok((session, model, subagent))
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    let (opened, snapshot) = orchestrator
+        .providers
+        .rollback_thread(crate::provider::RollbackTarget {
+            thread_id,
+            cwd: &prepared.cwd,
+            model: &model,
+            provider_thread: &prepared.provider_thread,
+            session_payload,
+            subagent,
+            rewind: prepared.rewinds_provider(),
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    orchestrator
+        .engine
+        .write(opened, Vec::new())
+        .await
+        .map_err(|error| error.to_string())?;
+    let lock = orchestrator.engine.thread_lock(thread_id);
+    let _guard = lock.lock().await;
+    orchestrator
+        .engine
+        .write(super::rollback::events(&prepared, &snapshot), Vec::new())
+        .await
+        .map_err(|error| error.to_string())
+}
+
 async fn fail_run(orchestrator: &Orchestrator, thread_id: &str, run_id: &str, _reason: &str) {
     let run_id = run_id.to_owned();
     let thread = thread_id.to_owned();

@@ -21,12 +21,18 @@ pub struct Event {
     pub node_id: Option<String>,
     pub driver: Option<String>,
     pub provider_instance_id: Option<String>,
+    /// Ends runtime state no work is driving: the records change, the thread's activity does not.
+    pub cleanup: bool,
     pub occurred_at: String,
     pub payload: Value,
 }
 
 impl Event {
     pub fn new(thread_id: &str, kind: &'static str, occurred_at: &str, payload: Value) -> Self {
+        let payload = match kind {
+            "run.created" | "run.updated" => super::commands::canonical_run(payload),
+            _ => payload,
+        };
         Self {
             id: super::ids::event(),
             thread_id: thread_id.to_owned(),
@@ -35,6 +41,7 @@ impl Event {
             node_id: None,
             driver: None,
             provider_instance_id: None,
+            cleanup: false,
             occurred_at: occurred_at.to_owned(),
             payload,
         }
@@ -60,6 +67,11 @@ impl Event {
         self
     }
 
+    pub fn cleanup(mut self) -> Self {
+        self.cleanup = true;
+        self
+    }
+
     /// `metadataForV2Event`.
     fn metadata(&self) -> Value {
         let mut metadata = Map::new();
@@ -72,6 +84,9 @@ impl Event {
             if let Some(value) = value {
                 metadata.insert(key.to_owned(), json!(value));
             }
+        }
+        if self.cleanup {
+            metadata.insert("cleanup".to_owned(), json!(true));
         }
         Value::Object(metadata)
     }
@@ -708,6 +723,29 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
                 ],
             )?;
         }
+        "context-handoff.updated" => {
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_context_handoffs (context_handoff_id,
+                   thread_id, target_run_id, to_provider_thread_id, strategy, status, updated_at,
+                   payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(context_handoff_id) DO UPDATE SET thread_id = excluded.thread_id,
+                   target_run_id = excluded.target_run_id,
+                   to_provider_thread_id = excluded.to_provider_thread_id,
+                   strategy = excluded.strategy, status = excluded.status,
+                   updated_at = excluded.updated_at, payload_json = excluded.payload_json",
+                params![
+                    text(p, "id"),
+                    text(p, "threadId"),
+                    text(p, "targetRunId"),
+                    text(p, "toProviderThreadId"),
+                    text(p, "strategy"),
+                    text(p, "status"),
+                    text(p, "updatedAt"),
+                    json
+                ],
+            )?;
+        }
         "plan.updated" => {
             connection.execute(
                 "INSERT INTO orchestration_v2_projection_plans (plan_id, thread_id, run_id, node_id,
@@ -810,7 +848,7 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
         }
         _ => {}
     }
-    if touches_thread(event.kind) {
+    if touches_thread(event.kind) && !event.cleanup {
         connection.execute(
             "UPDATE orchestration_v2_projection_threads
              SET updated_at = ?2, payload_json = json_set(payload_json, '$.updatedAt', ?2)

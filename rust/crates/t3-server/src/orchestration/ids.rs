@@ -33,6 +33,11 @@ pub fn root_node(run_id: &str) -> String {
     format!("node:run:{}:root", enc(run_id))
 }
 
+/// `rootNodeAttempt`: the root node of a run's later attempt.
+pub fn root_node_attempt(run_id: &str, attempt_ordinal: i64) -> String {
+    format!("node:run:{}:attempt:{attempt_ordinal}:root", enc(run_id))
+}
+
 pub fn attempt(run_id: &str, ordinal: i64) -> String {
     format!("run-attempt:run:{}:attempt:{ordinal}", enc(run_id))
 }

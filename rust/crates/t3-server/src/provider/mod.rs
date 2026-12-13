@@ -10,6 +10,8 @@
 pub mod acp;
 pub mod acp_adapter;
 pub mod child;
+mod rollback;
+pub use rollback::RollbackTarget;
 pub mod claude;
 pub mod claude_adapter;
 pub mod codex;
@@ -64,7 +66,7 @@ pub fn session_id_for(driver: &str, instance_id: &str, thread_id: &str) -> Strin
 }
 
 /// `AcpProviderCapabilitiesV2` as the generic ACP adapter reports them.
-fn acp_capabilities() -> Value {
+pub(crate) fn acp_capabilities() -> Value {
     json!({
         "sessions": {"supportsMultipleProviderThreadsPerSession": false, "supportsModelSwitchInSession": true,
             "supportsProviderSwitchingViaHandoff": true, "supportsRuntimeModeSwitchInSession": false,
@@ -104,7 +106,8 @@ fn acp_capabilities() -> Value {
 
 struct Session {
     client: Arc<AcpClient>,
-    native_id: String,
+    /// Replaced when a rewind moves the thread to a fresh native session.
+    native_id: Mutex<String>,
     thread_id: String,
     model: tokio::sync::Mutex<String>,
     active: Mutex<Option<Arc<ActiveTurn>>>,
@@ -112,6 +115,12 @@ struct Session {
     payload: Mutex<Value>,
     /// Bumped by every turn start, so an idle stop knows the session stayed idle.
     turns: AtomicU64,
+}
+
+impl Session {
+    fn native_id(&self) -> String {
+        lock(&self.native_id).clone()
+    }
 }
 
 /// `ProviderSessionManager` stops a resumable session after this long without a turn.
@@ -122,6 +131,8 @@ struct ActiveTurn {
     inbound: mpsc::UnboundedSender<Inbound>,
     interrupt: mpsc::UnboundedSender<()>,
     pending: Mutex<HashMap<String, PendingRequest>>,
+    /// Flips once the turn's terminal events are written (`interruptAndAwaitTerminal`).
+    ended: tokio::sync::watch::Sender<bool>,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -339,7 +350,10 @@ pub(crate) fn begin_run(
     let provider_thread = canonical_provider_thread(provider_thread);
     let mut run = start.run.clone();
     run["status"] = json!("running");
-    run["startedAt"] = json!(now);
+    // A restarted attempt keeps when the run first started.
+    if run.get("startedAt").is_none_or(Value::is_null) {
+        run["startedAt"] = json!(now);
+    }
     let mut attempt = start.attempt.clone();
     attempt["nativeThreadId"] = json!(native_thread_id);
     attempt["status"] = json!("running");
@@ -531,12 +545,14 @@ impl Providers {
             .cloned();
         let session = match existing {
             Some(session) => {
-                if let Some(payload) = &start.session_payload {
+                // The live session's own snapshot, not the projection row with its defaults.
+                if start.session_payload.is_some() {
+                    let payload = lock(&session.payload).clone();
                     events.extend(session_events(
                         &start.thread_id,
                         driver,
                         &instance_id,
-                        payload,
+                        &payload,
                         false,
                     ));
                 }
@@ -563,7 +579,7 @@ impl Providers {
                     .client
                     .request(
                         "session/set_model",
-                        json!({"sessionId": session.native_id, "modelId": model}),
+                        json!({"sessionId": session.native_id(), "modelId": model}),
                     )
                     .await?;
                 *current = model.clone();
@@ -574,7 +590,7 @@ impl Providers {
             run_id,
             driver,
             &provider_session_id,
-            &session.native_id,
+            &session.native_id(),
             |thread| {
                 if thread.get("nativeMetadata").is_none() {
                     thread["nativeMetadata"] = json!({"itemIdentityVersion": 2});
@@ -583,7 +599,11 @@ impl Providers {
         );
         events.extend(begun);
 
-        let native_turn_id = format!("{}:turn:{}", session.native_id, start.provider_turn_ordinal);
+        let native_turn_id = format!(
+            "{}:turn:{}",
+            session.native_id(),
+            start.provider_turn_ordinal
+        );
         let provider_turn_id =
             ids::provider_turn(driver, &ids::native_key(&instance_id, &native_turn_id));
         let turn_started = now_iso();
@@ -638,7 +658,7 @@ impl Providers {
             instance_id,
             driver: driver.to_owned(),
             native_turn_id,
-            native_thread_id: session.native_id.clone(),
+            native_thread_id: session.native_id(),
             runtime_mode: start.runtime_mode.clone(),
         };
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
@@ -648,6 +668,7 @@ impl Providers {
             inbound: inbound_tx,
             interrupt: interrupt_tx,
             pending: Mutex::new(HashMap::new()),
+            ended: tokio::sync::watch::channel(false).0,
         });
         *lock(&session.active) = Some(active.clone());
         let turn = TurnStart {
@@ -737,7 +758,7 @@ impl Providers {
         });
         let session = Arc::new(Session {
             client,
-            native_id,
+            native_id: Mutex::new(native_id),
             thread_id: start.thread_id.clone(),
             model: tokio::sync::Mutex::new(current_model.unwrap_or_default()),
             active: Mutex::new(None),
@@ -847,6 +868,26 @@ impl Providers {
             let _ = active.interrupt.send(());
         }
         Ok(())
+    }
+
+    /// Live sessions (the ones `providerSessions.get` finds).
+    pub async fn live_session_ids(&self) -> Vec<String> {
+        self.sessions.lock().await.keys().cloned().collect()
+    }
+
+    /// `providerTurnControl.interruptAndAwaitTerminal`: cancels the turn and returns once its
+    /// terminal events are written.
+    pub async fn interrupt_and_await(&self, provider_session_id: &str, provider_turn_id: &str) {
+        let session = self.sessions.lock().await.get(provider_session_id).cloned();
+        let Some(active) = session.and_then(|session| lock(&session.active).clone()) else {
+            return;
+        };
+        if active.provider_turn_id != provider_turn_id {
+            return;
+        }
+        let mut ended = active.ended.subscribe();
+        let _ = active.interrupt.send(());
+        let _ = ended.wait_for(|ended| *ended).await;
     }
 
     /// Stops a session that ran no turn since `generation` (`idle_timeout`).
@@ -1177,7 +1218,7 @@ async fn run_turn(
     let emit = |events: Vec<Event>| writer.emit(events);
     let mut turn = AcpTurn::new(start.ctx.clone());
     let client = session.client.clone();
-    let native_id = session.native_id.clone();
+    let native_id = session.native_id();
     let prompt_params = json!({"sessionId": native_id, "prompt": [{"type": "text", "text": text}]});
     // Its answer arrives on `inbound` after every update the agent sent before it.
     let prompt = client
@@ -1276,7 +1317,11 @@ async fn run_turn(
             ))
             .driver(Some(&started.driver)),
     ];
-    if settled_by_stop || run_settled(&engine, &started.run_id).await {
+    if superseded(&engine, started).await {
+        // The run moved to another attempt (a steering restart): only this turn ends.
+        events.extend(terminal.into_iter().take(1));
+        writer.finish(events, Vec::new()).await;
+    } else if settled_by_stop || run_settled(&engine, &started.run_id).await {
         // The command that stopped the run already settled it and captured its checkpoint.
         events.extend(terminal);
         writer.finish(events, Vec::new()).await;
@@ -1284,6 +1329,7 @@ async fn run_turn(
         events.extend(finalize(&engine, started, status, terminal).await);
         writer.finish(events, checkpoint_effects(started)).await;
     }
+    let _ = active.ended.send(true);
     let generation = session.turns.load(Ordering::Relaxed);
     tokio::spawn(async move {
         tokio::time::sleep(IDLE_TIMEOUT).await;
@@ -1344,6 +1390,27 @@ async fn handle_inbound(
         },
         Inbound::Response { .. } | Inbound::Exited => {}
     }
+}
+
+/// Whether the run moved on to another attempt (a steering restart).
+async fn superseded(engine: &Engine, started: &Started) -> bool {
+    let run_id = started.run_id.clone();
+    let attempt_id = str_field(&started.attempt, "id")
+        .unwrap_or_default()
+        .to_owned();
+    engine
+        .read(move |connection| {
+            read_payload(
+                connection,
+                "orchestration_v2_projection_runs",
+                "run_id",
+                &run_id,
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|run| str_field(&run, "activeAttemptId") != Some(attempt_id.as_str()))
 }
 
 /// `RunExecutionService.finalizeRun` after the adapter's own terminal events (`terminal`): the

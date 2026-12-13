@@ -105,7 +105,7 @@ impl<'a> Cmd<'a> {
         }
     }
 
-    fn str(&self, key: &str) -> Option<&'a str> {
+    pub fn str(&self, key: &str) -> Option<&'a str> {
         str_field(self.value, key)
     }
 
@@ -113,7 +113,7 @@ impl<'a> Cmd<'a> {
         self.value.get(key)
     }
 
-    fn bool(&self, key: &str) -> Option<bool> {
+    pub fn bool(&self, key: &str) -> Option<bool> {
         self.value.get(key).and_then(Value::as_bool)
     }
 
@@ -1344,6 +1344,24 @@ pub fn decide_thread_mutation(
             t["updatedAt"] = json!(now);
             "thread.metadata-updated"
         }
+        "thread.title.regeneration.complete" => {
+            let request_id = cmd.str("requestId").unwrap_or_default();
+            if str_field(&thread["titleRegeneration"], "requestId") == Some(request_id) {
+                if let Some(title) = cmd.get("title") {
+                    t["title"] = title.clone();
+                    t["titleRenamed"] = json!(false);
+                }
+                if let Some(outcome) = cmd.get("outcome") {
+                    let mut last = outcome.clone();
+                    last["requestId"] = json!(request_id);
+                    last["completedAt"] = json!(now);
+                    t["lastTitleRegeneration"] = last;
+                }
+                t["titleRegeneration"] = Value::Null;
+                t["updatedAt"] = json!(now);
+            }
+            "thread.metadata-updated"
+        }
         "thread.pull-request.link" | "thread.pull-request.unlink" => {
             if let Some(next) = pull_request_links(cmd, &thread, now)? {
                 *t = next;
@@ -1402,7 +1420,11 @@ pub fn decide_thread_mutation(
         other => return refuse(format!("{other} is not supported by this server yet.")),
     };
     events.push(thread_event(tid, event_type, now, updated.clone()));
-    if cmd.kind == "thread.metadata.update" && updated["title"] != thread["title"] {
+    if matches!(
+        cmd.kind,
+        "thread.metadata.update" | "thread.title.regeneration.complete"
+    ) && updated["title"] != thread["title"]
+    {
         effects.push(cmd.effect(
             "provider-session.apply-thread-title",
             json!({"type": "provider-session.apply-thread-title", "title": updated["title"]}),

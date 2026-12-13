@@ -5,9 +5,7 @@
 
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Map, Value, json};
-use t3_protocol::commands::{
-    DeliveryIntent, DispatchMode, MessageDispatch, RuntimeRequestRespond, ThreadLaunch,
-};
+use t3_protocol::commands::{MessageDispatch, RuntimeRequestRespond, ThreadLaunch};
 
 use super::engine::{Plan, Refusal, require};
 use super::ids;
@@ -87,7 +85,7 @@ fn active_run(connection: &Connection, thread_id: &str) -> Result<Option<Value>,
 
 /// `holdRunAwaitingCapture`: the latest started run reads as `waiting` until its checkpoint
 /// capture commits, so commands treat the thread as busy in that window.
-fn active_or_capturing_run(
+pub(super) fn active_or_capturing_run(
     connection: &Connection,
     thread_id: &str,
 ) -> Result<Option<Value>, Refusal> {
@@ -129,7 +127,7 @@ fn active_or_capturing_run(
     Ok(Some(run))
 }
 
-fn queued_runs(connection: &Connection, thread_id: &str) -> Result<Vec<Value>, Refusal> {
+pub(super) fn queued_runs(connection: &Connection, thread_id: &str) -> Result<Vec<Value>, Refusal> {
     Ok(
         super::mutations::queued_in_delivery_order(connection, thread_id)?
             .into_iter()
@@ -588,30 +586,20 @@ pub fn decide_release(
 pub fn decide_message_dispatch(
     connection: &Connection,
     command: &MessageDispatch,
+    live_sessions: &[String],
 ) -> Result<Plan, Refusal> {
     let thread_id = command.thread_id.as_str();
     let thread = thread(connection, thread_id)?;
     if let Some(run) = active_or_capturing_run(connection, thread_id)? {
-        // `resolveMessageDispatch`: agent sessions queue rather than steer in place
-        // (`supportsActiveSteering: false`, `supportsQueuedMessages: true`).
-        let queue = match (&command.dispatch_mode, command.delivery_intent) {
-            (DispatchMode::QueueAfterActive, None) => true,
-            (_, Some(DeliveryIntent::Auto)) => true,
-            (_, Some(DeliveryIntent::Steer | DeliveryIntent::Restart)) => {
-                return Err(Refusal(
-                    "Steering a running turn is not supported by this server yet; queue the message instead."
-                        .into(),
-                ));
+        return match super::steer::route(connection, command, &run)? {
+            super::steer::Route::Queue { steer_when_ready } => {
+                decide_queue_message(connection, command, &run, steer_when_ready.as_deref())
             }
-            _ => false,
+            super::steer::Route::Steer {
+                target,
+                force_restart,
+            } => decide_steer(connection, command, &target, force_restart, live_sessions),
         };
-        if !queue {
-            return Err(Refusal(format!(
-                "Run {} is still active; this server starts a turn only on an idle thread.",
-                str_field(&run, "id").unwrap_or_default()
-            )));
-        }
-        return decide_queue_message(connection, command, &run);
     }
     let provider_thread_id = str_field(&thread, "activeProviderThreadId")
         .ok_or_else(|| Refusal("The thread has no provider thread to continue.".into()))?
@@ -668,7 +656,8 @@ pub fn decide_message_dispatch(
         now: &now,
     };
     let RunIds { run, node } = start.ids();
-    let mut events = vec![
+    let (mut events, mut effects) = dispatch_preamble(connection, &thread, command, &now)?;
+    events.push(
         Event::new(
             thread_id,
             "provider-thread.updated",
@@ -677,7 +666,7 @@ pub fn decide_message_dispatch(
         )
         .driver(driver.as_deref())
         .instance(Some(&instance_id)),
-    ];
+    );
     events.extend(start.events(false));
     if let Some(scope) = scope.as_mut() {
         scope["runId"] = json!(run);
@@ -691,30 +680,142 @@ pub fn decide_message_dispatch(
         );
     }
     events.extend(start.message_events());
-    Ok(Plan {
-        events,
-        effects: vec![Effect {
-            id: format!("effect:{}:provider-turn.start:{run}", command.command_id),
-            command_id: command.command_id.clone(),
-            thread_id: thread_id.to_owned(),
-            request: json!({"type": "provider-turn.start", "runId": run}),
-        }],
-    })
+    effects.push(Effect {
+        id: format!("effect:{}:provider-turn.start:{run}", command.command_id),
+        command_id: command.command_id.clone(),
+        thread_id: thread_id.to_owned(),
+        request: json!({"type": "provider-turn.start", "runId": run}),
+    });
+    Ok(Plan { events, effects })
 }
 
 /// `dispatchMessage` with `queue_after_active`: the message waits as a queued run behind the
 /// active one; the run-end reaction starts it ([`decide_start_next_queued`]).
 #[allow(clippy::too_many_lines)]
+/// `message.dispatch` that steers the running turn (`dispatchSteerIntoRun`).
+fn decide_steer(
+    connection: &Connection,
+    command: &MessageDispatch,
+    target: &str,
+    force_restart: bool,
+    live_sessions: &[String],
+) -> Result<Plan, Refusal> {
+    let thread_id = command.thread_id.as_str();
+    let thread = super::mutations::load_thread(connection, thread_id)?;
+    refuse_inactive_thread(&thread, thread_id)?;
+    let now = crate::time::now_iso();
+    let (mut events, mut effects) = dispatch_preamble(connection, &thread, command, &now)?;
+    let model_selection = match &command.model_selection {
+        Some(selection) => serde_json::to_value(selection).map_err(json_error)?,
+        None => super::or_null(&thread, "modelSelection"),
+    };
+    let input = super::steer::SteerInput {
+        command_id: command.command_id.as_str(),
+        promoted: false,
+        thread_id,
+        message_id: command.message_id.as_str(),
+        text: &command.text,
+        attachments: serde_json::to_value(&command.attachments).map_err(json_error)?,
+        context: command.extra.get("context").cloned(),
+        created_by: json!("user"),
+        creation_source: json!(enum_text(&command.creation_source).unwrap_or_else(|| "web".into())),
+        model_selection,
+    };
+    let (steer_events, steer_effects) =
+        super::steer::steer_into_run(connection, &input, target, force_restart, live_sessions)?;
+    events.extend(steer_events);
+    effects.extend(steer_effects);
+    Ok(Plan { events, effects })
+}
+
+fn refuse_inactive_thread(thread: &Value, thread_id: &str) -> Result<(), Refusal> {
+    if thread.get("deletedAt").is_some_and(|d| !d.is_null()) {
+        return Err(Refusal(format!("Thread {thread_id} is deleted.")));
+    }
+    if thread.get("archivedAt").is_some_and(|a| !a.is_null()) {
+        return Err(Refusal(format!("Thread {thread_id} is archived.")));
+    }
+    Ok(())
+}
+
+/// What any send does to the thread first (`dispatchMessage`): the prefix, then the first-title
+/// request. Each event starts from the thread the previous one left.
+fn dispatch_preamble(
+    connection: &Connection,
+    thread: &Value,
+    command: &MessageDispatch,
+    now: &str,
+) -> Result<(Vec<Event>, Vec<Effect>), Refusal> {
+    let thread_id = command.thread_id.as_str();
+    let (mut events, mut current) = dispatch_prefix(thread, thread_id, now);
+    let send = super::titles::Send {
+        command_id: command.command_id.as_str(),
+        message_id: command.message_id.as_str(),
+        text: &command.text,
+        attachments: command.attachments.len(),
+        created_by_user: enum_text(&command.created_by).as_deref() == Some("user"),
+        title_seed: command.title_seed.as_deref(),
+    };
+    let mut effects = Vec::new();
+    if let Some((event, effect)) =
+        super::titles::initial_title(connection, &mut current, thread_id, &send, now)?
+    {
+        events.push(event);
+        effects.push(effect);
+    }
+    Ok((events, effects))
+}
+
+/// What any send does to the thread first: a read watermark, then it wakes and unsettles.
+fn dispatch_prefix(thread: &Value, thread_id: &str, now: &str) -> (Vec<Event>, Value) {
+    let now_ms = crate::time::parse_iso(now).unwrap_or_default();
+    let mut events = Vec::new();
+    let mut current = thread.clone();
+    let thread = &mut current;
+    let instance = str_field(thread, "providerInstanceId").map(str::to_owned);
+    let thread_event = |kind: &'static str, payload: Value| {
+        Event::new(
+            thread_id,
+            kind,
+            now,
+            super::mutations::canonical_thread(payload),
+        )
+        .instance(instance.as_deref())
+    };
+    if thread.get("lastVisitedAt").is_none_or(Value::is_null) {
+        thread["lastVisitedAt"] = json!(crate::time::format_iso(now_ms - 1));
+        events.push(thread_event("thread.metadata-updated", thread.clone()));
+    }
+    if thread.get("settledOverride").is_some_and(|o| !o.is_null()) {
+        let was_active = str_field(thread, "settledOverride") == Some("active");
+        thread["settledOverride"] = Value::Null;
+        thread["settledAt"] = Value::Null;
+        thread["unsettledAt"] = if was_active {
+            super::or_null(thread, "unsettledAt")
+        } else {
+            json!(now)
+        };
+        thread["updatedAt"] = json!(now);
+        events.push(thread_event("thread.unsettled", thread.clone()));
+    }
+    if thread.get("snoozedUntil").is_some_and(|s| !s.is_null()) {
+        thread["snoozedUntil"] = Value::Null;
+        thread["snoozedAt"] = Value::Null;
+        thread["updatedAt"] = json!(now);
+        events.push(thread_event("thread.unsnoozed", thread.clone()));
+    }
+    (events, current)
+}
+
 fn decide_queue_message(
     connection: &Connection,
     command: &MessageDispatch,
     active: &Value,
+    steer_when_ready: Option<&str>,
 ) -> Result<Plan, Refusal> {
     let thread_id = command.thread_id.as_str();
     let thread = super::mutations::load_thread(connection, thread_id)?;
-    if thread.get("archivedAt").is_some_and(|a| !a.is_null()) {
-        return Err(Refusal(format!("Thread {thread_id} is archived.")));
-    }
+    refuse_inactive_thread(&thread, thread_id)?;
     let provider_thread_id = str_field(&thread, "activeProviderThreadId")
         .ok_or_else(|| {
             Refusal(format!(
@@ -724,43 +825,7 @@ fn decide_queue_message(
         })?
         .to_owned();
     let now = crate::time::now_iso();
-    let now_ms = crate::time::parse_iso(&now).unwrap_or_default();
-    let mut events = Vec::new();
-    let instance = str_field(&thread, "providerInstanceId").map(str::to_owned);
-    let thread_event = |kind: &'static str, payload: Value| {
-        Event::new(
-            thread_id,
-            kind,
-            &now,
-            super::mutations::canonical_thread(payload),
-        )
-        .instance(instance.as_deref())
-    };
-    if thread.get("lastVisitedAt").is_none_or(Value::is_null) {
-        let mut visited = thread.clone();
-        visited["lastVisitedAt"] = json!(crate::time::format_iso(now_ms - 1));
-        events.push(thread_event("thread.metadata-updated", visited));
-    }
-    if thread.get("settledOverride").is_some_and(|o| !o.is_null()) {
-        let mut unsettled = thread.clone();
-        let was_active = str_field(&thread, "settledOverride") == Some("active");
-        unsettled["settledOverride"] = Value::Null;
-        unsettled["settledAt"] = Value::Null;
-        unsettled["unsettledAt"] = if was_active {
-            super::or_null(&thread, "unsettledAt")
-        } else {
-            json!(now)
-        };
-        unsettled["updatedAt"] = json!(now);
-        events.push(thread_event("thread.unsettled", unsettled));
-    }
-    if thread.get("snoozedUntil").is_some_and(|s| !s.is_null()) {
-        let mut awake = thread.clone();
-        awake["snoozedUntil"] = Value::Null;
-        awake["snoozedAt"] = Value::Null;
-        awake["updatedAt"] = json!(now);
-        events.push(thread_event("thread.unsnoozed", awake));
-    }
+    let (mut events, preamble_effects) = dispatch_preamble(connection, &thread, command, &now)?;
     let queued = queued_runs(connection, thread_id)?;
     let user_sent = matches!(
         enum_text(&command.creation_source).as_deref(),
@@ -836,6 +901,9 @@ fn decide_queue_message(
         "activeAttemptId": attempt_id,
         "status": "queued",
     });
+    if let Some(target) = steer_when_ready {
+        run["steerWhenReadyRunId"] = json!(target);
+    }
     if queue_held {
         run["queueHeld"] = json!(true);
     }
@@ -941,7 +1009,7 @@ fn decide_queue_message(
     ]);
     Ok(Plan {
         events,
-        effects: Vec::new(),
+        effects: preamble_effects,
     })
 }
 
@@ -1425,7 +1493,10 @@ fn request_turn_item(
 }
 
 /// `ProjectionStore.getNextTurnItemOrdinal`; the commit still normalizes it into the run range.
-fn next_turn_item_ordinal(connection: &Connection, thread_id: &str) -> Result<i64, Refusal> {
+pub(super) fn next_turn_item_ordinal(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<i64, Refusal> {
     connection
         .query_row(
             "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM orchestration_v2_turn_item_positions
@@ -1663,6 +1734,43 @@ pub fn canonical_provider_thread(value: Value) -> Value {
     reorder(value, KEYS)
 }
 
+/// `OrchestrationV2Run` in schema order, as Node's event encode writes it.
+pub fn canonical_run(value: Value) -> Value {
+    const KEYS: &[&str] = &[
+        "id",
+        "threadId",
+        "ordinal",
+        "providerInstanceId",
+        "modelSelection",
+        "providerThreadId",
+        "userMessageId",
+        "rootNodeId",
+        "activeAttemptId",
+        "status",
+        "queuePosition",
+        "queueHeld",
+        "explicitQueue",
+        "steerWhenReadyRunId",
+        "requestedAt",
+        "startedAt",
+        "completedAt",
+        "checkpointId",
+        "contextHandoffId",
+        "restartContinuationOfRunId",
+        "manualContinuationOfRunId",
+        "usageLimitContinuationOfRunId",
+        "delegatedTaskId",
+        "workStartedAt",
+        "restartCancelledBackgroundWork",
+        "sourcePlanRef",
+        "delegatedCompletion",
+        "workspacePreparation",
+        "freshContext",
+        "outputSchema",
+    ];
+    reorder(value, KEYS)
+}
+
 pub fn reorder(value: Value, keys: &[&str]) -> Value {
     let Value::Object(mut object) = value else {
         return value;
@@ -1686,4 +1794,180 @@ pub fn enum_text<T: serde::Serialize>(value: &T) -> Option<String> {
 
 fn json_error(error: serde_json::Error) -> Refusal {
     Refusal(error.to_string())
+}
+
+/// `latestExecutedRun`: the latest run that started (`runRanAfter` reduces to ordinal here).
+fn latest_executed_run(runs: &[Value]) -> Option<&Value> {
+    runs.iter()
+        .filter(|run| {
+            let status = str_field(run, "status").unwrap_or_default();
+            status != "queued"
+                && !(status == "cancelled" && run.get("startedAt").is_none_or(Value::is_null))
+        })
+        .max_by_key(|run| run["ordinal"].as_i64().unwrap_or_default())
+}
+
+/// `markStoppedRun`: records that Stop reached a run it could not interrupt.
+fn mark_stopped_run(
+    connection: &Connection,
+    thread_id: &str,
+    run: &Value,
+    reason: Option<&str>,
+    cleanup: bool,
+    now: &str,
+    events: &mut Vec<Event>,
+) -> Result<(), Refusal> {
+    let (Some(root), Some(provider_thread)) = (
+        str_field(run, "rootNodeId"),
+        str_field(run, "providerThreadId"),
+    ) else {
+        return Ok(());
+    };
+    let run_id = str_field(run, "id").unwrap_or_default();
+    let pending_request = events.iter().any(|event| {
+        event.kind == "turn-item.updated"
+            && str_field(&event.payload, "runId") == Some(run_id)
+            && str_field(&event.payload, "type") == Some("run_interrupt_request")
+    });
+    if pending_request || super::steer::stop_reached(connection, thread_id, run_id)? {
+        return Ok(());
+    }
+    let pending_items = events
+        .iter()
+        .filter(|event| event.kind == "turn-item.updated")
+        .count();
+    let ordinal = next_turn_item_ordinal(connection, thread_id)?
+        + i64::try_from(pending_items).unwrap_or_default();
+    let mut event = Event::new(
+        thread_id,
+        "turn-item.updated",
+        now,
+        json!({
+            "id": ids::run_signal_item(run_id, "interrupt-request"),
+            "threadId": thread_id,
+            "runId": run_id,
+            "nodeId": root,
+            "providerThreadId": provider_thread,
+            "providerTurnId": null,
+            "nativeItemRef": null,
+            "parentItemId": null,
+            "ordinal": ordinal,
+            "status": "completed",
+            "title": "Interrupt requested",
+            "startedAt": now,
+            "completedAt": now,
+            "updatedAt": now,
+            "type": "run_interrupt_request",
+            "message": reason.unwrap_or(RUN_STOPPED_BY_USER),
+        }),
+    )
+    .run(Some(run_id))
+    .node(Some(root))
+    .instance(str_field(run, "providerInstanceId"));
+    if cleanup {
+        event = event.cleanup();
+    }
+    events.push(event);
+    Ok(())
+}
+
+/// `thread.stop` (`dispatchThreadStop`): interrupts the live turn with the queue held, or records
+/// that Stop reached the thread's last run.
+pub fn decide_thread_stop(
+    connection: &Connection,
+    command_id: &str,
+    thread_id: &str,
+    reason: Option<&str>,
+    stop_delegated_tasks: Option<bool>,
+) -> Result<Plan, Refusal> {
+    let thread = super::mutations::load_thread(connection, thread_id)?;
+    if thread.get("deletedAt").is_some_and(|d| !d.is_null()) {
+        return Ok(Plan::default());
+    }
+    let runs = super::mutations::runs(connection, thread_id)?;
+    let stop_tasks = (stop_delegated_tasks != Some(false)
+        && super::mutations::owns_delegated_tasks(connection, thread_id)?)
+    .then(|| Effect {
+        id: format!("effect:{command_id}:delegated-tasks.stop"),
+        command_id: command_id.to_owned(),
+        thread_id: thread_id.to_owned(),
+        request: match reason {
+            Some(reason) => json!({"type": "delegated-tasks.stop", "reason": reason}),
+            None => json!({"type": "delegated-tasks.stop"}),
+        },
+    });
+    let latest_run = runs
+        .iter()
+        .rev()
+        .find(|run| str_field(run, "status") != Some("queued"));
+    let live = |run: &&Value| {
+        matches!(
+            str_field(run, "status"),
+            Some("preparing" | "starting" | "running")
+        )
+    };
+    // Background work this server can track lives on the active provider thread.
+    let background = latest_run.is_some_and(|run| {
+        !runs.iter().any(|r| live(&r))
+            && str_field(run, "status") != Some("rolled_back")
+            && str_field(&thread, "activeProviderThreadId")
+                .and_then(|id| {
+                    read_payload(
+                        connection,
+                        "orchestration_v2_projection_provider_threads",
+                        "provider_thread_id",
+                        id,
+                    )
+                    .ok()
+                    .flatten()
+                })
+                .is_some_and(|provider_thread| {
+                    provider_thread["pendingBackgroundTasks"]
+                        .as_array()
+                        .is_some_and(|tasks| !tasks.is_empty())
+                })
+    });
+    let target = runs
+        .iter()
+        .rev()
+        .find(live)
+        .or(if background { latest_run } else { None });
+    let now = crate::time::now_iso();
+    if let Some(target) = target
+        && let Ok(mut plan) = decide_interrupt(
+            connection,
+            command_id,
+            thread_id,
+            str_field(target, "id"),
+            reason,
+        )
+    {
+        plan.effects
+            .retain(|effect| effect.request["type"] != json!("delegated-tasks.stop"));
+        plan.events.extend(super::mutations::hold_stopped_thread(
+            connection, thread_id, &now,
+        )?);
+        plan.effects.extend(stop_tasks);
+        return Ok(plan);
+    }
+    let mut events = Vec::new();
+    let target_id = target.and_then(|run| str_field(run, "id"));
+    let mut reached: Vec<&Value> = target.into_iter().collect();
+    if let Some(executed) = latest_executed_run(&runs)
+        && !live(&executed)
+        && str_field(executed, "id") != target_id
+    {
+        reached.push(executed);
+    }
+    for run in reached {
+        let ended = str_field(run, "id") != target_id;
+        mark_stopped_run(connection, thread_id, run, reason, ended, &now, &mut events)?;
+    }
+    events.extend(super::mutations::hold_stopped_thread(
+        connection, thread_id, &now,
+    )?);
+    Ok(Plan {
+        events,
+        effects: stop_tasks.into_iter().collect(),
+    })
 }
