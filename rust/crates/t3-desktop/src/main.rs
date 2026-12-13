@@ -12,6 +12,8 @@ mod device_panel;
 mod device_stream;
 mod device_video;
 mod dialog;
+mod file_icons;
+mod mentions;
 mod model_name;
 mod project_icon;
 mod session;

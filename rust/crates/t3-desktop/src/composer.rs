@@ -3,7 +3,9 @@
 //! and the pending question's options above it.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
+use gpui_kit::Focusable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -20,6 +22,7 @@ use t3_client::t3_protocol::config::{
 };
 use t3_client::t3_protocol::thread::{TurnItemBody, UserInputQuestion};
 
+use crate::mentions::{self, Mentions};
 use crate::session::{Connection, DraftRestored, Selection, SelectionChanged, Session};
 use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, Theme};
 use crate::ui::{icon, provider_icon, theme};
@@ -41,6 +44,8 @@ pub struct Composer {
     picker_open: bool,
     /// The draft's branch toolbar (`ComposerSurface.ContextStrip`), set by the workspace.
     pub context_strip: Option<gpui_kit::AnyView>,
+    /// The `@` file menu above the card.
+    mentions: Mentions,
     /// The provider tab the picker shows.
     picker_provider: Option<String>,
     /// The pending question's request, its draft answers by question id, and the question the
@@ -71,6 +76,7 @@ impl Composer {
                         InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
                         InputEvent::Change => {
                             this.typed_answer(cx);
+                            this.follow_mentions(cx);
                             cx.notify();
                         }
                         _ => {}
@@ -89,6 +95,15 @@ impl Composer {
                 cx.subscribe_in(&session, window, Self::restore_draft),
                 cx.observe(&session, |_, _, cx| cx.notify()),
                 cx.observe(&thread, |_, _, cx| cx.notify()),
+                {
+                    // Ahead of the editor's own bindings, so the open menu owns its keys.
+                    let composer = cx.entity().downgrade();
+                    cx.intercept_keystrokes(move |event, window, cx| {
+                        let _ = composer.update(cx, |this, cx| {
+                            this.intercept_menu_key(event, window, cx);
+                        });
+                    })
+                },
             ];
         Self {
             session,
@@ -98,6 +113,7 @@ impl Composer {
             model: None,
             picker_open: false,
             context_strip: None,
+            mentions: Mentions::default(),
             picker_provider: None,
             question_request: None,
             drafts: HashMap::new(),
@@ -109,6 +125,167 @@ impl Composer {
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    /// Opens, narrows or closes the `@` menu as the text changes.
+    fn follow_mentions(&mut self, cx: &mut Context<Self>) {
+        let input = self.input.read(cx);
+        let text = input.value().to_string();
+        let cursor = input.cursor();
+        if let Some(query) = self.mentions.follow(&text, cursor) {
+            self.search_mentions(query, cx);
+        }
+    }
+
+    /// The checkout the thread works in: its worktree, else its project.
+    fn mention_cwd(&self, cx: &App) -> Option<String> {
+        let session = self.session.read(cx);
+        match &session.selection {
+            Selection::Thread(id) => {
+                let thread = session.shell.threads.get(id)?;
+                thread
+                    .worktree_path
+                    .clone()
+                    .or_else(|| session.project_root(&thread.project_id))
+            }
+            Selection::Draft(project) => match &session.draft_workspace {
+                t3_client::t3_protocol::commands::WorkspaceStrategy::ExistingWorktree {
+                    worktree_path,
+                    ..
+                } => Some(worktree_path.clone()),
+                _ => session.project_root(project),
+            },
+            Selection::None => None,
+        }
+    }
+
+    /// `projects.searchEntries`, debounced; the previous rows stay until the answer lands.
+    fn search_mentions(&mut self, query: String, cx: &mut Context<Self>) {
+        let (Some(cwd), Some(client)) = (
+            self.mention_cwd(cx),
+            self.session.read(cx).client().cloned(),
+        ) else {
+            return;
+        };
+        let trimmed: String = query.trim().chars().take(256).collect();
+        self.mentions.loading = true;
+        self.mentions.search = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(mentions::SEARCH_DEBOUNCE_MS))
+                .await;
+            let input = serde_json::json!({
+                "cwd": cwd,
+                "query": trimmed,
+                "limit": mentions::SEARCH_LIMIT,
+            });
+            let result = crate::bridge::spawn(async move {
+                client
+                    .call::<serde_json::Value>("projects.searchEntries", input)
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.mentions.trigger.as_ref().map(|t| &t.query) != Some(&query) {
+                    return;
+                }
+                this.mentions.loading = false;
+                this.mentions.answered = Some(query);
+                this.mentions.entries = result
+                    .and_then(Result::ok)
+                    .and_then(|page| page["entries"].as_array().cloned())
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|entry| {
+                        Some(mentions::Entry {
+                            path: entry["path"].as_str()?.to_owned(),
+                            directory: entry["kind"].as_str() == Some("directory"),
+                        })
+                    })
+                    .collect();
+                this.mentions.highlight = 0;
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Replaces the `@query` with the entry's markdown link and a space.
+    fn pick_mention(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(trigger), Some(entry)) = (
+            self.mentions.trigger.clone(),
+            self.mentions.entries.get(index).cloned(),
+        ) else {
+            return;
+        };
+        let text = self.input.read(cx).value().to_string();
+        let end = if text[trigger.end..].starts_with(' ') {
+            trigger.end + 1
+        } else {
+            trigger.end
+        };
+        let replacement = format!("{} ", mentions::file_link(&entry.path));
+        self.mentions.close();
+        self.input.update(cx, |input, cx| {
+            input.set_selected_range(trigger.start..end, cx);
+            input.replace(replacement, window, cx);
+        });
+        self.follow_mentions(cx);
+        cx.notify();
+    }
+
+    /// Up/Down move, Enter/Tab pick, Escape dismisses while the menu is open and the editor has
+    /// focus (`composerCommandKey.ts`).
+    fn intercept_menu_key(
+        &mut self,
+        event: &gpui_kit::KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.mentions.open() || !self.input.read(cx).focus_handle(cx).is_focused(window) {
+            return;
+        }
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        let plain = !modifiers.control && !modifiers.alt && !modifiers.platform;
+        if self.menu_key(&keystroke.key, plain, modifiers.shift, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Runs a key on the open `@` menu; false when the menu leaves it to the editor.
+    pub fn menu_key(
+        &mut self,
+        key: &str,
+        plain: bool,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.mentions.open() {
+            return false;
+        }
+        match key {
+            "up" | "down" if plain => self.mentions.move_highlight(key == "down"),
+            "enter" | "tab" if plain && !shift => {
+                if self.mentions.highlighted().is_some() {
+                    let index = self.mentions.highlight.min(self.mentions.entries.len() - 1);
+                    self.pick_mention(index, window, cx);
+                }
+            }
+            "escape" => self.mentions.dismiss(),
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
+    /// Types `text` at the caret, as keystrokes would (debug automation).
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    pub fn insert_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.input
+            .update(cx, |input, cx| input.insert(text.to_owned(), window, cx));
+        self.typed_answer(cx);
+        self.follow_mentions(cx);
+        cx.notify();
     }
 
     pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1231,7 +1408,35 @@ impl Render for Composer {
                     .children(question.as_ref().map(|(_, questions, index)| {
                         self.question_banner(questions, *index, &theme, cx)
                     }))
-                    .child(card)
+                    .child(
+                        div()
+                            .relative()
+                            .children(self.mentions.open().then(|| {
+                                let picker = cx.entity().downgrade();
+                                let hover = cx.entity().downgrade();
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .right_0()
+                                    .child(mentions::drawer(
+                                        &self.mentions,
+                                        &theme,
+                                        move |index, window, cx| {
+                                            let _ = picker.update(cx, |this, cx| {
+                                                this.pick_mention(index, window, cx);
+                                            });
+                                        },
+                                        move |index, _, cx| {
+                                            let _ = hover.update(cx, |this, cx| {
+                                                this.mentions.highlight = index;
+                                                cx.notify();
+                                            });
+                                        },
+                                    ))
+                            }))
+                            .child(card),
+                    )
                     .when(is_draft, |column| {
                         column.children(self.context_strip.clone())
                     }),

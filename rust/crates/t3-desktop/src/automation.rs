@@ -134,6 +134,14 @@ fn run(
             });
         }
         "type" => composer.update(cx, |composer, cx| composer.set_text(rest, window, cx)),
+        // `insert <text>`: typed at the caret like keystrokes; `menu-key <key>` presses a key the
+        // open `@` menu handles (up, down, enter, tab, escape).
+        "insert" => composer.update(cx, |composer, cx| composer.insert_text(rest, window, cx)),
+        "menu-key" => {
+            composer.update(cx, |composer, cx| {
+                composer.menu_key(rest, true, false, window, cx)
+            });
+        }
         "focus" => composer.update(cx, |composer, cx| composer.focus(window, cx)),
         "send" => composer.update(cx, |composer, cx| composer.submit(window, cx)),
         "interrupt" => composer.update(cx, super::composer::Composer::interrupt),

@@ -97,7 +97,7 @@ impl Theme {
             popover: hex(0x11_11_11),
             muted: alpha(0xff_ff_ff, 0.03),
             muted_foreground: hex(0xa3_a3_a3),
-            accent: alpha(0xff_ff_ff, 0.06),
+            accent: alpha(0xff_ff_ff, 0.04),
             border: alpha(0xff_ff_ff, 0.08),
             input: alpha(0xff_ff_ff, 0.11),
             primary: hex(0x34_6b_f1),
