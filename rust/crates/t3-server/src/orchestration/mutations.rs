@@ -113,7 +113,7 @@ impl<'a> Cmd<'a> {
         self.value.get(key)
     }
 
-    fn bool(&self, key: &str) -> Option<bool> {
+    pub fn bool(&self, key: &str) -> Option<bool> {
         self.value.get(key).and_then(Value::as_bool)
     }
 

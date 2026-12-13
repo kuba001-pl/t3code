@@ -1731,3 +1731,151 @@ pub fn enum_text<T: serde::Serialize>(value: &T) -> Option<String> {
 fn json_error(error: serde_json::Error) -> Refusal {
     Refusal(error.to_string())
 }
+
+/// `latestExecutedRun`: the latest run that started (`runRanAfter` reduces to ordinal here).
+fn latest_executed_run(runs: &[Value]) -> Option<&Value> {
+    runs.iter()
+        .filter(|run| {
+            let status = str_field(run, "status").unwrap_or_default();
+            status != "queued" && !(status == "cancelled" && run.get("startedAt").is_none_or(Value::is_null))
+        })
+        .max_by_key(|run| run["ordinal"].as_i64().unwrap_or_default())
+}
+
+/// `markStoppedRun`: records that Stop reached a run it could not interrupt.
+fn mark_stopped_run(
+    connection: &Connection,
+    thread_id: &str,
+    run: &Value,
+    reason: Option<&str>,
+    cleanup: bool,
+    now: &str,
+    events: &mut Vec<Event>,
+) -> Result<(), Refusal> {
+    let (Some(root), Some(provider_thread)) = (str_field(run, "rootNodeId"), str_field(run, "providerThreadId")) else {
+        return Ok(());
+    };
+    let run_id = str_field(run, "id").unwrap_or_default();
+    let pending_request = events.iter().any(|event| {
+        event.kind == "turn-item.updated"
+            && str_field(&event.payload, "runId") == Some(run_id)
+            && str_field(&event.payload, "type") == Some("run_interrupt_request")
+    });
+    if pending_request || super::steer::stop_reached(connection, thread_id, run_id)? {
+        return Ok(());
+    }
+    let pending_items = events.iter().filter(|event| event.kind == "turn-item.updated").count();
+    let ordinal = next_turn_item_ordinal(connection, thread_id)? + i64::try_from(pending_items).unwrap_or_default();
+    let mut event = Event::new(
+        thread_id,
+        "turn-item.updated",
+        now,
+        json!({
+            "id": ids::run_signal_item(run_id, "interrupt-request"),
+            "threadId": thread_id,
+            "runId": run_id,
+            "nodeId": root,
+            "providerThreadId": provider_thread,
+            "providerTurnId": null,
+            "nativeItemRef": null,
+            "parentItemId": null,
+            "ordinal": ordinal,
+            "status": "completed",
+            "title": "Interrupt requested",
+            "startedAt": now,
+            "completedAt": now,
+            "updatedAt": now,
+            "type": "run_interrupt_request",
+            "message": reason.unwrap_or(RUN_STOPPED_BY_USER),
+        }),
+    )
+    .run(Some(run_id))
+    .node(Some(root))
+    .instance(str_field(run, "providerInstanceId"));
+    if cleanup {
+        event = event.cleanup();
+    }
+    events.push(event);
+    Ok(())
+}
+
+/// `thread.stop` (`dispatchThreadStop`): interrupts the live turn with the queue held, or records
+/// that Stop reached the thread's last run.
+pub fn decide_thread_stop(
+    connection: &Connection,
+    command_id: &str,
+    thread_id: &str,
+    reason: Option<&str>,
+    stop_delegated_tasks: Option<bool>,
+) -> Result<Plan, Refusal> {
+    let thread = super::mutations::load_thread(connection, thread_id)?;
+    if thread.get("deletedAt").is_some_and(|d| !d.is_null()) {
+        return Ok(Plan::default());
+    }
+    let runs = super::mutations::runs(connection, thread_id)?;
+    let stop_tasks = (stop_delegated_tasks != Some(false)
+        && super::mutations::owns_delegated_tasks(connection, thread_id)?)
+    .then(|| Effect {
+        id: format!("effect:{command_id}:delegated-tasks.stop"),
+        command_id: command_id.to_owned(),
+        thread_id: thread_id.to_owned(),
+        request: match reason {
+            Some(reason) => json!({"type": "delegated-tasks.stop", "reason": reason}),
+            None => json!({"type": "delegated-tasks.stop"}),
+        },
+    });
+    let latest_run = runs.iter().rev().find(|run| str_field(run, "status") != Some("queued"));
+    let live = |run: &&Value| matches!(str_field(run, "status"), Some("preparing" | "starting" | "running"));
+    // Background work this server can track lives on the active provider thread.
+    let background = latest_run.is_some_and(|run| {
+        !runs.iter().any(|r| live(&r))
+            && str_field(run, "status") != Some("rolled_back")
+            && str_field(&thread, "activeProviderThreadId")
+                .and_then(|id| {
+                    read_payload(connection, "orchestration_v2_projection_provider_threads", "provider_thread_id", id)
+                        .ok()
+                        .flatten()
+                })
+                .is_some_and(|provider_thread| {
+                    provider_thread["pendingBackgroundTasks"]
+                        .as_array()
+                        .is_some_and(|tasks| !tasks.is_empty())
+                })
+    });
+    let target = runs.iter().rev().find(live).or(if background { latest_run } else { None });
+    let now = crate::time::now_iso();
+    if let Some(target) = target
+        && let Ok(mut plan) = decide_interrupt(
+            connection,
+            command_id,
+            thread_id,
+            str_field(target, "id"),
+            reason,
+        )
+    {
+        plan.effects
+            .retain(|effect| effect.request["type"] != json!("delegated-tasks.stop"));
+        plan.events
+            .extend(super::mutations::hold_stopped_thread(connection, thread_id, &now)?);
+        plan.effects.extend(stop_tasks);
+        return Ok(plan);
+    }
+    let mut events = Vec::new();
+    let target_id = target.and_then(|run| str_field(run, "id"));
+    let mut reached: Vec<&Value> = target.into_iter().collect();
+    if let Some(executed) = latest_executed_run(&runs)
+        && !live(&executed)
+        && str_field(executed, "id") != target_id
+    {
+        reached.push(executed);
+    }
+    for run in reached {
+        let ended = str_field(run, "id") != target_id;
+        mark_stopped_run(connection, thread_id, run, reason, ended, &now, &mut events)?;
+    }
+    events.extend(super::mutations::hold_stopped_thread(connection, thread_id, &now)?);
+    Ok(Plan {
+        events,
+        effects: stop_tasks.into_iter().collect(),
+    })
+}

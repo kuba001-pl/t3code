@@ -165,6 +165,10 @@ fn capabilities() -> Value {
     json!({
         // `server.probe` answers with serverTime.
         "connectionProbe": true,
+        // `thread.auto-settle.set` is decided as Node does.
+        "threadAutoSettleOptOut": true,
+        // `thread.stop` stops a thread without a run id.
+        "threadStop": true,
     })
 }
 

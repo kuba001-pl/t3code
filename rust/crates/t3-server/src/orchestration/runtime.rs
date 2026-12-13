@@ -190,7 +190,7 @@ impl Orchestrator {
         let kind = str_field(&payload, "type").unwrap_or_default().to_owned();
         if matches!(
             kind.as_str(),
-            "message.dispatch" | "runtime-request.respond" | "run.interrupt" | "thread.stop"
+            "message.dispatch" | "runtime-request.respond" | "run.interrupt"
         ) {
             let command = serde_json::from_value::<Command>(payload)
                 .map_err(|error| CommitError::Invalid(error.to_string()))?;
@@ -260,6 +260,13 @@ impl Orchestrator {
                     "queue.resume" | "queued-run.start" => {
                         mutations::decide_queue_resume(connection, &cmd, &now)
                     }
+                    "thread.stop" => commands::decide_thread_stop(
+                        connection,
+                        cmd.id,
+                        cmd.thread_id,
+                        cmd.str("reason"),
+                        cmd.bool("stopDelegatedTasks"),
+                    ),
                     "queued-message.promote-to-steer" => super::steer::decide_promote(
                         connection,
                         cmd.id,

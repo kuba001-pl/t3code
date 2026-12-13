@@ -21,6 +21,8 @@ pub struct Event {
     pub node_id: Option<String>,
     pub driver: Option<String>,
     pub provider_instance_id: Option<String>,
+    /// Ends runtime state no work is driving: the records change, the thread's activity does not.
+    pub cleanup: bool,
     pub occurred_at: String,
     pub payload: Value,
 }
@@ -35,6 +37,7 @@ impl Event {
             node_id: None,
             driver: None,
             provider_instance_id: None,
+            cleanup: false,
             occurred_at: occurred_at.to_owned(),
             payload,
         }
@@ -60,6 +63,11 @@ impl Event {
         self
     }
 
+    pub fn cleanup(mut self) -> Self {
+        self.cleanup = true;
+        self
+    }
+
     /// `metadataForV2Event`.
     fn metadata(&self) -> Value {
         let mut metadata = Map::new();
@@ -72,6 +80,9 @@ impl Event {
             if let Some(value) = value {
                 metadata.insert(key.to_owned(), json!(value));
             }
+        }
+        if self.cleanup {
+            metadata.insert("cleanup".to_owned(), json!(true));
         }
         Value::Object(metadata)
     }
@@ -810,7 +821,7 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
         }
         _ => {}
     }
-    if touches_thread(event.kind) {
+    if touches_thread(event.kind) && !event.cleanup {
         connection.execute(
             "UPDATE orchestration_v2_projection_threads
              SET updated_at = ?2, payload_json = json_set(payload_json, '$.updatedAt', ?2)
