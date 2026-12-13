@@ -13,6 +13,8 @@
 //! `--model <instance>/<model>`, `--runtime-mode <mode>`, `--send <text>`,
 //! `--approve <decision>`, `--answer <text>`, `--interrupt` (stop the run once it is running),
 //! `--interrupt-on-request` (stop the run while its first approval or question waits),
+//! `--interrupt-on-text` (stop the run once assistant text streams),
+//! `--interrupt-after-ms <ms>` (stop the run that long after it starts running),
 //! `--errors` (provoke typed failures and defects), `--idle <secs>` (sit idle with streams open),
 //! `--ping-idle <secs>`, `--capture <file.ndjson>`, `--timeout <secs>`,
 //! `--dispatch <json>` (repeatable: raw commands sent once the thread stream synchronized,
@@ -39,7 +41,8 @@ use t3_client::t3_protocol::http::parse_pairing_url;
 use t3_client::t3_protocol::serde_util::Extra;
 use t3_client::t3_protocol::shell::ShellStreamItem;
 use t3_client::t3_protocol::thread::{
-    DomainEventBody, RuntimeRequestStatus, ThreadStreamItem, TurnItemBody, UserInputQuestion,
+    DomainEventBody, MessageRole, RuntimeRequestStatus, ThreadStreamItem, TurnItemBody,
+    UserInputQuestion,
 };
 use t3_client::{Client, ConnectOptions, Direction, StreamEvent, http};
 use url::Url;
@@ -63,6 +66,8 @@ struct Args {
     capture: Option<String>,
     interrupt: bool,
     interrupt_on_request: bool,
+    interrupt_on_text: bool,
+    interrupt_after_ms: Option<u64>,
     errors: bool,
     idle: u64,
     ping_idle: Option<u64>,
@@ -100,6 +105,8 @@ fn parse_args() -> Result<Args, Error> {
             "--capture" => args.capture = Some(value()?),
             "--interrupt" => args.interrupt = true,
             "--interrupt-on-request" => args.interrupt_on_request = true,
+            "--interrupt-on-text" => args.interrupt_on_text = true,
+            "--interrupt-after-ms" => args.interrupt_after_ms = Some(value()?.parse()?),
             "--errors" => args.errors = true,
             "--idle" => args.idle = value()?.parse()?,
             "--ping-idle" => args.ping_idle = Some(value()?.parse()?),
@@ -377,14 +384,35 @@ async fn main() -> Result<(), Error> {
     let mut pending_questions = HashSet::new();
     let mut questions_by_request: HashMap<String, Vec<UserInputQuestion>> = HashMap::new();
     let mut interrupted = false;
+    let mut interrupt_at: Option<tokio::time::Instant> = None;
     let mut current_run: Option<String> = None;
     let mut saw_activity = false;
     let mut queued = false;
     let mut finished_runs = HashSet::new();
     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(args.timeout);
     loop {
-        let next = tokio::time::timeout_at(deadline, thread.next()).await;
+        let wake = interrupt_at.map_or(deadline, |at: tokio::time::Instant| at.min(deadline));
+        let next = tokio::time::timeout_at(wake, thread.next()).await;
         let Ok(next) = next else {
+            if let Some(at) = interrupt_at.take()
+                && at <= deadline
+            {
+                interrupted = true;
+                let run_id = current_run.clone().unwrap_or_default();
+                let interrupt = Command::RunInterrupt {
+                    command_id: new_id(),
+                    thread_id: thread_id.clone(),
+                    run_id: run_id.clone(),
+                    reason: None,
+                    hold_queue: Some(true),
+                };
+                let result = client.dispatch(&interrupt).await?;
+                println!(
+                    "  dispatched run.interrupt {run_id} after the delay: sequence {}",
+                    result.sequence
+                );
+                continue;
+            }
             println!("timeout after {}s", args.timeout);
             break;
         };
@@ -509,6 +537,27 @@ async fn main() -> Result<(), Error> {
                             request.id, result.sequence
                         );
                     }
+                    DomainEventBody::MessageUpdated(message)
+                        if message.role == MessageRole::Assistant
+                            && message.streaming
+                            && args.interrupt_on_text
+                            && !interrupted =>
+                    {
+                        interrupted = true;
+                        let run_id = current_run.clone().unwrap_or_default();
+                        let interrupt = Command::RunInterrupt {
+                            command_id: new_id(),
+                            thread_id: thread_id.clone(),
+                            run_id: run_id.clone(),
+                            reason: None,
+                            hold_queue: Some(true),
+                        };
+                        let result = client.dispatch(&interrupt).await?;
+                        println!(
+                            "  dispatched run.interrupt {run_id} mid-stream: sequence {}",
+                            result.sequence
+                        );
+                    }
                     DomainEventBody::RuntimeRequestUpdated(request)
                         if request.status == RuntimeRequestStatus::Pending =>
                     {
@@ -592,6 +641,15 @@ async fn main() -> Result<(), Error> {
                                 .await;
                             println!("  dispatch {}: {result:?}", command["type"]);
                         }
+                    }
+                    DomainEventBody::RunUpdated(run)
+                        if run.status == RunStatus::Running
+                            && interrupt_at.is_none()
+                            && !interrupted
+                            && let Some(delay) = args.interrupt_after_ms =>
+                    {
+                        interrupt_at =
+                            Some(tokio::time::Instant::now() + Duration::from_millis(delay));
                     }
                     DomainEventBody::RunUpdated(run)
                         if args.interrupt && !interrupted && run.status == RunStatus::Running =>

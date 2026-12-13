@@ -407,7 +407,7 @@ pub fn decide_launch(
                 "id": provider_thread_id,
                 "driver": driver,
                 "providerInstanceId": instance_id,
-                "providerSessionId": ids::provider_session(&instance_id, thread_id),
+                "providerSessionId": crate::provider::session_id_for(&driver, &instance_id, thread_id),
                 "appThreadId": thread_id,
                 "ownerNodeId": null,
                 "nativeThreadRef": null,
@@ -1737,7 +1737,8 @@ fn latest_executed_run(runs: &[Value]) -> Option<&Value> {
     runs.iter()
         .filter(|run| {
             let status = str_field(run, "status").unwrap_or_default();
-            status != "queued" && !(status == "cancelled" && run.get("startedAt").is_none_or(Value::is_null))
+            status != "queued"
+                && !(status == "cancelled" && run.get("startedAt").is_none_or(Value::is_null))
         })
         .max_by_key(|run| run["ordinal"].as_i64().unwrap_or_default())
 }
@@ -1752,7 +1753,10 @@ fn mark_stopped_run(
     now: &str,
     events: &mut Vec<Event>,
 ) -> Result<(), Refusal> {
-    let (Some(root), Some(provider_thread)) = (str_field(run, "rootNodeId"), str_field(run, "providerThreadId")) else {
+    let (Some(root), Some(provider_thread)) = (
+        str_field(run, "rootNodeId"),
+        str_field(run, "providerThreadId"),
+    ) else {
         return Ok(());
     };
     let run_id = str_field(run, "id").unwrap_or_default();
@@ -1764,8 +1768,12 @@ fn mark_stopped_run(
     if pending_request || super::steer::stop_reached(connection, thread_id, run_id)? {
         return Ok(());
     }
-    let pending_items = events.iter().filter(|event| event.kind == "turn-item.updated").count();
-    let ordinal = next_turn_item_ordinal(connection, thread_id)? + i64::try_from(pending_items).unwrap_or_default();
+    let pending_items = events
+        .iter()
+        .filter(|event| event.kind == "turn-item.updated")
+        .count();
+    let ordinal = next_turn_item_ordinal(connection, thread_id)?
+        + i64::try_from(pending_items).unwrap_or_default();
     let mut event = Event::new(
         thread_id,
         "turn-item.updated",
@@ -1824,17 +1832,30 @@ pub fn decide_thread_stop(
             None => json!({"type": "delegated-tasks.stop"}),
         },
     });
-    let latest_run = runs.iter().rev().find(|run| str_field(run, "status") != Some("queued"));
-    let live = |run: &&Value| matches!(str_field(run, "status"), Some("preparing" | "starting" | "running"));
+    let latest_run = runs
+        .iter()
+        .rev()
+        .find(|run| str_field(run, "status") != Some("queued"));
+    let live = |run: &&Value| {
+        matches!(
+            str_field(run, "status"),
+            Some("preparing" | "starting" | "running")
+        )
+    };
     // Background work this server can track lives on the active provider thread.
     let background = latest_run.is_some_and(|run| {
         !runs.iter().any(|r| live(&r))
             && str_field(run, "status") != Some("rolled_back")
             && str_field(&thread, "activeProviderThreadId")
                 .and_then(|id| {
-                    read_payload(connection, "orchestration_v2_projection_provider_threads", "provider_thread_id", id)
-                        .ok()
-                        .flatten()
+                    read_payload(
+                        connection,
+                        "orchestration_v2_projection_provider_threads",
+                        "provider_thread_id",
+                        id,
+                    )
+                    .ok()
+                    .flatten()
                 })
                 .is_some_and(|provider_thread| {
                     provider_thread["pendingBackgroundTasks"]
@@ -1842,7 +1863,11 @@ pub fn decide_thread_stop(
                         .is_some_and(|tasks| !tasks.is_empty())
                 })
     });
-    let target = runs.iter().rev().find(live).or(if background { latest_run } else { None });
+    let target = runs
+        .iter()
+        .rev()
+        .find(live)
+        .or(if background { latest_run } else { None });
     let now = crate::time::now_iso();
     if let Some(target) = target
         && let Ok(mut plan) = decide_interrupt(
@@ -1855,8 +1880,9 @@ pub fn decide_thread_stop(
     {
         plan.effects
             .retain(|effect| effect.request["type"] != json!("delegated-tasks.stop"));
-        plan.events
-            .extend(super::mutations::hold_stopped_thread(connection, thread_id, &now)?);
+        plan.events.extend(super::mutations::hold_stopped_thread(
+            connection, thread_id, &now,
+        )?);
         plan.effects.extend(stop_tasks);
         return Ok(plan);
     }
@@ -1873,7 +1899,9 @@ pub fn decide_thread_stop(
         let ended = str_field(run, "id") != target_id;
         mark_stopped_run(connection, thread_id, run, reason, ended, &now, &mut events)?;
     }
-    events.extend(super::mutations::hold_stopped_thread(connection, thread_id, &now)?);
+    events.extend(super::mutations::hold_stopped_thread(
+        connection, thread_id, &now,
+    )?);
     Ok(Plan {
         events,
         effects: stop_tasks.into_iter().collect(),

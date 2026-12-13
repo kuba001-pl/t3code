@@ -1,0 +1,1341 @@
+//! The Codex adapter's mapping from `codex app-server` notifications and server requests to T3
+//! domain events (`apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts`:
+//! `buildAgentMessageArtifacts`, the reasoning coalescer, `buildCommandExecutionArtifacts`,
+//! `buildFileChangeArtifacts`, `buildWebSearchArtifacts`, `buildDynamicToolArtifacts`, the
+//! `turn/plan/updated` todo list, the approval and user-input request handlers, token usage and
+//! `finalizeCodexTurn`).
+//!
+//! Ported for a root turn of a top-level thread: subagents, goals, retries, MCP app resources,
+//! proposed plans, image generation and compaction notices are not mapped here.
+
+use std::collections::{BTreeMap, HashMap};
+
+use serde_json::{Map, Value, json};
+
+use crate::orchestration::ids;
+use crate::orchestration::sink::Event;
+use crate::provider::acp_adapter::with_plan_step_durations;
+use crate::time::now_iso;
+
+pub const DRIVER: &str = "codex";
+
+/// Text deltas are coalesced into one update per item per interval.
+pub const TEXT_FLUSH_INTERVAL_MS: u64 = 50;
+
+/// What a turn needs to name and attribute its events.
+#[derive(Clone)]
+pub struct CodexContext {
+    pub thread_id: String,
+    pub run_id: String,
+    pub root_node_id: String,
+    pub provider_thread_id: String,
+    pub provider_turn_id: String,
+    pub provider_session_id: String,
+    pub instance_id: String,
+    pub attempt_id: String,
+    pub native_turn_id: String,
+    pub provider_turn_ordinal: i64,
+    pub model: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextKind {
+    Assistant,
+    Reasoning,
+}
+
+struct Text {
+    kind: TextKind,
+    /// The native item the text belongs to (a reasoning part shares its item's id).
+    native_item_id: String,
+    started_at: String,
+    text: String,
+    dirty: bool,
+    completed: bool,
+}
+
+/// A request the user must answer, kept until the answer arrives or the turn stops.
+#[derive(Clone)]
+pub struct Pending {
+    pub transport_id: Value,
+    pub request: Value,
+    pub node: Value,
+    pub turn_item: Value,
+    pub kind: PendingKind,
+}
+
+#[derive(Clone)]
+pub enum PendingKind {
+    Approval,
+    UserInput,
+}
+
+#[derive(Default)]
+struct TokenTotals {
+    input: i64,
+    cached: i64,
+    cache_write: i64,
+    output: i64,
+    reasoning: i64,
+    observed: bool,
+}
+
+pub struct CodexTurn {
+    pub ctx: CodexContext,
+    /// When each native item was first seen (its `startedAt`).
+    started: HashMap<String, String>,
+    phases: HashMap<String, String>,
+    /// File change kinds by item, for the approval prompt.
+    file_changes: HashMap<String, BTreeMap<String, Value>>,
+    texts: Vec<(String, Text)>,
+    /// Tool items still running, with their last turn item and node.
+    open_tools: HashMap<String, (Value, Value)>,
+    plan: Option<(String, String, Option<Value>)>,
+    tokens: TokenTotals,
+    pub turn_started_at: String,
+    pub interrupted: bool,
+}
+
+fn native_ref(native_id: &str) -> Value {
+    json!({"driver": DRIVER, "nativeId": native_id, "strength": "strong"})
+}
+
+fn node_id(native_id: &str) -> String {
+    format!("node:provider:{DRIVER}:native-item:{}", ids::enc(native_id))
+}
+
+fn turn_item_id(native_id: &str) -> String {
+    format!(
+        "turn-item:provider:{DRIVER}:native-item:{}",
+        ids::enc(native_id)
+    )
+}
+
+fn message_id(native_id: &str) -> String {
+    format!(
+        "message:provider:{DRIVER}:native-item:{}",
+        ids::enc(native_id)
+    )
+}
+
+pub fn provider_turn_id(native_turn_id: &str) -> String {
+    format!(
+        "provider-turn:provider:{DRIVER}:native-turn:{}",
+        ids::enc(native_turn_id)
+    )
+}
+
+/// Codex's epoch seconds as the ISO time T3 records (`codexTimestamp`).
+pub fn codex_timestamp(seconds: Option<i64>) -> String {
+    seconds.map_or_else(now_iso, |seconds| {
+        crate::time::format_iso(seconds.saturating_mul(1000))
+    })
+}
+
+/// `codexItemStatus`: the node and turn item status of a native item status.
+fn item_status(status: Option<&str>) -> (&'static str, bool) {
+    match status {
+        Some("completed") => ("completed", true),
+        Some("failed") => ("failed", true),
+        Some("declined") => ("cancelled", true),
+        _ => ("running", false),
+    }
+}
+
+impl CodexTurn {
+    pub fn new(ctx: CodexContext) -> Self {
+        Self {
+            ctx,
+            started: HashMap::new(),
+            phases: HashMap::new(),
+            file_changes: HashMap::new(),
+            texts: Vec::new(),
+            open_tools: HashMap::new(),
+            plan: None,
+            tokens: TokenTotals::default(),
+            turn_started_at: now_iso(),
+            interrupted: false,
+        }
+    }
+
+    fn event(&self, kind: &'static str, node: Option<&str>, payload: Value) -> Event {
+        Event::new(&self.ctx.thread_id, kind, &now_iso(), payload)
+            .run(Some(&self.ctx.run_id))
+            .node(node)
+            .driver(Some(DRIVER))
+            .instance(Some(&self.ctx.instance_id))
+    }
+
+    fn started_at(&mut self, native_id: &str) -> String {
+        self.started
+            .entry(native_id.to_owned())
+            .or_insert_with(now_iso)
+            .clone()
+    }
+
+    /// The provider turn record, `running` until [`Self::finish`].
+    pub fn provider_turn(&self) -> Value {
+        json!({
+            "id": self.ctx.provider_turn_id,
+            "providerThreadId": self.ctx.provider_thread_id,
+            "nodeId": self.ctx.root_node_id,
+            "runAttemptId": self.ctx.attempt_id,
+            "nativeTurnRef": native_ref(&self.ctx.native_turn_id),
+            "ordinal": self.ctx.provider_turn_ordinal,
+            "status": "running",
+            "startedAt": self.turn_started_at,
+            "completedAt": null,
+        })
+    }
+
+    fn turn_event(&self, payload: Value) -> Event {
+        self.event(
+            "provider-turn.updated",
+            Some(&self.ctx.root_node_id),
+            payload,
+        )
+    }
+
+    /// The running provider turn, once Codex reports it started.
+    pub fn started_event(&self) -> Event {
+        self.turn_event(self.provider_turn())
+    }
+
+    fn base_node(
+        &self,
+        native_id: &str,
+        id: &str,
+        kind: &str,
+        status: &str,
+        started_at: &str,
+        completed_at: &Value,
+    ) -> Value {
+        json!({
+            "id": id,
+            "threadId": self.ctx.thread_id,
+            "runId": self.ctx.run_id,
+            "parentNodeId": self.ctx.root_node_id,
+            "rootNodeId": self.ctx.root_node_id,
+            "kind": kind,
+            "status": status,
+            "countsForRun": false,
+            "providerThreadId": self.ctx.provider_thread_id,
+            "providerTurnId": self.ctx.provider_turn_id,
+            "nativeItemRef": native_ref(native_id),
+            "runtimeRequestId": null,
+            "checkpointScopeId": null,
+            "startedAt": started_at,
+            "completedAt": completed_at,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn base_item(
+        &self,
+        native_id: &str,
+        id: &str,
+        node_id: &str,
+        status: &str,
+        started_at: &str,
+        completed_at: &Value,
+        updated_at: &str,
+        extra: Value,
+    ) -> Value {
+        let mut item = json!({
+            "id": id,
+            "threadId": self.ctx.thread_id,
+            "runId": self.ctx.run_id,
+            "nodeId": node_id,
+            "providerThreadId": self.ctx.provider_thread_id,
+            "providerTurnId": self.ctx.provider_turn_id,
+            "nativeItemRef": native_ref(native_id),
+            "parentItemId": null,
+            "ordinal": 0,
+            "status": status,
+            "title": null,
+            "startedAt": started_at,
+            "completedAt": completed_at,
+            "updatedAt": updated_at,
+        });
+        if let (Value::Object(item), Value::Object(extra)) = (&mut item, extra) {
+            item.extend(extra);
+        }
+        item
+    }
+
+    pub fn has_dirty_text(&self) -> bool {
+        self.texts.iter().any(|(_, text)| text.dirty)
+    }
+
+    /// Routes one notification for this turn.
+    pub fn on_notification(&mut self, method: &str, params: &Value) -> Vec<Event> {
+        if let Some(turn_id) = params["turnId"].as_str()
+            && turn_id != self.ctx.native_turn_id
+        {
+            return Vec::new();
+        }
+        match method {
+            "item/started" => self.on_item(&params["item"], false),
+            "item/completed" => self.on_item(&params["item"], true),
+            "item/agentMessage/delta" => {
+                let item_id = params["itemId"].as_str().unwrap_or_default().to_owned();
+                self.append(
+                    item_id.clone(),
+                    TextKind::Assistant,
+                    &item_id,
+                    params["delta"].as_str().unwrap_or_default(),
+                );
+                Vec::new()
+            }
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                let item_id = params["itemId"].as_str().unwrap_or_default();
+                let (stream, index) = if method == "item/reasoning/summaryTextDelta" {
+                    ("summary", params["summaryIndex"].as_i64().unwrap_or(0))
+                } else {
+                    ("content", params["contentIndex"].as_i64().unwrap_or(0))
+                };
+                let key = self.reasoning_key(item_id, stream, index);
+                self.append(
+                    key,
+                    TextKind::Reasoning,
+                    item_id,
+                    params["delta"].as_str().unwrap_or_default(),
+                );
+                Vec::new()
+            }
+            "turn/plan/updated" => self.on_plan(params),
+            "thread/tokenUsage/updated" => self.on_tokens(&params["tokenUsage"]),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The reasoning coalescer's part key: `JSON.stringify([turnId, itemId, stream, index])`.
+    fn reasoning_key(&self, item_id: &str, stream: &str, index: i64) -> String {
+        serde_json::to_string(&json!([self.ctx.native_turn_id, item_id, stream, index]))
+            .unwrap_or_default()
+    }
+
+    fn append(&mut self, key: String, kind: TextKind, native_item_id: &str, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        let started_at = self.started_at(&key);
+        match self.texts.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, text)) => {
+                text.text.push_str(delta);
+                text.dirty = true;
+            }
+            None => self.texts.push((
+                key,
+                Text {
+                    kind,
+                    native_item_id: native_item_id.to_owned(),
+                    started_at,
+                    text: delta.to_owned(),
+                    dirty: true,
+                    completed: false,
+                },
+            )),
+        }
+    }
+
+    /// Emits every text with deltas since its last update.
+    pub fn flush_text(&mut self) -> Vec<Event> {
+        // Stopped text is written once, cut off, when the turn settles.
+        if self.interrupted {
+            return Vec::new();
+        }
+        let dirty: Vec<String> = self
+            .texts
+            .iter()
+            .filter(|(_, text)| text.dirty && !text.completed)
+            .map(|(key, _)| key.clone())
+            .collect();
+        dirty
+            .into_iter()
+            .flat_map(|key| self.write_text(&key, false, None))
+            .collect()
+    }
+
+    fn write_text(&mut self, key: &str, completed: bool, final_text: Option<&str>) -> Vec<Event> {
+        let Some(index) = self.texts.iter().position(|(k, _)| k == key) else {
+            return Vec::new();
+        };
+        let (kind, native_item_id, started_at, text) = {
+            let text = &mut self.texts[index].1;
+            if let Some(final_text) = final_text {
+                text.text = final_text.to_owned();
+            }
+            text.dirty = false;
+            text.completed = completed;
+            (
+                text.kind,
+                text.native_item_id.clone(),
+                text.started_at.clone(),
+                text.text.clone(),
+            )
+        };
+        let interrupted = self.interrupted && !completed;
+        let now = now_iso();
+        let status = if interrupted {
+            "interrupted"
+        } else if completed {
+            "completed"
+        } else {
+            "running"
+        };
+        let completed_at = if completed || interrupted {
+            json!(now)
+        } else {
+            Value::Null
+        };
+        let node_id = node_id(key);
+        let item_id = turn_item_id(key);
+        let streaming = !completed && !interrupted;
+        match kind {
+            TextKind::Assistant => {
+                let message_id = message_id(key);
+                let node = self.base_node(
+                    &native_item_id,
+                    &node_id,
+                    "assistant_message",
+                    status,
+                    &started_at,
+                    &completed_at,
+                );
+                let message = json!({
+                    "createdBy": "agent",
+                    "creationSource": "provider",
+                    "id": message_id,
+                    "threadId": self.ctx.thread_id,
+                    "runId": self.ctx.run_id,
+                    "nodeId": node_id,
+                    "role": "assistant",
+                    "text": text,
+                    "attachments": [],
+                    "streaming": streaming,
+                    "createdAt": started_at,
+                    "updatedAt": now,
+                });
+                let mut extra = Map::new();
+                extra.insert("type".into(), json!("assistant_message"));
+                if let Some(phase) = self.phases.get(key) {
+                    extra.insert("phase".into(), json!(phase));
+                }
+                extra.insert("messageId".into(), json!(message_id));
+                extra.insert("text".into(), json!(text));
+                extra.insert("streaming".into(), json!(streaming));
+                let item = self.base_item(
+                    &native_item_id,
+                    &item_id,
+                    &node_id,
+                    status,
+                    &started_at,
+                    &completed_at,
+                    &now,
+                    Value::Object(extra),
+                );
+                vec![
+                    self.event("node.updated", Some(&node_id), node),
+                    self.event("message.updated", Some(&node_id), message),
+                    self.event("turn-item.updated", Some(&node_id), item),
+                ]
+            }
+            TextKind::Reasoning => {
+                let node = self.base_node(
+                    &native_item_id,
+                    &node_id,
+                    "reasoning",
+                    status,
+                    &started_at,
+                    &completed_at,
+                );
+                let item = self.base_item(
+                    &native_item_id,
+                    &item_id,
+                    &node_id,
+                    status,
+                    &started_at,
+                    &completed_at,
+                    &now,
+                    json!({"type": "reasoning", "text": text, "streaming": streaming}),
+                );
+                vec![
+                    self.event("node.updated", Some(&node_id), node),
+                    self.event("turn-item.updated", Some(&node_id), item),
+                ]
+            }
+        }
+    }
+
+    fn on_item(&mut self, item: &Value, completed: bool) -> Vec<Event> {
+        let Some(id) = item["id"].as_str().map(str::to_owned) else {
+            return Vec::new();
+        };
+        match item["type"].as_str().unwrap_or_default() {
+            "agentMessage" => {
+                if let Some(phase) = item["phase"].as_str() {
+                    self.phases.insert(id.clone(), phase.to_owned());
+                }
+                self.started_at(&id);
+                if !completed {
+                    return Vec::new();
+                }
+                let text = item["text"].as_str().unwrap_or_default();
+                if !self.texts.iter().any(|(key, _)| *key == id) {
+                    if text.is_empty() {
+                        return Vec::new();
+                    }
+                    self.append(id.clone(), TextKind::Assistant, &id, text);
+                }
+                self.write_text(&id, true, Some(text))
+            }
+            "reasoning" => {
+                if !completed {
+                    self.started_at(&id);
+                    return Vec::new();
+                }
+                let mut events = Vec::new();
+                for stream in ["summary", "content"] {
+                    let parts = item[stream].as_array().cloned().unwrap_or_default();
+                    for (index, part) in parts.iter().enumerate() {
+                        let key = self.reasoning_key(&id, stream, index as i64);
+                        let final_text = part.as_str().unwrap_or_default();
+                        if !self.texts.iter().any(|(k, _)| *k == key) {
+                            if final_text.is_empty() {
+                                continue;
+                            }
+                            self.append(key.clone(), TextKind::Reasoning, &id, final_text);
+                        }
+                        events.extend(self.write_text(&key, true, Some(final_text)));
+                    }
+                }
+                // Parts that streamed but the completed item no longer lists.
+                let leftover: Vec<String> = self
+                    .texts
+                    .iter()
+                    .filter(|(_, text)| text.native_item_id == id && !text.completed)
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                for key in leftover {
+                    events.extend(self.write_text(&key, true, None));
+                }
+                events
+            }
+            "commandExecution" => self.tool_item(&id, item, |turn, status| {
+                let mut extra = Map::new();
+                if item["status"] == "declined" {
+                    extra.insert("toolNonExecutionKind".into(), json!("declined"));
+                }
+                extra.insert("type".into(), json!("command_execution"));
+                extra.insert("input".into(), item["command"].clone());
+                if !item["aggregatedOutput"].is_null() {
+                    extra.insert("output".into(), item["aggregatedOutput"].clone());
+                }
+                if !item["exitCode"].is_null() {
+                    extra.insert("exitCode".into(), item["exitCode"].clone());
+                }
+                let _ = (turn, status);
+                // Matches the continuation offered when it completes after the turn.
+                extra.insert("completionWake".into(), json!("always"));
+                Some(Value::Object(extra))
+            }),
+            "fileChange" => {
+                let changes = item["changes"].as_array().cloned().unwrap_or_default();
+                let kinds = self.file_changes.entry(id.clone()).or_default();
+                for change in &changes {
+                    if let Some(path) = change["path"].as_str() {
+                        kinds.insert(path.to_owned(), change["kind"].clone());
+                    }
+                }
+                self.tool_item(&id, item, |_, _| {
+                    let first = changes.first()?;
+                    let mut extra = Map::new();
+                    if item["status"] == "declined" {
+                        extra.insert("toolNonExecutionKind".into(), json!("declined"));
+                    }
+                    extra.insert("type".into(), json!("file_change"));
+                    extra.insert("fileName".into(), first["path"].clone());
+                    let lone_add_or_delete = first["kind"]["type"] != "update"
+                        && first["diff"].as_str().is_some_and(|d| !d.is_empty());
+                    let diff = if changes.len() > 1 || lone_add_or_delete {
+                        file_change_patch(&changes)
+                    } else {
+                        first["diff"].as_str().unwrap_or_default().to_owned()
+                    };
+                    extra.insert("diffStr".into(), json!(diff));
+                    extra.insert(
+                        "changes".into(),
+                        Value::Array(
+                            changes
+                                .iter()
+                                .map(|change| {
+                                    let kind = &change["kind"];
+                                    match kind["move_path"].as_str() {
+                                        Some(to) if kind["type"] == "update" => json!({
+                                            "operation": kind["type"], "path": to,
+                                            "oldPath": change["path"],
+                                        }),
+                                        _ => json!({"operation": kind["type"], "path": change["path"]}),
+                                    }
+                                })
+                                .collect(),
+                        ),
+                    );
+                    Some(Value::Object(extra))
+                })
+            }
+            "webSearch" => {
+                let item = item.clone();
+                let status = if completed { "completed" } else { "running" };
+                self.tool_item_with_status(&id, status, |_| {
+                    let patterns = web_search_patterns(&item);
+                    let mut extra = Map::new();
+                    extra.insert("type".into(), json!("web_search"));
+                    if !patterns.is_empty() {
+                        extra.insert("patterns".into(), json!(patterns));
+                    }
+                    Some(Value::Object(extra))
+                })
+            }
+            "mcpToolCall" | "dynamicToolCall" => self.tool_item(&id, item, |_, status| {
+                let tool_name = if item["type"] == "mcpToolCall" {
+                    format!(
+                        "{}.{}",
+                        item["server"].as_str().unwrap_or_default(),
+                        item["tool"].as_str().unwrap_or_default()
+                    )
+                } else {
+                    [item["namespace"].as_str(), item["tool"].as_str()]
+                        .into_iter()
+                        .flatten()
+                        .map(str::trim)
+                        .filter(|part| !part.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(".")
+                };
+                let mut extra = Map::new();
+                extra.insert("type".into(), json!("dynamic_tool"));
+                extra.insert("toolName".into(), json!(tool_name));
+                extra.insert("input".into(), item["arguments"].clone());
+                extra.insert("status".into(), json!(status));
+                let output = if item["type"] == "mcpToolCall" {
+                    if !item["result"].is_null() {
+                        Some(item["result"].clone())
+                    } else if !item["error"].is_null() {
+                        Some(item["error"].clone())
+                    } else {
+                        None
+                    }
+                } else if !item["contentItems"].is_null() {
+                    Some(item["contentItems"].clone())
+                } else if item["success"] == false {
+                    Some(json!({"success": false}))
+                } else {
+                    None
+                };
+                if let Some(output) = output {
+                    extra.insert("output".into(), output);
+                }
+                Some(Value::Object(extra))
+            }),
+            _ => Vec::new(),
+        }
+    }
+
+    fn tool_item(
+        &mut self,
+        id: &str,
+        item: &Value,
+        build: impl FnOnce(&Self, &str) -> Option<Value>,
+    ) -> Vec<Event> {
+        let (status, _) = item_status(item["status"].as_str());
+        self.tool_item_with_status(id, status, |turn| build(turn, status))
+    }
+
+    fn tool_item_with_status(
+        &mut self,
+        id: &str,
+        status: &str,
+        build: impl FnOnce(&Self) -> Option<Value>,
+    ) -> Vec<Event> {
+        let Some(extra) = build(self) else {
+            return Vec::new();
+        };
+        let started_at = self.started_at(id);
+        let now = now_iso();
+        let done = status != "running";
+        let completed_at = if done { json!(now) } else { Value::Null };
+        let node_id = node_id(id);
+        let node = self.base_node(
+            id,
+            &node_id,
+            "tool_call",
+            status,
+            &started_at,
+            &completed_at,
+        );
+        let item = self.base_item(
+            id,
+            &turn_item_id(id),
+            &node_id,
+            status,
+            &started_at,
+            &completed_at,
+            &now,
+            extra,
+        );
+        if done {
+            self.open_tools.remove(id);
+        } else {
+            self.open_tools
+                .insert(id.to_owned(), (node.clone(), item.clone()));
+        }
+        vec![
+            self.event("node.updated", Some(&node_id), node),
+            self.event("turn-item.updated", Some(&node_id), item),
+        ]
+    }
+
+    fn on_plan(&mut self, params: &Value) -> Vec<Event> {
+        let entries = params["plan"].as_array().cloned().unwrap_or_default();
+        let now = now_iso();
+        let native_id = format!("turn-plan:{}", self.ctx.native_turn_id);
+        let (plan_id, started_at, previous) = self.plan.take().unwrap_or_else(|| {
+            (
+                ids::plan(&self.ctx.thread_id, DRIVER, &self.ctx.run_id),
+                now.clone(),
+                None,
+            )
+        });
+        let steps: Vec<Value> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let status = match entry["status"].as_str() {
+                    Some("completed") => "completed",
+                    Some("inProgress") => "running",
+                    _ => "pending",
+                };
+                let text = entry["step"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map_or_else(|| format!("Step {}", index + 1), str::to_owned);
+                json!({"id": format!("step-{}", index + 1), "text": text, "status": status})
+            })
+            .collect();
+        let completed = !steps.is_empty() && steps.iter().all(|s| s["status"] == "completed");
+        let node_id = node_id(&native_id);
+        let plan = json!({
+            "id": plan_id,
+            "threadId": self.ctx.thread_id,
+            "runId": self.ctx.run_id,
+            "nodeId": node_id,
+            "status": if completed { "completed" } else { "active" },
+            "kind": "todo_list",
+            "steps": steps,
+        });
+        let stamped = with_plan_step_durations(&plan, previous.as_ref(), &now);
+        let status = if completed { "completed" } else { "running" };
+        let completed_at = if completed { json!(now) } else { Value::Null };
+        let node = self.base_node(
+            &native_id,
+            &node_id,
+            "todo_list",
+            status,
+            &started_at,
+            &completed_at,
+        );
+        let item = self.base_item(
+            &native_id,
+            &turn_item_id(&native_id),
+            &node_id,
+            status,
+            &started_at,
+            &completed_at,
+            &now,
+            json!({"type": "todo_list", "planId": plan_id, "steps": plan["steps"]}),
+        );
+        self.plan = Some((plan_id, started_at, Some(stamped.clone())));
+        vec![
+            self.event("node.updated", Some(&node_id), node),
+            self.event("plan.updated", Some(&node_id), stamped),
+            self.event("turn-item.updated", Some(&node_id), item),
+        ]
+    }
+
+    fn on_tokens(&mut self, usage: &Value) -> Vec<Event> {
+        let last = &usage["last"];
+        let int = |value: &Value| value.as_i64().unwrap_or(0).max(0);
+        self.tokens.input += int(&last["inputTokens"]);
+        self.tokens.cached += int(&last["cachedInputTokens"]);
+        self.tokens.cache_write += int(&last["cacheWriteInputTokens"]);
+        self.tokens.output += int(&last["outputTokens"]);
+        self.tokens.reasoning += int(&last["reasoningOutputTokens"]);
+        self.tokens.observed = true;
+        let mut turn = self.provider_turn();
+        turn["tokenUsage"] = json!({
+            "usedTokens": int(&last["totalTokens"]),
+            "maxTokens": usage["modelContextWindow"],
+            "inputTokens": int(&last["inputTokens"]),
+            "cachedInputTokens": int(&last["cachedInputTokens"]),
+            "outputTokens": int(&last["outputTokens"]),
+            "reasoningOutputTokens": int(&last["reasoningOutputTokens"]),
+            "updatedAt": now_iso(),
+        });
+        vec![self.turn_event(turn)]
+    }
+
+    fn request_node(
+        &self,
+        node_id: &str,
+        parent: &str,
+        kind: &str,
+        native_id: &str,
+        request_id: &str,
+        now: &str,
+    ) -> Value {
+        json!({
+            "id": node_id,
+            "threadId": self.ctx.thread_id,
+            "runId": self.ctx.run_id,
+            "parentNodeId": parent,
+            "rootNodeId": self.ctx.root_node_id,
+            "kind": kind,
+            "status": "waiting",
+            "countsForRun": false,
+            "providerThreadId": self.ctx.provider_thread_id,
+            "providerTurnId": self.ctx.provider_turn_id,
+            "nativeItemRef": native_ref(native_id),
+            "runtimeRequestId": request_id,
+            "checkpointScopeId": null,
+            "startedAt": now,
+            "completedAt": null,
+        })
+    }
+
+    fn runtime_request(
+        &self,
+        request_id: &str,
+        node_id: &str,
+        native_id: &str,
+        kind: &str,
+        now: &str,
+    ) -> Value {
+        json!({
+            "id": request_id,
+            "nodeId": node_id,
+            "providerTurnId": self.ctx.provider_turn_id,
+            "nativeRequestRef": native_ref(native_id),
+            "kind": kind,
+            "status": "pending",
+            "responseCapability": {"type": "live", "providerSessionId": self.ctx.provider_session_id},
+            "createdAt": now,
+            "resolvedAt": null,
+        })
+    }
+
+    /// A server request for this turn: an approval or a question becomes pending; anything else
+    /// returns `None` and is answered with an error.
+    pub fn on_request(
+        &mut self,
+        transport_id: Value,
+        method: &str,
+        params: &Value,
+    ) -> Option<(Pending, Vec<Event>)> {
+        match method {
+            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+                let item_id = params["itemId"].as_str()?.to_owned();
+                let command = method == "item/commandExecution/requestApproval";
+                let kind = if command { "command" } else { "file-change" };
+                let prompt = if command {
+                    command_approval_prompt(params)
+                } else {
+                    file_change_approval_prompt(params, self.file_changes.get(&item_id))
+                };
+                let now = now_iso();
+                let request_id = ids::runtime_request(DRIVER, &self.ctx.provider_turn_id, &item_id);
+                let node_id = ids::approval_node(&request_id);
+                let node = self.request_node(
+                    &node_id,
+                    &self::node_id(&item_id),
+                    "approval_request",
+                    &item_id,
+                    &request_id,
+                    &now,
+                );
+                let request = self.runtime_request(&request_id, &node_id, &item_id, kind, &now);
+                let mut extra = Map::new();
+                extra.insert("type".into(), json!("approval_request"));
+                extra.insert("requestId".into(), json!(request_id));
+                extra.insert("requestKind".into(), json!(kind));
+                if let Some(prompt) = prompt {
+                    extra.insert("prompt".into(), json!(prompt));
+                }
+                if let Some(reason) = params["reason"].as_str().filter(|r| !r.trim().is_empty()) {
+                    extra.insert("reason".into(), json!(reason));
+                }
+                let item = self.base_item(
+                    &item_id,
+                    &ids::approval_turn_item(&request_id),
+                    &node_id,
+                    "waiting",
+                    &now,
+                    &Value::Null,
+                    &now,
+                    Value::Object(extra),
+                );
+                let events = vec![
+                    self.event("node.updated", Some(&node_id), node.clone()),
+                    self.event("turn-item.updated", Some(&node_id), item.clone()),
+                    self.event("runtime-request.updated", Some(&node_id), request.clone()),
+                ];
+                Some((
+                    Pending {
+                        transport_id,
+                        request,
+                        node,
+                        turn_item: item,
+                        kind: PendingKind::Approval,
+                    },
+                    events,
+                ))
+            }
+            "item/tool/requestUserInput" => {
+                let item_id = params["itemId"].as_str()?.to_owned();
+                let questions: Vec<Value> = params["questions"]
+                    .as_array()?
+                    .iter()
+                    .map(|question| {
+                        let mut entry = json!({
+                            "id": question["id"],
+                            "header": question["header"],
+                            "question": question["question"],
+                            "options": question["options"].as_array().cloned().unwrap_or_default()
+                                .iter()
+                                .map(|option| json!({"label": option["label"], "description": option["description"]}))
+                                .collect::<Vec<_>>(),
+                        });
+                        if question["isOther"] == false {
+                            entry["allowCustomAnswer"] = json!(false);
+                        }
+                        entry
+                    })
+                    .collect();
+                let now = now_iso();
+                let request_id = ids::runtime_request(DRIVER, &self.ctx.provider_turn_id, &item_id);
+                let node_id = node_id(&item_id);
+                let node = self.request_node(
+                    &node_id,
+                    &self.ctx.root_node_id,
+                    "user_input_request",
+                    &item_id,
+                    &request_id,
+                    &now,
+                );
+                let request =
+                    self.runtime_request(&request_id, &node_id, &item_id, "user_input", &now);
+                let item = self.base_item(
+                    &item_id,
+                    &turn_item_id(&item_id),
+                    &node_id,
+                    "waiting",
+                    &now,
+                    &Value::Null,
+                    &now,
+                    json!({"type": "user_input_request", "requestId": request_id, "questions": questions}),
+                );
+                let events = vec![
+                    self.event("node.updated", Some(&node_id), node.clone()),
+                    self.event("turn-item.updated", Some(&node_id), item.clone()),
+                    self.event("runtime-request.updated", Some(&node_id), request.clone()),
+                ];
+                Some((
+                    Pending {
+                        transport_id,
+                        request,
+                        node,
+                        turn_item: item,
+                        kind: PendingKind::UserInput,
+                    },
+                    events,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// `cancelPendingRuntimeRequests`: a stopped turn's open questions and approvals.
+    pub fn cancel_events(&self, pending: &Pending) -> Vec<Event> {
+        let now = now_iso();
+        let node_id = pending.node["id"].as_str().map(str::to_owned);
+        let mut request = pending.request.clone();
+        request["status"] = json!("cancelled");
+        request["resolvedAt"] = json!(now);
+        let mut node = pending.node.clone();
+        node["status"] = json!("cancelled");
+        node["completedAt"] = json!(now);
+        let mut item = pending.turn_item.clone();
+        item["status"] = json!("cancelled");
+        item["completedAt"] = json!(now);
+        item["updatedAt"] = json!(now);
+        vec![
+            self.event("runtime-request.updated", node_id.as_deref(), request),
+            self.event("node.updated", node_id.as_deref(), node),
+            self.event("turn-item.updated", node_id.as_deref(), item),
+        ]
+    }
+
+    /// `finalizeCodexTurn`: open text completes, open tools of a stopped turn show as
+    /// interrupted, and the provider turn settles with the turn's token usage.
+    pub fn finish(&mut self, status: &str, completed_at: &str) -> Vec<Event> {
+        let mut events = Vec::new();
+        let open: Vec<String> = self
+            .texts
+            .iter()
+            .filter(|(_, text)| !text.completed)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in open {
+            events.extend(self.write_text(&key, status != "interrupted", None));
+        }
+        if status != "completed" {
+            let now = now_iso();
+            let tools: Vec<(Value, Value)> = self.open_tools.drain().map(|(_, v)| v).collect();
+            let stopped = if status == "interrupted" {
+                "interrupted"
+            } else {
+                status
+            };
+            for (mut node, mut item) in tools {
+                node["status"] = json!(stopped);
+                node["completedAt"] = json!(now);
+                item["status"] = json!(stopped);
+                item["completedAt"] = json!(now);
+                item["updatedAt"] = json!(now);
+                if let Value::Object(item) = &mut item {
+                    item.remove("completionWake");
+                }
+                let node_id = node["id"].as_str().map(str::to_owned);
+                events.push(self.event("node.updated", node_id.as_deref(), node));
+                events.push(self.event("turn-item.updated", node_id.as_deref(), item));
+            }
+        }
+        let mut turn = self.provider_turn();
+        turn["status"] = json!(status);
+        turn["completedAt"] = json!(completed_at);
+        let models = json!([self.ctx.model]);
+        turn["turnTokenUsage"] = if self.tokens.observed {
+            json!({
+                "usageScope": "main_agent",
+                "cachedInputTokens": self.tokens.cached,
+                "cacheCreationTokens": self.tokens.cache_write,
+                "reasoningTokens": self.tokens.reasoning,
+                "hasSubagents": false,
+                "models": models,
+                "usageStatus": "complete",
+                "inputTokens": self.tokens.input,
+                "outputTokens": self.tokens.output,
+            })
+        } else {
+            json!({"usageScope": "main_agent", "hasSubagents": false, "models": models,
+                "usageStatus": "unavailable"})
+        };
+        turn["model"] = json!(self.ctx.model);
+        events.push(self.turn_event(turn));
+        events
+    }
+}
+
+/// The JSON-RPC result answering a pending request with the user's response.
+pub fn answer_result(
+    pending: &Pending,
+    decision: Option<&str>,
+    answers: Option<&Map<String, Value>>,
+) -> Value {
+    match pending.kind {
+        PendingKind::Approval => {
+            let decision = match decision {
+                Some("accept") => "accept",
+                Some("acceptForSession" | "acceptAlways") => "acceptForSession",
+                Some("decline") => "decline",
+                _ => "cancel",
+            };
+            json!({"decision": decision})
+        }
+        PendingKind::UserInput => {
+            let mut out = Map::new();
+            for (id, value) in answers.into_iter().flatten() {
+                let list: Vec<Value> = match value {
+                    Value::Array(values) => values
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| json!(s)))
+                        .collect(),
+                    Value::String(text) => vec![json!(text)],
+                    _ => Vec::new(),
+                };
+                out.insert(id.clone(), json!({"answers": list}));
+            }
+            json!({"answers": out})
+        }
+    }
+}
+
+/// The cancelled answer for a request a stopped turn leaves open.
+pub fn cancelled_result(pending: &Pending) -> Value {
+    match pending.kind {
+        PendingKind::Approval => json!({"decision": "cancel"}),
+        PendingKind::UserInput => json!({"answers": {}}),
+    }
+}
+
+/// `codexCommandApprovalPrompt`.
+fn command_approval_prompt(params: &Value) -> Option<String> {
+    let mut lines = Vec::new();
+    if let Some(command) = params["command"].as_str().filter(|c| !c.trim().is_empty()) {
+        lines.push(command.to_owned());
+    }
+    if let Some(cwd) = params["cwd"].as_str().filter(|c| !c.trim().is_empty()) {
+        lines.push(format!("cwd {cwd}"));
+    }
+    let network = &params["networkApprovalContext"];
+    if network.is_object() {
+        lines.push(format!(
+            "network {} {}",
+            network["protocol"].as_str().unwrap_or_default(),
+            network["host"].as_str().unwrap_or_default()
+        ));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// `codexFileChangeApprovalPrompt`: every changed path, then the write grant.
+fn file_change_approval_prompt(
+    params: &Value,
+    kinds: Option<&BTreeMap<String, Value>>,
+) -> Option<String> {
+    let mut lines: Vec<String> = kinds
+        .into_iter()
+        .flatten()
+        .map(|(path, kind)| {
+            let kind_type = kind["type"].as_str().unwrap_or_default();
+            match kind["move_path"].as_str() {
+                Some(to) if kind_type == "update" => format!("{kind_type} {path} -> {to}"),
+                _ => format!("{kind_type} {path}"),
+            }
+        })
+        .collect();
+    if let Some(root) = params["grantRoot"]
+        .as_str()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        lines.push(format!("write {root}"));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn web_search_patterns(item: &Value) -> Vec<String> {
+    let action = &item["action"];
+    let mut patterns: Vec<String> = match action["type"].as_str() {
+        Some("search") => {
+            let mut list: Vec<String> = action["queries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|q| q.as_str().map(str::to_owned))
+                .collect();
+            if list.is_empty()
+                && let Some(query) = action["query"].as_str()
+            {
+                list.push(query.to_owned());
+            }
+            list
+        }
+        Some("openPage") => action["url"]
+            .as_str()
+            .map(str::to_owned)
+            .into_iter()
+            .collect(),
+        Some("findInPage") => [action["pattern"].as_str(), action["url"].as_str()]
+            .into_iter()
+            .flatten()
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    };
+    if patterns.is_empty()
+        && let Some(query) = item["query"].as_str()
+    {
+        patterns.push(query.to_owned());
+    }
+    patterns.retain(|p| !p.trim().is_empty());
+    patterns.dedup();
+    patterns
+}
+
+/// `quoteGitPatchPath` + always-quoted form.
+fn quoted_patch_path(path: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in path.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// `codexFileChangePatch`: one Git section per file.
+fn file_change_patch(changes: &[Value]) -> String {
+    changes
+        .iter()
+        .map(|change| {
+            let path = change["path"].as_str().unwrap_or_default();
+            let kind = change["kind"]["type"].as_str().unwrap_or("update");
+            let new_path = change["kind"]["move_path"]
+                .as_str()
+                .filter(|_| kind == "update")
+                .unwrap_or(path);
+            let diff = change["diff"].as_str().unwrap_or_default();
+            let git = format!(
+                "diff --git {} {}\n",
+                quoted_patch_path(&format!("a/{path}")),
+                quoted_patch_path(&format!("b/{new_path}"))
+            );
+            let section = if kind == "update" && diff.starts_with("diff --git ") {
+                diff.to_owned()
+            } else if kind == "update" && diff.starts_with("--- ") {
+                format!("{git}{diff}")
+            } else {
+                let mut hunks = diff.to_owned();
+                if kind != "update" && !diff.is_empty() {
+                    let has_final_newline = diff.ends_with('\n');
+                    let mut lines: Vec<&str> = diff.split('\n').collect();
+                    if has_final_newline {
+                        lines.pop();
+                    }
+                    let added = kind == "add";
+                    let range = format!("1,{}", lines.len());
+                    let sign = if added { "+" } else { "-" };
+                    hunks = format!(
+                        "@@ -{} +{} @@\n{}\n{}",
+                        if added { "0,0" } else { &range },
+                        if added { &range } else { "0,0" },
+                        lines
+                            .iter()
+                            .map(|line| format!("{sign}{line}"))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        if has_final_newline {
+                            ""
+                        } else {
+                            "\\ No newline at end of file\n"
+                        }
+                    );
+                }
+                let before = if kind == "add" {
+                    "/dev/null".to_owned()
+                } else {
+                    quoted_patch_path(&format!("a/{path}"))
+                };
+                let after = if kind == "delete" {
+                    "/dev/null".to_owned()
+                } else {
+                    quoted_patch_path(&format!("b/{new_path}"))
+                };
+                format!("{git}--- {before}\n+++ {after}\n{hunks}")
+            };
+            if section.ends_with('\n') {
+                section
+            } else {
+                format!("{section}\n")
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx() -> CodexContext {
+        CodexContext {
+            thread_id: "t".into(),
+            run_id: "run:thread:t:ordinal:1".into(),
+            root_node_id: "node:root".into(),
+            provider_thread_id: "pt".into(),
+            provider_turn_id: provider_turn_id("turn-1"),
+            provider_session_id: "provider-session:provider-instance:codex:shared".into(),
+            instance_id: "codex".into(),
+            attempt_id: "a".into(),
+            native_turn_id: "turn-1".into(),
+            provider_turn_ordinal: 1,
+            model: "gpt-6-luna".into(),
+        }
+    }
+
+    #[test]
+    fn added_file_patch_matches_git() {
+        let patch = file_change_patch(&[
+            json!({"path": "/w/a.txt", "kind": {"type": "add"}, "diff": "hi\n"}),
+        ]);
+        assert_eq!(
+            patch,
+            "diff --git \"a//w/a.txt\" \"b//w/a.txt\"\n--- /dev/null\n+++ \"b//w/a.txt\"\n@@ -0,0 +1,1 @@\n+hi\n"
+        );
+    }
+
+    #[test]
+    fn reasoning_parts_are_keyed_like_the_coalescer() {
+        let mut turn = CodexTurn::new(ctx());
+        turn.on_notification(
+            "item/reasoning/summaryTextDelta",
+            &json!({"turnId": "turn-1", "itemId": "rs_1", "delta": "**A**", "summaryIndex": 0}),
+        );
+        let events = turn.on_notification(
+            "item/completed",
+            &json!({"turnId": "turn-1", "item": {"type": "reasoning", "id": "rs_1", "summary": ["**A**"], "content": []}}),
+        );
+        let item = events
+            .iter()
+            .find(|e| e.kind == "turn-item.updated")
+            .unwrap();
+        assert_eq!(
+            item.payload["id"],
+            "turn-item:provider:codex:native-item:%5B%22turn-1%22%2C%22rs_1%22%2C%22summary%22%2C0%5D"
+        );
+        assert_eq!(item.payload["nativeItemRef"]["nativeId"], "rs_1");
+        assert_eq!(item.payload["status"], "completed");
+        assert_eq!(item.payload["text"], "**A**");
+    }
+
+    #[test]
+    fn command_approval_parents_to_its_tool() {
+        let mut turn = CodexTurn::new(ctx());
+        turn.on_notification(
+            "item/started",
+            &json!({"turnId": "turn-1", "item": {"type": "commandExecution", "id": "exec-1",
+                "command": "/bin/bash -lc 'printf hi > a'", "status": "inProgress",
+                "aggregatedOutput": null, "exitCode": null}}),
+        );
+        let (pending, events) = turn
+            .on_request(
+                json!(0),
+                "item/commandExecution/requestApproval",
+                &json!({"turnId": "turn-1", "itemId": "exec-1", "command": "ls", "cwd": "/w"}),
+            )
+            .unwrap();
+        assert_eq!(events[0].payload["parentNodeId"], node_id("exec-1"));
+        assert_eq!(pending.turn_item["prompt"], "ls\ncwd /w");
+        assert_eq!(
+            answer_result(&pending, Some("accept"), None),
+            json!({"decision": "accept"})
+        );
+    }
+}
