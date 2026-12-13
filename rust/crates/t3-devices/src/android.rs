@@ -9,11 +9,12 @@ use crate::ax::{AxNode, Rect, Snapshot, non_empty};
 use crate::process::{self, command, output, stdout};
 use crate::{
     Button, Check, Device, DeviceBackend, Error, Frame, Input, Level, LiveFrames, Platform,
-    Readiness, Result, Swipe, Target, live,
+    Readiness, Result, Setting, Settings, Swipe, Target, live, text_size_from_android,
 };
 
 const SHORT: Duration = Duration::from_secs(30);
 const BOOT_TIMEOUT: Duration = Duration::from_secs(300);
+const LONG: Duration = Duration::from_secs(300);
 
 /// Android emulators and phones through the SDK's `adb` and `emulator`.
 pub struct AndroidBackend {
@@ -190,6 +191,11 @@ impl AndroidBackend {
         }
     }
 
+    fn recording_path(&self, serial: &str) -> PathBuf {
+        self.state_dir
+            .join(format!("{}.recording.json", sanitize(serial)))
+    }
+
     fn snapshot_path(&self, serial: &str) -> PathBuf {
         self.state_dir
             .join(format!("{}.snapshot.json", sanitize(serial)))
@@ -216,7 +222,21 @@ impl AndroidBackend {
         Ok(frame.center())
     }
 
+    /// The screen in its current orientation: `dumpsys window displays` gives the rotated size
+    /// (`cur=2400x1080` in landscape), which `input tap` coordinates follow; `wm size` gives
+    /// the portrait one whatever the rotation.
     async fn screen_size(&self, serial: &str) -> Result<(f64, f64)> {
+        let current = self
+            .shell(
+                serial,
+                "dumpsys window displays | grep -o 'cur=[0-9]*x[0-9]*'",
+            )
+            .await
+            .ok()
+            .and_then(|out| parse_current_size(&out));
+        if let Some(size) = current {
+            return Ok(size);
+        }
         let out = self.shell(serial, "wm size").await?;
         // "Override size" (when set) follows "Physical size" and wins.
         out.lines()
@@ -226,6 +246,45 @@ impl AndroidBackend {
                 Some((w.parse().ok()?, h.parse().ok()?))
             })
             .ok_or_else(|| Error::parse("wm size", out.trim()))
+    }
+
+    /// Android's display rotation in quarter turns (`ROTATION_90` is 1).
+    async fn display_rotation(&self, serial: &str) -> Option<u32> {
+        let out = self
+            .shell(
+                serial,
+                "dumpsys display | grep -o 'mCurrentOrientation=[0-3]'",
+            )
+            .await
+            .ok()?;
+        parse_rotation(&out)
+    }
+
+    /// Keeps `display` at the display's rotation while the screen changes: a rotation always
+    /// repaints, so it is read a moment after images arrive and never while the screen is still.
+    fn follow_rotation(
+        self: Arc<Self>,
+        serial: String,
+        display: tokio::sync::watch::Sender<u32>,
+        activity: Arc<tokio::sync::Notify>,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        const SETTLE: Duration = Duration::from_millis(600);
+        async move {
+            loop {
+                tokio::select! {
+                    () = activity.notified() => {}
+                    () = display.closed() => return,
+                }
+                tokio::time::sleep(SETTLE).await;
+                if let Some(rotation) = self.display_rotation(&serial).await {
+                    display.send_if_modified(|current| {
+                        let changed = *current != rotation;
+                        *current = rotation;
+                        changed
+                    });
+                }
+            }
+        }
     }
 
     async fn tap(&self, serial: &str, (x, y): (f64, f64)) -> Result<()> {
@@ -504,7 +563,14 @@ impl DeviceBackend for AndroidBackend {
     async fn record(&self, id: &str, out: &Path, secs: u32) -> Result<()> {
         let serial = self.serial(id).await?;
         let secs = secs.clamp(1, 180);
-        let remote = format!("/sdcard/t3-record-{}.mp4", std::process::id());
+        let remote = remote_recording();
+        // Removes the device's file (and stops its recorder) even when this call is dropped
+        // mid-recording, as when the panel's request goes away.
+        let _cleanup = RemoteRecording {
+            adb: self.tool("platform-tools", "adb"),
+            serial: serial.clone(),
+            path: remote.clone(),
+        };
         let timeout = Duration::from_secs(u64::from(secs) + 30);
         let record = [
             "shell",
@@ -515,11 +581,200 @@ impl DeviceBackend for AndroidBackend {
         ];
         self.adb_out(Some(&serial), &record, timeout).await?;
         let out = out.to_string_lossy();
-        let pulled = self
-            .adb_out(Some(&serial), &["pull", &remote, &out], SHORT)
-            .await;
-        self.shell(&serial, &format!("rm -f {remote}")).await?;
-        pulled.map(drop)
+        self.adb_out(Some(&serial), &["pull", &remote, &out], SHORT)
+            .await
+            .map(drop)
+    }
+
+    async fn relaunch(&self, id: &str, app: &str) -> Result<()> {
+        let serial = self.serial(id).await?;
+        let package = app.split('/').next().unwrap_or(app);
+        self.shell(&serial, &format!("am force-stop {}", shell_quote(package)))
+            .await?;
+        self.launch(&serial, app).await
+    }
+
+    async fn open_url(&self, id: &str, url: &str, app: Option<&str>) -> Result<()> {
+        let serial = self.serial(id).await?;
+        let mut script = format!(
+            "am start -W -a android.intent.action.VIEW -d {}",
+            shell_quote(url)
+        );
+        if let Some(app) = app {
+            let package = app.split('/').next().unwrap_or(app);
+            script += &format!(" {}", shell_quote(package));
+        }
+        let out = self.shell(&serial, &script).await?;
+        if out.contains("Error:") {
+            return Err(Error::Command {
+                program: "adb shell am start".into(),
+                code: None,
+                detail: out.trim().to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn reach_host_port(&self, id: &str, port: u16) -> Result<()> {
+        let serial = self.serial(id).await?;
+        let spec = format!("tcp:{port}");
+        self.adb_out(Some(&serial), &["reverse", &spec, &spec], SHORT)
+            .await
+            .map(drop)
+    }
+
+    async fn apps(&self, id: &str) -> Result<Vec<String>> {
+        let serial = self.serial(id).await?;
+        let out = self.shell(&serial, "pm list packages -3").await?;
+        let mut apps: Vec<String> = out
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("package:"))
+            .map(str::to_owned)
+            .collect();
+        apps.sort();
+        Ok(apps)
+    }
+
+    async fn install(&self, id: &str, path: &Path) -> Result<()> {
+        let serial = self.serial(id).await?;
+        let path = path.to_string_lossy();
+        self.adb_out(Some(&serial), &["install", "-r", &path], LONG)
+            .await
+            .map(drop)
+    }
+
+    async fn settings(&self, id: &str, setting: &Setting) -> Result<()> {
+        let serial = self.serial(id).await?;
+        let script = match setting {
+            Setting::Appearance { dark } => {
+                format!("cmd uimode night {}", if *dark { "yes" } else { "no" })
+            }
+            Setting::TextSize(size) => {
+                format!("settings put system font_scale {}", font_scale(size)?)
+            }
+            Setting::Permission { grant, name, app } => format!(
+                "pm {} {} {}",
+                if *grant { "grant" } else { "revoke" },
+                shell_quote(app),
+                shell_quote(&android_permission(name))
+            ),
+        };
+        let out = self.shell(&serial, &script).await?;
+        if out.contains("Exception") || out.contains("Error") || out.contains("Unknown") {
+            return Err(Error::Command {
+                program: "adb shell".into(),
+                code: None,
+                detail: out.trim().to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn read_settings(&self, id: &str) -> Result<Settings> {
+        let serial = self.serial(id).await?;
+        let out = self
+            .shell(
+                &serial,
+                "cmd uimode night; echo '|'; settings get system font_scale",
+            )
+            .await?;
+        Ok(parse_android_settings(&out))
+    }
+
+    /// `setOrientation` in `DeviceActions.ts`: an emulator turns by tilting its accelerometer
+    /// (a user-rotation lock leaves the captured display put), a phone by a rotation lock.
+    async fn orient(&self, id: &str, orientation: &str) -> Result<()> {
+        let serial = self.serial(id).await?;
+        let wm = self.shell(&serial, "wm size").await.unwrap_or_default();
+        let (gravity, rotation) = android_orientation(orientation, landscape_native(&wm))?;
+        if serial.starts_with("emulator-") {
+            self.shell(
+                &serial,
+                "settings put system accelerometer_rotation 1; cmd window user-rotation free",
+            )
+            .await?;
+            self.adb_out(
+                Some(&serial),
+                &["emu", "sensor", "set", "acceleration", gravity],
+                SHORT,
+            )
+            .await?;
+        } else {
+            self.shell(
+                &serial,
+                &format!("cmd window user-rotation lock {rotation}"),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Runs `screenrecord` in the background on the device, so it outlives this process.
+    async fn record_start(&self, id: &str, out: &Path) -> Result<()> {
+        let serial = self.serial(id).await?;
+        let state = self.recording_path(&serial);
+        if state.exists() {
+            return Err(Error::Invalid(
+                "a recording is already running on this device; run record stop first".into(),
+            ));
+        }
+        let remote = remote_recording();
+        let script = format!(
+            "nohup screenrecord --time-limit 180 {remote} >/dev/null 2>&1 </dev/null & echo $!"
+        );
+        let pid = self.shell(&serial, &script).await?;
+        let pid: u32 = pid
+            .trim()
+            .parse()
+            .map_err(|_| Error::parse("screenrecord", pid.trim()))?;
+        let out = std::path::absolute(out)?;
+        let saved = serde_json::json!({"pid": pid, "remote": remote, "out": out});
+        process::write_state_atomically(&self.state_dir, &state, saved.to_string().as_bytes())?;
+        Ok(())
+    }
+
+    async fn record_stop(&self, id: &str) -> Result<PathBuf> {
+        let serial = self.serial(id).await?;
+        let state = self.recording_path(&serial);
+        let saved: serde_json::Value = std::fs::read(&state)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .ok_or_else(|| {
+                Error::Invalid("no recording is running; run record start first".into())
+            })?;
+        let _ = std::fs::remove_file(&state);
+        let pid = saved["pid"].as_u64().unwrap_or(0);
+        let (Some(remote), Some(out)) = (saved["remote"].as_str(), saved["out"].as_str()) else {
+            return Err(Error::Invalid("the recording's state is unreadable".into()));
+        };
+        if !remote.starts_with("/sdcard/t3-record-") || pid == 0 {
+            return Err(Error::Invalid("the recording's state is unreadable".into()));
+        }
+        let _cleanup = RemoteRecording {
+            adb: self.tool("platform-tools", "adb"),
+            serial: serial.clone(),
+            path: remote.to_owned(),
+        };
+        // screenrecord finishes the MP4 on SIGINT; wait for it to exit before pulling.
+        self.shell(&serial, &format!("kill -INT {pid}")).await?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self
+            .shell(
+                &serial,
+                // `|| true`: once it has exited, the probe must not fail the shell call.
+                &format!("kill -0 {pid} 2>/dev/null && echo running || true"),
+            )
+            .await?
+            .contains("running")
+        {
+            if Instant::now() > deadline {
+                return Err(Error::Timeout("waiting for screenrecord to finish".into()));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        self.adb_out(Some(&serial), &["pull", remote, out], SHORT)
+            .await?;
+        Ok(PathBuf::from(out))
     }
 
     async fn display_size(&self, id: &str) -> Result<(u32, u32)> {
@@ -536,8 +791,14 @@ impl DeviceBackend for AndroidBackend {
             .and_then(|port| port.parse().ok())
             .and_then(live::find_emulator_grpc);
         if let Some(grpc) = grpc {
-            match live::stream_emulator(grpc, max_side).await {
-                Ok(frames) => return Ok(frames),
+            let rotation = self.display_rotation(&serial).await.unwrap_or(0);
+            let (display, rotations) = tokio::sync::watch::channel(rotation);
+            let activity = Arc::new(tokio::sync::Notify::new());
+            match live::stream_emulator(grpc, max_side, rotations, activity.clone()).await {
+                Ok(frames) => {
+                    tokio::spawn(self.follow_rotation(serial, display, activity));
+                    return Ok(frames);
+                }
                 Err(error) => eprintln!("t3-devices: {error}; polling screenshots instead"),
             }
         }
@@ -603,6 +864,156 @@ fn sanitize(id: &str) -> String {
             }
         })
         .collect()
+}
+
+/// `mCurrentOrientation=N` from `dumpsys display`.
+fn parse_rotation(out: &str) -> Option<u32> {
+    out.lines()
+        .find_map(|l| l.trim().strip_prefix("mCurrentOrientation="))?
+        .parse()
+        .ok()
+        .filter(|r| *r < 4)
+}
+
+/// The first `cur=WxH` in `dumpsys window displays`.
+fn parse_current_size(out: &str) -> Option<(f64, f64)> {
+    let (w, h) = out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("cur="))?
+        .split_once('x')?;
+    let (w, h) = (w.parse::<f64>().ok()?, h.parse::<f64>().ok()?);
+    (w > 0.0 && h > 0.0).then_some((w, h))
+}
+
+/// A device path no other recording uses: this process, a counter and the time.
+fn remote_recording() -> String {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    format!(
+        "/sdcard/t3-record-{}-{n}-{nanos:08x}.mp4",
+        std::process::id()
+    )
+}
+
+/// Stops the recorder writing `path` and deletes the file when dropped. Drop cannot wait, so a
+/// detached `adb` does it; the path is unique to one recording, so nothing else matches.
+struct RemoteRecording {
+    adb: Option<PathBuf>,
+    serial: String,
+    path: String,
+}
+
+impl Drop for RemoteRecording {
+    fn drop(&mut self) {
+        let Some(adb) = &self.adb else { return };
+        // Matched by pid, not `pkill -f`: that would match (and kill) this shell first.
+        let script = format!(
+            "for p in $(pidof screenrecord); do grep -q {path} /proc/$p/cmdline && kill -INT $p; done; sleep 1; rm -f {path}",
+            path = shell_quote(&self.path)
+        );
+        let child = std::process::Command::new(adb)
+            .args(["-s", &self.serial, "shell", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        if let Ok(mut child) = child {
+            std::thread::spawn(move || child.wait());
+        }
+    }
+}
+
+/// `font_scale` for a text size name, or a number as given.
+/// `cmd uimode night` and `settings get system font_scale`, split by a `|` line.
+fn parse_android_settings(out: &str) -> Settings {
+    let (night, scale) = out.split_once('|').unwrap_or((out, ""));
+    Settings {
+        appearance: if night.contains("yes") {
+            Some("dark")
+        } else if night.contains("no") {
+            Some("light")
+        } else {
+            None
+        },
+        text_size: scale
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|s| s.is_finite())
+            .map(text_size_from_android),
+    }
+}
+
+/// `wm size` reports the natural size; an `Override size:` line follows and wins.
+fn landscape_native(wm_size: &str) -> bool {
+    wm_size
+        .lines()
+        .rev()
+        .filter_map(|line| line.split_once("size: ")?.1.trim().split_once('x'))
+        .filter_map(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+        .next()
+        .is_some_and(|(w, h)| w > h)
+}
+
+/// The emulator gravity and rotation lock for an orientation (`ANDROID_GRAVITY`,
+/// `ANDROID_ROTATION`); a landscape-native tablet sits a quarter turn further along.
+fn android_orientation(orientation: &str, landscape_native: bool) -> Result<(&'static str, u8)> {
+    const ORDER: [&str; 4] = [
+        "portrait",
+        "landscape_left",
+        "portrait_upside_down",
+        "landscape_right",
+    ];
+    const GRAVITY: [&str; 4] = ["0:9.81:0", "9.81:0:0", "0:-9.81:0", "-9.81:0:0"];
+    let index = ORDER
+        .iter()
+        .position(|o| *o == orientation)
+        .ok_or_else(|| Error::Invalid(format!("unknown orientation {orientation:?}")))?;
+    let index = if landscape_native {
+        (index + 3) % 4
+    } else {
+        index
+    };
+    Ok((GRAVITY[index], index as u8))
+}
+
+fn font_scale(size: &str) -> Result<f64> {
+    Ok(match size {
+        "extra-small" | "xs" | "small" => 0.85,
+        "default" | "medium" | "normal" => 1.0,
+        "large" => 1.15,
+        "extra-large" | "xl" => 1.3,
+        "extra-extra-large" | "xxl" | "largest" => 1.5,
+        "extra-extra-extra-large" | "xxxl" => 1.8,
+        _ => match size.parse::<f64>() {
+            Ok(scale) if (0.5..=3.0).contains(&scale) => scale,
+            _ => {
+                return Err(Error::Invalid(format!(
+                    "unknown text size {size:?}: small, default, large, extra-large, extra-extra-large or a scale like 1.3"
+                )));
+            }
+        },
+    })
+}
+
+/// A permission's Android name: `camera` is `android.permission.CAMERA`.
+fn android_permission(name: &str) -> String {
+    if name.contains('.') {
+        return name.to_owned();
+    }
+    let short = match name.to_ascii_lowercase().as_str() {
+        "microphone" | "mic" => "RECORD_AUDIO".to_owned(),
+        "location" => "ACCESS_FINE_LOCATION".to_owned(),
+        "photos" | "media" => "READ_MEDIA_IMAGES".to_owned(),
+        "contacts" => "READ_CONTACTS".to_owned(),
+        "calendar" => "READ_CALENDAR".to_owned(),
+        "notifications" => "POST_NOTIFICATIONS".to_owned(),
+        _ => name.to_ascii_uppercase().replace('-', "_"),
+    };
+    format!("android.permission.{short}")
 }
 
 fn shell_quote(s: &str) -> String {
@@ -812,6 +1223,77 @@ mod tests {
     fn rejects_dump_errors() {
         let err = parse_uiautomator("ERROR: could not get idle state.").unwrap_err();
         assert_eq!(err.kind(), "invalid_payload");
+    }
+
+    #[test]
+    fn reads_the_rotated_screen_size() {
+        assert_eq!(
+            parse_current_size("cur=2400x1080\ncur=2400x1080\n"),
+            Some((2400.0, 1080.0))
+        );
+        assert_eq!(parse_current_size("cur=1080x2400"), Some((1080.0, 2400.0)));
+        assert_eq!(parse_current_size(""), None);
+        assert_eq!(parse_rotation("mCurrentOrientation=1\n"), Some(1));
+        assert_eq!(parse_rotation("mCurrentOrientation=7"), None);
+        assert_eq!(parse_current_size("cur=0x0"), None);
+    }
+
+    #[test]
+    fn recordings_get_their_own_device_paths() {
+        let (a, b) = (remote_recording(), remote_recording());
+        assert_ne!(a, b);
+        assert!(
+            a.starts_with("/sdcard/t3-record-") && a.ends_with(".mp4"),
+            "{a}"
+        );
+    }
+
+    #[test]
+    fn maps_settings_to_android_values() {
+        assert_eq!(android_permission("camera"), "android.permission.CAMERA");
+        assert_eq!(
+            android_permission("microphone"),
+            "android.permission.RECORD_AUDIO"
+        );
+        assert_eq!(
+            android_permission("android.permission.READ_SMS"),
+            "android.permission.READ_SMS"
+        );
+        assert_eq!(font_scale("large").unwrap(), 1.15);
+        assert_eq!(font_scale("1.3").unwrap(), 1.3);
+        assert!(font_scale("huge").is_err());
+        assert_eq!(
+            parse_android_settings("Night mode: yes\n|\n1.15\n"),
+            Settings {
+                appearance: Some("dark"),
+                text_size: Some("large"),
+            }
+        );
+        assert_eq!(
+            parse_android_settings("Night mode: no\n|\nnull\n"),
+            Settings {
+                appearance: Some("light"),
+                text_size: None,
+            }
+        );
+    }
+
+    #[test]
+    fn rotates_like_the_ts_server() {
+        assert_eq!(
+            android_orientation("landscape_left", false).unwrap(),
+            ("9.81:0:0", 1)
+        );
+        assert!(landscape_native(
+            "Physical size: 1080x2400\nOverride size: 2560x1600"
+        ));
+        assert!(!landscape_native("Physical size: 1080x2400"));
+        // A landscape-native tablet's portrait is rotation 3.
+        assert_eq!(
+            android_orientation("portrait", true).unwrap(),
+            ("-9.81:0:0", 3)
+        );
+        assert!(android_orientation("sideways", false).is_err());
     }
 
     #[test]

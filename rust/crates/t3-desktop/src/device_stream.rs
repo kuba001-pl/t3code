@@ -270,6 +270,8 @@ async fn run_input(
         };
         let (mut sink, mut stream) = socket.split();
         let mut unavailable = false;
+        // `stream.ts`: a later 0x82 (the screen rotated) leaves an admitted socket admitted.
+        let mut admitted = false;
         loop {
             tokio::select! {
                 message = stream.next() => {
@@ -280,11 +282,12 @@ async fn run_input(
                             let config: Value = serde_json::from_slice(&bytes[1..]).unwrap_or_default();
                             unavailable = config.get("inputUnavailable") == Some(&json!(true));
                             state.send_replace(InputState {
-                                connected: false,
+                                connected: admitted && !unavailable,
                                 detail: unavailable.then(|| "Simulator input is unavailable".into()),
                             });
                         }
                         Some(0x83) => {
+                            admitted = true;
                             state.send_replace(InputState {
                                 connected: !unavailable,
                                 detail: unavailable.then(|| "Simulator input is unavailable".into()),

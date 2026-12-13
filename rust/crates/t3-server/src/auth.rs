@@ -235,6 +235,8 @@ pub struct Auth {
     legacy_cookie_name: Option<&'static str>,
     pub descriptor: Value,
     trusted_origins: Vec<String>,
+    /// `McpSessionRegistry`: launched agents' thread-bound `/mcp` credentials.
+    pub thread_credentials: crate::mcp::registry::Registry,
 }
 
 type HmacSha256 = Hmac<Sha256>;
@@ -290,7 +292,14 @@ impl Auth {
             legacy_cookie_name,
             descriptor,
             trusted_origins,
+            thread_credentials: crate::mcp::registry::Registry::new(),
         }
+    }
+
+    /// A session token issued to another environment's peer link (`plk`).
+    pub fn is_peer_link_token(&self, token: &str) -> bool {
+        self.decode_token(token)
+            .is_some_and(|claims| claims.get("plk").is_some_and(|plk| !plk.is_null()))
     }
 
     pub fn trusted_origins(&self) -> &[String] {
@@ -926,6 +935,15 @@ mod tests {
         assert!(auth.decode_token(&format!("{payload}.AAAA")).is_none());
         assert!(auth.decode_token(&format!("{token}.x")).is_none());
         assert!(!token.contains('='));
+    }
+
+    #[test]
+    fn tells_peer_link_tokens() {
+        let auth = auth();
+        let link = auth.encode_token(&json!({"v": 1, "kind": "session", "sid": "s", "plk": 1}));
+        let plain = auth.encode_token(&json!({"v": 1, "kind": "session", "sid": "s"}));
+        assert!(auth.is_peer_link_token(&link));
+        assert!(!auth.is_peer_link_token(&plain));
     }
 
     #[test]

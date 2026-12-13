@@ -7,13 +7,18 @@
 //!   tag keeps a still screen's stream from timing out.
 //! - `GET vendor/serve-sim/helper/ws?device=`: input. Client tags 0x03 touch, 0x04 button,
 //!   0x06 HID key; the server sends 0x82 screen config, then 0x83 input admitted.
+//! - `GET vendor/serve-sim/helper/<device>/stream.mjpeg`: the same screens as MJPEG
+//!   (`multipart/x-mixed-replace`), for a browser without WebCodecs.
+//! - `GET vendor/serve-emu/ws?device=`: Android video (H.264 in SEMU packets) and input
+//!   ([`super::emu`]); `video=0` carries input only.
 //! - `GET|POST vendor/serve-{sim,emu}/api/screenshot?device=`: a PNG.
-//! - `POST vendor/t3/api/record?device=&seconds=`: an MP4 (this server only).
 //!
 //! Auth is the session cookie or bearer, or a `wsTicket` minted for `media`.
 
 use std::collections::HashMap;
 use std::time::Duration;
+
+use tokio::sync::watch;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -29,12 +34,13 @@ use t3_devices::Button;
 use super::input::{Gesture, Phase};
 use super::{DeviceError, HUB_BASE_PATH};
 use crate::SharedState;
-use crate::auth::{CredentialFailure, Session};
+use crate::auth::{CredentialFailure, MCP_CLIENT_SUBJECT, Session};
 
 const READ: &str = "orchestration:read";
 const OPERATE: &str = "orchestration:operate";
 const KEEPALIVE: Duration = Duration::from_secs(5);
-const RECORD_MAX_SECONDS: u32 = 60;
+/// How often an input socket looks for a live view to follow rotations by, while none runs.
+const RELOOK: Duration = Duration::from_secs(2);
 
 const TAG_SEED: u8 = 4;
 const TAG_TOUCH: u8 = 0x03;
@@ -55,12 +61,13 @@ pub fn routes() -> Router<SharedState> {
             get(avcc_stream),
         )
         .route(
+            &format!("{base}/vendor/serve-sim/helper/{{device}}/stream.mjpeg"),
+            get(mjpeg_stream),
+        )
+        .route(&format!("{base}/vendor/serve-emu/ws"), get(emu_socket))
+        .route(
             &format!("{base}/vendor/{{vendor}}/api/screenshot"),
             get(screenshot).post(screenshot),
-        )
-        .route(
-            &format!("{base}/vendor/t3/api/record"),
-            axum::routing::post(record),
         )
 }
 
@@ -78,7 +85,18 @@ async fn authenticate(
     let session = state
         .read(move |connection| {
             Ok(match ticket {
-                Some(ticket) => inner.auth.verify_ticket_for(connection, &ticket, "media"),
+                // `authenticate` refuses MCP and peer-link sessions; a ticket minted for one is
+                // refused the same way.
+                Some(ticket) => inner
+                    .auth
+                    .verify_ticket_for(connection, &ticket, "media")
+                    .and_then(|session| {
+                        if session.subject == MCP_CLIENT_SUBJECT {
+                            Err(CredentialFailure::Invalid)
+                        } else {
+                            Ok(session)
+                        }
+                    }),
                 None => inner.auth.authenticate(connection, &headers),
             })
         })
@@ -169,6 +187,97 @@ async fn avcc_stream(
         .expect("stream response")
 }
 
+/// `multipart/x-mixed-replace` JPEGs, one part per new screen.
+async fn mjpeg_stream(
+    State(state): State<SharedState>,
+    Path(device): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = authenticate(&state, &headers, &query, READ).await {
+        return response;
+    }
+    let hub = match state.devices.watch(&device).await {
+        Ok(hub) => hub,
+        Err(error) => return device_error(&error),
+    };
+    let mut frames = hub.state();
+    let body = async_stream(move |tx| async move {
+        let _hub = hub;
+        let mut sent: Option<std::sync::Arc<super::LiveFrame>> = None;
+        loop {
+            let current = frames.borrow_and_update().clone();
+            if let Some(frame) = &current.frame
+                && !sent
+                    .as_ref()
+                    .is_some_and(|s| std::sync::Arc::ptr_eq(s, frame))
+            {
+                sent = Some(frame.clone());
+                if tx.send(mjpeg_part(&frame.jpeg)).await.is_err() {
+                    return;
+                }
+            } else if current.error.is_some() {
+                return;
+            }
+            if frames.changed().await.is_err() {
+                return;
+            }
+        }
+    });
+    Response::builder()
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/x-mixed-replace; boundary={MJPEG_BOUNDARY}"),
+        )
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(body)
+        .expect("stream response")
+}
+
+const MJPEG_BOUNDARY: &str = "t3frame";
+
+fn mjpeg_part(jpeg: &[u8]) -> Bytes {
+    let head = format!(
+        "--{MJPEG_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+        jpeg.len()
+    );
+    let mut out = Vec::with_capacity(head.len() + jpeg.len() + 2);
+    out.extend_from_slice(head.as_bytes());
+    out.extend_from_slice(jpeg);
+    out.extend_from_slice(b"\r\n");
+    Bytes::from(out)
+}
+
+/// `connectAndroid`'s socket. Watching needs read access; input also needs operate access.
+async fn emu_socket(
+    State(state): State<SharedState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let session = match authenticate(&state, &headers, &query, READ).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let Some(device) = query.get("device").cloned() else {
+        return (StatusCode::BAD_REQUEST, "device is required").into_response();
+    };
+    let video = query.get("video").map(String::as_str) != Some("0");
+    let hub = match state.devices.watch(&device).await {
+        Ok(hub) => hub,
+        Err(error) => return device_error(&error),
+    };
+    let input = if session.has_scope(OPERATE) {
+        match state.devices.input(&device).await {
+            Ok(queue) => Some(queue),
+            Err(error) => return device_error(&error),
+        }
+    } else {
+        None
+    };
+    upgrade.on_upgrade(move |socket| super::emu::serve(socket, hub, input, video))
+}
+
 /// A body fed by `produce` through a small channel; the producer stops when the client goes.
 fn async_stream<F, Fut>(produce: F) -> Body
 where
@@ -210,35 +319,6 @@ async fn screenshot(
     }
 }
 
-async fn record(
-    State(state): State<SharedState>,
-    Query(query): Query<HashMap<String, String>>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(response) = authenticate(&state, &headers, &query, OPERATE).await {
-        return response;
-    }
-    let Some(device) = query.get("device") else {
-        return (StatusCode::BAD_REQUEST, "device is required").into_response();
-    };
-    let seconds = query
-        .get("seconds")
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(3)
-        .clamp(1, RECORD_MAX_SECONDS);
-    match state.devices.record(device, seconds).await {
-        Ok(mp4) => (
-            [
-                (header::CONTENT_TYPE, "video/mp4"),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            mp4,
-        )
-            .into_response(),
-        Err(error) => device_error(&error),
-    }
-}
-
 async fn input_socket(
     State(state): State<SharedState>,
     Query(query): Query<HashMap<String, String>>,
@@ -261,9 +341,28 @@ async fn input_socket(
     };
     let unavailable = state.devices.input_unavailable(summary.platform);
     upgrade.on_upgrade(move |socket| async move {
-        let (width, height) = backend.display_size(&summary.id).await.unwrap_or((0, 0));
-        input_connection(socket, queue, width, height, unavailable).await;
+        input_connection(socket, state, summary.id, backend, queue, unavailable).await;
     })
+}
+
+/// The 0x82 screen config: the screen's size in its current orientation.
+fn screen_config(width: u32, height: u32, unavailable: bool) -> Value {
+    let mut config = json!({
+        "width": width,
+        "height": height,
+        "orientation": if width > height { "landscape_left" } else { "portrait" },
+    });
+    if unavailable {
+        config["inputUnavailable"] = json!(true);
+    }
+    config
+}
+
+/// Whether a frame is wider than tall; a change means the screen rotated.
+fn frame_landscape(frames: &watch::Receiver<super::live::LiveState>) -> Option<bool> {
+    let state = frames.borrow();
+    let frame = state.frame.as_ref()?;
+    Some(frame.screen_width > frame.screen_height)
 }
 
 fn tagged(tag: u8, payload: &Value) -> Message {
@@ -272,29 +371,61 @@ fn tagged(tag: u8, payload: &Value) -> Message {
     Message::Binary(bytes.into())
 }
 
+/// Input for one client. The device's live frames, while someone watches it, tell when it
+/// rotates: then the size is read again, the client gets a new 0x82 config, and touches map onto
+/// the rotated screen.
 async fn input_connection(
     socket: WebSocket,
+    state: SharedState,
+    device: String,
+    backend: std::sync::Arc<dyn t3_devices::DeviceBackend>,
     queue: std::sync::Arc<super::input::InputQueue>,
-    width: u32,
-    height: u32,
     unavailable: Option<String>,
 ) {
     let (mut sink, mut stream) = socket.split();
+    let (width, height) = backend.display_size(&device).await.unwrap_or((0, 0));
     if width > 0 && height > 0 {
-        let mut config = json!({
-            "width": width,
-            "height": height,
-            "orientation": if width > height { "landscape_left" } else { "portrait" },
-        });
-        if unavailable.is_some() {
-            config["inputUnavailable"] = json!(true);
-        }
+        let config = screen_config(width, height, unavailable.is_some());
         let _ = sink.send(tagged(TAG_SCREEN_CONFIG, &config)).await;
     }
     let _ = sink
         .send(Message::Binary(vec![TAG_INPUT_ADMITTED].into()))
         .await;
-    while let Some(Ok(message)) = stream.next().await {
+    let mut landscape = (width > 0 && height > 0).then_some(width > height);
+    let mut frames = state.devices.watching(&device);
+    let mut look = tokio::time::interval(RELOOK);
+    loop {
+        let message = tokio::select! {
+            message = stream.next() => message,
+            changed = async {
+                match frames.as_mut() {
+                    Some(frames) => frames.changed().await.is_ok(),
+                    None => std::future::pending().await,
+                }
+            } => {
+                if !changed {
+                    frames = None;
+                    continue;
+                }
+                let now = frames.as_ref().and_then(frame_landscape);
+                if now.is_some() && now != landscape {
+                    landscape = now;
+                    queue.resized();
+                    if let Ok((width, height)) = backend.display_size(&device).await {
+                        let config = screen_config(width, height, unavailable.is_some());
+                        if sink.send(tagged(TAG_SCREEN_CONFIG, &config)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                continue;
+            }
+            _ = look.tick(), if frames.is_none() => {
+                frames = state.devices.watching(&device);
+                continue;
+            }
+        };
+        let Some(Ok(message)) = message else { break };
         let Message::Binary(bytes) = message else {
             if matches!(message, Message::Close(_)) {
                 break;
@@ -371,6 +502,28 @@ mod tests {
             })
         );
         assert_eq!(parse_gesture(&[0x10, b'{', b'}']), None);
+    }
+
+    #[test]
+    fn screen_config_follows_rotation() {
+        assert_eq!(
+            screen_config(2400, 1080, false),
+            json!({"width": 2400, "height": 1080, "orientation": "landscape_left"})
+        );
+        assert_eq!(screen_config(1080, 2400, true)["orientation"], "portrait");
+        assert_eq!(screen_config(1080, 2400, true)["inputUnavailable"], true);
+        let frame = |w, h| super::super::live::LiveState {
+            frame: Some(std::sync::Arc::new(super::super::LiveFrame {
+                jpeg: Vec::new(),
+                screen_width: w,
+                screen_height: h,
+            })),
+            error: None,
+        };
+        let (tx, rx) = watch::channel(frame(540, 1200));
+        assert_eq!(frame_landscape(&rx), Some(false));
+        tx.send_replace(frame(1200, 540));
+        assert_eq!(frame_landscape(&rx), Some(true));
     }
 
     #[test]

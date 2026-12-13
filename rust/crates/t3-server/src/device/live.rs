@@ -100,7 +100,13 @@ fn encode(frame: t3_devices::LiveFrame) -> Result<LiveFrame, String> {
                 .map_err(|e| format!("screenshot: {e}"))?
                 .into_rgb8();
             let (width, height) = image.dimensions();
-            (width, height, width * 3, PixelFormat::Rgb, image.into_raw())
+            (
+                width,
+                height,
+                width * 3,
+                PixelFormat::Rgb,
+                image.into_raw().into(),
+            )
         }
     };
     let jpeg = scale_and_encode(width, height, stride, format, &data)?;
@@ -124,7 +130,12 @@ pub fn scale_and_encode(
         PixelFormat::Bgra => 4,
         PixelFormat::Rgb => 3,
     };
-    if (stride as usize) * (height as usize) > data.len() || out_w == 0 || out_h == 0 {
+    // A stride narrower than a row would read into the next row and past the end on the last.
+    if (stride as usize) < (width as usize) * bpp as usize
+        || (stride as usize) * (height as usize) > data.len()
+        || out_w == 0
+        || out_h == 0
+    {
         return Err("frame is smaller than its header says".into());
     }
     let (r, b) = match format {
@@ -172,5 +183,12 @@ mod tests {
         assert_eq!(decoded.dimensions(), (1400, 2));
         let pixel = decoded.get_pixel(10, 1);
         assert!(pixel[2] > 200 && pixel[0] < 60, "{pixel:?}");
+    }
+
+    #[test]
+    fn refuses_frames_whose_stride_is_narrower_than_a_row() {
+        let data = vec![0u8; 16 * 4];
+        assert!(scale_and_encode(16, 4, 16, PixelFormat::Bgra, &data).is_err());
+        assert!(scale_and_encode(4, 4, 16, PixelFormat::Bgra, &data).is_ok());
     }
 }

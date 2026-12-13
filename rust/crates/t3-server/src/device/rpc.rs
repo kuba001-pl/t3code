@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use t3_protocol::rpc::{CauseReason, Exit};
 use tokio::sync::mpsc;
 
+use t3_devices::{DeviceBackend, Platform, Setting};
+
 use super::{DeviceError, HOST_ID};
 use crate::SharedState;
 use crate::auth::{Session, legacy_parent};
@@ -155,7 +157,7 @@ pub async fn dispatch(
                 return Some(missing("deviceId"));
             };
             match devices.locate(device).await {
-                Ok((device, _)) => success(detail(&device.id)),
+                Ok((device, backend)) => success(detail(&device.id, backend.as_ref()).await),
                 Err(error) => device_error(error),
             }
         }
@@ -169,17 +171,28 @@ pub async fn dispatch(
     })
 }
 
-/// Settings are not read from the device yet; the panel hides controls whose value is unknown.
-fn detail(device_id: &str) -> Value {
+/// `DeviceDetail`: the settings the panel's rail shows. A setting that cannot be read is left
+/// out, and the panel disables its control (`readIos` / `readAndroid` in `DeviceActions.ts`).
+async fn detail(device_id: &str, backend: &dyn DeviceBackend) -> Value {
+    let settings = backend.read_settings(device_id).await.unwrap_or_default();
+    let mut read = json!({});
+    if let Some(appearance) = settings.appearance {
+        read["appearance"] = json!(appearance);
+    }
+    if let Some(size) = settings.text_size {
+        read["textSize"] = json!(size);
+    }
     json!({
         "hostId": HOST_ID,
         "deviceId": device_id,
-        "settings": {},
+        "settings": read,
         "foregroundApp": null,
         "readAt": crate::time::now_iso(),
     })
 }
 
+/// `runDeviceAction` for the actions this server's backends carry out; the rest answer
+/// `DeviceActionUnavailableError` like an unsupported action on the TS server.
 async fn action(state: &SharedState, payload: &Value) -> Reply {
     let Some(device_id) = str_field(payload, "deviceId") else {
         return missing("deviceId");
@@ -189,8 +202,45 @@ async fn action(state: &SharedState, payload: &Value) -> Reply {
         Err(error) => return fail(error.wire()),
     };
     let kind = str_field(payload, "type").unwrap_or_default();
-    let result = match (kind, str_field(payload, "appId")) {
-        ("launchApp", Some(app)) => backend.launch(&device.id, app).await,
+    let value = str_field(payload, "value");
+    let android = device.platform == Platform::Android;
+    let (operation, result) = match (kind, value) {
+        ("setAppearance", Some(value @ ("light" | "dark"))) => (
+            "appearance",
+            backend
+                .settings(
+                    &device.id,
+                    &Setting::Appearance {
+                        dark: value == "dark",
+                    },
+                )
+                .await,
+        ),
+        ("setTextSize", Some(value @ ("small" | "default" | "large" | "extra-large"))) => (
+            "text size",
+            backend
+                .settings(&device.id, &Setting::TextSize(value.to_owned()))
+                .await,
+        ),
+        ("setOrientation", Some(value)) if android => {
+            ("orientation", backend.orient(&device.id, value).await)
+        }
+        ("openUrl", _) if str_field(payload, "url").is_some() => (
+            "open url",
+            backend
+                .open_url(
+                    &device.id,
+                    str_field(payload, "url").unwrap_or_default(),
+                    None,
+                )
+                .await,
+        ),
+        ("launchApp", _) if str_field(payload, "appId").is_some() => (
+            "launch",
+            backend
+                .launch(&device.id, str_field(payload, "appId").unwrap_or_default())
+                .await,
+        ),
         _ => {
             return fail(json!({
                 "_tag": "DeviceActionUnavailableError",
@@ -201,13 +251,7 @@ async fn action(state: &SharedState, payload: &Value) -> Reply {
         }
     };
     match result {
-        Ok(()) => success(detail(&device.id)),
-        Err(error) => fail(
-            DeviceError::Operation {
-                operation: "action",
-                error,
-            }
-            .wire(),
-        ),
+        Ok(()) => success(detail(&device.id, backend.as_ref()).await),
+        Err(error) => fail(DeviceError::Operation { operation, error }.wire()),
     }
 }
