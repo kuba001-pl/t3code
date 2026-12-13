@@ -412,6 +412,33 @@ pub fn allocate_position(
     )
 }
 
+/// `TurnItemPositionStore.allocate` with `placement: "run_start"`: the run's unused first slot,
+/// ahead of its items, or the next slot once it is taken. A reserved position survives the
+/// item's later write.
+pub fn allocate_run_start_position(
+    connection: &Connection,
+    thread_id: &str,
+    item_id: &str,
+    run_ordinal: i64,
+) -> rusqlite::Result<i64> {
+    let lower = run_ordinal * 1_000_000;
+    let upper = lower + 999_999;
+    connection.execute(
+        "INSERT INTO orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal)
+         SELECT ?1, ?2, CASE WHEN COALESCE(MIN(ordinal), ?4) > ?3 THEN ?3 ELSE MAX(ordinal) + 1 END
+         FROM orchestration_v2_turn_item_positions
+         WHERE thread_id = ?1 AND ordinal >= ?3 AND ordinal <= ?4
+         ON CONFLICT(thread_id, turn_item_id) DO NOTHING",
+        params![thread_id, item_id, lower, upper],
+    )?;
+    connection.query_row(
+        "SELECT ordinal FROM orchestration_v2_turn_item_positions
+         WHERE thread_id = ?1 AND turn_item_id = ?2",
+        params![thread_id, item_id],
+        |row| row.get(0),
+    )
+}
+
 fn text(payload: &Value, key: &str) -> Option<String> {
     str_field(payload, key).map(str::to_owned)
 }

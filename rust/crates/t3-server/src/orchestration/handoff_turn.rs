@@ -1,0 +1,534 @@
+//! The context a provider turn start hands over (`ProviderTurnStartService.start`): the ready
+//! handoffs aimed at the run, and the recovery summary a fresh native session needs after a
+//! rollback swapped in an empty one (`nativeSessionMissesKeptTurns`, `prepareRecoveryHandoff`).
+
+use std::collections::HashSet;
+
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+
+use super::handoff::{self, ProviderHandoff};
+use super::sink::{Event, allocate_run_start_position};
+use super::{ids, parse_payload, str_field};
+
+/// The turn items a handoff can carry (`HANDOFF_HISTORY_ITEM_TYPES`).
+pub const HISTORY_TYPES: &str = "('user_message','assistant_message','command_execution','error','run_interrupt_result','file_change','proposed_plan')";
+
+fn payloads(
+    connection: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> rusqlite::Result<Vec<Value>> {
+    let mut statement = connection.prepare(sql)?;
+    let rows = statement.query_map(params, |row| row.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        if let Ok(value) = parse_payload(&row?) {
+            out.push(value);
+        }
+    }
+    Ok(out)
+}
+
+/// The records a turn start reads (`getTurnStartContext`).
+pub struct Records {
+    pub runs: Vec<Value>,
+    pub attempts: Vec<Value>,
+    pub provider_turns: Vec<Value>,
+    pub handoffs: Vec<Value>,
+    pub provider_thread_ids: Vec<String>,
+}
+
+impl Records {
+    pub fn load(connection: &Connection, thread_id: &str) -> rusqlite::Result<Self> {
+        Ok(Self {
+            runs: payloads(
+                connection,
+                "SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ?1
+                 ORDER BY ordinal",
+                [thread_id],
+            )?,
+            attempts: payloads(
+                connection,
+                "SELECT payload_json FROM orchestration_v2_projection_run_attempts
+                 WHERE thread_id = ?1 ORDER BY rowid",
+                [thread_id],
+            )?,
+            provider_turns: payloads(
+                connection,
+                "SELECT payload_json FROM orchestration_v2_projection_provider_turns
+                 WHERE thread_id = ?1 ORDER BY ordinal",
+                [thread_id],
+            )?,
+            handoffs: payloads(
+                connection,
+                "SELECT payload_json FROM orchestration_v2_projection_context_handoffs
+                 WHERE thread_id = ?1 ORDER BY rowid",
+                [thread_id],
+            )?,
+            provider_thread_ids: {
+                let mut statement = connection.prepare(
+                    "SELECT provider_thread_id FROM orchestration_v2_projection_provider_threads
+                     WHERE thread_id = ?1",
+                )?;
+                statement
+                    .query_map([thread_id], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<_>>()?
+            },
+        })
+    }
+
+    fn run(&self, id: &str) -> Option<&Value> {
+        self.runs.iter().find(|run| str_field(run, "id") == Some(id))
+    }
+
+    fn ordinal_of(&self, run_id: &str) -> i64 {
+        self.run(run_id)
+            .and_then(|run| run["ordinal"].as_i64())
+            .unwrap_or(0)
+    }
+
+    /// Attempts whose provider turn reached the provider (`isDeliveredProviderTurn`).
+    fn accepted_attempt_ids(&self) -> HashSet<&str> {
+        self.provider_turns
+            .iter()
+            .filter(|turn| turn["promptDropped"] != json!(true))
+            .filter_map(|turn| str_field(turn, "runAttemptId"))
+            .collect()
+    }
+
+    /// `contextBoundaryOrdinal`: the latest started fresh-context run.
+    pub fn context_boundary(&self) -> i64 {
+        self.runs
+            .iter()
+            .filter(|run| {
+                run["freshContext"] == json!(true)
+                    && str_field(run, "status") != Some("queued")
+                    && !(str_field(run, "status") == Some("cancelled")
+                        && run["startedAt"].is_null()
+                        && run.get("restartContinuationOfRunId").is_none())
+            })
+            .filter_map(|run| run["ordinal"].as_i64())
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+fn native_id(provider_thread: &Value) -> Option<&str> {
+    provider_thread["nativeThreadRef"]["nativeId"].as_str()
+}
+
+/// `nativeSessionMissesKeptTurns` and `nativeSessionUnprompted` for a provider that cannot
+/// truncate: the rollback opened a fresh native session that holds none of the kept turns, and
+/// nothing reached it yet, so this turn carries the recovery summary.
+pub fn needs_recovery(records: &Records, provider_thread: &Value, run: &Value, thread: &Value) -> bool {
+    let Some(native) = native_id(provider_thread) else {
+        return false;
+    };
+    let provider_thread_id = str_field(provider_thread, "id").unwrap_or_default();
+    let accepted_ids = records.accepted_attempt_ids();
+    let accepted: Vec<&Value> = records
+        .attempts
+        .iter()
+        .filter(|attempt| str_field(attempt, "id").is_some_and(|id| accepted_ids.contains(id)))
+        .collect();
+    let run_ordinal = run["ordinal"].as_i64().unwrap_or(0);
+    let newest = accepted
+        .iter()
+        .filter(|attempt| str_field(attempt, "providerThreadId") == Some(provider_thread_id))
+        .max_by_key(|attempt| {
+            (
+                records.ordinal_of(str_field(attempt, "runId").unwrap_or_default()),
+                attempt["attemptOrdinal"].as_i64().unwrap_or(0),
+            )
+        });
+    let Some(newest) = newest else {
+        return false;
+    };
+    let keeps_history = (str_field(&thread["forkedFrom"], "type") == Some("run")
+        && thread["lineage"]["sideChat"] != json!(true))
+        || accepted.iter().any(|attempt| {
+            records
+                .run(str_field(attempt, "runId").unwrap_or_default())
+                .is_some_and(|source| {
+                    source["ordinal"].as_i64().unwrap_or(0) < run_ordinal
+                        && str_field(source, "status") != Some("rolled_back")
+                })
+        });
+    let newest_rolled_back = records
+        .run(str_field(newest, "runId").unwrap_or_default())
+        .is_some_and(|source| str_field(source, "status") == Some("rolled_back"));
+    let newest_elsewhere = str_field(newest, "nativeThreadId").is_some_and(|id| id != native);
+    let settled_here = records.handoffs.iter().any(|handoff| {
+        str_field(handoff, "toProviderThreadId") == Some(provider_thread_id)
+            && str_field(&handoff["delivery"], "nativeThreadId") == Some(native)
+            && str_field(&handoff["delivery"], "status") != Some("pending")
+    });
+    let misses = keeps_history && (newest_rolled_back || newest_elsewhere) && !settled_here;
+    let unprompted = !records
+        .attempts
+        .iter()
+        .any(|attempt| str_field(attempt, "nativeThreadId") == Some(native))
+        && !records
+            .handoffs
+            .iter()
+            .any(|handoff| str_field(&handoff["delivery"], "nativeThreadId") == Some(native));
+    misses && unprompted
+}
+
+/// `isPendingForRun` for the cases this server produces: handoffs aimed at the run, and ones a
+/// failed or stopped run on the same provider thread never delivered.
+pub fn pending_for_run(records: &Records, run: &Value, provider_threads: &[String]) -> Vec<Value> {
+    let run_id = str_field(run, "id").unwrap_or_default();
+    let provider_thread_id = str_field(run, "providerThreadId");
+    records
+        .handoffs
+        .iter()
+        .filter(|handoff| {
+            if str_field(handoff, "status") != Some("ready") {
+                return false;
+            }
+            if str_field(handoff, "targetRunId") == Some(run_id) {
+                return true;
+            }
+            if str_field(handoff, "toProviderThreadId") != provider_thread_id {
+                return false;
+            }
+            let Some(source) = records.run(str_field(handoff, "targetRunId").unwrap_or_default())
+            else {
+                return false;
+            };
+            let delivered = matches!(
+                str_field(&handoff["delivery"], "status"),
+                Some("injected" | "inline")
+            );
+            let from: Vec<&str> = handoff["fromProviderThreadIds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let retired = delivered
+                && !from.is_empty()
+                && from.iter().all(|id| provider_threads.iter().any(|known| known == id));
+            matches!(
+                str_field(source, "status"),
+                Some("failed" | "interrupted" | "cancelled")
+            ) && !retired
+        })
+        .cloned()
+        .collect()
+}
+
+/// History rows of a thread in timeline order (`getTurnStartHistory`), optionally for some runs.
+pub fn history(
+    connection: &Connection,
+    thread_id: &str,
+    run_ids: Option<&[String]>,
+) -> rusqlite::Result<Vec<Value>> {
+    match run_ids {
+        None => payloads(
+            connection,
+            &format!(
+                "SELECT payload_json FROM orchestration_v2_projection_turn_items
+                 WHERE thread_id = ?1 AND type IN {HISTORY_TYPES}
+                 ORDER BY ordinal ASC, turn_item_id ASC"
+            ),
+            [thread_id],
+        ),
+        Some([]) => Ok(Vec::new()),
+        Some(run_ids) => payloads(
+            connection,
+            &format!(
+                "SELECT payload_json FROM orchestration_v2_projection_turn_items
+                 WHERE thread_id = ?1 AND type IN {HISTORY_TYPES}
+                   AND run_id IN (SELECT value FROM json_each(?2))
+                 ORDER BY ordinal ASC, turn_item_id ASC"
+            ),
+            params![thread_id, json!(run_ids).to_string()],
+        ),
+    }
+}
+
+/// `IdAllocator.contextHandoff`.
+pub fn handoff_id(thread_id: &str, from_instance: &str, to_instance: &str) -> String {
+    format!(
+        "context-handoff:thread:{}:from-provider-instance:{}:to-provider-instance:{}:{}",
+        ids::enc(thread_id),
+        ids::enc(from_instance),
+        ids::enc(to_instance),
+        ids::uuid()
+    )
+}
+
+/// `IdAllocator.contextTransfer`.
+pub fn transfer_id(kind: &str, source_thread_id: &str, target_thread_id: &str) -> String {
+    format!(
+        "context-transfer:type:{}:source-thread:{}:target-thread:{}:{}",
+        ids::enc(kind),
+        ids::enc(source_thread_id),
+        ids::enc(target_thread_id),
+        ids::uuid()
+    )
+}
+
+/// The recovery summary for a run moved to a fresh native session (`recoveryRecords`): the
+/// handoff, its transfer, and the "Recovered context" item shown once the run starts. The item's
+/// position is reserved at the run's start.
+pub struct Recovery {
+    pub handoff: Value,
+    pub events: Vec<Event>,
+    pub turn_item: Value,
+}
+
+pub fn prepare_recovery(
+    connection: &Connection,
+    records: &Records,
+    run: &Value,
+    provider_thread: &Value,
+    now: &str,
+) -> rusqlite::Result<Recovery> {
+    let thread_id = str_field(run, "threadId").unwrap_or_default();
+    let run_id = str_field(run, "id").unwrap_or_default();
+    let run_ordinal = run["ordinal"].as_i64().unwrap_or(0);
+    let provider_thread_id = str_field(provider_thread, "id").unwrap_or_default();
+    let from_instance = str_field(provider_thread, "providerInstanceId").unwrap_or_default();
+    let to_instance = str_field(run, "providerInstanceId").unwrap_or_default();
+    let transfer = transfer_id("provider_resume_fallback", thread_id, thread_id);
+    let history = history(connection, thread_id, None)?;
+    let boundary = records.context_boundary();
+    let from = boundary.max(1);
+    let included = |source: &Value| {
+        let ordinal = source["ordinal"].as_i64().unwrap_or(0);
+        ordinal >= boundary && ordinal < run_ordinal && str_field(source, "status") != Some("rolled_back")
+    };
+    let to = records
+        .runs
+        .iter()
+        .filter(|source| included(source))
+        .filter_map(|source| source["ordinal"].as_i64())
+        .fold(from, i64::max);
+    let items: Vec<Value> = history
+        .into_iter()
+        .filter(|item| match str_field(item, "runId") {
+            None => boundary == 0,
+            Some(item_run) => records.run(item_run).is_some_and(included),
+        })
+        .collect();
+    let handoff = handoff::prepare_provider_handoff(
+        &ProviderHandoff {
+            id: handoff_id(thread_id, from_instance, to_instance),
+            thread_id,
+            source_thread_id: None,
+            target_run_id: run_id,
+            transfer_id: json!(transfer),
+            from_provider_thread_ids: vec![provider_thread_id.to_owned()],
+            to_provider_thread_id: provider_thread_id,
+            covered: (from, to),
+            strategy: "full_thread_summary",
+            created_at: now,
+        },
+        &items,
+        &records.runs,
+    );
+    let previous = records.runs.iter().rev().find(|candidate| {
+        str_field(candidate, "providerThreadId") == Some(provider_thread_id)
+            && candidate["ordinal"].as_i64().unwrap_or(0) < run_ordinal
+            && !candidate["startedAt"].is_null()
+    });
+    let item_id = ids::run_signal_item(run_id, "resume-fallback-handoff");
+    let ordinal = allocate_run_start_position(connection, thread_id, &item_id, run_ordinal)?;
+    let turn_item = json!({
+        "id": item_id,
+        "threadId": thread_id,
+        "runId": run_id,
+        "nodeId": run["rootNodeId"],
+        "providerThreadId": provider_thread_id,
+        "providerTurnId": null,
+        "nativeItemRef": null,
+        "parentItemId": null,
+        "ordinal": ordinal,
+        "status": "completed",
+        "title": "Recovered context",
+        "startedAt": now,
+        "completedAt": now,
+        "updatedAt": now,
+        "type": "handoff",
+        "contextHandoffId": handoff["id"],
+        "fromProviderThreadIds": handoff["fromProviderThreadIds"],
+        "toProviderThreadId": handoff["toProviderThreadId"],
+        "fromProviderInstanceIds": [from_instance],
+        "toProviderInstanceId": to_instance,
+        "fromModelSelections": previous.map_or_else(|| json!([]), |run| json!([run["modelSelection"]])),
+        "toModel": run["modelSelection"]["model"],
+        "strategy": handoff["strategy"],
+        "summary": handoff["summaryText"],
+    });
+    let tag = |event: Event| event.run(Some(run_id)).instance(Some(to_instance));
+    let events = vec![
+        tag(Event::new(thread_id, "context-handoff.updated", now, handoff.clone())),
+        tag(Event::new(
+            thread_id,
+            "context-transfer.updated",
+            now,
+            json!({
+                "id": transfer,
+                "type": "provider_handoff",
+                "sourceThreadId": thread_id,
+                "targetThreadId": thread_id,
+                "sourcePoint": {"threadId": thread_id},
+                "basePoint": null,
+                "sourceProviderInstanceId": from_instance,
+                "targetProviderInstanceId": to_instance,
+                "targetRunId": run_id,
+                "status": "resolved_portable",
+                "resolution": {"strategy": "portable_context", "contextHandoffId": handoff["id"]},
+                "createdBy": "system",
+                "error": null,
+                "createdAt": now,
+                "updatedAt": now,
+                "consumedAt": null,
+            }),
+        )),
+    ];
+    Ok(Recovery {
+        handoff,
+        events,
+        turn_item,
+    })
+}
+
+/// `withRecoveryHandoff`: the summary goes after handoffs from earlier runs and before this
+/// run's own (a provider-switch delta, a merge-back), which are newer history.
+pub fn with_recovery(handoffs: Vec<Value>, recovery: Value, run_id: &str) -> Vec<Value> {
+    let (own, earlier): (Vec<Value>, Vec<Value>) = handoffs
+        .into_iter()
+        .partition(|handoff| str_field(handoff, "targetRunId") == Some(run_id));
+    earlier
+        .into_iter()
+        .chain(std::iter::once(recovery))
+        .chain(own)
+        .collect()
+}
+
+/// What delivery to `native` already settled for this provider thread
+/// (`handoffContextForThread`): the item ids it carried.
+pub fn delivered_item_ids(records: &Records, provider_thread_id: &str, native: Option<&str>) -> HashSet<String> {
+    records
+        .handoffs
+        .iter()
+        .filter(|handoff| {
+            str_field(handoff, "toProviderThreadId") == Some(provider_thread_id)
+                && str_field(&handoff["delivery"], "nativeThreadId") == native
+                && str_field(&handoff["delivery"], "status") != Some("pending")
+        })
+        .flat_map(|handoff| {
+            handoff["delivery"]["itemIds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|id| id.as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// `handoffContextForThread(...).budget` with no model window the server knows: the thread's own
+/// usage when it is the same native session on the same selection, else an estimate of what the
+/// native session already holds.
+pub fn delivery_budget(
+    connection: &Connection,
+    records: &Records,
+    run: &Value,
+    provider_thread: &Value,
+    loaded_native: Option<&str>,
+    user_text: &str,
+    attachments: &[Value],
+) -> rusqlite::Result<i64> {
+    let provider_thread_id = str_field(provider_thread, "id").unwrap_or_default();
+    let run_ordinal = run["ordinal"].as_i64().unwrap_or(0);
+    let same_native = loaded_native == native_id(provider_thread);
+    let previous_selection = records
+        .runs
+        .iter()
+        .rev()
+        .find(|source| {
+            source["ordinal"].as_i64().unwrap_or(0) < run_ordinal
+                && !source["startedAt"].is_null()
+                && str_field(source, "providerThreadId") == Some(provider_thread_id)
+        })
+        .map(|source| &source["modelSelection"]);
+    let same_selection = previous_selection.is_none_or(|selection| *selection == run["modelSelection"]);
+    let previous_usage = provider_thread
+        .get("contextUsage")
+        .filter(|usage| usage.is_object());
+    let usage = match (same_native, previous_usage) {
+        (true, Some(usage)) if same_selection => Some(usage.clone()),
+        (true, Some(usage)) => {
+            let mut kept = json!({"usedTokens": usage["usedTokens"]});
+            if usage["maxTokens"].as_i64().is_some_and(|max| max > 0) {
+                kept["maxTokens"] = usage["maxTokens"].clone();
+            }
+            Some(kept)
+        }
+        _ => None,
+    };
+    let estimate = if usage
+        .as_ref()
+        .is_some_and(|usage| usage["usedTokens"].is_number())
+        || !same_native
+    {
+        0
+    } else {
+        let accepted_ids = records.accepted_attempt_ids();
+        let native_runs: HashSet<&str> = records
+            .attempts
+            .iter()
+            .filter(|attempt| {
+                str_field(attempt, "providerThreadId") == Some(provider_thread_id)
+                    && str_field(attempt, "id").is_some_and(|id| accepted_ids.contains(id))
+                    && str_field(attempt, "nativeThreadId").is_some()
+                    && str_field(attempt, "nativeThreadId") == loaded_native
+            })
+            .filter_map(|attempt| str_field(attempt, "runId"))
+            .collect();
+        let delivered = delivered_item_ids(records, provider_thread_id, loaded_native);
+        let run_id = str_field(run, "id").unwrap_or_default();
+        history(connection, str_field(run, "threadId").unwrap_or_default(), None)?
+            .iter()
+            .filter(|item| {
+                let item_run = str_field(item, "runId");
+                item_run != Some(run_id)
+                    && ((str_field(item, "providerThreadId") == Some(provider_thread_id)
+                        && item_run.is_some_and(|id| native_runs.contains(id)))
+                        || delivered.contains(str_field(item, "id").unwrap_or_default()))
+            })
+            .map(|item| {
+                let natively = str_field(item, "providerThreadId") == Some(provider_thread_id)
+                    && str_field(item, "runId").is_some_and(|id| native_runs.contains(id));
+                let text = handoff::historical_message(item)
+                    .map_or(0, |message| handoff::estimate_text_tokens(str_field(&message, "text").unwrap_or_default()));
+                let attachments = if natively && str_field(item, "type") == Some("user_message") {
+                    handoff::attachment_allowance(item["attachments"].as_array().map_or(&[][..], Vec::as_slice))
+                } else {
+                    0
+                };
+                text + attachments
+            })
+            .sum()
+    };
+    // With no measured usage, a matching selection still trusts the window the thread reported.
+    let window = if usage.is_none() && same_selection {
+        previous_usage.and_then(|usage| usage["maxTokens"].as_i64())
+    } else {
+        None
+    };
+    Ok(handoff::budget(
+        handoff::token_cap(),
+        user_text,
+        attachments,
+        usage.as_ref(),
+        estimate,
+        window,
+    ))
+}
