@@ -21,6 +21,40 @@ impl SecretStore {
         self.dir.join(format!("{name}.bin"))
     }
 
+    /// `get`: the stored bytes, `None` when there are none.
+    pub fn get(&self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        match std::fs::read(self.path(name)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// `set`: written to a temporary file, then renamed over the old value.
+    pub fn set(&self, name: &str, value: &[u8]) -> std::io::Result<()> {
+        create_private_dir(&self.dir)?;
+        let path = self.path(name);
+        let temp = path.with_file_name(format!("{name}.bin.{}.tmp", uuid::Uuid::new_v4()));
+        let written = (|| {
+            let mut file = create_private_file(&temp)?;
+            file.write_all(value)?;
+            file.sync_all()?;
+            std::fs::rename(&temp, &path)
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        written
+    }
+
+    /// `remove`: a missing secret is already removed.
+    pub fn remove(&self, name: &str) -> std::io::Result<()> {
+        match std::fs::remove_file(self.path(name)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
     /// Reads a secret, creating `len` random bytes when it is missing or empty.
     pub fn get_or_create_random(&self, name: &str, len: usize) -> std::io::Result<Vec<u8>> {
         create_private_dir(&self.dir)?;
