@@ -237,6 +237,8 @@ pub struct Auth {
     trusted_origins: Vec<String>,
     /// `McpSessionRegistry`: launched agents' thread-bound `/mcp` credentials.
     pub thread_credentials: std::sync::Arc<crate::mcp::registry::Registry>,
+    /// Bumped when pairing links or sessions change, for `subscribeAuthAccess`.
+    pub access_changes: tokio::sync::watch::Sender<u64>,
 }
 
 type HmacSha256 = Hmac<Sha256>;
@@ -293,6 +295,7 @@ impl Auth {
             descriptor,
             trusted_origins,
             thread_credentials: std::sync::Arc::default(),
+            access_changes: tokio::sync::watch::Sender::new(0),
         }
     }
 
@@ -376,6 +379,7 @@ impl Auth {
                 time::format_iso(expires_at),
             ],
         )?;
+        self.notify_access_changed();
         Ok(IssuedSession {
             token: self.encode_token(&claims),
             session_id,
@@ -619,7 +623,13 @@ impl Auth {
         label: Option<&str>,
         ttl_ms: i64,
     ) -> rusqlite::Result<PairingLink> {
-        create_pairing_link(connection, scopes, subject, label, ttl_ms)
+        let link = create_pairing_link(connection, scopes, subject, label, ttl_ms)?;
+        self.notify_access_changed();
+        Ok(link)
+    }
+
+    pub fn notify_access_changed(&self) {
+        self.access_changes.send_modify(|revision| *revision += 1);
     }
 
     /// Consumes a one-time pairing credential (`PairingGrantStore.consume`).
@@ -670,6 +680,7 @@ impl Auth {
         let Some((scopes, subject, label)) = row else {
             return Err(ConsumeFailure::Invalid);
         };
+        self.notify_access_changed();
         let grant_scopes: Vec<String> =
             serde_json::from_str(&scopes).map_err(|_| ConsumeFailure::Invalid)?;
         let scopes = match requested_scopes {

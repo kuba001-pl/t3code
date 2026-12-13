@@ -1,0 +1,665 @@
+//! Server host RPCs: `server.*` settings and lifecycle, `subscribeServerConfig`,
+//! `subscribeServerLifecycle`, client activity, HTML preview themes, and the secret and feedback
+//! request answers (`apps/server/src/ws.ts`). Scopes follow `RpcAuthorization.ts`.
+
+pub mod access;
+pub mod agent_mcp;
+pub mod assets;
+pub mod checks;
+pub mod host_resources;
+pub mod keybindings;
+pub mod lifecycle;
+pub mod local_servers;
+pub mod relay_client;
+pub mod settings;
+pub mod settings_patch;
+pub mod settings_secrets;
+pub mod source_control_discovery;
+pub mod storage;
+pub mod telemetry;
+pub mod tools_list;
+pub mod triage;
+pub mod usage;
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value, json};
+
+use crate::SharedState;
+use crate::auth::Session;
+use crate::rpc::Reply;
+use crate::server_config;
+use crate::workspace::wire::{die, fail, require, success};
+
+const READ: &str = "orchestration:read";
+const OPERATE: &str = "orchestration:operate";
+const SETTINGS_WRITE: &str = "settings:write";
+const PROVIDERS_MANAGE: &str = "providers:manage";
+const ACCESS_WRITE: &str = "access:write";
+
+/// Host-wide state for these RPCs.
+pub struct HostState {
+    pub settings: settings::SettingsStore,
+    pub connections: access::Connections,
+    lifecycle: Vec<Value>,
+    activity: Mutex<HashMap<(String, String), (Instant, Value)>>,
+    preview_themes: Mutex<HashMap<String, Vec<(u64, Value)>>>,
+    next_theme: std::sync::atomic::AtomicU64,
+    /// The latest storage cleanup report (`StorageCleanup.reports`).
+    pub cleanup_reports: tokio::sync::watch::Sender<Value>,
+    /// `{keybindings, issues}` after each keybindings write (`Keybindings.streamChanges`).
+    keybinding_changes: tokio::sync::broadcast::Sender<Value>,
+}
+
+impl HostState {
+    pub fn new(config: &crate::config::ServerConfig, environment: &Value) -> Self {
+        keybindings::sync_defaults_on_startup(&config.keybindings_path());
+        Self {
+            settings: settings::SettingsStore::new(config.settings_path(), config.secrets_dir()),
+            connections: access::Connections::default(),
+            lifecycle: lifecycle::events(config, environment, &crate::time::now_iso()),
+            activity: Mutex::new(HashMap::new()),
+            preview_themes: Mutex::new(HashMap::new()),
+            next_theme: std::sync::atomic::AtomicU64::new(0),
+            cleanup_reports: tokio::sync::watch::Sender::new(storage::empty_report(
+                "automatic",
+                &crate::time::now_iso(),
+            )),
+            keybinding_changes: tokio::sync::broadcast::channel(8).0,
+        }
+    }
+
+    /// The HTML preview palette the latest viewer of `thread_id` reported (`ThreadViewers`).
+    pub fn preview_theme(&self, thread_id: &str) -> Option<Value> {
+        let themes = self.preview_themes.lock().expect("preview themes");
+        themes
+            .get(thread_id)
+            .and_then(|list| list.last())
+            .map(|(_, theme)| theme.clone())
+    }
+}
+
+/// `requiredScopesForServerSettingsPatch` plus the provider-instance mutation rule.
+fn settings_update_scopes(payload: &Value) -> Vec<&'static str> {
+    let empty = Map::new();
+    let patch = payload
+        .get("patch")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    let mut providers = false;
+    let mut settings = false;
+    let mut access = false;
+    for key in patch.keys() {
+        match key.as_str() {
+            "requireConnectDeviceApproval" | "enablePreviewTunnel" => access = true,
+            "providers" | "providerInstances" | "usageLimitSources" | "textGenerators"
+            | "secretProviders" | "mcpServers" => providers = true,
+            _ => settings = true,
+        }
+    }
+    if contains_secret_reference(&Value::Object(patch.clone())) {
+        providers = true;
+    }
+    if patch
+        .get("secretProviders")
+        .and_then(Value::as_object)
+        .is_some_and(|entries| entries.values().any(Value::is_null))
+    {
+        settings = true;
+    }
+    let project_overrides = patch
+        .get("projectSettingsOverrides")
+        .and_then(Value::as_object);
+    if project_overrides.is_some_and(|entries| {
+        entries.values().any(|entry| {
+            entry
+                .get("mcpServers")
+                .and_then(Value::as_object)
+                .is_some_and(|servers| servers.values().any(|s| s.get("transport").is_some()))
+        })
+    }) {
+        providers = true;
+    }
+    let carries_scripts = patch.contains_key("defaultProjectScripts")
+        || patch
+            .get("projectScriptOverrides")
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.values().any(|v| !v.is_null()))
+        || project_overrides.is_some_and(|entries| {
+            entries
+                .values()
+                .any(|e| e.get("defaultProjectScripts").is_some())
+        });
+    let mut scopes = Vec::new();
+    if settings || (!providers && !access) {
+        scopes.push(SETTINGS_WRITE);
+    }
+    if providers {
+        scopes.push(PROVIDERS_MANAGE);
+    }
+    if access {
+        scopes.push(ACCESS_WRITE);
+    }
+    if carries_scripts {
+        scopes.push(OPERATE);
+    }
+    if payload.get("providerInstanceMutation").is_some() {
+        if patch.is_empty() {
+            return vec![PROVIDERS_MANAGE];
+        }
+        if !scopes.contains(&PROVIDERS_MANAGE) {
+            scopes.push(PROVIDERS_MANAGE);
+        }
+    }
+    scopes
+}
+
+/// `containsSecretReference`.
+fn contains_secret_reference(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            crate::settings_redaction::is_secret_reference(value)
+                || map.values().any(contains_secret_reference)
+        }
+        Value::Array(items) => items.iter().any(contains_secret_reference),
+        _ => false,
+    }
+}
+
+fn scopes(tag: &str, payload: &Value) -> Option<Vec<&'static str>> {
+    Some(match tag {
+        "server.getSettings"
+        | "subscribeServerConfig"
+        | "subscribeServerLifecycle"
+        | "server.reportClientActivity"
+        | "subscribeHtmlPreviewTheme"
+        | "server.discoverSourceControl"
+        | "server.getNpmRelease"
+        | "server.getProviderRuntimeModeLimits"
+        | "server.getHostResources"
+        | "server.getDatabaseStorage"
+        | "server.getStorageCleanupReport"
+        | "tools.list" => vec![READ],
+        "server.runStorageCleanup" | "server.upsertKeybinding" | "server.removeKeybinding" => {
+            vec![SETTINGS_WRITE]
+        }
+        "server.reclaimDatabaseSpace"
+        | "server.updateServer"
+        | "server.updateServerWithProgress"
+        | "server.commitDesktopUpdate" => vec!["environment:maintain"],
+        "server.checkSecretSource" | "server.checkOtlpEndpoint" => vec![SETTINGS_WRITE],
+        "server.listTextGeneratorModels" => {
+            if payload.get("config").is_some_and(contains_secret_reference) {
+                vec![SETTINGS_WRITE, PROVIDERS_MANAGE]
+            } else {
+                vec![SETTINGS_WRITE]
+            }
+        }
+        "tools.agentMcpServers" => vec![PROVIDERS_MANAGE],
+        "server.prepareTriage" => vec![OPERATE],
+        "cloud.getRelayClientStatus" => vec!["relay:read"],
+        "server.updateSettings" => settings_update_scopes(payload),
+        "subscribeAuthAccess" => vec!["access:read"],
+        "secrets.answerRequest" => {
+            if payload.get("answer").and_then(|a| a.get("type")) == Some(&json!("reference")) {
+                vec![OPERATE, PROVIDERS_MANAGE]
+            } else {
+                vec![OPERATE]
+            }
+        }
+        "agentFeedback.answerRequest" => vec![OPERATE],
+        _ => return None,
+    })
+}
+
+/// Handles `tag` if it is one of this module's methods.
+pub async fn dispatch(
+    state: &SharedState,
+    session: &Session,
+    tag: &str,
+    payload: &Value,
+) -> Option<Reply> {
+    if let Some(reply) = assets::dispatch(state, session, tag, payload).await {
+        return Some(reply);
+    }
+    if let Some(reply) = telemetry::dispatch(state, session, tag, payload).await {
+        return Some(reply);
+    }
+    if let Some(reply) = usage::dispatch(state, session, tag, payload).await {
+        return Some(reply);
+    }
+    if let Some(reply) = local_servers::dispatch(state, session, tag, payload).await {
+        return Some(reply);
+    }
+    let required = scopes(tag, payload)?;
+    if let Some(denied) = require(session, &required) {
+        return Some(denied);
+    }
+    Some(match handle(state, session, tag, payload).await {
+        Ok(reply) | Err(reply) => reply,
+    })
+}
+
+async fn handle(
+    state: &SharedState,
+    session: &Session,
+    tag: &str,
+    payload: &Value,
+) -> Result<Reply, Reply> {
+    let host = &state.host;
+    Ok(match tag {
+        "server.getSettings" => success(settings::for_client(
+            &host.settings.get(),
+            session.settings_client,
+        )),
+        "server.updateSettings" => {
+            let Some(patch) = payload.get("patch").and_then(Value::as_object) else {
+                return Err(die("Missing key\n  at [\"patch\"]"));
+            };
+            let mutation = payload.get("providerInstanceMutation");
+            match host.settings.update(patch, mutation).await {
+                Ok(next) => success(settings::update_result(
+                    &next,
+                    session.settings_client,
+                    payload,
+                )),
+                Err(error) => fail(error.to_wire(&host.settings.path())),
+            }
+        }
+        "subscribeServerConfig" => subscribe_server_config(state, session, payload),
+        "subscribeServerLifecycle" => Reply::Stream(host.lifecycle.clone()),
+        "subscribeAuthAccess" => access::subscribe(state, &session.session_id).await,
+        "server.reportClientActivity" => {
+            let client_id = payload
+                .get("clientId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let ttl = payload
+                .get("ttlMs")
+                .and_then(Value::as_f64)
+                .unwrap_or(45_000.0)
+                .clamp(1_000.0, 120_000.0);
+            let mut leases = host.activity.lock().expect("activity");
+            let now = Instant::now();
+            leases.retain(|_, (expires, _)| *expires > now);
+            leases.insert(
+                (session.session_id.clone(), client_id),
+                (now + Duration::from_millis(ttl as u64), payload.clone()),
+            );
+            success(Value::Null)
+        }
+        "subscribeHtmlPreviewTheme" => {
+            let thread_id = payload
+                .get("threadId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let theme = payload.get("theme").cloned().unwrap_or(Value::Null);
+            let id = host
+                .next_theme
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            host.preview_themes
+                .lock()
+                .expect("preview themes")
+                .entry(thread_id.clone())
+                .or_default()
+                .push((id, theme));
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let state = state.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(vec![json!(true)]).await;
+                // The viewer's palette counts until the subscriber goes away.
+                tx.closed().await;
+                let mut themes = state.host.preview_themes.lock().expect("preview themes");
+                if let Some(list) = themes.get_mut(&thread_id) {
+                    list.retain(|(entry, _)| *entry != id);
+                    if list.is_empty() {
+                        themes.remove(&thread_id);
+                    }
+                }
+            });
+            Reply::Feed(rx)
+        }
+        "server.discoverSourceControl" => success(
+            source_control_discovery::discover(&state.config.cwd, &host.settings.get_hydrated())
+                .await,
+        ),
+        "server.checkSecretSource" => {
+            let source = payload.get("source").cloned().unwrap_or(Value::Null);
+            success(checks::check_secret_source(&host.settings.get(), &source).await)
+        }
+        "server.checkOtlpEndpoint" => {
+            success(checks::check_otlp_endpoint(&host.settings.get(), payload).await)
+        }
+        "server.getNpmRelease" => match checks::npm_release(payload).await {
+            Ok(release) => success(release),
+            Err(error) => fail(error),
+        },
+        "server.listTextGeneratorModels" => {
+            match checks::list_text_generator_models(&host.settings.get_hydrated(), payload).await {
+                Ok(result) => success(result),
+                Err(error) => fail(error),
+            }
+        }
+        "server.getProviderRuntimeModeLimits" => {
+            let Some(cwd) = payload.get("cwd").and_then(Value::as_str) else {
+                return Err(die("Missing key\n  at [\"cwd\"]"));
+            };
+            let instance_id = payload
+                .get("instanceId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            success(json!({"limits": checks::runtime_mode_limits(
+                &host.settings.get(),
+                instance_id,
+                std::path::Path::new(cwd),
+            )}))
+        }
+        "tools.agentMcpServers" => success(agent_mcp::list()),
+        "server.prepareTriage" => match triage::prepare(state, payload).await {
+            Ok(result) => success(result),
+            Err(error) => fail(error),
+        },
+        "cloud.getRelayClientStatus" => {
+            success(relay_client::resolve(&state.config.base_dir).await)
+        }
+        "tools.list" => match tools_list::list(state, payload).await {
+            Ok(list) => success(list),
+            Err(error) => fail(error),
+        },
+        "server.getHostResources" => success(
+            host_resources::read_snapshot(
+                &state.config.base_dir,
+                &state.config.base_dir.join("worktrees"),
+            )
+            .await,
+        ),
+        "server.getDatabaseStorage" => storage::subscribe_database_storage(state),
+        "server.reclaimDatabaseSpace" => fail(storage::reclaim_error(&state.config)),
+        "server.getStorageCleanupReport" => storage::subscribe_cleanup_reports(state),
+        "server.runStorageCleanup" => success(storage::run_cleanup(state)),
+        "server.upsertKeybinding" | "server.removeKeybinding" => {
+            let path = state.config.keybindings_path();
+            let result = if tag == "server.upsertKeybinding" {
+                keybindings::upsert(&path, payload)
+            } else {
+                keybindings::remove(&path, payload)
+            };
+            match result {
+                Ok(result) => {
+                    let loaded = keybindings::load(&path);
+                    let _ = host
+                        .keybinding_changes
+                        .send(json!({"keybindings": loaded.keybindings, "issues": loaded.issues}));
+                    success(keybindings::compact_result(result, payload))
+                }
+                Err(error) => fail(error),
+            }
+        }
+        // `ServerSelfUpdate`: this server runs neither under the desktop app nor the background
+        // service launcher, so it answers as a hand-started Node server does.
+        "server.updateServer" | "server.updateServerWithProgress" => fail(json!({
+            "_tag": "ServerSelfUpdateError",
+            "reason": "Remote updates require the T3 Code background service. Run `t3 service install` on the server machine.",
+        })),
+        "server.commitDesktopUpdate" => fail(json!({
+            "_tag": "ServerSelfUpdateError",
+            "reason": "This server cannot commit a desktop app update.",
+        })),
+        "secrets.answerRequest" => answer_request(state, payload, RequestKind::Secret).await,
+        "agentFeedback.answerRequest" => {
+            answer_request(state, payload, RequestKind::Feedback).await
+        }
+        _ => return Err(die(format!("Unknown request tag: {tag}"))),
+    })
+}
+
+/// `subscribeServerConfig`: the snapshot, then provider statuses after each probe round and the
+/// settings after each change (`settingsPatched` for sparse subscribers).
+fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Value) -> Reply {
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let client = session.settings_client;
+    let sparse = payload.get("sparseSettings") == Some(&json!(true))
+        && payload
+            .get("settingsDefaultsDigest")
+            .and_then(Value::as_str)
+            == Some(settings::defaults_digest());
+    let mut first = server_config::first_event(&state.config_inputs(client), payload);
+    let mut rounds = state.orchestrator.providers.status.subscribe();
+    let mut changes = state.host.settings.subscribe();
+    let config = state.config.clone();
+    let mut last_sent = crate::settings_redaction::redact(&state.host.settings.get(), client);
+    let overrides_only = payload.get("keybindingsOverridesOnly") == Some(&json!(true))
+        && payload
+            .get("keybindingsDefaultsDigest")
+            .and_then(Value::as_str)
+            == Some(keybindings::defaults_digest());
+    let mut keybinding_changes = state.host.keybinding_changes.subscribe();
+    let loaded = keybindings::load(&state.config.keybindings_path());
+    let compacted = overrides_only
+        .then(|| keybindings::extract_overrides(&loaded.keybindings))
+        .flatten();
+    // `compactSnapshot` only when something was compacted (`withCompactServerConfigStream`).
+    first["type"] = json!(if sparse || compacted.is_some() {
+        "compactSnapshot"
+    } else {
+        "snapshot"
+    });
+    // The snapshot carries the decoded settings, sparse only for a sparse subscriber.
+    if let Some(snapshot) = first["config"].as_object_mut() {
+        snapshot.remove("keybindingsOverridesOnly");
+        let is_compacted = compacted.is_some();
+        snapshot.insert(
+            "keybindings".into(),
+            compacted.unwrap_or_else(|| loaded.keybindings.clone()),
+        );
+        if is_compacted {
+            snapshot.insert("keybindingsOverridesOnly".into(), json!(true));
+        }
+        snapshot.insert("issues".into(), loaded.issues.clone());
+        snapshot.remove("settings");
+        snapshot.remove("sparseSettings");
+        if sparse {
+            snapshot.insert(
+                "sparseSettings".into(),
+                Value::Object(settings::encode_sparse(&last_sent)),
+            );
+        } else {
+            snapshot.insert("settings".into(), Value::Object(last_sent.clone()));
+        }
+    }
+    tokio::spawn(async move {
+        if tx.send(vec![first]).await.is_err() {
+            return;
+        }
+        loop {
+            let event = tokio::select! {
+                changed = rounds.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    let settings = server_config::read_settings(&config.settings_path());
+                    let providers = server_config::read_providers(&config.caches_dir(), &settings);
+                    json!({"version": 1, "type": "providerStatuses",
+                        "payload": {"providers": providers}})
+                }
+                next = changes.recv() => {
+                    let next = match next {
+                        Ok(next) => next,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => return,
+                    };
+                    let redacted = crate::settings_redaction::redact(&next, client);
+                    let event = if sparse {
+                        json!({"version": 1, "type": "settingsPatched",
+                            "payload": settings::diff_wire(&last_sent, &redacted)})
+                    } else {
+                        json!({"version": 1, "type": "settingsUpdated",
+                            "payload": {"settings": redacted}})
+                    };
+                    last_sent = redacted;
+                    event
+                }
+                change = keybinding_changes.recv() => {
+                    let Ok(change) = change else {
+                        continue;
+                    };
+                    let mut payload = change.clone();
+                    if overrides_only
+                        && let Some(extracted) = keybindings::extract_overrides(&change["keybindings"])
+                    {
+                        payload = json!({"keybindings": extracted, "issues": change["issues"],
+                            "overridesOnly": true});
+                    }
+                    json!({"version": 1, "type": "keybindingsUpdated", "payload": payload})
+                }
+                () = tx.closed() => return,
+            };
+            if tx.send(vec![event]).await.is_err() {
+                return;
+            }
+        }
+    });
+    Reply::Feed(rx)
+}
+
+#[derive(Clone, Copy)]
+enum RequestKind {
+    Secret,
+    Feedback,
+}
+
+/// The checks `SecretRequests.answer` / `FeedbackStore.answer` make before acting. Cards come only
+/// from agent tools this server does not run yet, so a pending one belongs to a run that is no
+/// longer live here.
+async fn answer_request(state: &SharedState, payload: &Value, kind: RequestKind) -> Reply {
+    let thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let item_id = payload
+        .get("turnItemId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let payload_item_id = item_id.clone();
+    let (item_type, status_key, error_tag) = match kind {
+        RequestKind::Secret => ("secret_request", "secretStatus", "SecretRequestError"),
+        RequestKind::Feedback => (
+            "feedback_request",
+            "feedbackStatus",
+            "AgentFeedbackRequestError",
+        ),
+    };
+    let lookup_thread = thread_id.clone();
+    let row = state
+        .read(move |connection| {
+            use rusqlite::OptionalExtension;
+            let thread: Option<String> = connection
+                .query_row(
+                    "SELECT thread_id FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
+                    [&lookup_thread],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if thread.is_none() {
+                return Ok(None);
+            }
+            connection
+                .query_row(
+                    "SELECT thread_id, run_id, node_id, type, payload_json
+                     FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ?1",
+                    [&item_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map(Some)
+        })
+        .await;
+    let reason = match row {
+        Err(_) => "load_failed",
+        Ok(None) => {
+            return fail(json!({
+                "_tag": error_tag,
+                "cause": {
+                    "cause": {
+                        "message": format!("No orchestration projection exists for thread {thread_id}."),
+                        "name": "ProjectionStoreThreadNotFoundError",
+                    },
+                    "message": format!("Failed to load orchestration projection for thread {thread_id}."),
+                    "name": "OrchestratorProjectionError",
+                },
+                "reason": "load_failed",
+            }));
+        }
+        Ok(Some(None)) => "not_found",
+        Ok(Some(Some((owner, run_id, node_id, actual_type, payload_json)))) => {
+            if actual_type != item_type
+                || run_id.is_none()
+                || node_id.is_none()
+                || (matches!(kind, RequestKind::Feedback)
+                    && (owner != thread_id
+                        || !payload_item_id.starts_with("turn-item:feedback-request:")))
+            {
+                "not_found"
+            } else {
+                let item: Value = serde_json::from_str(&payload_json).unwrap_or_default();
+                if item.get(status_key).and_then(Value::as_str) != Some("pending") {
+                    "already_answered"
+                } else if matches!(kind, RequestKind::Secret) {
+                    "agent_stopped"
+                } else {
+                    "record_failed"
+                }
+            }
+        }
+    };
+    fail(json!({"_tag": error_tag, "reason": reason}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_scopes_follow_the_patch() {
+        let scopes = |payload: Value| settings_update_scopes(&payload);
+        assert_eq!(
+            scopes(json!({"patch": {"defaultAutoPull": true}})),
+            [SETTINGS_WRITE]
+        );
+        assert_eq!(
+            scopes(json!({"patch": {"providerInstances": {}}})),
+            [PROVIDERS_MANAGE]
+        );
+        assert_eq!(
+            scopes(json!({"patch": {"enablePreviewTunnel": true}})),
+            [ACCESS_WRITE]
+        );
+        assert_eq!(
+            scopes(json!({"patch": {"defaultProjectScripts": []}})),
+            [SETTINGS_WRITE, OPERATE]
+        );
+        assert_eq!(
+            scopes(json!({"patch": {"textGenerators": {"g": {"apiKey":
+                {"provider": "p", "reference": "r"}}}}})),
+            [PROVIDERS_MANAGE]
+        );
+        assert_eq!(
+            scopes(json!({"patch": {}, "providerInstanceMutation": {}})),
+            [PROVIDERS_MANAGE]
+        );
+    }
+}

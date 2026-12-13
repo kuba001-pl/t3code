@@ -59,12 +59,9 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
     Some(match tag {
         "server.probe"
         | "server.getConfig"
-        | "server.getSettings"
         | "server.refreshProviders"
         | "orchestration.getArchivedShellSnapshot" => (READ, Kind::Unary),
-        "subscribeServerConfig"
-        | "orchestration.subscribeShell"
-        | "orchestration.subscribeThread" => (READ, Kind::Stream),
+        "orchestration.subscribeShell" | "orchestration.subscribeThread" => (READ, Kind::Stream),
         "orchestration.dispatchCommand" | "orchestration.launchThread" | "projects.mutate" => {
             ("orchestration:operate", Kind::Unary)
         }
@@ -92,6 +89,9 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
     if let Some(reply) = crate::workspace::dispatch(state, session, tag, &payload).await {
         return reply;
     }
+    if let Some(reply) = crate::host::dispatch(state, session, tag, &payload).await {
+        return reply;
+    }
     if let Some(reply) = crate::vcs::dispatch(state, session, tag, &payload).await {
         return reply;
     }
@@ -114,36 +114,9 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             &state.config_inputs(session.settings_client),
             false,
         )),
-        "server.getSettings" => success(server_config::client_settings(
-            &server_config::read_settings(&state.config.settings_path()),
-            session.settings_client,
-        )),
         "server.refreshProviders" => {
             let providers = state.orchestrator.providers.status.refresh().await;
             success(json!({"providers": providers}))
-        }
-        "subscribeServerConfig" => {
-            // The snapshot, then the provider list again whenever a probe round finishes.
-            let (tx, rx) = tokio::sync::mpsc::channel(8);
-            let first =
-                server_config::first_event(&state.config_inputs(session.settings_client), &payload);
-            let mut rounds = state.orchestrator.providers.status.subscribe();
-            let config = state.config.clone();
-            tokio::spawn(async move {
-                if tx.send(vec![first]).await.is_err() {
-                    return;
-                }
-                while rounds.changed().await.is_ok() {
-                    let settings = server_config::read_settings(&config.settings_path());
-                    let providers = server_config::read_providers(&config.caches_dir(), &settings);
-                    let event = json!({"version": 1, "type": "providerStatuses",
-                        "payload": {"providers": providers}});
-                    if tx.send(vec![event]).await.is_err() {
-                        return;
-                    }
-                }
-            });
-            Reply::Feed(rx)
         }
         "orchestration.subscribeShell" => {
             // Subscribed before the snapshot read, so no commit falls between them.

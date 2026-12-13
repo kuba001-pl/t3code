@@ -119,6 +119,10 @@ fn lock(tasks: &Tasks) -> std::sync::MutexGuard<'_, HashMap<RequestId, AbortHand
 }
 
 async fn connection(socket: WebSocket, state: SharedState, session: Arc<Session>) {
+    let _connected = state
+        .host
+        .connections
+        .connect(&session.session_id, &state.auth.access_changes);
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<String>(OUTBOX_FRAMES);
     let tx = Outbox {

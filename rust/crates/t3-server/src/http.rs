@@ -35,6 +35,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/ws", get(crate::ws::upgrade))
         .merge(crate::device::http::routes())
         .merge(crate::mcp::routes())
+        .merge(crate::host::assets::routes())
         .fallback(fallback)
         .layer(middleware::from_fn_with_state(state.clone(), cors))
         .with_state(state)

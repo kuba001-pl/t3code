@@ -29,7 +29,7 @@ impl SettingsClient {
     }
 }
 
-fn provider_secret_fields(driver: &str) -> &'static [&'static str] {
+pub(crate) fn provider_secret_fields(driver: &str) -> &'static [&'static str] {
     match driver {
         "antigravity" => &["apiKey"],
         "opencode" => &["serverPassword"],
@@ -37,7 +37,7 @@ fn provider_secret_fields(driver: &str) -> &'static [&'static str] {
     }
 }
 
-fn source_control_secret_fields(kind: &str) -> &'static [&'static str] {
+pub(crate) fn source_control_secret_fields(kind: &str) -> &'static [&'static str] {
     match kind {
         "github" | "tanstack-source" => &["tokens", "signIns"],
         "gitcafe" => &["token"],
@@ -46,11 +46,11 @@ fn source_control_secret_fields(kind: &str) -> &'static [&'static str] {
     }
 }
 
-const USAGE_LIMIT_SECRET_FIELDS: &[&str] = &["managementKey"];
-const TEXT_GENERATOR_SECRET_FIELDS: &[&str] = &["apiKey"];
-const VOICE_SECRET_FIELDS: &[&str] = &["openai", "xai", "openrouter", "elevenlabs"];
-const EAS_DEVICE_HOST_SECRET_FIELDS: &[&str] = &["accessToken"];
-const SIMLOCK_DEVICE_HOST_SECRET_FIELDS: &[&str] = &["agentToken"];
+pub(crate) const USAGE_LIMIT_SECRET_FIELDS: &[&str] = &["managementKey"];
+pub(crate) const TEXT_GENERATOR_SECRET_FIELDS: &[&str] = &["apiKey"];
+pub(crate) const VOICE_SECRET_FIELDS: &[&str] = &["openai", "xai", "openrouter", "elevenlabs"];
+pub(crate) const EAS_DEVICE_HOST_SECRET_FIELDS: &[&str] = &["accessToken"];
+pub(crate) const SIMLOCK_DEVICE_HOST_SECRET_FIELDS: &[&str] = &["agentToken"];
 const OBSERVABILITY_URLS: &[&str] = &["otlpTracesUrl", "otlpMetricsUrl", "otlpLogsUrl"];
 /// Secret provider kinds whose `config` this server knows the shape of.
 const KNOWN_SECRET_PROVIDER_KINDS: &[&str] = &["one_password"];
@@ -139,7 +139,7 @@ pub fn redact(settings: &Map<String, Value>, client: SettingsClient) -> Map<Stri
 }
 
 /// `{provider, reference}`: names where a secret lives; not itself a secret.
-fn is_secret_reference(value: &Value) -> bool {
+pub(crate) fn is_secret_reference(value: &Value) -> bool {
     value.as_object().is_some_and(|object| {
         object.len() == 2
             && object.get("provider").is_some_and(Value::is_string)
