@@ -39,6 +39,9 @@ pub struct ThreadView {
     model: Entity<ThreadModel>,
     composer: AnyView,
     pub sidebar_open: bool,
+    /// The terminal drawer's state, for the header toggle (set by the workspace).
+    pub terminal_open: bool,
+    pub terminal_available: bool,
     /// What this view reads from the session; other session changes don't redraw it.
     seen: SessionView,
 }
@@ -106,6 +109,8 @@ impl ThreadView {
             model,
             composer: AnyView::from(composer),
             sidebar_open: true,
+            terminal_open: false,
+            terminal_available: false,
             seen,
         }
     }
@@ -184,7 +189,47 @@ impl ThreadView {
                     .flex_none()
                     .gap_1()
                     .child(tool("square-menu"))
-                    .child(tool("panel-bottom"))
+                    .child({
+                        // `Toggle variant="ghost" size="sm"`: pressed while the drawer is open.
+                        let available = self.terminal_available;
+                        let label = if available {
+                            format!(
+                                "Toggle terminal drawer ({})",
+                                crate::terminal::drawer::shortcut_label("Mod+J")
+                            )
+                        } else {
+                            "Terminal drawer is unavailable".to_owned()
+                        };
+                        div()
+                            .id("toggle-terminal")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(28.))
+                            .rounded(px(6.))
+                            .when(self.terminal_open, |button| button.bg(hover))
+                            .child(icon(
+                                "panel-bottom",
+                                px(16.),
+                                if available {
+                                    theme.foreground
+                                } else {
+                                    theme.muted_foreground
+                                },
+                            ))
+                            .when(available, |button| {
+                                button
+                                    .cursor_pointer()
+                                    .hover(move |style| style.bg(hover))
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(
+                                            Box::new(crate::terminal::drawer::ToggleTerminal),
+                                            cx,
+                                        );
+                                    })
+                            })
+                            .tooltip(crate::ui::tip(label))
+                    })
                     .child(
                         tool("panel-right")
                             .id("toggle-right-panel")
@@ -239,10 +284,6 @@ impl ThreadView {
 
     fn draft(&self, project_title: Option<SharedString>, cx: &App) -> AnyElement {
         let theme = theme(cx);
-        let (mode_label, mode_icon) =
-            crate::ui::runtime_mode_label(self.session.read(cx).draft_runtime_mode);
-        let session = self.session.clone();
-        let hover = theme.accent;
         let headline = div()
             .flex()
             .justify_center()
@@ -268,27 +309,6 @@ impl ThreadView {
             .pb(px(68.))
             .child(content_lane(headline))
             .child(self.composer.clone())
-            .child(content_lane(
-                div().flex().justify_end().pt(px(8.)).pr(px(8.)).child(
-                    div()
-                        .id("draft-runtime-mode")
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .h(px(24.))
-                        .px_2()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .hover(move |style| style.bg(hover))
-                        .child(icon(mode_icon, px(14.), theme.muted_foreground))
-                        .child(mode_label)
-                        .on_click(move |_, _, cx| {
-                            session.update(cx, Session::cycle_draft_runtime_mode);
-                        }),
-                ),
-            ))
             .into_any_element()
     }
 

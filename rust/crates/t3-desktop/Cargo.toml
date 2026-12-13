@@ -9,6 +9,8 @@ publish.workspace = true
 [dependencies]
 futures-util.workspace = true
 gpui-kit.workspace = true
+# The terminal drawer's VT emulator (grid, scrollback, modes, selection).
+alacritty_terminal = "0.26"
 # Device frames arrive as JPEG; the same `image` GPUI's RenderImage is built from.
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 reqwest.workspace = true

@@ -49,6 +49,15 @@ pub fn start(
             }
             let workspace = workspace.clone();
             let result = cx.update_window(window, |_, window, cx| {
+                // `key ctrl-k`: a real keystroke through the keymap and focus, outside the
+                // workspace update so its action handlers can run.
+                if let Some(keys) = line.strip_prefix("key ") {
+                    return Ok(gpui_kit::Keystroke::parse(keys.to_owned().leak())
+                        .map(|keystroke| {
+                            window.dispatch_keystroke(keystroke, cx);
+                        })
+                        .map_err(|_| "key <keystroke>".to_owned()));
+                }
                 workspace.update(cx, |workspace, cx| run(&line, workspace, window, cx))
             });
             let shown = loggable(&line);
@@ -134,6 +143,14 @@ fn run(
             });
         }
         "type" => composer.update(cx, |composer, cx| composer.set_text(rest, window, cx)),
+        // `insert <text>`: typed at the caret like keystrokes; `menu-key <key>` presses a key the
+        // open `@` menu handles (up, down, enter, tab, escape).
+        "insert" => composer.update(cx, |composer, cx| composer.insert_text(rest, window, cx)),
+        "menu-key" => {
+            composer.update(cx, |composer, cx| {
+                composer.menu_key(rest, true, false, window, cx)
+            });
+        }
         "focus" => composer.update(cx, |composer, cx| composer.focus(window, cx)),
         "send" => composer.update(cx, |composer, cx| composer.submit(window, cx)),
         "interrupt" => composer.update(cx, super::composer::Composer::interrupt),
@@ -220,6 +237,64 @@ fn run(
                     session.thread.read(cx).rows().len()
                 );
             }
+        }
+        // The terminal drawer, through the same handlers as its buttons and keys.
+        "terminal" => workspace.toggle_terminal(window, cx),
+        "terminal-new" => workspace
+            .terminal
+            .update(cx, |drawer, cx| drawer.new_terminal(window, cx)),
+        "terminal-split" => {
+            let split = if rest == "vertical" {
+                crate::terminal::drawer::Split::Vertical
+            } else {
+                crate::terminal::drawer::Split::Horizontal
+            };
+            workspace
+                .terminal
+                .update(cx, |drawer, cx| drawer.split(split, window, cx));
+        }
+        "terminal-close" => workspace
+            .terminal
+            .update(cx, |drawer, cx| drawer.request_close(None, cx)),
+        // `frames`: logs terminal frame intervals and paint times since the last call.
+        "frames" => eprintln!("[frames] {}", crate::terminal::frames::summary()),
+        // The draft's branch toolbar: `branch-menu`, `branch-mode local|worktree`,
+        // `branch-picker`, `branch-search <text>`, `branch-pick <index>`.
+        "branch-menu" => workspace
+            .branch_toolbar
+            .update(cx, |toolbar, cx| toolbar.toggle_menu(window, cx)),
+        "branch-mode" => workspace.branch_toolbar.update(cx, |toolbar, cx| {
+            toolbar.set_new_worktree(rest == "worktree", cx);
+        }),
+        "branch-picker" => workspace
+            .branch_toolbar
+            .update(cx, |toolbar, cx| toolbar.toggle_picker(window, cx)),
+        "branch-search" => workspace
+            .branch_toolbar
+            .update(cx, |toolbar, cx| toolbar.set_query(rest, window, cx)),
+        "branch-pick" => {
+            let index = rest.parse().map_err(|_| "branch-pick <index>")?;
+            workspace
+                .branch_toolbar
+                .update(cx, |toolbar, cx| toolbar.pick(index, cx));
+        }
+        "palette" => workspace.toggle_palette(window, cx),
+        "palette-search" => {
+            let palette = workspace.palette.clone().ok_or("palette closed")?;
+            palette.update(cx, |palette, cx| palette.set_query(rest, window, cx));
+        }
+        "palette-key" => {
+            let palette = workspace.palette.clone().ok_or("palette closed")?;
+            palette.update(cx, |palette, cx| palette.key(rest, window, cx));
+        }
+        // `confirm` / `cancel`: answers the open confirmation dialog.
+        "confirm" | "cancel" => workspace.answer_confirm(command == "confirm", window, cx),
+        // `terminal-type <text>`: `\n` becomes Enter.
+        "terminal-type" => {
+            let data = rest.replace("\\n", "\r");
+            workspace
+                .terminal
+                .update(cx, |drawer, cx| drawer.write_active(data, cx));
         }
         // The right panel and its Device surface, through the same handlers as the UI.
         "right-panel" => {
