@@ -392,8 +392,13 @@ pub fn decide_launch(
     let visited_at = crate::time::now_iso();
     thread["lastVisitedAt"] = json!(visited_at);
     events.push(
-        Event::new(thread_id, "thread.metadata-updated", &visited_at, thread.clone())
-            .instance(Some(&instance_id)),
+        Event::new(
+            thread_id,
+            "thread.metadata-updated",
+            &visited_at,
+            thread.clone(),
+        )
+        .instance(Some(&instance_id)),
     );
     // `generateTitle`: the first message seeds the title and asks the model for a better one.
     let mut effects = Vec::new();
@@ -684,7 +689,11 @@ pub fn decide_message_dispatch(
     };
     let RunIds { run, node } = start.ids();
     let (mut events, mut effects) = dispatch_preamble(connection, &thread, command, &now)?;
-    events.extend(super::switch::selection_event(&thread, &model_selection, &now));
+    events.extend(super::switch::selection_event(
+        &thread,
+        &model_selection,
+        &now,
+    ));
     events.push(
         Event::new(
             thread_id,

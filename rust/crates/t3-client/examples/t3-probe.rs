@@ -352,7 +352,12 @@ async fn main() -> Result<(), Error> {
             project_id: project_id.clone(),
             // A generated title starts from the message, as the composer seeds it.
             title: if args.generate_title {
-                text.lines().next().unwrap_or_default().chars().take(50).collect()
+                text.lines()
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(50)
+                    .collect()
             } else {
                 format!("Replay: {model_slug}")
             },

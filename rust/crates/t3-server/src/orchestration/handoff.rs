@@ -132,14 +132,14 @@ pub fn limit_command_output(item: &Value) -> Value {
         return item.clone();
     }
     let mut tail = &units[units.len() - COMMAND_OUTPUT_CHARS..];
-    if tail.first().is_some_and(|unit| (0xDC00..=0xDFFF).contains(unit)) {
+    if tail
+        .first()
+        .is_some_and(|unit| (0xDC00..=0xDFFF).contains(unit))
+    {
         tail = &tail[1..];
     }
     let mut limited = item.clone();
-    limited["output"] = json!(format!(
-        "[truncated]\n{}",
-        String::from_utf16_lossy(tail)
-    ));
+    limited["output"] = json!(format!("[truncated]\n{}", String::from_utf16_lossy(tail)));
     limited
 }
 
@@ -302,10 +302,7 @@ fn omitted_list(ids: &[String], total: i64, wide: bool) -> String {
     } else {
         String::new()
     };
-    format!(
-        " Omitted item IDs, newest last: {}.{older}",
-        ids.join(", ")
-    )
+    format!(" Omitted item IDs, newest last: {}.{older}", ids.join(", "))
 }
 
 fn item_id(message: &Value) -> String {
@@ -375,7 +372,9 @@ pub fn select_history(
         &mut remaining,
     );
     try_add(
-        messages.iter().rposition(|m| kind(m) == "assistant_message"),
+        messages
+            .iter()
+            .rposition(|m| kind(m) == "assistant_message"),
         &mut remaining,
     );
     try_add(
@@ -448,7 +447,11 @@ pub struct ProviderHandoff<'a> {
 }
 
 /// `prepareProviderHandoff`: history-type `items` (in timeline order) become a ready handoff.
-pub fn prepare_provider_handoff(input: &ProviderHandoff<'_>, items: &[Value], runs: &[Value]) -> Value {
+pub fn prepare_provider_handoff(
+    input: &ProviderHandoff<'_>,
+    items: &[Value],
+    runs: &[Value],
+) -> Value {
     let history_budget = byte_cap(token_cap());
     let coverage = coverage(
         input.source_thread_id.unwrap_or(input.thread_id),
@@ -520,7 +523,13 @@ pub fn canonical(handoff: Value) -> Value {
     if handoff.get("delivery").is_some_and(Value::is_object) {
         handoff["delivery"] = super::commands::reorder(
             handoff["delivery"].take(),
-            &["nativeThreadId", "status", "runId", "itemIds", "omittedItemIds"],
+            &[
+                "nativeThreadId",
+                "status",
+                "runId",
+                "itemIds",
+                "omittedItemIds",
+            ],
         );
     }
     handoff
@@ -545,11 +554,7 @@ pub fn budget(
         .min(field("autoCompactThreshold").unwrap_or(i64::MAX));
     let native = field("usedTokens").unwrap_or(native_context_estimate);
     let current = json_string_bytes(user_text) + attachment_allowance(attachments);
-    let quarter = if usage.is_none() {
-        (window + 3) / 4
-    } else {
-        0
-    };
+    let quarter = if usage.is_none() { (window + 3) / 4 } else { 0 };
     let work_reserve = 16_000.max(quarter).min((window + 1) / 2);
     0.max(byte_cap(token_cap).min(window - native - current - work_reserve))
 }
@@ -617,11 +622,7 @@ pub fn is_slash_command(role: &str, text: &str) -> bool {
         .chars()
         .take_while(|c| !js_space(*c) && *c != '/')
         .count();
-    word > 0
-        && rest
-            .chars()
-            .nth(word)
-            .is_none_or(js_space)
+    word > 0 && rest.chars().nth(word).is_none_or(js_space)
 }
 
 /// `ContextHandoffBudgetError`.
@@ -814,7 +815,11 @@ impl Delivery {
                         .map(item_id)
                         .collect();
                     let mut omitted_ids = ids(&handoff["history"]["omittedItemIds"]);
-                    omitted_ids.extend(own.iter().filter(|id| omitted.contains(id.as_str())).cloned());
+                    omitted_ids.extend(
+                        own.iter()
+                            .filter(|id| omitted.contains(id.as_str()))
+                            .cloned(),
+                    );
                     let item_ids: Vec<String> = self
                         .selected
                         .messages
@@ -915,12 +920,19 @@ mod tests {
         );
         assert_eq!(marked[0]["delivery"], fixture["inlineDelivery"]);
         // The context Node sent ahead of the prompt is the same rendering of the same selection.
-        assert!(delivery.context().starts_with("Context handoff (full_thread_summary):\n"));
+        assert!(
+            delivery
+                .context()
+                .starts_with("Context handoff (full_thread_summary):\n")
+        );
     }
 
     #[test]
     fn slash_commands_are_quoted_and_detected() {
-        assert_eq!(quote_slash_commands("run /deploy now"), "run /\u{2060}deploy now");
+        assert_eq!(
+            quote_slash_commands("run /deploy now"),
+            "run /\u{2060}deploy now"
+        );
         assert_eq!(quote_slash_commands("see /usr/bin"), "see /usr/bin");
         assert_eq!(quote_slash_commands("a/b /x"), "a/b /\u{2060}x");
         assert!(is_slash_command("user", "  /compact"));

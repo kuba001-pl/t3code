@@ -96,7 +96,11 @@ fn limit_section(value: &str, max_chars: usize) -> String {
 /// `policyInstruction`.
 fn policy_instruction(instruction: Option<&str>, heading: &str) -> Vec<String> {
     match instruction.map(js_trim).filter(|text| !text.is_empty()) {
-        Some(text) => vec![String::new(), heading.to_owned(), limit_section(text, 20_000)],
+        Some(text) => vec![
+            String::new(),
+            heading.to_owned(),
+            limit_section(text, 20_000),
+        ],
         None => Vec::new(),
     }
 }
@@ -137,7 +141,11 @@ fn initial_prompt(project_title: Option<&str>, has_instructions: bool) -> String
     .concat()
 }
 
-fn regenerate_prompt(previous: &str, project_title: Option<&str>, has_instructions: bool) -> String {
+fn regenerate_prompt(
+    previous: &str,
+    project_title: Option<&str>,
+    has_instructions: bool,
+) -> String {
     [
         REGENERATE_0,
         &quoted(previous),
@@ -292,8 +300,15 @@ pub fn format_context(messages: &[Value]) -> (String, Vec<Value>) {
         .filter_map(|(index, message)| {
             let role = str_field(message, "role").unwrap_or_default();
             let raw = str_field(message, "text").unwrap_or_default();
-            let text = if is_attachment_only_bootstrap(raw) { "" } else { raw };
-            let attachments = message["attachments"].as_array().cloned().unwrap_or_default();
+            let text = if is_attachment_only_bootstrap(raw) {
+                ""
+            } else {
+                raw
+            };
+            let attachments = message["attachments"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
             if matches!(role, "system" | "reasoning")
                 || automated_notice(role, text, message)
                 || (js_trim(text).is_empty() && attachments.is_empty())
@@ -339,7 +354,8 @@ pub fn format_context(messages: &[Value]) -> (String, Vec<Value>) {
         if limit <= TRUNCATED.len() as i64 {
             return;
         }
-        let contents = limit_title_message(&contents_for(section), usize::try_from(limit).unwrap_or(0));
+        let contents =
+            limit_title_message(&contents_for(section), usize::try_from(limit).unwrap_or(0));
         if contents.is_empty() {
             return;
         }
@@ -353,7 +369,9 @@ pub fn format_context(messages: &[Value]) -> (String, Vec<Value>) {
     }
     let later_users: Vec<&Section<'_>> = sections
         .iter()
-        .filter(|section| section.role == "user" && Some(section.index) != first_user.map(|f| f.index))
+        .filter(|section| {
+            section.role == "user" && Some(section.index) != first_user.map(|f| f.index)
+        })
         .collect();
     let share = (MIN_LATER_USER_MESSAGE as i64)
         .max((remaining - 2_000).div_euclid(later_users.len().max(1) as i64));
@@ -398,7 +416,11 @@ pub fn format_context(messages: &[Value]) -> (String, Vec<Value>) {
     let first_attachment = first_user.and_then(|first| first.attachments.first().cloned());
     let recent: Vec<Value> = attachments
         .into_iter()
-        .filter(|attachment| first_attachment.as_ref().is_none_or(|first| first["id"] != attachment["id"]))
+        .filter(|attachment| {
+            first_attachment
+                .as_ref()
+                .is_none_or(|first| first["id"] != attachment["id"])
+        })
         .collect();
     let keep = if first_attachment.is_some() { 3 } else { 4 };
     let mut shown: Vec<Value> = first_attachment.into_iter().collect();
@@ -418,15 +440,20 @@ pub fn format_context(messages: &[Value]) -> (String, Vec<Value>) {
 
 /// `sanitizeThreadTitle`: one line, unquoted, collapsed spaces, at most 120 UTF-16 units.
 pub fn sanitize_title(raw: &str) -> String {
-    let decoded = serde_json::from_str::<Value>(raw)
-        .ok()
-        .and_then(|value| value.get("title").and_then(Value::as_str).map(str::to_owned));
+    let decoded = serde_json::from_str::<Value>(raw).ok().and_then(|value| {
+        value
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
     let title = decoded.unwrap_or_else(|| raw.to_owned());
     let first = js_trim(&title).split('\n').next().unwrap_or_default();
     let first = js_trim(first.strip_suffix('\r').unwrap_or(first));
     let unquoted = match (first.chars().next(), first.chars().last()) {
         (Some(open @ ('\'' | '"' | '`')), Some(close))
-            if open == close && first.chars().count() >= 2 && !first[1..first.len() - 1].contains(open) =>
+            if open == close
+                && first.chars().count() >= 2
+                && !first[1..first.len() - 1].contains(open) =>
         {
             &first[1..first.len() - 1]
         }
@@ -598,7 +625,12 @@ mod tests {
                 attachments: &attachments,
                 instructions: str_field(input, "instructions"),
             });
-            assert_eq!(prompt, case["prompt"].as_str().expect("prompt"), "{}", case["name"]);
+            assert_eq!(
+                prompt,
+                case["prompt"].as_str().expect("prompt"),
+                "{}",
+                case["name"]
+            );
         }
     }
 
@@ -619,4 +651,3 @@ mod tests {
         }
     }
 }
-

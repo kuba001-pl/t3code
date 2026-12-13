@@ -18,14 +18,7 @@ const CLI_TIMEOUT: Duration = Duration::from_secs(180);
 const MCP_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 const GENERATE_TIMEOUT: Duration = Duration::from_secs(120);
 /// `TEXT_GENERATION_FALLBACK_DRIVERS`, in fallback order.
-const FALLBACK_DRIVERS: &[&str] = &[
-    "codex",
-    "claudeAgent",
-    "cursor",
-    "muse",
-    "pi",
-    "opencode",
-];
+const FALLBACK_DRIVERS: &[&str] = &["codex", "claudeAgent", "cursor", "muse", "pi", "opencode"];
 /// Drivers whose text generation this server runs.
 const RUNNABLE_DRIVERS: &[&str] = &["codex", "claudeAgent"];
 const CODEX_NO_PLUGIN_ARGS: &[&str] = &[
@@ -89,7 +82,10 @@ fn model_supports_text(provider: &Value, model: &str) -> bool {
 
 impl Providers {
     /// `TextGeneration.generateThreadTitle`; `Err` is the `TextGenerationError` detail.
-    pub async fn generate_thread_title(&self, request: TitleRequest) -> Result<(String, bool), String> {
+    pub async fn generate_thread_title(
+        &self,
+        request: TitleRequest,
+    ) -> Result<(String, bool), String> {
         let config = &self.engine.config;
         // The selection is checked against the provider snapshots, which the first probe round
         // writes shortly after startup.
@@ -179,7 +175,9 @@ impl Providers {
                 selection = fallback;
             }
         }
-        let chosen = str_field(&selection, "instanceId").unwrap_or_default().to_owned();
+        let chosen = str_field(&selection, "instanceId")
+            .unwrap_or_default()
+            .to_owned();
         if selected_disabled && chosen == instance {
             return Err("No text generation provider is available. Enable a provider that can generate text in Settings → Providers.".into());
         }
@@ -274,7 +272,7 @@ fn semver_at_least(version: &str, minimum: (u64, u64, u64)) -> bool {
     let mut parts = version
         .trim_start_matches('v')
         .split(['.', '-', '+'])
-        .map(|part| part.parse::<u64>());
+        .map(str::parse::<u64>);
     match (parts.next(), parts.next(), parts.next()) {
         (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch))) => (major, minor, patch) >= minimum,
         _ => false,
@@ -305,8 +303,12 @@ async fn run_codex(
         env.push(("CODEX_HOME".into(), super::codex::expand_home(home)));
     }
     let cwd = PathBuf::from(&request.cwd);
-    let list_failed = || "Codex could not list its MCP servers to turn them off for this request.".to_owned();
-    let mut list_args: Vec<String> = CODEX_NO_PLUGIN_ARGS.iter().map(|a| (*a).to_owned()).collect();
+    let list_failed =
+        || "Codex could not list its MCP servers to turn them off for this request.".to_owned();
+    let mut list_args: Vec<String> = CODEX_NO_PLUGIN_ARGS
+        .iter()
+        .map(|a| (*a).to_owned())
+        .collect();
     list_args.extend(["mcp", "list", "--json"].map(str::to_owned));
     let listed = run_cli(&binary, &list_args, &cwd, &env, "", MCP_LIST_TIMEOUT)
         .await
@@ -326,14 +328,27 @@ async fn run_codex(
         .and_then(|snapshot| snapshot["models"].as_array())
         .map(|models| models.iter().collect())
         .unwrap_or_default();
-    let listed_models: Vec<&&Value> = models.iter().filter(|m| m["isCustom"] != json!(true)).collect();
+    let listed_models: Vec<&&Value> = models
+        .iter()
+        .filter(|m| m["isCustom"] != json!(true))
+        .collect();
     let matched = models
         .iter()
         .any(|m| str_field(m, "slug") == Some(requested))
         .then_some(requested);
     let model = matched
-        .or_else(|| listed_models.iter().find(|m| m["isDefault"] == json!(true)).and_then(|m| str_field(m, "slug")))
-        .or_else(|| listed_models.iter().find(|m| m["isLegacy"] != json!(true)).and_then(|m| str_field(m, "slug")))
+        .or_else(|| {
+            listed_models
+                .iter()
+                .find(|m| m["isDefault"] == json!(true))
+                .and_then(|m| str_field(m, "slug"))
+        })
+        .or_else(|| {
+            listed_models
+                .iter()
+                .find(|m| m["isLegacy"] != json!(true))
+                .and_then(|m| str_field(m, "slug"))
+        })
         .or_else(|| listed_models.first().and_then(|m| str_field(m, "slug")))
         .unwrap_or(requested)
         .to_owned();
@@ -361,7 +376,12 @@ async fn run_codex(
     if !servers.is_empty() {
         let table = servers
             .iter()
-            .map(|name| format!("{}={{enabled=false}}", serde_json::to_string(name).unwrap_or_default()))
+            .map(|name| {
+                format!(
+                    "{}={{enabled=false}}",
+                    serde_json::to_string(name).unwrap_or_default()
+                )
+            })
             .collect::<Vec<_>>()
             .join(",");
         args.extend(["--config".to_owned(), format!("mcp_servers={{{table}}}")]);
@@ -369,24 +389,22 @@ async fn run_codex(
     args.extend(CODEX_NO_PLUGIN_ARGS.iter().map(|a| (*a).to_owned()));
     for name in &servers {
         if !name.contains('.') && !name.contains('=') {
-            args.extend(["--config".to_owned(), format!("mcp_servers.{name}.enabled=false")]);
+            args.extend([
+                "--config".to_owned(),
+                format!("mcp_servers.{name}.enabled=false"),
+            ]);
         }
     }
     args.push("--ephemeral".into());
     if version.is_some_and(|version| semver_at_least(version, (0, 150, 0))) {
         args.extend(["--thread-source".to_owned(), "thread_title".to_owned()]);
     }
-    args.extend(
-        [
-            "--skip-git-repo-check",
-            "-s",
-            "read-only",
-            "--model",
-        ]
-        .map(str::to_owned),
-    );
+    args.extend(["--skip-git-repo-check", "-s", "read-only", "--model"].map(str::to_owned));
     args.push(model);
-    args.extend(["--config".to_owned(), format!("model_reasoning_effort=\"{effort}\"")]);
+    args.extend([
+        "--config".to_owned(),
+        format!("model_reasoning_effort=\"{effort}\""),
+    ]);
     args.extend(
         [
             "--config",
@@ -413,7 +431,11 @@ async fn run_codex(
         .map_err(|error| spawn_error("codex", &error, "Failed to spawn Codex CLI process"))?
         .ok_or_else(|| "Codex CLI request timed out.".to_owned())?;
     if code != 0 {
-        let detail = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
         return Err(if detail.is_empty() {
             format!("Codex CLI command failed with code {code}.")
         } else {
@@ -440,7 +462,10 @@ fn claude_error_result(stdout: &str) -> Option<String> {
         .iter()
         .filter(|message| message["is_error"] == json!(true))
         .map(|message| {
-            let text = match (message.get("result").and_then(Value::as_str), message["errors"].as_array()) {
+            let text = match (
+                message.get("result").and_then(Value::as_str),
+                message["errors"].as_array(),
+            ) {
                 (Some(result), _) => result.to_owned(),
                 (None, Some(errors)) => errors
                     .iter()
@@ -452,8 +477,7 @@ fn claude_error_result(stdout: &str) -> Option<String> {
             };
             text.trim().to_owned()
         })
-        .filter(|text| !text.is_empty())
-        .last()
+        .rfind(|text| !text.is_empty())
 }
 
 /// `ClaudeTextGeneration.runClaudeJson`: `claude -p` with the output schema, no tools, no hooks,
@@ -464,7 +488,8 @@ async fn run_claude(
     selection: &Value,
     request: &TitleRequest,
 ) -> Result<(String, bool), String> {
-    std::fs::create_dir_all(directory).map_err(|_| "Failed to create title directory".to_owned())?;
+    std::fs::create_dir_all(directory)
+        .map_err(|_| "Failed to create title directory".to_owned())?;
     let base = super::claude::launch_base(config);
     let model = str_field(selection, "model").unwrap_or_default().to_owned();
     let effort = option(selection, "effort")
@@ -481,9 +506,16 @@ async fn run_claude(
     }
     let managed = Path::new("/etc/claude-code/managed-mcp.json").exists();
     let args = |persistence: bool| {
-        let mut args: Vec<String> = ["-p", "--output-format", "json", "--json-schema", OUTPUT_SCHEMA, "--model"]
-            .map(str::to_owned)
-            .to_vec();
+        let mut args: Vec<String> = [
+            "-p",
+            "--output-format",
+            "json",
+            "--json-schema",
+            OUTPUT_SCHEMA,
+            "--model",
+        ]
+        .map(str::to_owned)
+        .to_vec();
         args.push(model.clone());
         if let Some(effort) = &effort {
             args.extend(["--effort".to_owned(), effort.clone()]);
@@ -511,7 +543,8 @@ async fn run_claude(
         let directory = directory.to_path_buf();
         async move { run_cli(&binary, &args, &directory, &env, &prompt, CLI_TIMEOUT).await }
     };
-    let spawn_failed = |error: std::io::Error| spawn_error("claude", &error, "Failed to spawn Claude CLI process");
+    let spawn_failed =
+        |error: std::io::Error| spawn_error("claude", &error, "Failed to spawn Claude CLI process");
     let mut result = run(args(true)).await.map_err(spawn_failed)?;
     if let Some((_, stderr, code)) = &result
         && *code != 0
@@ -519,7 +552,8 @@ async fn run_claude(
     {
         result = run(args(false)).await.map_err(spawn_failed)?;
     }
-    let (stdout, stderr, code) = result.ok_or_else(|| "Claude CLI request timed out.".to_owned())?;
+    let (stdout, stderr, code) =
+        result.ok_or_else(|| "Claude CLI request timed out.".to_owned())?;
     if code != 0 {
         let detail = claude_error_result(stdout.trim()).unwrap_or_else(|| {
             if stderr.trim().is_empty() {
@@ -538,7 +572,11 @@ async fn run_claude(
         .map_err(|_| "Claude CLI returned unexpected output format.".to_owned())?;
     let envelope = match &output {
         Value::Object(object) if object.contains_key("structured_output") => Some(output.clone()),
-        Value::Array(messages) => messages.iter().rev().find(|m| m["type"] == "result").cloned(),
+        Value::Array(messages) => messages
+            .iter()
+            .rev()
+            .find(|m| m["type"] == "result")
+            .cloned(),
         _ => return Err("Claude CLI returned unexpected output format.".into()),
     };
     envelope
@@ -554,10 +592,12 @@ fn generator_label(config: &Value) -> String {
     }
     url::Url::parse(str_field(config, "baseUrl").unwrap_or_default())
         .ok()
-        .and_then(|url| url.host_str().map(|host| match url.port() {
-            Some(port) => format!("{host}:{port}"),
-            None => host.to_owned(),
-        }))
+        .and_then(|url| {
+            url.host_str().map(|host| match url.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_owned(),
+            })
+        })
         .unwrap_or_else(|| "The model API".to_owned())
 }
 
@@ -587,21 +627,37 @@ fn describe_status(label: &str, status: u16, message: Option<&str>) -> String {
 }
 
 /// A model API from settings `textGenerators` (`TextGenerators.runner`).
-async fn generate_with_api(config: &Value, request: &TitleRequest) -> Result<(String, bool), String> {
+async fn generate_with_api(
+    config: &Value,
+    request: &TitleRequest,
+) -> Result<(String, bool), String> {
     let label = generator_label(config);
     if config["enabled"] == json!(false) {
-        return Err(format!("{label} is off. Turn it on in Settings → Providers."));
+        return Err(format!(
+            "{label} is off. Turn it on in Settings → Providers."
+        ));
     }
     let api_key = match &config["apiKey"] {
         Value::String(key) => key.clone(),
         Value::Null => String::new(),
-        _ => return Err(format!("{label}'s API key is kept in a secret provider this server cannot read yet.")),
+        _ => {
+            return Err(format!(
+                "{label}'s API key is kept in a secret provider this server cannot read yet."
+            ));
+        }
     };
     let model = str_field(&request.selection, "model").unwrap_or_default();
     let anthropic = str_field(config, "kind") == Some("anthropic");
     let unreachable = || format!("Couldn't reach {label}. Check the base URL and your connection.");
-    let url = endpoint(config, if anthropic { "/messages" } else { "/chat/completions" })
-        .ok_or_else(unreachable)?;
+    let url = endpoint(
+        config,
+        if anthropic {
+            "/messages"
+        } else {
+            "/chat/completions"
+        },
+    )
+    .ok_or_else(unreachable)?;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -615,7 +671,11 @@ async fn generate_with_api(config: &Value, request: &TitleRequest) -> Result<(St
             .json(&json!({"model": model, "max_tokens": 8192, "messages": messages}))
     } else {
         let builder = builder.json(&json!({"model": model, "messages": messages}));
-        if api_key.is_empty() { builder } else { builder.bearer_auth(&api_key) }
+        if api_key.is_empty() {
+            builder
+        } else {
+            builder.bearer_auth(&api_key)
+        }
     };
     let send = async {
         let response = builder.send().await.map_err(|_| unreachable())?;
@@ -627,7 +687,9 @@ async fn generate_with_api(config: &Value, request: &TitleRequest) -> Result<(St
         .await
         .map_err(|_| format!("{label} took too long to respond."))??;
     if !(200..300).contains(&status) {
-        let message = body.as_ref().and_then(|body| body["error"]["message"].as_str());
+        let message = body
+            .as_ref()
+            .and_then(|body| body["error"]["message"].as_str());
         return Err(describe_status(&label, status, message));
     }
     let unreadable = || format!("{label} returned a reply T3 Code couldn't read.");

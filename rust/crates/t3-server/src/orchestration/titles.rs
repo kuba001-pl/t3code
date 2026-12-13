@@ -254,7 +254,9 @@ pub fn gather(
     if str_field(&thread["titleRegeneration"], "requestId") != Some(request_id) {
         return Ok(Gathered::Stale);
     }
-    let project_id = str_field(&thread, "projectId").unwrap_or_default().to_owned();
+    let project_id = str_field(&thread, "projectId")
+        .unwrap_or_default()
+        .to_owned();
     let project: Option<(String, String)> = connection
         .query_row(
             "SELECT title, workspace_root FROM projection_projects
@@ -279,10 +281,17 @@ pub fn gather(
             || (String::new(), Vec::new()),
             |message| {
                 let text = str_field(&message, "text").unwrap_or_default();
-                let text = if is_attachment_only_bootstrap(text) { "" } else { text };
+                let text = if is_attachment_only_bootstrap(text) {
+                    ""
+                } else {
+                    text
+                };
                 (
                     text.to_owned(),
-                    message["attachments"].as_array().cloned().unwrap_or_default(),
+                    message["attachments"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default(),
                 )
             },
         )
@@ -292,7 +301,9 @@ pub fn gather(
     // A deleted source should not cost the fork its title.
     let fork_source = fork_source(connection, &thread)?;
     if message.is_empty() && attachments.is_empty() && fork_source.is_none() {
-        return Ok(Gathered::Failed("This thread has no messages to title yet."));
+        return Ok(Gathered::Failed(
+            "This thread has no messages to title yet.",
+        ));
     }
     // Storage cleanup removes worktrees but keeps the path; CLIs cannot spawn in a missing cwd.
     let cwd = str_field(&thread, "worktreePath")
@@ -311,7 +322,10 @@ pub fn gather(
 }
 
 /// `resolveProjectSettings(...).settings` for titles: the model and the user's instructions.
-pub fn title_settings(settings: &serde_json::Map<String, Value>, project_id: &str) -> (Value, String) {
+pub fn title_settings(
+    settings: &serde_json::Map<String, Value>,
+    project_id: &str,
+) -> (Value, String) {
     let project = settings
         .get("projectSettingsOverrides")
         .and_then(|overrides| overrides.get(project_id));
@@ -346,7 +360,11 @@ pub fn failure_message(detail: &str) -> String {
         return line.to_owned();
     }
     let keep = 299;
-    let end = if (0xD800..=0xDBFF).contains(&units[keep - 1]) { keep - 1 } else { keep };
+    let end = if (0xD800..=0xDBFF).contains(&units[keep - 1]) {
+        keep - 1
+    } else {
+        keep
+    };
     format!("{}…", String::from_utf16_lossy(&units[..end]))
 }
 

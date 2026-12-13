@@ -27,7 +27,12 @@ impl Handoffs {
     /// native thread the adapter just created, only the fields the adapter's record has.
     /// `adapter_record`: the driver hands back its own record for a new native thread (Codex,
     /// Claude) rather than the stored row.
-    pub fn shape_running_thread(&self, start: &RunStartContext, thread: &mut Value, adapter_record: bool) {
+    pub fn shape_running_thread(
+        &self,
+        start: &RunStartContext,
+        thread: &mut Value,
+        adapter_record: bool,
+    ) {
         thread["contextUsage"] = self.context_usage.clone();
         if adapter_record
             && start.provider_thread["nativeThreadRef"].is_null()
@@ -39,7 +44,12 @@ impl Handoffs {
     }
 
     /// Inserts the recovery item after the running provider thread, as Node's running write does.
-    pub fn place_recovery_item(&self, start: &RunStartContext, run_id: &str, events: &mut Vec<Event>) {
+    pub fn place_recovery_item(
+        &self,
+        start: &RunStartContext,
+        run_id: &str,
+        events: &mut Vec<Event>,
+    ) {
         let Some(item) = &self.recovery_item else {
             return;
         };
@@ -121,12 +131,18 @@ impl Providers {
                 )?
                 .unwrap_or(Value::Null);
                 let run_id = str_field(&run, "id").unwrap_or_default().to_owned();
-                let mut handoffs = turn::pending_for_run(&records, &run, &records.provider_thread_ids);
+                let mut handoffs =
+                    turn::pending_for_run(&records, &run, &records.provider_thread_ids);
                 let mut events = Vec::new();
                 let mut item = None;
                 if !truncates && turn::needs_recovery(&records, &provider_thread, &run, &thread) {
-                    let recovery =
-                        turn::prepare_recovery(connection, &records, &run, &provider_thread, &now_iso())?;
+                    let recovery = turn::prepare_recovery(
+                        connection,
+                        &records,
+                        &run,
+                        &provider_thread,
+                        &now_iso(),
+                    )?;
                     handoffs = turn::with_recovery(handoffs, recovery.handoff, &run_id);
                     events = recovery.events;
                     item = Some(recovery.turn_item);
@@ -144,7 +160,8 @@ impl Providers {
                     &text,
                     &[],
                 )?;
-                let delivered = turn::delivered_item_ids(&records, provider_thread_id, Some(&native));
+                let delivered =
+                    turn::delivered_item_ids(&records, provider_thread_id, Some(&native));
                 let planned = handoff::plan_delivery(
                     &handoffs,
                     Some(&native),

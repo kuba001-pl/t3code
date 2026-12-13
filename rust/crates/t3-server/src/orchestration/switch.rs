@@ -24,7 +24,8 @@ fn sql(error: rusqlite::Error) -> Refusal {
 fn same_selection(left: &Value, right: &Value) -> bool {
     left["instanceId"] == right["instanceId"]
         && left["model"] == right["model"]
-        && left.get("options").filter(|o| !o.is_null()) == right.get("options").filter(|o| !o.is_null())
+        && left.get("options").filter(|o| !o.is_null())
+            == right.get("options").filter(|o| !o.is_null())
 }
 
 /// The thread event a message's own model pick records before its run.
@@ -183,10 +184,12 @@ pub fn decide_switch_dispatch(
     };
     let provider_thread_id = str_field(&ensured, "id").unwrap_or_default().to_owned();
     let latest_source = records.runs.iter().rev().find(|run| is_handoff_source(run));
-    let target_last = target
-        .as_ref()
-        .and_then(|target| last_delivered_run(&records, str_field(target, "id").unwrap_or_default()));
-    let target_last_ordinal = target_last.and_then(|run| run["ordinal"].as_i64()).unwrap_or(0);
+    let target_last = target.as_ref().and_then(|target| {
+        last_delivered_run(&records, str_field(target, "id").unwrap_or_default())
+    });
+    let target_last_ordinal = target_last
+        .and_then(|run| run["ordinal"].as_i64())
+        .unwrap_or(0);
     let covered: Vec<&Value> = match latest_source {
         None => Vec::new(),
         Some(latest) => {
@@ -216,7 +219,8 @@ pub fn decide_switch_dispatch(
                 .iter()
                 .filter_map(|run| str_field(run, "id").map(str::to_owned))
                 .collect();
-            let items = handoff_turn::switch_history(connection, thread_id, &run_ids).map_err(sql)?;
+            let items =
+                handoff_turn::switch_history(connection, thread_id, &run_ids).map_err(sql)?;
             let mut from_threads: Vec<String> = Vec::new();
             for run in &covered {
                 if let Some(id) = str_field(run, "providerThreadId")
@@ -259,7 +263,10 @@ pub fn decide_switch_dispatch(
     }
     provider_thread["lastRunOrdinal"] = json!(ordinal);
     if let Some((prepared, _, _)) = &handoff {
-        let mut handoff_ids = provider_thread["handoffIds"].as_array().cloned().unwrap_or_default();
+        let mut handoff_ids = provider_thread["handoffIds"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         handoff_ids.push(prepared["id"].clone());
         provider_thread["handoffIds"] = json!(handoff_ids);
     }
@@ -284,7 +291,10 @@ pub fn decide_switch_dispatch(
     let RunIds { run, node } = start.ids();
     let cwd = match str_field(thread, "worktreePath") {
         Some(path) => path.to_owned(),
-        None => project_root(connection, str_field(thread, "projectId").unwrap_or_default())?,
+        None => project_root(
+            connection,
+            str_field(thread, "projectId").unwrap_or_default(),
+        )?,
     };
     let (mut events, mut effects) = dispatch_preamble(connection, thread, command, &now)?;
     events.extend(selection_event(thread, selection, &now));
@@ -456,7 +466,12 @@ pub fn decide_switch_dispatch(
 }
 
 /// `contextSourcePointForRun`.
-fn source_point(records: &Records, provider_threads: &[Value], thread_id: &str, run: &Value) -> Value {
+fn source_point(
+    records: &Records,
+    provider_threads: &[Value],
+    thread_id: &str,
+    run: &Value,
+) -> Value {
     let mut point = json!({"threadId": thread_id, "runId": run["id"]});
     if !run["checkpointId"].is_null() {
         point["checkpointId"] = run["checkpointId"].clone();

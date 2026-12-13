@@ -577,7 +577,11 @@ async fn execute_title(
                 instructions: Some(&instructions),
             });
             // An initial title retries twice, 2 s then 4 s apart, unless the provider refused.
-            let attempts = if str_field(&kind, "type") == Some("initial") { 3 } else { 1 };
+            let attempts = if str_field(&kind, "type") == Some("initial") {
+                3
+            } else {
+                1
+            };
             let mut outcome = Err(String::new());
             for attempt in 0..attempts {
                 if attempt > 0 {

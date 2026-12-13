@@ -79,7 +79,9 @@ impl Records {
     }
 
     fn run(&self, id: &str) -> Option<&Value> {
-        self.runs.iter().find(|run| str_field(run, "id") == Some(id))
+        self.runs
+            .iter()
+            .find(|run| str_field(run, "id") == Some(id))
     }
 
     fn ordinal_of(&self, run_id: &str) -> i64 {
@@ -121,7 +123,12 @@ fn native_id(provider_thread: &Value) -> Option<&str> {
 /// `nativeSessionMissesKeptTurns` and `nativeSessionUnprompted` for a provider that cannot
 /// truncate: the rollback opened a fresh native session that holds none of the kept turns, and
 /// nothing reached it yet, so this turn carries the recovery summary.
-pub fn needs_recovery(records: &Records, provider_thread: &Value, run: &Value, thread: &Value) -> bool {
+pub fn needs_recovery(
+    records: &Records,
+    provider_thread: &Value,
+    run: &Value,
+    thread: &Value,
+) -> bool {
     let Some(native) = native_id(provider_thread) else {
         return false;
     };
@@ -210,7 +217,9 @@ pub fn pending_for_run(records: &Records, run: &Value, provider_threads: &[Strin
                 .collect();
             let retired = delivered
                 && !from.is_empty()
-                && from.iter().all(|id| provider_threads.iter().any(|known| known == id));
+                && from
+                    .iter()
+                    .all(|id| provider_threads.iter().any(|known| known == id));
             matches!(
                 str_field(source, "status"),
                 Some("failed" | "interrupted" | "cancelled")
@@ -319,7 +328,9 @@ pub fn prepare_recovery(
     let from = boundary.max(1);
     let included = |source: &Value| {
         let ordinal = source["ordinal"].as_i64().unwrap_or(0);
-        ordinal >= boundary && ordinal < run_ordinal && str_field(source, "status") != Some("rolled_back")
+        ordinal >= boundary
+            && ordinal < run_ordinal
+            && str_field(source, "status") != Some("rolled_back")
     };
     let to = records
         .runs
@@ -385,7 +396,12 @@ pub fn prepare_recovery(
     });
     let tag = |event: Event| event.run(Some(run_id)).instance(Some(to_instance));
     let events = vec![
-        tag(Event::new(thread_id, "context-handoff.updated", now, handoff.clone())),
+        tag(Event::new(
+            thread_id,
+            "context-handoff.updated",
+            now,
+            handoff.clone(),
+        )),
         tag(Event::new(
             thread_id,
             "context-transfer.updated",
@@ -432,7 +448,11 @@ pub fn with_recovery(handoffs: Vec<Value>, recovery: Value, run_id: &str) -> Vec
 
 /// What delivery to `native` already settled for this provider thread
 /// (`handoffContextForThread`): the item ids it carried.
-pub fn delivered_item_ids(records: &Records, provider_thread_id: &str, native: Option<&str>) -> HashSet<String> {
+pub fn delivered_item_ids(
+    records: &Records,
+    provider_thread_id: &str,
+    native: Option<&str>,
+) -> HashSet<String> {
     records
         .handoffs
         .iter()
@@ -453,7 +473,10 @@ pub fn delivered_item_ids(records: &Records, provider_thread_id: &str, native: O
 }
 
 /// `latestNativeContextUsage`: the newest token report of an accepted turn on this native thread.
-fn latest_native_usage<'a>(records: &'a Records, provider_thread: &Value) -> Option<(Value, &'a Value)> {
+fn latest_native_usage<'a>(
+    records: &'a Records,
+    provider_thread: &Value,
+) -> Option<(Value, &'a Value)> {
     let native = native_id(provider_thread)?;
     let provider_thread_id = str_field(provider_thread, "id")?;
     let mut latest: Option<(Value, &Value, &str)> = None;
@@ -508,18 +531,21 @@ pub fn handoff_usage(
     let provider_thread_id = str_field(provider_thread, "id").unwrap_or_default();
     let run_ordinal = run["ordinal"].as_i64().unwrap_or(0);
     let measured = latest_native_usage(records, provider_thread);
-    let previous_selection = measured.as_ref().map(|(_, selection)| *selection).or_else(|| {
-        records
-            .runs
-            .iter()
-            .rev()
-            .find(|source| {
-                source["ordinal"].as_i64().unwrap_or(0) < run_ordinal
-                    && !source["startedAt"].is_null()
-                    && str_field(source, "providerThreadId") == Some(provider_thread_id)
-            })
-            .map(|source| &source["modelSelection"])
-    });
+    let previous_selection = measured
+        .as_ref()
+        .map(|(_, selection)| *selection)
+        .or_else(|| {
+            records
+                .runs
+                .iter()
+                .rev()
+                .find(|source| {
+                    source["ordinal"].as_i64().unwrap_or(0) < run_ordinal
+                        && !source["startedAt"].is_null()
+                        && str_field(source, "providerThreadId") == Some(provider_thread_id)
+                })
+                .map(|source| &source["modelSelection"])
+        });
     let target = &run["modelSelection"];
     let same_selection = previous_selection.is_none_or(|selection| {
         selection["instanceId"] == target["instanceId"]
@@ -592,31 +618,37 @@ pub fn delivery_budget(
             .collect();
         let delivered = delivered_item_ids(records, provider_thread_id, loaded_native);
         let run_id = str_field(run, "id").unwrap_or_default();
-        history(connection, str_field(run, "threadId").unwrap_or_default(), None)?
-            .iter()
-            .filter(|item| {
-                let item_run = str_field(item, "runId");
-                item_run != Some(run_id)
-                    && ((str_field(item, "providerThreadId") == Some(provider_thread_id)
-                        && item_run.is_some_and(|id| native_runs.contains(id)))
-                        || delivered.contains(str_field(item, "id").unwrap_or_default()))
-            })
-            .map(|item| {
-                let natively = str_field(item, "providerThreadId") == Some(provider_thread_id)
-                    && str_field(item, "runId").is_some_and(|id| native_runs.contains(id));
-                let text = handoff::historical_message(item).map_or(0, |message| {
-                    handoff::estimate_text_tokens(str_field(&message, "text").unwrap_or_default())
-                });
-                let attachments = if natively && str_field(item, "type") == Some("user_message") {
-                    handoff::attachment_allowance(
-                        item["attachments"].as_array().map_or(&[][..], Vec::as_slice),
-                    )
-                } else {
-                    0
-                };
-                text + attachments
-            })
-            .sum()
+        history(
+            connection,
+            str_field(run, "threadId").unwrap_or_default(),
+            None,
+        )?
+        .iter()
+        .filter(|item| {
+            let item_run = str_field(item, "runId");
+            item_run != Some(run_id)
+                && ((str_field(item, "providerThreadId") == Some(provider_thread_id)
+                    && item_run.is_some_and(|id| native_runs.contains(id)))
+                    || delivered.contains(str_field(item, "id").unwrap_or_default()))
+        })
+        .map(|item| {
+            let natively = str_field(item, "providerThreadId") == Some(provider_thread_id)
+                && str_field(item, "runId").is_some_and(|id| native_runs.contains(id));
+            let text = handoff::historical_message(item).map_or(0, |message| {
+                handoff::estimate_text_tokens(str_field(&message, "text").unwrap_or_default())
+            });
+            let attachments = if natively && str_field(item, "type") == Some("user_message") {
+                handoff::attachment_allowance(
+                    item["attachments"]
+                        .as_array()
+                        .map_or(&[][..], Vec::as_slice),
+                )
+            } else {
+                0
+            };
+            text + attachments
+        })
+        .sum()
     };
     // `modelContextWindow`: the reported window when the usage carries over or the selection held.
     let window = if usage.is_some() || same_selection {
