@@ -593,6 +593,84 @@ pub async fn list_directory(
     }))
 }
 
+/// `findNestedWorktreeFiles`: the index skips gitignored folders where worktrees often live
+/// (`.worktrees/x`), so a path relative to such a worktree is found when it names a file exactly.
+pub async fn with_nested_worktree_files(
+    cwd: &str,
+    query: &str,
+    result: Value,
+    limit: usize,
+) -> Value {
+    let relative = query.trim().replace('\\', "/");
+    let mut relative = relative.as_str();
+    while let Some(rest) = relative.strip_prefix("./") {
+        relative = rest;
+    }
+    let indexed = result["entries"].as_array().cloned().unwrap_or_default();
+    if !relative.contains('/')
+        || relative.ends_with('/')
+        || paths::is_absolute(relative)
+        || paths::is_windows_absolute_path(relative)
+        || relative.split('/').any(|s| s == "..")
+        || indexed.iter().any(|e| {
+            e["kind"] == "file"
+                && e["path"]
+                    .as_str()
+                    .is_some_and(|p| p == relative || p.ends_with(&format!("/{relative}")))
+        })
+    {
+        return result;
+    }
+    let list = |extra: &'static [&'static str]| async move {
+        let mut args = vec!["worktree", "list", "--porcelain"];
+        args.extend(extra);
+        process::run(
+            Run::git("WorkspaceEntries.listWorktrees", cwd, &args)
+                .allow_non_zero()
+                .timeout(5_000),
+        )
+        .await
+        .ok()
+        .filter(|r| r.exit_code == 0)
+        .map(|r| r.stdout)
+    };
+    let listed = match list(&["-z"]).await {
+        Some(listed) => listed,
+        None => match list(&[]).await {
+            Some(lines) => lines.replace('\n', "\0"),
+            None => return result,
+        },
+    };
+    let real_cwd = realpath(cwd).unwrap_or_else(|_| cwd.to_owned());
+    let mut found = Vec::new();
+    for record in listed.split("\0\0") {
+        let fields: Vec<&str> = record.split('\0').collect();
+        let Some(root) = fields.iter().find_map(|f| f.strip_prefix("worktree ")) else {
+            continue;
+        };
+        if fields.iter().any(|f| f.starts_with("prunable")) {
+            continue;
+        }
+        let rel = paths::relative(&real_cwd, root);
+        if rel.is_empty() || rel == ".." || rel.starts_with("../") || paths::is_absolute(&rel) {
+            continue;
+        }
+        let candidate = format!("{rel}/{relative}");
+        if std::fs::metadata(paths::join(&[&real_cwd, &candidate])).is_ok_and(|m| m.is_file()) {
+            found.push(json!({"path": candidate, "kind": "file"}));
+        }
+    }
+    if found.is_empty() {
+        return result;
+    }
+    let total = found.len() + indexed.len();
+    let entries: Vec<Value> = found.into_iter().chain(indexed).take(limit).collect();
+    json!({
+        "entries": entries,
+        "truncated": result["truncated"].as_bool() == Some(true) || total > limit,
+    })
+}
+
 /// `projects.listIgnoredFiles`.
 pub async fn list_ignored_files(normalized_cwd: &str, query: Option<&str>) -> Value {
     let empty = json!({"files": [], "truncated": false});

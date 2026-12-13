@@ -9,6 +9,7 @@ pub mod entries;
 pub mod files;
 pub mod known;
 pub mod paths;
+pub mod search;
 pub mod wire;
 
 use serde_json::{Map, Value, json};
@@ -27,7 +28,9 @@ fn scope(tag: &str) -> Option<&'static str> {
         | "filesystem.getMetadata"
         | "projects.listEntries"
         | "projects.listIgnoredFiles"
-        | "projects.readFile" => FILESYSTEM_READ,
+        | "projects.readFile"
+        | "projects.searchEntries"
+        | "projects.searchContents" => FILESYSTEM_READ,
         "projects.writeFile" => FILESYSTEM_WRITE,
         _ => return None,
     })
@@ -53,6 +56,23 @@ fn entries_error(
     tag: &str,
     base: Vec<(&'static str, Value)>,
     error: &entries::ListError,
+    message: String,
+) -> Value {
+    let (context, defect) = error.context();
+    let mut fields = Map::new();
+    fields.insert("_tag".into(), json!(tag));
+    for (key, value) in base.into_iter().chain(context) {
+        fields.insert(key.into(), value);
+    }
+    fields.insert("message".into(), json!(message));
+    fields.insert("cause".into(), defect);
+    Value::Object(fields)
+}
+
+fn search_error(
+    tag: &str,
+    base: Vec<(&'static str, Value)>,
+    error: &search::SearchError,
     message: String,
 ) -> Value {
     let (context, defect) = error.context();
@@ -106,7 +126,14 @@ async fn handle(state: &SharedState, tag: &str, payload: &Value) -> Result<Reply
             let relative = str_field(payload, "relativePath")?;
             let contents = str_field(payload, "contents")?;
             match files::write_file(state, cwd, relative, contents).await {
-                Ok((result, _replaced)) => success(result),
+                Ok((result, replaced)) => {
+                    // A new path changes the index; an overwrite only changes contents.
+                    if !replaced && let Ok(normalized) = paths::normalize_workspace_root(cwd, false)
+                    {
+                        search::refresh(&normalized);
+                    }
+                    success(result)
+                }
                 Err(error) => fail(error.to_wire("ProjectWriteFileError", cwd, relative, "write")),
             }
         }
@@ -132,9 +159,15 @@ async fn handle(state: &SharedState, tag: &str, payload: &Value) -> Result<Reply
                 }
             };
             let Some(directory) = directory else {
-                return Err(wire::die(
-                    "projects.listEntries without directoryPath is served by the search index",
-                ));
+                return Ok(match search::list(&normalized).await {
+                    Ok(result) => success(result),
+                    Err(error) => fail(search_error(
+                        "ProjectListEntriesError",
+                        base(vec![]),
+                        &error,
+                        message,
+                    )),
+                });
             };
             match entries::list_directory(&normalized, directory).await {
                 Ok(result) => success(result),
@@ -157,6 +190,78 @@ async fn handle(state: &SharedState, tag: &str, payload: &Value) -> Result<Reply
                     base,
                     &entries::ListError::Root(root),
                     format!("Failed to list workspace entries in '{cwd}'."),
+                )),
+            }
+        }
+        "projects.searchEntries" => {
+            let cwd = non_blank(payload, "cwd")?.trim();
+            let query = str_field(payload, "query")?;
+            let limit = payload["limit"].as_u64().unwrap_or(1) as usize;
+            let kind = opt_str(payload, "kind");
+            let image_only = opt_bool(payload, "imageOnly") == Some(true);
+            let base = vec![
+                ("cwd", json!(cwd)),
+                ("queryLength", json!(query.encode_utf16().count())),
+                ("limit", json!(limit)),
+            ];
+            let message = format!("Failed to search workspace entries in '{cwd}'.");
+            let normalized = match paths::normalize_workspace_root(cwd, false) {
+                Ok(normalized) => normalized,
+                Err(root) => {
+                    return Err(fail(entries_error(
+                        "ProjectSearchEntriesError",
+                        base,
+                        &entries::ListError::Root(root),
+                        message,
+                    )));
+                }
+            };
+            let normalized_query = search::normalize_query(query);
+            match search::search(&normalized, &normalized_query, limit, kind, image_only).await {
+                Ok(mut result) => {
+                    if kind != Some("directory") && !image_only {
+                        result =
+                            entries::with_nested_worktree_files(&normalized, query, result, limit)
+                                .await;
+                    }
+                    success(result)
+                }
+                Err(error) => fail(search_error(
+                    "ProjectSearchEntriesError",
+                    base,
+                    &error,
+                    message,
+                )),
+            }
+        }
+        "projects.searchContents" => {
+            let cwd = non_blank(payload, "cwd")?.trim();
+            let query = str_field(payload, "query")?;
+            let limit = payload["limit"].as_u64().unwrap_or(1);
+            let base = vec![
+                ("cwd", json!(cwd)),
+                ("queryLength", json!(query.encode_utf16().count())),
+                ("limit", json!(limit)),
+            ];
+            let message = format!("Failed to search workspace contents in '{cwd}'.");
+            let normalized = match paths::normalize_workspace_root(cwd, false) {
+                Ok(normalized) => normalized,
+                Err(root) => {
+                    return Err(fail(entries_error(
+                        "ProjectSearchContentsError",
+                        base,
+                        &entries::ListError::Root(root),
+                        message,
+                    )));
+                }
+            };
+            match search::search_contents(&normalized, payload).await {
+                Ok(result) => success(result),
+                Err(error) => fail(search_error(
+                    "ProjectSearchContentsError",
+                    base,
+                    &error,
+                    message,
                 )),
             }
         }

@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# Patched third-party crates, built as dependencies only.
+exclude = ["vendor/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -53,3 +55,8 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 opt-level = 2
 debug = false
+
+[patch.crates-io]
+# fff-search 0.11.0's watcher debouncer targets notify 9.0.0-rc.4, but gpui-component pins
+# notify 9.0.0, whose API changed (`watched_paths`, non-exhaustive `PathOp`). Two-line fix.
+fff-notify-debouncer-full = { path = "vendor/fff-notify-debouncer-full" }
