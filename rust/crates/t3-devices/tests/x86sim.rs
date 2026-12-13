@@ -23,6 +23,8 @@ impl Stub {
             std::fs::copy(entry.path(), dir.path().join(entry.file_name())).unwrap();
         }
         std::fs::write(dir.path().join("tiny.png"), PNG).unwrap();
+        // The iOS runtime is installed; watchOS, tvOS and visionOS are not.
+        std::fs::create_dir_all(dir.path().join("runtimes/ios-27.2-24B8117-arm64")).unwrap();
         let bin = dir.path().join("x86sim");
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         Self {
@@ -61,7 +63,10 @@ async fn readiness_reports_missing_xcode_parts() {
 #[tokio::test]
 async fn boot_creates_a_preset_then_waits_for_home() {
     let stub = Stub::new();
-    assert!(stub.backend.list().await.unwrap().is_empty());
+    // Nothing is made yet: every preset is listed, off, ready to be created by its first start.
+    let listed = stub.backend.list().await.unwrap();
+    assert_eq!(listed.len(), t3_devices::PRESETS.len());
+    assert!(listed.iter().all(|d| !d.booted));
     let device = stub.backend.boot("iphone-18-pro").await.unwrap();
     assert!(device.booted);
     assert_eq!(device.model.as_deref(), Some("iPhone 18 Pro"));

@@ -870,7 +870,11 @@ pub(crate) fn find_sdk() -> Option<PathBuf> {
 
 /// Where AVDs live: `ANDROID_AVD_HOME`, `ANDROID_EMULATOR_HOME/avd`, then `~/.android/avd`.
 fn avd_home() -> Option<PathBuf> {
-    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let var = |name: &str| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
     var("ANDROID_AVD_HOME")
         .or_else(|| var("ANDROID_EMULATOR_HOME").map(|home| home.join("avd")))
         .or_else(|| process::home().map(|home| home.join(".android/avd")))
@@ -883,7 +887,10 @@ fn avd_gpu_mode(id: &str) -> Option<String> {
         .ok()
         .and_then(|ini| ini_value(&ini, "path").map(PathBuf::from))
         .unwrap_or_else(|| home.join(format!("{id}.avd")));
-    ini_value(&std::fs::read_to_string(dir.join("config.ini")).ok()?, "hw.gpu.mode")
+    ini_value(
+        &std::fs::read_to_string(dir.join("config.ini")).ok()?,
+        "hw.gpu.mode",
+    )
 }
 
 fn ini_value(text: &str, key: &str) -> Option<String> {

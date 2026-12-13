@@ -54,6 +54,9 @@ pub struct Device {
     pub physical: bool,
     #[serde(default)]
     pub thread_id: Option<String>,
+    /// A booting device's long step (downloading its OS); this server only.
+    #[serde(default)]
+    pub progress: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1875,6 +1878,12 @@ impl Render for DevicePanel {
                 .as_ref()
                 .and_then(|s| s.hosts.iter().find(|h| h.id == pending.host_id))
                 .map_or("Device host".to_owned(), |h| h.label.clone());
+            let progress = self.state.as_ref().and_then(|s| {
+                s.booting_devices
+                    .iter()
+                    .find(|d| d.id == pending.id)
+                    .and_then(|d| d.progress.clone())
+            });
             loading_view(
                 &pending.name,
                 &if pending.version.is_empty() {
@@ -1883,11 +1892,11 @@ impl Render for DevicePanel {
                     format!("{host} · {}", pending.version)
                 },
                 false,
-                if pending.booted {
+                progress.as_deref().unwrap_or(if pending.booted {
                     "Opening device…"
                 } else {
                     "Starting device…"
-                },
+                }),
                 false,
                 &theme,
             )

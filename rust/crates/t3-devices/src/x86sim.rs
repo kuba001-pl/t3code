@@ -58,25 +58,182 @@ pub const PRESETS: &[Preset] = presets![
     "vision-pro-1080p", "Apple Vision Pro (at 1080p)", "visionos", VISIONOS;
 ];
 
+/// A preset's OS as the device list labels it, and its runtime's download size in GB
+/// (`x86sim runtime list all`).
+fn runtime_info(build: &str) -> (&'static str, f32) {
+    match build {
+        IOS | "24B91016s" => ("iOS 27.2", 8.3),
+        WATCHOS => ("watchOS 27.2", 3.9),
+        TVOS => ("tvOS 27.2", 3.8),
+        VISIONOS => ("visionOS 27.2", 7.7),
+        _ => ("", 0.0),
+    }
+}
+
+/// x86sim's installed runtimes: `<data>/x86sim/runtimes/<platform>-<version>-<build>-<arch>`.
+fn runtimes_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| process::home().map(|home| home.join(".local/share")))
+        .map(|data| data.join("x86sim/runtimes"))
+}
+
+/// Every device a user can open, the way Xcode lists simulators: the devices already made, then
+/// each preset not made yet, which its first start creates. A preset whose runtime is not
+/// installed says what starting it downloads.
+fn catalog(mut devices: Vec<Device>, installed: &[String]) -> Vec<Device> {
+    for preset in PRESETS {
+        if devices.iter().any(|d| d.id == preset.alias) {
+            continue;
+        }
+        let (os, gb) = runtime_info(preset.runtime);
+        let os_version = if installed.iter().any(|b| b == preset.runtime) {
+            os.to_owned()
+        } else {
+            format!("{os} ({gb} GB download)")
+        };
+        devices.push(Device {
+            id: preset.alias.to_owned(),
+            name: preset.alias.to_owned(),
+            platform: Platform::Ios,
+            model: Some(preset.model.to_owned()),
+            os_version: Some(os_version),
+            booted: false,
+        });
+    }
+    devices
+}
+
 /// Apple simulators on Linux through simbox's zero-VM `x86sim` engine. Devices
 /// are addressed by name.
 pub struct X86SimBackend {
     bin: Option<PathBuf>,
+    /// Where x86sim keeps installed runtimes.
+    runtimes: Option<PathBuf>,
 }
 
 impl X86SimBackend {
     pub fn discover() -> Self {
-        Self { bin: find_binary() }
+        Self {
+            bin: find_binary(),
+            runtimes: runtimes_dir(),
+        }
     }
 
+    /// A specific `x86sim`, whose runtimes sit beside it in `runtimes/`.
     pub fn with_binary(bin: impl Into<PathBuf>) -> Self {
+        let bin = bin.into();
         Self {
-            bin: Some(bin.into()),
+            runtimes: bin.parent().map(|dir| dir.join("runtimes")),
+            bin: Some(bin),
         }
+    }
+
+    fn installed_builds(&self) -> Vec<String> {
+        let Some(entries) = self
+            .runtimes
+            .as_ref()
+            .and_then(|dir| std::fs::read_dir(dir).ok())
+        else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                Some(name.split('-').nth(2)?.to_owned())
+            })
+            .collect()
     }
 
     pub fn binary(&self) -> Option<&Path> {
         self.bin.as_deref()
+    }
+
+    /// The devices `x86sim device create` has made.
+    async fn created(&self) -> Result<Vec<Device>> {
+        parse_devices(&self.run(&["device", "list", "--json"], SHORT).await?)
+    }
+
+    /// Downloads and installs a runtime (`x86sim runtime fetch`), reporting its newest output
+    /// line (the download's progress) as it goes.
+    async fn fetch_runtime(
+        &self,
+        build: &str,
+        progress: &(dyn Fn(String) + Send + Sync),
+    ) -> Result<()> {
+        use tokio::io::AsyncReadExt as _;
+        let bin = self
+            .bin
+            .as_ref()
+            .ok_or_else(|| Error::Unavailable("x86sim is not installed".into()))?;
+        let (os, gb) = runtime_info(build);
+        progress(format!("Downloading the {os} runtime ({gb} GB)…"));
+        let mut cmd = command(bin);
+        if bin
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("appimage"))
+        {
+            cmd.arg("x86sim");
+        }
+        let mut child = cmd
+            .args(["runtime", "fetch", build])
+            .env("LC_ALL", "C")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let mut out = child.stdout.take().expect("piped stdout");
+        let mut err = child.stderr.take().expect("piped stderr");
+        let mut tail = String::new();
+        let (mut a, mut b) = (vec![0u8; 4096], vec![0u8; 4096]);
+        let (mut out_open, mut err_open) = (true, true);
+        while out_open || err_open {
+            let read = tokio::select! {
+                n = out.read(&mut a), if out_open => n.map(|n| (n, &a, true)),
+                n = err.read(&mut b), if err_open => n.map(|n| (n, &b, false)),
+            };
+            let Ok((n, buf, is_out)) = read else { break };
+            if n == 0 {
+                if is_out {
+                    out_open = false;
+                } else {
+                    err_open = false;
+                }
+                continue;
+            }
+            tail.push_str(&String::from_utf8_lossy(&buf[..n]));
+            // Progress bars redraw with `\r`; the newest complete line is the current state.
+            if let Some(line) = tail
+                .split(['\r', '\n'])
+                .rev()
+                .skip(1)
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+            {
+                progress(format!("{os} runtime: {line}"));
+            }
+            if tail.len() > 8192 {
+                tail = tail.split_off(tail.len() - 1024);
+            }
+        }
+        let status = child.wait().await?;
+        if !status.success() {
+            return Err(Error::Command {
+                program: "x86sim runtime fetch".into(),
+                code: status.code(),
+                detail: tail
+                    .trim()
+                    .chars()
+                    .rev()
+                    .take(600)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect(),
+            });
+        }
+        Ok(())
     }
 
     async fn exec(&self, args: &[&str], timeout: Duration) -> Result<Output> {
@@ -162,12 +319,21 @@ impl DeviceBackend for X86SimBackend {
     }
 
     async fn list(&self) -> Result<Vec<Device>> {
-        parse_devices(&self.run(&["device", "list", "--json"], SHORT).await?)
+        let created = self.created().await?;
+        Ok(catalog(created, &self.installed_builds()))
     }
 
     async fn boot(&self, id: &str) -> Result<Device> {
+        self.boot_with_progress(id, &|_| {}).await
+    }
+
+    async fn boot_with_progress(
+        &self,
+        id: &str,
+        progress: &(dyn Fn(String) + Send + Sync),
+    ) -> Result<Device> {
         let name = phone(id)?;
-        let mut device = self.list().await?.into_iter().find(|d| d.id == name);
+        let mut device = self.created().await?.into_iter().find(|d| d.id == name);
         if device.is_none() {
             let preset = PRESETS.iter().find(|p| p.alias == name).ok_or_else(|| {
                 let aliases: Vec<_> = PRESETS.iter().map(|p| p.alias).collect();
@@ -176,6 +342,10 @@ impl DeviceBackend for X86SimBackend {
                     aliases.join(", ")
                 ))
             })?;
+            if !self.installed_builds().iter().any(|b| b == preset.runtime) {
+                self.fetch_runtime(preset.runtime, progress).await?;
+            }
+            progress(format!("Creating {name}…"));
             self.run(&["device", "create", "--model", preset.model, name], BOOT)
                 .await?;
         }
@@ -689,6 +859,32 @@ fn parse_frame(v: &Value) -> Option<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_every_preset_beside_the_made_devices() {
+        let made = Device {
+            id: "ipad-pro-11".into(),
+            name: "ipad-pro-11".into(),
+            platform: Platform::Ios,
+            model: Some("iPad Pro 11-inch (M5)".into()),
+            os_version: Some("iOS 27.2".into()),
+            booted: true,
+        };
+        let all = catalog(vec![made.clone()], &[IOS.to_owned()]);
+        assert_eq!(all.len(), PRESETS.len());
+        assert_eq!(all[0], made);
+        let find = |id: &str| all.iter().find(|d| d.id == id).unwrap();
+        assert_eq!(find("ipad-mini").os_version.as_deref(), Some("iOS 27.2"));
+        assert!(!find("ipad-mini").booted);
+        assert_eq!(
+            find("watch-ultra-4").os_version.as_deref(),
+            Some("watchOS 27.2 (3.9 GB download)")
+        );
+        assert_eq!(
+            find("vision-pro").model.as_deref(),
+            Some("Apple Vision Pro")
+        );
+    }
 
     #[test]
     fn flag_like_values_never_reach_x86sim() {

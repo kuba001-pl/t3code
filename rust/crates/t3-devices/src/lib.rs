@@ -412,6 +412,14 @@ pub trait DeviceBackend: Send + Sync + 'static {
     async fn frame_ring(&self, _id: &str) -> Option<PathBuf> {
         None
     }
+    /// [`DeviceBackend::boot`], reporting long steps (downloading a missing OS) as they go.
+    async fn boot_with_progress(
+        &self,
+        id: &str,
+        _progress: &(dyn Fn(String) + Send + Sync),
+    ) -> Result<Device> {
+        self.boot(id).await
+    }
     /// A finger going down, moving, or lifting at `(x, y)` display pixels, delivered as it
     /// happens. `Ok(false)` means the device only takes whole gestures (`Input::Tap`/`Swipe`).
     async fn touch(&self, _id: &str, _phase: TouchPhase, _x: f64, _y: f64) -> Result<bool> {
