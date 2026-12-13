@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use t3_client::{CallError, StreamEvent};
 
 use crate::bridge::{self, Pump};
+use crate::device_frame;
 use crate::device_stream::{self, DeviceStream, Phase, Status};
 use crate::session::{Selection, Session};
 use crate::theme::{RADIUS, RADIUS_XL, TOPBAR_HEIGHT, Theme};
@@ -131,6 +132,8 @@ pub struct DevicePanel {
     pointer_down: bool,
     focus: FocusHandle,
     view_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// The device shown in the 3D view; the others show flat (`DeviceStreamView`'s presentation).
+    phone_view: Option<String>,
     _pump: Option<Pump>,
     state_task: Option<Task<()>>,
     tasks: Vec<Task<()>>,
@@ -238,6 +241,7 @@ impl DevicePanel {
             pointer_down: false,
             focus: cx.focus_handle(),
             view_bounds: Rc::new(Cell::new(Bounds::default())),
+            phone_view: None,
             _pump: None,
             state_task: None,
             tasks: Vec::new(),
@@ -467,6 +471,14 @@ impl DevicePanel {
     }
 
     /// Opens (booting if needed) a device for this thread and shows it.
+    /// The rail's 3D view / Flat view for the shown device.
+    pub fn set_phone_view(&mut self, phone: bool, cx: &mut Context<Self>) {
+        self.phone_view = phone
+            .then(|| self.active_device(cx).map(|d| d.id))
+            .flatten();
+        cx.notify();
+    }
+
     pub fn open_device(&mut self, device_id: &str, cx: &mut Context<Self>) {
         let Some(thread) = self.thread_id(cx) else {
             self.error = Some("Devices are only available from a thread.".into());
@@ -1512,6 +1524,45 @@ impl DevicePanel {
                     .child(menu_trigger("rail-more", "ellipsis", RailMenu::More, true))
                     .children(more),
             );
+        // The 3D / Flat toggle and, in 3D, "Restore 3D view" (`resetView`: back to portrait).
+        let phone = self.phone_view.as_deref() == Some(device.id.as_str());
+        let pressed = theme.accent;
+        let device_id = device.id.clone();
+        pill =
+            pill.child(divider())
+                .child(
+                    rail_button("rail-3d", "box", streaming)
+                        .when(phone, |b| b.bg(pressed))
+                        .when(streaming, |b| {
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.phone_view = Some(device_id.clone());
+                                cx.notify();
+                            }))
+                        }),
+                )
+                .child(
+                    rail_button("rail-flat", "smartphone", streaming)
+                        .when(!phone, |b| b.bg(pressed))
+                        .when(streaming, |b| {
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.phone_view = None;
+                                cx.notify();
+                            }))
+                        }),
+                )
+                .when(phone, |pill| {
+                    let landscape = stream.and_then(|s| s.screen).is_some_and(|(w, h)| w > h);
+                    pill.child(rail_button("rail-restore-3d", "maximize", true).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            if landscape {
+                                this.act(
+                                    json!({"type": "setOrientation", "value": "portrait"}),
+                                    cx,
+                                );
+                            }
+                        }),
+                    ))
+                });
         div()
             .absolute()
             .top_0()
@@ -1557,27 +1608,55 @@ impl DevicePanel {
         let screen_size = stream.screen;
         let target = stream.target.clone();
         let published_ns = stream.published_ns;
-        // `fitDeviceFrame`: the screen fills the height beside the rail's 56px inset. Absolute, so
-        // the frame's own size never stretches the panel.
+        let phone = self.phone_view.as_deref() == Some(device.id.as_str());
+        let shape = screen_size.map(|(w, h)| {
+            device_frame::shape(
+                &device.platform,
+                &device.name,
+                w.min(h) as f32 / w.max(h).max(1) as f32,
+            )
+        });
+        // Flat (`fitDeviceFrame`): the screen fills the height beside the rail's 56px inset. 3D:
+        // the phone fills the whole area under the rail, as `DevicePhoneViewport` does. Absolute,
+        // so the frame's own size never stretches the panel.
         let screen = div()
             .absolute()
             .top_0()
             .bottom_0()
             .left_0()
-            .right(px(56.))
+            .right(px(if phone { 0. } else { 56. }))
             // Painted directly: one sprite upload per new frame, nothing else. Frames arrive at
             // the drawn size in device pixels and are placed on whole pixels, so they paint 1:1.
             .child(
                 canvas(
                     move |b, window, _| {
                         let scale = window.scale_factor();
-                        let drawn = screen_size.and_then(|s| screen_rect(b, s, scale));
+                        let frame = match (phone, screen_size, shape) {
+                            (true, Some((w, h)), Some(shape)) => {
+                                device_frame::layout(b, w as f32 / h.max(1) as f32, shape)
+                            }
+                            _ => None,
+                        };
+                        let drawn = match &frame {
+                            Some(frame) => {
+                                let s = frame.screen.size;
+                                let px_size = (
+                                    (f32::from(s.width) * scale).round().max(1.) as u32,
+                                    (f32::from(s.height) * scale).round().max(1.) as u32,
+                                );
+                                Some((frame.screen, px_size))
+                            }
+                            None => screen_size.and_then(|s| screen_rect(b, s, scale)),
+                        };
                         if let Some((_, (w, h))) = drawn {
                             target.set(w, h);
                         }
-                        drawn
+                        (drawn, frame)
                     },
-                    move |_, drawn, window, _| {
+                    move |_, (drawn, frame), window, _| {
+                        if let Some(frame) = &frame {
+                            device_frame::paint_body(window, frame);
+                        }
                         let (Some(image), Some((rect, _))) = (image, drawn) else {
                             return;
                         };
@@ -1590,10 +1669,11 @@ impl DevicePanel {
                             window.scale_factor(),
                         )
                         .unwrap_or(rect);
+                        let radius = frame.as_ref().map_or(px(0.), |f| f.screen_radius);
                         let _ = window.paint_image(
                             place,
                             place,
-                            gpui_kit::Corners::default(),
+                            gpui_kit::Corners::all(radius),
                             image.clone(),
                             0,
                             false,

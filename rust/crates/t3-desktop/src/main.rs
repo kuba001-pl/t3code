@@ -6,6 +6,7 @@ mod automation;
 mod bridge;
 mod composer;
 mod credentials;
+mod device_frame;
 mod device_panel;
 mod device_stream;
 mod device_video;
