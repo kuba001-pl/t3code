@@ -11,6 +11,7 @@ pub mod pr_list;
 pub mod pr_reads;
 pub mod pull_requests;
 pub mod remote;
+pub mod source_control;
 
 use serde_json::Value;
 
@@ -57,6 +58,9 @@ pub async fn dispatch(
         return Some(reply);
     }
     if let Some(reply) = pull_requests::dispatch(state, session, tag, payload).await {
+        return Some(reply);
+    }
+    if let Some(reply) = source_control::dispatch(state, session, tag, payload).await {
         return Some(reply);
     }
     issue_trackers::dispatch(state, session, tag, payload).await
