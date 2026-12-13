@@ -29,6 +29,7 @@ notify = "9"
 # Integrated terminals (PTY sessions).
 portable-pty = "0.9"
 regex = "1"
+reqwest.workspace = true
 rusqlite = { version = "0.37", features = ["bundled"] }
 rustix = { version = "1", features = ["process"] }
 serde.workspace = true

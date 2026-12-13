@@ -9,6 +9,8 @@
 pub mod attachments;
 pub mod commands;
 pub mod engine;
+pub mod handoff;
+pub mod handoff_turn;
 pub mod ids;
 pub mod live;
 pub mod mcp_tools;
@@ -19,7 +21,9 @@ pub mod runtime;
 pub mod shell;
 pub mod sink;
 pub mod steer;
+pub mod switch;
 pub mod thread;
+pub mod title_prompt;
 pub mod titles;
 pub mod wire;
 pub mod worker;

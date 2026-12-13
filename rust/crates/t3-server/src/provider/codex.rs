@@ -650,6 +650,10 @@ pub(crate) async fn start_turn(
     // Turn start republishes the session record.
     let payload = lock(&session.payload).clone();
     let mut events = session_events(&start.thread_id, "codex", &instance_id, &payload, false);
+    let handoffs = providers
+        .prepare_handoffs(&start, &native_thread_id, true, true)
+        .await?;
+    let fresh = start.provider_thread["nativeThreadRef"].is_null();
     let (started, begun) = begin_run(
         &start,
         run_id,
@@ -657,10 +661,16 @@ pub(crate) async fn start_turn(
         &session.provider_session_id,
         &native_thread_id,
         |thread| {
-            // Codex threads carry no adapter metadata (`withAdapterNativeMetadata`).
-            if thread.get("nativeMetadata").is_none() {
+            // Codex threads carry no adapter metadata (`withAdapterNativeMetadata`); a new one's
+            // record has no such field at all.
+            if fresh {
+                if let Some(fields) = thread.as_object_mut() {
+                    fields.remove("nativeMetadata");
+                }
+            } else if thread.get("nativeMetadata").is_none() {
                 thread["nativeMetadata"] = Value::Null;
             }
+            handoffs.shape_running_thread(&start, thread, true);
         },
     );
     events.extend(begun);
@@ -669,6 +679,30 @@ pub(crate) async fn start_turn(
         .write(events, Vec::new())
         .await
         .map_err(|error| failed(error.to_string()))?;
+    // History goes in natively (`thread/inject_items`); an app-server without it takes it inline.
+    let mut prompt = start.text.clone();
+    let mut inline = false;
+    if let Some(items) = handoffs.injected_items() {
+        write(handoffs.marked(&start, run_id, "pending")).await?;
+        match client
+            .request(
+                "thread/inject_items",
+                json!({"threadId": native_thread_id, "items": items}),
+            )
+            .await
+        {
+            Ok(_) => write(handoffs.marked(&start, run_id, "injected")).await?,
+            Err(super::acp::AcpError::Rpc { code: -32601, .. }) => {
+                prompt = handoffs.prompt(&start.text);
+                inline = true;
+            }
+            Err(error) => {
+                let events = finalize(providers.engine(), &started, "failed", Vec::new()).await;
+                let _ = providers.engine().write(events, Vec::new()).await;
+                return Err(error.into());
+            }
+        }
+    }
 
     let codex_config = config_read(&client, &start.cwd).await;
     let (approval, reviewer, sandbox) = turn_permissions(&start.runtime_mode);
@@ -682,7 +716,7 @@ pub(crate) async fn start_turn(
         params["effort"] = json!(effort);
         settings["reasoning_effort"] = json!(effort);
     }
-    params["input"] = json!([{"text": start.text, "type": "text"}]);
+    params["input"] = json!([{"text": prompt, "type": "text"}]);
     params["model"] = json!(model);
     params["sandboxPolicy"] = sandbox;
     params["summary"] = codex_config["model_reasoning_summary"]
@@ -705,6 +739,9 @@ pub(crate) async fn start_turn(
             return Err(error.into());
         }
     };
+    if inline {
+        write(handoffs.marked(&start, run_id, "inline")).await?;
+    }
     let native_turn_id = str_field(&response["turn"], "id")
         .ok_or_else(|| failed("Codex turn/start returned no turn id."))?
         .to_owned();

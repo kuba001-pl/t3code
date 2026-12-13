@@ -553,21 +553,78 @@ async fn execute_title(
     let kind = request["kind"].clone();
     let (owned_thread, owned_request, owned_kind) =
         (thread_id.to_owned(), request_id.to_owned(), kind.clone());
-    let prepared = orchestrator
+    let gathered = orchestrator
         .engine
         .read(move |connection| {
-            super::titles::prepare(connection, &owned_thread, &owned_request, &owned_kind)
+            super::titles::gather(connection, &owned_thread, &owned_request, &owned_kind)
         })
         .await
         .map_err(|error| error.to_string())?;
-    let failure = match prepared {
-        super::titles::Prepared::Stale => return Ok(()),
-        super::titles::Prepared::Failed(message) => message,
-        super::titles::Prepared::Generate => "Title generation failed.",
-    };
-    let command =
-        super::titles::complete_command(thread_id, request_id, &kind, None, Some(failure));
     let settings = crate::server_config::read_settings(&orchestrator.engine.config.settings_path());
+    let (title, failure) = match gathered {
+        super::titles::Gathered::Stale => return Ok(()),
+        super::titles::Gathered::Failed(message) => (None, Some(message.to_owned())),
+        super::titles::Gathered::Generate(inputs) => {
+            let (selection, instructions) =
+                super::titles::title_settings(&settings, &inputs.project_id);
+            let prompt = super::title_prompt::build_prompt(&super::title_prompt::TitlePrompt {
+                linked_context: None,
+                message: &inputs.message,
+                project_title: Some(&inputs.project_title),
+                previous_title: inputs.previous_title.as_deref(),
+                fork_source: inputs.fork_source.as_ref(),
+                attachments: &inputs.attachments,
+                instructions: Some(&instructions),
+            });
+            // An initial title retries twice, 2 s then 4 s apart, unless the provider refused.
+            let attempts = if str_field(&kind, "type") == Some("initial") {
+                3
+            } else {
+                1
+            };
+            let mut outcome = Err(String::new());
+            for attempt in 0..attempts {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_secs(2 << (attempt - 1))).await;
+                }
+                outcome = orchestrator
+                    .providers
+                    .generate_thread_title(crate::provider::text_generation::TitleRequest {
+                        cwd: inputs.cwd.clone(),
+                        prompt: prompt.clone(),
+                        selection: selection.clone(),
+                        project_id: inputs.project_id.clone(),
+                    })
+                    .await
+                    .and_then(|(raw, _)| super::title_prompt::generated_title(&raw));
+                match &outcome {
+                    Err(detail) if super::titles::retryable(detail) => {}
+                    _ => break,
+                }
+            }
+            match outcome {
+                Ok(title) => {
+                    let unchanged = title.trim() == "New thread"
+                        || inputs
+                            .previous_title
+                            .as_deref()
+                            .is_some_and(|previous| title.trim() == previous.trim());
+                    (if unchanged { None } else { Some(title) }, None)
+                }
+                Err(detail) => {
+                    eprintln!("thread title generation failed for {thread_id}: {detail}");
+                    (None, Some(super::titles::failure_message(&detail)))
+                }
+            }
+        }
+    };
+    let command = super::titles::complete_command(
+        thread_id,
+        request_id,
+        &kind,
+        title.as_deref(),
+        failure.as_deref(),
+    );
     let owned_thread = thread_id.to_owned();
     orchestrator
         .engine

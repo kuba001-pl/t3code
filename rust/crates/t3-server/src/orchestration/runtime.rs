@@ -427,9 +427,10 @@ impl Orchestrator {
         match command {
             Command::MessageDispatch(c) => {
                 let live = self.providers.live_session_ids().await;
+                let settings = self.settings();
                 self.engine
                     .command(owned, move |connection| {
-                        commands::decide_message_dispatch(connection, &c, &live)
+                        commands::decide_message_dispatch(connection, &c, &live, &settings)
                     })
                     .await
             }
@@ -583,6 +584,7 @@ const MUTATIONS: &[&str] = &[
     "thread.runtime-mode.set",
     "thread.interaction-mode.set",
     "thread.model-selection.set",
+    "provider.switch",
 ];
 
 /// The client command union (`OrchestrationV2Command`): every member, so an unknown type fails
@@ -725,7 +727,7 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
         "thread.tag.set" => &["tagged"],
         "thread.group.set" => &["group"],
         "thread.tool-overrides.set" => &["toolOverrides"],
-        "thread.model-selection.set" => &["modelSelection"],
+        "thread.model-selection.set" | "provider.switch" => &["modelSelection"],
         "thread.pull-request.link" | "thread.pull-request.unlink" => &["number"],
         "thread.fork" => &["sourcePoint"],
         "queued-run.reorder" => &["beforeRunId"],

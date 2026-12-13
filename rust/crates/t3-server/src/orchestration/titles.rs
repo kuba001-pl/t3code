@@ -1,7 +1,7 @@
 //! Thread titles: the initial title a first message asks for (`dispatchMessage`) and the
 //! `thread-title.generate` effect (`ThreadTitleRegenerationService.execute`).
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 
 use super::engine::Refusal;
@@ -133,22 +133,115 @@ pub fn initial_title(
     Ok(Some((event, effect)))
 }
 
-/// How a title request ends (`Outcome`), before the model is asked when that is already known.
-pub enum Prepared {
-    /// Another request replaced this one; it ends silently.
-    Stale,
-    Failed(&'static str),
-    /// There is something to title: the model decides.
-    Generate,
+/// What the model is asked to title (`ThreadTitleRegenerationService.execute` before
+/// `generateThreadTitle`).
+pub struct TitleInputs {
+    pub message: String,
+    pub attachments: Vec<Value>,
+    pub fork_source: Option<super::title_prompt::ForkSource>,
+    pub project_title: String,
+    pub project_id: String,
+    pub cwd: String,
+    pub previous_title: Option<String>,
 }
 
-/// The checks `execute` makes before it asks the model for a title.
-pub fn prepare(
+pub enum Gathered {
+    Stale,
+    Failed(&'static str),
+    Generate(TitleInputs),
+}
+
+fn thread_messages(connection: &Connection, thread_id: &str) -> rusqlite::Result<Vec<Value>> {
+    let mut statement = connection.prepare(
+        "SELECT payload_json FROM orchestration_v2_projection_messages
+         WHERE thread_id = ?1 AND json_extract(payload_json, '$.role') IN ('user', 'assistant')
+         ORDER BY created_at ASC, message_id ASC",
+    )?;
+    let rows = statement.query_map([thread_id], |row| row.get::<_, String>(0))?;
+    Ok(rows
+        .filter_map(|row| row.ok().and_then(|text| parse_payload(&text).ok()))
+        .filter(|message| message["streaming"] != json!(true))
+        .collect())
+}
+
+/// `forkSource`: a fork's subject lives in the history it inherited, through each fork point.
+fn fork_source(
+    connection: &Connection,
+    thread: &Value,
+) -> rusqlite::Result<Option<super::title_prompt::ForkSource>> {
+    let mut title: Option<String> = None;
+    let mut history: Vec<Vec<Value>> = Vec::new();
+    let mut seen = vec![str_field(thread, "id").unwrap_or_default().to_owned()];
+    let mut current = thread.clone();
+    while str_field(&current["forkedFrom"], "type") == Some("run")
+        && current["lineage"]["sideChat"] != json!(true)
+    {
+        let source_id = str_field(&current["forkedFrom"], "threadId")
+            .unwrap_or_default()
+            .to_owned();
+        let run_id = str_field(&current["forkedFrom"], "runId")
+            .unwrap_or_default()
+            .to_owned();
+        if seen.contains(&source_id) {
+            break;
+        }
+        seen.push(source_id.clone());
+        let Some(source) = read_payload(
+            connection,
+            "orchestration_v2_projection_threads",
+            "thread_id",
+            &source_id,
+        )?
+        else {
+            break;
+        };
+        let fork_created = super::date_ms(&current, "createdAt").unwrap_or(i64::MAX);
+        let runs = super::mutations::runs(connection, &source_id).unwrap_or_default();
+        let ordinals: Vec<(String, i64)> = runs
+            .iter()
+            .filter(|run| {
+                !(str_field(run, "status") == Some("rolled_back")
+                    && super::date_ms(run, "completedAt").is_some_and(|at| at < fork_created))
+            })
+            .filter_map(|run| Some((str_field(run, "id")?.to_owned(), run["ordinal"].as_i64()?)))
+            .collect();
+        let ordinal_of = |id: &str| ordinals.iter().find(|(run, _)| run == id).map(|(_, o)| *o);
+        let Some(fork_ordinal) = ordinal_of(&run_id) else {
+            break;
+        };
+        let imported = str_field(&source, "historyOrigin") == Some("v1_import");
+        let messages = thread_messages(connection, &source_id)?
+            .into_iter()
+            .filter(|message| match str_field(message, "runId") {
+                None => imported,
+                Some(run) => ordinal_of(run).is_some_and(|ordinal| ordinal <= fork_ordinal),
+            })
+            .collect();
+        history.push(messages);
+        if title.is_none() {
+            title = str_field(&source, "title").map(str::to_owned);
+        }
+        current = source;
+    }
+    history.reverse();
+    let flat: Vec<Value> = history.into_iter().flatten().collect();
+    let (message, _) = super::title_prompt::format_context(&flat);
+    Ok(match title {
+        Some(title) if !message.is_empty() => Some(super::title_prompt::ForkSource {
+            title,
+            history: message,
+        }),
+        _ => None,
+    })
+}
+
+/// The request's thread, project and context, or why it ends without asking the model.
+pub fn gather(
     connection: &Connection,
     thread_id: &str,
     request_id: &str,
     kind: &Value,
-) -> rusqlite::Result<Prepared> {
+) -> rusqlite::Result<Gathered> {
     let Some(thread) = read_payload(
         connection,
         "orchestration_v2_projection_threads",
@@ -156,20 +249,26 @@ pub fn prepare(
         thread_id,
     )?
     else {
-        return Ok(Prepared::Stale);
+        return Ok(Gathered::Stale);
     };
     if str_field(&thread["titleRegeneration"], "requestId") != Some(request_id) {
-        return Ok(Prepared::Stale);
+        return Ok(Gathered::Stale);
     }
-    if super::commands::project_root(
-        connection,
-        str_field(&thread, "projectId").unwrap_or_default(),
-    )
-    .is_err()
-    {
-        return Ok(Prepared::Failed("This thread's project no longer exists."));
-    }
-    let has_context = if str_field(kind, "type") == Some("initial") {
+    let project_id = str_field(&thread, "projectId")
+        .unwrap_or_default()
+        .to_owned();
+    let project: Option<(String, String)> = connection
+        .query_row(
+            "SELECT title, workspace_root FROM projection_projects
+             WHERE project_id = ?1 AND deleted_at IS NULL",
+            [&project_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((project_title, workspace_root)) = project else {
+        return Ok(Gathered::Failed("This thread's project no longer exists."));
+    };
+    let (message, attachments) = if str_field(kind, "type") == Some("initial") {
         let message_id = str_field(kind, "messageId").unwrap_or_default();
         read_payload(
             connection,
@@ -178,46 +277,104 @@ pub fn prepare(
             message_id,
         )?
         .filter(|message| message["streaming"] != json!(true))
-        .is_some_and(|message| {
-            let text = str_field(&message, "text").unwrap_or_default();
-            (!text.is_empty() && !is_attachment_only_bootstrap(text))
-                || attachment_count(&message) > 0
-        })
-    } else {
-        // `formatThreadTitleContext` keeps any user or assistant message with text or files that
-        // is not an automated notice.
-        let mut statement = connection.prepare(
-            "SELECT payload_json FROM orchestration_v2_projection_messages
-             WHERE thread_id = ?1 AND json_extract(payload_json, '$.role') IN ('user', 'assistant')",
-        )?;
-        let rows = statement.query_map([thread_id], |row| row.get::<_, String>(0))?;
-        rows.filter_map(|row| row.ok().and_then(|text| parse_payload(&text).ok()))
-            .filter(|message| message["streaming"] != json!(true))
-            .any(|message| {
+        .map_or_else(
+            || (String::new(), Vec::new()),
+            |message| {
                 let text = str_field(&message, "text").unwrap_or_default();
                 let text = if is_attachment_only_bootstrap(text) {
                     ""
                 } else {
                     text
                 };
-                let user = str_field(&message, "role") == Some("user");
-                let compaction = user
-                    && text.trim().eq_ignore_ascii_case("/compact")
-                    && attachment_count(&message) == 0;
-                let server_notice = user
-                    && str_field(&message, "createdBy") == Some("agent")
-                    && str_field(&message, "creationSource") == Some("server");
-                !compaction
-                    && !server_notice
-                    && (!text.trim().is_empty() || attachment_count(&message) > 0)
-            })
-    };
-    // A fork's inherited history would also count; forks are not titled from it here.
-    Ok(if has_context {
-        Prepared::Generate
+                (
+                    text.to_owned(),
+                    message["attachments"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default(),
+                )
+            },
+        )
     } else {
-        Prepared::Failed("This thread has no messages to title yet.")
-    })
+        super::title_prompt::format_context(&thread_messages(connection, thread_id)?)
+    };
+    // A deleted source should not cost the fork its title.
+    let fork_source = fork_source(connection, &thread)?;
+    if message.is_empty() && attachments.is_empty() && fork_source.is_none() {
+        return Ok(Gathered::Failed(
+            "This thread has no messages to title yet.",
+        ));
+    }
+    // Storage cleanup removes worktrees but keeps the path; CLIs cannot spawn in a missing cwd.
+    let cwd = str_field(&thread, "worktreePath")
+        .filter(|path| std::path::Path::new(path).exists())
+        .map_or(workspace_root, str::to_owned);
+    Ok(Gathered::Generate(TitleInputs {
+        message,
+        attachments,
+        fork_source,
+        project_title,
+        project_id,
+        cwd,
+        previous_title: (str_field(kind, "type") == Some("regenerate"))
+            .then(|| str_field(&thread, "title").unwrap_or_default().to_owned()),
+    }))
+}
+
+/// `resolveProjectSettings(...).settings` for titles: the model and the user's instructions.
+pub fn title_settings(
+    settings: &serde_json::Map<String, Value>,
+    project_id: &str,
+) -> (Value, String) {
+    let project = settings
+        .get("projectSettingsOverrides")
+        .and_then(|overrides| overrides.get(project_id));
+    let pick = |key: &str| {
+        project
+            .and_then(|project| project.get(key))
+            .filter(|value| !value.is_null())
+            .or_else(|| settings.get(key))
+            .cloned()
+    };
+    let selection = pick("textGenerationModelSelection").unwrap_or_else(|| {
+        json!({"instanceId": "codex", "model": "gpt-6-luna",
+            "options": [{"id": "reasoningEffort", "value": "low"}]})
+    });
+    let instructions = pick("threadTitleInstructions")
+        .and_then(|value| value.as_str().map(|text| text.trim().to_owned()))
+        .unwrap_or_default();
+    (selection, instructions)
+}
+
+/// `failureMessage`: the last line of the generation error, at most 300 UTF-16 units.
+pub fn failure_message(detail: &str) -> String {
+    let Some(line) = detail
+        .split('\n')
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+    else {
+        return "Title generation failed.".to_owned();
+    };
+    let units: Vec<u16> = line.encode_utf16().collect();
+    if units.len() <= 300 {
+        return line.to_owned();
+    }
+    let keep = 299;
+    let end = if (0xD800..=0xDBFF).contains(&units[keep - 1]) {
+        keep - 1
+    } else {
+        keep
+    };
+    format!("{}…", String::from_utf16_lossy(&units[..end]))
+}
+
+/// An auth, permission or quota refusal fails the same way on every attempt.
+pub fn retryable(detail: &str) -> bool {
+    static REFUSAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:40[13]|forbidden|unauthori[sz]ed|quota|usage limit)\b")
+            .expect("valid regex")
+    });
+    !REFUSAL.is_match(detail)
 }
 
 /// The `thread.title.regeneration.complete` command a request ends with.

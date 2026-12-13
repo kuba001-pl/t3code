@@ -136,7 +136,7 @@ pub(super) fn queued_runs(connection: &Connection, thread_id: &str) -> Result<Ve
     )
 }
 
-fn next_run_ordinal(connection: &Connection, thread_id: &str) -> Result<i64, Refusal> {
+pub(super) fn next_run_ordinal(connection: &Connection, thread_id: &str) -> Result<i64, Refusal> {
     connection
         .query_row(
             "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM orchestration_v2_projection_runs
@@ -148,28 +148,28 @@ fn next_run_ordinal(connection: &Connection, thread_id: &str) -> Result<i64, Ref
 }
 
 /// The events every run start shares: run, attempt, root node, the user's message and its item.
-struct RunStart<'a> {
-    thread_id: &'a str,
-    instance_id: &'a str,
-    model_selection: &'a Value,
-    provider_thread_id: &'a str,
-    ordinal: i64,
-    message_id: &'a str,
-    text: &'a str,
-    attachments: Value,
-    creation_source: &'a str,
-    status: &'a str,
-    checkpoint_scope_id: Option<&'a str>,
-    now: &'a str,
+pub(super) struct RunStart<'a> {
+    pub thread_id: &'a str,
+    pub instance_id: &'a str,
+    pub model_selection: &'a Value,
+    pub provider_thread_id: &'a str,
+    pub ordinal: i64,
+    pub message_id: &'a str,
+    pub text: &'a str,
+    pub attachments: Value,
+    pub creation_source: &'a str,
+    pub status: &'a str,
+    pub checkpoint_scope_id: Option<&'a str>,
+    pub now: &'a str,
 }
 
-struct RunIds {
-    run: String,
-    node: String,
+pub(super) struct RunIds {
+    pub run: String,
+    pub node: String,
 }
 
 impl RunStart<'_> {
-    fn ids(&self) -> RunIds {
+    pub fn ids(&self) -> RunIds {
         let run = ids::run(self.thread_id, self.ordinal);
         RunIds {
             node: ids::root_node(&run),
@@ -177,7 +177,7 @@ impl RunStart<'_> {
         }
     }
 
-    fn run_payload(&self, preparing_root: bool) -> Value {
+    pub fn run_payload(&self, preparing_root: bool) -> Value {
         let RunIds { run, node } = self.ids();
         let mut payload = json!({
             "id": run,
@@ -203,7 +203,7 @@ impl RunStart<'_> {
         payload
     }
 
-    fn events(&self, preparing_root: bool) -> Vec<Event> {
+    pub fn events(&self, preparing_root: bool) -> Vec<Event> {
         let RunIds { run, node } = self.ids();
         let at = self.now;
         let tag = |event: Event| {
@@ -262,7 +262,7 @@ impl RunStart<'_> {
         ]
     }
 
-    fn message_events(&self) -> Vec<Event> {
+    pub fn message_events(&self) -> Vec<Event> {
         let RunIds { run, node } = self.ids();
         let at = self.now;
         let tag = |event: Event| {
@@ -392,9 +392,32 @@ pub fn decide_launch(
     let visited_at = crate::time::now_iso();
     thread["lastVisitedAt"] = json!(visited_at);
     events.push(
-        Event::new(thread_id, "thread.metadata-updated", &visited_at, thread)
-            .instance(Some(&instance_id)),
+        Event::new(
+            thread_id,
+            "thread.metadata-updated",
+            &visited_at,
+            thread.clone(),
+        )
+        .instance(Some(&instance_id)),
     );
+    // `generateTitle`: the first message seeds the title and asks the model for a better one.
+    let mut effects = Vec::new();
+    if launch.generate_title == Some(true) {
+        let send = super::titles::Send {
+            command_id: &launch.command_id,
+            message_id,
+            text: &initial.text,
+            attachments: initial.attachments.len(),
+            created_by_user: true,
+            title_seed: Some(&launch.title),
+        };
+        if let Some((event, effect)) =
+            super::titles::initial_title(connection, &mut thread, thread_id, &send, &visited_at)?
+        {
+            events.push(event);
+            effects.push(effect);
+        }
+    }
     let now = crate::time::now_iso();
     let run_id = ids::run(thread_id, 1);
     let provider_thread_id = ids::pending_provider_thread(&driver, &run_id);
@@ -469,10 +492,7 @@ pub fn decide_launch(
         .node(Some(&node))
         .instance(Some(&instance_id)),
     );
-    Ok(Plan {
-        events,
-        effects: Vec::new(),
-    })
+    Ok(Plan { events, effects })
 }
 
 /// The launch's `:workspace` step for a root workspace: the thread adopts its provider thread.
@@ -587,6 +607,7 @@ pub fn decide_message_dispatch(
     connection: &Connection,
     command: &MessageDispatch,
     live_sessions: &[String],
+    settings: &Map<String, Value>,
 ) -> Result<Plan, Refusal> {
     let thread_id = command.thread_id.as_str();
     let thread = thread(connection, thread_id)?;
@@ -611,9 +632,6 @@ pub fn decide_message_dispatch(
         &provider_thread_id,
         "Provider thread",
     )?;
-    let instance_id = str_field(&thread, "providerInstanceId")
-        .unwrap_or_default()
-        .to_owned();
     let model_selection = command
         .model_selection
         .as_ref()
@@ -621,6 +639,20 @@ pub fn decide_message_dispatch(
         .transpose()
         .map_err(json_error)?
         .unwrap_or_else(|| super::or_null(&thread, "modelSelection"));
+    let instance_id = str_field(&model_selection, "instanceId")
+        .unwrap_or_default()
+        .to_owned();
+    // Another provider continues from a handoff of what it has not seen.
+    if str_field(&provider_thread, "providerInstanceId") != Some(instance_id.as_str()) {
+        return super::switch::decide_switch_dispatch(
+            connection,
+            command,
+            &thread,
+            &provider_thread,
+            &model_selection,
+            settings,
+        );
+    }
     let ordinal = next_run_ordinal(connection, thread_id)?;
     let now = crate::time::now_iso();
     let scope_id = ids::root_scope(thread_id);
@@ -657,6 +689,11 @@ pub fn decide_message_dispatch(
     };
     let RunIds { run, node } = start.ids();
     let (mut events, mut effects) = dispatch_preamble(connection, &thread, command, &now)?;
+    events.extend(super::switch::selection_event(
+        &thread,
+        &model_selection,
+        &now,
+    ));
     events.push(
         Event::new(
             thread_id,
@@ -740,7 +777,7 @@ fn refuse_inactive_thread(thread: &Value, thread_id: &str) -> Result<(), Refusal
 
 /// What any send does to the thread first (`dispatchMessage`): the prefix, then the first-title
 /// request. Each event starts from the thread the previous one left.
-fn dispatch_preamble(
+pub(super) fn dispatch_preamble(
     connection: &Connection,
     thread: &Value,
     command: &MessageDispatch,
@@ -1792,7 +1829,7 @@ pub fn enum_text<T: serde::Serialize>(value: &T) -> Option<String> {
         .and_then(|v| v.as_str().map(str::to_owned))
 }
 
-fn json_error(error: serde_json::Error) -> Refusal {
+pub(super) fn json_error(error: serde_json::Error) -> Refusal {
     Refusal(error.to_string())
 }
 

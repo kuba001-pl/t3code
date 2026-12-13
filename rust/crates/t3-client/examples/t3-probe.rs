@@ -51,6 +51,7 @@ type Error = Box<dyn std::error::Error>;
 
 #[derive(Default)]
 struct Args {
+    generate_title: bool,
     url: String,
     pair: Option<String>,
     token_file: Option<String>,
@@ -98,6 +99,7 @@ fn parse_args() -> Result<Args, Error> {
             "--thread" => args.thread = Some(value()?),
             "--launch" => args.launch = Some(value()?),
             "--model" => args.model = Some(value()?),
+            "--generate-title" => args.generate_title = true,
             "--runtime-mode" => args.runtime_mode = Some(value()?),
             "--send" => args.send = Some(value()?),
             "--approve" => args.approve = Some(value()?),
@@ -348,8 +350,18 @@ async fn main() -> Result<(), Error> {
             creation_source: Some(CreationSource::Web),
             thread_id: Some(new_id()),
             project_id: project_id.clone(),
-            title: format!("Replay: {model_slug}"),
-            generate_title: None,
+            // A generated title starts from the message, as the composer seeds it.
+            title: if args.generate_title {
+                text.lines()
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(50)
+                    .collect()
+            } else {
+                format!("Replay: {model_slug}")
+            },
+            generate_title: args.generate_title.then_some(true),
             model_selection: ModelSelection::new(instance, model_slug),
             runtime_mode,
             interaction_mode: InteractionMode::Default,

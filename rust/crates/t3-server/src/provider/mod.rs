@@ -16,10 +16,12 @@ pub mod claude;
 pub mod claude_adapter;
 pub mod codex;
 pub mod codex_adapter;
+mod handoffs;
 pub mod mcp;
 pub mod status;
 pub mod stream_json;
 pub mod streaming;
+pub mod text_generation;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -585,6 +587,10 @@ impl Providers {
                 *current = model.clone();
             }
         }
+        // ACP agents cannot truncate: a rollback left a fresh session the summary must refill.
+        let handoffs = self
+            .prepare_handoffs(&start, &session.native_id(), false, false)
+            .await?;
         let (started, begun) = begin_run(
             &start,
             run_id,
@@ -592,12 +598,27 @@ impl Providers {
             &provider_session_id,
             &session.native_id(),
             |thread| {
-                if thread.get("nativeMetadata").is_none() {
+                if thread.get("nativeMetadata").is_none_or(Value::is_null) {
                     thread["nativeMetadata"] = json!({"itemIdentityVersion": 2});
                 }
+                handoffs.shape_running_thread(&start, thread, false);
             },
         );
         events.extend(begun);
+        handoffs.place_recovery_item(&start, run_id, &mut events);
+        // The running transition, then the handoffs pending and delivered inline (one prompt).
+        self.engine
+            .write(std::mem::take(&mut events), Vec::new())
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        let mut delivered = handoffs.marked(&start, run_id, "pending");
+        delivered.extend(handoffs.marked(&start, run_id, "inline"));
+        for event in delivered {
+            self.engine
+                .write(vec![event], Vec::new())
+                .await
+                .map_err(|error| failed(error.to_string()))?;
+        }
 
         let native_turn_id = format!(
             "{}:turn:{}",
@@ -678,7 +699,7 @@ impl Providers {
             provider_turn,
         };
         session.turns.fetch_add(1, Ordering::Relaxed);
-        let text = start.text.clone();
+        let text = handoffs.prompt(&start.text);
         tokio::spawn(run_turn(
             self.clone(),
             session,

@@ -148,7 +148,7 @@ fn t3_mcp_servers(session: Option<&McpProviderSessionConfig>) -> Option<Value> {
 }
 
 /// The default effort of a catalog model (`compileClaudeModelSelection`).
-fn default_effort(model: &str) -> Option<String> {
+pub(crate) fn default_effort(model: &str) -> Option<String> {
     super::status::claude_catalog_models(None)
         .into_iter()
         .find(|m| m["slug"] == model)
@@ -531,6 +531,10 @@ pub(crate) async fn start_turn(
     if live.is_none() {
         shown["startupPhase"] = json!("launch");
     }
+    let handoffs = providers
+        .prepare_handoffs(&start, &native_id, true, false)
+        .await?;
+    let prompt = handoffs.prompt(&start.text);
     let title = start.thread_title.clone();
     let mut events = session_events(
         &start.thread_id,
@@ -547,12 +551,18 @@ pub(crate) async fn start_turn(
         &native_id,
         |thread| {
             thread["nativeMetadata"] = json!({"title": title});
+            handoffs.shape_running_thread(&start, thread, true);
         },
     );
     events.extend(begun);
     providers
         .engine()
         .write(events, Vec::new())
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+    providers
+        .engine()
+        .write(handoffs.marked(&start, run_id, "pending"), Vec::new())
         .await
         .map_err(|error| failed(error.to_string()))?;
     let session = match live {
@@ -585,6 +595,13 @@ pub(crate) async fn start_turn(
         schedule_idle_stop(providers.clone(), session, provider_session_id, generation);
         return Ok(());
     }
+    // The prompt carries the history from here on (Node records it once `startTurn` returns,
+    // before the turn's first frame).
+    providers
+        .engine()
+        .write(handoffs.marked(&start, run_id, "inline"), Vec::new())
+        .await
+        .map_err(|error| failed(error.to_string()))?;
     let mut events = Vec::new();
     // Claude's first frame after the prompt clears the startup phase, after the turn opened.
     let clears_phase = lock(&session.phase).take().is_some();
@@ -604,7 +621,7 @@ pub(crate) async fn start_turn(
     let turn = ClaudeTurn::new(ctx);
     events.push(turn.started_event());
     // The prompt's encoded size counts against Claude's attachment budget.
-    let budget = serde_json::to_string(&start.text).map_or(0, |text| text.len());
+    let budget = serde_json::to_string(&prompt).map_or(0, |text| text.len());
     let mut thread = started.provider_thread.clone();
     thread["nativeMetadata"] = json!({"title": start.thread_title,
         "claudeAttachmentBudget": {"bytesUsed": budget, "pagesUsed": 0}});
@@ -640,7 +657,7 @@ pub(crate) async fn start_turn(
     session
         .client
         .send(
-            &json!({"type": "user", "message": {"role": "user", "content": start.text},
+            &json!({"type": "user", "message": {"role": "user", "content": prompt},
             "parent_tool_use_id": null, "uuid": ids::uuid()}),
         )
         .await
