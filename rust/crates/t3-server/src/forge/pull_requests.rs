@@ -294,6 +294,7 @@ async fn invalidate(state: &SharedState, payload: &Value) {
         super::pr_list::bump_listings();
         super::pr_list::forget_viewers();
         super::pr_reads::forget_previews();
+        super::pr_reads::forget_stats();
         emit_refresh(None, Some("invalidate"));
         return;
     };
@@ -426,6 +427,7 @@ pub async fn dispatch(
             | "pullRequests.routing"
             | "pullRequests.preview"
             | "pullRequests.summary"
+            | "pullRequests.listStats"
             | "subscribeProjectClones"
     );
     if !handled {
@@ -466,6 +468,16 @@ pub async fn dispatch(
                 Ok(value) => success(value),
                 Err(error) => fail(error),
             }
+        }
+        "pullRequests.listStats" => {
+            let mut refs = Vec::new();
+            for item in payload["refs"].as_array().into_iter().flatten() {
+                match super::pr_reads::Ref::from_payload(item) {
+                    Ok(reference) => refs.push(reference),
+                    Err(reply) => return Some(reply),
+                }
+            }
+            success(super::pr_reads::list_stats(state, &refs).await)
         }
         "pullRequests.list" => match list_input(payload) {
             Ok(input) => match super::pr_list::list(state, input).await {

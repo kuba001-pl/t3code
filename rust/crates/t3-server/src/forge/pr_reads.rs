@@ -470,3 +470,117 @@ pub async fn summary(state: &SharedState, reference: &Ref) -> Result<Value, Valu
     }
     Ok(Value::Object(out))
 }
+
+const STATS_QUERY: &str = "query PullRequestStats($owner:String!,$name:String!,$number:Int!){repository(owner:$owner name:$name){pullRequest(number:$number){additions deletions}}}";
+const LIST_STATS_TTL_MS: i64 = 60_000;
+
+fn stats_cache() -> &'static Mutex<Held> {
+    static CACHE: OnceLock<Mutex<Held>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+pub fn forget_stats() {
+    stats_cache().lock().expect("stats").clear();
+}
+
+/// `listStats`: additions and deletions for listed rows, held a minute; a row the host cannot
+/// find is left out, and a failed read leaves out its whole host.
+pub async fn list_stats(state: &SharedState, refs: &[Ref]) -> Value {
+    let now = crate::time::now_ms();
+    let mut held = Vec::new();
+    let mut wanted: Vec<(String, ListProject, u64)> = Vec::new();
+    for reference in refs {
+        let Ok(project) = require_project(state, reference).await else {
+            continue;
+        };
+        let key = ref_key(
+            &project.project_id,
+            Some(&project.host),
+            &project.repository,
+            reference.number,
+        );
+        if let Some((at, stat)) = stats_cache().lock().expect("stats").get(&key).cloned()
+            && now - at < LIST_STATS_TTL_MS
+        {
+            held.push(stat);
+            continue;
+        }
+        if project.kind == "github" && !wanted.iter().any(|(k, ..)| *k == key) {
+            wanted.push((key, project, reference.number));
+        }
+    }
+    // `statsBatchKey` orders the batch by `localeCompare` of each reference's words.
+    let words = |(_, p, n): &(String, ListProject, u64)| {
+        let text = format!("{} {} {} {n}", p.project_id, p.host, p.repository);
+        (text.to_lowercase(), text)
+    };
+    wanted.sort_by_key(words);
+    let settings = crate::forge::settings(state);
+    let mut hosts: Vec<String> = Vec::new();
+    for (_, project, _) in &wanted {
+        if !hosts.contains(&project.host) {
+            hosts.push(project.host.clone());
+        }
+    }
+    let mut stats = Vec::new();
+    for host in hosts {
+        let on_host: Vec<&(String, ListProject, u64)> =
+            wanted.iter().filter(|(_, p, _)| p.host == host).collect();
+        let reads = futures_util::future::join_all(on_host.iter().map(|(_, project, number)| {
+            let settings = &settings;
+            async move {
+                let (owner, name, number) = listing::lookup(&project.repository, *number)?;
+                Some(
+                    github::graphql(
+                        settings,
+                        &project.host,
+                        "listPullRequestStats",
+                        STATS_QUERY,
+                        json!({"owner": owner, "name": name, "number": number}),
+                        false,
+                    )
+                    .await,
+                )
+            }
+        }))
+        .await;
+        let mut rows = Vec::new();
+        let mut failed = false;
+        for ((key, project, number), read) in on_host.iter().zip(reads) {
+            match read {
+                Some(Ok(data)) => {
+                    let pr = &data["repository"]["pullRequest"];
+                    if pr.is_object() {
+                        rows.push((
+                            key.clone(),
+                            json!({
+                                "projectId": project.project_id,
+                                "host": project.host,
+                                "repository": project.repository,
+                                "number": number,
+                                "additions": pr["additions"],
+                                "deletions": pr["deletions"],
+                            }),
+                        ));
+                    }
+                }
+                Some(Err(GitHubError::NotFound {
+                    repository_visible: true,
+                    ..
+                })) => {}
+                _ => failed = true,
+            }
+        }
+        if failed {
+            continue;
+        }
+        let at = crate::time::now_ms();
+        let mut cache = stats_cache().lock().expect("stats");
+        for (key, row) in rows {
+            cache.insert(key, (at, row.clone()));
+            stats.push(row);
+        }
+    }
+    held.extend(stats);
+    json!({ "stats": held })
+}
