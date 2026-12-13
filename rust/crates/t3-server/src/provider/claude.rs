@@ -148,7 +148,7 @@ fn t3_mcp_servers(session: Option<&McpProviderSessionConfig>) -> Option<Value> {
 }
 
 /// The default effort of a catalog model (`compileClaudeModelSelection`).
-fn default_effort(model: &str) -> Option<String> {
+pub(crate) fn default_effort(model: &str) -> Option<String> {
     super::status::claude_catalog_models(None)
         .into_iter()
         .find(|m| m["slug"] == model)

@@ -23,6 +23,7 @@ icu_properties = "2"
 # Device frames: decode PNG stills, encode JPEG for viewers.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 regex = "1"
+reqwest.workspace = true
 rusqlite = { version = "0.37", features = ["bundled"] }
 rustix = { version = "1", features = ["process"] }
 serde.workspace = true

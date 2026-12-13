@@ -21,6 +21,7 @@ pub mod mcp;
 pub mod status;
 pub mod stream_json;
 pub mod streaming;
+pub mod text_generation;
 
 use std::collections::HashMap;
 use std::future::Future;

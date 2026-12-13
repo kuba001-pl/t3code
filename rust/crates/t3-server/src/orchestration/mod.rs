@@ -23,6 +23,7 @@ pub mod sink;
 pub mod steer;
 pub mod switch;
 pub mod thread;
+pub mod title_prompt;
 pub mod titles;
 pub mod wire;
 pub mod worker;

@@ -7091,6 +7091,7 @@ dependencies = [
  "icu_properties",
  "image",
  "regex",
+ "reqwest",
  "rusqlite",
  "rustix",
  "serde",

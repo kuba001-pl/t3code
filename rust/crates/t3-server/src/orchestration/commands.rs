@@ -392,9 +392,27 @@ pub fn decide_launch(
     let visited_at = crate::time::now_iso();
     thread["lastVisitedAt"] = json!(visited_at);
     events.push(
-        Event::new(thread_id, "thread.metadata-updated", &visited_at, thread)
+        Event::new(thread_id, "thread.metadata-updated", &visited_at, thread.clone())
             .instance(Some(&instance_id)),
     );
+    // `generateTitle`: the first message seeds the title and asks the model for a better one.
+    let mut effects = Vec::new();
+    if launch.generate_title == Some(true) {
+        let send = super::titles::Send {
+            command_id: &launch.command_id,
+            message_id,
+            text: &initial.text,
+            attachments: initial.attachments.len(),
+            created_by_user: true,
+            title_seed: Some(&launch.title),
+        };
+        if let Some((event, effect)) =
+            super::titles::initial_title(connection, &mut thread, thread_id, &send, &visited_at)?
+        {
+            events.push(event);
+            effects.push(effect);
+        }
+    }
     let now = crate::time::now_iso();
     let run_id = ids::run(thread_id, 1);
     let provider_thread_id = ids::pending_provider_thread(&driver, &run_id);
@@ -469,10 +487,7 @@ pub fn decide_launch(
         .node(Some(&node))
         .instance(Some(&instance_id)),
     );
-    Ok(Plan {
-        events,
-        effects: Vec::new(),
-    })
+    Ok(Plan { events, effects })
 }
 
 /// The launch's `:workspace` step for a root workspace: the thread adopts its provider thread.
