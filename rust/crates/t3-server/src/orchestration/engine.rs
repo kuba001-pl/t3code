@@ -141,13 +141,7 @@ impl Engine {
             Outcome::Replayed(sequence) => sequence,
             Outcome::Committed(stored) => {
                 let sequence = stored.last().map_or(0, |s| s.sequence);
-                if let Some(first) = stored.first() {
-                    let thread_id = first.event.thread_id.clone();
-                    let _ = self.hub.send(Arc::new(Published::Thread {
-                        thread_id,
-                        events: stored,
-                    }));
-                }
+                self.publish(stored);
                 sequence
             }
         };
@@ -177,19 +171,24 @@ impl Engine {
         })
         .await
         .expect("database task panicked")?;
-        if let Outcome::Committed(stored) = outcome
-            && let Some(first) = stored.first()
-        {
-            let thread_id = first.event.thread_id.clone();
-            let _ = self.hub.send(Arc::new(Published::Thread {
-                thread_id,
-                events: stored,
-            }));
+        if let Outcome::Committed(stored) = outcome {
+            self.publish(stored);
         }
         if has_effects {
             self.work.notify_one();
         }
         Ok(())
+    }
+
+    /// Publishes a commit to each event's own thread, in commit order: consecutive events of one
+    /// thread share a batch, so every thread's subscribers see their events in sequence and the
+    /// batches' sequences keep rising for streams that follow every thread.
+    fn publish(&self, stored: Vec<Stored>) {
+        for (thread_id, events) in thread_batches(stored) {
+            let _ = self
+                .hub
+                .send(Arc::new(Published::Thread { thread_id, events }));
+        }
     }
 
     /// Runs a write that publishes itself (project commits).
@@ -265,4 +264,85 @@ pub fn require(
     sink::read_payload(connection, table, id_column, id)
         .map_err(|error| Refusal(error.to_string()))?
         .ok_or_else(|| Refusal(format!("{what} {id} was not found.")))
+}
+
+/// Splits committed events into consecutive runs of one thread, in commit order.
+fn thread_batches(stored: Vec<Stored>) -> Vec<(String, Vec<Stored>)> {
+    let mut batches: Vec<(String, Vec<Stored>)> = Vec::new();
+    for item in stored {
+        match batches.last_mut() {
+            Some((thread_id, events)) if *thread_id == item.event.thread_id => events.push(item),
+            _ => batches.push((item.event.thread_id.clone(), vec![item])),
+        }
+    }
+    batches
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_mixed_commit_reaches_each_threads_subscribers_in_order() {
+        let dir = std::env::temp_dir().join(format!("t3-engine-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Db::open(&dir.join("statev2.sqlite")).unwrap());
+        let config = ServerConfig::resolve(crate::config::ServeFlags {
+            base_dir: Some(dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+        let engine = Engine::new(db, config);
+        let mut published = engine.subscribe();
+        let event = |thread: &str, n: i64| {
+            Event::new(
+                thread,
+                "checkpoint.rollback-requested",
+                "2026-01-01T00:00:00.000Z",
+                json!({"n": n}),
+            )
+        };
+        engine
+            .write(
+                vec![
+                    event("t1", 1),
+                    event("t2", 2),
+                    event("t2", 3),
+                    event("t1", 4),
+                ],
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let mut received = Vec::new();
+        while let Ok(message) = published.try_recv() {
+            if let Published::Thread { thread_id, events } = message.as_ref() {
+                let ns: Vec<i64> = events
+                    .iter()
+                    .map(|stored| {
+                        assert_eq!(stored.event.thread_id, *thread_id);
+                        stored.event.payload["n"].as_i64().unwrap()
+                    })
+                    .collect();
+                let sequences: Vec<i64> = events.iter().map(|stored| stored.sequence).collect();
+                received.push((thread_id.clone(), ns, sequences));
+            }
+        }
+        let shape: Vec<(String, Vec<i64>)> = received
+            .iter()
+            .map(|(thread, ns, _)| (thread.clone(), ns.clone()))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("t1".to_owned(), vec![1]),
+                ("t2".to_owned(), vec![2, 3]),
+                ("t1".to_owned(), vec![4]),
+            ]
+        );
+        let sequences: Vec<i64> = received.iter().flat_map(|(_, _, s)| s.clone()).collect();
+        assert!(sequences.windows(2).all(|pair| pair[0] < pair[1]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
