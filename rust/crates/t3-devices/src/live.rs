@@ -645,7 +645,9 @@ pub(crate) async fn stream_emulator(
             .connect()
             .await
             .map_err(|e| unavailable(&e))?;
-    let mut client = tonic::client::Grpc::new(transport);
+    // A native-size RGB888 frame of a phone is ~8 MB, over tonic's 4 MB default.
+    let mut client =
+        tonic::client::Grpc::new(transport).max_decoding_message_size(64 << 20);
     client.ready().await.map_err(|e| unavailable(&e))?;
     let mut request = tonic::Request::new(proto::ImageFormat {
         format: proto::RGB888,
