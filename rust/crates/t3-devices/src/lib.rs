@@ -412,6 +412,18 @@ pub trait DeviceBackend: Send + Sync + 'static {
     async fn frame_ring(&self, _id: &str) -> Option<PathBuf> {
         None
     }
+    /// A finger going down, moving, or lifting at `(x, y)` display pixels, delivered as it
+    /// happens. `Ok(false)` means the device only takes whole gestures (`Input::Tap`/`Swipe`).
+    async fn touch(&self, _id: &str, _phase: TouchPhase, _x: f64, _y: f64) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchPhase {
+    Down,
+    Move,
+    Up,
 }
 
 fn unsupported(backend: &str, what: &str) -> Error {

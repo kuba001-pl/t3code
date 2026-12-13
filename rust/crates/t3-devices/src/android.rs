@@ -9,7 +9,7 @@ use crate::ax::{AxNode, Rect, Snapshot, non_empty};
 use crate::process::{self, command, output, stdout};
 use crate::{
     Button, Check, Device, DeviceBackend, Error, Frame, Input, Level, LiveFrames, Platform,
-    Readiness, Result, Setting, Settings, Swipe, Target, live, text_size_from_android,
+    Readiness, Result, Setting, Settings, Swipe, Target, TouchPhase, live, text_size_from_android,
 };
 
 const SHORT: Duration = Duration::from_secs(30);
@@ -20,6 +20,8 @@ const LONG: Duration = Duration::from_secs(300);
 pub struct AndroidBackend {
     sdk: Option<PathBuf>,
     state_dir: PathBuf,
+    /// The live touch connection to the emulator last touched, by serial.
+    touch: tokio::sync::Mutex<Option<(String, live::EmulatorTouch)>>,
 }
 
 impl AndroidBackend {
@@ -27,6 +29,7 @@ impl AndroidBackend {
         Self {
             sdk: find_sdk(),
             state_dir: process::state_dir().join("android"),
+            touch: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -781,6 +784,30 @@ impl DeviceBackend for AndroidBackend {
         let serial = self.serial(id).await?;
         let (w, h) = self.screen_size(&serial).await?;
         Ok((w as u32, h as u32))
+    }
+
+    /// Emulators with gRPC take the finger as it moves; phones get whole gestures through adb.
+    async fn touch(&self, id: &str, phase: TouchPhase, x: f64, y: f64) -> Result<bool> {
+        let mut touch = self.touch.lock().await;
+        if touch.as_ref().is_none_or(|(serial, _)| serial != id) {
+            let serial = self.serial(id).await?;
+            let Some(grpc) = serial
+                .strip_prefix("emulator-")
+                .and_then(|port| port.parse().ok())
+                .and_then(live::find_emulator_grpc)
+            else {
+                return Ok(false);
+            };
+            *touch = Some((id.to_owned(), live::EmulatorTouch::connect(&grpc).await?));
+        }
+        let Some((_, connection)) = touch.as_mut() else {
+            return Ok(false);
+        };
+        if let Err(error) = connection.send(x, y, phase != TouchPhase::Up).await {
+            *touch = None;
+            return Err(error);
+        }
+        Ok(true)
     }
 
     /// An emulator started with `-grpc` streams its screen; anything else is polled.

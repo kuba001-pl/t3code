@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use t3_devices::{Button, DeviceBackend, Input, Swipe, Target};
+use t3_devices::{Button, DeviceBackend, Input, Swipe, Target, TouchPhase};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
@@ -65,6 +65,7 @@ impl InputQueue {
                 resized: worker_resized,
                 size: None,
                 touch: None,
+                live_touch: None,
                 shift: false,
                 text: String::new(),
             };
@@ -101,6 +102,8 @@ struct Worker {
     resized: Arc<AtomicBool>,
     size: Option<(f64, f64)>,
     touch: Option<(f64, f64, f64, f64, Instant)>,
+    /// Whether the backend takes touches as they happen; unknown until the first touch.
+    live_touch: Option<bool>,
     shift: bool,
     text: String,
 }
@@ -162,6 +165,23 @@ impl Worker {
             }
             Gesture::Touch { phase, x, y } => {
                 let (x, y) = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+                if self.live_touch != Some(false)
+                    && let Some((w, h)) = self.size().await
+                {
+                    let live = match phase {
+                        Phase::Begin => TouchPhase::Down,
+                        Phase::Move => TouchPhase::Move,
+                        Phase::End => TouchPhase::Up,
+                    };
+                    match self.backend.touch(&self.device, live, x * w, y * h).await {
+                        Ok(true) => {
+                            self.live_touch = Some(true);
+                            return;
+                        }
+                        Ok(false) => self.live_touch = Some(false),
+                        Err(error) => eprintln!("device touch on {}: {error}", self.device),
+                    }
+                }
                 match (phase, self.touch) {
                     (Phase::Begin, _) => self.touch = Some((x, y, x, y, Instant::now())),
                     (Phase::Move, Some((x0, y0, _, _, t0))) => {

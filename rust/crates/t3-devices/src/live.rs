@@ -597,6 +597,85 @@ mod proto {
     }
 
     pub const RGB888: i32 = 2;
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Touch {
+        #[prost(int32, tag = "1")]
+        pub x: i32,
+        #[prost(int32, tag = "2")]
+        pub y: i32,
+        #[prost(int32, tag = "3")]
+        pub identifier: i32,
+        /// 0 lifts the finger.
+        #[prost(int32, tag = "4")]
+        pub pressure: i32,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct TouchEvent {
+        #[prost(message, repeated, tag = "1")]
+        pub touches: Vec<Touch>,
+        #[prost(int32, tag = "2")]
+        pub display: i32,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Empty {}
+}
+
+/// A finger on an emulator's screen through its gRPC `sendTouch`, so a drag scrolls as it moves
+/// (the way serve-emu and Android Studio drive it), not once the finger lifts.
+pub struct EmulatorTouch {
+    client: tonic::client::Grpc<tonic::transport::Channel>,
+    token: Option<String>,
+}
+
+impl EmulatorTouch {
+    pub(crate) async fn connect(grpc: &EmulatorGrpc) -> Result<Self> {
+        let unavailable = |e: &dyn std::fmt::Display| {
+            Error::Unavailable(format!("emulator gRPC on port {}: {e}", grpc.port))
+        };
+        let channel =
+            tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", grpc.port))
+                .map_err(|e| unavailable(&e))?
+                .connect_timeout(Duration::from_secs(3))
+                .connect()
+                .await
+                .map_err(|e| unavailable(&e))?;
+        Ok(Self {
+            client: tonic::client::Grpc::new(channel),
+            token: grpc.token.clone(),
+        })
+    }
+
+    /// Puts the finger down (or moves it) at `(x, y)` device pixels, or lifts it.
+    pub(crate) async fn send(&mut self, x: f64, y: f64, down: bool) -> Result<()> {
+        use tonic::codegen::http::uri::PathAndQuery;
+        let mut request = tonic::Request::new(proto::TouchEvent {
+            touches: vec![proto::Touch {
+                x: x.round() as i32,
+                y: y.round() as i32,
+                identifier: 0,
+                pressure: if down { 1 } else { 0 },
+            }],
+            display: 0,
+        });
+        if let Some(token) = &self.token
+            && let Ok(value) = format!("Bearer {token}").parse()
+        {
+            request.metadata_mut().insert("authorization", value);
+        }
+        let failed = |e: &dyn std::fmt::Display| Error::Unavailable(format!("emulator touch: {e}"));
+        self.client.ready().await.map_err(|e| failed(&e))?;
+        let path =
+            PathAndQuery::from_static("/android.emulation.control.EmulatorController/sendTouch");
+        let codec = tonic_prost::ProstCodec::<proto::TouchEvent, proto::Empty>::default();
+        self.client
+            .unary(request, path, codec)
+            .await
+            .map_err(|e| failed(&e.message()))?;
+        Ok(())
+    }
 }
 
 /// Turns an RGB888 image `quarters` quarter turns counter-clockwise. Returns the new size.
