@@ -2,9 +2,14 @@
 //! desktop panel) uses, served from `t3-devices` for every platform:
 //!
 //! - `GET vendor/serve-sim/helper/<device>/stream.avcc`: the AVCC record stream
-//!   (`[u32 BE length][u8 tag][payload]`) carrying each new screen as a JPEG "seed" record
-//!   (tag 4), which `stream.ts` paints without a video decoder. A 5-byte record with an unknown
-//!   tag keeps a still screen's stream from timing out.
+//!   (`[u32 BE length][u8 tag][payload]`) as serve-sim sends it: an `avcC` description (tag 1),
+//!   then H.264 key frames (2) and deltas (3) at the device's resolution, which `stream.ts`
+//!   decodes with WebCodecs. Without an H.264 encoder, or with `codec=jpeg` (the desktop app on
+//!   another machine, which adds `maxWidth`/`maxHeight` in device pixels), each new screen is a
+//!   JPEG "seed" record (tag 4) instead. A 5-byte record with an unknown tag keeps a still
+//!   screen's stream from timing out.
+//! - `GET vendor/t3/api/local-frames?device=`: for the desktop app on this machine, the screen
+//!   through shared memory, unencoded (this server only; see [`local_frames`]).
 //! - `GET vendor/serve-sim/helper/ws?device=`: input. Client tags 0x03 touch, 0x04 button,
 //!   0x06 HID key; the server sends 0x82 screen config, then 0x83 input admitted.
 //! - `GET vendor/serve-sim/helper/<device>/stream.mjpeg`: the same screens as MJPEG
@@ -16,6 +21,8 @@
 //! Auth is the session cookie or bearer, or a `wsTicket` minted for `media`.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -32,7 +39,7 @@ use serde_json::{Value, json};
 use t3_devices::Button;
 
 use super::input::{Gesture, Phase};
-use super::{DeviceError, HUB_BASE_PATH};
+use super::{DeviceError, HUB_BASE_PATH, video};
 use crate::SharedState;
 use crate::auth::{CredentialFailure, MCP_CLIENT_SUBJECT, Session};
 
@@ -65,6 +72,10 @@ pub fn routes() -> Router<SharedState> {
             get(mjpeg_stream),
         )
         .route(&format!("{base}/vendor/serve-emu/ws"), get(emu_socket))
+        .route(
+            &format!("{base}/vendor/t3/api/local-frames"),
+            get(local_frames),
+        )
         .route(
             &format!("{base}/vendor/{{vendor}}/api/screenshot"),
             get(screenshot).post(screenshot),
@@ -150,31 +161,81 @@ async fn avcc_stream(
         Ok(hub) => hub,
         Err(error) => return device_error(&error),
     };
+    let size = |key: &str| {
+        query
+            .get(key)
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(u32::MAX)
+    };
+    let max = (size("maxWidth"), size("maxHeight"));
+    let mut codec = if query.get("codec").map(String::as_str) == Some("jpeg") {
+        None
+    } else {
+        video::codec().await
+    };
     let mut frames = hub.state();
     let body = async_stream(move |tx| async move {
         // The hub lives as long as this body: dropping the response stops the source.
         let _hub = hub;
-        let mut sent: Option<std::sync::Arc<super::LiveFrame>> = None;
+        let mut sent: Option<Arc<super::LiveFrame>> = None;
+        let mut encoder: Option<video::Encoder> = None;
+        let mut packets = video::AvccPackets::default();
         loop {
             let current = frames.borrow_and_update().clone();
             if let Some(frame) = &current.frame
-                && !sent
-                    .as_ref()
-                    .is_some_and(|s| std::sync::Arc::ptr_eq(s, frame))
+                && !sent.as_ref().is_some_and(|s| Arc::ptr_eq(s, frame))
             {
                 sent = Some(frame.clone());
-                if tx.send(avcc_record(TAG_SEED, &frame.jpeg)).await.is_err() {
-                    return;
+                if encoder.as_ref().is_some_and(|e| !e.fits(frame)) {
+                    encoder = None;
+                }
+                if encoder.is_none()
+                    && let Some(chosen) = codec
+                {
+                    match video::Encoder::start(frame, chosen) {
+                        Ok(started) => encoder = Some(started),
+                        Err(error) => {
+                            eprintln!("t3-server: H.264 encoder: {error}; sending JPEG");
+                            codec = None;
+                        }
+                    }
+                }
+                match &encoder {
+                    Some(encoder) => encoder.feed(frame.clone()),
+                    None => {
+                        let Some(jpeg) = seed(frame.clone(), max).await else {
+                            return;
+                        };
+                        if tx.send(avcc_record(TAG_SEED, &jpeg)).await.is_err() {
+                            return;
+                        }
+                    }
                 }
             } else if current.error.is_some() {
                 return;
             }
-            match tokio::time::timeout(KEEPALIVE, frames.changed()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => return,
-                Err(_) => {
-                    if tx.send(avcc_record(0, &[])).await.is_err() {
-                        return;
+            tokio::select! {
+                changed = tokio::time::timeout(KEEPALIVE, frames.changed()) => match changed {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => return,
+                    Err(_) => {
+                        if tx.send(avcc_record(0, &[])).await.is_err() {
+                            return;
+                        }
+                    }
+                },
+                unit = video::next_unit(&mut encoder) => {
+                    let Some(unit) = unit else {
+                        // The encoder died; the next frame starts another on a key frame.
+                        encoder = None;
+                        sent = None;
+                        continue;
+                    };
+                    for (tag, payload) in packets.push(&unit) {
+                        if tx.send(avcc_record(tag, &payload)).await.is_err() {
+                            return;
+                        }
                     }
                 }
             }
@@ -204,16 +265,17 @@ async fn mjpeg_stream(
     let mut frames = hub.state();
     let body = async_stream(move |tx| async move {
         let _hub = hub;
-        let mut sent: Option<std::sync::Arc<super::LiveFrame>> = None;
+        let mut sent: Option<Arc<super::LiveFrame>> = None;
         loop {
             let current = frames.borrow_and_update().clone();
             if let Some(frame) = &current.frame
-                && !sent
-                    .as_ref()
-                    .is_some_and(|s| std::sync::Arc::ptr_eq(s, frame))
+                && !sent.as_ref().is_some_and(|s| Arc::ptr_eq(s, frame))
             {
                 sent = Some(frame.clone());
-                if tx.send(mjpeg_part(&frame.jpeg)).await.is_err() {
+                let Some(jpeg) = seed(frame.clone(), (u32::MAX, u32::MAX)).await else {
+                    return;
+                };
+                if tx.send(mjpeg_part(&jpeg)).await.is_err() {
                     return;
                 }
             } else if current.error.is_some() {
@@ -232,6 +294,156 @@ async fn mjpeg_stream(
         .header(header::CACHE_CONTROL, "no-store")
         .body(body)
         .expect("stream response")
+}
+
+/// A frame as JPEG fitting `max` (device pixels), encoded off the runtime. At full size the
+/// frame's shared JPEG is used, so viewers of one device encode it once.
+async fn seed(frame: Arc<super::LiveFrame>, max: (u32, u32)) -> Option<Vec<u8>> {
+    tokio::task::spawn_blocking(move || {
+        if frame.width <= max.0 && frame.height <= max.1 {
+            frame.jpeg().map(<[u8]>::to_vec)
+        } else {
+            super::live::jpeg(
+                frame.view(),
+                max.0,
+                max.1,
+                &mut t3_devices::pixels::Scaler::default(),
+            )
+        }
+    })
+    .await
+    .ok()?
+    .inspect_err(|error| eprintln!("t3-server: device frame: {error}"))
+    .ok()
+}
+
+/// Where rings and the files proving a viewer shares this machine go.
+fn shared_memory_dir() -> PathBuf {
+    let shm = PathBuf::from("/dev/shm");
+    if shm.is_dir() {
+        shm
+    } else {
+        std::env::temp_dir()
+    }
+}
+
+/// Removes the proof file and stops the ring writer when a local viewer leaves.
+struct LocalViewer {
+    proof: PathBuf,
+    writer: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for LocalViewer {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.proof);
+        if let Some(writer) = &self.writer {
+            writer.abort();
+        }
+    }
+}
+
+/// The device's screen for a viewer on this machine, without encoding: the response's first
+/// line is `{"proof": <path>}`, a file (mode 0600) holding the path of a frame ring in x86sim's
+/// layout. Only a process on this machine can read it, so a client that can is local and reads
+/// frames straight from shared memory; one that cannot uses the AVCC stream. An x86sim device's
+/// own ring is named directly; for other devices this server writes one from the live view.
+/// Both stay valid while the response is open (newlines every few seconds keep it alive).
+async fn local_frames(
+    State(state): State<SharedState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    if let Err(response) = authenticate(&state, &headers, &query, READ).await {
+        return response;
+    }
+    let Some(device) = query.get("device") else {
+        return (StatusCode::BAD_REQUEST, "device is required").into_response();
+    };
+    let (summary, backend) = match state.devices.locate(device).await {
+        Ok(found) => found,
+        Err(error) => return device_error(&error),
+    };
+    let dir = shared_memory_dir();
+    let id = uuid::Uuid::new_v4();
+    let (ring, writer) = match backend.frame_ring(&summary.id).await {
+        Some(ring) => (ring, None),
+        None => {
+            let hub = match state.devices.watch(&summary.id).await {
+                Ok(hub) => hub,
+                Err(error) => return device_error(&error),
+            };
+            let path = dir.join(format!("t3-frames-{id}.ring"));
+            let writer = match t3_devices::RingWriter::create(path.clone()) {
+                Ok(writer) => writer,
+                Err(error) => {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+                }
+            };
+            (path, Some(tokio::spawn(write_ring(hub, writer)).abort_handle()))
+        }
+    };
+    let proof = dir.join(format!("t3-local-{id}"));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&proof)
+        .and_then(|mut file| file.write_all(ring.to_string_lossy().as_bytes()));
+    let viewer = LocalViewer { proof, writer };
+    if let Err(error) = written {
+        return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+    }
+    let first = format!("{}\n", json!({"proof": viewer.proof.to_string_lossy()}));
+    let body = async_stream(move |tx| async move {
+        let _viewer = viewer;
+        if tx.send(Bytes::from(first)).await.is_err() {
+            return;
+        }
+        loop {
+            tokio::time::sleep(KEEPALIVE).await;
+            if tx.send(Bytes::from_static(b"\n")).await.is_err() {
+                return;
+            }
+        }
+    });
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(body)
+        .expect("stream response")
+}
+
+/// Copies each new frame of the live view into `writer`'s ring.
+async fn write_ring(hub: Arc<super::LiveHub>, writer: t3_devices::RingWriter) {
+    let mut frames = hub.state();
+    let mut writer = Some(writer);
+    let mut sent: Option<Arc<super::LiveFrame>> = None;
+    loop {
+        let current = frames.borrow_and_update().frame.clone();
+        if let Some(frame) = current
+            && !sent.as_ref().is_some_and(|s| Arc::ptr_eq(s, &frame))
+            && let Some(mut ring) = writer.take()
+        {
+            sent = Some(frame.clone());
+            let Ok(ring) = tokio::task::spawn_blocking(move || {
+                if let Err(error) = ring.publish(frame.view()) {
+                    eprintln!("t3-server: frame ring {}: {error}", ring.path().display());
+                }
+                ring
+            })
+            .await
+            else {
+                return;
+            };
+            writer = Some(ring);
+        }
+        if frames.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 const MJPEG_BOUNDARY: &str = "t3frame";
@@ -362,7 +574,7 @@ fn screen_config(width: u32, height: u32, unavailable: bool) -> Value {
 fn frame_landscape(frames: &watch::Receiver<super::live::LiveState>) -> Option<bool> {
     let state = frames.borrow();
     let frame = state.frame.as_ref()?;
-    Some(frame.screen_width > frame.screen_height)
+    Some(frame.width > frame.height)
 }
 
 fn tagged(tag: u8, payload: &Value) -> Message {
@@ -378,8 +590,8 @@ async fn input_connection(
     socket: WebSocket,
     state: SharedState,
     device: String,
-    backend: std::sync::Arc<dyn t3_devices::DeviceBackend>,
-    queue: std::sync::Arc<super::input::InputQueue>,
+    backend: Arc<dyn t3_devices::DeviceBackend>,
+    queue: Arc<super::input::InputQueue>,
     unavailable: Option<String>,
 ) {
     let (mut sink, mut stream) = socket.split();
@@ -513,11 +725,13 @@ mod tests {
         assert_eq!(screen_config(1080, 2400, true)["orientation"], "portrait");
         assert_eq!(screen_config(1080, 2400, true)["inputUnavailable"], true);
         let frame = |w, h| super::super::live::LiveState {
-            frame: Some(std::sync::Arc::new(super::super::LiveFrame {
-                jpeg: Vec::new(),
-                screen_width: w,
-                screen_height: h,
-            })),
+            frame: Some(std::sync::Arc::new(super::super::LiveFrame::new(
+                w,
+                h,
+                w * 3,
+                t3_devices::PixelFormat::Rgb,
+                vec![0; (w * h * 3) as usize].into(),
+            ))),
             error: None,
         };
         let (tx, rx) = watch::channel(frame(540, 1200));

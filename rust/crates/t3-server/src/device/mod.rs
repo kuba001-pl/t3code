@@ -11,6 +11,7 @@ mod input;
 mod live;
 pub mod rpc;
 pub mod tools;
+mod video;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -23,11 +24,6 @@ use t3_devices::{BackendKind, DeviceBackend, Level, Platform, Readiness};
 use tokio::sync::watch;
 
 pub use live::{LiveFrame, LiveHub};
-
-#[doc(hidden)]
-pub fn bench_scale_and_encode(w: u32, h: u32, stride: u32, data: &[u8]) -> Vec<u8> {
-    live::scale_and_encode(w, h, stride, t3_devices::PixelFormat::Bgra, data).unwrap()
-}
 
 pub const HOST_ID: &str = "local";
 pub const HOST_LABEL: &str = "This machine";

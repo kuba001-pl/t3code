@@ -334,11 +334,13 @@ pub struct RingWriter {
 
 impl RingWriter {
     pub fn create(path: PathBuf) -> std::io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt as _;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(true)
+            .mode(0o600)
             .open(&path)?;
         let mut header = vec![0u8; RING_HDR as usize];
         header[0..4].copy_from_slice(RING_MAGIC);

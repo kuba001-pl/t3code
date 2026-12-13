@@ -96,6 +96,11 @@ impl X86SimBackend {
                 cmd.arg("x86sim");
             }
             cmd.args(args).env("LC_ALL", "C");
+            // A started device outlives this server, as a simulator outlives T3's hub: keep the
+            // device's processes out of our process group so stopping the server leaves it running.
+            if args.first() == Some(&"start") {
+                cmd.process_group(0);
+            }
             if extract {
                 cmd.env("APPIMAGE_EXTRACT_AND_RUN", "1");
             }

@@ -1,23 +1,96 @@
-//! One live view per watched device: frames from the backend's source, encoded once as JPEG and
-//! shared by every viewer. It exists only while a viewer holds it; dropping the last one stops
-//! the source, so an unwatched device costs nothing.
+//! One live view per watched device: the backend's frames at the device's own resolution, shared
+//! by every viewer, each of which encodes them the way its transport needs (H.264, JPEG, or a
+//! shared-memory ring for a viewer on this machine). It exists only while a viewer holds it;
+//! dropping the last one stops the source, so an unwatched device costs nothing.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use t3_devices::pixels::{Scaler, View};
 use t3_devices::{DeviceBackend, PixelFormat};
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
-/// Frames are scaled down by a whole factor to fit this, which keeps a phone sharp in a panel.
-pub const MAX_SIDE: u32 = 1400;
-const JPEG_QUALITY: u8 = 78;
+/// Sources that can scale (the emulator's gRPC stream) are asked for their native size.
+pub const MAX_SIDE: u32 = 0;
+/// JPEG quality for viewers without a video decoder: high enough that text shows no artifacts.
+const JPEG_QUALITY: u8 = 92;
 
-#[derive(Debug)]
+/// A frame at the device's resolution.
 pub struct LiveFrame {
-    pub jpeg: Vec<u8>,
-    /// The device's screen in its own pixels (what input coordinates map onto).
-    pub screen_width: u32,
-    pub screen_height: u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub format: PixelFormat,
+    pub data: t3_devices::live::FrameData,
+    /// The native-size JPEG, made once by the first viewer that needs it.
+    jpeg: OnceLock<Result<Vec<u8>, String>>,
+}
+
+impl std::fmt::Debug for LiveFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LiveFrame({}x{})", self.width, self.height)
+    }
+}
+
+impl LiveFrame {
+    pub fn new(
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: PixelFormat,
+        data: t3_devices::live::FrameData,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            stride,
+            format,
+            data,
+            jpeg: OnceLock::new(),
+        }
+    }
+
+    pub fn view(&self) -> View<'_> {
+        View {
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            format: self.format,
+            data: &self.data,
+        }
+    }
+
+    /// The frame as a JPEG at its own size. Blocking: call off the async runtime.
+    pub fn jpeg(&self) -> Result<&[u8], String> {
+        self.jpeg
+            .get_or_init(|| jpeg(self.view(), self.width, self.height, &mut Scaler::default()))
+            .as_ref()
+            .map(Vec::as_slice)
+            .map_err(Clone::clone)
+    }
+}
+
+/// `view` scaled to fit `max_width` x `max_height` (never up) and encoded as JPEG.
+pub fn jpeg(
+    view: View<'_>,
+    max_width: u32,
+    max_height: u32,
+    scaler: &mut Scaler,
+) -> Result<Vec<u8>, String> {
+    let (width, height) =
+        t3_devices::pixels::fit_size(view.width, view.height, max_width, max_height);
+    let bgra = scaler
+        .bgra(view, width, height)
+        .ok_or("frame is smaller than its header says")?;
+    let (w, h) = (
+        u16::try_from(width).map_err(|_| "frame too wide")?,
+        u16::try_from(height).map_err(|_| "frame too tall")?,
+    );
+    let mut out = Vec::with_capacity(bgra.len() / 10);
+    jpeg_encoder::Encoder::new(&mut out, JPEG_QUALITY)
+        .encode(&bgra, w, h, jpeg_encoder::ColorType::Bgra)
+        .map_err(|e| format!("jpeg: {e}"))?;
+    Ok(out)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -53,13 +126,29 @@ impl LiveHub {
                 }
             };
             while let Some(next) = frames.recv().await {
-                let encoded = match next {
-                    Ok(frame) => tokio::task::spawn_blocking(move || encode(frame))
-                        .await
-                        .unwrap_or_else(|_| Err("frame encoder panicked".into())),
+                let frame = match next {
+                    Ok(t3_devices::LiveFrame::Png(png)) => {
+                        tokio::task::spawn_blocking(move || decode_png(&png))
+                            .await
+                            .unwrap_or_else(|_| Err("screenshot decoder panicked".into()))
+                    }
+                    Ok(t3_devices::LiveFrame::Raw {
+                        width,
+                        height,
+                        stride,
+                        format,
+                        data,
+                    }) => Ok(LiveFrame {
+                        width,
+                        height,
+                        stride,
+                        format,
+                        data,
+                        jpeg: OnceLock::new(),
+                    }),
                     Err(error) => Err(error.to_string()),
                 };
-                match encoded {
+                match frame {
                     Ok(frame) => {
                         tx.send_replace(LiveState {
                             frame: Some(Arc::new(frame)),
@@ -84,86 +173,19 @@ impl LiveHub {
     }
 }
 
-/// Scales by a whole factor (box filter) and encodes as JPEG. The source size is kept, since
-/// emulators may already have scaled; `screen_*` is then corrected by the caller's screen size.
-fn encode(frame: t3_devices::LiveFrame) -> Result<LiveFrame, String> {
-    let (width, height, stride, format, data) = match frame {
-        t3_devices::LiveFrame::Raw {
-            width,
-            height,
-            stride,
-            format,
-            data,
-        } => (width, height, stride, format, data),
-        t3_devices::LiveFrame::Png(png) => {
-            let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
-                .map_err(|e| format!("screenshot: {e}"))?
-                .into_rgb8();
-            let (width, height) = image.dimensions();
-            (
-                width,
-                height,
-                width * 3,
-                PixelFormat::Rgb,
-                image.into_raw().into(),
-            )
-        }
-    };
-    let jpeg = scale_and_encode(width, height, stride, format, &data)?;
+fn decode_png(png: &[u8]) -> Result<LiveFrame, String> {
+    let image = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+        .map_err(|e| format!("screenshot: {e}"))?
+        .into_rgb8();
+    let (width, height) = image.dimensions();
     Ok(LiveFrame {
-        jpeg,
-        screen_width: width,
-        screen_height: height,
+        width,
+        height,
+        stride: width * 3,
+        format: PixelFormat::Rgb,
+        data: image.into_raw().into(),
+        jpeg: OnceLock::new(),
     })
-}
-
-pub fn scale_and_encode(
-    width: u32,
-    height: u32,
-    stride: u32,
-    format: PixelFormat,
-    data: &[u8],
-) -> Result<Vec<u8>, String> {
-    let factor = width.max(height).div_ceil(MAX_SIDE).max(1);
-    let (out_w, out_h) = (width / factor, height / factor);
-    let bpp = match format {
-        PixelFormat::Bgra => 4,
-        PixelFormat::Rgb => 3,
-    };
-    // A stride narrower than a row would read into the next row and past the end on the last.
-    if (stride as usize) < (width as usize) * bpp as usize
-        || (stride as usize) * (height as usize) > data.len()
-        || out_w == 0
-        || out_h == 0
-    {
-        return Err("frame is smaller than its header says".into());
-    }
-    let (r, b) = match format {
-        PixelFormat::Bgra => (2, 0),
-        PixelFormat::Rgb => (0, 2),
-    };
-    let mut rgb = Vec::with_capacity((out_w * out_h * 3) as usize);
-    let area = factor * factor;
-    for oy in 0..out_h {
-        for ox in 0..out_w {
-            let mut sum = [0u32; 3];
-            for dy in 0..factor {
-                let row = ((oy * factor + dy) * stride) as usize;
-                for dx in 0..factor {
-                    let px = row + ((ox * factor + dx) * bpp) as usize;
-                    sum[0] += u32::from(data[px + r]);
-                    sum[1] += u32::from(data[px + 1]);
-                    sum[2] += u32::from(data[px + b]);
-                }
-            }
-            rgb.extend(sum.map(|s| (s / area) as u8));
-        }
-    }
-    let mut jpeg = Vec::with_capacity(rgb.len() / 8);
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, JPEG_QUALITY)
-        .encode(&rgb, out_w, out_h, image::ExtendedColorType::Rgb8)
-        .map_err(|e| format!("jpeg: {e}"))?;
-    Ok(jpeg)
 }
 
 #[cfg(test)]
@@ -171,24 +193,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scales_bgra_to_fit_and_encodes_jpeg() {
-        // 2800 x 4 BGRA with padding: halves to 1400 x 2.
-        let (width, height, stride) = (2800u32, 4u32, 2800 * 4 + 64);
+    fn encodes_padded_bgra_as_jpeg_at_the_size_asked() {
+        let (width, height, stride) = (64u32, 8u32, 64 * 4 + 16);
         let mut data = vec![0u8; (stride * height) as usize];
         for px in data.chunks_mut(4) {
             px.copy_from_slice(&[255, 0, 0, 255]); // blue in BGRA
         }
-        let jpeg = scale_and_encode(width, height, stride, PixelFormat::Bgra, &data).unwrap();
-        let decoded = image::load_from_memory(&jpeg).unwrap().into_rgb8();
-        assert_eq!(decoded.dimensions(), (1400, 2));
+        let view = View {
+            width,
+            height,
+            stride,
+            format: PixelFormat::Bgra,
+            data: &data,
+        };
+        let full = jpeg(view, 4096, 4096, &mut Scaler::default()).unwrap();
+        assert_eq!(
+            image::load_from_memory(&full).unwrap().into_rgb8().dimensions(),
+            (64, 8)
+        );
+        let half = jpeg(view, 32, 32, &mut Scaler::default()).unwrap();
+        let decoded = image::load_from_memory(&half).unwrap().into_rgb8();
+        assert_eq!(decoded.dimensions(), (32, 4));
         let pixel = decoded.get_pixel(10, 1);
         assert!(pixel[2] > 200 && pixel[0] < 60, "{pixel:?}");
-    }
-
-    #[test]
-    fn refuses_frames_whose_stride_is_narrower_than_a_row() {
-        let data = vec![0u8; 16 * 4];
-        assert!(scale_and_encode(16, 4, 16, PixelFormat::Bgra, &data).is_err());
-        assert!(scale_and_encode(4, 4, 16, PixelFormat::Bgra, &data).is_ok());
     }
 }
