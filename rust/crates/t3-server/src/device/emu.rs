@@ -112,7 +112,11 @@ pub async fn serve(
                 }
                 if encoder.is_none() {
                     let Some(codec) = video::codec().await else {
-                        close(&mut sink, "ffmpeg with an H.264 encoder is not installed".into()).await;
+                        close(
+                            &mut sink,
+                            "ffmpeg with an H.264 encoder is not installed".into(),
+                        )
+                        .await;
                         return;
                     };
                     match Encoder::start(&frame, codec) {

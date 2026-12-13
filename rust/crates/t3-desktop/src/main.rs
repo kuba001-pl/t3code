@@ -8,6 +8,7 @@ mod composer;
 mod credentials;
 mod device_panel;
 mod device_stream;
+mod device_video;
 mod model_name;
 mod project_icon;
 mod session;

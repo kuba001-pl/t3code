@@ -31,7 +31,14 @@ pub async fn codec() -> Option<Codec> {
             for (codec, name) in [(Codec::Nvenc, "h264_nvenc"), (Codec::X264, "libx264")] {
                 let probe = Command::new("ffmpeg")
                     .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
-                    .args(["-f", "lavfi", "-i", "color=c=black:s=256x256", "-frames:v", "1"])
+                    .args([
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "color=c=black:s=256x256",
+                        "-frames:v",
+                        "1",
+                    ])
                     .args(["-c:v", name, "-f", "null", "-"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -67,11 +74,7 @@ impl Encoder {
         };
         let columns = frame.stride / bpp;
         // H.264 wants even sizes; a padded row is read as a wider image and cropped back.
-        let crop = format!(
-            "crop={}:{}:0:0",
-            frame.width & !1,
-            frame.height & !1
-        );
+        let crop = format!("crop={}:{}:0:0", frame.width & !1, frame.height & !1);
         let mut cmd = Command::new("ffmpeg");
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
             .args(["-f", "rawvideo", "-pix_fmt", pix_fmt, "-s"])
@@ -81,11 +84,34 @@ impl Encoder {
             Codec::Nvenc => cmd
                 .args(["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull"])
                 .args(["-zerolatency", "1", "-delay", "0", "-bf", "0", "-g", "600"])
-                .args(["-rc", "constqp", "-qp", "20", "-profile:v", "high", "-aud", "1"])
+                .args([
+                    "-rc",
+                    "constqp",
+                    "-qp",
+                    "20",
+                    "-profile:v",
+                    "high",
+                    "-aud",
+                    "1",
+                ])
                 .args(["-pix_fmt", if bpp == 4 { "bgr0" } else { "yuv420p" }]),
             Codec::X264 => cmd
-                .args(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency"])
-                .args(["-crf", "18", "-profile:v", "baseline", "-pix_fmt", "yuv420p"])
+                .args([
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-tune",
+                    "zerolatency",
+                ])
+                .args([
+                    "-crf",
+                    "18",
+                    "-profile:v",
+                    "baseline",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
                 .args(["-g", "600", "-x264-params", "aud=1:repeat-headers=1"]),
         };
         let mut child = cmd
@@ -179,7 +205,11 @@ impl AccessUnits {
         while let Some(start) = find(&self.buf, &Self::AUD, 0)
             && let Some(next) = find(&self.buf, &Self::AUD, start + Self::AUD.len())
         {
-            let end = if next > 0 && self.buf[next - 1] == 0 { next - 1 } else { next };
+            let end = if next > 0 && self.buf[next - 1] == 0 {
+                next - 1
+            } else {
+                next
+            };
             units.push(self.buf[..end].to_vec());
             self.buf.drain(..end);
         }
@@ -227,7 +257,9 @@ pub fn nal_units(data: &[u8]) -> Vec<&[u8]> {
 }
 
 pub fn is_key(unit: &[u8]) -> bool {
-    nal_units(unit).iter().any(|n| n.first().is_some_and(|b| b & 0x1f == 5))
+    nal_units(unit)
+        .iter()
+        .any(|n| n.first().is_some_and(|b| b & 0x1f == 5))
 }
 
 /// Turns Annex B access units into serve-sim's AVCC records: a decoder configuration
@@ -331,10 +363,16 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].0, TAG_DESCRIPTION);
         assert_eq!(&records[0].1[..6], &[1, 0x64, 0x00, 0x1f, 0xff, 0xe1]);
-        assert_eq!(records[1], (TAG_KEYFRAME, [&[0, 0, 0, 3][..], &idr].concat()));
+        assert_eq!(
+            records[1],
+            (TAG_KEYFRAME, [&[0, 0, 0, 3][..], &idr].concat())
+        );
         // The same parameter sets are not described again; a delta follows.
         let delta = [&AUD[..], &[0, 0, 0, 1, 0x41, 7]].concat();
         assert_eq!(packets.push(&unit)[0].0, TAG_KEYFRAME);
-        assert_eq!(packets.push(&delta), vec![(TAG_DELTA, vec![0, 0, 0, 2, 0x41, 7])]);
+        assert_eq!(
+            packets.push(&delta),
+            vec![(TAG_DELTA, vec![0, 0, 0, 2, 0x41, 7])]
+        );
     }
 }

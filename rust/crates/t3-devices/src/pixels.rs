@@ -39,7 +39,8 @@ pub fn fit_size(width: u32, height: u32, max_width: u32, max_height: u32) -> (u3
     if width == 0 || height == 0 || (width <= max_width && height <= max_height) {
         return (width, height);
     }
-    let scale = (f64::from(max_width) / f64::from(width)).min(f64::from(max_height) / f64::from(height));
+    let scale =
+        (f64::from(max_width) / f64::from(width)).min(f64::from(max_height) / f64::from(height));
     (
         ((f64::from(width) * scale).round() as u32).clamp(1, width),
         ((f64::from(height) * scale).round() as u32).clamp(1, height),
@@ -113,7 +114,11 @@ fn pack_rows_into(view: View<'_>, mut out: Vec<u8>) -> Vec<u8> {
         return out;
     }
     out.reserve(row * view.height as usize);
-    for line in view.data.chunks(view.stride as usize).take(view.height as usize) {
+    for line in view
+        .data
+        .chunks(view.stride as usize)
+        .take(view.height as usize)
+    {
         out.extend_from_slice(&line[..row]);
     }
     out
@@ -122,7 +127,11 @@ fn pack_rows_into(view: View<'_>, mut out: Vec<u8>) -> Vec<u8> {
 fn rgb_to_bgra(view: View<'_>) -> Vec<u8> {
     let row = (view.width * 3) as usize;
     let mut out = Vec::with_capacity(view.width as usize * view.height as usize * 4);
-    for line in view.data.chunks(view.stride as usize).take(view.height as usize) {
+    for line in view
+        .data
+        .chunks(view.stride as usize)
+        .take(view.height as usize)
+    {
         for px in line[..row].as_chunks::<3>().0 {
             out.extend_from_slice(&[px[2], px[1], px[0], 255]);
         }
@@ -148,7 +157,11 @@ mod tests {
         let mut data = vec![0u8; (stride * height) as usize];
         for y in 0..height as usize {
             for x in 0..width as usize {
-                let px = if x < 4 { [255, 0, 0, 255] } else { [0, 0, 255, 255] };
+                let px = if x < 4 {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                };
                 data[y * stride as usize + x * 4..][..4].copy_from_slice(&px);
             }
         }

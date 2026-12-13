@@ -1,10 +1,10 @@
-//! One device's live screen and input, over the server's device-hub routes (the same ones the
-//! web panel uses): the AVCC stream's JPEG records for frames, and the serve-sim input socket for
-//! touches, buttons and HID keys.
+//! One device's live screen and input, over the server's device-hub routes: frames from
+//! [`device_video`] (shared memory on the server's machine, the AVCC stream otherwise), and the
+//! serve-sim input socket for touches, buttons and HID keys.
 //!
-//! Frames are decoded on the network runtime; only the newest one is handed to GPUI, which
-//! repaints once per new frame. A still screen sends nothing and draws nothing. Dropping the
-//! entity closes both connections, which stops the server's frame source.
+//! Only the newest frame is handed to GPUI, which repaints once per new frame. A still screen
+//! sends nothing and draws nothing. Dropping the entity closes both connections, which stops the
+//! server's frame source.
 
 use std::sync::Arc;
 
@@ -16,6 +16,7 @@ use tokio_tungstenite::tungstenite::Message;
 use url::Url;
 
 use crate::bridge;
+use crate::device_video::{self, Target, VideoFrame};
 
 pub const HUB: &str = "api/device-hub/vendor";
 
@@ -42,6 +43,10 @@ struct InputState {
 
 pub struct DeviceStream {
     pub image: Option<Arc<RenderImage>>,
+    /// The device's screen in its own pixels, from the newest frame.
+    pub screen: Option<(u32, u32)>,
+    /// The size the panel draws the screen at, which frames are scaled to.
+    pub target: Arc<Target>,
     pub status: Status,
     pub input_connected: bool,
     pub input_detail: Option<SharedString>,
@@ -56,14 +61,15 @@ fn hub_url(base: &Url, path: &str) -> Option<Url> {
 
 impl DeviceStream {
     pub fn new(base: Url, token: String, device: String, cx: &mut Context<Self>) -> Self {
-        let device_path = url_escape(&device);
-        let (frames_tx, mut frames) =
-            watch::channel::<Option<Result<Arc<RenderImage>, String>>>(None);
-        let video = hub_url(
-            &base,
-            &format!("serve-sim/helper/{device_path}/stream.avcc"),
-        );
-        let video_task = bridge::spawn_task(read_video(video, token.clone(), frames_tx));
+        let (frames_tx, mut frames) = watch::channel::<Option<Result<VideoFrame, String>>>(None);
+        let target = Arc::new(Target::default());
+        let video_task = bridge::spawn_task(device_video::run(
+            base.clone(),
+            token.clone(),
+            device.clone(),
+            target.clone(),
+            frames_tx,
+        ));
 
         let (input, input_rx) = mpsc::unbounded_channel();
         let (input_state_tx, mut input_state) = watch::channel(InputState::default());
@@ -80,10 +86,11 @@ impl DeviceStream {
                 let next = frames.borrow_and_update().clone();
                 let alive = this.update(cx, |this, cx| {
                     match next {
-                        Some(Ok(image)) => {
-                            if let Some(old) = this.image.replace(image) {
+                        Some(Ok(frame)) => {
+                            if let Some(old) = this.image.replace(frame.image) {
                                 cx.drop_image(old, None);
                             }
+                            this.screen = Some(frame.screen);
                             this.status = Status::Streaming;
                         }
                         Some(Err(error)) => this.status = Status::Failed(error.into()),
@@ -111,6 +118,8 @@ impl DeviceStream {
         });
         Self {
             image: None,
+            screen: None,
+            target,
             status: Status::Connecting,
             input_connected: false,
             input_detail: None,
@@ -149,7 +158,7 @@ impl DeviceStream {
     }
 }
 
-fn url_escape(segment: &str) -> String {
+pub fn url_escape(segment: &str) -> String {
     segment
         .bytes()
         .map(|b| {
@@ -160,82 +169,6 @@ fn url_escape(segment: &str) -> String {
             }
         })
         .collect()
-}
-
-/// Reads AVCC records, decoding each JPEG "seed" into a BGRA image. Reconnects after a drop.
-async fn read_video(
-    url: Option<Url>,
-    token: String,
-    frames: watch::Sender<Option<Result<Arc<RenderImage>, String>>>,
-) {
-    let Some(url) = url else {
-        let _ = frames.send(Some(Err("invalid server URL".into())));
-        return;
-    };
-    let client = reqwest::Client::new();
-    loop {
-        let response = client.get(url.clone()).bearer_auth(&token).send().await;
-        let mut response = match response {
-            Ok(response) if response.status().is_success() => response,
-            Ok(response) => {
-                let status = response.status();
-                let body: Value = response.json().await.unwrap_or(Value::Null);
-                let message = body
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| format!("Stream failed (HTTP {status})."), str::to_owned);
-                let _ = frames.send(Some(Err(message)));
-                return;
-            }
-            Err(error) => {
-                let _ = frames.send(Some(Err(format!("Stream failed: {error}"))));
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                continue;
-            }
-        };
-        let mut buffer: Vec<u8> = Vec::new();
-        while let Ok(Some(chunk)) = response.chunk().await {
-            buffer.extend_from_slice(&chunk);
-            let mut offset = 0;
-            let mut newest: Option<(usize, usize)> = None;
-            while buffer.len() - offset >= 4 {
-                let len =
-                    u32::from_be_bytes(buffer[offset..offset + 4].try_into().expect("4")) as usize;
-                if buffer.len() - offset - 4 < len {
-                    break;
-                }
-                if len >= 1 && buffer[offset + 4] == 4 {
-                    newest = Some((offset + 5, offset + 4 + len));
-                }
-                offset += 4 + len;
-            }
-            // Only the newest whole frame in this read is worth decoding.
-            if let Some((start, end)) = newest
-                && let Some(image) = decode_jpeg(&buffer[start..end])
-            {
-                frames.send_replace(Some(Ok(image)));
-            }
-            buffer.drain(..offset);
-            if frames.is_closed() {
-                return;
-            }
-        }
-        if frames.is_closed() {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    }
-}
-
-fn decode_jpeg(jpeg: &[u8]) -> Option<Arc<RenderImage>> {
-    let mut rgba = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
-        .ok()?
-        .into_rgba8();
-    // GPUI's images are BGRA.
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
 }
 
 /// Keeps the input socket open (reconnecting after a drop) and forwards queued messages.

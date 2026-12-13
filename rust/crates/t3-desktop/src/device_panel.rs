@@ -711,13 +711,11 @@ impl DevicePanel {
 
     /// Maps a window position into the shown frame, as normalized 0..1 coordinates.
     fn normalized(&self, position: gpui_kit::Point<Pixels>, cx: &App) -> Option<(f32, f32)> {
-        let image = self.stream()?.read(cx).image.as_ref()?;
-        let size = image.size(0);
-        let fitted = fit(
-            self.view_bounds.get(),
-            size.width.0 as f32,
-            size.height.0 as f32,
-        )?;
+        self.stream()?.read(cx).image.as_ref()?;
+        let fitted = self.view_bounds.get();
+        if fitted.size.width <= px(0.) || fitted.size.height <= px(0.) {
+            return None;
+        }
         let x = f32::from(position.x - fitted.origin.x) / f32::from(fitted.size.width);
         let y = f32::from(position.y - fitted.origin.y) / f32::from(fitted.size.height);
         ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then_some((x, y))
@@ -773,20 +771,50 @@ fn agent_opened(
     opened
 }
 
-/// The largest rectangle with the image's aspect ratio, centered in `bounds`.
-fn fit(bounds: Bounds<Pixels>, width: f32, height: f32) -> Option<Bounds<Pixels>> {
-    let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-    if width <= 0. || height <= 0. || bw <= 0. || bh <= 0. {
+/// The screen's place in `bounds`: the largest rectangle with the screen's aspect ratio,
+/// centered, on whole device pixels. Also its size in device pixels, which frames are scaled to.
+fn screen_rect(
+    bounds: Bounds<Pixels>,
+    (width, height): (u32, u32),
+    scale: f32,
+) -> Option<(Bounds<Pixels>, (u32, u32))> {
+    let (bw, bh) = (
+        f32::from(bounds.size.width) * scale,
+        f32::from(bounds.size.height) * scale,
+    );
+    if width == 0 || height == 0 || bw < 1. || bh < 1. {
         return None;
     }
-    let scale = (bw / width).min(bh / height);
-    let (w, h) = (width * scale, height * scale);
+    let fit = (bw / width as f32).min(bh / height as f32);
+    let (w, h) = (
+        (width as f32 * fit).floor().max(1.),
+        (height as f32 * fit).floor().max(1.),
+    );
+    let rect = native_rect(bounds, w as u32, h as u32, scale)?;
+    Some((rect, (w as u32, h as u32)))
+}
+
+/// A `width` x `height` device-pixel rectangle centered in `bounds` on whole device pixels, so an
+/// image that size paints texel for pixel. `None` when it does not fit.
+fn native_rect(
+    bounds: Bounds<Pixels>,
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> Option<Bounds<Pixels>> {
+    let (bw, bh) = (
+        f32::from(bounds.size.width) * scale,
+        f32::from(bounds.size.height) * scale,
+    );
+    let (w, h) = (width as f32, height as f32);
+    if w > bw + 0.5 || h > bh + 0.5 || w < bw - 2.5 && h < bh - 2.5 {
+        return None;
+    }
+    let x = (f32::from(bounds.origin.x) * scale + (bw - w) / 2.).round();
+    let y = (f32::from(bounds.origin.y) * scale + (bh - h) / 2.).round();
     Some(Bounds::new(
-        gpui_kit::point(
-            bounds.origin.x + px((bw - w) / 2.),
-            bounds.origin.y + px((bh - h) / 2.),
-        ),
-        gpui_kit::size(px(w), px(h)),
+        gpui_kit::point(px(x / scale), px(y / scale)),
+        gpui_kit::size(px(w / scale), px(h / scale)),
     ))
 }
 
@@ -1493,32 +1521,49 @@ impl DevicePanel {
         let input_connected = stream.input_connected;
         let input_detail = stream.input_detail.clone();
         let bounds = self.view_bounds.clone();
-        // Absolute, so the frame's own size never stretches the panel; the image fits inside.
+        let screen_size = stream.screen;
+        let target = stream.target.clone();
+        // `fitDeviceFrame`: the screen fills the height beside the rail's 56px inset. Absolute, so
+        // the frame's own size never stretches the panel.
         let screen = div()
             .absolute()
-            .top(px(12.))
-            .bottom(px(12.))
-            .left(px(12.))
+            .top_0()
+            .bottom_0()
+            .left_0()
             .right(px(56.))
-            // Painted directly, fitted to the box: one sprite upload per new frame, nothing else.
+            // Painted directly: one sprite upload per new frame, nothing else. Frames arrive at
+            // the drawn size in device pixels and are placed on whole pixels, so they paint 1:1.
             .child(
                 canvas(
-                    move |b, _, _| bounds.set(b),
-                    move |b, (), window, _| {
-                        if let Some(image) = image {
-                            let size = image.size(0);
-                            if let Some(fitted) = fit(b, size.width.0 as f32, size.height.0 as f32)
-                            {
-                                let _ = window.paint_image(
-                                    b,
-                                    fitted,
-                                    gpui_kit::Corners::default(),
-                                    image,
-                                    0,
-                                    false,
-                                );
-                            }
+                    move |b, window, _| {
+                        let scale = window.scale_factor();
+                        let drawn = screen_size.and_then(|s| screen_rect(b, s, scale));
+                        if let Some((_, (w, h))) = drawn {
+                            target.set(w, h);
                         }
+                        drawn
+                    },
+                    move |_, drawn, window, _| {
+                        let (Some(image), Some((rect, _))) = (image, drawn) else {
+                            return;
+                        };
+                        bounds.set(rect);
+                        let size = image.size(0);
+                        let place = native_rect(
+                            rect,
+                            size.width.0.max(0) as u32,
+                            size.height.0.max(0) as u32,
+                            window.scale_factor(),
+                        )
+                        .unwrap_or(rect);
+                        let _ = window.paint_image(
+                            place,
+                            place,
+                            gpui_kit::Corners::default(),
+                            image,
+                            0,
+                            false,
+                        );
                     },
                 )
                 .size_full(),

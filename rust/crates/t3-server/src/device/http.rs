@@ -382,7 +382,10 @@ async fn local_frames(
                     return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
                 }
             };
-            (path, Some(tokio::spawn(write_ring(hub, writer)).abort_handle()))
+            (
+                path,
+                Some(tokio::spawn(write_ring(hub, writer)).abort_handle()),
+            )
         }
     };
     let proof = dir.join(format!("t3-local-{id}"));

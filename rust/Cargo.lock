@@ -7063,6 +7063,7 @@ dependencies = [
  "serde",
  "serde_json",
  "t3-client",
+ "t3-devices",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "url",

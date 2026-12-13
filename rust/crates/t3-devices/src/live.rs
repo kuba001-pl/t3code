@@ -301,6 +301,13 @@ impl FrameRing {
         Ok(Some((slot.seq, frame)))
     }
 
+    /// Whether a frame newer than `seen` is published (one header read, nothing copied).
+    pub fn has_new(&self, seen: u64) -> bool {
+        let mut header = [0u8; 64 + 32 * SLOT_RECS];
+        self.file.read_exact_at(&mut header, 0).is_ok()
+            && latest_slot(&header, self.len, seen).is_some()
+    }
+
     /// Asks the simulator to publish every present for the next few seconds; call about once a
     /// second while watching. Rings this crate writes ignore it.
     pub fn want_frames(&self) {

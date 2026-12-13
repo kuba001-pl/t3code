@@ -208,7 +208,10 @@ mod tests {
         };
         let full = jpeg(view, 4096, 4096, &mut Scaler::default()).unwrap();
         assert_eq!(
-            image::load_from_memory(&full).unwrap().into_rgb8().dimensions(),
+            image::load_from_memory(&full)
+                .unwrap()
+                .into_rgb8()
+                .dimensions(),
             (64, 8)
         );
         let half = jpeg(view, 32, 32, &mut Scaler::default()).unwrap();
