@@ -761,7 +761,8 @@ impl DeviceBackend for AndroidBackend {
         while self
             .shell(
                 &serial,
-                &format!("kill -0 {pid} 2>/dev/null && echo running"),
+                // `|| true`: once it has exited, the probe must not fail the shell call.
+                &format!("kill -0 {pid} 2>/dev/null && echo running || true"),
             )
             .await?
             .contains("running")
@@ -908,8 +909,9 @@ struct RemoteRecording {
 impl Drop for RemoteRecording {
     fn drop(&mut self) {
         let Some(adb) = &self.adb else { return };
+        // Matched by pid, not `pkill -f`: that would match (and kill) this shell first.
         let script = format!(
-            "pkill -INT -f {path}; sleep 1; rm -f {path}",
+            "for p in $(pidof screenrecord); do grep -q {path} /proc/$p/cmdline && kill -INT $p; done; sleep 1; rm -f {path}",
             path = shell_quote(&self.path)
         );
         let child = std::process::Command::new(adb)
