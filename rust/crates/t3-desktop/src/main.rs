@@ -3,6 +3,7 @@
 mod assets;
 #[cfg(debug_assertions)]
 mod automation;
+mod branch_toolbar;
 mod bridge;
 mod composer;
 mod credentials;

@@ -284,10 +284,6 @@ impl ThreadView {
 
     fn draft(&self, project_title: Option<SharedString>, cx: &App) -> AnyElement {
         let theme = theme(cx);
-        let (mode_label, mode_icon) =
-            crate::ui::runtime_mode_label(self.session.read(cx).draft_runtime_mode);
-        let session = self.session.clone();
-        let hover = theme.accent;
         let headline = div()
             .flex()
             .justify_center()
@@ -313,27 +309,6 @@ impl ThreadView {
             .pb(px(68.))
             .child(content_lane(headline))
             .child(self.composer.clone())
-            .child(content_lane(
-                div().flex().justify_end().pt(px(8.)).pr(px(8.)).child(
-                    div()
-                        .id("draft-runtime-mode")
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .h(px(24.))
-                        .px_2()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .hover(move |style| style.bg(hover))
-                        .child(icon(mode_icon, px(14.), theme.muted_foreground))
-                        .child(mode_label)
-                        .on_click(move |_, _, cx| {
-                            session.update(cx, Session::cycle_draft_runtime_mode);
-                        }),
-                ),
-            ))
             .into_any_element()
     }
 

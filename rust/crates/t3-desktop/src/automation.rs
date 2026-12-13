@@ -241,6 +241,26 @@ fn run(
             .update(cx, |drawer, cx| drawer.request_close(None, cx)),
         // `frames`: logs terminal frame intervals and paint times since the last call.
         "frames" => eprintln!("[frames] {}", crate::terminal::frames::summary()),
+        // The draft's branch toolbar: `branch-menu`, `branch-mode local|worktree`,
+        // `branch-picker`, `branch-search <text>`, `branch-pick <index>`.
+        "branch-menu" => workspace
+            .branch_toolbar
+            .update(cx, |toolbar, cx| toolbar.toggle_menu(window, cx)),
+        "branch-mode" => workspace.branch_toolbar.update(cx, |toolbar, cx| {
+            toolbar.set_new_worktree(rest == "worktree", cx);
+        }),
+        "branch-picker" => workspace
+            .branch_toolbar
+            .update(cx, |toolbar, cx| toolbar.toggle_picker(window, cx)),
+        "branch-search" => workspace
+            .branch_toolbar
+            .update(cx, |toolbar, cx| toolbar.set_query(rest, window, cx)),
+        "branch-pick" => {
+            let index = rest.parse().map_err(|_| "branch-pick <index>")?;
+            workspace
+                .branch_toolbar
+                .update(cx, |toolbar, cx| toolbar.pick(index, cx));
+        }
         // `confirm` / `cancel`: answers the open confirmation dialog.
         "confirm" | "cancel" => workspace.answer_confirm(command == "confirm", window, cx),
         // `terminal-type <text>`: `\n` becomes Enter.

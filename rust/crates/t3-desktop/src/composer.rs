@@ -39,6 +39,8 @@ pub struct Composer {
     /// The model the next send uses; reset to the thread's when the thread changes.
     model: Option<ModelSelection>,
     picker_open: bool,
+    /// The draft's branch toolbar (`ComposerSurface.ContextStrip`), set by the workspace.
+    pub context_strip: Option<gpui_kit::AnyView>,
     /// The provider tab the picker shows.
     picker_provider: Option<String>,
     /// The pending question's request, its draft answers by question id, and the question the
@@ -95,6 +97,7 @@ impl Composer {
             placeholder: PLACEHOLDER,
             model: None,
             picker_open: false,
+            context_strip: None,
             picker_provider: None,
             question_request: None,
             drafts: HashMap::new(),
@@ -936,6 +939,7 @@ fn stop_button(theme: &Theme, stopping: bool, cx: &Context<Composer>) -> AnyElem
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
+        let is_draft = matches!(self.session.read(cx).selection, Selection::Draft(_));
         self.sync_question(window, cx);
         self.typed_answer(cx);
         let question = self.active_question(cx);
@@ -1227,7 +1231,10 @@ impl Render for Composer {
                     .children(question.as_ref().map(|(_, questions, index)| {
                         self.question_banner(questions, *index, &theme, cx)
                     }))
-                    .child(card),
+                    .child(card)
+                    .when(is_draft, |column| {
+                        column.children(self.context_strip.clone())
+                    }),
             )
             .into_any_element()
     }

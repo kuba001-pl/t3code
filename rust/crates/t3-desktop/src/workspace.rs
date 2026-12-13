@@ -33,6 +33,7 @@ pub struct Workspace {
     pub device_panel: Entity<DevicePanel>,
     pub right_panel_open: bool,
     pub terminal: Entity<TerminalDrawer>,
+    pub branch_toolbar: Entity<crate::branch_toolbar::BranchToolbar>,
     /// A destructive confirmation waiting for an answer (`ConfirmDialogHost`).
     confirm: Option<PendingConfirm>,
 }
@@ -49,6 +50,11 @@ impl Workspace {
         let session = cx.new(Session::new);
         let composer = cx.new(|cx| Composer::new(session.clone(), window, cx));
         let sidebar = cx.new(|cx| Sidebar::new(session.clone(), window, cx));
+        let branch_toolbar =
+            cx.new(|cx| crate::branch_toolbar::BranchToolbar::new(session.clone(), window, cx));
+        composer.update(cx, |composer, _| {
+            composer.context_strip = Some(branch_toolbar.clone().into());
+        });
         let thread_view = cx.new(|cx| ThreadView::new(session.clone(), composer.clone(), cx));
         let device_panel = cx.new(|cx| DevicePanel::new(session.clone(), cx));
         let server_input =
@@ -101,6 +107,7 @@ impl Workspace {
             device_panel,
             right_panel_open: false,
             terminal,
+            branch_toolbar,
             confirm: None,
         }
     }
