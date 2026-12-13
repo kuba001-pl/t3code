@@ -29,6 +29,7 @@ pub struct GitCommandError {
     pub exit_code: Option<i32>,
     pub stdout_length: Option<usize>,
     pub stderr_length: Option<usize>,
+    pub output_length: Option<usize>,
     pub reason: Option<&'static str>,
     pub detail: String,
     pub cause: Option<Value>,
@@ -44,6 +45,7 @@ impl GitCommandError {
             exit_code: None,
             stdout_length: None,
             stderr_length: None,
+            output_length: None,
             reason: None,
             detail: detail.into(),
             cause: None,
@@ -75,6 +77,9 @@ impl GitCommandError {
         }
         if let Some(n) = self.stderr_length {
             map.insert("stderrLength".into(), json!(n));
+        }
+        if let Some(n) = self.output_length {
+            map.insert("outputLength".into(), json!(n));
         }
         if let Some(reason) = self.reason {
             map.insert("reason".into(), json!(reason));
@@ -226,6 +231,8 @@ pub struct Opts {
     pub stdin: Option<String>,
     pub env: Vec<(String, String)>,
     pub fallback_detail: Option<String>,
+    pub append_truncation_marker: bool,
+    pub stop_at_output_limit: bool,
 }
 
 impl Opts {
@@ -255,13 +262,29 @@ pub async fn exec(
         allow_non_zero_exit: true,
         timeout_ms: opts.timeout_ms,
         max_output_bytes: opts.max_output_bytes,
-        append_truncation_marker: false,
+        append_truncation_marker: opts.append_truncation_marker,
         not_found_detail: None,
         host_language: true,
+        stop_at_limit: opts.stop_at_output_limit,
     };
     let result = process::run(run)
         .await
         .map_err(|error| GitCommandError::from_vcs(operation, cwd, args.len(), &error))?;
+    if !opts.append_truncation_marker
+        && let Some(length) = result.stdout_overflow_length
+    {
+        let max = opts.max_output_bytes.unwrap_or(1_000_000);
+        return Err(GitCommandError {
+            argument_count: Some(args.len()),
+            output_length: Some(length),
+            ..GitCommandError::new(
+                operation,
+                "git",
+                cwd,
+                format!("Git output exceeded {max} bytes and was truncated."),
+            )
+        });
+    }
     if opts.allow_non_zero_exit || result.exit_code == 0 {
         return Ok(result);
     }
@@ -452,7 +475,7 @@ pub struct Base {
     pub comparison_ref: String,
 }
 
-async fn resolve_comparison_base_ref(cwd: &str, base_ref: &str) -> Option<Base> {
+pub async fn resolve_comparison_base_ref(cwd: &str, base_ref: &str) -> Option<Base> {
     let comparison = if base_ref.starts_with("refs/heads/") || base_ref.starts_with("refs/remotes/")
     {
         base_ref.to_owned()
