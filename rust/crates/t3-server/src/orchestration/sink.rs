@@ -29,6 +29,10 @@ pub struct Event {
 
 impl Event {
     pub fn new(thread_id: &str, kind: &'static str, occurred_at: &str, payload: Value) -> Self {
+        let payload = match kind {
+            "run.created" | "run.updated" => super::commands::canonical_run(payload),
+            _ => payload,
+        };
         Self {
             id: super::ids::event(),
             thread_id: thread_id.to_owned(),

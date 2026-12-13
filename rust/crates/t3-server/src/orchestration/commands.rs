@@ -1707,6 +1707,43 @@ pub fn canonical_provider_thread(value: Value) -> Value {
     reorder(value, KEYS)
 }
 
+/// `OrchestrationV2Run` in schema order, as Node's event encode writes it.
+pub fn canonical_run(value: Value) -> Value {
+    const KEYS: &[&str] = &[
+        "id",
+        "threadId",
+        "ordinal",
+        "providerInstanceId",
+        "modelSelection",
+        "providerThreadId",
+        "userMessageId",
+        "rootNodeId",
+        "activeAttemptId",
+        "status",
+        "queuePosition",
+        "queueHeld",
+        "explicitQueue",
+        "steerWhenReadyRunId",
+        "requestedAt",
+        "startedAt",
+        "completedAt",
+        "checkpointId",
+        "contextHandoffId",
+        "restartContinuationOfRunId",
+        "manualContinuationOfRunId",
+        "usageLimitContinuationOfRunId",
+        "delegatedTaskId",
+        "workStartedAt",
+        "restartCancelledBackgroundWork",
+        "sourcePlanRef",
+        "delegatedCompletion",
+        "workspacePreparation",
+        "freshContext",
+        "outputSchema",
+    ];
+    reorder(value, KEYS)
+}
+
 pub fn reorder(value: Value, keys: &[&str]) -> Value {
     let Value::Object(mut object) = value else {
         return value;
