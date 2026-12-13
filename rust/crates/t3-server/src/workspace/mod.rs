@@ -5,12 +5,15 @@
 // Failures carry the whole wire context (paths, causes) and are built once per failed request.
 #![allow(clippy::result_large_err)]
 
+pub mod editor;
 pub mod entries;
 pub mod files;
 pub mod known;
 pub mod paths;
+pub mod projects;
 pub mod search;
 pub mod wire;
+pub mod worktree_setup;
 
 use serde_json::{Map, Value, json};
 
@@ -32,6 +35,18 @@ fn scope(tag: &str) -> Option<&'static str> {
         | "projects.searchEntries"
         | "projects.searchContents" => FILESYSTEM_READ,
         "projects.writeFile" => FILESYSTEM_WRITE,
+        "workspace.listFolders"
+        | "workspace.scanFolders"
+        | "workspace.taskFolder"
+        | "workspace.layoutCommands" => FILESYSTEM_READ,
+        "workspace.addTaskFolderRepository" => "source-control:write",
+        "workspace.approveLayoutCommands" => "terminal:operate",
+        "projects.ensureScratch"
+        | "projects.createNew"
+        | "projects.createFromThread"
+        | "shell.openInEditor"
+        | "worktreeSetup.cancel" => "orchestration:operate",
+        "subscribeWorktreeSetup" => "orchestration:read",
         _ => return None,
     })
 }
@@ -264,6 +279,85 @@ async fn handle(state: &SharedState, tag: &str, payload: &Value) -> Result<Reply
                     message,
                 )),
             }
+        }
+        "projects.ensureScratch" => match projects::ensure_scratch(state).await {
+            Ok(result) => success(result),
+            Err(error) => fail(error),
+        },
+        "projects.createNew" => {
+            let name = non_blank(payload, "name")?.trim();
+            match projects::create_new(state, name).await {
+                Ok(result) => success(result),
+                Err(error) => fail(error),
+            }
+        }
+        "projects.createFromThread" => {
+            let thread_id = non_blank(payload, "threadId")?;
+            match projects::create_from_thread(state, thread_id).await {
+                Ok(result) => success(result),
+                Err(error) => fail(error),
+            }
+        }
+        "workspace.listFolders" => {
+            let project_id = non_blank(payload, "projectId")?;
+            match projects::list_folders(state, project_id).await {
+                Ok(result) => success(result),
+                Err(error) => fail(error),
+            }
+        }
+        "workspace.scanFolders" => {
+            let root = non_blank(payload, "workspaceRoot")?;
+            match projects::scan_folders(root, 128) {
+                Ok(result) => success(result),
+                Err(error) => fail(error),
+            }
+        }
+        "workspace.taskFolder" => {
+            let worktree_path = non_blank(payload, "worktreePath")?.trim();
+            match projects::task_folder(state, worktree_path).await {
+                Ok(result) => success(result),
+                Err(error) => fail(error),
+            }
+        }
+        "workspace.layoutCommands" => {
+            let project_id = non_blank(payload, "projectId")?;
+            match projects::layout_commands(state, project_id).await {
+                Ok(result) => success(result),
+                Err(error) => fail(error),
+            }
+        }
+        "workspace.approveLayoutCommands" => {
+            let project_id = non_blank(payload, "projectId")?;
+            let approvals = payload["approvals"].as_array().cloned().unwrap_or_default();
+            match projects::approve_layout_commands(state, project_id, &approvals).await {
+                Ok(result) => success(result),
+                Err(error) => fail(error),
+            }
+        }
+        "workspace.addTaskFolderRepository" => {
+            let thread_id = non_blank(payload, "threadId")?;
+            let repository = non_blank(payload, "repositoryPath")?;
+            match projects::add_task_folder_repository(state, thread_id, repository).await {
+                Ok(result) => success(result),
+                Err(error) => fail(error),
+            }
+        }
+        "shell.openInEditor" => {
+            if !editor::is_known(opt_str(payload, "editor").unwrap_or_default()) {
+                return Err(wire::die(editor::editor_decode_error()));
+            }
+            match editor::launch(payload) {
+                Ok(()) => success(Value::Null),
+                Err(error) => fail(error),
+            }
+        }
+        "subscribeWorktreeSetup" => {
+            let thread_id = non_blank(payload, "threadId")?;
+            Reply::Feed(worktree_setup::subscribe(thread_id))
+        }
+        "worktreeSetup.cancel" => {
+            let thread_id = non_blank(payload, "threadId")?;
+            success(json!({"cancelled": worktree_setup::cancel(thread_id)}))
         }
         _ => return Err(wire::die(format!("Unknown request tag: {tag}"))),
     })
