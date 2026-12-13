@@ -471,6 +471,95 @@ pub async fn summary(state: &SharedState, reference: &Ref) -> Result<Value, Valu
     Ok(Value::Object(out))
 }
 
+/// `decodePullRequestStacksJson`: the first stack a stacks read lists.
+fn decode_stack(raw: &Value) -> Result<Value, ()> {
+    let stacks = raw.as_array().ok_or(())?;
+    let Some(stack) = stacks.first() else {
+        return Ok(Value::Null);
+    };
+    let number = stack["number"].as_i64().ok_or(())?;
+    let url = stack["url"].as_str().ok_or(())?;
+    let base = match &stack["base"] {
+        Value::String(base) => base.clone(),
+        other => other["ref"].as_str().ok_or(())?.to_owned(),
+    };
+    let id = match &stack["id"] {
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        _ => trimmed(&stack["node_id"]).unwrap_or_else(|| number.to_string()),
+    };
+    let mut layers = Vec::new();
+    for pr in stack["pull_requests"].as_array().ok_or(())? {
+        let mut layer = Map::new();
+        if let Some(title) = pr["title"].as_str() {
+            layer.insert("title".into(), json!(title));
+        }
+        if let Some(draft) = pr["draft"].as_bool() {
+            layer.insert("isDraft".into(), json!(draft));
+        }
+        if let Some(sha) = pr["head"]["sha"].as_str() {
+            layer.insert("headSha".into(), json!(sha));
+        }
+        layer.insert("number".into(), json!(pr["number"].as_i64().ok_or(())?));
+        layer.insert(
+            "headBranch".into(),
+            json!(pr["head"]["ref"].as_str().ok_or(())?),
+        );
+        layer.insert(
+            "state".into(),
+            json!(listing::to_state(
+                &json!({"state": pr["state"], "mergedAt": pr["merged_at"]})
+            )),
+        );
+        layers.push(Value::Object(layer));
+    }
+    Ok(json!({
+        "id": id,
+        "number": number,
+        "url": trimmed(&stack["html_url"]).unwrap_or_else(|| url.to_owned()),
+        "base": base,
+        "layers": layers,
+    }))
+}
+
+/// `stack`: the stack a pull request is a layer of, with each layer's details by default.
+pub async fn stack(state: &SharedState, reference: &Ref) -> Result<Value, Value> {
+    let project = require_project(state, reference).await?;
+    let settings = crate::forge::settings(state);
+    let (owner, name) = project
+        .repository
+        .split_once('/')
+        .map(|(o, n)| (o.to_owned(), n.to_owned()))
+        .unwrap_or_default();
+    let invalid = || {
+        json!({
+            "_tag": "PullRequestOperationError",
+            "operation": "stack",
+            "detail": "GitHub returned an invalid stack.",
+        })
+    };
+    let read = |path: String| {
+        let settings = &settings;
+        let host = project.host.clone();
+        async move {
+            github::rest_get(settings, &host, "getPullRequestStack", &path, false)
+                .await
+                .map_err(|e| github_failure("stack", "getChangeRequestStack", &e))
+        }
+    };
+    let listed = read(format!(
+        "repos/{owner}/{name}/stacks?pull_request={}",
+        reference.number
+    ))
+    .await?;
+    let stack = decode_stack(&listed).map_err(|()| invalid())?;
+    if stack.is_null() {
+        return Ok(stack);
+    }
+    let detailed = read(format!("repos/{owner}/{name}/stacks/{}", stack["number"])).await?;
+    decode_stack(&json!([detailed])).map_err(|()| invalid())
+}
+
 const STATS_QUERY: &str = "query PullRequestStats($owner:String!,$name:String!,$number:Int!){repository(owner:$owner name:$name){pullRequest(number:$number){additions deletions}}}";
 const LIST_STATS_TTL_MS: i64 = 60_000;
 

@@ -428,12 +428,20 @@ pub async fn dispatch(
             | "pullRequests.preview"
             | "pullRequests.summary"
             | "pullRequests.listStats"
+            | "pullRequests.stack"
             | "subscribeProjectClones"
+            | "projectClone.cancel"
+            | "projectClone.retry"
     );
     if !handled {
         return None;
     }
-    if let Some(denied) = require(session, &[READ]) {
+    let scope = if tag.starts_with("projectClone.") {
+        "source-control:write"
+    } else {
+        READ
+    };
+    if let Some(denied) = require(session, &[scope]) {
         return Some(denied);
     }
     Some(match tag {
@@ -442,13 +450,18 @@ pub async fn dispatch(
         "pullRequests.subscribeLinkedThreadRefreshes" => Reply::Stream(Vec::new()),
         // No clone jobs run on this server yet (`projectClone.*`).
         "subscribeProjectClones" => Reply::Stream(vec![json!([])]),
+        // With no clone ever tracked, nothing is running to cancel or failed to retry.
+        "projectClone.cancel" | "projectClone.retry" => success(json!({"applied": false})),
         "pullRequests.invalidate" => {
             invalidate(state, payload).await;
             success(Value::Null)
         }
         "pullRequests.reportState" => success(Value::Null),
         "pullRequests.linkedThreads" => success(json!({"threads": []})),
-        "pullRequests.routing" | "pullRequests.preview" | "pullRequests.summary" => {
+        "pullRequests.routing"
+        | "pullRequests.preview"
+        | "pullRequests.summary"
+        | "pullRequests.stack" => {
             let reference = match super::pr_reads::Ref::from_payload(payload) {
                 Ok(reference) => reference,
                 Err(reply) => return Some(reply),
@@ -460,6 +473,7 @@ pub async fn dispatch(
                 match tag {
                     "pullRequests.routing" => super::pr_reads::routing(state, &reference).await,
                     "pullRequests.preview" => super::pr_reads::preview(state, &reference).await,
+                    "pullRequests.stack" => super::pr_reads::stack(state, &reference).await,
                     _ => super::pr_reads::summary(state, &reference).await,
                 }
             }
