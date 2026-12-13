@@ -338,5 +338,25 @@ async fn run_request(
                 },
             );
         }
+        Reply::FeedThenExit(mut chunks, exit) => {
+            while let Some(values) = chunks.recv().await {
+                send(
+                    &tx,
+                    &ServerMessage::Chunk {
+                        request_id: id.clone(),
+                        values,
+                    },
+                );
+            }
+            let exit = exit.await.unwrap_or(Exit::Success { value: Value::Null });
+            lock(&tasks).remove(&id);
+            send(
+                &tx,
+                &ServerMessage::Exit {
+                    request_id: id,
+                    exit,
+                },
+            );
+        }
     }
 }

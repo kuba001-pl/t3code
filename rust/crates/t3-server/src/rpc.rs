@@ -22,6 +22,12 @@ pub enum Reply {
     /// Opens a stream whose chunks arrive on this channel; it ends successfully when the channel
     /// closes (device state and frames).
     Feed(tokio::sync::mpsc::Receiver<Vec<Value>>),
+    /// Like `Feed`, ending with the exit sent on the second channel (success when it is dropped),
+    /// for streams that can fail after emitting (`git.runStackedAction`).
+    FeedThenExit(
+        tokio::sync::mpsc::Receiver<Vec<Value>>,
+        tokio::sync::oneshot::Receiver<Exit>,
+    ),
 }
 
 pub fn die(defect: impl Into<String>) -> Exit {
@@ -81,6 +87,21 @@ fn snapshot_error(message: impl std::fmt::Display) -> Value {
 
 pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload: Value) -> Reply {
     if let Some(reply) = crate::device::rpc::dispatch(state, session, tag, &payload).await {
+        return reply;
+    }
+    if let Some(reply) = crate::workspace::dispatch(state, session, tag, &payload).await {
+        return reply;
+    }
+    if let Some(reply) = crate::vcs::dispatch(state, session, tag, &payload).await {
+        return reply;
+    }
+    if let Some(reply) = crate::terminal::dispatch(state, session, tag, &payload).await {
+        return reply;
+    }
+    if let Some(reply) = crate::vcs::dispatch(state, session, tag, &payload).await {
+        return reply;
+    }
+    if let Some(reply) = crate::terminal::dispatch(state, session, tag, &payload).await {
         return reply;
     }
     let Some((scope, _kind)) = method(tag) else {

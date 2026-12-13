@@ -22,7 +22,10 @@ pub mod secrets;
 pub mod server;
 pub mod server_config;
 pub mod settings_redaction;
+pub mod terminal;
 pub mod time;
+pub mod vcs;
+pub mod workspace;
 pub mod ws;
 
 use std::sync::Arc;

@@ -15,6 +15,8 @@ url.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws", "form"] }
 base64 = "0.22"
 futures-util.workspace = true
+# Workspace file search: the engine behind T3's @ff-labs/fff-node 0.11.0, pinned to match.
+fff-search = "=0.11.0"
 getrandom = "0.3"
 hmac = "0.12"
 # Thread open picks fold queries like the palette (NFKD, marks, NFC).
@@ -22,6 +24,10 @@ icu_normalizer = "2"
 icu_properties = "2"
 # Device frames: decode PNG stills, encode JPEG for viewers.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# HEAD watches for VCS status (inotify on Linux).
+notify = "9"
+# Integrated terminals (PTY sessions).
+portable-pty = "0.9"
 regex = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 rustix = { version = "1", features = ["process"] }
