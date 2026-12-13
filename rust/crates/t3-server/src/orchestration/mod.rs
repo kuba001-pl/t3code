@@ -20,6 +20,7 @@ pub mod shell;
 pub mod sink;
 pub mod steer;
 pub mod thread;
+pub mod titles;
 pub mod wire;
 pub mod worker;
 

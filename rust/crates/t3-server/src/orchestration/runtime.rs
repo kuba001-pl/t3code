@@ -559,6 +559,7 @@ impl Orchestrator {
 
 /// Commands decided by [`mutations::decide_thread_mutation`].
 const MUTATIONS: &[&str] = &[
+    "thread.title.regeneration.complete",
     "thread.archive",
     "thread.unarchive",
     "thread.settle",

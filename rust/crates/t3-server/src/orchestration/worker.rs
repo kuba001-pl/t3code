@@ -442,6 +442,15 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
             }
             outcome
         }
+        "thread-title.generate" => {
+            execute_title(
+                &orchestrator,
+                &effect.thread_id,
+                &effect.command_id,
+                payload,
+            )
+            .await
+        }
         "attachment.cleanup" => {
             let ids: Vec<String> = payload["attachmentIds"]
                 .as_array()
@@ -532,6 +541,56 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
 }
 
 /// A run whose provider turn could not start settles as failed.
+/// `ThreadTitleRegenerationService.execute`: the request ends with a completion unless another
+/// one replaced it. This server has no title model, so a request with something to title fails
+/// as Node's does when text generation fails.
+async fn execute_title(
+    orchestrator: &Arc<Orchestrator>,
+    thread_id: &str,
+    request_id: &str,
+    request: &Value,
+) -> Result<(), String> {
+    let kind = request["kind"].clone();
+    let (owned_thread, owned_request, owned_kind) =
+        (thread_id.to_owned(), request_id.to_owned(), kind.clone());
+    let prepared = orchestrator
+        .engine
+        .read(move |connection| {
+            super::titles::prepare(connection, &owned_thread, &owned_request, &owned_kind)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    let failure = match prepared {
+        super::titles::Prepared::Stale => return Ok(()),
+        super::titles::Prepared::Failed(message) => message,
+        super::titles::Prepared::Generate => "Title generation failed.",
+    };
+    let command =
+        super::titles::complete_command(thread_id, request_id, &kind, None, Some(failure));
+    let settings = crate::server_config::read_settings(&orchestrator.engine.config.settings_path());
+    let owned_thread = thread_id.to_owned();
+    orchestrator
+        .engine
+        .command(
+            OwnedCommand {
+                command_id: format!("{request_id}:title-complete"),
+                command_type: "thread.title.regeneration.complete".into(),
+                thread_id: thread_id.to_owned(),
+            },
+            move |connection| {
+                super::mutations::decide_thread_mutation(
+                    connection,
+                    &super::mutations::Cmd::new(&command, &owned_thread),
+                    &settings,
+                    &now_iso(),
+                )
+            },
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 /// `CheckpointRollbackService.execute` (conversation rewind): validate, move the provider
 /// conversation, then record the rewind in one write under the thread's lock.
 async fn execute_rollback(

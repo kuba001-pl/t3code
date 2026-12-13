@@ -656,7 +656,8 @@ pub fn decide_message_dispatch(
         now: &now,
     };
     let RunIds { run, node } = start.ids();
-    let mut events = vec![
+    let (mut events, mut effects) = dispatch_preamble(connection, &thread, command, &now)?;
+    events.push(
         Event::new(
             thread_id,
             "provider-thread.updated",
@@ -665,7 +666,7 @@ pub fn decide_message_dispatch(
         )
         .driver(driver.as_deref())
         .instance(Some(&instance_id)),
-    ];
+    );
     events.extend(start.events(false));
     if let Some(scope) = scope.as_mut() {
         scope["runId"] = json!(run);
@@ -679,15 +680,13 @@ pub fn decide_message_dispatch(
         );
     }
     events.extend(start.message_events());
-    Ok(Plan {
-        events,
-        effects: vec![Effect {
-            id: format!("effect:{}:provider-turn.start:{run}", command.command_id),
-            command_id: command.command_id.clone(),
-            thread_id: thread_id.to_owned(),
-            request: json!({"type": "provider-turn.start", "runId": run}),
-        }],
-    })
+    effects.push(Effect {
+        id: format!("effect:{}:provider-turn.start:{run}", command.command_id),
+        command_id: command.command_id.clone(),
+        thread_id: thread_id.to_owned(),
+        request: json!({"type": "provider-turn.start", "runId": run}),
+    });
+    Ok(Plan { events, effects })
 }
 
 /// `dispatchMessage` with `queue_after_active`: the message waits as a queued run behind the
@@ -705,7 +704,7 @@ fn decide_steer(
     let thread = super::mutations::load_thread(connection, thread_id)?;
     refuse_inactive_thread(&thread, thread_id)?;
     let now = crate::time::now_iso();
-    let mut events = dispatch_prefix(&thread, thread_id, &now);
+    let (mut events, mut effects) = dispatch_preamble(connection, &thread, command, &now)?;
     let model_selection = match &command.model_selection {
         Some(selection) => serde_json::to_value(selection).map_err(json_error)?,
         None => super::or_null(&thread, "modelSelection"),
@@ -722,9 +721,10 @@ fn decide_steer(
         creation_source: json!(enum_text(&command.creation_source).unwrap_or_else(|| "web".into())),
         model_selection,
     };
-    let (steer_events, effects) =
+    let (steer_events, steer_effects) =
         super::steer::steer_into_run(connection, &input, target, force_restart, live_sessions)?;
     events.extend(steer_events);
+    effects.extend(steer_effects);
     Ok(Plan { events, effects })
 }
 
@@ -738,10 +738,40 @@ fn refuse_inactive_thread(thread: &Value, thread_id: &str) -> Result<(), Refusal
     Ok(())
 }
 
+/// What any send does to the thread first (`dispatchMessage`): the prefix, then the first-title
+/// request. Each event starts from the thread the previous one left.
+fn dispatch_preamble(
+    connection: &Connection,
+    thread: &Value,
+    command: &MessageDispatch,
+    now: &str,
+) -> Result<(Vec<Event>, Vec<Effect>), Refusal> {
+    let thread_id = command.thread_id.as_str();
+    let (mut events, mut current) = dispatch_prefix(thread, thread_id, now);
+    let send = super::titles::Send {
+        command_id: command.command_id.as_str(),
+        message_id: command.message_id.as_str(),
+        text: &command.text,
+        attachments: command.attachments.len(),
+        created_by_user: enum_text(&command.created_by).as_deref() == Some("user"),
+        title_seed: command.title_seed.as_deref(),
+    };
+    let mut effects = Vec::new();
+    if let Some((event, effect)) =
+        super::titles::initial_title(connection, &mut current, thread_id, &send, now)?
+    {
+        events.push(event);
+        effects.push(effect);
+    }
+    Ok((events, effects))
+}
+
 /// What any send does to the thread first: a read watermark, then it wakes and unsettles.
-fn dispatch_prefix(thread: &Value, thread_id: &str, now: &str) -> Vec<Event> {
+fn dispatch_prefix(thread: &Value, thread_id: &str, now: &str) -> (Vec<Event>, Value) {
     let now_ms = crate::time::parse_iso(now).unwrap_or_default();
     let mut events = Vec::new();
+    let mut current = thread.clone();
+    let thread = &mut current;
     let instance = str_field(thread, "providerInstanceId").map(str::to_owned);
     let thread_event = |kind: &'static str, payload: Value| {
         Event::new(
@@ -753,31 +783,28 @@ fn dispatch_prefix(thread: &Value, thread_id: &str, now: &str) -> Vec<Event> {
         .instance(instance.as_deref())
     };
     if thread.get("lastVisitedAt").is_none_or(Value::is_null) {
-        let mut visited = thread.clone();
-        visited["lastVisitedAt"] = json!(crate::time::format_iso(now_ms - 1));
-        events.push(thread_event("thread.metadata-updated", visited));
+        thread["lastVisitedAt"] = json!(crate::time::format_iso(now_ms - 1));
+        events.push(thread_event("thread.metadata-updated", thread.clone()));
     }
     if thread.get("settledOverride").is_some_and(|o| !o.is_null()) {
-        let mut unsettled = thread.clone();
         let was_active = str_field(thread, "settledOverride") == Some("active");
-        unsettled["settledOverride"] = Value::Null;
-        unsettled["settledAt"] = Value::Null;
-        unsettled["unsettledAt"] = if was_active {
+        thread["settledOverride"] = Value::Null;
+        thread["settledAt"] = Value::Null;
+        thread["unsettledAt"] = if was_active {
             super::or_null(thread, "unsettledAt")
         } else {
             json!(now)
         };
-        unsettled["updatedAt"] = json!(now);
-        events.push(thread_event("thread.unsettled", unsettled));
+        thread["updatedAt"] = json!(now);
+        events.push(thread_event("thread.unsettled", thread.clone()));
     }
     if thread.get("snoozedUntil").is_some_and(|s| !s.is_null()) {
-        let mut awake = thread.clone();
-        awake["snoozedUntil"] = Value::Null;
-        awake["snoozedAt"] = Value::Null;
-        awake["updatedAt"] = json!(now);
-        events.push(thread_event("thread.unsnoozed", awake));
+        thread["snoozedUntil"] = Value::Null;
+        thread["snoozedAt"] = Value::Null;
+        thread["updatedAt"] = json!(now);
+        events.push(thread_event("thread.unsnoozed", thread.clone()));
     }
-    events
+    (events, current)
 }
 
 fn decide_queue_message(
@@ -798,7 +825,7 @@ fn decide_queue_message(
         })?
         .to_owned();
     let now = crate::time::now_iso();
-    let mut events = dispatch_prefix(&thread, thread_id, &now);
+    let (mut events, preamble_effects) = dispatch_preamble(connection, &thread, command, &now)?;
     let queued = queued_runs(connection, thread_id)?;
     let user_sent = matches!(
         enum_text(&command.creation_source).as_deref(),
@@ -982,7 +1009,7 @@ fn decide_queue_message(
     ]);
     Ok(Plan {
         events,
-        effects: Vec::new(),
+        effects: preamble_effects,
     })
 }
 
