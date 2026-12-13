@@ -11,6 +11,7 @@ mod input;
 mod live;
 pub mod rpc;
 pub mod tools;
+mod video;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -76,6 +77,9 @@ struct State {
     devices: Vec<DeviceSummary>,
     sessions: Vec<DeviceSession>,
     booting: Vec<(DeviceSummary, String)>,
+    /// What a long boot is doing (downloading a missing OS), by device id. Sent as the booting
+    /// device's `progress`, which T3's decoders ignore and the desktop panel shows.
+    boot_progress: HashMap<String, String>,
     platforms: Vec<PlatformStatus>,
     /// Why a listing was incomplete.
     detail: Option<String>,
@@ -386,10 +390,16 @@ impl DeviceService {
                 state.booting.push((device.clone(), thread_id.to_owned()));
                 self.bump(&mut state);
             }
-            let booted = backend.boot(&device.id).await;
+            let progress = |text: String| {
+                let mut state = lock(&self.state);
+                state.boot_progress.insert(opened_as.clone(), text);
+                self.bump(&mut state);
+            };
+            let booted = backend.boot_with_progress(&device.id, &progress).await;
             {
                 let mut state = lock(&self.state);
                 state.booting.retain(|(d, _)| d.id != opened_as);
+                state.boot_progress.remove(&opened_as);
                 self.bump(&mut state);
             }
             let booted = booted.map_err(|error| DeviceError::Boot {
@@ -551,6 +561,9 @@ impl DeviceService {
             .map(|(device, thread)| {
                 let mut v = serde_json::to_value(device).expect("device encodes");
                 v["threadId"] = json!(thread);
+                if let Some(progress) = state.boot_progress.get(&device.id) {
+                    v["progress"] = json!(progress);
+                }
                 v
             })
             .collect();

@@ -236,6 +236,9 @@ fn run(
         "device-open" => workspace
             .device_panel
             .update(cx, |panel, cx| panel.open_device(rest, cx)),
+        "device-3d" => workspace.device_panel.update(cx, |panel, cx| {
+            panel.set_phone_view(!rest.eq_ignore_ascii_case("off"), cx);
+        }),
         "device-stop" => workspace
             .device_panel
             .update(cx, |panel, cx| panel.stop_device(rest, cx)),

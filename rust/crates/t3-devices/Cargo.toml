@@ -23,6 +23,9 @@ tokio = { version = "1", features = ["fs", "macros", "process", "rt", "sync", "t
 # Only the client half: the emulator's screen stream (`live.rs`).
 tonic = { version = "0.14", default-features = false, features = ["transport", "codegen"] }
 tonic-prost = "0.14"
+# Scales device frames to the size a viewer draws them (`pixels.rs`); rayon splits each frame.
+fast_image_resize = { version = "6", features = ["rayon"] }
+rayon = "1.12"
 
 [lints]
 workspace = true

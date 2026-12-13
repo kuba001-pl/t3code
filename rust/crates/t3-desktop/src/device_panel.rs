@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use t3_client::{CallError, StreamEvent};
 
 use crate::bridge::{self, Pump};
+use crate::device_frame;
 use crate::device_stream::{self, DeviceStream, Phase, Status};
 use crate::session::{Selection, Session};
 use crate::theme::{RADIUS, RADIUS_XL, TOPBAR_HEIGHT, Theme};
@@ -54,6 +55,9 @@ pub struct Device {
     pub physical: bool,
     #[serde(default)]
     pub thread_id: Option<String>,
+    /// A booting device's long step (downloading its OS); this server only.
+    #[serde(default)]
+    pub progress: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -128,6 +132,8 @@ pub struct DevicePanel {
     pointer_down: bool,
     focus: FocusHandle,
     view_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// The device shown in the 3D view; the others show flat (`DeviceStreamView`'s presentation).
+    phone_view: Option<String>,
     _pump: Option<Pump>,
     state_task: Option<Task<()>>,
     tasks: Vec<Task<()>>,
@@ -235,6 +241,7 @@ impl DevicePanel {
             pointer_down: false,
             focus: cx.focus_handle(),
             view_bounds: Rc::new(Cell::new(Bounds::default())),
+            phone_view: None,
             _pump: None,
             state_task: None,
             tasks: Vec::new(),
@@ -464,6 +471,14 @@ impl DevicePanel {
     }
 
     /// Opens (booting if needed) a device for this thread and shows it.
+    /// The rail's 3D view / Flat view for the shown device.
+    pub fn set_phone_view(&mut self, phone: bool, cx: &mut Context<Self>) {
+        self.phone_view = phone
+            .then(|| self.active_device(cx).map(|d| d.id))
+            .flatten();
+        cx.notify();
+    }
+
     pub fn open_device(&mut self, device_id: &str, cx: &mut Context<Self>) {
         let Some(thread) = self.thread_id(cx) else {
             self.error = Some("Devices are only available from a thread.".into());
@@ -711,13 +726,11 @@ impl DevicePanel {
 
     /// Maps a window position into the shown frame, as normalized 0..1 coordinates.
     fn normalized(&self, position: gpui_kit::Point<Pixels>, cx: &App) -> Option<(f32, f32)> {
-        let image = self.stream()?.read(cx).image.as_ref()?;
-        let size = image.size(0);
-        let fitted = fit(
-            self.view_bounds.get(),
-            size.width.0 as f32,
-            size.height.0 as f32,
-        )?;
+        self.stream()?.read(cx).image.as_ref()?;
+        let fitted = self.view_bounds.get();
+        if fitted.size.width <= px(0.) || fitted.size.height <= px(0.) {
+            return None;
+        }
         let x = f32::from(position.x - fitted.origin.x) / f32::from(fitted.size.width);
         let y = f32::from(position.y - fitted.origin.y) / f32::from(fitted.size.height);
         ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then_some((x, y))
@@ -773,20 +786,80 @@ fn agent_opened(
     opened
 }
 
-/// The largest rectangle with the image's aspect ratio, centered in `bounds`.
-fn fit(bounds: Bounds<Pixels>, width: f32, height: f32) -> Option<Bounds<Pixels>> {
-    let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-    if width <= 0. || height <= 0. || bw <= 0. || bh <= 0. {
+/// The screen's place in `bounds`: the largest rectangle with the screen's aspect ratio,
+/// centered, on whole device pixels. Also its size in device pixels, which frames are scaled to.
+fn screen_rect(
+    bounds: Bounds<Pixels>,
+    (width, height): (u32, u32),
+    scale: f32,
+) -> Option<(Bounds<Pixels>, (u32, u32))> {
+    let (bw, bh) = (
+        f32::from(bounds.size.width) * scale,
+        f32::from(bounds.size.height) * scale,
+    );
+    if width == 0 || height == 0 || bw < 1. || bh < 1. {
         return None;
     }
-    let scale = (bw / width).min(bh / height);
-    let (w, h) = (width * scale, height * scale);
+    let fit = (bw / width as f32).min(bh / height as f32);
+    let (w, h) = (
+        (width as f32 * fit).floor().max(1.),
+        (height as f32 * fit).floor().max(1.),
+    );
+    let rect = native_rect(bounds, w as u32, h as u32, scale)?;
+    Some((rect, (w as u32, h as u32)))
+}
+
+/// With `T3_DEVICE_TRACE` set, logs each newly painted frame: the delay from the device
+/// publishing it to this paint, and whether it paints texel for pixel.
+fn trace_paint(
+    image: &std::sync::Arc<gpui_kit::RenderImage>,
+    published_ns: u64,
+    place: Bounds<Pixels>,
+    scale: f32,
+) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static LAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    if !*ENABLED.get_or_init(|| std::env::var_os("T3_DEVICE_TRACE").is_some()) {
+        return;
+    }
+    if LAST.swap(image.id.0, std::sync::atomic::Ordering::Relaxed) == image.id.0 {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let size = image.size(0);
+    eprintln!(
+        "[device-paint] publish->paint {:.2}ms image {}x{} drawn {:.1}x{:.1}",
+        now.saturating_sub(published_ns) as f64 / 1e6,
+        size.width.0,
+        size.height.0,
+        f32::from(place.size.width) * scale,
+        f32::from(place.size.height) * scale,
+    );
+}
+
+/// A `width` x `height` device-pixel rectangle centered in `bounds` on whole device pixels, so an
+/// image that size paints texel for pixel. `None` when it does not fit.
+fn native_rect(
+    bounds: Bounds<Pixels>,
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> Option<Bounds<Pixels>> {
+    let (bw, bh) = (
+        f32::from(bounds.size.width) * scale,
+        f32::from(bounds.size.height) * scale,
+    );
+    let (w, h) = (width as f32, height as f32);
+    if w > bw + 0.5 || h > bh + 0.5 || w < bw - 2.5 && h < bh - 2.5 {
+        return None;
+    }
+    let x = (f32::from(bounds.origin.x) * scale + (bw - w) / 2.).round();
+    let y = (f32::from(bounds.origin.y) * scale + (bh - h) / 2.).round();
     Some(Bounds::new(
-        gpui_kit::point(
-            bounds.origin.x + px((bw - w) / 2.),
-            bounds.origin.y + px((bh - h) / 2.),
-        ),
-        gpui_kit::size(px(w), px(h)),
+        gpui_kit::point(px(x / scale), px(y / scale)),
+        gpui_kit::size(px(w / scale), px(h / scale)),
     ))
 }
 
@@ -1451,6 +1524,45 @@ impl DevicePanel {
                     .child(menu_trigger("rail-more", "ellipsis", RailMenu::More, true))
                     .children(more),
             );
+        // The 3D / Flat toggle and, in 3D, "Restore 3D view" (`resetView`: back to portrait).
+        let phone = self.phone_view.as_deref() == Some(device.id.as_str());
+        let pressed = theme.accent;
+        let device_id = device.id.clone();
+        pill =
+            pill.child(divider())
+                .child(
+                    rail_button("rail-3d", "box", streaming)
+                        .when(phone, |b| b.bg(pressed))
+                        .when(streaming, |b| {
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.phone_view = Some(device_id.clone());
+                                cx.notify();
+                            }))
+                        }),
+                )
+                .child(
+                    rail_button("rail-flat", "smartphone", streaming)
+                        .when(!phone, |b| b.bg(pressed))
+                        .when(streaming, |b| {
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.phone_view = None;
+                                cx.notify();
+                            }))
+                        }),
+                )
+                .when(phone, |pill| {
+                    let landscape = stream.and_then(|s| s.screen).is_some_and(|(w, h)| w > h);
+                    pill.child(rail_button("rail-restore-3d", "maximize", true).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            if landscape {
+                                this.act(
+                                    json!({"type": "setOrientation", "value": "portrait"}),
+                                    cx,
+                                );
+                            }
+                        }),
+                    ))
+                });
         div()
             .absolute()
             .top_0()
@@ -1493,32 +1605,80 @@ impl DevicePanel {
         let input_connected = stream.input_connected;
         let input_detail = stream.input_detail.clone();
         let bounds = self.view_bounds.clone();
-        // Absolute, so the frame's own size never stretches the panel; the image fits inside.
+        let screen_size = stream.screen;
+        let target = stream.target.clone();
+        let published_ns = stream.published_ns;
+        let phone = self.phone_view.as_deref() == Some(device.id.as_str());
+        let shape = screen_size.map(|(w, h)| {
+            device_frame::shape(
+                &device.platform,
+                &device.name,
+                w.min(h) as f32 / w.max(h).max(1) as f32,
+            )
+        });
+        // Flat (`fitDeviceFrame`): the screen fills the height beside the rail's 56px inset. 3D:
+        // the phone fills the whole area under the rail, as `DevicePhoneViewport` does. Absolute,
+        // so the frame's own size never stretches the panel.
         let screen = div()
             .absolute()
-            .top(px(12.))
-            .bottom(px(12.))
-            .left(px(12.))
-            .right(px(56.))
-            // Painted directly, fitted to the box: one sprite upload per new frame, nothing else.
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .right(px(if phone { 0. } else { 56. }))
+            // Painted directly: one sprite upload per new frame, nothing else. Frames arrive at
+            // the drawn size in device pixels and are placed on whole pixels, so they paint 1:1.
             .child(
                 canvas(
-                    move |b, _, _| bounds.set(b),
-                    move |b, (), window, _| {
-                        if let Some(image) = image {
-                            let size = image.size(0);
-                            if let Some(fitted) = fit(b, size.width.0 as f32, size.height.0 as f32)
-                            {
-                                let _ = window.paint_image(
-                                    b,
-                                    fitted,
-                                    gpui_kit::Corners::default(),
-                                    image,
-                                    0,
-                                    false,
-                                );
+                    move |b, window, _| {
+                        let scale = window.scale_factor();
+                        let frame = match (phone, screen_size, shape) {
+                            (true, Some((w, h)), Some(shape)) => {
+                                device_frame::layout(b, w as f32 / h.max(1) as f32, shape)
                             }
+                            _ => None,
+                        };
+                        let drawn = match &frame {
+                            Some(frame) => {
+                                let s = frame.screen.size;
+                                let px_size = (
+                                    (f32::from(s.width) * scale).round().max(1.) as u32,
+                                    (f32::from(s.height) * scale).round().max(1.) as u32,
+                                );
+                                Some((frame.screen, px_size))
+                            }
+                            None => screen_size.and_then(|s| screen_rect(b, s, scale)),
+                        };
+                        if let Some((_, (w, h))) = drawn {
+                            target.set(w, h);
                         }
+                        (drawn, frame)
+                    },
+                    move |_, (drawn, frame), window, _| {
+                        if let Some(frame) = &frame {
+                            device_frame::paint_body(window, frame);
+                        }
+                        let (Some(image), Some((rect, _))) = (image, drawn) else {
+                            return;
+                        };
+                        bounds.set(rect);
+                        let size = image.size(0);
+                        let place = native_rect(
+                            rect,
+                            size.width.0.max(0) as u32,
+                            size.height.0.max(0) as u32,
+                            window.scale_factor(),
+                        )
+                        .unwrap_or(rect);
+                        let radius = frame.as_ref().map_or(px(0.), |f| f.screen_radius);
+                        let _ = window.paint_image(
+                            place,
+                            place,
+                            gpui_kit::Corners::all(radius),
+                            image.clone(),
+                            0,
+                            false,
+                        );
+                        trace_paint(&image, published_ns, place, window.scale_factor());
                     },
                 )
                 .size_full(),
@@ -1798,6 +1958,12 @@ impl Render for DevicePanel {
                 .as_ref()
                 .and_then(|s| s.hosts.iter().find(|h| h.id == pending.host_id))
                 .map_or("Device host".to_owned(), |h| h.label.clone());
+            let progress = self.state.as_ref().and_then(|s| {
+                s.booting_devices
+                    .iter()
+                    .find(|d| d.id == pending.id)
+                    .and_then(|d| d.progress.clone())
+            });
             loading_view(
                 &pending.name,
                 &if pending.version.is_empty() {
@@ -1806,11 +1972,11 @@ impl Render for DevicePanel {
                     format!("{host} · {}", pending.version)
                 },
                 false,
-                if pending.booted {
+                progress.as_deref().unwrap_or(if pending.booted {
                     "Opening device…"
                 } else {
                     "Starting device…"
-                },
+                }),
                 false,
                 &theme,
             )

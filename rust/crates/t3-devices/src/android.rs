@@ -9,7 +9,7 @@ use crate::ax::{AxNode, Rect, Snapshot, non_empty};
 use crate::process::{self, command, output, stdout};
 use crate::{
     Button, Check, Device, DeviceBackend, Error, Frame, Input, Level, LiveFrames, Platform,
-    Readiness, Result, Setting, Settings, Swipe, Target, live, text_size_from_android,
+    Readiness, Result, Setting, Settings, Swipe, Target, TouchPhase, live, text_size_from_android,
 };
 
 const SHORT: Duration = Duration::from_secs(30);
@@ -20,6 +20,8 @@ const LONG: Duration = Duration::from_secs(300);
 pub struct AndroidBackend {
     sdk: Option<PathBuf>,
     state_dir: PathBuf,
+    /// The live touch connection to the emulator last touched, by serial.
+    touch: tokio::sync::Mutex<Option<(String, live::EmulatorTouch)>>,
 }
 
 impl AndroidBackend {
@@ -27,6 +29,7 @@ impl AndroidBackend {
         Self {
             sdk: find_sdk(),
             state_dir: process::state_dir().join("android"),
+            touch: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -390,40 +393,65 @@ impl DeviceBackend for AndroidBackend {
                     && std::net::TcpListener::bind(("127.0.0.1", p + 1)).is_ok()
             })
             .ok_or_else(|| Error::Unavailable("no free emulator console port".into()))?;
-        let log_file = std::fs::File::create(&log)?;
-        let mut cmd = std::process::Command::new(emulator);
-        // gRPC (loopback, token-guarded) streams the screen as it changes; see `live.rs`.
-        let grpc_port = (port + 3000).to_string();
-        cmd.args([
-            "-avd",
-            id,
-            "-port",
-            &port.to_string(),
-            "-no-window",
-            "-no-audio",
-            "-no-boot-anim",
-            "-grpc",
-            &grpc_port,
-            "-grpc-use-token",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(log_file.try_clone()?)
-        .stderr(log_file);
-        if let Some(sdk) = &self.sdk {
-            cmd.env("ANDROID_HOME", sdk).env("ANDROID_SDK_ROOT", sdk);
-        }
-        // The emulator outlives this call (and the t3-device process), so keep
-        // it out of our process group: a Ctrl-C here must not kill the device.
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        let mut child = cmd.spawn()?;
+        // Headless, the emulator's "auto" renderer is software (8-14 fps here); the host GPU, as
+        // Android Studio's embedded emulator uses, renders 60. An AVD that names a renderer keeps
+        // it, and a host GPU that fails to start falls back to the AVD's own choice.
+        let gpus: &[Option<&str>] = if avd_gpu_mode(id).is_none_or(|m| m == "auto") {
+            &[Some("host"), None]
+        } else {
+            &[None]
+        };
         let serial = format!("emulator-{port}");
-        if let Err(error) = self.wait_booted(&serial, Some(&mut child), &log).await {
-            // Don't leave a half-booted headless emulator holding its port.
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
+        let mut last_error = None;
+        let mut booted = None;
+        for gpu in gpus {
+            let log_file = std::fs::File::create(&log)?;
+            let mut cmd = std::process::Command::new(&emulator);
+            // gRPC (loopback, token-guarded) streams the screen as it changes; see `live.rs`.
+            let grpc_port = (port + 3000).to_string();
+            cmd.args([
+                "-avd",
+                id,
+                "-port",
+                &port.to_string(),
+                "-no-window",
+                "-no-audio",
+                "-no-boot-anim",
+                "-grpc",
+                &grpc_port,
+                "-grpc-use-token",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(log_file.try_clone()?)
+            .stderr(log_file);
+            if let Some(gpu) = gpu {
+                cmd.args(["-gpu", gpu]);
+            }
+            if let Some(sdk) = &self.sdk {
+                cmd.env("ANDROID_HOME", sdk).env("ANDROID_SDK_ROOT", sdk);
+            }
+            // The emulator outlives this call (and the t3-device process), so keep
+            // it out of our process group: a Ctrl-C here must not kill the device.
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+            let mut child = cmd.spawn()?;
+            match self.wait_booted(&serial, Some(&mut child), &log).await {
+                Ok(()) => {
+                    booted = Some(child);
+                    break;
+                }
+                Err(error) => {
+                    // Don't leave a half-booted headless emulator holding its port.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    last_error = Some(error);
+                }
+            }
         }
+        let Some(mut child) = booted else {
+            return Err(last_error
+                .unwrap_or_else(|| Error::Unavailable("the emulator did not start".into())));
+        };
         // The emulator outlives this call; reap it when it exits so a long-lived host (the
         // desktop app) never collects zombies.
         std::thread::spawn(move || child.wait());
@@ -783,6 +811,30 @@ impl DeviceBackend for AndroidBackend {
         Ok((w as u32, h as u32))
     }
 
+    /// Emulators with gRPC take the finger as it moves; phones get whole gestures through adb.
+    async fn touch(&self, id: &str, phase: TouchPhase, x: f64, y: f64) -> Result<bool> {
+        let mut touch = self.touch.lock().await;
+        if touch.as_ref().is_none_or(|(serial, _)| serial != id) {
+            let serial = self.serial(id).await?;
+            let Some(grpc) = serial
+                .strip_prefix("emulator-")
+                .and_then(|port| port.parse().ok())
+                .and_then(live::find_emulator_grpc)
+            else {
+                return Ok(false);
+            };
+            *touch = Some((id.to_owned(), live::EmulatorTouch::connect(&grpc).await?));
+        }
+        let Some((_, connection)) = touch.as_mut() else {
+            return Ok(false);
+        };
+        if let Err(error) = connection.send(x, y, phase != TouchPhase::Up).await {
+            *touch = None;
+            return Err(error);
+        }
+        Ok(true)
+    }
+
     /// An emulator started with `-grpc` streams its screen; anything else is polled.
     async fn live(self: Arc<Self>, id: &str, max_side: u32) -> Result<LiveFrames> {
         let serial = self.serial(id).await?;
@@ -813,6 +865,42 @@ impl DeviceBackend for AndroidBackend {
 /// `ANDROID_HOME`, `ANDROID_SDK_ROOT`, the default install paths, then the SDK
 /// around `adb` on `PATH`. Prefers one that has both adb and the emulator.
 pub(crate) fn find_sdk() -> Option<PathBuf> {
+    find_sdk_dir()
+}
+
+/// Where AVDs live: `ANDROID_AVD_HOME`, `ANDROID_EMULATOR_HOME/avd`, then `~/.android/avd`.
+fn avd_home() -> Option<PathBuf> {
+    let var = |name: &str| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    var("ANDROID_AVD_HOME")
+        .or_else(|| var("ANDROID_EMULATOR_HOME").map(|home| home.join("avd")))
+        .or_else(|| process::home().map(|home| home.join(".android/avd")))
+}
+
+/// The AVD's `hw.gpu.mode` (`auto`, `host`, `swiftshader_indirect`, ...), if its config names one.
+fn avd_gpu_mode(id: &str) -> Option<String> {
+    let home = avd_home()?;
+    let dir = std::fs::read_to_string(home.join(format!("{id}.ini")))
+        .ok()
+        .and_then(|ini| ini_value(&ini, "path").map(PathBuf::from))
+        .unwrap_or_else(|| home.join(format!("{id}.avd")));
+    ini_value(
+        &std::fs::read_to_string(dir.join("config.ini")).ok()?,
+        "hw.gpu.mode",
+    )
+}
+
+fn ini_value(text: &str, key: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let (k, v) = line.split_once('=')?;
+        (k.trim() == key).then(|| v.trim().to_owned())
+    })
+}
+
+fn find_sdk_dir() -> Option<PathBuf> {
     let home = process::home();
     let candidates = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
         .into_iter()

@@ -16,6 +16,7 @@ mod agent_device;
 mod android;
 mod ax;
 pub mod live;
+pub mod pixels;
 mod process;
 mod x86sim;
 
@@ -29,7 +30,7 @@ use serde::Serialize;
 pub use agent_device::AgentDeviceBackend;
 pub use android::AndroidBackend;
 pub use ax::{AxNode, Rect, Snapshot};
-pub use live::{LiveFrame, LiveFrames, PixelFormat};
+pub use live::{FrameRing, LiveFrame, LiveFrames, PixelFormat, RingWriter, ring_poll_interval};
 pub use x86sim::{PRESETS, Preset, X86SimBackend};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -406,6 +407,31 @@ pub trait DeviceBackend: Send + Sync + 'static {
             std::time::Duration::from_millis(500),
         ))
     }
+    /// A shared-memory frame ring the device itself publishes (x86sim), which a viewer on this
+    /// machine reads directly instead of anything [`DeviceBackend::live`] produces.
+    async fn frame_ring(&self, _id: &str) -> Option<PathBuf> {
+        None
+    }
+    /// [`DeviceBackend::boot`], reporting long steps (downloading a missing OS) as they go.
+    async fn boot_with_progress(
+        &self,
+        id: &str,
+        _progress: &(dyn Fn(String) + Send + Sync),
+    ) -> Result<Device> {
+        self.boot(id).await
+    }
+    /// A finger going down, moving, or lifting at `(x, y)` display pixels, delivered as it
+    /// happens. `Ok(false)` means the device only takes whole gestures (`Input::Tap`/`Swipe`).
+    async fn touch(&self, _id: &str, _phase: TouchPhase, _x: f64, _y: f64) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchPhase {
+    Down,
+    Move,
+    Up,
 }
 
 fn unsupported(backend: &str, what: &str) -> Error {

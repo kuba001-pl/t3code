@@ -56,6 +56,22 @@ debug = "line-tables-only"
 opt-level = 2
 debug = false
 
+# Per-frame pixel work: unoptimized, checked arithmetic makes it ~100x slower, which makes a dev
+# build's device panel stutter. The resizer's generic code is instantiated in t3-devices
+# (`pixels.rs`), so that crate is optimized too.
+[profile.dev.package.t3-devices]
+opt-level = 3
+
+[profile.dev.package.fast_image_resize]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.jpeg-encoder]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
 [patch.crates-io]
 # fff-search 0.11.0's watcher debouncer targets notify 9.0.0-rc.4, but gpui-component pins
 # notify 9.0.0, whose API changed (`watched_paths`, non-exhaustive `PathOp`). Two-line fix.

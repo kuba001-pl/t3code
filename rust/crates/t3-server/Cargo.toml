@@ -42,6 +42,7 @@ tempfile = "3"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["signal", "io-util", "io-std", "fs", "process"] }
 uuid.workspace = true
+jpeg-encoder = { version = "0.7", features = ["simd"] }
 
 [dev-dependencies]
 async-trait = "0.1"
