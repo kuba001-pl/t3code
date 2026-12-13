@@ -728,7 +728,7 @@ mod tests {
         assert_eq!(screen_config(1080, 2400, true)["orientation"], "portrait");
         assert_eq!(screen_config(1080, 2400, true)["inputUnavailable"], true);
         let frame = |w, h| super::super::live::LiveState {
-            frame: Some(std::sync::Arc::new(super::super::LiveFrame::new(
+            frame: Some(Arc::new(super::super::LiveFrame::new(
                 w,
                 h,
                 w * 3,

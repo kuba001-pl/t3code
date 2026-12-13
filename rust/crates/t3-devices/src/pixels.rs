@@ -70,7 +70,7 @@ impl Scaler {
             });
         }
         // Rows padded to a whole number of pixels are read as a wider image, cropped back.
-        let (source, columns): (&[u8], u32) = if view.stride % bpp == 0 {
+        let (source, columns): (&[u8], u32) = if view.stride.is_multiple_of(bpp) {
             (view.data, view.stride / bpp)
         } else {
             self.packed = pack_rows_into(view, std::mem::take(&mut self.packed));
