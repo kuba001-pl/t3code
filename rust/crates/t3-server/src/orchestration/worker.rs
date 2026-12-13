@@ -442,6 +442,36 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
             }
             outcome
         }
+        "attachment.cleanup" => {
+            let ids: Vec<String> = payload["attachmentIds"]
+                .as_array()
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(|id| id.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            // Another message or answer may share the file, or a stale queued edit may restore it.
+            let referenced = if payload["skipReferenced"].as_bool() == Some(true) {
+                let thread_id = effect.thread_id.clone();
+                orchestrator
+                    .engine
+                    .read(move |connection| super::attachments::referenced(connection, &thread_id))
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let ids: Vec<String> = ids
+                .into_iter()
+                .filter(|id| !referenced.contains(id))
+                .collect();
+            let dir = orchestrator.engine.config.attachments_dir();
+            tokio::task::spawn_blocking(move || super::attachments::cleanup(&dir, &ids))
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result.map_err(|error| error.to_string()))
+        }
         "thread-content.purge" => {
             let thread_id = effect.thread_id.clone();
             orchestrator

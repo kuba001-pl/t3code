@@ -6,6 +6,7 @@
 //! What the TS server adds on top (decoding defaults, DateTime re-encoding, derived shell fields,
 //! wire-only omissions) is reproduced here explicitly.
 
+pub mod attachments;
 pub mod commands;
 pub mod engine;
 pub mod ids;

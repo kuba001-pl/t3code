@@ -130,6 +130,9 @@ impl ServerConfig {
     pub fn keybindings_path(&self) -> PathBuf {
         self.state_dir.join("keybindings.json")
     }
+    pub fn attachments_dir(&self) -> PathBuf {
+        self.state_dir.join("attachments")
+    }
     pub fn logs_dir(&self) -> PathBuf {
         self.state_dir.join("logs")
     }
