@@ -208,6 +208,8 @@ struct Slot {
     width: u32,
     height: u32,
     stride: u32,
+    /// When the frame was published (CLOCK_REALTIME ns).
+    published_ns: u64,
 }
 
 /// The header's latest frame, unless it is unready, unchanged since `seen`, or inconsistent with
@@ -253,6 +255,7 @@ fn latest_slot(header: &[u8], file_len: u64, seen: u64) -> Option<Slot> {
         width,
         height,
         stride,
+        published_ns: le_u64(header, record + 8),
     })
 }
 
@@ -275,6 +278,11 @@ impl FrameRing {
     /// The latest frame, if its sequence is not `seen`. A slot rewritten while it was copied is
     /// read again.
     pub fn latest(&self, seen: u64) -> std::io::Result<Option<(u64, LiveFrame)>> {
+        Ok(self.latest_timed(seen)?.map(|(seq, _, frame)| (seq, frame)))
+    }
+
+    /// [`Self::latest`], with when the frame was published (CLOCK_REALTIME ns).
+    pub fn latest_timed(&self, seen: u64) -> std::io::Result<Option<(u64, u64, LiveFrame)>> {
         let mut header = [0u8; 64 + 32 * SLOT_RECS];
         self.file.read_exact_at(&mut header, 0)?;
         let Some(slot) = latest_slot(&header, self.len, seen) else {
@@ -298,7 +306,7 @@ impl FrameRing {
             format: PixelFormat::Bgra,
             data: FrameData::pooled(data, &self.spare),
         };
-        Ok(Some((slot.seq, frame)))
+        Ok(Some((slot.seq, slot.published_ns, frame)))
     }
 
     /// Whether a frame newer than `seen` is published (one header read, nothing copied).
@@ -646,8 +654,7 @@ pub(crate) async fn stream_emulator(
             .await
             .map_err(|e| unavailable(&e))?;
     // A native-size RGB888 frame of a phone is ~8 MB, over tonic's 4 MB default.
-    let mut client =
-        tonic::client::Grpc::new(transport).max_decoding_message_size(64 << 20);
+    let mut client = tonic::client::Grpc::new(transport).max_decoding_message_size(64 << 20);
     client.ready().await.map_err(|e| unavailable(&e))?;
     let mut request = tonic::Request::new(proto::ImageFormat {
         format: proto::RGB888,

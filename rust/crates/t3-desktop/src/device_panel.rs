@@ -794,6 +794,36 @@ fn screen_rect(
     Some((rect, (w as u32, h as u32)))
 }
 
+/// With `T3_DEVICE_TRACE` set, logs each newly painted frame: the delay from the device
+/// publishing it to this paint, and whether it paints texel for pixel.
+fn trace_paint(
+    image: &std::sync::Arc<gpui_kit::RenderImage>,
+    published_ns: u64,
+    place: Bounds<Pixels>,
+    scale: f32,
+) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static LAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    if !*ENABLED.get_or_init(|| std::env::var_os("T3_DEVICE_TRACE").is_some()) {
+        return;
+    }
+    if LAST.swap(image.id.0, std::sync::atomic::Ordering::Relaxed) == image.id.0 {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let size = image.size(0);
+    eprintln!(
+        "[device-paint] publish->paint {:.2}ms image {}x{} drawn {:.1}x{:.1}",
+        now.saturating_sub(published_ns) as f64 / 1e6,
+        size.width.0,
+        size.height.0,
+        f32::from(place.size.width) * scale,
+        f32::from(place.size.height) * scale,
+    );
+}
+
 /// A `width` x `height` device-pixel rectangle centered in `bounds` on whole device pixels, so an
 /// image that size paints texel for pixel. `None` when it does not fit.
 fn native_rect(
@@ -1523,6 +1553,7 @@ impl DevicePanel {
         let bounds = self.view_bounds.clone();
         let screen_size = stream.screen;
         let target = stream.target.clone();
+        let published_ns = stream.published_ns;
         // `fitDeviceFrame`: the screen fills the height beside the rail's 56px inset. Absolute, so
         // the frame's own size never stretches the panel.
         let screen = div()
@@ -1560,10 +1591,11 @@ impl DevicePanel {
                             place,
                             place,
                             gpui_kit::Corners::default(),
-                            image,
+                            image.clone(),
                             0,
                             false,
                         );
+                        trace_paint(&image, published_ns, place, window.scale_factor());
                     },
                 )
                 .size_full(),

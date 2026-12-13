@@ -45,6 +45,8 @@ pub struct DeviceStream {
     pub image: Option<Arc<RenderImage>>,
     /// The device's screen in its own pixels, from the newest frame.
     pub screen: Option<(u32, u32)>,
+    /// When the shown frame was published, for `T3_DEVICE_TRACE`.
+    pub published_ns: u64,
     /// The size the panel draws the screen at, which frames are scaled to.
     pub target: Arc<Target>,
     pub status: Status,
@@ -91,6 +93,7 @@ impl DeviceStream {
                                 cx.drop_image(old, None);
                             }
                             this.screen = Some(frame.screen);
+                            this.published_ns = frame.published_ns;
                             this.status = Status::Streaming;
                         }
                         Some(Err(error)) => this.status = Status::Failed(error.into()),
@@ -119,6 +122,7 @@ impl DeviceStream {
         Self {
             image: None,
             screen: None,
+            published_ns: 0,
             target,
             status: Status::Connecting,
             input_connected: false,

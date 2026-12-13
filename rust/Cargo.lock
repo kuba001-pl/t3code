@@ -7077,7 +7077,6 @@ dependencies = [
  "async-trait",
  "clap",
  "fast_image_resize",
- "image",
  "prost",
  "roxmltree",
  "serde",

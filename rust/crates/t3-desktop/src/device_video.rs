@@ -24,6 +24,8 @@ pub struct VideoFrame {
     pub image: Arc<RenderImage>,
     /// The device's screen in its own pixels.
     pub screen: (u32, u32),
+    /// When the device published it (CLOCK_REALTIME ns), where known; for tracing.
+    pub published_ns: u64,
 }
 
 pub type Frames = watch::Sender<Option<Result<VideoFrame, String>>>;
@@ -66,6 +68,7 @@ fn fitted(view: View<'_>, target: u64, scaler: &mut Scaler) -> Option<VideoFrame
     Some(VideoFrame {
         image: image(bgra, width, height)?,
         screen: (view.width, view.height),
+        published_ns: 0,
     })
 }
 
@@ -165,6 +168,7 @@ fn read_ring(path: std::path::PathBuf, target: &Target, frames: &Frames, stop: &
     let mut checked = Instant::now() - Duration::from_secs(10);
     let mut last_frame = Instant::now() - Duration::from_secs(10);
     let mut current: Option<LiveFrame> = None;
+    let mut published_ns = 0;
     let mut drawn = u64::MAX;
     let mut scaler = Scaler::default();
     let trace = std::env::var_os("T3_DEVICE_TRACE").is_some();
@@ -185,8 +189,9 @@ fn read_ring(path: std::path::PathBuf, target: &Target, frames: &Frames, stop: &
         {
             // Handing the old frame back first lets the ring reuse its buffer.
             current = None;
-            match open.latest(seen) {
-                Ok(Some((seq, frame))) => {
+            match open.latest_timed(seen) {
+                Ok(Some((seq, published, frame))) => {
+                    published_ns = published;
                     seen = seq;
                     current = Some(frame);
                     fresh = true;
@@ -215,7 +220,8 @@ fn read_ring(path: std::path::PathBuf, target: &Target, frames: &Frames, stop: &
                 format: *format,
                 data,
             };
-            if let Some(frame) = fitted(view, want, &mut scaler) {
+            if let Some(mut frame) = fitted(view, want, &mut scaler) {
+                frame.published_ns = published_ns;
                 if trace {
                     let size = frame.image.size(0);
                     eprintln!(
