@@ -93,6 +93,8 @@ pub struct ProviderError {
     pub detail: String,
     pub access_hint: Option<String>,
     pub retry_at: Option<i64>,
+    /// `Schema.Defect` of the host error behind this one.
+    pub cause: Option<Value>,
 }
 
 impl ProviderError {
@@ -104,6 +106,7 @@ impl ProviderError {
             detail: error.message(),
             access_hint: error.access_hint(),
             retry_at: error.retry_at(),
+            cause: Some(error.defect()),
         }
     }
 
@@ -113,10 +116,14 @@ impl ProviderError {
 
     /// `Schema.Defect` of the provider error as a cause.
     pub fn defect(&self) -> Value {
-        json!({
+        let mut defect = json!({
             "message": format!("{} failed in {}: {}", self.provider, self.operation, self.detail),
             "name": "PullRequestProviderError",
-        })
+        });
+        if let Some(cause) = &self.cause {
+            defect["cause"] = cause.clone();
+        }
+        defect
     }
 
     fn requirement(&self) -> Option<&'static str> {
@@ -187,6 +194,7 @@ pub async fn viewer_of(settings: &Value, host: &str) -> Result<String, Box<Provi
                 detail: "GitHub did not name the signed-in account.".into(),
                 access_hint: None,
                 retry_at: None,
+                cause: None,
             })
         })?
         .to_owned();
@@ -207,6 +215,7 @@ async fn gitlab_viewer(host: &str, cwd: &str) -> Result<String, Box<ProviderErro
             detail: detail.to_owned(),
             access_hint: None,
             retry_at: None,
+            cause: None,
         })
     };
     let output = tokio::process::Command::new("glab")
@@ -763,6 +772,8 @@ async fn list_uncached(state: &SharedState, input: &ListInput) -> Result<Value, 
             .or_else(|| errors.first());
         if let Some(blocking) = blocking {
             let mut error = blocking.to_pull_request_error("list");
+            // Rebuilt from the error's fields, which leave its cause behind.
+            error.as_object_mut().expect("object").remove("cause");
             error["listResult"] = list_result;
             return Err(error);
         }

@@ -293,6 +293,7 @@ async fn invalidate(state: &SharedState, payload: &Value) {
     let Some(reference) = reference else {
         super::pr_list::bump_listings();
         super::pr_list::forget_viewers();
+        super::pr_reads::forget_previews();
         emit_refresh(None, Some("invalidate"));
         return;
     };
@@ -422,6 +423,9 @@ pub async fn dispatch(
             | "pullRequests.linkedThreads"
             | "pullRequests.routingIdentity"
             | "pullRequests.list"
+            | "pullRequests.routing"
+            | "pullRequests.preview"
+            | "pullRequests.summary"
             | "subscribeProjectClones"
     );
     if !handled {
@@ -442,6 +446,27 @@ pub async fn dispatch(
         }
         "pullRequests.reportState" => success(Value::Null),
         "pullRequests.linkedThreads" => success(json!({"threads": []})),
+        "pullRequests.routing" | "pullRequests.preview" | "pullRequests.summary" => {
+            let reference = match super::pr_reads::Ref::from_payload(payload) {
+                Ok(reference) => reference,
+                Err(reply) => return Some(reply),
+            };
+            let result = async {
+                if tag != "pullRequests.routing" {
+                    super::pr_reads::verify_account(state, &reference).await?;
+                }
+                match tag {
+                    "pullRequests.routing" => super::pr_reads::routing(state, &reference).await,
+                    "pullRequests.preview" => super::pr_reads::preview(state, &reference).await,
+                    _ => super::pr_reads::summary(state, &reference).await,
+                }
+            }
+            .await;
+            match result {
+                Ok(value) => success(value),
+                Err(error) => fail(error),
+            }
+        }
         "pullRequests.list" => match list_input(payload) {
             Ok(input) => match super::pr_list::list(state, input).await {
                 Ok(value) => success(value),
