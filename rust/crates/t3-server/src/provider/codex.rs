@@ -433,10 +433,8 @@ async fn open_session(
                 && method == "mcpServer/startupStatus/updated"
             {
                 let events = session.on_mcp_startup(params);
-                if let Some(providers) = weak_providers.upgrade()
-                    && !events.is_empty()
-                {
-                    let _ = providers.engine().write(events, Vec::new()).await;
+                if let Some(providers) = weak_providers.upgrade() {
+                    let _ = write_by_thread(providers.engine(), events).await;
                 }
                 continue;
             }
@@ -553,14 +551,8 @@ pub(crate) async fn start_turn(
         attached
     };
     let write = |events: Vec<Event>| async {
-        if events.is_empty() {
-            return Ok(());
-        }
-        providers
-            .engine()
-            .write(events, Vec::new())
+        write_by_thread(providers.engine(), events)
             .await
-            .map(|_| ())
             .map_err(|error| failed(error.to_string()))
     };
     if attached && let Some((credential, _)) = start.prepare_mcp(providers, false) {
@@ -779,7 +771,15 @@ async fn run_turn(
         phase.open.insert(native_thread_id.clone());
         phase.forget_starting(&native_thread_id);
     }
-    let mut opening = session.report_phase();
+    // Other attached threads see the shared session change in their own commits.
+    let (mut opening, others): (Vec<Event>, Vec<Event>) = session
+        .report_phase()
+        .into_iter()
+        .partition(|event| event.thread_id == started.thread_id);
+    if !others.is_empty() {
+        let engine = engine.clone();
+        tokio::spawn(async move { write_by_thread(&engine, others).await });
+    }
     opening.push(turn.started_event());
     writer.emit(opening);
     let client = session.client.clone();
@@ -894,6 +894,25 @@ async fn run_turn(
         )
         .await;
     });
+}
+
+/// Commits events one thread at a time: a commit is published to one thread's subscribers, so
+/// the shared session's update for every attached thread must not go out as one batch.
+async fn write_by_thread(
+    engine: &super::Engine,
+    events: Vec<Event>,
+) -> Result<(), crate::orchestration::engine::CommitError> {
+    let mut batch: Vec<Event> = Vec::new();
+    for event in events {
+        if batch
+            .last()
+            .is_some_and(|last| last.thread_id != event.thread_id)
+        {
+            engine.write(std::mem::take(&mut batch), Vec::new()).await?;
+        }
+        batch.push(event);
+    }
+    engine.write(batch, Vec::new()).await
 }
 
 /// Unloads a thread that ran no turn for [`super::IDLE_TIMEOUT`] from the shared app-server
