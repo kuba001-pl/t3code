@@ -7078,6 +7078,7 @@ dependencies = [
  "clap",
  "fast_image_resize",
  "prost",
+ "rayon",
  "roxmltree",
  "serde",
  "serde_json",

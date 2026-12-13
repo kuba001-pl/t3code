@@ -47,6 +47,19 @@ pub fn fit_size(width: u32, height: u32, max_width: u32, max_height: u32) -> (u3
     )
 }
 
+/// The threads frames are scaled on. Rayon's global pool would put every core to work, and its
+/// idle threads spin between jobs: at 60 frames a second that alone kept more than a core busy.
+fn pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .thread_name(|i| format!("t3-scale-{i}"))
+            .build()
+            .expect("frame scaling threads")
+    })
+}
+
 /// Reuses its scratch buffers between frames.
 #[derive(Default)]
 pub struct Scaler {
@@ -87,7 +100,10 @@ impl Scaler {
             .resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::CatmullRom))
             .use_alpha(false)
             .crop(0.0, 0.0, f64::from(view.width), f64::from(view.height));
-        self.resizer.resize(&src, &mut dst, &options).ok()?;
+        let resizer = &mut self.resizer;
+        pool()
+            .install(|| resizer.resize(&src, &mut dst, &options))
+            .ok()?;
         let out = dst.into_vec();
         Some(match view.format {
             PixelFormat::Bgra => out,
