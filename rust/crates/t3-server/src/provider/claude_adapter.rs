@@ -482,6 +482,10 @@ impl ClaudeTurn {
 
     /// Routes one stream-json message.
     pub fn on_message(&mut self, message: &Value) -> Vec<Event> {
+        // Stop cuts the stream off: frames the CLI sends while closing are not the turn's.
+        if self.interrupted {
+            return Vec::new();
+        }
         match message["type"].as_str() {
             Some("stream_event") if message["parent_tool_use_id"].is_null() => {
                 self.on_stream_event(&message["event"])
@@ -850,6 +854,7 @@ impl ClaudeTurn {
     }
 
     fn write_segment(&mut self, key: &str, completed: bool, text: Option<String>) -> Vec<Event> {
+        let cut_off = completed && self.interrupted;
         let Some(segment) = self.segments.iter_mut().find(|s| s.key == key) else {
             return Vec::new();
         };
@@ -862,7 +867,14 @@ impl ClaudeTurn {
         let started_at = segment.started_at.clone();
         let text = segment.text.clone();
         let now = now_iso();
-        let status = if completed { "completed" } else { "running" };
+        // Stopped text keeps what streamed (`cutOffStreamedText`).
+        let status = if cut_off {
+            "interrupted"
+        } else if completed {
+            "completed"
+        } else {
+            "running"
+        };
         let completed_at = if completed { json!(now) } else { Value::Null };
         let item_id = turn_item_id(key);
         match kind {

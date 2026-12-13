@@ -207,6 +207,8 @@ pub struct ClaudeSession {
     /// Turns started; the idle stop only fires if none started since.
     turns: AtomicU64,
     resumed: bool,
+    /// The CLI was closed (Stop closes the query); the next turn resumes in a new process.
+    process_gone: std::sync::atomic::AtomicBool,
     /// The ledger this process's next result grows from.
     ledger: Mutex<Option<claude_adapter::Ledger>>,
 }
@@ -409,6 +411,7 @@ async fn open_session(
         phase: Mutex::new(Some(open_phase)),
         turns: AtomicU64::new(0),
         resumed: resume,
+        process_gone: std::sync::atomic::AtomicBool::new(false),
         ledger: Mutex::new(ledger),
     }))
 }
@@ -423,23 +426,27 @@ pub(crate) async fn start_turn(
     let provider_session_id = str_field(&start.provider_thread, "providerSessionId")
         .map(str::to_owned)
         .unwrap_or_else(|| super::session_id_for("claudeAgent", &instance_id, &start.thread_id));
-    let live = providers
+    let previous = providers
         .claude
         .by_session
         .lock()
         .await
         .get(&provider_session_id)
         .cloned();
-    let recorded = start.provider_thread["nativeThreadRef"]["nativeId"]
-        .as_str()
-        .map(str::to_owned);
-    let resume = live.is_none() && recorded.is_some();
-    let native_id = live
+    let live = previous
+        .clone()
+        .filter(|session| !session.process_gone.load(Ordering::Relaxed));
+    let recorded = previous
         .as_ref()
         .map(|session| session.native_id.clone())
-        .or(recorded)
-        .unwrap_or_else(ids::uuid);
-    let payload = live.as_ref().map_or_else(
+        .or_else(|| {
+            start.provider_thread["nativeThreadRef"]["nativeId"]
+                .as_str()
+                .map(str::to_owned)
+        });
+    let resume = live.is_none() && recorded.is_some();
+    let native_id = recorded.unwrap_or_else(ids::uuid);
+    let payload = previous.as_ref().map_or_else(
         || session_payload(&start, &provider_session_id),
         |session| session.payload.clone(),
     );
@@ -454,7 +461,7 @@ pub(crate) async fn start_turn(
         "claudeAgent",
         &instance_id,
         &canonical_session(shown),
-        live.is_none(),
+        previous.is_none(),
     );
     let (started, begun) = begin_run(
         &start,
@@ -687,7 +694,7 @@ async fn run_turn(
         };
         tokio::select! {
             message = inbound.recv() => match message {
-                None => break ("failed", None, None),
+                None => break (if turn.interrupted { "interrupted" } else { "failed" }, None, None),
                 Some(message) => match message["type"].as_str() {
                     Some("result") => {
                         let status = if turn.interrupted {
@@ -742,6 +749,9 @@ async fn run_turn(
                     writer.emit(turn.cancel_events(&request));
                 }
                 let _ = client.control(json!({"subtype": "interrupt"})).await;
+                // Stop closes the query; the CLI's exit settles the turn.
+                session.process_gone.store(true, Ordering::Relaxed);
+                client.close().await;
             }
             () = &mut stopped, if !settled_by_stop => {
                 settled_by_stop = true;
@@ -766,7 +776,19 @@ async fn run_turn(
     for request in pending {
         terminal.extend(turn.cancel_events(&request));
     }
-    terminal.extend(turn.finish(status, result.as_ref(), ledger));
+    let mut finished = turn.finish(status, result.as_ref(), ledger);
+    if session.process_gone.load(Ordering::Relaxed) {
+        // With no CLI left, the session shows the next turn's launch (`nextTurnLaunches`).
+        let at = finished
+            .iter()
+            .rposition(|event| event.kind == "provider-turn.updated")
+            .unwrap_or(finished.len());
+        finished.insert(
+            at,
+            phase_event(&started.thread_id, &session.payload, Some("launch")),
+        );
+    }
+    terminal.extend(finished);
     let mut thread = started.provider_thread.clone();
     thread["updatedAt"] = json!(crate::time::now_iso());
     terminal.push(
@@ -786,7 +808,7 @@ async fn run_turn(
         let settled = finalize(&engine, &started, status, terminal).await;
         writer.finish(settled, checkpoint_effects(&started)).await;
     }
-    if result.is_none() {
+    if result.is_none() && !session.process_gone.load(Ordering::Relaxed) {
         // The CLI exited: the next turn resumes the session in a new process.
         providers
             .claude
