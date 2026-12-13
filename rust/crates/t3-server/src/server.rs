@@ -100,6 +100,15 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     let port = listener.local_addr().map_err(io("local address"))?.port();
     let auth = Auth::new(&config, port, &environment_id, signing_key);
     let orchestrator = Orchestrator::new(db.clone(), config.clone());
+    let address = listener.local_addr().map_err(io("local address"))?;
+    orchestrator
+        .providers
+        .mcp
+        .attach(crate::provider::mcp::McpHost {
+            registry: auth.thread_credentials.clone(),
+            environment_id: environment_id.clone(),
+            endpoint: crate::provider::mcp::endpoint(address),
+        });
     orchestrator.start().await?;
     let state = Arc::new(AppState {
         config: config.clone(),
