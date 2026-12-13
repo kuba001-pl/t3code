@@ -6,9 +6,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::pricing::{
-    CategoryCost, CostSource, Priceable, RateTable, price_usage,
-};
+use super::pricing::{CategoryCost, CostSource, Priceable, RateTable, price_usage};
 use super::record::{Record, Totals, merge_copies};
 use super::tz::Zone;
 use crate::time::format_iso;
@@ -113,7 +111,12 @@ pub fn resolve_aliases(aliases: &Value) -> HashMap<String, String> {
     let Some(aliases) = aliases.as_object() else {
         return HashMap::new();
     };
-    let target_of = |model: &str| aliases.get(model).and_then(Value::as_str).map(str::to_owned);
+    let target_of = |model: &str| {
+        aliases
+            .get(model)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
     let mut memo: HashMap<String, Option<String>> = HashMap::new();
     for model in aliases.keys() {
         if memo.contains_key(model) {
@@ -291,7 +294,10 @@ impl<'a> Aggregator<'a> {
             self.accumulate(bucket, &record);
         }
         if !record.session_id.is_empty() {
-            self.buckets[bucket].bucket.sessions.insert(record.session_id.clone());
+            self.buckets[bucket]
+                .bucket
+                .sessions
+                .insert(record.session_id.clone());
         }
         true
     }
@@ -313,7 +319,10 @@ impl<'a> Aggregator<'a> {
                     return None;
                 }
                 let day = self.formatter.day(record.timestamp_ms)?;
-                (day, (record.timestamp_ms - window.since_ms).div_euclid(HOUR_MS))
+                (
+                    day,
+                    (record.timestamp_ms - window.since_ms).div_euclid(HOUR_MS),
+                )
             }
             None => {
                 let day = self.formatter.day(record.timestamp_ms)?;
@@ -352,56 +361,85 @@ impl<'a> Aggregator<'a> {
     }
 
     fn accumulate(&mut self, index: usize, record: &Record) {
-        let priced = price_usage(
+        accumulate_record(
+            &mut self.buckets[index].bucket,
+            record,
             self.options.rates,
-            &Priceable {
-                model: &record.model,
-                rate_model: record.rate_model.as_deref(),
-                totals: &record.totals,
-                cache_creation_1h: record.cache_creation_1h,
-                speed: record.speed,
-                model_calls: record.model_calls,
-                reported_cost_usd: record.reported_cost_usd,
-            },
             self.options.overrides,
         );
+    }
+
+    /// Adds a file's pre-aggregated day bucket, as `addPreAggregated`.
+    pub fn add_pre_aggregated(&mut self, entry: &PreBucket, source: &str) -> bool {
+        if self.options.hourly.is_some()
+            || entry.day.as_str() < self.options.since_day
+            || entry.day.as_str() > self.options.until_day
+        {
+            return false;
+        }
+        let key = (
+            entry.day.clone(),
+            -1,
+            entry.provider,
+            entry.model.clone(),
+            source.to_owned(),
+        );
+        let index = match self.keys.get(&key) {
+            Some(&index) => index,
+            None => {
+                let index = self.buckets.len();
+                self.buckets.push(BucketKey {
+                    day: entry.day.clone(),
+                    hour_start: String::new(),
+                    provider: entry.provider,
+                    model: entry.model.clone(),
+                    source: source.to_owned(),
+                    bucket: Bucket::default(),
+                });
+                self.keys.insert(key, index);
+                index
+            }
+        };
         let bucket = &mut self.buckets[index].bucket;
-        let totals = &mut bucket.totals;
-        totals.uncached_input += record.totals.uncached_input;
-        totals.cached_input += record.totals.cached_input;
-        totals.cache_creation += record.totals.cache_creation;
-        totals.output += record.totals.output;
-        totals.reasoning += record.totals.reasoning;
-        bucket.cost_usd += priced.cost_usd;
-        if let Some(add) = priced.category {
-            bucket.category = Some(match bucket.category {
-                None => add,
-                Some(sum) => CategoryCost {
-                    input: sum.input + add.input,
-                    cache_read: sum.cache_read + add.cache_read,
-                    cache_write: sum.cache_write + add.cache_write,
-                    output: sum.output + add.output,
-                },
+        bucket.merge(&entry.bucket);
+        bucket
+            .sessions
+            .extend(entry.bucket.sessions.iter().cloned());
+        true
+    }
+
+    pub fn pre_aggregate(&self, records: &[Record]) -> (Vec<PreBucket>, Vec<String>) {
+        let mut index: HashMap<(String, &'static str, Arc<str>), usize> = HashMap::new();
+        let mut buckets: Vec<PreBucket> = Vec::new();
+        let mut raw_days: Vec<String> = Vec::new();
+        for input in records {
+            let Some(day) = self.formatter.day(input.timestamp_ms) else {
+                continue;
+            };
+            if !raw_days.contains(&day) {
+                raw_days.push(day.clone());
+            }
+            if !keeps(self.options.filter, input) {
+                continue;
+            }
+            let record = self.map_model(input);
+            let key = (day.clone(), record.provider.name(), record.model.clone());
+            let slot = *index.entry(key).or_insert_with(|| {
+                buckets.push(PreBucket {
+                    day: day.clone(),
+                    provider: record.provider.name(),
+                    model: record.model.clone(),
+                    bucket: Bucket::default(),
+                });
+                buckets.len() - 1
             });
+            let bucket = &mut buckets[slot].bucket;
+            accumulate_record(bucket, &record, self.options.rates, self.options.overrides);
+            if !record.session_id.is_empty() {
+                bucket.sessions.insert(record.session_id.clone());
+            }
         }
-        match record.speed {
-            super::record::Speed::Fast => bucket.fast_cost_usd += priced.cost_usd,
-            super::record::Speed::Ultrafast => bucket.ultrafast_cost_usd += priced.cost_usd,
-            super::record::Speed::Standard => {}
-        }
-        bucket.speed_premium_usd += priced.speed_premium_usd;
-        bucket.cache_savings_usd += priced.cache_savings_usd;
-        bucket.records += 1;
-        if priced.source == CostSource::Unpriced {
-            bucket.unpriced_records += 1;
-            bucket.unpriced_tokens += record.totals.uncached_input
-                + record.totals.cached_input
-                + record.totals.cache_creation
-                + record.totals.output;
-        }
-        if priced.source == CostSource::ProviderReported {
-            bucket.provider_reported_records += 1;
-        }
+        (buckets, raw_days)
     }
 
     /// The `UsageBucket` objects, sorted like the wire summary.
@@ -420,6 +458,103 @@ impl<'a> Aggregator<'a> {
                 .then_with(|| collate(&a.model, &b.model))
         });
         rows.into_iter().map(bucket_json).collect()
+    }
+}
+
+/// One file's usage for a (day, provider, model), independent of the requested window.
+pub struct PreBucket {
+    day: String,
+    provider: &'static str,
+    model: Arc<str>,
+    bucket: Bucket,
+}
+
+impl PreBucket {
+    pub fn sessions(&self) -> impl Iterator<Item = &Arc<str>> {
+        self.bucket.sessions.iter()
+    }
+}
+
+impl Bucket {
+    fn merge(&mut self, other: &Bucket) {
+        self.totals.uncached_input += other.totals.uncached_input;
+        self.totals.cached_input += other.totals.cached_input;
+        self.totals.cache_creation += other.totals.cache_creation;
+        self.totals.output += other.totals.output;
+        self.totals.reasoning += other.totals.reasoning;
+        self.cost_usd += other.cost_usd;
+        if let Some(add) = other.category {
+            self.category = Some(add_categories(self.category, add));
+        }
+        self.fast_cost_usd += other.fast_cost_usd;
+        self.ultrafast_cost_usd += other.ultrafast_cost_usd;
+        self.speed_premium_usd += other.speed_premium_usd;
+        self.cache_savings_usd += other.cache_savings_usd;
+        self.records += other.records;
+        self.unpriced_records += other.unpriced_records;
+        self.unpriced_tokens += other.unpriced_tokens;
+        self.provider_reported_records += other.provider_reported_records;
+    }
+}
+
+fn add_categories(sum: Option<CategoryCost>, add: CategoryCost) -> CategoryCost {
+    match sum {
+        None => add,
+        Some(sum) => CategoryCost {
+            input: sum.input + add.input,
+            cache_read: sum.cache_read + add.cache_read,
+            cache_write: sum.cache_write + add.cache_write,
+            output: sum.output + add.output,
+        },
+    }
+}
+
+fn accumulate_record(
+    bucket: &mut Bucket,
+    record: &Record,
+    rates: &RateTable,
+    overrides: &RateTable,
+) {
+    let priced = price_usage(
+        rates,
+        &Priceable {
+            model: &record.model,
+            rate_model: record.rate_model.as_deref(),
+            totals: &record.totals,
+            cache_creation_1h: record.cache_creation_1h,
+            speed: record.speed,
+            model_calls: record.model_calls,
+            reported_cost_usd: record.reported_cost_usd,
+        },
+        overrides,
+    );
+    let totals = &mut bucket.totals;
+    totals.uncached_input += record.totals.uncached_input;
+    totals.cached_input += record.totals.cached_input;
+    totals.cache_creation += record.totals.cache_creation;
+    totals.output += record.totals.output;
+    totals.reasoning += record.totals.reasoning;
+    bucket.cost_usd += priced.cost_usd;
+    if let Some(add) = priced.category {
+        bucket.category = Some(add_categories(bucket.category, add));
+    }
+    match record.speed {
+        super::record::Speed::Fast => bucket.fast_cost_usd += priced.cost_usd,
+        super::record::Speed::Ultrafast => bucket.ultrafast_cost_usd += priced.cost_usd,
+        super::record::Speed::Standard => {}
+    }
+    bucket.speed_premium_usd += priced.speed_premium_usd;
+    bucket.cache_savings_usd += priced.cache_savings_usd;
+    bucket.records += 1;
+    if priced.source == CostSource::Unpriced {
+        bucket.unpriced_records += 1;
+        bucket.unpriced_tokens += record.totals.uncached_input
+            + record.totals.cached_input
+            + record.totals.cache_creation
+            + record.totals.output;
+    }
+    if priced.source == CostSource::ProviderReported {
+        bucket.provider_reported_records += 1;
     }
 }
 
@@ -505,8 +640,8 @@ pub fn collate(a: &str, b: &str) -> Ordering {
     let first = a.chars().map(primary).cmp(b.chars().map(primary));
     first.then_with(|| {
         a.chars()
-            .map(|c| c.is_uppercase())
-            .cmp(b.chars().map(|c| c.is_uppercase()))
+            .map(char::is_uppercase)
+            .cmp(b.chars().map(char::is_uppercase))
     })
 }
 
@@ -584,16 +719,13 @@ mod tests {
 
     #[test]
     fn splits_a_buckets_cost_by_category_and_speed() {
-        let buckets = aggregate(
-            &[record(|_| {}), record(|r| r.speed = Speed::Fast)],
-            "UTC",
-        );
+        let buckets = aggregate(&[record(|_| {}), record(|r| r.speed = Speed::Fast)], "UTC");
         let bucket = &buckets[0];
-        assert!(close(&bucket["costUsd"], 0.016875));
+        assert!(close(&bucket["costUsd"], 0.013875));
         assert!(close(&bucket["categoryCostUsd"]["input"], 0.003));
         assert!(close(&bucket["categoryCostUsd"]["cacheWrite"], 0.000375));
-        assert!(close(&bucket["fastCostUsd"], 0.01125));
-        assert!(close(&bucket["speedPremiumUsd"], 0.005625));
+        assert!(close(&bucket["fastCostUsd"], 0.00925));
+        assert!(close(&bucket["speedPremiumUsd"], 0.004625));
         assert!(bucket.get("ultrafastCostUsd").is_none());
     }
 
@@ -632,11 +764,47 @@ mod tests {
     }
 
     #[test]
+    fn pre_aggregated_files_match_record_by_record_totals() {
+        let records = [
+            record(|_| {}),
+            record(|r| r.speed = Speed::Fast),
+            record(|r| r.timestamp_ms += 86_400_000),
+        ];
+        let rates = rates();
+        let overrides = override_table(&json!({}));
+        let aliases = HashMap::new();
+        let options = || Options {
+            time_zone: "UTC",
+            since_day: "2026-08-01",
+            until_day: "2026-08-31",
+            hourly: None,
+            rates: &rates,
+            overrides: &overrides,
+            aliases: &aliases,
+            filter: None,
+        };
+        let mut pre = Aggregator::new(options());
+        let (buckets, days) = pre.pre_aggregate(&records);
+        assert_eq!(days, ["2026-08-07", "2026-08-08"]);
+        for bucket in &buckets {
+            assert!(pre.add_pre_aggregated(bucket, "src"));
+        }
+        let mut direct = Aggregator::new(options());
+        for record in &records {
+            direct.add(record, "src");
+        }
+        assert_eq!(pre.finish(), direct.finish());
+    }
+
+    #[test]
     fn days_follow_the_requested_zone() {
         let late = record(|r| {
             r.timestamp_ms = crate::time::parse_iso("2026-08-07T23:30:00Z").expect("time");
         });
-        assert_eq!(aggregate(&[late.clone()], "UTC")[0]["day"], "2026-08-07");
+        assert_eq!(
+            aggregate(std::slice::from_ref(&late), "UTC")[0]["day"],
+            "2026-08-07"
+        );
         assert_eq!(aggregate(&[late], "Asia/Tokyo")[0]["day"], "2026-08-08");
     }
 

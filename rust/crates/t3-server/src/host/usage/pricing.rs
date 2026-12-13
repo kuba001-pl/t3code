@@ -90,7 +90,9 @@ pub fn override_table(overrides: &Value) -> RateTable {
 }
 
 fn finite(value: Option<&Value>) -> Option<f64> {
-    value.and_then(Value::as_f64).filter(|number| number.is_finite())
+    value
+        .and_then(Value::as_f64)
+        .filter(|number| number.is_finite())
 }
 
 fn read_token_rates(
@@ -100,7 +102,8 @@ fn read_token_rates(
     output_fallback: Option<f64>,
 ) -> Option<TokenRates> {
     let input = finite(entry.get(&format!("input_cost_per_token{suffix}")))?;
-    let output = finite(entry.get(&format!("output_cost_per_token{suffix}"))).or(output_fallback)?;
+    let output =
+        finite(entry.get(&format!("output_cost_per_token{suffix}"))).or(output_fallback)?;
     let cache_rate = |name: &str, pick: fn(&TokenRates) -> f64, fallback: f64| {
         finite(entry.get(&format!("{name}{suffix}"))).unwrap_or_else(|| match standard {
             Some(standard) if standard.input > 0.0 => pick(standard) / standard.input * input,
@@ -165,7 +168,8 @@ fn tier_threshold(key: &str) -> Option<&str> {
         .or_else(|| rest.strip_suffix("_ultrafast"))
         .unwrap_or(rest);
     let digits = rest.strip_suffix("k_tokens")?;
-    ((1..=7).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())).then_some(digits)
+    ((1..=7).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(digits)
 }
 
 fn read_context_tiers(entry: &Map<String, Value>, base: &TokenRates) -> Vec<ContextTier> {
@@ -342,7 +346,14 @@ fn strip_variant(key: &str) -> &str {
     key.find('[').map_or(key, |bracket| &key[..bracket])
 }
 
-const UNPRICEABLE: [&str; 6] = ["<synthetic>", "synthetic", "opus", "sonnet", "haiku", "fable"];
+const UNPRICEABLE: [&str; 6] = [
+    "<synthetic>",
+    "synthetic",
+    "opus",
+    "sonnet",
+    "haiku",
+    "fable",
+];
 
 pub fn lookup_rate<'a>(table: &'a RateTable, model: &str) -> Option<&'a ModelRate> {
     let normalized = normalize_key(model);
@@ -514,7 +525,8 @@ mod tests {
     use super::*;
 
     fn rate(input: f64, cache_read: Option<f64>) -> Value {
-        let mut entry = json!({"input_cost_per_token": input, "output_cost_per_token": input * 5.0});
+        let mut entry =
+            json!({"input_cost_per_token": input, "output_cost_per_token": input * 5.0});
         if let Some(cache_read) = cache_read {
             entry["cache_read_input_token_cost"] = json!(cache_read);
         }
@@ -529,7 +541,13 @@ mod tests {
         reasoning: 500_000,
     };
 
-    fn priced(table: &RateTable, model: &str, reported: Option<f64>, speed: Speed, overrides: &RateTable) -> Priced {
+    fn priced(
+        table: &RateTable,
+        model: &str,
+        reported: Option<f64>,
+        speed: Speed,
+        overrides: &RateTable,
+    ) -> Priced {
         price_usage(
             table,
             &Priceable {
@@ -557,7 +575,13 @@ mod tests {
             "cacheReadCostPerMillionTokens": 0.5, "cacheWriteCostPerMillionTokens": 3,
         }}));
         for reported in [None, Some(99.0)] {
-            let priced = priced(&table, "example-model", reported, Speed::Standard, &overrides);
+            let priced = priced(
+                &table,
+                "example-model",
+                reported,
+                Speed::Standard,
+                &overrides,
+            );
             assert_eq!(priced.cost_usd, 13.5);
             assert_eq!(priced.source, CostSource::ModelPriced);
             assert_eq!(priced.cache_savings_usd, 1.5);
@@ -597,11 +621,12 @@ mod tests {
         astra["cache_read_input_token_cost_priority"] = json!(2e-6);
         astra["input_cost_per_token_ultrafast"] = json!(6e-5);
         astra["output_cost_per_token_ultrafast"] = json!(3e-4);
-        let table = parse_rate_table(&json!({"gpt-6-astra": astra, "gpt-6-sol": rate(2e-6, Some(2e-7))}));
+        let table =
+            parse_rate_table(&json!({"gpt-6-astra": astra, "gpt-6-sol": rate(2e-6, Some(2e-7))}));
         let none = RateTable::default();
         let cost = |model: &str, speed| priced(&table, model, None, speed, &none).cost_usd;
         let standard = cost("gpt-6-astra", Speed::Standard);
-        assert!(close(cost("gpt-6-astra", Speed::Fast), 2.0 * standard) || cost("gpt-6-astra", Speed::Fast) > standard);
+        assert!((cost("gpt-6-astra", Speed::Fast) / standard - 2.0).abs() < 1e-6);
         assert!((cost("gpt-6-astra", Speed::Ultrafast) / standard - 6.0).abs() < 1e-6);
     }
 

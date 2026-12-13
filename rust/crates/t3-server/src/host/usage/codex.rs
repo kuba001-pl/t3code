@@ -218,7 +218,10 @@ fn unreported_requests(
     let gap = cumulative.fields();
     let before = previous.fields();
     for index in 0..6 {
-        let spent: i64 = pending.iter().map(|request| request.usage.fields()[index]).sum();
+        let spent: i64 = pending
+            .iter()
+            .map(|request| request.usage.fields()[index])
+            .sum();
         if gap[index] - before[index] != spent {
             return None;
         }
@@ -246,7 +249,11 @@ fn discarded_requests(pending: Option<&Vec<Unreported>>, last: &Usage) -> usize 
 }
 
 fn is_forked_meta(payload: &Payload) -> bool {
-    if payload.forked_from_id.as_ref().is_some_and(Value::is_string) {
+    if payload
+        .forked_from_id
+        .as_ref()
+        .is_some_and(Value::is_string)
+    {
         return true;
     }
     payload
@@ -418,7 +425,11 @@ fn parse_record(parsed: Line, state: &mut State, strings: &mut Interner) -> Vec<
     let payload_type = string_of(&payload.kind);
     if payload_type == Some("thread_settings_applied") {
         state.saw_thread_settings = true;
-        if let Some(settings) = payload.thread_settings.as_ref().filter(|value| value.is_object()) {
+        if let Some(settings) = payload
+            .thread_settings
+            .as_ref()
+            .filter(|value| value.is_object())
+        {
             state.speed = codex_speed(settings.get("service_tier"));
         }
         return Vec::new();
@@ -534,7 +545,9 @@ fn parse_record(parsed: Line, state: &mut State, strings: &mut Interner) -> Vec<
             else {
                 let replayed = latest_at.is_some_and(|at| {
                     timestamp_ms < at
-                        || (timestamp_ms == at && lowered && cumulative.input + cumulative.output > 0)
+                        || (timestamp_ms == at
+                            && lowered
+                            && cumulative.input + cumulative.output > 0)
                 });
                 if replayed {
                     state.last_cumulative = previous;
@@ -629,7 +642,11 @@ mod tests {
         assert!(rollout.feed(meta()).is_empty());
         assert!(rollout.feed(turn("gpt-6-astra")).is_empty());
         assert!(rollout.feed(tier("ultrafast")).is_empty());
-        let records = rollout.feed(snapshot(5, json!({"input_tokens": 100, "output_tokens": 9, "cached_input_tokens": 40}), None));
+        let records = rollout.feed(snapshot(
+            5,
+            json!({"input_tokens": 100, "output_tokens": 9, "cached_input_tokens": 40}),
+            None,
+        ));
         assert_eq!(records.len(), 1);
         let record = &records[0];
         assert_eq!(&*record.model, "gpt-6-astra");
@@ -639,9 +656,15 @@ mod tests {
         assert_eq!(record.totals.cached_input, 40);
         assert_eq!(record.totals.output, 9);
         // The same last-usage snapshot re-emitted is not a new request.
-        assert!(rollout
-            .feed(snapshot(6, json!({"input_tokens": 100, "output_tokens": 9, "cached_input_tokens": 40}), None))
-            .is_empty());
+        assert!(
+            rollout
+                .feed(snapshot(
+                    6,
+                    json!({"input_tokens": 100, "output_tokens": 9, "cached_input_tokens": 40}),
+                    None
+                ))
+                .is_empty()
+        );
     }
 
     #[test]
@@ -649,7 +672,11 @@ mod tests {
         let mut rollout = Rollout::new();
         rollout.feed(meta());
         rollout.feed(turn("gpt-6-astra"));
-        let records = rollout.feed(snapshot(6, json!({"input_tokens": 100, "output_tokens": "invalid"}), None));
+        let records = rollout.feed(snapshot(
+            6,
+            json!({"input_tokens": 100, "output_tokens": "invalid"}),
+            None,
+        ));
         assert!(records.is_empty());
         assert_eq!(rollout.state.malformed_timestamps().len(), 1);
     }
@@ -662,8 +689,18 @@ mod tests {
         let first = json!({"input_tokens": 10, "output_tokens": 2});
         let both = json!({"input_tokens": 30, "output_tokens": 6});
         let second = json!({"input_tokens": 20, "output_tokens": 4});
-        assert_eq!(rollout.feed(snapshot(2, first.clone(), Some(first.clone()))).len(), 1);
-        assert_eq!(rollout.feed(snapshot(3, second.clone(), Some(both.clone()))).len(), 1);
+        assert_eq!(
+            rollout
+                .feed(snapshot(2, first.clone(), Some(first.clone())))
+                .len(),
+            1
+        );
+        assert_eq!(
+            rollout
+                .feed(snapshot(3, second.clone(), Some(both.clone())))
+                .len(),
+            1
+        );
         // The same cumulative total again adds nothing.
         assert!(rollout.feed(snapshot(4, second, Some(both))).is_empty());
         assert!(rollout.state.malformed_timestamps().is_empty());
@@ -682,15 +719,21 @@ mod tests {
             Some(r#"["codex","codex-session-1","resp_1"]"#)
         );
         // Snapshots after a ledger entry are context-only.
-        let after = rollout.feed(snapshot(6, json!({"input_tokens": 12, "output_tokens": 3}), None));
+        let after = rollout.feed(snapshot(
+            6,
+            json!({"input_tokens": 12, "output_tokens": 3}),
+            None,
+        ));
         assert!(after.is_empty());
     }
 
     #[test]
     fn forked_rollouts_skip_copied_history() {
         let mut rollout = Rollout::new();
-        rollout.feed(json!({"type": "session_meta", "timestamp": "2026-08-01T10:00:00.000Z",
-            "payload": {"type": "session_meta", "id": "child", "forked_from_id": "parent"}}));
+        rollout.feed(
+            json!({"type": "session_meta", "timestamp": "2026-08-01T10:00:00.000Z",
+            "payload": {"type": "session_meta", "id": "child", "forked_from_id": "parent"}}),
+        );
         rollout.feed(turn("gpt-6-astra"));
         let usage = json!({"input_tokens": 10, "output_tokens": 2});
         let copied = json!({"type": "event_msg", "timestamp": "2026-08-01T10:00:00.500Z",

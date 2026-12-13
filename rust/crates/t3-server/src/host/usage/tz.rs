@@ -276,7 +276,9 @@ fn parse_offset(rest: &mut &str) -> Option<i32> {
 }
 
 fn parse_rule(text: &str) -> Option<Rule> {
-    let (day, time) = text.split_once('/').map_or((text, None), |(d, t)| (d, Some(t)));
+    let (day, time) = text
+        .split_once('/')
+        .map_or((text, None), |(d, t)| (d, Some(t)));
     let day = if let Some(spec) = day.strip_prefix('M') {
         let mut parts = spec.split('.');
         RuleDay::Month(
@@ -345,17 +347,17 @@ mod tests {
         assert_eq!(new_york.offset_at(1_800_000_000), -5 * 3600);
         let tokyo = Zone::load("Asia/Tokyo");
         assert_eq!(tokyo.day(AUG_7_2026_0405Z), "2026-08-07");
-        assert_eq!(tokyo.day(AUG_7_2026_0405Z - 5 * 3_600_000), "2026-08-06");
+        assert_eq!(tokyo.day(AUG_7_2026_0405Z - 14 * 3_600_000), "2026-08-06");
         assert_eq!(Zone::load("Not/AZone").offset_at(0), 0);
     }
 
     #[test]
     fn footer_rules_apply_past_the_last_transition() {
         let zone = parse_posix("EST5EDT,M3.2.0,M11.1.0").expect("rule");
-        // 2090-07-01T12:00:00Z is in daylight time, 2090-01-15 is not.
-        assert_eq!(zone.offset_at(3_813_523_200), -4 * 3600);
-        assert_eq!(zone.offset_at(3_790_000_000), -5 * 3600);
+        // 2090-07-01 is in daylight time, 2090-01-15 is not.
+        assert_eq!(zone.offset_at(3_802_593_600), -4 * 3600);
+        assert_eq!(zone.offset_at(3_788_121_600), -5 * 3600);
         let south = parse_posix("<+10>-10<+11>-11,M10.1.0,M4.1.0/3").expect("rule");
-        assert_eq!(south.offset_at(3_790_000_000), 11 * 3600);
+        assert_eq!(south.offset_at(3_788_121_600), 11 * 3600);
     }
 }

@@ -5,8 +5,8 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::record::{Provider, Record, Speed, Totals};
 use super::reader::Interner;
+use super::record::{Provider, Record, Speed, Totals};
 
 pub const USAGE_MARKER: &str = "\"usage\"";
 const SYNTHETIC_MODEL: &str = "<synthetic>";
@@ -44,7 +44,9 @@ pub fn parse_timestamp(value: Option<&Value>) -> Option<i64> {
 }
 
 fn cache_creation_1h(usage: &Value) -> i64 {
-    let split = usage.get("cache_creation").filter(|value| value.is_object());
+    let split = usage
+        .get("cache_creation")
+        .filter(|value| value.is_object());
     token_count(split.and_then(|split| split.get("ephemeral_1h_input_tokens")))
 }
 
@@ -122,7 +124,8 @@ pub fn parse_line(line: &str, strings: &mut Interner) -> Vec<Record> {
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
     for (index, iteration) in iterations.iter().enumerate() {
-        if !iteration.is_object() || iteration.get("type").and_then(Value::as_str) != Some("advisor_message")
+        if !iteration.is_object()
+            || iteration.get("type").and_then(Value::as_str) != Some("advisor_message")
         {
             continue;
         }
@@ -206,7 +209,10 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(&*records[1].model, "claude-opus-5");
         assert_eq!(records[1].totals.uncached_input, 7);
-        assert_eq!(records[1].dedupe_key.as_deref(), Some("msg_1:req_1:advisor:1"));
+        assert_eq!(
+            records[1].dedupe_key.as_deref(),
+            Some("msg_1:req_1:advisor:1")
+        );
         assert_eq!(records[1].reported_cost_usd, None);
     }
 
