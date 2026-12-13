@@ -42,7 +42,7 @@ fn failed(message: impl Into<String>) -> ProviderError {
 }
 
 /// `AcpProviderCapabilitiesV2` as the generic ACP adapter reports them.
-fn acp_capabilities() -> Value {
+pub(crate) fn acp_capabilities() -> Value {
     json!({
         "sessions": {"supportsMultipleProviderThreadsPerSession": false, "supportsModelSwitchInSession": true,
             "supportsProviderSwitchingViaHandoff": true, "supportsRuntimeModeSwitchInSession": false,
@@ -100,6 +100,8 @@ struct ActiveTurn {
     inbound: mpsc::UnboundedSender<Inbound>,
     interrupt: mpsc::UnboundedSender<()>,
     pending: Mutex<HashMap<String, PendingRequest>>,
+    /// Flips once the turn's terminal events are written (`interruptAndAwaitTerminal`).
+    ended: tokio::sync::watch::Sender<bool>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -278,13 +280,15 @@ impl Providers {
             .cloned();
         let session = match existing {
             Some(session) => {
-                if let Some(payload) = &start.session_payload {
+                // The live session's own snapshot, not the projection row with its defaults.
+                if start.session_payload.is_some() {
+                    let payload = lock(&session.payload).clone();
                     events.push(
                         Event::new(
                             &start.thread_id,
                             "provider-session.updated",
                             &now,
-                            payload.clone(),
+                            payload,
                         )
                         .driver(Some(&driver))
                         .instance(Some(&instance_id)),
@@ -335,7 +339,9 @@ impl Providers {
         let provider_thread = canonical_provider_thread(provider_thread);
         let mut run = start.run.clone();
         run["status"] = json!("running");
-        run["startedAt"] = json!(now);
+        if run.get("startedAt").is_none_or(Value::is_null) {
+            run["startedAt"] = json!(now);
+        }
         let mut attempt = start.attempt.clone();
         attempt["nativeThreadId"] = json!(session.native_id);
         attempt["status"] = json!("running");
@@ -460,6 +466,7 @@ impl Providers {
             inbound: inbound_tx,
             interrupt: interrupt_tx,
             pending: Mutex::new(HashMap::new()),
+            ended: tokio::sync::watch::channel(false).0,
         });
         *lock(&session.active) = Some(active.clone());
         let turn = TurnStart {
@@ -640,6 +647,26 @@ impl Providers {
             let _ = active.interrupt.send(());
         }
         Ok(())
+    }
+
+    /// Live sessions (the ones `providerSessions.get` finds).
+    pub async fn live_session_ids(&self) -> Vec<String> {
+        self.sessions.lock().await.keys().cloned().collect()
+    }
+
+    /// `providerTurnControl.interruptAndAwaitTerminal`: cancels the turn and returns once its
+    /// terminal events are written.
+    pub async fn interrupt_and_await(&self, provider_session_id: &str, provider_turn_id: &str) {
+        let session = self.sessions.lock().await.get(provider_session_id).cloned();
+        let Some(active) = session.and_then(|session| lock(&session.active).clone()) else {
+            return;
+        };
+        if active.provider_turn_id != provider_turn_id {
+            return;
+        }
+        let mut ended = active.ended.subscribe();
+        let _ = active.interrupt.send(());
+        let _ = ended.wait_for(|ended| *ended).await;
     }
 
     /// Stops a session that ran no turn since `generation` (`idle_timeout`).
@@ -830,15 +857,21 @@ async fn run_turn(
     if status == "interrupted" {
         events.extend(turn.interrupt_open_tools());
     }
-    events.extend(finalize(&engine, &start, status).await);
-    let effects = start.root["checkpointScopeId"]
-        .as_str()
-        .map(|scope| checkpoint_capture_effect(&start.ctx.thread_id, &start.ctx.run_id, scope))
-        .into_iter()
-        .collect();
+    let effects = if superseded(&engine, &start).await {
+        events.push(terminal_turn(&start, status));
+        Vec::new()
+    } else {
+        events.extend(finalize(&engine, &start, status).await);
+        start.root["checkpointScopeId"]
+            .as_str()
+            .map(|scope| checkpoint_capture_effect(&start.ctx.thread_id, &start.ctx.run_id, scope))
+            .into_iter()
+            .collect()
+    };
     let _ = writer.send((events, effects));
     drop(writer);
     let _ = write_task.await;
+    let _ = active.ended.send(true);
     let generation = session.turns.load(Ordering::Relaxed);
     tokio::spawn(async move {
         tokio::time::sleep(IDLE_TIMEOUT).await;
@@ -899,6 +932,46 @@ async fn handle_inbound(
         },
         Inbound::Response { .. } | Inbound::Exited => {}
     }
+}
+
+/// The run moved to another attempt (a steering restart), so this turn ends alone.
+async fn superseded(engine: &Engine, start: &TurnStart) -> bool {
+    let run_id = start.ctx.run_id.clone();
+    let attempt_id = str_field(&start.attempt, "id").unwrap_or_default().to_owned();
+    engine
+        .read(move |connection| {
+            read_payload(
+                connection,
+                "orchestration_v2_projection_runs",
+                "run_id",
+                &run_id,
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|run| str_field(&run, "activeAttemptId") != Some(attempt_id.as_str()))
+}
+
+/// The adapter's terminal provider-turn update.
+fn terminal_turn(start: &TurnStart, status: &str) -> Event {
+    let ctx = &start.ctx;
+    let completed_at = now_iso();
+    let mut provider_turn = start.provider_turn.clone();
+    provider_turn["status"] = json!(status);
+    provider_turn["completedAt"] = json!(completed_at);
+    provider_turn["turnTokenUsage"] =
+        json!({"usageScope": "main_agent", "hasSubagents": false, "usageStatus": "unavailable"});
+    Event::new(
+        &ctx.thread_id,
+        "provider-turn.updated",
+        &completed_at,
+        provider_turn,
+    )
+    .run(Some(&ctx.run_id))
+    .node(Some(&ctx.root_node_id))
+    .instance(Some(&ctx.instance_id))
+    .driver(Some(&ctx.driver))
 }
 
 /// The adapter's terminal provider-turn update and `RunExecutionService.finalizeRun`.

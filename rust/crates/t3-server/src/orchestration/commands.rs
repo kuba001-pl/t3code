@@ -6,7 +6,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Map, Value, json};
 use t3_protocol::commands::{
-    DeliveryIntent, DispatchMode, MessageDispatch, RuntimeRequestRespond, ThreadLaunch,
+    MessageDispatch, RuntimeRequestRespond, ThreadLaunch,
 };
 
 use super::engine::{Plan, Refusal, require};
@@ -87,7 +87,7 @@ fn active_run(connection: &Connection, thread_id: &str) -> Result<Option<Value>,
 
 /// `holdRunAwaitingCapture`: the latest started run reads as `waiting` until its checkpoint
 /// capture commits, so commands treat the thread as busy in that window.
-fn active_or_capturing_run(
+pub(super) fn active_or_capturing_run(
     connection: &Connection,
     thread_id: &str,
 ) -> Result<Option<Value>, Refusal> {
@@ -129,7 +129,7 @@ fn active_or_capturing_run(
     Ok(Some(run))
 }
 
-fn queued_runs(connection: &Connection, thread_id: &str) -> Result<Vec<Value>, Refusal> {
+pub(super) fn queued_runs(connection: &Connection, thread_id: &str) -> Result<Vec<Value>, Refusal> {
     Ok(
         super::mutations::queued_in_delivery_order(connection, thread_id)?
             .into_iter()
@@ -588,30 +588,20 @@ pub fn decide_release(
 pub fn decide_message_dispatch(
     connection: &Connection,
     command: &MessageDispatch,
+    live_sessions: &[String],
 ) -> Result<Plan, Refusal> {
     let thread_id = command.thread_id.as_str();
     let thread = thread(connection, thread_id)?;
     if let Some(run) = active_or_capturing_run(connection, thread_id)? {
-        // `resolveMessageDispatch`: agent sessions queue rather than steer in place
-        // (`supportsActiveSteering: false`, `supportsQueuedMessages: true`).
-        let queue = match (&command.dispatch_mode, command.delivery_intent) {
-            (DispatchMode::QueueAfterActive, None) => true,
-            (_, Some(DeliveryIntent::Auto)) => true,
-            (_, Some(DeliveryIntent::Steer | DeliveryIntent::Restart)) => {
-                return Err(Refusal(
-                    "Steering a running turn is not supported by this server yet; queue the message instead."
-                        .into(),
-                ));
+        return match super::steer::route(connection, command, &run)? {
+            super::steer::Route::Queue { steer_when_ready } => {
+                decide_queue_message(connection, command, &run, steer_when_ready.as_deref())
             }
-            _ => false,
+            super::steer::Route::Steer {
+                target,
+                force_restart,
+            } => decide_steer(connection, command, &target, force_restart, live_sessions),
         };
-        if !queue {
-            return Err(Refusal(format!(
-                "Run {} is still active; this server starts a turn only on an idle thread.",
-                str_field(&run, "id").unwrap_or_default()
-            )));
-        }
-        return decide_queue_message(connection, command, &run);
     }
     let provider_thread_id = str_field(&thread, "activeProviderThreadId")
         .ok_or_else(|| Refusal("The thread has no provider thread to continue.".into()))?
@@ -705,33 +695,61 @@ pub fn decide_message_dispatch(
 /// `dispatchMessage` with `queue_after_active`: the message waits as a queued run behind the
 /// active one; the run-end reaction starts it ([`decide_start_next_queued`]).
 #[allow(clippy::too_many_lines)]
-fn decide_queue_message(
+/// `message.dispatch` that steers the running turn (`dispatchSteerIntoRun`).
+fn decide_steer(
     connection: &Connection,
     command: &MessageDispatch,
-    active: &Value,
+    target: &str,
+    force_restart: bool,
+    live_sessions: &[String],
 ) -> Result<Plan, Refusal> {
     let thread_id = command.thread_id.as_str();
     let thread = super::mutations::load_thread(connection, thread_id)?;
+    refuse_inactive_thread(&thread, thread_id)?;
+    let now = crate::time::now_iso();
+    let mut events = dispatch_prefix(&thread, thread_id, &now);
+    let model_selection = match &command.model_selection {
+        Some(selection) => serde_json::to_value(selection).map_err(json_error)?,
+        None => super::or_null(&thread, "modelSelection"),
+    };
+    let input = super::steer::SteerInput {
+        command_id: command.command_id.as_str(),
+        promoted: false,
+        thread_id,
+        message_id: command.message_id.as_str(),
+        text: &command.text,
+        attachments: serde_json::to_value(&command.attachments).map_err(json_error)?,
+        context: command.extra.get("context").cloned(),
+        created_by: json!("user"),
+        creation_source: json!(enum_text(&command.creation_source).unwrap_or_else(|| "web".into())),
+        model_selection,
+    };
+    let (steer_events, effects) =
+        super::steer::steer_into_run(connection, &input, target, force_restart, live_sessions)?;
+    events.extend(steer_events);
+    Ok(Plan { events, effects })
+}
+
+fn refuse_inactive_thread(thread: &Value, thread_id: &str) -> Result<(), Refusal> {
+    if thread.get("deletedAt").is_some_and(|d| !d.is_null()) {
+        return Err(Refusal(format!("Thread {thread_id} is deleted.")));
+    }
     if thread.get("archivedAt").is_some_and(|a| !a.is_null()) {
         return Err(Refusal(format!("Thread {thread_id} is archived.")));
     }
-    let provider_thread_id = str_field(&thread, "activeProviderThreadId")
-        .ok_or_else(|| {
-            Refusal(format!(
-                "Active run {} has no provider thread for queued dispatch.",
-                str_field(active, "id").unwrap_or_default()
-            ))
-        })?
-        .to_owned();
-    let now = crate::time::now_iso();
-    let now_ms = crate::time::parse_iso(&now).unwrap_or_default();
+    Ok(())
+}
+
+/// What any send does to the thread first: a read watermark, then it wakes and unsettles.
+fn dispatch_prefix(thread: &Value, thread_id: &str, now: &str) -> Vec<Event> {
+    let now_ms = crate::time::parse_iso(now).unwrap_or_default();
     let mut events = Vec::new();
-    let instance = str_field(&thread, "providerInstanceId").map(str::to_owned);
+    let instance = str_field(thread, "providerInstanceId").map(str::to_owned);
     let thread_event = |kind: &'static str, payload: Value| {
         Event::new(
             thread_id,
             kind,
-            &now,
+            now,
             super::mutations::canonical_thread(payload),
         )
         .instance(instance.as_deref())
@@ -743,11 +761,11 @@ fn decide_queue_message(
     }
     if thread.get("settledOverride").is_some_and(|o| !o.is_null()) {
         let mut unsettled = thread.clone();
-        let was_active = str_field(&thread, "settledOverride") == Some("active");
+        let was_active = str_field(thread, "settledOverride") == Some("active");
         unsettled["settledOverride"] = Value::Null;
         unsettled["settledAt"] = Value::Null;
         unsettled["unsettledAt"] = if was_active {
-            super::or_null(&thread, "unsettledAt")
+            super::or_null(thread, "unsettledAt")
         } else {
             json!(now)
         };
@@ -761,6 +779,28 @@ fn decide_queue_message(
         awake["updatedAt"] = json!(now);
         events.push(thread_event("thread.unsnoozed", awake));
     }
+    events
+}
+
+fn decide_queue_message(
+    connection: &Connection,
+    command: &MessageDispatch,
+    active: &Value,
+    steer_when_ready: Option<&str>,
+) -> Result<Plan, Refusal> {
+    let thread_id = command.thread_id.as_str();
+    let thread = super::mutations::load_thread(connection, thread_id)?;
+    refuse_inactive_thread(&thread, thread_id)?;
+    let provider_thread_id = str_field(&thread, "activeProviderThreadId")
+        .ok_or_else(|| {
+            Refusal(format!(
+                "Active run {} has no provider thread for queued dispatch.",
+                str_field(active, "id").unwrap_or_default()
+            ))
+        })?
+        .to_owned();
+    let now = crate::time::now_iso();
+    let mut events = dispatch_prefix(&thread, thread_id, &now);
     let queued = queued_runs(connection, thread_id)?;
     let user_sent = matches!(
         enum_text(&command.creation_source).as_deref(),
@@ -836,6 +876,9 @@ fn decide_queue_message(
         "activeAttemptId": attempt_id,
         "status": "queued",
     });
+    if let Some(target) = steer_when_ready {
+        run["steerWhenReadyRunId"] = json!(target);
+    }
     if queue_held {
         run["queueHeld"] = json!(true);
     }
@@ -1425,7 +1468,7 @@ fn request_turn_item(
 }
 
 /// `ProjectionStore.getNextTurnItemOrdinal`; the commit still normalizes it into the run range.
-fn next_turn_item_ordinal(connection: &Connection, thread_id: &str) -> Result<i64, Refusal> {
+pub(super) fn next_turn_item_ordinal(connection: &Connection, thread_id: &str) -> Result<i64, Refusal> {
     connection
         .query_row(
             "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM orchestration_v2_turn_item_positions

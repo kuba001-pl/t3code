@@ -16,6 +16,7 @@ pub mod opens;
 pub mod runtime;
 pub mod shell;
 pub mod sink;
+pub mod steer;
 pub mod thread;
 pub mod wire;
 pub mod worker;

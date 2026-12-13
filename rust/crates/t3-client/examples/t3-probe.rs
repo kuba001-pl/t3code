@@ -17,7 +17,7 @@
 //! `--ping-idle <secs>`, `--capture <file.ndjson>`, `--timeout <secs>`,
 //! `--dispatch <json>` (repeatable: raw commands sent once the thread stream synchronized,
 //! `$THREAD` replaced and a missing `commandId` filled; the stream then settles for 2s),
-//! `--queue <text>` / `--queue-auto <text>` (once the run is running, send a follow-up as the web
+//! `--queue <text>` / `--queue-auto <text>` / `--steer <text>` (once the run is running, send a follow-up as the web
 //! composer's queue or auto mode, then wait for both runs).
 
 use std::collections::{HashMap, HashSet};
@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use t3_client::t3_protocol::commands::{
-    Command, DispatchMode, InitialMessage, MessageDispatch, RuntimeRequestRespond, ThreadLaunch,
+    Command, DeliveryIntent, DispatchMode, InitialMessage, MessageDispatch, RuntimeRequestRespond, ThreadLaunch,
     WorkspaceStrategy,
 };
 use t3_client::t3_protocol::common::{
@@ -69,6 +69,7 @@ struct Args {
     timeout: u64,
     dispatch: Vec<String>,
     queue: Option<(String, bool)>,
+    steer: bool,
 }
 
 fn parse_args() -> Result<Args, Error> {
@@ -102,6 +103,10 @@ fn parse_args() -> Result<Args, Error> {
             "--dispatch" => args.dispatch.push(value()?),
             "--queue" => args.queue = Some((value()?, false)),
             "--queue-auto" => args.queue = Some((value()?, true)),
+            "--steer" => {
+                args.queue = Some((value()?, true));
+                args.steer = true;
+            }
             other => return Err(format!("unknown flag {other}").into()),
         }
     }
@@ -549,6 +554,9 @@ async fn main() -> Result<(), Error> {
                         if !auto {
                             dispatch.dispatch_mode = DispatchMode::QueueAfterActive;
                             dispatch.delivery_intent = None;
+                        }
+                        if args.steer {
+                            dispatch.delivery_intent = Some(DeliveryIntent::Steer);
                         }
                         let result = client.dispatch(&Command::MessageDispatch(dispatch)).await?;
                         println!(

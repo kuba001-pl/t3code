@@ -339,6 +339,27 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
                 }
             }
         }
+        // `providerTurnControl.interruptAndAwaitTerminal`, then the run's new attempt starts.
+        "provider-turn.restart" => {
+            orchestrator
+                .providers
+                .interrupt_and_await(
+                    str_field(payload, "providerSessionId").unwrap_or_default(),
+                    str_field(payload, "providerTurnId").unwrap_or_default(),
+                )
+                .await;
+            let run_id = str_field(payload, "runId").unwrap_or_default().to_owned();
+            let lock = orchestrator.engine.thread_lock(&effect.thread_id);
+            let _guard = lock.lock().await;
+            match orchestrator.providers.start_turn(&run_id).await {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let message = error.to_string();
+                    fail_run(&orchestrator, &effect.thread_id, &run_id, &message).await;
+                    Err(message)
+                }
+            }
+        }
         "runtime-request.respond" => orchestrator
             .providers
             .respond(
@@ -447,6 +468,7 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
     };
     let effect_id = effect.effect_id.clone();
     let error = result.err();
+    let succeeded = error.is_none();
     if let Some(error) = &error {
         eprintln!(
             "effect {} ({}) failed: {error}",
@@ -457,6 +479,13 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
         .engine
         .write_raw(move |connection| Ok((settle(connection, &effect_id, error.as_deref())?, None)))
         .await;
+    if matches!(
+        effect.effect_type.as_str(),
+        "provider-turn.start" | "provider-turn.restart"
+    ) && succeeded
+    {
+        orchestrator.deliver_deferred_steers(&effect.thread_id).await;
+    }
     if effect.effect_type == "checkpoint.capture" {
         // The run-end reaction waits for the capture to settle, then starts the next queued run.
         orchestrator.start_next_queued_run(&effect.thread_id).await;

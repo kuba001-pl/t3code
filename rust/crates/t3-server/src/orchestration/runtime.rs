@@ -223,6 +223,11 @@ impl Orchestrator {
             cascade_guards.push(self.engine.thread_lock(side_chat).lock_owned().await);
         }
         let settings = self.settings();
+        let live = if kind == "queued-message.promote-to-steer" {
+            self.providers.live_session_ids().await
+        } else {
+            Vec::new()
+        };
         let owned = OwnedCommand {
             command_id: str_field(&payload, "commandId")
                 .unwrap_or_default()
@@ -255,6 +260,15 @@ impl Orchestrator {
                     "queue.resume" | "queued-run.start" => {
                         mutations::decide_queue_resume(connection, &cmd, &now)
                     }
+                    "queued-message.promote-to-steer" => super::steer::decide_promote(
+                        connection,
+                        cmd.id,
+                        cmd.thread_id,
+                        cmd.str("queuedRunId").unwrap_or_default(),
+                        cmd.str("targetRunId").unwrap_or_default(),
+                        &live,
+                    )
+                    .map(|(events, effects)| Plan { events, effects }),
                     "queued-run.reorder" => {
                         mutations::decide_queued_reorder(connection, &cmd, &now)
                     }
@@ -283,6 +297,67 @@ impl Orchestrator {
                 .await;
         }
         Ok(sequence)
+    }
+
+    /// `deliverDeferredSteers`: once a run's provider turn runs, the steers parked on it
+    /// (`steerWhenReadyRunId`) are promoted into it.
+    pub async fn deliver_deferred_steers(&self, thread_id: &str) {
+        let id = thread_id.to_owned();
+        let pending = self
+            .engine
+            .read(move |connection| {
+                let runs = mutations::runs(connection, &id).unwrap_or_default();
+                let mut out = Vec::new();
+                for run in runs.iter().filter(|run| str_field(run, "status") == Some("running")) {
+                    let attempt = str_field(run, "activeAttemptId").unwrap_or_default();
+                    let running: bool = connection
+                        .query_row(
+                            "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_turns
+                             WHERE thread_id = ?1 AND run_attempt_id = ?2 AND status = 'running')",
+                            params![id, attempt],
+                            |row| row.get(0),
+                        )
+                        .unwrap_or(false);
+                    if !running {
+                        continue;
+                    }
+                    let run_id = str_field(run, "id").unwrap_or_default();
+                    let mut parked: Vec<&Value> = runs
+                        .iter()
+                        .filter(|queued| {
+                            str_field(queued, "status") == Some("queued")
+                                && str_field(queued, "steerWhenReadyRunId") == Some(run_id)
+                        })
+                        .collect();
+                    parked.sort_by_key(|queued| {
+                        queued["queuePosition"]
+                            .as_i64()
+                            .unwrap_or_else(|| queued["ordinal"].as_i64().unwrap_or_default())
+                    });
+                    for queued in parked {
+                        out.push((
+                            str_field(queued, "id").unwrap_or_default().to_owned(),
+                            run_id.to_owned(),
+                            attempt.to_owned(),
+                        ));
+                    }
+                }
+                Ok(out)
+            })
+            .await
+            .unwrap_or_default();
+        for (queued, run, attempt) in pending {
+            let command = json!({
+                "type": "queued-message.promote-to-steer",
+                "commandId": format!("command:deferred-steer:{queued}:{run}:{attempt}"),
+                "threadId": thread_id,
+                "queuedRunId": queued,
+                "targetRunId": run,
+            });
+            if let Err(error) = Box::pin(self.dispatch_json(command)).await {
+                eprintln!("deferred steer {queued} into {run} failed: {error}");
+            }
+        }
     }
 
     /// The run-end reaction: once the thread is idle, its next queued run starts.
@@ -341,9 +416,10 @@ impl Orchestrator {
         };
         match command {
             Command::MessageDispatch(c) => {
+                let live = self.providers.live_session_ids().await;
                 self.engine
                     .command(owned, move |connection| {
-                        commands::decide_message_dispatch(connection, &c)
+                        commands::decide_message_dispatch(connection, &c, &live)
                     })
                     .await
             }
@@ -617,6 +693,7 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
         "thread.interaction-mode.set" => &["commandId", "threadId", "interactionMode"],
         "thread.user-input.dismiss" => &["commandId", "threadId", "requestId"],
         "checkpoint.rollback" => &["commandId", "threadId", "scopeId", "checkpointId"],
+        "queued-message.promote-to-steer" => &["commandId", "threadId", "queuedRunId", "targetRunId"],
         "queued-run.cancel" | "queued-run.start" | "queued-run.reorder" => {
             &["commandId", "threadId", "runId"]
         }

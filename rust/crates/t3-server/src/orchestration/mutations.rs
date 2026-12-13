@@ -105,7 +105,7 @@ impl<'a> Cmd<'a> {
         }
     }
 
-    fn str(&self, key: &str) -> Option<&'a str> {
+    pub fn str(&self, key: &str) -> Option<&'a str> {
         str_field(self.value, key)
     }
 
