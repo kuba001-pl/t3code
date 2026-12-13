@@ -1,14 +1,24 @@
-//! Provider sessions: one ACP agent process per thread, the turns it runs, and the bridge from
-//! its session updates to committed domain events (`ProviderSessionManager`,
+//! Provider sessions: the agent processes behind each thread, the turns they run, and the bridge
+//! from their native events to committed domain events (`ProviderSessionManager`,
 //! `ProviderTurnStartService`, `RunExecutionService` in `apps/server/src/orchestration-v2`).
 //!
-//! Only the ACP family is served here (`acpRegistry` instances with a local command, which is
-//! how Replay (dev) and other local ACP agents are configured).
+//! Drivers served here: `codex` (the `codex app-server` JSON-RPC protocol, [`codex`]),
+//! `claudeAgent` (the Claude Code CLI's stream-json protocol, [`claude`]) and the ACP family
+//! (`acpRegistry` instances with a local command, which is how Replay (dev) and other local ACP
+//! agents are configured). [`status`] probes every built-in driver for the config's provider list.
 
 pub mod acp;
 pub mod acp_adapter;
+pub mod claude;
+pub mod claude_adapter;
+pub mod codex;
+pub mod codex_adapter;
+pub mod status;
+pub mod stream_json;
+pub mod streaming;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,7 +31,7 @@ use tokio::sync::mpsc;
 use self::acp::{AcpClient, Inbound};
 use self::acp_adapter::{AcpTurn, PendingRequest, TurnContext};
 use crate::orchestration::commands::{self, canonical_provider_thread, checkpoint_capture_effect};
-use crate::orchestration::engine::Engine;
+use crate::orchestration::engine::{Engine, Published};
 use crate::orchestration::sink::{Effect, Event, read_payload};
 use crate::orchestration::{ids, or_null, parse_payload, str_field};
 use crate::server_config::read_settings;
@@ -39,6 +49,16 @@ pub enum ProviderError {
 
 fn failed(message: impl Into<String>) -> ProviderError {
     ProviderError::Failed(message.into())
+}
+
+/// The provider session id a thread binds to: one shared session per instance for providers that
+/// serve many threads from one process (`IdAllocator.derive.providerSession`), else one per thread.
+pub fn session_id_for(driver: &str, instance_id: &str, thread_id: &str) -> String {
+    if driver == "codex" {
+        format!("provider-session:provider-instance:{instance_id}:shared")
+    } else {
+        ids::provider_session(instance_id, thread_id)
+    }
 }
 
 /// `AcpProviderCapabilitiesV2` as the generic ACP adapter reports them.
@@ -93,7 +113,7 @@ struct Session {
 }
 
 /// `ProviderSessionManager` stops a resumable session after this long without a turn.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 struct ActiveTurn {
     provider_turn_id: String,
@@ -102,7 +122,7 @@ struct ActiveTurn {
     pending: Mutex<HashMap<String, PendingRequest>>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -111,21 +131,48 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub struct Providers {
     engine: Arc<Engine>,
     sessions: tokio::sync::Mutex<HashMap<String, Arc<Session>>>,
+    codex: codex::Sessions,
+    claude: claude::Sessions,
+    /// Provider status probes for the config's provider list.
+    pub status: Arc<status::Status>,
 }
 
 /// Everything a run start reads, in one snapshot.
-struct RunStartContext {
-    thread_id: String,
-    run: Value,
-    attempt: Value,
-    root: Value,
-    provider_thread: Value,
-    session_payload: Option<Value>,
-    cwd: String,
-    text: String,
-    runtime_mode: String,
-    interaction_mode: String,
-    provider_turn_ordinal: i64,
+pub(crate) struct RunStartContext {
+    pub thread_id: String,
+    pub thread_title: String,
+    pub run: Value,
+    pub attempt: Value,
+    pub root: Value,
+    pub provider_thread: Value,
+    pub session_payload: Option<Value>,
+    pub cwd: String,
+    pub text: String,
+    pub runtime_mode: String,
+    pub interaction_mode: String,
+    pub provider_turn_ordinal: i64,
+    pub project_id: String,
+    /// The project's `responseStreamingMode`.
+    pub streaming: streaming::Mode,
+}
+
+impl RunStartContext {
+    pub fn instance_id(&self) -> &str {
+        str_field(&self.run, "providerInstanceId").unwrap_or_default()
+    }
+
+    pub fn model(&self) -> &str {
+        str_field(&self.run["modelSelection"], "model").unwrap_or_default()
+    }
+
+    /// A model option (`reasoningEffort`, `effort`, `fastMode`…) the selection carries.
+    pub fn model_option(&self, id: &str) -> Option<&Value> {
+        self.run["modelSelection"]["options"]
+            .as_array()?
+            .iter()
+            .find(|option| option["id"] == id)
+            .map(|option| &option["value"])
+    }
 }
 
 fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartContext, ProviderError> {
@@ -189,6 +236,7 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
     )?;
     Ok(RunStartContext {
         thread_id,
+        thread_title: str_field(&thread, "title").unwrap_or_default().to_owned(),
         runtime_mode: str_field(&thread, "runtimeMode")
             .unwrap_or_default()
             .to_owned(),
@@ -203,36 +251,197 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
         cwd,
         text,
         provider_turn_ordinal,
+        project_id: str_field(&thread, "projectId")
+            .unwrap_or_default()
+            .to_owned(),
+        streaming: streaming::Mode::Paragraph,
     })
 }
 
-/// What finalization restores: the snapshots the run started from.
+/// A run marked running: the snapshots finalization settles.
+#[derive(Clone)]
+pub(crate) struct Started {
+    pub thread_id: String,
+    pub run_id: String,
+    pub root_node_id: String,
+    pub provider_thread_id: String,
+    pub instance_id: String,
+    pub driver: String,
+    pub run: Value,
+    pub attempt: Value,
+    pub root: Value,
+    pub provider_thread: Value,
+    pub streaming: streaming::Mode,
+}
+
+impl Started {
+    /// Tags an event with the run, its root node and the instance.
+    pub fn tag(&self, event: Event) -> Event {
+        event
+            .run(Some(&self.run_id))
+            .node(Some(&self.root_node_id))
+            .instance(Some(&self.instance_id))
+    }
+}
+
+/// The run-start events every adapter commits once its native thread exists: the provider thread
+/// bound to the native id (`patch` adds what the driver records on it), then the run, attempt and
+/// root node marked running.
+pub(crate) fn begin_run(
+    start: &RunStartContext,
+    run_id: &str,
+    driver: &str,
+    provider_session_id: &str,
+    native_thread_id: &str,
+    patch: impl FnOnce(&mut Value),
+) -> (Started, Vec<Event>) {
+    let instance_id = start.instance_id().to_owned();
+    let now = now_iso();
+    let mut provider_thread = start.provider_thread.clone();
+    provider_thread["providerSessionId"] = json!(provider_session_id);
+    provider_thread["nativeThreadRef"] =
+        json!({"driver": driver, "nativeId": native_thread_id, "strength": "strong"});
+    provider_thread["status"] = json!("active");
+    if provider_thread.get("contextUsage").is_none() {
+        provider_thread["contextUsage"] = Value::Null;
+    }
+    patch(&mut provider_thread);
+    provider_thread["updatedAt"] = json!(now);
+    let provider_thread = canonical_provider_thread(provider_thread);
+    let mut run = start.run.clone();
+    run["status"] = json!("running");
+    run["startedAt"] = json!(now);
+    let mut attempt = start.attempt.clone();
+    attempt["nativeThreadId"] = json!(native_thread_id);
+    attempt["status"] = json!("running");
+    attempt["startedAt"] = json!(now);
+    attempt["startedModes"] =
+        json!({"runtimeMode": start.runtime_mode, "interactionMode": start.interaction_mode});
+    let attempt = commands::reorder(
+        attempt,
+        &[
+            "id",
+            "nativeThreadId",
+            "runId",
+            "attemptOrdinal",
+            "rootNodeId",
+            "providerInstanceId",
+            "providerThreadId",
+            "providerTurnId",
+            "reason",
+            "status",
+            "startedAt",
+            "completedAt",
+            "startedModes",
+        ],
+    );
+    let mut root = start.root.clone();
+    root["status"] = json!("running");
+    root["startedAt"] = json!(now);
+    let started = Started {
+        thread_id: start.thread_id.clone(),
+        run_id: run_id.to_owned(),
+        root_node_id: str_field(&root, "id").unwrap_or_default().to_owned(),
+        provider_thread_id: str_field(&provider_thread, "id")
+            .unwrap_or_default()
+            .to_owned(),
+        instance_id: instance_id.clone(),
+        driver: driver.to_owned(),
+        run: run.clone(),
+        attempt: attempt.clone(),
+        root: root.clone(),
+        provider_thread: provider_thread.clone(),
+        streaming: start.streaming,
+    };
+    let events = vec![
+        Event::new(
+            &start.thread_id,
+            "provider-thread.updated",
+            &now,
+            provider_thread,
+        )
+        .driver(Some(driver))
+        .instance(Some(&instance_id)),
+        started.tag(Event::new(&start.thread_id, "run.updated", &now, run)),
+        started.tag(Event::new(
+            &start.thread_id,
+            "run-attempt.updated",
+            &now,
+            attempt,
+        )),
+        started.tag(Event::new(&start.thread_id, "node.updated", &now, root)),
+    ];
+    (started, events)
+}
+
+/// `provider-session.attached` + `.updated` when a thread first binds to a session, else the
+/// session record republished (turn start).
+pub(crate) fn session_events(
+    thread_id: &str,
+    driver: &str,
+    instance_id: &str,
+    payload: &Value,
+    attached: bool,
+) -> Vec<Event> {
+    let kinds: &[&'static str] = if attached {
+        &["provider-session.attached", "provider-session.updated"]
+    } else {
+        &["provider-session.updated"]
+    };
+    kinds
+        .iter()
+        .map(|kind| {
+            Event::new(thread_id, kind, &now_iso(), payload.clone())
+                .driver(Some(driver))
+                .instance(Some(instance_id))
+        })
+        .collect()
+}
+
+/// A provider instance's `config` from `settings.json`.
+pub(crate) fn instance_config(engine: &Engine, instance_id: &str) -> Value {
+    let settings = read_settings(&engine.config.settings_path());
+    settings
+        .get("providerInstances")
+        .and_then(|instances| instances.get(instance_id))
+        .and_then(|instance| instance.get("config"))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+/// What finalization restores for an ACP turn: the snapshots the run started from.
 struct TurnStart {
     ctx: TurnContext,
-    run: Value,
-    attempt: Value,
-    root: Value,
-    provider_thread: Value,
+    started: Started,
     turn_thread: Value,
     provider_turn: Value,
 }
 
 impl Providers {
     pub fn new(engine: Arc<Engine>) -> Self {
+        let status = status::Status::new(engine.config.clone());
+        // The first probe round runs in the background, like `ProviderRegistry` at startup.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let probing = status.clone();
+            runtime.spawn(async move {
+                probing.refresh().await;
+            });
+        }
         Self {
             engine,
             sessions: tokio::sync::Mutex::new(HashMap::new()),
+            codex: codex::Sessions::default(),
+            claude: claude::Sessions::default(),
+            status,
         }
     }
 
+    pub(crate) fn engine(&self) -> &Arc<Engine> {
+        &self.engine
+    }
+
     fn launch_command(&self, instance_id: &str) -> Result<(String, Vec<String>), ProviderError> {
-        let settings = read_settings(&self.engine.config.settings_path());
-        let config = settings
-            .get("providerInstances")
-            .and_then(|instances| instances.get(instance_id))
-            .and_then(|instance| instance.get("config"))
-            .cloned()
-            .unwrap_or(Value::Null);
+        let config = instance_config(&self.engine, instance_id);
         let command = str_field(&config, "commandPath").ok_or_else(|| {
             failed(format!(
                 "Provider instance {instance_id} has no local ACP command; this server runs \
@@ -252,24 +461,36 @@ impl Providers {
     /// running, and start the turn. Returns once the prompt is sent; the turn continues alone.
     pub async fn start_turn(self: &Arc<Self>, run_id: &str) -> Result<(), ProviderError> {
         let run_id_owned = run_id.to_owned();
-        let start = self
+        let mut start = self
             .engine
             .read(move |connection| Ok(load_run_start(connection, &run_id_owned)))
             .await??;
-        let instance_id = str_field(&start.run, "providerInstanceId")
-            .unwrap_or_default()
-            .to_owned();
+        start.streaming = streaming::Mode::from_settings(
+            &read_settings(&self.engine.config.settings_path()),
+            &start.project_id,
+        );
         let driver = str_field(&start.provider_thread, "driver")
             .unwrap_or("acpRegistry")
             .to_owned();
+        match driver.as_str() {
+            "codex" => codex::start_turn(self, start, run_id).await,
+            "claudeAgent" => claude::start_turn(self, start, run_id).await,
+            _ => self.start_acp_turn(start, run_id, &driver).await,
+        }
+    }
+
+    async fn start_acp_turn(
+        self: &Arc<Self>,
+        start: RunStartContext,
+        run_id: &str,
+        driver: &str,
+    ) -> Result<(), ProviderError> {
+        let instance_id = start.instance_id().to_owned();
         let provider_session_id = str_field(&start.provider_thread, "providerSessionId")
             .map(str::to_owned)
             .unwrap_or_else(|| ids::provider_session(&instance_id, &start.thread_id));
-        let model = str_field(&start.run["modelSelection"], "model")
-            .unwrap_or_default()
-            .to_owned();
+        let model = start.model().to_owned();
         let mut events = Vec::new();
-        let now = now_iso();
         let existing = self
             .sessions
             .lock()
@@ -279,30 +500,27 @@ impl Providers {
         let session = match existing {
             Some(session) => {
                 if let Some(payload) = &start.session_payload {
-                    events.push(
-                        Event::new(
-                            &start.thread_id,
-                            "provider-session.updated",
-                            &now,
-                            payload.clone(),
-                        )
-                        .driver(Some(&driver))
-                        .instance(Some(&instance_id)),
-                    );
+                    events.extend(session_events(
+                        &start.thread_id,
+                        driver,
+                        &instance_id,
+                        payload,
+                        false,
+                    ));
                 }
                 session
             }
             None => {
                 let (session, payload) = self
-                    .open_session(&start, &instance_id, &driver, &provider_session_id, &model)
+                    .open_session(&start, &instance_id, driver, &provider_session_id, &model)
                     .await?;
-                for kind in ["provider-session.attached", "provider-session.updated"] {
-                    events.push(
-                        Event::new(&start.thread_id, kind, &now_iso(), payload.clone())
-                            .driver(Some(&driver))
-                            .instance(Some(&instance_id)),
-                    );
-                }
+                events.extend(session_events(
+                    &start.thread_id,
+                    driver,
+                    &instance_id,
+                    &payload,
+                    true,
+                ));
                 session
             }
         };
@@ -319,122 +537,60 @@ impl Providers {
                 *current = model.clone();
             }
         }
-        let now = now_iso();
-        let mut provider_thread = start.provider_thread.clone();
-        provider_thread["providerSessionId"] = json!(provider_session_id);
-        provider_thread["nativeThreadRef"] =
-            json!({"driver": driver, "nativeId": session.native_id, "strength": "strong"});
-        provider_thread["status"] = json!("active");
-        if provider_thread.get("contextUsage").is_none() {
-            provider_thread["contextUsage"] = Value::Null;
-        }
-        if provider_thread.get("nativeMetadata").is_none() {
-            provider_thread["nativeMetadata"] = json!({"itemIdentityVersion": 2});
-        }
-        provider_thread["updatedAt"] = json!(now);
-        let provider_thread = canonical_provider_thread(provider_thread);
-        let mut run = start.run.clone();
-        run["status"] = json!("running");
-        run["startedAt"] = json!(now);
-        let mut attempt = start.attempt.clone();
-        attempt["nativeThreadId"] = json!(session.native_id);
-        attempt["status"] = json!("running");
-        attempt["startedAt"] = json!(now);
-        attempt["startedModes"] =
-            json!({"runtimeMode": start.runtime_mode, "interactionMode": start.interaction_mode});
-        let attempt = commands::reorder(
-            attempt,
-            &[
-                "id",
-                "nativeThreadId",
-                "runId",
-                "attemptOrdinal",
-                "rootNodeId",
-                "providerInstanceId",
-                "providerThreadId",
-                "providerTurnId",
-                "reason",
-                "status",
-                "startedAt",
-                "completedAt",
-                "startedModes",
-            ],
+        let (started, begun) = begin_run(
+            &start,
+            run_id,
+            driver,
+            &provider_session_id,
+            &session.native_id,
+            |thread| {
+                if thread.get("nativeMetadata").is_none() {
+                    thread["nativeMetadata"] = json!({"itemIdentityVersion": 2});
+                }
+            },
         );
-        let mut root = start.root.clone();
-        root["status"] = json!("running");
-        root["startedAt"] = json!(now);
-        let root_node_id = str_field(&root, "id").unwrap_or_default().to_owned();
-        let provider_thread_id = str_field(&provider_thread, "id")
-            .unwrap_or_default()
-            .to_owned();
-        let tag = |event: Event| {
-            event
-                .run(Some(run_id))
-                .node(Some(&root_node_id))
-                .instance(Some(&instance_id))
-        };
-        events.push(
-            Event::new(
-                &start.thread_id,
-                "provider-thread.updated",
-                &now,
-                provider_thread.clone(),
-            )
-            .driver(Some(&driver))
-            .instance(Some(&instance_id)),
-        );
-        events.push(tag(Event::new(
-            &start.thread_id,
-            "run.updated",
-            &now,
-            run.clone(),
-        )));
-        events.push(tag(Event::new(
-            &start.thread_id,
-            "run-attempt.updated",
-            &now,
-            attempt.clone(),
-        )));
-        events.push(tag(Event::new(
-            &start.thread_id,
-            "node.updated",
-            &now,
-            root.clone(),
-        )));
+        events.extend(begun);
 
         let native_turn_id = format!("{}:turn:{}", session.native_id, start.provider_turn_ordinal);
         let provider_turn_id =
-            ids::provider_turn(&driver, &ids::native_key(&instance_id, &native_turn_id));
+            ids::provider_turn(driver, &ids::native_key(&instance_id, &native_turn_id));
         let turn_started = now_iso();
         let provider_turn = json!({
             "id": provider_turn_id,
-            "providerThreadId": provider_thread_id,
-            "nodeId": root_node_id,
-            "runAttemptId": attempt["id"],
+            "providerThreadId": started.provider_thread_id,
+            "nodeId": started.root_node_id,
+            "runAttemptId": started.attempt["id"],
             "nativeTurnRef": {"driver": driver, "nativeId": native_turn_id, "strength": "weak"},
             "ordinal": start.provider_turn_ordinal,
             "status": "running",
             "startedAt": turn_started,
             "completedAt": null,
         });
-        let mut turn_thread = provider_thread.clone();
+        let mut turn_thread = started.provider_thread.clone();
         turn_thread["pendingBackgroundTasks"] = json!([]);
         turn_thread["goal"] = Value::Null;
         turn_thread["updatedAt"] = json!(turn_started);
         let turn_thread = canonical_provider_thread(turn_thread);
-        let adapter_tag = |event: Event| tag(event).driver(Some(&driver));
-        events.push(adapter_tag(Event::new(
-            &start.thread_id,
-            "provider-turn.updated",
-            &turn_started,
-            provider_turn.clone(),
-        )));
-        events.push(adapter_tag(Event::new(
-            &start.thread_id,
-            "provider-thread.updated",
-            &turn_started,
-            turn_thread.clone(),
-        )));
+        events.push(
+            started
+                .tag(Event::new(
+                    &start.thread_id,
+                    "provider-turn.updated",
+                    &turn_started,
+                    provider_turn.clone(),
+                ))
+                .driver(Some(driver)),
+        );
+        events.push(
+            started
+                .tag(Event::new(
+                    &start.thread_id,
+                    "provider-thread.updated",
+                    &turn_started,
+                    turn_thread.clone(),
+                ))
+                .driver(Some(driver)),
+        );
         self.engine
             .write(events, Vec::new())
             .await
@@ -443,12 +599,12 @@ impl Providers {
         let ctx = TurnContext {
             thread_id: start.thread_id.clone(),
             run_id: run_id.to_owned(),
-            root_node_id,
-            provider_thread_id,
+            root_node_id: started.root_node_id.clone(),
+            provider_thread_id: started.provider_thread_id.clone(),
             provider_turn_id: provider_turn_id.clone(),
             provider_session_id,
             instance_id,
-            driver,
+            driver: driver.to_owned(),
             native_turn_id,
             native_thread_id: session.native_id.clone(),
             runtime_mode: start.runtime_mode.clone(),
@@ -464,10 +620,7 @@ impl Providers {
         *lock(&session.active) = Some(active.clone());
         let turn = TurnStart {
             ctx,
-            run,
-            attempt,
-            root,
-            provider_thread,
+            started,
             turn_thread,
             provider_turn,
         };
@@ -602,6 +755,17 @@ impl Providers {
         decision: Option<&str>,
         answers: Option<&Map<String, Value>>,
     ) -> Result<(), ProviderError> {
+        if self
+            .codex
+            .respond(provider_session_id, request_id, decision, answers)
+            .await?
+            || self
+                .claude
+                .respond(provider_session_id, request_id, decision, answers)
+                .await?
+        {
+            return Ok(());
+        }
         let session = self
             .sessions
             .lock()
@@ -633,6 +797,17 @@ impl Providers {
         provider_session_id: &str,
         provider_turn_id: &str,
     ) -> Result<(), ProviderError> {
+        if self
+            .codex
+            .interrupt(provider_session_id, provider_turn_id)
+            .await
+            || self
+                .claude
+                .interrupt(provider_session_id, provider_turn_id)
+                .await
+        {
+            return Ok(());
+        }
         let session = self.sessions.lock().await.get(provider_session_id).cloned();
         if let Some(active) = session.and_then(|session| lock(&session.active).clone())
             && active.provider_turn_id == provider_turn_id
@@ -693,6 +868,8 @@ impl Providers {
         for (_, session) in self.sessions.lock().await.drain() {
             session.client.kill().await;
         }
+        self.codex.shutdown().await;
+        self.claude.shutdown().await;
     }
 }
 
@@ -732,7 +909,104 @@ fn coalesce(events: Vec<Event>) -> Vec<Event> {
         .collect()
 }
 
-/// Commits a turn's events in order, coalescing what queued while the previous write ran.
+type Batch = (Vec<Event>, Vec<Effect>);
+type Gate = Arc<Mutex<(streaming::Filter, mpsc::UnboundedSender<Batch>)>>;
+
+/// A turn's commit queue: events pass the run's assistant streaming filter and go out in
+/// order, coalescing what queued while the previous write ran.
+pub(crate) struct Writer {
+    /// The filter and the sender share a lock so filtered events and idle flushes stay ordered.
+    gate: Gate,
+    epoch: tokio::time::Instant,
+    wake: Arc<tokio::sync::Notify>,
+    flusher: tokio::task::JoinHandle<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Writer {
+    pub fn new(engine: Arc<Engine>, mode: streaming::Mode) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let gate = Arc::new(Mutex::new((streaming::Filter::new(mode), tx)));
+        let epoch = tokio::time::Instant::now();
+        let wake = Arc::new(tokio::sync::Notify::new());
+        Self {
+            flusher: tokio::spawn(idle_flushes(gate.clone(), epoch, wake.clone())),
+            gate,
+            epoch,
+            wake,
+            task: tokio::spawn(write_loop(engine, rx)),
+        }
+    }
+
+    pub fn emit(&self, events: Vec<Event>) {
+        if !events.is_empty() {
+            send(&self.gate, self.epoch, &self.wake, events, Vec::new());
+        }
+    }
+
+    /// Queues the last batch and waits until everything is committed. Settling the run closes
+    /// its messages, so held snapshots are not flushed after it.
+    pub async fn finish(self, events: Vec<Event>, effects: Vec<Effect>) {
+        let Self {
+            gate,
+            epoch,
+            wake,
+            flusher,
+            task,
+        } = self;
+        flusher.abort();
+        let _ = flusher.await;
+        send(&gate, epoch, &wake, events, effects);
+        drop(gate);
+        let _ = task.await;
+    }
+}
+
+fn send(
+    gate: &Gate,
+    epoch: tokio::time::Instant,
+    wake: &tokio::sync::Notify,
+    events: Vec<Event>,
+    effects: Vec<Effect>,
+) {
+    let now = epoch.elapsed().as_secs_f64() * 1000.0;
+    let mut gate = lock(gate);
+    let due = gate.0.next_idle_flush_at();
+    let events: Vec<Event> = events
+        .into_iter()
+        .filter_map(|event| gate.0.filter(event, now))
+        .collect();
+    if !events.is_empty() || !effects.is_empty() {
+        let _ = gate.1.send((events, effects));
+    }
+    if gate.0.next_idle_flush_at() != due {
+        wake.notify_one();
+    }
+}
+
+/// Writes held snapshots whose message idled (`takeIdleFlushes`).
+async fn idle_flushes(gate: Gate, epoch: tokio::time::Instant, wake: Arc<tokio::sync::Notify>) {
+    loop {
+        let due = lock(&gate).0.next_idle_flush_at();
+        let Some(due) = due else {
+            wake.notified().await;
+            continue;
+        };
+        let at = epoch + Duration::from_secs_f64(due.max(0.0) / 1000.0);
+        tokio::select! {
+            () = tokio::time::sleep_until(at) => {
+                let now = epoch.elapsed().as_secs_f64() * 1000.0;
+                let mut gate = lock(&gate);
+                let events = gate.0.take_idle_flushes(now);
+                if !events.is_empty() {
+                    let _ = gate.1.send((events, Vec::new()));
+                }
+            }
+            () = wake.notified() => {}
+        }
+    }
+}
+
 async fn write_loop(
     engine: Arc<Engine>,
     mut rx: mpsc::UnboundedReceiver<(Vec<Event>, Vec<Effect>)>,
@@ -748,6 +1022,103 @@ async fn write_loop(
     }
 }
 
+/// The session record's key order (`OrchestrationV2ProviderSession`).
+pub(crate) fn canonical_session(value: Value) -> Value {
+    commands::reorder(
+        value,
+        &[
+            "id",
+            "driver",
+            "providerInstanceId",
+            "status",
+            "cwd",
+            "model",
+            "capabilities",
+            "startupPhase",
+            "startupPhaseThreadId",
+            "createdAt",
+            "updatedAt",
+            "lastError",
+        ],
+    )
+}
+
+fn settled_status(status: Option<&str>) -> bool {
+    matches!(
+        status,
+        Some("interrupted" | "cancelled" | "completed" | "failed")
+    )
+}
+
+/// Resolves once a command settles the run while its provider turn is still starting: Stop
+/// found no provider turn and settled the run itself (Node also cancels the start effect), so
+/// the turn must stop. Subscribes before reading, so a commit in between is not missed.
+pub(crate) fn settled_by_command(
+    engine: &Arc<Engine>,
+    run_id: &str,
+) -> impl Future<Output = ()> + Send + 'static {
+    let mut commits = engine.subscribe();
+    let engine = engine.clone();
+    let run_id = run_id.to_owned();
+    async move {
+        if run_settled(&engine, &run_id).await {
+            return;
+        }
+        loop {
+            match commits.recv().await {
+                Ok(published) => {
+                    let Published::Thread { events, .. } = &*published else {
+                        continue;
+                    };
+                    let settles = events.iter().any(|stored| {
+                        stored.event.kind == "run.updated"
+                            && str_field(&stored.event.payload, "id") == Some(run_id.as_str())
+                            && settled_status(str_field(&stored.event.payload, "status"))
+                    });
+                    if settles {
+                        return;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if run_settled(&engine, &run_id).await {
+                        return;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
+}
+
+/// Whether a command already settled the run (Stop before the provider turn started).
+pub(crate) async fn run_settled(engine: &Engine, run_id: &str) -> bool {
+    let run_id = run_id.to_owned();
+    engine
+        .read(move |connection| {
+            read_payload(
+                connection,
+                "orchestration_v2_projection_runs",
+                "run_id",
+                &run_id,
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|run| settled_status(str_field(&run, "status")))
+}
+
+/// The checkpoint the run's root scope captures once it settles.
+pub(crate) fn checkpoint_effects(started: &Started) -> Vec<Effect> {
+    started.root["checkpointScopeId"]
+        .as_str()
+        .map(|scope| checkpoint_capture_effect(&started.thread_id, &started.run_id, scope))
+        .into_iter()
+        .collect()
+}
+
 async fn run_turn(
     providers: Arc<Providers>,
     session: Arc<Session>,
@@ -758,13 +1129,8 @@ async fn run_turn(
     text: String,
 ) {
     let engine = providers.engine.clone();
-    let (writer, writer_rx) = mpsc::unbounded_channel();
-    let write_task = tokio::spawn(write_loop(engine.clone(), writer_rx));
-    let emit = |events: Vec<Event>| {
-        if !events.is_empty() {
-            let _ = writer.send((events, Vec::new()));
-        }
-    };
+    let writer = Writer::new(engine.clone(), start.started.streaming);
+    let emit = |events: Vec<Event>| writer.emit(events);
     let mut turn = AcpTurn::new(start.ctx.clone());
     let client = session.client.clone();
     let native_id = session.native_id.clone();
@@ -774,6 +1140,10 @@ async fn run_turn(
         .request_in_order("session/prompt", prompt_params)
         .await;
     let mut flush_at: Option<tokio::time::Instant> = None;
+    // Stop that found no provider turn settles the run itself; the turn then stops at once.
+    let stopped = settled_by_command(&engine, &start.started.run_id);
+    tokio::pin!(stopped);
+    let mut settled_by_stop = false;
     let outcome = loop {
         let prompt_id = match &prompt {
             Ok(id) => *id,
@@ -804,6 +1174,10 @@ async fn run_turn(
                     emit(turn.cancel_events(&request));
                 }
             }
+            () = &mut stopped, if !settled_by_stop => {
+                settled_by_stop = true;
+                let _ = active.interrupt.send(());
+            }
             () = flush => {
                 flush_at = None;
                 emit(turn.flush_text());
@@ -830,15 +1204,42 @@ async fn run_turn(
     if status == "interrupted" {
         events.extend(turn.interrupt_open_tools());
     }
-    events.extend(finalize(&engine, &start, status).await);
-    let effects = start.root["checkpointScopeId"]
-        .as_str()
-        .map(|scope| checkpoint_capture_effect(&start.ctx.thread_id, &start.ctx.run_id, scope))
-        .into_iter()
-        .collect();
-    let _ = writer.send((events, effects));
-    drop(writer);
-    let _ = write_task.await;
+    // The adapter's terminal provider-turn update.
+    let completed_at = now_iso();
+    let mut provider_turn = start.provider_turn.clone();
+    provider_turn["status"] = json!(status);
+    provider_turn["completedAt"] = json!(completed_at);
+    provider_turn["turnTokenUsage"] =
+        json!({"usageScope": "main_agent", "hasSubagents": false, "usageStatus": "unavailable"});
+    let mut turn_thread = start.turn_thread.clone();
+    turn_thread["updatedAt"] = json!(completed_at);
+    let started = &start.started;
+    let terminal = vec![
+        started
+            .tag(Event::new(
+                &started.thread_id,
+                "provider-turn.updated",
+                &completed_at,
+                provider_turn,
+            ))
+            .driver(Some(&started.driver)),
+        started
+            .tag(Event::new(
+                &started.thread_id,
+                "provider-thread.updated",
+                &completed_at,
+                turn_thread,
+            ))
+            .driver(Some(&started.driver)),
+    ];
+    if settled_by_stop || run_settled(&engine, &started.run_id).await {
+        // The command that stopped the run already settled it and captured its checkpoint.
+        events.extend(terminal);
+        writer.finish(events, Vec::new()).await;
+    } else {
+        events.extend(finalize(&engine, started, status, terminal).await);
+        writer.finish(events, checkpoint_effects(started)).await;
+    }
     let generation = session.turns.load(Ordering::Relaxed);
     tokio::spawn(async move {
         tokio::time::sleep(IDLE_TIMEOUT).await;
@@ -901,39 +1302,15 @@ async fn handle_inbound(
     }
 }
 
-/// The adapter's terminal provider-turn update and `RunExecutionService.finalizeRun`.
-async fn finalize(engine: &Engine, start: &TurnStart, status: &str) -> Vec<Event> {
-    let ctx = &start.ctx;
-    let tag = |event: Event| {
-        event
-            .run(Some(&ctx.run_id))
-            .node(Some(&ctx.root_node_id))
-            .instance(Some(&ctx.instance_id))
-    };
-    let completed_at = now_iso();
-    let mut provider_turn = start.provider_turn.clone();
-    provider_turn["status"] = json!(status);
-    provider_turn["completedAt"] = json!(completed_at);
-    provider_turn["turnTokenUsage"] =
-        json!({"usageScope": "main_agent", "hasSubagents": false, "usageStatus": "unavailable"});
-    let mut turn_thread = start.turn_thread.clone();
-    turn_thread["updatedAt"] = json!(completed_at);
-    let mut events = vec![
-        tag(Event::new(
-            &ctx.thread_id,
-            "provider-turn.updated",
-            &completed_at,
-            provider_turn,
-        ))
-        .driver(Some(&ctx.driver)),
-        tag(Event::new(
-            &ctx.thread_id,
-            "provider-thread.updated",
-            &completed_at,
-            turn_thread,
-        ))
-        .driver(Some(&ctx.driver)),
-    ];
+/// `RunExecutionService.finalizeRun` after the adapter's own terminal events (`terminal`): the
+/// attempt, the interrupt result, the run and root node settle and the provider thread idles.
+pub(crate) async fn finalize(
+    engine: &Engine,
+    started: &Started,
+    status: &str,
+    terminal: Vec<Event>,
+) -> Vec<Event> {
+    let mut events = terminal;
     let run_status = status;
     let settled_at = now_iso();
     let settle = |mut value: Value| {
@@ -941,15 +1318,14 @@ async fn finalize(engine: &Engine, start: &TurnStart, status: &str) -> Vec<Event
         value["completedAt"] = json!(settled_at);
         value
     };
-    events.push(tag(Event::new(
-        &ctx.thread_id,
+    events.push(started.tag(Event::new(
+        &started.thread_id,
         "run-attempt.updated",
         &settled_at,
-        settle(start.attempt.clone()),
+        settle(started.attempt.clone()),
     )));
     if run_status == "interrupted" {
-        let run_id = ctx.run_id.clone();
-        let thread_id = ctx.thread_id.clone();
+        let run_id = started.run_id.clone();
         let reason = engine
             .read(move |connection| {
                 read_payload(
@@ -959,24 +1335,23 @@ async fn finalize(engine: &Engine, start: &TurnStart, status: &str) -> Vec<Event
                     &ids::run_signal_item(&run_id, "interrupt-request"),
                 )
                 .map(|item| item.and_then(|item| str_field(&item, "message").map(str::to_owned)))
-                .map(|reason| (reason, thread_id))
             })
             .await
             .ok()
-            .and_then(|(reason, _)| reason);
-        events.push(tag(Event::new(
-            &ctx.thread_id,
+            .flatten();
+        events.push(started.tag(Event::new(
+            &started.thread_id,
             "turn-item.updated",
             &settled_at,
             json!({
-                "id": ids::run_signal_item(&ctx.run_id, "interrupt-result"),
-                "threadId": ctx.thread_id,
-                "runId": ctx.run_id,
-                "nodeId": ctx.root_node_id,
-                "providerThreadId": ctx.provider_thread_id,
+                "id": ids::run_signal_item(&started.run_id, "interrupt-result"),
+                "threadId": started.thread_id,
+                "runId": started.run_id,
+                "nodeId": started.root_node_id,
+                "providerThreadId": started.provider_thread_id,
                 "providerTurnId": null,
                 "nativeItemRef": null,
-                "parentItemId": ids::run_signal_item(&ctx.run_id, "interrupt-request"),
+                "parentItemId": ids::run_signal_item(&started.run_id, "interrupt-request"),
                 "ordinal": 0,
                 "status": "interrupted",
                 "title": "Interrupted",
@@ -988,30 +1363,35 @@ async fn finalize(engine: &Engine, start: &TurnStart, status: &str) -> Vec<Event
             }),
         )));
     }
-    let mut run = settle(start.run.clone());
+    let mut run = settle(started.run.clone());
     if let Value::Object(run) = &mut run {
         run.remove("delegatedCompletion");
     }
-    events.push(tag(Event::new(
-        &ctx.thread_id,
+    events.push(started.tag(Event::new(
+        &started.thread_id,
         "run.updated",
         &settled_at,
         run,
     )));
-    let mut root = settle(start.root.clone());
-    root["checkpointScopeId"] = or_null(&start.root, "checkpointScopeId");
-    events.push(tag(Event::new(
-        &ctx.thread_id,
+    let mut root = settle(started.root.clone());
+    root["checkpointScopeId"] = or_null(&started.root, "checkpointScopeId");
+    events.push(started.tag(Event::new(
+        &started.thread_id,
         "node.updated",
         &settled_at,
         root,
     )));
-    let mut idle = start.provider_thread.clone();
+    let mut idle = started.provider_thread.clone();
     idle["status"] = json!("idle");
     idle["updatedAt"] = json!(settled_at);
     events.push(
-        Event::new(&ctx.thread_id, "provider-thread.updated", &settled_at, idle)
-            .instance(Some(&ctx.instance_id)),
+        Event::new(
+            &started.thread_id,
+            "provider-thread.updated",
+            &settled_at,
+            idle,
+        )
+        .instance(Some(&started.instance_id)),
     );
     events
 }
@@ -1040,5 +1420,17 @@ mod tests {
         // a1 b1 a2 b2: b1 then a2 — a1 kept (b first appears after it), b1 replaced by b2.
         let kept = coalesce(vec![node("a"), node("b"), node("a"), node("b")]);
         assert_eq!(kept.len(), 3);
+    }
+
+    #[test]
+    fn shared_sessions_follow_the_driver() {
+        assert_eq!(
+            session_id_for("codex", "codex", "t1"),
+            "provider-session:provider-instance:codex:shared"
+        );
+        assert!(
+            session_id_for("claudeAgent", "claudeAgent", "t1")
+                .starts_with("provider-session:provider-instance:claudeAgent:thread:t1:")
+        );
     }
 }

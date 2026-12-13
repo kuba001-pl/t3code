@@ -1,0 +1,1264 @@
+//! The Claude adapter's mapping from Claude Code stream-json messages (the SDK's `SDKMessage`s)
+//! to T3 domain events (`apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts`: the
+//! streamed text and thinking segments, `classifyClaudeNativeTool` + the tool artifacts,
+//! `can_use_tool` approvals, token usage from assistant messages and the result's turn usage).
+//!
+//! Ported for a root turn of a top-level thread: subagents, background tasks, MCP tool
+//! presentation, AskUserQuestion, plan mode and compaction are not mapped here.
+
+use std::collections::HashMap;
+
+use serde_json::{Map, Value, json};
+
+use crate::orchestration::ids;
+use crate::orchestration::sink::Event;
+use crate::time::now_iso;
+
+pub const DRIVER: &str = "claudeAgent";
+pub const TEXT_FLUSH_INTERVAL_MS: u64 = 50;
+
+#[derive(Clone)]
+pub struct ClaudeContext {
+    pub thread_id: String,
+    pub run_id: String,
+    pub root_node_id: String,
+    pub provider_thread_id: String,
+    pub provider_session_id: String,
+    pub instance_id: String,
+    pub attempt_id: String,
+    pub provider_turn_ordinal: i64,
+    pub model: String,
+}
+
+impl ClaudeContext {
+    /// `turn:<attemptId>`: Claude has no turn id of its own.
+    pub fn native_turn_id(&self) -> String {
+        format!("turn:{}", self.attempt_id)
+    }
+
+    pub fn provider_turn_id(&self) -> String {
+        format!(
+            "provider-turn:provider:{DRIVER}:native-turn:{}",
+            ids::enc(&self.native_turn_id())
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextKind {
+    Text,
+    Thinking,
+}
+
+struct Segment {
+    key: String,
+    kind: TextKind,
+    message_id: String,
+    started_at: String,
+    text: String,
+    dirty: bool,
+    completed: bool,
+}
+
+struct Tool {
+    name: String,
+    input: Value,
+    started_at: String,
+    completed: bool,
+}
+
+#[derive(Clone)]
+pub struct Pending {
+    pub control_id: String,
+    pub tool_use_id: String,
+    pub input: Value,
+    pub request: Value,
+    pub node: Value,
+    pub turn_item: Value,
+}
+
+pub struct ClaudeTurn {
+    pub ctx: ClaudeContext,
+    segments: Vec<Segment>,
+    /// `(message id, block index)` → segment key, from the stream's content blocks.
+    blocks: HashMap<(String, i64), String>,
+    counters: HashMap<(String, &'static str), usize>,
+    current_message: Option<String>,
+    tools: HashMap<String, Tool>,
+    turn_started_at: String,
+    native_ref_strong: bool,
+    model: Option<String>,
+    token_usage: Option<Value>,
+    /// The root message's streamed usage (`streamUsage`): its id, usage, and request start.
+    stream_usage: Option<StreamUsage>,
+    /// Models on the turn's root assistant messages, in order (`rootModels`).
+    root_models: Vec<String>,
+    /// The window Claude Code reported for this model, when the catalog has none.
+    pub reported_window: Option<i64>,
+    pub interrupted: bool,
+}
+
+struct StreamUsage {
+    message_id: String,
+    usage: Value,
+    requested_at: Option<std::time::SystemTime>,
+}
+
+/// `optionalClaudeUsageTokenCount`.
+fn token_count(value: &Value) -> Option<i64> {
+    value
+        .as_f64()
+        .filter(|count| count.is_finite() && *count >= 0.0)
+        .map(|count| count.round() as i64)
+}
+
+/// `claudeMessageInputTokens`.
+fn message_input_tokens(usage: &Value) -> i64 {
+    [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ]
+    .iter()
+    .map(|key| token_count(&usage[*key]).unwrap_or(0))
+    .sum()
+}
+
+/// Per-model `(input, output)` totals from the result's `modelUsage`, which grows for the life
+/// of one CLI process (`ClaudeModelLedger`).
+pub type Ledger = Vec<(String, (i64, i64))>;
+
+/// `claudeModelLedger`: unknown when absent or empty.
+pub fn model_ledger(model_usage: &Value) -> Option<Ledger> {
+    let entries = model_usage
+        .as_object()
+        .filter(|entries| !entries.is_empty())?;
+    let mut ledger = Vec::new();
+    for (model, fields) in entries {
+        let input = token_count(&fields["inputTokens"])?;
+        let output = token_count(&fields["outputTokens"])?;
+        let cache_read = token_count(&fields["cacheReadInputTokens"]).unwrap_or(0);
+        let cache_write = token_count(&fields["cacheCreationInputTokens"]).unwrap_or(0);
+        ledger.push((model.clone(), (input + cache_read + cache_write, output)));
+    }
+    Some(ledger)
+}
+
+/// `claudeReportedContextWindows`.
+pub fn reported_windows(model_usage: &Value) -> Vec<(String, i64)> {
+    model_usage
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(model, entry)| {
+            token_count(&entry["contextWindow"])
+                .filter(|window| *window > 0)
+                .map(|window| (model.clone(), window))
+        })
+        .collect()
+}
+
+/// `claudeLedgerDelta`: growth since `previous`; unknown without a baseline or when a counter
+/// goes backwards.
+pub fn ledger_delta(previous: Option<&Ledger>, current: Option<&Ledger>) -> Option<(i64, i64)> {
+    let (previous, current) = (previous?, current?);
+    let find = |ledger: &Ledger, model: &str| {
+        ledger
+            .iter()
+            .find(|(name, _)| name == model)
+            .map(|(_, counts)| *counts)
+    };
+    for (model, before) in previous {
+        let after = find(current, model)?;
+        if after.0 < before.0 || after.1 < before.1 {
+            return None;
+        }
+    }
+    Some(
+        current
+            .iter()
+            .fold((0, 0), |(input, output), (model, after)| {
+                let before = find(previous, model).unwrap_or((0, 0));
+                (input + after.0 - before.0, output + after.1 - before.1)
+            }),
+    )
+}
+
+/// `resolveClaudeReportedModelSlug`, for catalog slugs and their dated ids.
+fn reported_model_slug(reported: &str) -> String {
+    let catalog = |slug: &str| super::status::claude_context_window(slug).is_some();
+    if catalog(reported) {
+        return reported.to_owned();
+    }
+    let undated = reported
+        .rsplit_once('-')
+        .filter(|(_, date)| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()))
+        .map(|(base, _)| base);
+    match undated {
+        Some(base) if catalog(base) => base.to_owned(),
+        _ => reported.to_owned(),
+    }
+}
+
+/// `normalizeClaudeTurnTokenUsage` for a turn without steered segments or subagents.
+pub fn turn_token_usage(
+    result: Option<&Value>,
+    status: &str,
+    root_models: &[String],
+    ledger: Option<(i64, i64)>,
+) -> Value {
+    let mut observed = Map::new();
+    if !root_models.is_empty() {
+        observed.insert("models".into(), json!(root_models));
+    }
+    if result
+        .and_then(|result| result["local_command"].as_str())
+        .is_some_and(|command| !command.is_empty())
+    {
+        observed.insert("localCommand".into(), json!(true));
+    }
+    let empty = json!({});
+    let usage = result
+        .map(|result| &result["usage"])
+        .filter(|usage| usage.is_object())
+        .unwrap_or(&empty);
+    let uncached = token_count(&usage["input_tokens"]);
+    let cached = token_count(&usage["cache_read_input_tokens"]);
+    let creation = token_count(&usage["cache_creation_input_tokens"]);
+    let output = token_count(&usage["output_tokens"]);
+    let thinking = token_count(&usage["output_tokens_details"]["thinking_tokens"]);
+    let contribution =
+        |raw: &Value, count: Option<i64>| if raw.is_null() { Some(0) } else { count };
+    let input = match (
+        uncached,
+        contribution(&usage["cache_read_input_tokens"], cached),
+        contribution(&usage["cache_creation_input_tokens"], creation),
+    ) {
+        (Some(a), Some(b), Some(c)) => Some(a + b + c),
+        _ => None,
+    };
+    let known = uncached.is_some() || cached.is_some() || creation.is_some() || output.is_some();
+    let positive =
+        uncached.unwrap_or(0) + cached.unwrap_or(0) + creation.unwrap_or(0) + output.unwrap_or(0)
+            > 0;
+    let subtype = result.and_then(|result| result["subtype"].as_str());
+    if !known || (subtype != Some("success") && !positive) {
+        let mut unavailable = Map::new();
+        unavailable.insert("usageStatus".into(), json!("unavailable"));
+        unavailable.insert("usageScope".into(), json!("main_agent"));
+        unavailable.insert("hasSubagents".into(), json!(false));
+        unavailable.extend(observed);
+        return schema_order(Value::Object(unavailable));
+    }
+    let mut usage_out = observed;
+    // The result omits subagent and compaction work that the process-wide ledger records.
+    if let (Some((ledger_in, ledger_out)), Some(input), Some(output)) = (ledger, input, output)
+        && ledger_in >= input
+        && ledger_out >= output
+    {
+        usage_out.insert(
+            "otherUsage".into(),
+            json!({"inputTokens": ledger_in - input, "outputTokens": ledger_out - output}),
+        );
+    }
+    usage_out.insert("usageScope".into(), json!("main_agent"));
+    if let Some(cached) = cached {
+        usage_out.insert("cachedInputTokens".into(), json!(cached));
+    }
+    if let Some(creation) = creation {
+        usage_out.insert("cacheCreationTokens".into(), json!(creation));
+    }
+    if let (Some(thinking), Some(output)) = (thinking, output) {
+        usage_out.insert("reasoningTokens".into(), json!(output.min(thinking)));
+    }
+    usage_out.insert("hasSubagents".into(), json!(false));
+    let billed_valid = [
+        "input_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        "output_tokens",
+    ]
+    .iter()
+    .all(|key| usage[*key].is_null() || token_count(&usage[*key]).is_some());
+    let complete = status == "completed"
+        && subtype == Some("success")
+        && uncached.is_some()
+        && output.is_some()
+        && input.is_some()
+        && billed_valid;
+    usage_out.insert(
+        "usageStatus".into(),
+        json!(if complete { "complete" } else { "partial" }),
+    );
+    if let Some(input) = input {
+        usage_out.insert("inputTokens".into(), json!(input));
+    }
+    if let Some(output) = output {
+        usage_out.insert("outputTokens".into(), json!(output));
+    }
+    schema_order(Value::Object(usage_out))
+}
+
+/// `TurnTokenUsage`'s field order, as the event store encodes it.
+fn schema_order(usage: Value) -> Value {
+    crate::orchestration::commands::reorder(
+        usage,
+        &[
+            "usageScope",
+            "cachedInputTokens",
+            "cacheCreationTokens",
+            "reasoningTokens",
+            "hasSubagents",
+            "models",
+            "localCommand",
+            "otherUsage",
+            "usageStatus",
+            "inputTokens",
+            "outputTokens",
+        ],
+    )
+}
+
+/// `mergeClaudeStreamUsage`: message_delta usage is cumulative per message; absent fields keep
+/// the message_start values.
+fn merge_stream_usage(current: &Value, delta: &Value) -> Value {
+    let mut merged = current.clone();
+    let pick = |key: &str, fallback: Value| {
+        token_count(&delta[key])
+            .or_else(|| token_count(&current[key]))
+            .map_or(fallback, |count| json!(count))
+    };
+    merged["iterations"] = if delta["iterations"].is_null() {
+        current["iterations"].clone()
+    } else {
+        delta["iterations"].clone()
+    };
+    merged["input_tokens"] = pick("input_tokens", json!(0));
+    merged["cache_creation_input_tokens"] = pick("cache_creation_input_tokens", Value::Null);
+    merged["cache_read_input_tokens"] = pick("cache_read_input_tokens", Value::Null);
+    merged["output_tokens"] = pick("output_tokens", json!(0));
+    merged
+}
+
+fn native_ref(native_id: &str, strength: &str) -> Value {
+    json!({"driver": DRIVER, "nativeId": native_id, "strength": strength})
+}
+
+fn node_id(native_id: &str) -> String {
+    format!("node:provider:{DRIVER}:native-item:{}", ids::enc(native_id))
+}
+
+fn turn_item_id(native_id: &str) -> String {
+    format!(
+        "turn-item:provider:{DRIVER}:native-item:{}",
+        ids::enc(native_id)
+    )
+}
+
+fn message_id(native_id: &str) -> String {
+    format!(
+        "message:provider:{DRIVER}:native-item:{}",
+        ids::enc(native_id)
+    )
+}
+
+/// `CLAUDE_KNOWN_TOOL_CLASSIFICATIONS`: item type and approval kind per native tool.
+pub fn classify(tool: &str) -> (&'static str, &'static str) {
+    match tool.to_lowercase().as_str() {
+        "bash" => ("command_execution", "command"),
+        "edit" | "multiedit" | "notebookedit" | "write" => ("file_change", "file-change"),
+        "glob" | "grep" | "ls" | "read" => ("dynamic_tool", "file-read"),
+        "webfetch" | "websearch" => ("web_search", "command"),
+        _ => ("dynamic_tool", "command"),
+    }
+}
+
+fn tool_result_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+impl ClaudeTurn {
+    pub fn new(ctx: ClaudeContext) -> Self {
+        Self {
+            ctx,
+            segments: Vec::new(),
+            blocks: HashMap::new(),
+            counters: HashMap::new(),
+            current_message: None,
+            tools: HashMap::new(),
+            turn_started_at: now_iso(),
+            native_ref_strong: false,
+            model: None,
+            token_usage: None,
+            stream_usage: None,
+            root_models: Vec::new(),
+            reported_window: None,
+            interrupted: false,
+        }
+    }
+
+    fn event(&self, kind: &'static str, node: Option<&str>, payload: Value) -> Event {
+        Event::new(&self.ctx.thread_id, kind, &now_iso(), payload)
+            .run(Some(&self.ctx.run_id))
+            .node(node)
+            .driver(Some(DRIVER))
+            .instance(Some(&self.ctx.instance_id))
+    }
+
+    pub fn provider_turn(&self) -> Value {
+        let mut turn = json!({
+            "id": self.ctx.provider_turn_id(),
+            "providerThreadId": self.ctx.provider_thread_id,
+            "nodeId": self.ctx.root_node_id,
+            "runAttemptId": self.ctx.attempt_id,
+            "nativeTurnRef": native_ref(&self.ctx.native_turn_id(),
+                if self.native_ref_strong { "strong" } else { "weak" }),
+            "ordinal": self.ctx.provider_turn_ordinal,
+            "status": "running",
+            "startedAt": self.turn_started_at,
+            "completedAt": null,
+        });
+        if let Some(model) = &self.model {
+            turn["model"] = json!(model);
+        }
+        if let Some(usage) = &self.token_usage {
+            turn["tokenUsage"] = usage.clone();
+        }
+        turn
+    }
+
+    fn turn_event(&self, payload: Value) -> Event {
+        self.event(
+            "provider-turn.updated",
+            Some(&self.ctx.root_node_id),
+            payload,
+        )
+    }
+
+    /// The running provider turn once the prompt is handed to Claude.
+    pub fn started_event(&self) -> Event {
+        self.turn_event(self.provider_turn())
+    }
+
+    pub fn has_dirty_text(&self) -> bool {
+        self.segments.iter().any(|s| s.dirty && !s.completed)
+    }
+
+    fn segment_key(&mut self, message_id: &str, kind: TextKind) -> String {
+        let label = match kind {
+            TextKind::Text => "text",
+            TextKind::Thinking => "thinking",
+        };
+        let counter = self
+            .counters
+            .entry((message_id.to_owned(), label))
+            .or_insert(0);
+        let key = format!("{message_id}:{label}:{counter}");
+        *counter += 1;
+        key
+    }
+
+    fn open_segment(&mut self, message_id: &str, kind: TextKind) -> String {
+        let key = self.segment_key(message_id, kind);
+        self.segments.push(Segment {
+            key: key.clone(),
+            kind,
+            message_id: message_id.to_owned(),
+            started_at: now_iso(),
+            text: String::new(),
+            dirty: false,
+            completed: false,
+        });
+        key
+    }
+
+    /// Routes one stream-json message.
+    pub fn on_message(&mut self, message: &Value) -> Vec<Event> {
+        // Stop cuts the stream off: frames the CLI sends while closing are not the turn's.
+        if self.interrupted {
+            return Vec::new();
+        }
+        match message["type"].as_str() {
+            Some("stream_event") if message["parent_tool_use_id"].is_null() => {
+                self.on_stream_event(&message["event"])
+            }
+            Some("assistant") if message["parent_tool_use_id"].is_null() => {
+                self.on_assistant(&message["message"])
+            }
+            Some("user") if message["parent_tool_use_id"].is_null() => {
+                self.on_user(&message["message"])
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn on_stream_event(&mut self, event: &Value) -> Vec<Event> {
+        match event["type"].as_str() {
+            Some("message_start") => {
+                let id = event["message"]["id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let usage = if event["message"]["usage"].is_object() {
+                    event["message"]["usage"].clone()
+                } else {
+                    json!({})
+                };
+                self.current_message = Some(id.clone());
+                self.stream_usage = Some(StreamUsage {
+                    message_id: id,
+                    usage: usage.clone(),
+                    requested_at: Some(std::time::SystemTime::now()),
+                });
+                self.context_usage(&usage)
+            }
+            Some("message_delta") if !event["usage"].is_null() => {
+                let Some(stream) = self.stream_usage.as_mut() else {
+                    return Vec::new();
+                };
+                stream.usage = merge_stream_usage(&stream.usage, &event["usage"]);
+                let usage = stream.usage.clone();
+                self.context_usage(&usage)
+            }
+            Some("content_block_start") => {
+                let Some(message_id) = self.current_message.clone() else {
+                    return Vec::new();
+                };
+                let kind = match event["content_block"]["type"].as_str() {
+                    Some("text") => TextKind::Text,
+                    Some("thinking") => TextKind::Thinking,
+                    _ => return Vec::new(),
+                };
+                let key = self.open_segment(&message_id, kind);
+                let index = event["index"].as_i64().unwrap_or(0);
+                self.blocks.insert((message_id, index), key);
+                Vec::new()
+            }
+            Some("content_block_delta") => {
+                let Some(message_id) = self.current_message.clone() else {
+                    return Vec::new();
+                };
+                let index = event["index"].as_i64().unwrap_or(0);
+                let delta = &event["delta"];
+                let text = delta["text"]
+                    .as_str()
+                    .or_else(|| delta["thinking"].as_str())
+                    .unwrap_or_default();
+                if let Some(key) = self.blocks.get(&(message_id, index)).cloned()
+                    && let Some(segment) = self.segments.iter_mut().find(|s| s.key == key)
+                    && !text.is_empty()
+                {
+                    segment.text.push_str(text);
+                    segment.dirty = true;
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// `claudeProviderTurnTokenUsage`.
+    fn usage_snapshot(&self, usage: &Value, requested_at: Option<std::time::SystemTime>) -> Value {
+        // After an advisor call, the response totals can count the same context twice.
+        let sample = usage["iterations"]
+            .as_array()
+            .and_then(|iterations| iterations.iter().rev().find(|i| i["type"] == "message"))
+            .unwrap_or(usage);
+        let input = message_input_tokens(sample);
+        let output = token_count(&sample["output_tokens"]).unwrap_or(0);
+        let mut snapshot = json!({
+            "usedTokens": input + output,
+            "maxTokens": super::status::claude_context_window(&self.ctx.model).or(self.reported_window),
+            "inputTokens": input,
+            "cachedInputTokens": token_count(&sample["cache_read_input_tokens"]).unwrap_or(0),
+            "outputTokens": output,
+            "reasoningOutputTokens": 0,
+        });
+        let creation = &usage["cache_creation"];
+        let ttl_ms: Option<u64> = if creation["ephemeral_1h_input_tokens"]
+            .as_f64()
+            .unwrap_or(0.0)
+            > 0.0
+        {
+            Some(3_600_000)
+        } else if creation["ephemeral_5m_input_tokens"]
+            .as_f64()
+            .unwrap_or(0.0)
+            > 0.0
+        {
+            Some(300_000)
+        } else {
+            None
+        };
+        if let Some(ttl) = ttl_ms {
+            snapshot["promptCacheTtlMs"] = json!(ttl);
+            // The cache lifetime starts with the request, not when its response ends.
+            if let Some(at) = requested_at {
+                let expires = at + std::time::Duration::from_millis(ttl);
+                let ms = expires
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_millis() as i64);
+                snapshot["promptCacheExpiresAt"] = json!(crate::time::format_iso(ms));
+            }
+        }
+        snapshot["updatedAt"] = json!(now_iso());
+        snapshot
+    }
+
+    /// `emitContextUsage`: usage without input is a placeholder, not a context measurement.
+    fn context_usage(&mut self, usage: &Value) -> Vec<Event> {
+        let requested_at = self
+            .stream_usage
+            .as_ref()
+            .and_then(|stream| stream.requested_at);
+        let snapshot = self.usage_snapshot(usage, requested_at);
+        if snapshot["inputTokens"].as_i64().unwrap_or(0) <= 0 {
+            return Vec::new();
+        }
+        self.native_ref_strong = true;
+        self.token_usage = Some(snapshot);
+        vec![self.turn_event(self.provider_turn())]
+    }
+
+    fn on_assistant(&mut self, message: &Value) -> Vec<Event> {
+        let message_id = message["id"].as_str().unwrap_or_default().to_owned();
+        let mut events = Vec::new();
+        for block in message["content"].as_array().into_iter().flatten() {
+            match block["type"].as_str() {
+                Some("text" | "thinking") => {
+                    let kind = if block["type"] == "text" {
+                        TextKind::Text
+                    } else {
+                        TextKind::Thinking
+                    };
+                    let text = block["text"]
+                        .as_str()
+                        .or_else(|| block["thinking"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let key = self
+                        .segments
+                        .iter()
+                        .find(|s| s.message_id == message_id && s.kind == kind && !s.completed)
+                        .map(|s| s.key.clone())
+                        .unwrap_or_else(|| self.open_segment(&message_id, kind));
+                    if text.is_empty() && kind == TextKind::Text {
+                        continue;
+                    }
+                    events.extend(self.write_segment(&key, true, Some(text)));
+                }
+                Some("tool_use") => {
+                    events.extend(self.close_text_segments());
+                    let id = block["id"].as_str().unwrap_or_default().to_owned();
+                    let name = block["name"].as_str().unwrap_or_default().to_owned();
+                    let tool = Tool {
+                        name,
+                        input: block["input"].clone(),
+                        started_at: now_iso(),
+                        completed: false,
+                    };
+                    self.tools.insert(id.clone(), tool);
+                    events.extend(self.tool_events(&id, "running", None));
+                }
+                _ => {}
+            }
+        }
+        // Token usage and model ride on every assistant message.
+        if let Some(model) = message["model"].as_str().filter(|m| *m != "<synthetic>") {
+            let slug = reported_model_slug(model);
+            if !self.root_models.contains(&slug) {
+                self.root_models.push(slug.clone());
+            }
+            self.model = Some(slug);
+        }
+        // CLI-generated <synthetic> frames report zero usage, not context usage.
+        if message["usage"].is_object() && message["model"] != "<synthetic>" {
+            let snapshot = &message["usage"];
+            match self.stream_usage.as_mut() {
+                Some(stream) if stream.message_id == message_id => {
+                    if message_input_tokens(&stream.usage) <= 0
+                        && message_input_tokens(snapshot) > 0
+                    {
+                        let output = token_count(&snapshot["output_tokens"])
+                            .unwrap_or(0)
+                            .max(token_count(&stream.usage["output_tokens"]).unwrap_or(0));
+                        let mut usage = snapshot.clone();
+                        usage["output_tokens"] = json!(output);
+                        stream.usage = usage.clone();
+                        events.extend(self.context_usage(&usage));
+                    }
+                }
+                _ => {
+                    // An assistant snapshot arrives after generation: the cache expiry is unknown.
+                    self.stream_usage = Some(StreamUsage {
+                        message_id: message_id.clone(),
+                        usage: snapshot.clone(),
+                        requested_at: None,
+                    });
+                    events.extend(self.context_usage(snapshot));
+                }
+            }
+        }
+        events
+    }
+
+    fn on_user(&mut self, message: &Value) -> Vec<Event> {
+        let mut events = Vec::new();
+        for block in message["content"].as_array().into_iter().flatten() {
+            if block["type"] != "tool_result" {
+                continue;
+            }
+            let Some(id) = block["tool_use_id"].as_str() else {
+                continue;
+            };
+            if !self.tools.contains_key(id) {
+                continue;
+            }
+            let status = if block["is_error"] == true {
+                "failed"
+            } else {
+                "completed"
+            };
+            let output = tool_result_text(&block["content"]);
+            events.extend(self.tool_events(id, status, Some(output)));
+        }
+        events
+    }
+
+    fn tool_events(&mut self, id: &str, status: &str, output: Option<String>) -> Vec<Event> {
+        let Some(tool) = self.tools.get_mut(id) else {
+            return Vec::new();
+        };
+        let done = status != "running";
+        tool.completed = done;
+        let (item_type, _) = classify(&tool.name);
+        let now = now_iso();
+        let completed_at = if done { json!(now) } else { Value::Null };
+        let node_id = node_id(id);
+        let node = json!({
+            "id": node_id,
+            "threadId": self.ctx.thread_id,
+            "runId": self.ctx.run_id,
+            "parentNodeId": self.ctx.root_node_id,
+            "rootNodeId": self.ctx.root_node_id,
+            "kind": "tool_call",
+            "status": status,
+            "countsForRun": false,
+            "providerThreadId": self.ctx.provider_thread_id,
+            "providerTurnId": self.ctx.provider_turn_id(),
+            "nativeItemRef": native_ref(id, "strong"),
+            "runtimeRequestId": null,
+            "checkpointScopeId": null,
+            "startedAt": tool.started_at,
+            "completedAt": completed_at,
+        });
+        let input = &tool.input;
+        let path = input["file_path"]
+            .as_str()
+            .or_else(|| input["path"].as_str())
+            .or_else(|| input["notebook_path"].as_str());
+        let title = if tool.name.eq_ignore_ascii_case("read") {
+            path.map(|p| format!("Read {p}"))
+        } else {
+            None
+        };
+        let mut item = json!({
+            "id": turn_item_id(id),
+            "threadId": self.ctx.thread_id,
+            "runId": self.ctx.run_id,
+            "nodeId": node_id,
+            "providerThreadId": self.ctx.provider_thread_id,
+            "providerTurnId": self.ctx.provider_turn_id(),
+            "nativeItemRef": native_ref(id, "strong"),
+            "parentItemId": null,
+            "ordinal": 0,
+            "status": status,
+            "title": title,
+            "startedAt": tool.started_at,
+            "completedAt": completed_at,
+            "updatedAt": now,
+        });
+        let output = output.filter(|o| !o.is_empty());
+        match item_type {
+            "command_execution" => {
+                item["type"] = json!("command_execution");
+                item["input"] = input["command"].clone();
+                if let Some(output) = output {
+                    item["output"] = json!(output);
+                }
+            }
+            "file_change" => {
+                item["type"] = json!("file_change");
+                item["fileName"] = json!(path.unwrap_or_default());
+                if let Some(output) = output {
+                    item["diffStr"] = json!(output);
+                }
+            }
+            "web_search" => {
+                item["type"] = json!("web_search");
+                let pattern = input["query"].as_str().or_else(|| input["url"].as_str());
+                if let Some(pattern) = pattern {
+                    item["patterns"] = json!([pattern]);
+                }
+            }
+            _ => {
+                item["type"] = json!("dynamic_tool");
+                item["toolName"] = json!(tool.name);
+                item["input"] = input.clone();
+                if let Some(output) = output {
+                    item["output"] = json!(output);
+                }
+            }
+        }
+        vec![
+            self.event("node.updated", Some(&node_id), node),
+            self.event("turn-item.updated", Some(&node_id), item),
+        ]
+    }
+
+    pub fn flush_text(&mut self) -> Vec<Event> {
+        // Stopped text is written once, cut off, when the turn settles.
+        if self.interrupted {
+            return Vec::new();
+        }
+        let dirty: Vec<String> = self
+            .segments
+            .iter()
+            .filter(|s| s.dirty && !s.completed)
+            .map(|s| s.key.clone())
+            .collect();
+        dirty
+            .into_iter()
+            .flat_map(|key| self.write_segment(&key, false, None))
+            .collect()
+    }
+
+    fn close_text_segments(&mut self) -> Vec<Event> {
+        let open: Vec<String> = self
+            .segments
+            .iter()
+            .filter(|s| !s.completed && !s.text.is_empty())
+            .map(|s| s.key.clone())
+            .collect();
+        open.into_iter()
+            .flat_map(|key| self.write_segment(&key, true, None))
+            .collect()
+    }
+
+    fn write_segment(&mut self, key: &str, completed: bool, text: Option<String>) -> Vec<Event> {
+        let cut_off = completed && self.interrupted;
+        let Some(segment) = self.segments.iter_mut().find(|s| s.key == key) else {
+            return Vec::new();
+        };
+        if let Some(text) = text {
+            segment.text = text;
+        }
+        segment.dirty = false;
+        segment.completed = completed;
+        let kind = segment.kind;
+        let started_at = segment.started_at.clone();
+        let text = segment.text.clone();
+        let now = now_iso();
+        // Stopped text keeps what streamed (`cutOffStreamedText`).
+        let status = if cut_off {
+            "interrupted"
+        } else if completed {
+            "completed"
+        } else {
+            "running"
+        };
+        let completed_at = if completed { json!(now) } else { Value::Null };
+        let item_id = turn_item_id(key);
+        match kind {
+            TextKind::Thinking => {
+                // Thinking shows on the run's root node; it has no node of its own.
+                let item = json!({
+                    "id": item_id,
+                    "threadId": self.ctx.thread_id,
+                    "runId": self.ctx.run_id,
+                    "nodeId": self.ctx.root_node_id,
+                    "providerThreadId": self.ctx.provider_thread_id,
+                    "providerTurnId": self.ctx.provider_turn_id(),
+                    "nativeItemRef": native_ref(key, "strong"),
+                    "parentItemId": null,
+                    "ordinal": 0,
+                    "status": status,
+                    "title": "Thinking",
+                    "startedAt": started_at,
+                    "completedAt": completed_at,
+                    "updatedAt": now,
+                    "type": "reasoning",
+                    "text": text,
+                    "streaming": !completed,
+                });
+                vec![self.event("turn-item.updated", Some(&self.ctx.root_node_id), item)]
+            }
+            TextKind::Text => {
+                let node_id = node_id(key);
+                let message_id = message_id(key);
+                let node = json!({
+                    "id": node_id,
+                    "threadId": self.ctx.thread_id,
+                    "runId": self.ctx.run_id,
+                    "parentNodeId": self.ctx.root_node_id,
+                    "rootNodeId": self.ctx.root_node_id,
+                    "kind": "assistant_message",
+                    "status": status,
+                    "countsForRun": false,
+                    "providerThreadId": self.ctx.provider_thread_id,
+                    "providerTurnId": self.ctx.provider_turn_id(),
+                    "nativeItemRef": native_ref(key, "strong"),
+                    "runtimeRequestId": null,
+                    "checkpointScopeId": null,
+                    "startedAt": started_at,
+                    "completedAt": completed_at,
+                });
+                let message = json!({
+                    "createdBy": "agent",
+                    "creationSource": "provider",
+                    "id": message_id,
+                    "threadId": self.ctx.thread_id,
+                    "runId": self.ctx.run_id,
+                    "nodeId": node_id,
+                    "role": "assistant",
+                    "text": text,
+                    "attachments": [],
+                    "streaming": !completed,
+                    "createdAt": started_at,
+                    "updatedAt": now,
+                });
+                let item = json!({
+                    "id": item_id,
+                    "threadId": self.ctx.thread_id,
+                    "runId": self.ctx.run_id,
+                    "nodeId": node_id,
+                    "providerThreadId": self.ctx.provider_thread_id,
+                    "providerTurnId": self.ctx.provider_turn_id(),
+                    "nativeItemRef": native_ref(key, "strong"),
+                    "parentItemId": null,
+                    "ordinal": 0,
+                    "status": status,
+                    "title": null,
+                    "startedAt": started_at,
+                    "completedAt": completed_at,
+                    "updatedAt": now,
+                    "type": "assistant_message",
+                    "messageId": message_id,
+                    "text": text,
+                    "streaming": !completed,
+                });
+                vec![
+                    self.event("node.updated", Some(&node_id), node),
+                    self.event("message.updated", Some(&node_id), message),
+                    self.event("turn-item.updated", Some(&node_id), item),
+                ]
+            }
+        }
+    }
+
+    /// `can_use_tool`: an approval card for the tool call.
+    pub fn begin_approval(&mut self, control_id: &str, request: &Value) -> (Pending, Vec<Event>) {
+        let tool_use_id = request["tool_use_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let tool_name = request["tool_name"].as_str().unwrap_or_default();
+        let input = request["input"].clone();
+        let (_, kind) = classify(tool_name);
+        let mut events = self.close_text_segments();
+        let now = now_iso();
+        let provider_turn_id = self.ctx.provider_turn_id();
+        let request_id = ids::runtime_request(DRIVER, &provider_turn_id, &tool_use_id);
+        let node_id = ids::approval_node(&request_id);
+        let parent = if self.tools.contains_key(&tool_use_id) {
+            self::node_id(&tool_use_id)
+        } else {
+            self.ctx.root_node_id.clone()
+        };
+        let node = json!({
+            "id": node_id,
+            "threadId": self.ctx.thread_id,
+            "runId": self.ctx.run_id,
+            "parentNodeId": parent,
+            "rootNodeId": self.ctx.root_node_id,
+            "kind": "approval_request",
+            "status": "waiting",
+            "countsForRun": false,
+            "providerThreadId": self.ctx.provider_thread_id,
+            "providerTurnId": provider_turn_id,
+            "nativeItemRef": native_ref(&tool_use_id, "strong"),
+            "runtimeRequestId": request_id,
+            "checkpointScopeId": null,
+            "startedAt": now,
+            "completedAt": null,
+        });
+        let runtime_request = json!({
+            "id": request_id,
+            "nodeId": node_id,
+            "providerTurnId": provider_turn_id,
+            "nativeRequestRef": native_ref(&tool_use_id, "strong"),
+            "kind": kind,
+            "status": "pending",
+            "responseCapability": {"type": "live", "providerSessionId": self.ctx.provider_session_id,
+                "supportsFeedback": true},
+            "createdAt": now,
+            "resolvedAt": null,
+        });
+        let prompt = input["command"]
+            .as_str()
+            .or_else(|| input["file_path"].as_str())
+            .or_else(|| input["url"].as_str())
+            .or_else(|| request["description"].as_str())
+            .map(str::to_owned);
+        let mut extra = Map::new();
+        extra.insert("type".into(), json!("approval_request"));
+        extra.insert("requestId".into(), json!(request_id));
+        extra.insert("requestKind".into(), json!(kind));
+        if let Some(prompt) = prompt {
+            extra.insert("prompt".into(), json!(prompt));
+        }
+        if let Some(reason) = request["decision_reason"]
+            .as_str()
+            .filter(|r| !r.is_empty())
+        {
+            extra.insert("reason".into(), json!(reason));
+        }
+        let mut item = json!({
+            "id": ids::approval_turn_item(&request_id),
+            "threadId": self.ctx.thread_id,
+            "runId": self.ctx.run_id,
+            "nodeId": node_id,
+            "providerThreadId": self.ctx.provider_thread_id,
+            "providerTurnId": provider_turn_id,
+            "nativeItemRef": native_ref(&tool_use_id, "strong"),
+            "parentItemId": null,
+            "ordinal": 0,
+            "status": "waiting",
+            "title": null,
+            "startedAt": now,
+            "completedAt": null,
+            "updatedAt": now,
+        });
+        if let Value::Object(object) = &mut item {
+            object.extend(extra);
+        }
+        events.push(self.event("node.updated", Some(&node_id), node.clone()));
+        events.push(self.event(
+            "runtime-request.updated",
+            Some(&node_id),
+            runtime_request.clone(),
+        ));
+        events.push(self.event("turn-item.updated", Some(&node_id), item.clone()));
+        (
+            Pending {
+                control_id: control_id.to_owned(),
+                tool_use_id,
+                input,
+                request: runtime_request,
+                node,
+                turn_item: item,
+            },
+            events,
+        )
+    }
+
+    pub fn cancel_events(&self, pending: &Pending) -> Vec<Event> {
+        let now = now_iso();
+        let node_id = pending.node["id"].as_str().map(str::to_owned);
+        let mut request = pending.request.clone();
+        request["status"] = json!("cancelled");
+        request["resolvedAt"] = json!(now);
+        let mut node = pending.node.clone();
+        node["status"] = json!("cancelled");
+        node["completedAt"] = json!(now);
+        let mut item = pending.turn_item.clone();
+        item["status"] = json!("cancelled");
+        item["completedAt"] = json!(now);
+        item["updatedAt"] = json!(now);
+        vec![
+            self.event("runtime-request.updated", node_id.as_deref(), request),
+            self.event("node.updated", node_id.as_deref(), node),
+            self.event("turn-item.updated", node_id.as_deref(), item),
+        ]
+    }
+
+    /// The terminal provider turn: open text completes, open tools of a stopped turn show as
+    /// interrupted, and the result's usage becomes the turn's usage.
+    /// A result that reports a model's context window for the first time republishes the
+    /// stream's usage against it.
+    pub fn republish_usage(&mut self) -> Vec<Event> {
+        let Some(usage) = self
+            .stream_usage
+            .as_ref()
+            .map(|stream| stream.usage.clone())
+        else {
+            return Vec::new();
+        };
+        self.context_usage(&usage)
+    }
+
+    pub fn finish(
+        &mut self,
+        status: &str,
+        result: Option<&Value>,
+        ledger: Option<(i64, i64)>,
+    ) -> Vec<Event> {
+        let mut events = self.close_text_segments();
+        if status != "completed" {
+            let open: Vec<String> = self
+                .tools
+                .iter()
+                .filter(|(_, tool)| !tool.completed)
+                .map(|(id, _)| id.clone())
+                .collect();
+            let stopped = if status == "interrupted" {
+                "interrupted"
+            } else {
+                status
+            };
+            for id in open {
+                events.extend(self.tool_events(&id, stopped, None));
+            }
+        }
+        let completed_at = now_iso();
+        let mut turn = self.provider_turn();
+        if let Value::Object(turn) = &mut turn {
+            turn.remove("tokenUsage");
+        }
+        turn["status"] = json!(status);
+        turn["completedAt"] = json!(completed_at);
+        turn["nativeTurnRef"] = native_ref(&ids::uuid(), "weak");
+        turn["turnTokenUsage"] = turn_token_usage(result, status, &self.root_models, ledger);
+        events.push(self.turn_event(turn));
+        events
+    }
+}
+
+/// The `can_use_tool` answer for the user's decision (`toPermissionResult`).
+pub fn permission_result(pending: &Pending, decision: Option<&str>) -> Value {
+    match decision {
+        Some("accept") => json!({"behavior": "allow", "updatedInput": pending.input,
+            "toolUseID": pending.tool_use_id, "decisionClassification": "user_temporary"}),
+        Some("acceptForSession" | "acceptAlways") => json!({"behavior": "allow",
+            "updatedInput": pending.input, "toolUseID": pending.tool_use_id,
+            "decisionClassification": "user_permanent"}),
+        Some("decline") => json!({"behavior": "deny", "message": "User declined tool execution.",
+            "toolUseID": pending.tool_use_id}),
+        _ => json!({"behavior": "deny", "message": "User cancelled tool execution.",
+            "toolUseID": pending.tool_use_id}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Node's recorded plain Haiku turn: its result frame and the turnTokenUsage it stored.
+    #[test]
+    fn turn_usage_matches_the_recorded_node_turn() {
+        let result = json!({"subtype": "success", "usage": {"input_tokens": 2,
+            "cache_creation_input_tokens": 18087, "cache_read_input_tokens": 22725, "output_tokens": 8,
+            "output_tokens_details": {"thinking_tokens": 0}},
+            "modelUsage": {"claude-haiku-5-5": {"inputTokens": 2, "outputTokens": 8,
+            "cacheReadInputTokens": 22725, "cacheCreationInputTokens": 18087, "contextWindow": 1000000}}});
+        let ledger = model_ledger(&result["modelUsage"]);
+        let growth = ledger_delta(Some(&Vec::new()), ledger.as_ref());
+        let usage = turn_token_usage(
+            Some(&result),
+            "completed",
+            &["claude-haiku-5-5".into()],
+            growth,
+        );
+        assert_eq!(
+            serde_json::to_string(&usage).unwrap(),
+            r#"{"usageScope":"main_agent","cachedInputTokens":22725,"cacheCreationTokens":18087,"reasoningTokens":0,"hasSubagents":false,"models":["claude-haiku-5-5"],"otherUsage":{"inputTokens":0,"outputTokens":0},"usageStatus":"complete","inputTokens":40814,"outputTokens":8}"#
+        );
+        assert_eq!(
+            reported_windows(&result["modelUsage"]),
+            vec![("claude-haiku-5-5".to_owned(), 1_000_000)]
+        );
+        // A ledger that went backwards has no growth.
+        assert_eq!(
+            ledger_delta(
+                ledger.as_ref(),
+                Some(&vec![("claude-haiku-5-5".into(), (1, 1))])
+            ),
+            None
+        );
+    }
+
+    use super::*;
+
+    fn ctx() -> ClaudeContext {
+        ClaudeContext {
+            thread_id: "t".into(),
+            run_id: "run:thread:t:ordinal:1".into(),
+            root_node_id: "node:root".into(),
+            provider_thread_id: "pt".into(),
+            provider_session_id: "ps".into(),
+            instance_id: "claudeAgent".into(),
+            attempt_id: "run-attempt:run:x:attempt:1".into(),
+            provider_turn_ordinal: 1,
+            model: "claude-haiku-5-5".into(),
+        }
+    }
+
+    #[test]
+    fn streamed_blocks_are_keyed_per_kind() {
+        let mut turn = ClaudeTurn::new(ctx());
+        let start = |index: i64, kind: &str| {
+            json!({"type": "stream_event", "parent_tool_use_id": null, "event": {
+                "type": "content_block_start", "index": index, "content_block": {"type": kind}}})
+        };
+        turn.on_message(&json!({"type": "stream_event", "parent_tool_use_id": null,
+            "event": {"type": "message_start", "message": {"id": "msg_1"}}}));
+        turn.on_message(&start(0, "thinking"));
+        turn.on_message(&start(1, "text"));
+        let events = turn.on_message(&json!({"type": "assistant", "parent_tool_use_id": null,
+            "message": {"id": "msg_1", "model": "claude-haiku-5-5",
+                "content": [{"type": "text", "text": "ok"}],
+                "usage": {"input_tokens": 2, "cache_creation_input_tokens": 10, "output_tokens": 1}}}));
+        let item = events
+            .iter()
+            .find(|e| e.kind == "turn-item.updated")
+            .unwrap();
+        assert_eq!(
+            item.payload["id"],
+            "turn-item:provider:claudeAgent:native-item:msg_1%3Atext%3A0"
+        );
+        let usage = events
+            .iter()
+            .find(|e| e.kind == "provider-turn.updated")
+            .unwrap();
+        assert_eq!(usage.payload["tokenUsage"]["inputTokens"], 12);
+        assert_eq!(usage.payload["nativeTurnRef"]["strength"], "strong");
+    }
+
+    #[test]
+    fn bash_approval_has_its_command_and_reason() {
+        let mut turn = ClaudeTurn::new(ctx());
+        turn.on_message(
+            &json!({"type": "assistant", "parent_tool_use_id": null, "message": {
+            "id": "msg_2", "content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash",
+                "input": {"command": "printf hi > a"}}]}}),
+        );
+        let (pending, events) = turn.begin_approval(
+            "req-1",
+            &json!({"subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "toolu_1",
+                "input": {"command": "printf hi > a"}, "decision_reason": "writes a file"}),
+        );
+        assert_eq!(events[0].payload["parentNodeId"], node_id("toolu_1"));
+        assert_eq!(pending.turn_item["prompt"], "printf hi > a");
+        assert_eq!(pending.turn_item["reason"], "writes a file");
+        assert_eq!(
+            permission_result(&pending, Some("accept"))["behavior"],
+            "allow"
+        );
+    }
+}

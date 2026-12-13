@@ -195,6 +195,10 @@ impl AcpTurn {
 
     /// Emits every dirty segment (`ACP_TEXT_FLUSH_INTERVAL`).
     pub fn flush_text(&mut self) -> Vec<Event> {
+        // Stopped text is written once, cut off, when the turn settles.
+        if self.interrupted {
+            return Vec::new();
+        }
         let dirty: Vec<TextKind> = self
             .current
             .iter()
