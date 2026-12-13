@@ -19,7 +19,7 @@ pub mod live;
 mod process;
 mod x86sim;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -246,6 +246,56 @@ pub enum Input {
     },
 }
 
+/// What a device reports of the settings the Device panel shows (`DeviceSettings` in
+/// `packages/contracts/src/device.ts`); `None` where it cannot be read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    /// `light` or `dark`.
+    pub appearance: Option<&'static str>,
+    /// `small`, `default`, `large` or `extra-large`.
+    pub text_size: Option<&'static str>,
+}
+
+/// `textSizeFromAndroid` in `apps/server/src/device/DeviceActions.ts`.
+pub fn text_size_from_android(scale: f64) -> &'static str {
+    if scale <= 0.9 {
+        "small"
+    } else if scale >= 1.25 {
+        "extra-large"
+    } else if scale >= 1.1 {
+        "large"
+    } else {
+        "default"
+    }
+}
+
+/// `textSizeFromIos` in `apps/server/src/device/DeviceActions.ts`.
+pub fn text_size_from_ios(category: &str) -> &'static str {
+    match category {
+        "small" | "extra-small" | "medium" => "small",
+        "large" => "default",
+        "extra-extra-large" => "large",
+        c if c.starts_with("accessibility") => "extra-large",
+        c if c.contains("extra") => "large",
+        _ => "default",
+    }
+}
+
+/// A device setting agents change (agent-device's `settings`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Setting {
+    /// Dark mode on or off.
+    Appearance { dark: bool },
+    /// A text size name (`small`, `large`, `extra-large`, ...) or the backend's own value.
+    TextSize(String),
+    /// Grants or revokes a permission (`camera`, `photos`, `location`, ... or a platform name).
+    Permission {
+        grant: bool,
+        name: String,
+        app: String,
+    },
+}
+
 /// A still of the screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
@@ -281,9 +331,65 @@ pub trait DeviceBackend: Send + Sync + 'static {
     async fn shutdown(&self, id: &str) -> Result<()>;
     /// Opens an app: an Android package (or `package/activity`) or a bundle id.
     async fn launch(&self, id: &str, app: &str) -> Result<()>;
+    /// Stops the app if it runs, then opens it.
+    async fn relaunch(&self, id: &str, app: &str) -> Result<()> {
+        self.launch(id, app).await
+    }
+    /// Opens a URL (a deep link), in `app` when given and the platform can say which.
+    async fn open_url(&self, id: &str, url: &str, app: Option<&str>) -> Result<()> {
+        let _ = (id, url, app);
+        Err(unsupported(self.name(), "opening URLs"))
+    }
+    /// Lets the device reach a Metro bundler on this machine's `port`.
+    async fn reach_host_port(&self, id: &str, port: u16) -> Result<()> {
+        let _ = (id, port);
+        Ok(())
+    }
+    /// Installed app ids, user-installed ones where the platform tells them apart.
+    async fn apps(&self, id: &str) -> Result<Vec<String>> {
+        let _ = id;
+        Err(unsupported(self.name(), "listing apps"))
+    }
+    /// Installs an `.app`, `.ipa` or `.apk`.
+    async fn install(&self, id: &str, path: &Path) -> Result<()> {
+        let _ = (id, path);
+        Err(unsupported(self.name(), "installing apps"))
+    }
+    async fn settings(&self, id: &str, setting: &Setting) -> Result<()> {
+        let _ = (id, setting);
+        Err(unsupported(self.name(), "settings"))
+    }
+    /// The settings the Device panel shows; what cannot be read stays `None`.
+    async fn read_settings(&self, id: &str) -> Result<Settings> {
+        let _ = id;
+        Ok(Settings::default())
+    }
+    /// Turns the device to `portrait`, `landscape_left`, `portrait_upside_down` or
+    /// `landscape_right` (the panel's rotate menu).
+    async fn orient(&self, id: &str, orientation: &str) -> Result<()> {
+        let _ = (id, orientation);
+        Err(unsupported(self.name(), "rotation"))
+    }
+    /// Starts recording the screen into an MP4 at `out`; [`Self::record_stop`] finishes it.
+    /// The recording outlives this process: its state is kept on disk.
+    async fn record_start(&self, id: &str, out: &Path) -> Result<()> {
+        let _ = (id, out);
+        Err(unsupported(self.name(), "record start"))
+    }
+    /// Stops the recording [`Self::record_start`] began and returns where it was saved.
+    async fn record_stop(&self, id: &str) -> Result<PathBuf> {
+        let _ = id;
+        Err(unsupported(self.name(), "record stop"))
+    }
     async fn snapshot(&self, id: &str) -> Result<Snapshot>;
     async fn input(&self, id: &str, input: &Input) -> Result<()>;
     async fn screenshot(&self, id: &str) -> Result<Frame>;
+    /// A screenshot for an agent: Apple simulators save 1x points unless `density` asks for that
+    /// many pixels per point, as agent-device does; other platforms save device pixels.
+    async fn screenshot_at(&self, id: &str, density: Option<u32>) -> Result<Frame> {
+        let _ = density;
+        self.screenshot(id).await
+    }
     /// Records the screen for `secs` seconds into an MP4 at `out`.
     async fn record(&self, id: &str, out: &Path, secs: u32) -> Result<()>;
     /// The screen's size in the pixels `Target::Point` and `Swipe::Line` take.
@@ -300,6 +406,10 @@ pub trait DeviceBackend: Send + Sync + 'static {
             std::time::Duration::from_millis(500),
         ))
     }
+}
+
+fn unsupported(backend: &str, what: &str) -> Error {
+    Error::Invalid(format!("the {backend} backend does not support {what}"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

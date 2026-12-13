@@ -1,10 +1,9 @@
 //! `/mcp`: T3's MCP server (`apps/server/src/mcp/McpHttpServer.ts`), the part agents need to
 //! reach toolkits: MCP over streamable HTTP with JSON responses (`initialize`, `ping`,
-//! `tools/list`, `tools/call`), authenticated by an MCP-client session's bearer token. Add a
-//! toolkit by appending it to [`TOOLKITS`].
-//!
-//! The TS server also takes per-provider-session tokens bound to a thread; this server launches
-//! no agents yet, so a client session's calls run as the thread `mcp:<session id>`.
+//! `tools/list`, `tools/call`). Two credentials reach it: a launched agent's thread credential
+//! ([`sessions`], bound to one thread and its capabilities), and an outside MCP client's session
+//! (OAuth or `t3 mcp-token`), which acts on no thread. Peer links are refused. Add a toolkit by
+//! appending it to [`TOOLKITS`].
 
 use axum::Router;
 use axum::extract::State;
@@ -15,10 +14,15 @@ use base64::Engine as _;
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
+pub mod registry;
+pub mod sessions;
 pub mod token;
 
 use crate::SharedState;
-use crate::auth::{CredentialFailure, MCP_CLIENT_SUBJECT, Session, header as read_header};
+use crate::auth::{
+    CredentialFailure, MCP_CLIENT_SUBJECT, Session, SessionMethod, header as read_header,
+};
+use registry::ThreadCredential;
 
 pub const MCP_PATH: &str = "/mcp";
 const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -26,10 +30,44 @@ const DEFAULT_PROTOCOL: &str = "2025-06-18";
 /// Effect's `TOOL_ERROR_META_KEY`.
 const TOOL_ERROR_META: &str = "website.effect/toolError";
 
-/// Who is calling: the session and the thread its device sessions belong to.
+/// Who is calling (`McpInvocationScope`).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Caller {
-    pub session: Session,
-    pub thread_id: String,
+    /// The thread a launched agent's credential is bound to; `None` for an outside client.
+    pub thread_id: Option<String>,
+    /// `McpCapability` names the thread credential carries; an outside client has none.
+    pub capabilities: Vec<String>,
+    scopes: Vec<String>,
+}
+
+impl Caller {
+    fn thread(credential: ThreadCredential) -> Self {
+        Self {
+            thread_id: Some(credential.thread_id),
+            capabilities: credential.capabilities,
+            // A launched agent acts in its own thread.
+            scopes: vec!["orchestration:read".into(), "orchestration:operate".into()],
+        }
+    }
+
+    fn client(session: Session) -> Self {
+        Self {
+            thread_id: None,
+            capabilities: Vec::new(),
+            scopes: session.scopes,
+        }
+    }
+
+    /// `requireThreadMcpCapability`: the thread, when the caller is one holding `capability`.
+    pub fn thread_with(&self, capability: &str) -> Option<&str> {
+        self.thread_id
+            .as_deref()
+            .filter(|_| self.capabilities.iter().any(|c| c == capability))
+    }
+
+    fn has_scope(&self, scope: &str) -> bool {
+        self.scopes.iter().any(|held| held == scope)
+    }
 }
 
 pub struct ToolDef {
@@ -57,6 +95,8 @@ pub type ToolResult = Result<ToolOutput, Value>;
 
 pub struct Toolkit {
     pub tools: fn() -> Vec<ToolDef>,
+    /// `McpSchema.EnabledWhen`: whether this caller sees (and may call) the toolkit's tools.
+    pub enabled: fn(&Caller) -> bool,
     /// `None` when the toolkit has no tool of that name.
     pub call: for<'a> fn(
         &'a SharedState,
@@ -101,9 +141,9 @@ fn unauthorized(presented: bool) -> Response {
         .into_response()
 }
 
-/// MCP-client sessions only; app sessions never reach `/mcp`, and `/mcp` is the only route MCP
-/// sessions reach.
-async fn authenticate(state: &SharedState, headers: &HeaderMap) -> Result<Session, Response> {
+/// A thread credential, or an MCP-client bearer session (`authenticateMcpClient`); app sessions
+/// never reach `/mcp`, and `/mcp` is the only route MCP sessions reach. Peer links are refused.
+async fn authenticate(state: &SharedState, headers: &HeaderMap) -> Result<Caller, Response> {
     let token = read_header(headers, "authorization")
         .and_then(|value| {
             let (scheme, token) = value.trim().split_once(' ')?;
@@ -115,15 +155,61 @@ async fn authenticate(state: &SharedState, headers: &HeaderMap) -> Result<Sessio
     let Some(token) = token else {
         return Err(unauthorized(false));
     };
+    if let Some(credential) = state.auth.thread_credentials.resolve(&token) {
+        return Ok(Caller::thread(credential));
+    }
+    if registry::looks_like_token(&token) {
+        let inner = state.clone();
+        let staged = token.clone();
+        if let Ok(Some(credential)) = state
+            .write(move |connection| inner.auth.thread_credentials.adopt(connection, &staged))
+            .await
+        {
+            return Ok(Caller::thread(credential));
+        }
+        return Err(unauthorized(true));
+    }
+    if state.auth.is_peer_link_token(&token) {
+        return Err(unauthorized(true));
+    }
     let inner = state.clone();
     let session = state
         .read(move |connection| Ok(inner.auth.verify_session_token(connection, &token)))
         .await
         .unwrap_or(Err(CredentialFailure::Invalid));
     match session {
-        Ok(session) if session.subject == MCP_CLIENT_SUBJECT => Ok(session),
+        Ok(session)
+            if session.subject == MCP_CLIENT_SUBJECT
+                && session.method == SessionMethod::Bearer.as_str() =>
+        {
+            Ok(Caller::client(session))
+        }
         _ => Err(unauthorized(true)),
     }
+}
+
+/// A tool as `tools/list` advertises it, keys in the TS server's order (`McpHttpServer.ts`).
+pub(crate) fn listing(tool: &ToolDef) -> Value {
+    json!({
+        "name": tool.name,
+        "description": tool.description,
+        "inputSchema": tool.input_schema,
+        "annotations": {
+            "title": tool.title,
+            "readOnlyHint": tool.read_only,
+            "destructiveHint": tool.destructive,
+            "idempotentHint": tool.idempotent,
+            "openWorldHint": tool.open_world,
+        },
+    })
+}
+
+/// The tools `caller` sees.
+fn tools_for(caller: &Caller) -> impl Iterator<Item = ToolDef> + '_ {
+    TOOLKITS
+        .iter()
+        .filter(|toolkit| (toolkit.enabled)(caller))
+        .flat_map(|toolkit| (toolkit.tools)())
 }
 
 fn rpc_result(id: &Value, result: Value) -> Response {
@@ -142,8 +228,8 @@ async fn handle(State(state): State<SharedState>, headers: HeaderMap, body: Stri
     if headers.contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let session = match authenticate(&state, &headers).await {
-        Ok(session) => session,
+    let caller = match authenticate(&state, &headers).await {
+        Ok(caller) => caller,
         Err(response) => return response,
     };
     let Ok(message) = serde_json::from_str::<Value>(&body) else {
@@ -157,10 +243,6 @@ async fn handle(State(state): State<SharedState>, headers: HeaderMap, body: Stri
         return StatusCode::ACCEPTED.into_response();
     };
     let params = message.get("params").cloned().unwrap_or(Value::Null);
-    let caller = Caller {
-        thread_id: format!("mcp:{}", session.session_id),
-        session,
-    };
     match method {
         "initialize" => {
             let asked = params.get("protocolVersion").and_then(Value::as_str);
@@ -182,24 +264,7 @@ async fn handle(State(state): State<SharedState>, headers: HeaderMap, body: Stri
         }
         "ping" => rpc_result(&id, json!({})),
         "tools/list" => {
-            let tools: Vec<Value> = TOOLKITS
-                .iter()
-                .flat_map(|toolkit| (toolkit.tools)())
-                .map(|tool| {
-                    json!({
-                        "name": tool.name,
-                        "description": tool.description,
-                        "inputSchema": tool.input_schema,
-                        "annotations": {
-                            "title": tool.title,
-                            "readOnlyHint": tool.read_only,
-                            "destructiveHint": tool.destructive,
-                            "idempotentHint": tool.idempotent,
-                            "openWorldHint": tool.open_world,
-                        },
-                    })
-                })
-                .collect();
+            let tools: Vec<Value> = tools_for(&caller).map(|tool| listing(&tool)).collect();
             rpc_result(&id, json!({"tools": tools}))
         }
         "tools/call" => {
@@ -221,18 +286,15 @@ async fn handle(State(state): State<SharedState>, headers: HeaderMap, body: Stri
 
 /// Runs a tool and shapes its `CallToolResult` the way Effect's `McpServer` does.
 async fn call_tool(state: &SharedState, caller: &Caller, name: &str, args: Value) -> Option<Value> {
-    let def = TOOLKITS
-        .iter()
-        .flat_map(|toolkit| (toolkit.tools)())
-        .find(|tool| tool.name == name)?;
+    let def = tools_for(caller).find(|tool| tool.name == name)?;
     let scope = if def.read_only {
         "orchestration:read"
     } else {
         "orchestration:operate"
     };
-    let result = if caller.session.has_scope(scope) {
+    let result = if caller.has_scope(scope) {
         let mut found = None;
-        for toolkit in TOOLKITS {
+        for toolkit in TOOLKITS.iter().filter(|toolkit| (toolkit.enabled)(caller)) {
             if let Some(result) = (toolkit.call)(state, caller, name, args.clone()).await {
                 found = Some(result);
                 break;
@@ -275,4 +337,57 @@ async fn call_tool(state: &SharedState, caller: &Caller, name: &str, args: Value
             })
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(caller: &Caller) -> Vec<&'static str> {
+        tools_for(caller).map(|tool| tool.name).collect()
+    }
+
+    fn thread_caller(capabilities: &[&str]) -> Caller {
+        Caller::thread(ThreadCredential {
+            provider_session_id: "ps".into(),
+            thread_id: "thread-1".into(),
+            provider_instance_id: "codex".into(),
+            capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
+            subagent: false,
+            issued_at_ms: 0,
+        })
+    }
+
+    #[test]
+    fn outside_clients_never_see_thread_tools() {
+        let client = Caller::client(Session {
+            session_id: "s".into(),
+            subject: MCP_CLIENT_SUBJECT.into(),
+            scopes: vec!["orchestration:read".into(), "orchestration:operate".into()],
+            method: SessionMethod::Bearer.as_str().into(),
+            expires_at_ms: i64::MAX,
+            settings_client: Default::default(),
+        });
+        assert!(names(&client).is_empty());
+        assert_eq!(client.thread_with("device"), None);
+    }
+
+    #[test]
+    fn thread_credentials_see_device_tools_and_need_the_capability() {
+        let agent = thread_caller(&["orchestration", "device"]);
+        assert_eq!(
+            names(&agent),
+            [
+                "device_list",
+                "device_open",
+                "device_screenshot",
+                "device_close"
+            ]
+        );
+        assert_eq!(agent.thread_with("device"), Some("thread-1"));
+        // Listed like the TS tools, which only hide from outside clients; calls then say why.
+        let without = thread_caller(&["orchestration"]);
+        assert_eq!(names(&without).len(), 4);
+        assert_eq!(without.thread_with("device"), None);
+    }
 }

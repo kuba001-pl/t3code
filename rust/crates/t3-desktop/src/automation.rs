@@ -293,9 +293,14 @@ fn run(
         "device-screenshot" => workspace
             .device_panel
             .update(cx, crate::device_panel::DevicePanel::screenshot),
-        "device-record" => workspace
-            .device_panel
-            .update(cx, crate::device_panel::DevicePanel::record),
+        // `device-action {"type":"setOrientation","value":"landscape_left"}`: a rail control.
+        "device-action" => {
+            let body =
+                serde_json::from_str(rest).map_err(|e| format!("device-action JSON: {e}"))?;
+            workspace
+                .device_panel
+                .update(cx, |panel, cx| panel.act(body, cx));
+        }
         other => return Err(format!("unknown command {other}")),
     }
     Ok(())

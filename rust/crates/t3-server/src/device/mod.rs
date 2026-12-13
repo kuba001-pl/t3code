@@ -5,6 +5,7 @@
 //! Apple simulators on macOS, and adb/emulator for Android. Listing never boots anything; a
 //! device boots only when it is opened. The live screen runs only while someone watches it.
 
+mod emu;
 pub mod http;
 mod input;
 mod live;
@@ -14,6 +15,7 @@ pub mod tools;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -31,6 +33,10 @@ pub const HOST_ID: &str = "local";
 pub const HOST_LABEL: &str = "This machine";
 pub const HUB_BASE_PATH: &str = "/api/device-hub";
 
+/// How often an unknown device id may trigger a re-list. Every device route takes an id from the
+/// request, so without this a client could make each request run every backend's list.
+const UNKNOWN_RELIST_INTERVAL: Duration = Duration::from_secs(3);
+
 /// The x86sim check that only input needs: boot, frames and screenshots work without it.
 const X86SIM_INPUT_CHECK: &str = "Apple's simulator parts";
 
@@ -44,7 +50,8 @@ pub struct DeviceSummary {
     pub version: String,
     pub booted: bool,
     pub physical: bool,
-    /// Which driver owns it. Not in the TS contract; its decoders ignore extra keys.
+    /// Which driver owns it; kept off the wire, which is the TS `DeviceSummary`.
+    #[serde(skip)]
     pub backend: &'static str,
 }
 
@@ -164,6 +171,8 @@ pub struct DeviceService {
     inputs: Mutex<HashMap<String, Weak<input::InputQueue>>>,
     /// Where bound `t3-device` launchers for agents are written.
     targets_dir: PathBuf,
+    /// When an unknown id last re-listed devices.
+    unknown_relist: Mutex<Option<Instant>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -196,7 +205,11 @@ impl DeviceService {
             backend: t3_devices::backend(BackendKind::Android),
             platform: None,
         });
-        Self::with_drivers(drivers, state_dir)
+        let service = Self::with_drivers(drivers, state_dir);
+        // Sessions do not survive a restart, so neither do their launchers (the quickStart
+        // promises this).
+        let _ = std::fs::remove_dir_all(&service.targets_dir);
+        service
     }
 
     fn with_drivers(drivers: Vec<Driver>, state_dir: PathBuf) -> Self {
@@ -208,6 +221,7 @@ impl DeviceService {
             live: Mutex::default(),
             inputs: Mutex::default(),
             targets_dir: state_dir.join("device").join("targets"),
+            unknown_relist: Mutex::default(),
         }
     }
 
@@ -299,7 +313,8 @@ impl DeviceService {
         self.drivers.iter().find(|d| d.kind == kind)
     }
 
-    /// The device and the backend that owns it, listing again once if it is unknown.
+    /// The device and the backend that owns it, listing again once if it is unknown (at most
+    /// once per [`UNKNOWN_RELIST_INTERVAL`] across callers).
     pub async fn locate(
         &self,
         device_id: &str,
@@ -319,11 +334,20 @@ impl DeviceService {
                     .clone();
                 return Ok((device, backend));
             }
-            if attempt == 0 {
+            if attempt == 0 && self.may_relist_for_unknown() {
                 self.refresh(false).await;
             }
         }
         Err(DeviceError::NotFound(device_id.to_owned()))
+    }
+
+    fn may_relist_for_unknown(&self) -> bool {
+        let mut last = lock(&self.unknown_relist);
+        if last.is_some_and(|at| at.elapsed() < UNKNOWN_RELIST_INTERVAL) {
+            return false;
+        }
+        *last = Some(Instant::now());
+        true
     }
 
     /// Why input cannot reach this device's platform, if it cannot.
@@ -456,22 +480,6 @@ impl DeviceService {
             })
     }
 
-    /// Records `secs` seconds of the screen to an MP4 and returns its bytes.
-    pub async fn record(&self, device_id: &str, secs: u32) -> Result<Vec<u8>, DeviceError> {
-        let (device, backend) = self.locate(device_id).await?;
-        let failed = |error| DeviceError::Operation {
-            operation: "record",
-            error,
-        };
-        let dir = tempfile::tempdir().map_err(|e| failed(e.into()))?;
-        let out = dir.path().join("recording.mp4");
-        backend
-            .record(&device.id, &out, secs)
-            .await
-            .map_err(failed)?;
-        tokio::fs::read(&out).await.map_err(|e| failed(e.into()))
-    }
-
     pub fn sessions(&self) -> Vec<DeviceSession> {
         lock(&self.state).sessions.clone()
     }
@@ -494,6 +502,14 @@ impl DeviceService {
         live.retain(|_, hub| hub.strong_count() > 0);
         live.insert(device.id, Arc::downgrade(&hub));
         Ok(hub)
+    }
+
+    /// The live view of a device someone is already watching, without starting one.
+    pub fn watching(&self, device_id: &str) -> Option<watch::Receiver<live::LiveState>> {
+        lock(&self.live)
+            .get(device_id)
+            .and_then(Weak::upgrade)
+            .map(|hub| hub.state())
     }
 
     /// The device's input queue, shared by every panel driving it.
@@ -625,9 +641,136 @@ fn platform_status(platform: Platform, readiness: &Readiness) -> PlatformStatus 
 }
 
 #[cfg(test)]
+pub(crate) mod fake {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use t3_devices::{Device, Frame, Input, Snapshot};
+
+    use super::*;
+
+    /// An Android backend with fixed devices that counts its lists.
+    #[derive(Default)]
+    pub struct FakeBackend {
+        pub devices: Vec<Device>,
+        pub lists: AtomicUsize,
+    }
+
+    impl FakeBackend {
+        pub fn lists(&self) -> usize {
+            self.lists.load(Ordering::SeqCst)
+        }
+    }
+
+    fn unsupported<T>() -> t3_devices::Result<T> {
+        Err(t3_devices::Error::Invalid("fake".into()))
+    }
+
+    #[async_trait::async_trait]
+    impl DeviceBackend for FakeBackend {
+        fn name(&self) -> &'static str {
+            "android"
+        }
+        async fn readiness(&self) -> Readiness {
+            Readiness {
+                backend: "android",
+                ready: true,
+                checks: Vec::new(),
+            }
+        }
+        async fn list(&self) -> t3_devices::Result<Vec<Device>> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            Ok(self.devices.clone())
+        }
+        async fn boot(&self, id: &str) -> t3_devices::Result<Device> {
+            self.devices
+                .iter()
+                .find(|d| d.id == id)
+                .cloned()
+                .ok_or_else(|| t3_devices::Error::Invalid(id.into()))
+        }
+        async fn shutdown(&self, _: &str) -> t3_devices::Result<()> {
+            Ok(())
+        }
+        async fn launch(&self, _: &str, _: &str) -> t3_devices::Result<()> {
+            unsupported()
+        }
+        async fn snapshot(&self, _: &str) -> t3_devices::Result<Snapshot> {
+            unsupported()
+        }
+        async fn input(&self, _: &str, _: &Input) -> t3_devices::Result<()> {
+            unsupported()
+        }
+        async fn screenshot(&self, _: &str) -> t3_devices::Result<Frame> {
+            unsupported()
+        }
+        async fn record(&self, _: &str, _: &Path, _: u32) -> t3_devices::Result<()> {
+            unsupported()
+        }
+    }
+
+    pub fn booted(id: &str) -> Device {
+        Device {
+            id: id.into(),
+            name: id.into(),
+            platform: Platform::Android,
+            model: None,
+            os_version: Some("17".into()),
+            booted: true,
+        }
+    }
+
+    /// A service over one fake Android backend.
+    pub fn service(backend: Arc<FakeBackend>, state_dir: PathBuf) -> DeviceService {
+        DeviceService::with_drivers(
+            vec![Driver {
+                kind: BackendKind::Android,
+                backend,
+                platform: None,
+            }],
+            state_dir,
+        )
+    }
+
+    pub fn block_on<F: Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(future)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use t3_devices::Check;
+
+    #[test]
+    fn unknown_ids_relist_at_most_once_per_interval() {
+        let backend = Arc::new(fake::FakeBackend {
+            devices: vec![fake::booted("emulator-5554")],
+            ..Default::default()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let service = fake::service(backend.clone(), dir.path().to_owned());
+        fake::block_on(async {
+            service.ensure_listed().await;
+            assert_eq!(backend.lists(), 1);
+            assert!(service.locate("emulator-5554").await.is_ok());
+            assert_eq!(backend.lists(), 1, "a known id lists nothing");
+            for _ in 0..5 {
+                assert!(matches!(
+                    service.locate("nope").await,
+                    Err(DeviceError::NotFound(_))
+                ));
+            }
+            assert_eq!(backend.lists(), 2, "unknown ids relisted once");
+            *lock(&service.unknown_relist) = Some(Instant::now() - UNKNOWN_RELIST_INTERVAL);
+            let _ = service.locate("nope").await;
+            assert_eq!(backend.lists(), 3, "and again after the interval");
+        });
+    }
 
     fn check(name: &str, level: Level) -> Check {
         Check {
