@@ -2,11 +2,34 @@
 //! repositories and project clones (`apps/server/src/{review,pullRequest,issue,sourceControl}`
 //! over the `packages/source-control-*` forge providers).
 
+pub mod git_pull_requests;
+pub mod github;
+pub mod kinds;
+pub mod remote;
+
 use serde_json::Value;
 
 use crate::SharedState;
 use crate::auth::Session;
 use crate::rpc::Reply;
+
+/// A required `NonBlankString` field.
+pub fn non_blank_string<'a>(payload: &'a Value, key: &str) -> Result<&'a str, Reply> {
+    let value = crate::workspace::wire::str_field(payload, key)?;
+    if value.trim().is_empty() {
+        return Err(crate::workspace::wire::die(format!(
+            "Expected a non-blank string\n  at [\"{key}\"]"
+        )));
+    }
+    Ok(value)
+}
+
+/// The server settings the forge reads credentials and host choices from.
+pub fn settings(state: &SharedState) -> Value {
+    Value::Object(crate::server_config::read_settings(
+        &state.config.settings_path(),
+    ))
+}
 
 /// Handles `tag` if it belongs to this tranche.
 pub async fn dispatch(
@@ -16,6 +39,9 @@ pub async fn dispatch(
     payload: &Value,
 ) -> Option<Reply> {
     if let Some(reply) = crate::review::dispatch(state, session, tag, payload).await {
+        return Some(reply);
+    }
+    if let Some(reply) = git_pull_requests::dispatch(state, session, tag, payload).await {
         return Some(reply);
     }
     None
