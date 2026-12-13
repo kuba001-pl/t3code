@@ -1046,4 +1046,34 @@ mod tests {
         assert!(!config.contains_key("mcp_servers.remote.env.T3CODE_THREAD_ID"));
         assert_eq!(config["model_reasoning_effort"], "medium");
     }
+
+    #[test]
+    fn t3_mcp_servers_match_the_ts_adapter() {
+        let session = McpProviderSessionConfig {
+            environment_id: "env".into(),
+            thread_id: "t1".into(),
+            provider_session_id: "psid".into(),
+            provider_instance_id: "codex".into(),
+            endpoint: "http://127.0.0.1:3773/mcp".into(),
+            authorization_header: "Bearer TOKEN".into(),
+            capabilities: vec![],
+        };
+        let config = thread_config(
+            "t1",
+            None,
+            &json!({"mcp_servers": {"t3-code": {"command": "x"}, "a.b": {"command": "y"}}}),
+            Some(&session),
+        );
+        assert_eq!(
+            serde_json::to_string(&config["mcp_servers.t3-code"]).unwrap(),
+            r#"{"url":"http://127.0.0.1:3773/mcp","tool_timeout_sec":3900,"http_headers":{"Authorization":"Bearer TOKEN"},"disabled_tools":["t3_thread_wait","delegate_task"]}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&config["mcp_servers.t3-code-direct"]).unwrap(),
+            r#"{"url":"http://127.0.0.1:3773/mcp","tool_timeout_sec":3900,"http_headers":{"Authorization":"Bearer TOKEN","t3-direct-tools":"1"},"enabled_tools":["t3_thread_wait","delegate_task"],"omit_tools_from":["code_mode","deferred"]}"#
+        );
+        // T3's own names and dotted names get no per-thread env override.
+        assert!(!config.contains_key("mcp_servers.t3-code.env.T3CODE_THREAD_ID"));
+        assert!(!config.keys().any(|key| key.starts_with("mcp_servers.a.b")));
+    }
 }

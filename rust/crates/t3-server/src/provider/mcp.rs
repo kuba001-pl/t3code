@@ -116,7 +116,12 @@ impl McpSessions {
             }
         }
         host.registry.revoke_thread(request.thread_id);
-        let config = sessions::issue(&host.registry, &host.environment_id, &host.endpoint, request);
+        let config = sessions::issue(
+            &host.registry,
+            &host.environment_id,
+            &host.endpoint,
+            request,
+        );
         threads.insert(request.thread_id.to_owned(), config.clone());
         Some((config, true))
     }
@@ -227,7 +232,10 @@ mod tests {
         drop(codex);
         assert!(registry.resolve(first.token()).is_some(), "still held");
         drop(second);
-        assert!(registry.resolve(first.token()).is_none(), "revoked with its last holder");
+        assert!(
+            registry.resolve(first.token()).is_none(),
+            "revoked with its last holder"
+        );
         assert!(sessions.read("t1").is_none());
 
         // Another instance replaces the thread's credential.
