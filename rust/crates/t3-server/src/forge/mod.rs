@@ -44,5 +44,8 @@ pub async fn dispatch(
     if let Some(reply) = git_pull_requests::dispatch(state, session, tag, payload).await {
         return Some(reply);
     }
-    None
+    if let Some(reply) = pull_requests::dispatch(state, session, tag, payload).await {
+        return Some(reply);
+    }
+    issue_trackers::dispatch(state, session, tag, payload).await
 }
