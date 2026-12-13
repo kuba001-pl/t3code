@@ -37,9 +37,11 @@ pub struct Workspace {
     confirm: Option<PendingConfirm>,
 }
 
+type ConfirmAction = dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
+
 struct PendingConfirm {
     dialog: crate::dialog::Confirm,
-    on_confirm: Box<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>,
+    on_confirm: Box<ConfirmAction>,
 }
 
 impl Workspace {

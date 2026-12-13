@@ -203,6 +203,9 @@ struct Style {
     strike: bool,
 }
 
+/// A cell to draw: row, column, glyph, zero-width extras, style and whether it is wide.
+type TextCell = (i32, usize, char, Option<Vec<char>>, Style, bool);
+
 pub fn paint(
     emulator: &Emulator,
     bounds: Bounds<Pixels>,
@@ -309,7 +312,7 @@ pub fn paint(
     };
 
     // Backgrounds and selection paint first, so all text sits on top of them.
-    let mut text_cells: Vec<(i32, usize, char, Option<Vec<char>>, Style, bool)> = Vec::new();
+    let mut text_cells: Vec<TextCell> = Vec::new();
     for indexed in content.display_iter {
         let row = indexed.point.line.0 + display_offset;
         if row < 0 || row as usize >= grid.rows {

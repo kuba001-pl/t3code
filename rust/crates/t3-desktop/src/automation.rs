@@ -239,6 +239,8 @@ fn run(
         "terminal-close" => workspace
             .terminal
             .update(cx, |drawer, cx| drawer.request_close(None, cx)),
+        // `frames`: logs terminal frame intervals and paint times since the last call.
+        "frames" => eprintln!("[frames] {}", crate::terminal::frames::summary()),
         // `confirm` / `cancel`: answers the open confirmation dialog.
         "confirm" | "cancel" => workspace.answer_confirm(command == "confirm", window, cx),
         // `terminal-type <text>`: `\n` becomes Enter.

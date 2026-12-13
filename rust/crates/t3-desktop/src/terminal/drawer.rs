@@ -447,10 +447,8 @@ impl TerminalDrawer {
                     .unwrap_or_default();
             }
             Some("upsert") => {
-                let (key, mut value) = summary(&event["terminal"]);
-                if let Some(existing) = self.metadata.get(&key) {
-                    value.seq = existing.seq;
-                }
+                // An upsert moves the row to the end, as `applyTerminalMetadataStreamEvent` does.
+                let (key, value) = summary(&event["terminal"]);
                 self.metadata.insert(key, value);
             }
             Some("remove") => {
@@ -755,7 +753,7 @@ impl TerminalDrawer {
             .flex()
             .items_center()
             .when(sidebar, |button| button.h_full().px_1())
-            .when(!sidebar, |button| button.p_1())
+            .when(!sidebar, Styled::p_1)
             .text_color(theme.foreground.opacity(0.9))
             .child(icon(icon_name, px(13.), theme.foreground.opacity(0.9)))
             .when(disabled, |button| button.opacity(0.64))
@@ -965,14 +963,14 @@ impl TerminalDrawer {
                                 .hover(|style| style.bg(theme.muted))
                                 .child(
                                     div()
-                                        .group_hover(group_name.clone(), |style| style.invisible())
+                                        .group_hover(group_name.clone(), Styled::invisible)
                                         .child(icon("square-terminal", px(12.), fg)),
                                 )
                                 .child(
                                     div()
                                         .absolute()
                                         .invisible()
-                                        .group_hover(group_name, |style| style.visible())
+                                        .group_hover(group_name, Styled::visible)
                                         .child(icon("x", px(12.), fg)),
                                 )
                                 .tooltip(tip(close_label))
@@ -1108,8 +1106,8 @@ impl Render for TerminalDrawer {
                         .min_h_0()
                         .min_w_0()
                         .border_color(border)
-                        .when(index > 0 && vertical, |cell| cell.border_t_1())
-                        .when(index > 0 && !vertical, |cell| cell.border_l_1())
+                        .when(index > 0 && vertical, Styled::border_t_1)
+                        .when(index > 0 && !vertical, Styled::border_l_1)
                         .child(pane),
                 );
             }
@@ -1164,7 +1162,7 @@ impl Render for TerminalDrawer {
                         .h_full()
                         .min_h_0()
                         .bg(theme.background)
-                        .when(has_sidebar, |row| row.gap_1p5())
+                        .when(has_sidebar, Styled::gap_1p5)
                         .child(div().min_w_0().flex_1().h_full().child(panes))
                         .when(has_sidebar, |row| {
                             row.child(self.sidebar(&thread_id, &state, at_limit, cx))
