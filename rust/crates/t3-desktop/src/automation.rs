@@ -49,6 +49,15 @@ pub fn start(
             }
             let workspace = workspace.clone();
             let result = cx.update_window(window, |_, window, cx| {
+                // `key ctrl-k`: a real keystroke through the keymap and focus, outside the
+                // workspace update so its action handlers can run.
+                if let Some(keys) = line.strip_prefix("key ") {
+                    return Ok(gpui_kit::Keystroke::parse(keys.to_owned().leak())
+                        .map(|keystroke| {
+                            window.dispatch_keystroke(keystroke, cx);
+                        })
+                        .map_err(|_| "key <keystroke>".to_owned()));
+                }
                 workspace.update(cx, |workspace, cx| run(&line, workspace, window, cx))
             });
             let shown = loggable(&line);
@@ -268,6 +277,15 @@ fn run(
             workspace
                 .branch_toolbar
                 .update(cx, |toolbar, cx| toolbar.pick(index, cx));
+        }
+        "palette" => workspace.toggle_palette(window, cx),
+        "palette-search" => {
+            let palette = workspace.palette.clone().ok_or("palette closed")?;
+            palette.update(cx, |palette, cx| palette.set_query(rest, window, cx));
+        }
+        "palette-key" => {
+            let palette = workspace.palette.clone().ok_or("palette closed")?;
+            palette.update(cx, |palette, cx| palette.key(rest, window, cx));
         }
         // `confirm` / `cancel`: answers the open confirmation dialog.
         "confirm" | "cancel" => workspace.answer_confirm(command == "confirm", window, cx),

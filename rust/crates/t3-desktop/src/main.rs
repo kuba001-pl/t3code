@@ -15,6 +15,7 @@ mod dialog;
 mod file_icons;
 mod mentions;
 mod model_name;
+mod palette;
 mod project_icon;
 mod session;
 mod sidebar;
@@ -27,13 +28,22 @@ mod ui;
 mod workspace;
 
 use gpui_kit::{
-    App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowAppearance, WindowBounds,
+    App, AppContext, Bounds, KeyBinding, TaskExt, TitlebarOptions, WindowAppearance, WindowBounds,
     WindowOptions, actions, px, size,
 };
-use theme::{Appearance, Theme};
+use theme::{Appearance, AppearanceMode, Theme};
 use workspace::Workspace;
 
-actions!(t3, [ToggleAppearance, ToggleSidebar, ToggleRightPanel]);
+actions!(
+    t3,
+    [
+        CycleAppearance,
+        ToggleSidebar,
+        ToggleRightPanel,
+        TogglePalette,
+        NewLocalThread
+    ]
+);
 
 pub fn set_appearance(appearance: Appearance, cx: &mut App) {
     let theme = Theme::new(appearance);
@@ -43,15 +53,50 @@ pub fn set_appearance(appearance: Appearance, cx: &mut App) {
 }
 
 fn system_appearance(cx: &App) -> Appearance {
-    match std::env::var("T3_DESKTOP_THEME").as_deref() {
-        Ok("light") => return Appearance::Light,
-        Ok("dark") => return Appearance::Dark,
-        _ => {}
-    }
     match cx.window_appearance() {
         WindowAppearance::Light | WindowAppearance::VibrantLight => Appearance::Light,
         WindowAppearance::Dark | WindowAppearance::VibrantDark => Appearance::Dark,
     }
+}
+
+pub fn appearance_mode(cx: &App) -> AppearanceMode {
+    cx.try_global::<AppearanceMode>()
+        .copied()
+        .unwrap_or(AppearanceMode::System)
+}
+
+pub fn set_appearance_mode(mode: AppearanceMode, cx: &mut App) {
+    cx.set_global(mode);
+    set_appearance(
+        match mode {
+            AppearanceMode::System => system_appearance(cx),
+            AppearanceMode::Light => Appearance::Light,
+            AppearanceMode::Dark => Appearance::Dark,
+        },
+        cx,
+    );
+}
+
+/// `DEFAULT_KEYBINDINGS` (`packages/shared/src/keybindings.ts`) for the commands this client
+/// has; `!terminalFocus` is the `Terminal` key context.
+fn bind_keys(cx: &mut App) {
+    let mac = cfg!(target_os = "macos");
+    let pick = |mac_key: &'static str, other: &'static str| if mac { mac_key } else { other };
+    cx.bind_keys([
+        KeyBinding::new(pick("cmd-b", "ctrl-b"), ToggleSidebar, None),
+        KeyBinding::new(pick("cmd-alt-b", "ctrl-alt-b"), ToggleRightPanel, None),
+        KeyBinding::new(pick("cmd-k", "ctrl-k"), TogglePalette, Some("!Terminal")),
+        KeyBinding::new(
+            pick("cmd-shift-n", "ctrl-shift-n"),
+            NewLocalThread,
+            Some("!Terminal"),
+        ),
+        KeyBinding::new(
+            pick("cmd-alt-shift-a", "ctrl-alt-shift-a"),
+            CycleAppearance,
+            Some("!Terminal"),
+        ),
+    ]);
 }
 
 fn open_main_window(cx: &mut App) {
@@ -92,15 +137,20 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             assets::load_fonts(cx);
-            set_appearance(system_appearance(cx), cx);
+            set_appearance_mode(
+                match std::env::var("T3_DESKTOP_THEME").as_deref() {
+                    Ok("light") => AppearanceMode::Light,
+                    Ok("dark") => AppearanceMode::Dark,
+                    _ => AppearanceMode::System,
+                },
+                cx,
+            );
             terminal::drawer::bind_keys(cx);
-            cx.on_action(|_: &ToggleAppearance, cx| {
-                let next = if cx.global::<Theme>().is_dark() {
-                    Appearance::Light
-                } else {
-                    Appearance::Dark
-                };
-                set_appearance(next, cx);
+            bind_keys(cx);
+            cx.on_action(|_: &CycleAppearance, cx| {
+                let modes = AppearanceMode::ALL;
+                let at = modes.iter().position(|mode| *mode == appearance_mode(cx));
+                set_appearance_mode(modes[at.map_or(0, |at| (at + 1) % modes.len())], cx);
             });
             open_main_window(cx);
             cx.activate(true);

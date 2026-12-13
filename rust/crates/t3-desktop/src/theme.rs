@@ -65,6 +65,36 @@ pub const RADIUS_2XL: Pixels = px(16.);
 
 impl Global for Theme {}
 
+/// The chosen appearance (`APPEARANCE_OPTIONS`): System follows the OS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppearanceMode {
+    System,
+    Light,
+    Dark,
+}
+
+impl AppearanceMode {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::System => "monitor",
+            Self::Light => "sun",
+            Self::Dark => "moon",
+        }
+    }
+}
+
+impl Global for AppearanceMode {}
+
 fn hex(value: u32) -> Hsla {
     rgb(value).into()
 }

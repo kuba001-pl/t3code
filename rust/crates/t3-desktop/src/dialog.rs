@@ -104,7 +104,10 @@ pub fn render(
                 .rounded(RADIUS_2XL)
                 .border_1()
                 .border_color(border)
-                .bg(theme.background.opacity(0.8))
+                // `dialog-glass` is background/80 over a 12px blur of the dimmed page, which is
+                // the background again; GPUI has no backdrop blur and paints shadows under
+                // translucent fills, so the surface is drawn opaque.
+                .bg(theme.background)
                 .shadow(vec![BoxShadow {
                     color: gpui_kit::black().opacity(0.65),
                     offset: point(px(0.), px(24.)),

@@ -11,13 +11,14 @@ use gpui_kit::{
 use crate::assets::UI_FONT;
 use crate::composer::Composer;
 use crate::device_panel::DevicePanel;
+use crate::palette::{Palette, PaletteEvent};
 use crate::session::{Connection, Session};
 use crate::sidebar::Sidebar;
 use crate::terminal::drawer::{ConfirmClose, TerminalDrawer, ToggleTerminal};
 use crate::theme::{RADIUS, RADIUS_2XL, RADIUS_XL, SIDEBAR_WIDTH};
 use crate::thread_view::ThreadView;
 use crate::ui::{ButtonKind, button, icon, theme};
-use crate::{ToggleRightPanel, ToggleSidebar};
+use crate::{NewLocalThread, TogglePalette, ToggleRightPanel, ToggleSidebar};
 
 pub struct Workspace {
     pub session: Entity<Session>,
@@ -33,9 +34,15 @@ pub struct Workspace {
     pub device_panel: Entity<DevicePanel>,
     pub right_panel_open: bool,
     pub terminal: Entity<TerminalDrawer>,
+    /// Driven by the debug automation hook.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub branch_toolbar: Entity<crate::branch_toolbar::BranchToolbar>,
     /// A destructive confirmation waiting for an answer (`ConfirmDialogHost`).
     confirm: Option<PendingConfirm>,
+    pub palette: Option<Entity<Palette>>,
+    /// Where focus returns when the palette closes (`finalFocus`).
+    palette_return: Option<gpui_kit::FocusHandle>,
+    _palette_events: Option<gpui_kit::Subscription>,
 }
 
 type ConfirmAction = dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
@@ -109,6 +116,56 @@ impl Workspace {
             terminal,
             branch_toolbar,
             confirm: None,
+            palette: None,
+            palette_return: None,
+            _palette_events: None,
+        }
+    }
+
+    /// `commandPalette.toggle`.
+    pub fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_some() {
+            self.close_palette(false, window, cx);
+            return;
+        }
+        if self.session.read(cx).client().is_none() {
+            return;
+        }
+        self.palette_return = window.focused(cx);
+        let palette = cx.new(|cx| Palette::new(self.session.clone(), window, cx));
+        self._palette_events = Some(cx.subscribe_in(
+            &palette,
+            window,
+            |this, _, event: &PaletteEvent, window, cx| match event {
+                PaletteEvent::Close { focus_composer } => {
+                    this.close_palette(*focus_composer, window, cx);
+                }
+            },
+        ));
+        self.palette = Some(palette);
+        cx.notify();
+    }
+
+    fn close_palette(&mut self, focus_composer: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette = None;
+        self._palette_events = None;
+        match self.palette_return.take() {
+            Some(handle) if !focus_composer => window.focus(&handle, cx),
+            _ => self
+                .composer
+                .update(cx, |composer, cx| composer.focus(window, cx)),
+        }
+        cx.notify();
+    }
+
+    /// `chat.newLocal`: a new thread in the current project.
+    fn new_local_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let project = self.session.read(cx).current_project(cx);
+        if let Some(project) = project {
+            self.session
+                .update(cx, |session, cx| session.start_draft(project, cx));
+            self.composer
+                .update(cx, |composer, cx| composer.focus(window, cx));
         }
     }
 
@@ -368,6 +425,12 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &ToggleTerminal, window, cx| {
                 this.toggle_terminal(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
+                this.toggle_palette(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewLocalThread, window, cx| {
+                this.new_local_thread(window, cx);
             }));
         match connection {
             Connection::Pairing { error, busy } => root.child(self.pairing_screen(error, busy, cx)),
@@ -428,6 +491,7 @@ impl Render for Workspace {
                     }),
             ),
         }
+        .children(self.palette.clone())
         .children(self.confirm_dialog(cx))
     }
 }
