@@ -4,10 +4,14 @@
 
 pub mod git_pull_requests;
 pub mod github;
+pub mod identity;
 pub mod issue_trackers;
 pub mod kinds;
+pub mod pr_list;
+pub mod pr_reads;
 pub mod pull_requests;
 pub mod remote;
+pub mod source_control;
 
 use serde_json::Value;
 
@@ -24,6 +28,13 @@ pub fn non_blank_string<'a>(payload: &'a Value, key: &str) -> Result<&'a str, Re
         )));
     }
     Ok(value)
+}
+
+/// `String.prototype.normalize("NFC")`.
+pub fn nfc(text: &str) -> String {
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfc()
+        .normalize(text)
+        .into_owned()
 }
 
 /// The server settings the forge reads credentials and host choices from.
@@ -47,6 +58,9 @@ pub async fn dispatch(
         return Some(reply);
     }
     if let Some(reply) = pull_requests::dispatch(state, session, tag, payload).await {
+        return Some(reply);
+    }
+    if let Some(reply) = source_control::dispatch(state, session, tag, payload).await {
         return Some(reply);
     }
     issue_trackers::dispatch(state, session, tag, payload).await

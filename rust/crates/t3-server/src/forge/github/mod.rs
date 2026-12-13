@@ -5,6 +5,7 @@
 //! Gaps: the GitHub App sign-in credential and secret-provider token references are not read
 //! (a saved literal token, the environment and `gh` are), and quota reserves are not tracked.
 
+pub mod listing;
 pub mod pulls;
 pub mod repository;
 

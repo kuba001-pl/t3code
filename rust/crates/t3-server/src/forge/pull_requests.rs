@@ -10,7 +10,6 @@ use tokio::sync::broadcast;
 use crate::SharedState;
 use crate::auth::Session;
 use crate::forge::github::{self, repository};
-use crate::forge::kinds;
 use crate::rpc::Reply;
 use crate::workspace::wire::{fail, require, success};
 
@@ -104,93 +103,173 @@ fn subscribe_refreshes(scoped: bool) -> Reply {
     Reply::Feed(rx)
 }
 
-/// A project whose checkout a pull request host serves (`SupportedProject`, GitHub only).
-pub struct SupportedProject {
+/// A project row the pull request reads place (`OrchestrationProjectShell` essentials).
+#[derive(Debug, Clone)]
+pub struct ProjectRow {
     pub project_id: String,
+    pub title: String,
     pub workspace_root: String,
+    pub tracked_folders: Vec<String>,
+}
+
+/// Live projects in `ProjectStore.list` order, optionally only some ids.
+pub async fn project_rows(state: &SharedState, ids: Option<&[String]>) -> Vec<ProjectRow> {
+    let rows = state
+        .read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT project_id, title, workspace_root, tracked_folders_json FROM projection_projects
+                 WHERE deleted_at IS NULL ORDER BY created_at ASC, project_id ASC",
+            )?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?, row.get::<_, String>(3)?))
+                })?
+                .collect::<rusqlite::Result<Vec<(String, String, String, String)>>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap_or_default();
+    rows.into_iter()
+        .filter(|(id, ..)| ids.is_none_or(|ids| ids.contains(id)))
+        .map(|(project_id, title, workspace_root, tracked)| ProjectRow {
+            project_id,
+            title,
+            workspace_root,
+            tracked_folders: serde_json::from_str::<Value>(&tracked)
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|f| f["path"].as_str().map(str::to_owned))
+                .collect(),
+        })
+        .collect()
+}
+
+/// A repository a project's checkout puts on a pull request host (`SupportedProject`).
+#[derive(Debug, Clone)]
+pub struct ListProject {
+    pub cursor_key: String,
+    pub project_id: String,
+    pub title: String,
+    pub workspace_root: String,
+    pub kind: String,
     pub host: String,
     pub repository: String,
 }
 
-/// Every live project, by id order.
-async fn projects(state: &SharedState) -> Vec<(String, String)> {
-    state
-        .read(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT project_id, workspace_root FROM projection_projects
-                 WHERE deleted_at IS NULL ORDER BY created_at, project_id",
-            )?;
-            let rows = statement
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
-            Ok(rows)
-        })
-        .await
-        .unwrap_or_default()
+/// `readWorkspaceProjects`: what the pull request reads can serve.
+pub struct WorkspaceProjects {
+    pub supported: Vec<ListProject>,
+    /// Hosts no provider here serves: `(host, kind, project count)`.
+    pub unimplemented: Vec<(String, String, u64)>,
 }
 
-/// The GitHub repository a checkout's remotes name, as `RepositoryIdentityResolver` places it.
-async fn identity(workspace_root: &str) -> Option<(String, String)> {
-    let context = kinds::detect_provider_context(workspace_root).await?;
-    if context.provider.kind != "github" {
-        return None;
+/// `changeRequestHost` with a provider's own spelling (GitHub names its API host for SSH aliases).
+fn host_of(identity: &Value, kind: &str) -> Option<String> {
+    let remote_url = identity["locator"]["remoteUrl"].as_str().unwrap_or("");
+    if kind == "github"
+        && let Some(host) = repository::api_host_for_remote(remote_url)
+    {
+        return Some(host);
     }
-    let host = reqwest::Url::parse(&context.provider.base_url)
-        .ok()?
-        .host_str()?
-        .to_owned();
-    let locator = repository::resolve_for_checkout(workspace_root, Some(&host))
-        .await
-        .ok()?;
-    let canonical = locator.repository();
-    // `repositoryPathOf`: the remote's own spelling when it names the same repository.
-    let display = display_path(&context.remote_url)
-        .filter(|path| path.eq_ignore_ascii_case(&canonical))
-        .unwrap_or(canonical);
-    Some((locator.host.clone(), display))
+    identity["canonicalKey"]
+        .as_str()
+        .and_then(|k| k.split('/').next())
+        .map(|h| h.trim().to_lowercase())
+        .filter(|h| !h.is_empty())
 }
 
-/// `repositoryPathFromRemoteUrl`: the path a remote URL spells, without `.git`.
-fn display_path(remote_url: &str) -> Option<String> {
-    let trimmed = remote_url.trim();
-    let path = match trimmed.split_once("://") {
-        Some((_, rest)) => rest.split_once('/')?.1,
-        None => trimmed.split_once(':')?.1,
+/// `repositorySelector`: the display path, else `owner/name`.
+fn selector_of(identity: &Value) -> Option<String> {
+    if let Some(display) = identity["displayName"].as_str() {
+        return Some(display.to_owned());
+    }
+    match (identity["owner"].as_str(), identity["name"].as_str()) {
+        (Some(owner), Some(name)) => Some(format!("{owner}/{name}")),
+        _ => None,
+    }
+}
+
+pub async fn workspace_projects(
+    state: &SharedState,
+    project_id: Option<&str>,
+    project_ids: Option<&[String]>,
+    host_filter: Option<&str>,
+) -> WorkspaceProjects {
+    let only: Option<Vec<String>> = match project_id {
+        Some(id) => Some(vec![id.to_owned()]),
+        None => project_ids.map(<[String]>::to_vec),
     };
-    let path = path.trim_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    (!path.is_empty()).then(|| path.to_owned())
-}
-
-pub async fn supported_project(state: &SharedState, project_id: &str) -> Option<SupportedProject> {
-    let (project_id, workspace_root) = projects(state)
-        .await
-        .into_iter()
-        .find(|(id, _)| id == project_id)?;
-    let (host, repository) = identity(&workspace_root).await?;
-    Some(SupportedProject {
-        project_id,
-        workspace_root,
-        host,
-        repository,
-    })
-}
-
-async fn supported_projects_on(state: &SharedState, host: &str) -> Vec<SupportedProject> {
-    let mut found = Vec::new();
-    for (project_id, workspace_root) in projects(state).await {
-        if let Some((project_host, repository)) = identity(&workspace_root).await
-            && project_host.eq_ignore_ascii_case(host)
-        {
-            found.push(SupportedProject {
-                project_id,
-                workspace_root,
-                host: project_host,
-                repository,
-            });
+    let rows = project_rows(state, only.as_deref()).await;
+    let mut expanded: Vec<(ProjectRow, String, Value)> = Vec::new();
+    for row in rows {
+        if let Some(identity) = super::identity::resolve(&row.workspace_root).await {
+            expanded.push((row.clone(), row.workspace_root.clone(), identity));
+        }
+        for folder in &row.tracked_folders {
+            if let Some(identity) = super::identity::resolve(folder).await {
+                expanded.push((row.clone(), folder.clone(), identity));
+            }
         }
     }
-    found
+    let host_filter = host_filter.map(str::to_lowercase);
+    let mut supported = Vec::new();
+    let mut unimplemented: Vec<(String, String, u64)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (row, root, identity) in expanded {
+        let Some(kind) = identity["provider"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(repository) = selector_of(&identity) else {
+            continue;
+        };
+        let Some(host) = host_of(&identity, &kind) else {
+            continue;
+        };
+        if host_filter.as_ref().is_some_and(|h| *h != host) {
+            continue;
+        }
+        let key = format!("{host} {}", repository.to_lowercase());
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        if !matches!(kind.as_str(), "github" | "gitlab") {
+            match unimplemented.iter_mut().find(|(h, ..)| *h == host) {
+                Some(entry) => entry.2 += 1,
+                None => unimplemented.push((host, kind, 1)),
+            }
+            continue;
+        }
+        supported.push(ListProject {
+            cursor_key: key,
+            project_id: row.project_id,
+            title: row.title,
+            workspace_root: root,
+            kind,
+            host,
+            repository,
+        });
+    }
+    WorkspaceProjects {
+        supported,
+        unimplemented,
+    }
+}
+
+/// The project's own repository on its host (`requireProject` without a named repository).
+pub async fn supported_project(state: &SharedState, project_id: &str) -> Option<ListProject> {
+    workspace_projects(state, Some(project_id), None, None)
+        .await
+        .supported
+        .into_iter()
+        .next()
+}
+
+async fn supported_projects_on(state: &SharedState, host: &str) -> Vec<ListProject> {
+    workspace_projects(state, None, None, Some(host))
+        .await
+        .supported
 }
 
 fn refresh_reference(reference: &Value) -> Value {
@@ -212,6 +291,10 @@ async fn invalidate(state: &SharedState, payload: &Value) {
         return;
     }
     let Some(reference) = reference else {
+        super::pr_list::bump_listings();
+        super::pr_list::forget_viewers();
+        super::pr_reads::forget_previews();
+        super::pr_reads::forget_stats();
         emit_refresh(None, Some("invalidate"));
         return;
     };
@@ -297,6 +380,35 @@ async fn routing_identity(state: &SharedState, host: &str) -> Result<Value, Valu
     }))
 }
 
+fn list_input(payload: &Value) -> Result<super::pr_list::ListInput, Reply> {
+    let state = crate::workspace::wire::str_field(payload, "state")?;
+    if !matches!(state, "all" | "open" | "closed" | "merged") {
+        return Err(crate::workspace::wire::die(
+            "Expected \"all\" | \"open\" | \"closed\" | \"merged\"\n  at [\"state\"]",
+        ));
+    }
+    let strings = |key: &str| -> Option<Vec<String>> {
+        payload[key].as_array().map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+    };
+    let opt = |key: &str| payload[key].as_str().map(|s| s.trim().to_owned());
+    Ok(super::pr_list::ListInput {
+        state: state.to_owned(),
+        involvement: opt("involvement"),
+        filters: payload.get("filters").filter(|f| f.is_object()).cloned(),
+        project_id: opt("projectId"),
+        project_ids: strings("projectIds"),
+        host: opt("host"),
+        limit: payload["limit"].as_u64(),
+        query: opt("query"),
+        cursors: payload["cursors"].as_object().cloned(),
+    })
+}
+
 pub async fn dispatch(
     state: &SharedState,
     session: &Session,
@@ -311,12 +423,25 @@ pub async fn dispatch(
             | "pullRequests.reportState"
             | "pullRequests.linkedThreads"
             | "pullRequests.routingIdentity"
+            | "pullRequests.list"
+            | "pullRequests.routing"
+            | "pullRequests.preview"
+            | "pullRequests.summary"
+            | "pullRequests.listStats"
+            | "pullRequests.stack"
             | "subscribeProjectClones"
+            | "projectClone.cancel"
+            | "projectClone.retry"
     );
     if !handled {
         return None;
     }
-    if let Some(denied) = require(session, &[READ]) {
+    let scope = if tag.starts_with("projectClone.") {
+        "source-control:write"
+    } else {
+        READ
+    };
+    if let Some(denied) = require(session, &[scope]) {
         return Some(denied);
     }
     Some(match tag {
@@ -325,12 +450,56 @@ pub async fn dispatch(
         "pullRequests.subscribeLinkedThreadRefreshes" => Reply::Stream(Vec::new()),
         // No clone jobs run on this server yet (`projectClone.*`).
         "subscribeProjectClones" => Reply::Stream(vec![json!([])]),
+        // With no clone ever tracked, nothing is running to cancel or failed to retry.
+        "projectClone.cancel" | "projectClone.retry" => success(json!({"applied": false})),
         "pullRequests.invalidate" => {
             invalidate(state, payload).await;
             success(Value::Null)
         }
         "pullRequests.reportState" => success(Value::Null),
         "pullRequests.linkedThreads" => success(json!({"threads": []})),
+        "pullRequests.routing"
+        | "pullRequests.preview"
+        | "pullRequests.summary"
+        | "pullRequests.stack" => {
+            let reference = match super::pr_reads::Ref::from_payload(payload) {
+                Ok(reference) => reference,
+                Err(reply) => return Some(reply),
+            };
+            let result = async {
+                if tag != "pullRequests.routing" {
+                    super::pr_reads::verify_account(state, &reference).await?;
+                }
+                match tag {
+                    "pullRequests.routing" => super::pr_reads::routing(state, &reference).await,
+                    "pullRequests.preview" => super::pr_reads::preview(state, &reference).await,
+                    "pullRequests.stack" => super::pr_reads::stack(state, &reference).await,
+                    _ => super::pr_reads::summary(state, &reference).await,
+                }
+            }
+            .await;
+            match result {
+                Ok(value) => success(value),
+                Err(error) => fail(error),
+            }
+        }
+        "pullRequests.listStats" => {
+            let mut refs = Vec::new();
+            for item in payload["refs"].as_array().into_iter().flatten() {
+                match super::pr_reads::Ref::from_payload(item) {
+                    Ok(reference) => refs.push(reference),
+                    Err(reply) => return Some(reply),
+                }
+            }
+            success(super::pr_reads::list_stats(state, &refs).await)
+        }
+        "pullRequests.list" => match list_input(payload) {
+            Ok(input) => match super::pr_list::list(state, input).await {
+                Ok(value) => success(value),
+                Err(error) => fail(error),
+            },
+            Err(reply) => reply,
+        },
         _ => {
             let host = match crate::forge::non_blank_string(payload, "host") {
                 Ok(host) => host.trim(),
