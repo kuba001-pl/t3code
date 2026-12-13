@@ -9,6 +9,8 @@
 
 pub mod acp;
 pub mod acp_adapter;
+mod rollback;
+pub use rollback::RollbackTarget;
 pub mod claude;
 pub mod claude_adapter;
 pub mod codex;
@@ -102,7 +104,8 @@ pub(crate) fn acp_capabilities() -> Value {
 
 struct Session {
     client: Arc<AcpClient>,
-    native_id: String,
+    /// Replaced when a rewind moves the thread to a fresh native session.
+    native_id: Mutex<String>,
     thread_id: String,
     model: tokio::sync::Mutex<String>,
     active: Mutex<Option<Arc<ActiveTurn>>>,
@@ -110,6 +113,12 @@ struct Session {
     payload: Mutex<Value>,
     /// Bumped by every turn start, so an idle stop knows the session stayed idle.
     turns: AtomicU64,
+}
+
+impl Session {
+    fn native_id(&self) -> String {
+        lock(&self.native_id).clone()
+    }
 }
 
 /// `ProviderSessionManager` stops a resumable session after this long without a turn.
@@ -538,7 +547,7 @@ impl Providers {
                     .client
                     .request(
                         "session/set_model",
-                        json!({"sessionId": session.native_id, "modelId": model}),
+                        json!({"sessionId": session.native_id(), "modelId": model}),
                     )
                     .await?;
                 *current = model.clone();
@@ -549,7 +558,7 @@ impl Providers {
             run_id,
             driver,
             &provider_session_id,
-            &session.native_id,
+            &session.native_id(),
             |thread| {
                 if thread.get("nativeMetadata").is_none() {
                     thread["nativeMetadata"] = json!({"itemIdentityVersion": 2});
@@ -558,7 +567,11 @@ impl Providers {
         );
         events.extend(begun);
 
-        let native_turn_id = format!("{}:turn:{}", session.native_id, start.provider_turn_ordinal);
+        let native_turn_id = format!(
+            "{}:turn:{}",
+            session.native_id(),
+            start.provider_turn_ordinal
+        );
         let provider_turn_id =
             ids::provider_turn(driver, &ids::native_key(&instance_id, &native_turn_id));
         let turn_started = now_iso();
@@ -613,7 +626,7 @@ impl Providers {
             instance_id,
             driver: driver.to_owned(),
             native_turn_id,
-            native_thread_id: session.native_id.clone(),
+            native_thread_id: session.native_id(),
             runtime_mode: start.runtime_mode.clone(),
         };
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
@@ -713,7 +726,7 @@ impl Providers {
         });
         let session = Arc::new(Session {
             client,
-            native_id,
+            native_id: Mutex::new(native_id),
             thread_id: start.thread_id.clone(),
             model: tokio::sync::Mutex::new(current_model.unwrap_or_default()),
             active: Mutex::new(None),
@@ -1161,7 +1174,7 @@ async fn run_turn(
     let emit = |events: Vec<Event>| writer.emit(events);
     let mut turn = AcpTurn::new(start.ctx.clone());
     let client = session.client.clone();
-    let native_id = session.native_id.clone();
+    let native_id = session.native_id();
     let prompt_params = json!({"sessionId": native_id, "prompt": [{"type": "text", "text": text}]});
     // Its answer arrives on `inbound` after every update the agent sent before it.
     let prompt = client

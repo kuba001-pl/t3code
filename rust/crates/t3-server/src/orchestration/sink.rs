@@ -723,6 +723,29 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
                 ],
             )?;
         }
+        "context-handoff.updated" => {
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_context_handoffs (context_handoff_id,
+                   thread_id, target_run_id, to_provider_thread_id, strategy, status, updated_at,
+                   payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(context_handoff_id) DO UPDATE SET thread_id = excluded.thread_id,
+                   target_run_id = excluded.target_run_id,
+                   to_provider_thread_id = excluded.to_provider_thread_id,
+                   strategy = excluded.strategy, status = excluded.status,
+                   updated_at = excluded.updated_at, payload_json = excluded.payload_json",
+                params![
+                    text(p, "id"),
+                    text(p, "threadId"),
+                    text(p, "targetRunId"),
+                    text(p, "toProviderThreadId"),
+                    text(p, "strategy"),
+                    text(p, "status"),
+                    text(p, "updatedAt"),
+                    json
+                ],
+            )?;
+        }
         "plan.updated" => {
             connection.execute(
                 "INSERT INTO orchestration_v2_projection_plans (plan_id, thread_id, run_id, node_id,

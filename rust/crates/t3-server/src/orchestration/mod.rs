@@ -13,6 +13,7 @@ pub mod live;
 pub mod mcp_tools;
 pub mod mutations;
 pub mod opens;
+pub mod rollback;
 pub mod runtime;
 pub mod shell;
 pub mod sink;
