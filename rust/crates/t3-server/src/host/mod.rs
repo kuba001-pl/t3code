@@ -189,7 +189,9 @@ fn scopes(tag: &str, payload: &Value) -> Option<Vec<&'static str>> {
         | "server.updateServer"
         | "server.updateServerWithProgress"
         | "server.commitDesktopUpdate" => vec!["environment:maintain"],
-        "server.checkSecretSource" | "server.checkOtlpEndpoint" => vec![SETTINGS_WRITE],
+        // `clientRpcRequiredScopes`: a check resolves a caller-named reference for providers.
+        "server.checkSecretSource" => vec![SETTINGS_WRITE, PROVIDERS_MANAGE],
+        "server.checkOtlpEndpoint" => vec![SETTINGS_WRITE],
         "server.listTextGeneratorModels" => {
             if payload.get("config").is_some_and(contains_secret_reference) {
                 vec![SETTINGS_WRITE, PROVIDERS_MANAGE]

@@ -37,10 +37,52 @@ pub struct Records {
     pub provider_turns: Vec<Value>,
     pub handoffs: Vec<Value>,
     pub provider_thread_ids: Vec<String>,
+    /// Fresh-context runs a schedule sent (`isScheduledFreshRun`): side conversations that do not
+    /// move the context boundary.
+    scheduled_fresh_runs: HashSet<String>,
+    /// Handoff target runs whose prompt was a native slash command (`isSlashCommandMessage`),
+    /// which defers the history to the next turn.
+    slash_command_runs: HashSet<String>,
 }
 
 impl Records {
     pub fn load(connection: &Connection, thread_id: &str) -> rusqlite::Result<Self> {
+        let mut records = Self::load_rows(connection, thread_id)?;
+        for run in &records.runs {
+            let Some(run_id) = str_field(run, "id") else {
+                continue;
+            };
+            if run["freshContext"] == json!(true)
+                && scheduled_task_id(connection, thread_id, run)?.is_some()
+            {
+                records.scheduled_fresh_runs.insert(run_id.to_owned());
+            }
+            let targeted = records
+                .handoffs
+                .iter()
+                .any(|handoff| str_field(handoff, "targetRunId") == Some(run_id));
+            let message = match str_field(run, "userMessageId") {
+                Some(message_id) if targeted => super::sink::read_payload(
+                    connection,
+                    "orchestration_v2_projection_messages",
+                    "message_id",
+                    message_id,
+                )?,
+                _ => None,
+            };
+            if message.is_some_and(|message| {
+                handoff::is_slash_command(
+                    str_field(&message, "role").unwrap_or_default(),
+                    str_field(&message, "text").unwrap_or_default(),
+                )
+            }) {
+                records.slash_command_runs.insert(run_id.to_owned());
+            }
+        }
+        Ok(records)
+    }
+
+    fn load_rows(connection: &Connection, thread_id: &str) -> rusqlite::Result<Self> {
         Ok(Self {
             runs: payloads(
                 connection,
@@ -75,6 +117,8 @@ impl Records {
                     .query_map([thread_id], |row| row.get::<_, String>(0))?
                     .collect::<rusqlite::Result<_>>()?
             },
+            scheduled_fresh_runs: HashSet::new(),
+            slash_command_runs: HashSet::new(),
         })
     }
 
@@ -109,11 +153,38 @@ impl Records {
                     && !(str_field(run, "status") == Some("cancelled")
                         && run["startedAt"].is_null()
                         && run.get("restartContinuationOfRunId").is_none())
+                    && str_field(run, "id")
+                        .is_none_or(|id| !self.scheduled_fresh_runs.contains(id))
             })
             .filter_map(|run| run["ordinal"].as_i64())
             .max()
             .unwrap_or(0)
     }
+}
+
+/// `scheduledRunTaskId`: the schedule that sent the run's first prompt (a steering restart
+/// replaces `userMessageId`, the run's earliest prompt keeps its origin).
+fn scheduled_task_id(
+    connection: &Connection,
+    thread_id: &str,
+    run: &Value,
+) -> rusqlite::Result<Option<String>> {
+    let run_id = str_field(run, "id").unwrap_or_default();
+    let prompts = payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_turn_items
+         WHERE thread_id = ?1 AND type = 'user_message'
+           AND (run_id = ?2 OR json_extract(payload_json, '$.messageId') = ?3)
+         ORDER BY ordinal ASC, turn_item_id ASC",
+        params![thread_id, run_id, str_field(run, "userMessageId")],
+    )?;
+    let prompt = prompts
+        .iter()
+        .find(|item| str_field(item, "runId") == Some(run_id))
+        .or_else(|| prompts.first());
+    Ok(prompt
+        .and_then(|item| str_field(item, "scheduledTaskId"))
+        .map(str::to_owned))
 }
 
 fn native_id(provider_thread: &Value) -> Option<&str> {
@@ -183,8 +254,8 @@ pub fn needs_recovery(
     misses && unprompted
 }
 
-/// `isPendingForRun` for the cases this server produces: handoffs aimed at the run, and ones a
-/// failed or stopped run on the same provider thread never delivered.
+/// `isPendingForRun` for the cases this server produces: handoffs aimed at the run, ones a failed
+/// or stopped run on the same provider thread never delivered, and ones a slash command deferred.
 pub fn pending_for_run(records: &Records, run: &Value, provider_threads: &[String]) -> Vec<Value> {
     let run_id = str_field(run, "id").unwrap_or_default();
     let provider_thread_id = str_field(run, "providerThreadId");
@@ -220,10 +291,16 @@ pub fn pending_for_run(records: &Records, run: &Value, provider_threads: &[Strin
                 && from
                     .iter()
                     .all(|id| provider_threads.iter().any(|known| known == id));
-            matches!(
-                str_field(source, "status"),
-                Some("failed" | "interrupted" | "cancelled")
-            ) && !retired
+            match str_field(source, "status") {
+                Some("failed" | "interrupted" | "cancelled") => !retired,
+                // A slash command turn defers the history to the next turn.
+                Some("completed") => {
+                    handoff.get("delivery").is_none_or(Value::is_null)
+                        && str_field(source, "id")
+                            .is_some_and(|id| records.slash_command_runs.contains(id))
+                }
+                _ => false,
+            }
         })
         .cloned()
         .collect()
@@ -664,4 +741,37 @@ pub fn delivery_budget(
         estimate,
         window,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn records(runs: Vec<Value>, handoffs: Vec<Value>, slash: &[&str]) -> Records {
+        Records {
+            runs,
+            attempts: Vec::new(),
+            provider_turns: Vec::new(),
+            handoffs,
+            provider_thread_ids: Vec::new(),
+            scheduled_fresh_runs: HashSet::new(),
+            slash_command_runs: slash.iter().map(|id| (*id).to_owned()).collect(),
+        }
+    }
+
+    /// A provider switch whose first prompt was a slash command left its handoff undelivered;
+    /// the next turn on that provider thread carries it.
+    #[test]
+    fn a_slash_command_turn_defers_its_handoff() {
+        let runs = vec![
+            json!({"id": "r2", "ordinal": 2, "status": "completed", "providerThreadId": "pt"}),
+            json!({"id": "r3", "ordinal": 3, "status": "starting", "providerThreadId": "pt"}),
+        ];
+        let handoff = json!({"id": "h", "status": "ready", "targetRunId": "r2",
+            "toProviderThreadId": "pt", "fromProviderThreadIds": ["old"]});
+        let deferred = records(runs.clone(), vec![handoff.clone()], &["r2"]);
+        assert_eq!(pending_for_run(&deferred, &runs[1], &[]), vec![handoff.clone()]);
+        let answered = records(runs.clone(), vec![handoff], &[]);
+        assert!(pending_for_run(&answered, &runs[1], &[]).is_empty());
+    }
 }
