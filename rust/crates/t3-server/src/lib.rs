@@ -23,6 +23,8 @@ pub mod server;
 pub mod server_config;
 pub mod settings_redaction;
 pub mod time;
+pub mod vcs;
+pub mod workspace;
 pub mod ws;
 
 use std::sync::Arc;
