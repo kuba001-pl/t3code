@@ -9,6 +9,7 @@
 
 pub mod acp;
 pub mod acp_adapter;
+pub mod child;
 pub mod claude;
 pub mod claude_adapter;
 pub mod codex;

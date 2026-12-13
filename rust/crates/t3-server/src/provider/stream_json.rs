@@ -10,9 +10,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
+
+use super::child::{GroupChild, next_line};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StreamError {
@@ -32,7 +34,7 @@ type Waiters = Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<Result<Value
 
 pub struct StreamJsonClient {
     stdin: Mutex<Option<ChildStdin>>,
-    child: Mutex<Child>,
+    child: Mutex<GroupChild>,
     waiters: Waiters,
 }
 
@@ -58,15 +60,15 @@ impl StreamJsonClient {
             .env_remove("CLAUDECODE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = command.spawn().map_err(StreamError::Spawn)?;
-        let stdin = child.stdin.take().ok_or(StreamError::Closed)?;
-        let stdout = child.stdout.take().ok_or(StreamError::Closed)?;
-        if let Some(stderr) = child.stderr.take() {
+            .stderr(Stdio::piped());
+        let mut child = GroupChild::spawn(&mut command).map_err(StreamError::Spawn)?;
+        let stdin = child.inner().stdin.take().ok_or(StreamError::Closed)?;
+        let stdout = child.inner().stdout.take().ok_or(StreamError::Closed)?;
+        if let Some(stderr) = child.inner().stderr.take() {
             tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                let mut reader = BufReader::new(stderr);
+                let mut buffer = Vec::new();
+                while let Some(line) = next_line(&mut reader, &mut buffer).await {
                     eprintln!("claude: {line}");
                 }
             });
@@ -75,8 +77,9 @@ impl StreamJsonClient {
         let (tx, rx) = mpsc::unbounded_channel();
         let reader_waiters = waiters.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(stdout);
+            let mut buffer = Vec::new();
+            while let Some(line) = next_line(&mut reader, &mut buffer).await {
                 let Ok(message) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
@@ -151,19 +154,18 @@ impl StreamJsonClient {
             .await
     }
 
-    /// Ends input and lets the CLI exit on its own, killing it after a grace period.
+    /// Ends input and lets the CLI exit on its own, killing it after a grace period; its
+    /// process group goes with it (`spawnClaudeProcessGroup`).
     pub async fn close(&self) {
         self.stdin.lock().await.take();
-        let mut child = self.child.lock().await;
-        if tokio::time::timeout(Duration::from_secs(5), child.wait())
+        self.child
+            .lock()
             .await
-            .is_err()
-        {
-            let _ = child.kill().await;
-        }
+            .stop(false, Duration::from_secs(5))
+            .await;
     }
 
     pub async fn kill(&self) {
-        let _ = self.child.lock().await.kill().await;
+        self.child.lock().await.kill().await;
     }
 }

@@ -9,9 +9,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
+
+use super::child::{GroupChild, next_line};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AcpError {
@@ -71,7 +73,7 @@ pub struct AcpClient {
     jsonrpc_member: bool,
     next_id: AtomicI64,
     pending: Pending,
-    child: Mutex<Child>,
+    child: Mutex<GroupChild>,
 }
 
 impl AcpClient {
@@ -102,19 +104,18 @@ impl AcpClient {
         }
         command.envs(spec.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         let label = spec.log_label;
-        let mut child = command
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(AcpError::Spawn)?;
-        let stdin = child.stdin.take().ok_or(AcpError::Closed)?;
-        let stdout = child.stdout.take().ok_or(AcpError::Closed)?;
-        if let Some(stderr) = child.stderr.take() {
+            .stderr(Stdio::piped());
+        let mut child = GroupChild::spawn(&mut command).map_err(AcpError::Spawn)?;
+        let stdin = child.inner().stdin.take().ok_or(AcpError::Closed)?;
+        let stdout = child.inner().stdout.take().ok_or(AcpError::Closed)?;
+        if let Some(stderr) = child.inner().stderr.take() {
             tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                let mut reader = BufReader::new(stderr);
+                let mut buffer = Vec::new();
+                while let Some(line) = next_line(&mut reader, &mut buffer).await {
                     eprintln!("{label}: {line}");
                 }
             });
@@ -123,8 +124,9 @@ impl AcpClient {
         let (tx, rx) = mpsc::unbounded_channel();
         let reader_pending = pending.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(stdout);
+            let mut buffer = Vec::new();
+            while let Some(line) = next_line(&mut reader, &mut buffer).await {
                 let Ok(message) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
@@ -255,17 +257,15 @@ impl AcpClient {
             .await
     }
 
+    /// Kills the agent and everything it started.
     pub async fn kill(&self) {
-        let _ = self.child.lock().await.kill().await;
+        self.child.lock().await.kill().await;
     }
 
-    /// Closes the agent's input and gives it `grace` to exit on its own before killing it, so
-    /// work it finishes on shutdown (Codex's plugin fetches) is not stranded.
+    /// Closes the agent's input and terminates its process group, killing what is left after
+    /// `grace` (Codex's `forceKillAfter`).
     pub async fn shutdown(&self, grace: std::time::Duration) {
         self.stdin.lock().await.take();
-        let mut child = self.child.lock().await;
-        if tokio::time::timeout(grace, child.wait()).await.is_err() {
-            let _ = child.kill().await;
-        }
+        self.child.lock().await.stop(true, grace).await;
     }
 }
