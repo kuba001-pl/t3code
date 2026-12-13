@@ -19,45 +19,67 @@ const IGNORED_FILES_LIMIT: usize = 200;
 const IGNORE_CHECK_CHUNK_SIZE: usize = 1000;
 const SYMLINK_TARGET_STAT_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// ASCII punctuation in ICU root collation order (it differs from code point order).
+const ICU_PUNCTUATION: &str = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$";
+
+/// A primary collation key: punctuation by ICU rank, then digits, then letters case-folded.
+fn collation_key(text: &str, numeric: bool) -> Vec<(u8, String)> {
+    let mut parts = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() {
+            if !numeric {
+                parts.push((2, c.to_string()));
+                continue;
+            }
+            let mut digits = c.to_string();
+            while let Some(d) = chars.peek().copied().filter(char::is_ascii_digit) {
+                digits.push(d);
+                chars.next();
+            }
+            let trimmed = digits.trim_start_matches('0');
+            parts.push((2, format!("{trimmed:0>40}")));
+        } else if c.is_alphanumeric() {
+            parts.push((3, c.to_lowercase().collect()));
+        } else if let Some(rank) = ICU_PUNCTUATION.find(c) {
+            parts.push((0, format!("{rank:03}")));
+        } else {
+            parts.push((1, c.to_string()));
+        }
+    }
+    parts
+}
+
 /// `String.prototype.localeCompare(other, undefined, { numeric: true })` for file names: ICU root
 /// collation, approximated as case-insensitive with digit runs compared by value, then lowercase
 /// before uppercase.
 pub fn locale_compare_numeric(left: &str, right: &str) -> Ordering {
-    fn key(text: &str) -> Vec<(u8, String)> {
-        let mut parts = Vec::new();
-        let mut chars = text.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c.is_ascii_digit() {
-                let mut digits = c.to_string();
-                while let Some(d) = chars.peek().copied().filter(char::is_ascii_digit) {
-                    digits.push(d);
-                    chars.next();
-                }
-                let trimmed = digits.trim_start_matches('0');
-                parts.push((1, format!("{trimmed:0>40}")));
-            } else if c.is_alphanumeric() {
-                parts.push((2, c.to_lowercase().collect()));
-            } else {
-                parts.push((0, c.to_string()));
-            }
-        }
-        parts
-    }
-    key(left).cmp(&key(right)).then_with(|| {
-        // Tertiary: lowercase sorts before uppercase.
-        let flip = |s: &str| {
-            s.chars()
-                .map(|c| {
-                    if c.is_uppercase() {
-                        c.to_lowercase().next().unwrap_or(c)
-                    } else {
-                        c.to_uppercase().next().unwrap_or(c)
-                    }
-                })
-                .collect::<String>()
-        };
-        flip(left).cmp(&flip(right))
-    })
+    locale_compare_by(left, right, true)
+}
+
+/// `String.prototype.localeCompare(other)`: the same approximation, digits compared one by one.
+pub fn locale_compare(left: &str, right: &str) -> Ordering {
+    locale_compare_by(left, right, false)
+}
+
+fn locale_compare_by(left: &str, right: &str, numeric: bool) -> Ordering {
+    collation_key(left, numeric)
+        .cmp(&collation_key(right, numeric))
+        .then_with(|| {
+            // Tertiary: lowercase sorts before uppercase.
+            let flip = |s: &str| {
+                s.chars()
+                    .map(|c| {
+                        if c.is_uppercase() {
+                            c.to_lowercase().next().unwrap_or(c)
+                        } else {
+                            c.to_uppercase().next().unwrap_or(c)
+                        }
+                    })
+                    .collect::<String>()
+            };
+            flip(left).cmp(&flip(right))
+        })
 }
 
 /// A browse failure (`WorkspaceEntriesBrowseError`).
@@ -730,5 +752,43 @@ mod tests {
         let mut names = vec!["b", "a10", "A2", ".git", "a2", "Zed", "assets"];
         names.sort_by(|a, b| locale_compare_numeric(a, b));
         assert_eq!(names, vec![".git", "a2", "A2", "a10", "assets", "b", "Zed"]);
+    }
+
+    #[test]
+    fn plain_locale_order_matches_node() {
+        // Expected order from Node's `localeCompare` (ICU root).
+        let expected = vec![
+            "_x",
+            "1a",
+            "a b",
+            "a_b",
+            "a-b",
+            "a.b",
+            "a/",
+            "a~",
+            "a0",
+            "a1",
+            "A1",
+            "a9b",
+            "ab",
+            "aB",
+            "big-1.txt",
+            "big-10.txt",
+            "big-100.txt",
+            "big-2.txt",
+            "src",
+            "Src",
+            "src_x",
+            "src-x",
+            "src.ts",
+            "src/a/b",
+            "src/app",
+            "z",
+            "Z",
+        ];
+        let mut names = expected.clone();
+        names.reverse();
+        names.sort_by(|a, b| locale_compare(a, b));
+        assert_eq!(names, expected);
     }
 }

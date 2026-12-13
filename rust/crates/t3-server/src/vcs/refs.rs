@@ -119,7 +119,7 @@ async fn read_snapshot(git_common_dir: &str) -> Result<Snapshot, GitCommandError
     }
     let order = |a: &(Value, i64), b: &(Value, i64)| {
         b.1.cmp(&a.1).then_with(|| {
-            crate::workspace::entries::locale_compare_numeric(
+            crate::workspace::entries::locale_compare(
                 a.0["name"].as_str().unwrap_or(""),
                 b.0["name"].as_str().unwrap_or(""),
             )

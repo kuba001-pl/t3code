@@ -13,7 +13,7 @@ use super::driver::{
     self, GitCommandError, Opts, REVIEW_METADATA_MAX_OUTPUT_BYTES,
     WORKSPACE_GIT_HARDENED_CONFIG_ARGS, js_len, trim_ascii,
 };
-use crate::workspace::entries::locale_compare_numeric;
+use crate::workspace::entries::locale_compare;
 use crate::workspace::paths;
 
 const REVIEW_UNTRACKED_MAX_FILES: usize = 5_000;
@@ -700,7 +700,7 @@ pub async fn local_status(
             stats.push((path, 0, 0));
         }
     }
-    stats.sort_by(|a, b| locale_compare_numeric(&a.0, &b.0));
+    stats.sort_by(|a, b| locale_compare(&a.0, &b.0));
     let mut working_tree = json!({
         "files": stats.iter().map(|(p, a, d)| json!({"path": p, "insertions": a, "deletions": d})).collect::<Vec<_>>(),
         "insertions": insertions,

@@ -651,7 +651,7 @@ pub async fn list(cwd: &str) -> Result<Value, SearchError> {
         }
     }
     let mut sorted: Vec<(String, bool)> = by_path.into_iter().collect();
-    sorted.sort_by(|a, b| super::entries::locale_compare_numeric(&a.0, &b.0));
+    sorted.sort_by(|a, b| super::entries::locale_compare(&a.0, &b.0));
     let truncated = total.saturating_sub(root) > WORKSPACE_INDEX_MAX_ENTRIES
         || sorted.len() > WORKSPACE_INDEX_MAX_ENTRIES;
     sorted.truncate(WORKSPACE_INDEX_MAX_ENTRIES);
