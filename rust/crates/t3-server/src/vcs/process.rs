@@ -60,6 +60,9 @@ pub struct Run<'a> {
     /// `GitVcsDriver.execute` runs git in the host's language (only its "stable diagnostics"
     /// calls ask for English) and without optional locks; `VcsProcess` forces `LANGUAGE=C`.
     pub host_language: bool,
+    /// With a truncation marker: stop reading and end the process once stdout hits the cap,
+    /// reporting exit 0 (`stopAtOutputLimit`).
+    pub stop_at_limit: bool,
 }
 
 impl<'a> Run<'a> {
@@ -101,6 +104,8 @@ pub struct Output {
     pub stderr: String,
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
+    /// Bytes read up to and including the chunk that overflowed stdout's cap.
+    pub stdout_overflow_length: Option<usize>,
 }
 
 /// A `VcsError` as the TS server encodes it: the tagged fields, and the message its getter
@@ -233,30 +238,61 @@ fn server_git_config_env(extra: &[(String, String)]) -> Vec<(String, String)> {
     env
 }
 
+struct Collected {
+    text: String,
+    truncated: bool,
+    overflow_length: Option<usize>,
+}
+
+/// Drops an incomplete UTF-8 sequence a byte cap cut off.
+fn trim_partial_utf8(bytes: &mut Vec<u8>) {
+    if let Err(error) = std::str::from_utf8(bytes)
+        && error.error_len().is_none()
+    {
+        bytes.truncate(error.valid_up_to());
+    }
+}
+
 async fn collect(
     mut reader: impl tokio::io::AsyncRead + Unpin,
     max: usize,
     marker: &str,
-) -> std::io::Result<(String, bool)> {
+    stop_at_limit: bool,
+) -> std::io::Result<Collected> {
     let mut kept = Vec::new();
     let mut truncated = false;
+    let mut overflow_length = None;
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
         let read = reader.read(&mut buffer).await?;
         if read == 0 {
             break;
         }
+        if truncated {
+            continue;
+        }
         let room = max.saturating_sub(kept.len());
         if read > room {
             truncated = true;
+            overflow_length = Some(kept.len() + read);
         }
         kept.extend_from_slice(&buffer[..read.min(room)]);
+        if truncated && stop_at_limit {
+            break;
+        }
+    }
+    if truncated {
+        trim_partial_utf8(&mut kept);
     }
     let mut text = String::from_utf8_lossy(&kept).into_owned();
     if truncated {
         text.push_str(marker);
     }
-    Ok((text, truncated))
+    Ok(Collected {
+        text,
+        truncated,
+        overflow_length,
+    })
 }
 
 /// Runs one process with `VcsProcess` semantics.
@@ -325,6 +361,8 @@ async fn run_unbounded(input: &Run<'_>) -> Result<Output, VcsError> {
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
     let stdin_text = input.stdin.clone();
+    let stop_at_limit = input.stop_at_limit && input.append_truncation_marker;
+    let pid = child.id();
     let work = async move {
         let write = async move {
             if let (Some(mut pipe), Some(text)) = (stdin, stdin_text) {
@@ -332,15 +370,22 @@ async fn run_unbounded(input: &Run<'_>) -> Result<Output, VcsError> {
                 let _ = pipe.shutdown().await;
             }
         };
-        let (out, err, ()) = tokio::join!(
-            collect(stdout, max, marker),
-            collect(stderr, max, marker),
-            write
-        );
+        let read_stdout = async {
+            let out = collect(stdout, max, marker, stop_at_limit).await;
+            // SIGTERM lets git remove its lock files; it reads no further than the cap.
+            if out.as_ref().is_ok_and(|o| o.truncated && stop_at_limit)
+                && let Some(pid) = pid.and_then(|p| rustix::process::Pid::from_raw(p as i32))
+            {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+            }
+            out
+        };
+        let (out, err, ()) = tokio::join!(read_stdout, collect(stderr, max, marker, false), write);
+        let stopped = out.as_ref().is_ok_and(|o| o.truncated && stop_at_limit);
         let status = child.wait().await;
-        (out, err, status)
+        (out, err, status, stopped)
     };
-    let Ok((out, err, status)) =
+    let Ok((out, err, status, stopped)) =
         tokio::time::timeout(Duration::from_millis(timeout_ms), work).await
     else {
         let mut fields = base(input);
@@ -370,10 +415,15 @@ async fn run_unbounded(input: &Run<'_>) -> Result<Output, VcsError> {
             ),
         )
     };
-    let (stdout, stdout_truncated) = out.map_err(|e| read_error("stdout", e))?;
-    let (stderr, stderr_truncated) = err.map_err(|e| read_error("stderr", e))?;
+    let out = out.map_err(|e| read_error("stdout", e))?;
+    let err = err.map_err(|e| read_error("stderr", e))?;
+    let (stdout, stdout_truncated, stdout_overflow_length) =
+        (out.text, out.truncated, out.overflow_length);
+    let (stderr, stderr_truncated) = (err.text, err.truncated);
     let status = status.map_err(|e| read_error("exitCode", e))?;
-    let Some(code) = status.code() else {
+    // Stopping fails with a signal; TS reports exit 0 for a process it stopped at the cap.
+    let code = if stopped { Some(0) } else { status.code() };
+    let Some(code) = code else {
         return Err(tagged(
             "VcsProcessMissingExitCodeError",
             base(input),
@@ -415,6 +465,7 @@ async fn run_unbounded(input: &Run<'_>) -> Result<Output, VcsError> {
         stderr,
         stdout_truncated,
         stderr_truncated,
+        stdout_overflow_length,
     })
 }
 
