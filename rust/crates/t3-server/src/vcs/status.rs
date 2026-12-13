@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::driver::{
-    self, GitCommandError, Opts, REVIEW_METADATA_MAX_OUTPUT_BYTES, WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
-    js_len, trim_ascii,
+    self, GitCommandError, Opts, REVIEW_METADATA_MAX_OUTPUT_BYTES,
+    WORKSPACE_GIT_HARDENED_CONFIG_ARGS, js_len, trim_ascii,
 };
 use crate::workspace::entries::locale_compare_numeric;
 use crate::workspace::paths;
@@ -38,7 +38,7 @@ pub fn non_repository_local() -> Value {
 /// `mergeGitStatusParts`.
 pub fn merge_status(local: &Value, remote: Option<&Value>) -> Value {
     let mut merged = local.clone();
-    let remote = remote.cloned().unwrap_or_else(|| {
+    let remote = remote.filter(|r| !r.is_null()).cloned().unwrap_or_else(|| {
         json!({"hasUpstream": false, "aheadCount": 0, "behindCount": 0, "aheadOfDefaultCount": 0, "pr": null})
     });
     if let (Some(target), Some(source)) = (merged.as_object_mut(), remote.as_object()) {
@@ -57,7 +57,11 @@ fn parse_porcelain_path(record: &str) -> Option<String> {
         '?' | '!' => 1,
         _ => return None,
     };
-    let path = record.split(' ').skip(fields_before).collect::<Vec<_>>().join(" ");
+    let path = record
+        .split(' ')
+        .skip(fields_before)
+        .collect::<Vec<_>>()
+        .join(" ");
     (!path.is_empty()).then_some(path)
 }
 
@@ -73,7 +77,8 @@ fn parse_numstat(stdout: &str) -> Vec<(String, u64, u64)> {
             index += 1;
             continue;
         };
-        let is_count = |s: &str| s == "-" || (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+        let is_count =
+            |s: &str| s == "-" || (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
         if !is_count(add) || !is_count(del) {
             index += 1;
             continue;
@@ -97,20 +102,35 @@ fn parse_numstat(stdout: &str) -> Vec<(String, u64, u64)> {
 }
 
 async fn empty_tree_hash(cwd: &str) -> Result<String, GitCommandError> {
-    Ok(driver::stdout("GitVcsDriver.review.emptyTree", cwd, &["hash-object", "-t", "tree", "/dev/null"], false)
-        .await?
-        .trim()
-        .to_owned())
+    Ok(driver::stdout(
+        "GitVcsDriver.review.emptyTree",
+        cwd,
+        &["hash-object", "-t", "tree", "/dev/null"],
+        false,
+    )
+    .await?
+    .trim()
+    .to_owned())
 }
 
-async fn numstat(operation: &str, cwd: &str, reference: &str, env: Vec<(String, String)>) -> Result<super::process::Output, GitCommandError> {
+async fn numstat(
+    operation: &str,
+    cwd: &str,
+    reference: &str,
+    env: Vec<(String, String)>,
+) -> Result<super::process::Output, GitCommandError> {
     let mut args: Vec<&str> = WORKSPACE_GIT_HARDENED_CONFIG_ARGS.to_vec();
     args.extend(["diff-index", "-M", "--numstat", "-z", reference, "--"]);
-    driver::exec(operation, cwd, &args, Opts {
-        max_output_bytes: Some(REVIEW_METADATA_MAX_OUTPUT_BYTES),
-        env,
-        ..Opts::lenient()
-    })
+    driver::exec(
+        operation,
+        cwd,
+        &args,
+        Opts {
+            max_output_bytes: Some(REVIEW_METADATA_MAX_OUTPUT_BYTES),
+            env,
+            ..Opts::lenient()
+        },
+    )
     .await
 }
 
@@ -121,17 +141,31 @@ pub struct ReviewIndex {
     _dir: Option<tempfile::TempPath>,
 }
 
-pub async fn prepare_untracked_index(cwd: &str, pathspecs: &[String], index_path: Option<&str>) -> Result<Option<ReviewIndex>, String> {
+pub async fn prepare_untracked_index(
+    cwd: &str,
+    pathspecs: &[String],
+    index_path: Option<&str>,
+) -> Result<Option<ReviewIndex>, String> {
     let mut args: Vec<&str> = WORKSPACE_GIT_HARDENED_CONFIG_ARGS.to_vec();
     args.extend(["ls-files", "--others", "--exclude-standard", "-z", "--"]);
     args.extend(pathspecs.iter().map(String::as_str));
-    let listed = driver::exec("GitVcsDriver.review.listUntracked", cwd, &args, Opts {
-        max_output_bytes: Some(REVIEW_METADATA_MAX_OUTPUT_BYTES),
-        ..Opts::default()
-    })
+    let listed = driver::exec(
+        "GitVcsDriver.review.listUntracked",
+        cwd,
+        &args,
+        Opts {
+            max_output_bytes: Some(REVIEW_METADATA_MAX_OUTPUT_BYTES),
+            ..Opts::default()
+        },
+    )
     .await
     .map_err(|e| format!("Could not list untracked files: {}", e.detail))?;
-    let untracked: Vec<String> = listed.stdout.split('\0').filter(|p| !p.is_empty()).map(str::to_owned).collect();
+    let untracked: Vec<String> = listed
+        .stdout
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect();
     if untracked.is_empty() {
         return Ok(None);
     }
@@ -141,8 +175,24 @@ pub async fn prepare_untracked_index(cwd: &str, pathspecs: &[String], index_path
     let staged = driver::exec(
         "GitVcsDriver.readUnifiedWorkingTreeReviewDiff.stagedDeletions",
         cwd,
-        &[WORKSPACE_GIT_HARDENED_CONFIG_ARGS.as_slice(), &["diff", "--cached", "--no-renames", "--name-only", "--diff-filter=D", "-z", "HEAD", "--"]].concat(),
-        Opts { max_output_bytes: Some(REVIEW_METADATA_MAX_OUTPUT_BYTES), ..Opts::lenient() },
+        &[
+            WORKSPACE_GIT_HARDENED_CONFIG_ARGS.as_slice(),
+            &[
+                "diff",
+                "--cached",
+                "--no-renames",
+                "--name-only",
+                "--diff-filter=D",
+                "-z",
+                "HEAD",
+                "--",
+            ],
+        ]
+        .concat(),
+        Opts {
+            max_output_bytes: Some(REVIEW_METADATA_MAX_OUTPUT_BYTES),
+            ..Opts::lenient()
+        },
     )
     .await
     .map(|r| r.stdout)
@@ -152,7 +202,13 @@ pub async fn prepare_untracked_index(cwd: &str, pathspecs: &[String], index_path
     for path in untracked.iter().filter(|p| !staged.contains(p.as_str())) {
         if path.ends_with('/') {
             let nested = paths::resolve(&[cwd, path]);
-            let head = driver::exec("GitVcsDriver.readUnifiedWorkingTreeReviewDiff.nestedRepositoryHead", &nested, &["rev-parse", "--verify", "--quiet", "HEAD"], Opts::lenient()).await;
+            let head = driver::exec(
+                "GitVcsDriver.readUnifiedWorkingTreeReviewDiff.nestedRepositoryHead",
+                &nested,
+                &["rev-parse", "--verify", "--quiet", "HEAD"],
+                Opts::lenient(),
+            )
+            .await;
             if head.is_ok_and(|r| r.exit_code == 1) {
                 continue;
             }
@@ -189,22 +245,34 @@ pub async fn prepare_untracked_index(cwd: &str, pathspecs: &[String], index_path
     let index_path = match index_path {
         Some(path) => path.to_owned(),
         None => {
-            let value = driver::stdout("GitVcsDriver.readUnifiedWorkingTreeReviewDiff.indexPath", cwd, &["rev-parse", "--git-path", "index"], false)
-                .await
-                .map_err(|e| e.detail)?;
+            let value = driver::stdout(
+                "GitVcsDriver.readUnifiedWorkingTreeReviewDiff.indexPath",
+                cwd,
+                &["rev-parse", "--git-path", "index"],
+                false,
+            )
+            .await
+            .map_err(|e| e.detail)?;
             paths::resolve(&[cwd, value.trim_end_matches('\n')])
         }
     };
     let temp_config: Vec<&str> = [
         WORKSPACE_GIT_HARDENED_CONFIG_ARGS.as_slice(),
-        &["-c", "core.splitIndex=false", "-c", "splitIndex.sharedIndexExpire=never"],
+        &[
+            "-c",
+            "core.splitIndex=false",
+            "-c",
+            "splitIndex.sharedIndexExpire=never",
+        ],
     ]
     .concat();
     if let Ok(meta) = std::fs::metadata(&index_path) {
         std::fs::copy(&index_path, &temp_path).map_err(|e| e.to_string())?;
         // Whole seconds, so no entry written in the same second turns racily clean.
         if let Ok(modified) = meta.modified() {
-            let secs = modified.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let secs = modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
             let time = std::time::UNIX_EPOCH + Duration::from_secs(secs);
             if let Ok(file) = std::fs::File::options().write(true).open(&temp_path) {
                 let _ = file.set_modified(time);
@@ -213,32 +281,65 @@ pub async fn prepare_untracked_index(cwd: &str, pathspecs: &[String], index_path
     } else {
         let mut args = temp_config[..4].to_vec();
         args.extend(["read-tree", "--empty"]);
-        driver::exec("GitVcsDriver.review.emptyIndex", cwd, &args, Opts { env: env.clone(), ..Opts::default() })
-            .await
-            .map_err(|e| e.detail)?;
+        driver::exec(
+            "GitVcsDriver.review.emptyIndex",
+            cwd,
+            &args,
+            Opts {
+                env: env.clone(),
+                ..Opts::default()
+            },
+        )
+        .await
+        .map_err(|e| e.detail)?;
     }
     let mut split = temp_config.clone();
     split.extend(["update-index", "--no-split-index"]);
-    driver::exec("GitVcsDriver.readUnifiedWorkingTreeReviewDiff.expandSplitIndex", cwd, &split, Opts { env: env.clone(), ..Opts::default() })
-        .await
-        .map_err(|e| e.detail)?;
-    let mut add = temp_config.clone();
-    add.extend([
-        "-c", "core.preloadIndex=false", "--literal-pathspecs", "add", "--sparse", "--intent-to-add",
-        "--pathspec-from-file=-", "--pathspec-file-nul",
-    ]);
-    driver::exec("GitVcsDriver.readUnifiedWorkingTreeReviewDiff.addUntracked", cwd, &add, Opts {
-        env: env.clone(),
-        stdin: Some(format!("{}\0", to_add.join("\0"))),
-        ..Opts::default()
-    })
+    driver::exec(
+        "GitVcsDriver.readUnifiedWorkingTreeReviewDiff.expandSplitIndex",
+        cwd,
+        &split,
+        Opts {
+            env: env.clone(),
+            ..Opts::default()
+        },
+    )
     .await
     .map_err(|e| e.detail)?;
-    Ok(Some(ReviewIndex { env, _dir: Some(temp) }))
+    let mut add = temp_config.clone();
+    add.extend([
+        "-c",
+        "core.preloadIndex=false",
+        "--literal-pathspecs",
+        "add",
+        "--sparse",
+        "--intent-to-add",
+        "--pathspec-from-file=-",
+        "--pathspec-file-nul",
+    ]);
+    driver::exec(
+        "GitVcsDriver.readUnifiedWorkingTreeReviewDiff.addUntracked",
+        cwd,
+        &add,
+        Opts {
+            env: env.clone(),
+            stdin: Some(format!("{}\0", to_add.join("\0"))),
+            ..Opts::default()
+        },
+    )
+    .await
+    .map_err(|e| e.detail)?;
+    Ok(Some(ReviewIndex {
+        env,
+        _dir: Some(temp),
+    }))
 }
 
 /// `resolveReviewMergeBase` without an explicit base: `(baseRef, mergeBase)`.
-async fn resolve_review_merge_base(cwd: &str, branch: Option<&str>) -> Result<(Option<String>, String), GitCommandError> {
+async fn resolve_review_merge_base(
+    cwd: &str,
+    branch: Option<&str>,
+) -> Result<(Option<String>, String), GitCommandError> {
     let base = match branch {
         Some(branch) => driver::resolve_base_branch_for_no_upstream(cwd, branch, true).await,
         None => None,
@@ -246,25 +347,55 @@ async fn resolve_review_merge_base(cwd: &str, branch: Option<&str>) -> Result<(O
     let Some(base) = base else {
         return Ok((None, "HEAD".into()));
     };
-    let args = ["merge-base", "--end-of-options", base.comparison_ref.as_str(), "HEAD"];
-    let result = driver::exec("GitVcsDriver.resolveReviewMergeBase", cwd, &args, Opts::lenient()).await?;
+    let args = [
+        "merge-base",
+        "--end-of-options",
+        base.comparison_ref.as_str(),
+        "HEAD",
+    ];
+    let result = driver::exec(
+        "GitVcsDriver.resolveReviewMergeBase",
+        cwd,
+        &args,
+        Opts::lenient(),
+    )
+    .await?;
     let merge_base = result.stdout.trim().to_owned();
     if result.exit_code != 0 || merge_base.is_empty() {
-        let head = driver::exec("GitVcsDriver.resolveReviewMergeBase.head", cwd, &["rev-parse", "--verify", "--quiet", "HEAD"], Opts::lenient()).await?;
+        let head = driver::exec(
+            "GitVcsDriver.resolveReviewMergeBase.head",
+            cwd,
+            &["rev-parse", "--verify", "--quiet", "HEAD"],
+            Opts::lenient(),
+        )
+        .await?;
         if head.exit_code != 0 {
             return Ok((None, "HEAD".into()));
         }
         return Err(GitCommandError {
             argument_count: Some(args.len()),
             exit_code: Some(result.exit_code),
-            ..GitCommandError::new("GitVcsDriver.resolveReviewMergeBase", "git", cwd, format!("Could not find a common commit between '{}' and HEAD.", base.base_ref))
+            ..GitCommandError::new(
+                "GitVcsDriver.resolveReviewMergeBase",
+                "git",
+                cwd,
+                format!(
+                    "Could not find a common commit between '{}' and HEAD.",
+                    base.base_ref
+                ),
+            )
         });
     }
     Ok((Some(base.base_ref), merge_base))
 }
 
 /// `readBranchChangeTotals`.
-async fn branch_change_totals(cwd: &str, branch: Option<&str>, untracked_roots: &[String], index_path: Option<&str>) -> Result<Value, GitCommandError> {
+async fn branch_change_totals(
+    cwd: &str,
+    branch: Option<&str>,
+    untracked_roots: &[String],
+    index_path: Option<&str>,
+) -> Result<Value, GitCommandError> {
     let resolved = resolve_review_merge_base(cwd, branch).await?;
     let (base_ref, merge_base) = match branch {
         Some(name) if !driver::branch_exists(cwd, name).await => (None, "HEAD".to_owned()),
@@ -272,7 +403,10 @@ async fn branch_change_totals(cwd: &str, branch: Option<&str>, untracked_roots: 
     };
     let total_len: usize = untracked_roots.iter().map(|r| r.len() + 16).sum();
     let pathspecs: Vec<String> = if untracked_roots.len() <= 128 && total_len < 8_000 {
-        untracked_roots.iter().map(|r| format!(":(top,literal){r}")).collect()
+        untracked_roots
+            .iter()
+            .map(|r| format!(":(top,literal){r}"))
+            .collect()
     } else {
         Vec::new()
     };
@@ -281,18 +415,39 @@ async fn branch_change_totals(cwd: &str, branch: Option<&str>, untracked_roots: 
     } else {
         prepare_untracked_index(cwd, &pathspecs, index_path)
             .await
-            .map_err(|detail| GitCommandError::new("GitVcsDriver.readBranchChangeTotals", "git ls-files", cwd, detail))?
+            .map_err(|detail| {
+                GitCommandError::new(
+                    "GitVcsDriver.readBranchChangeTotals",
+                    "git ls-files",
+                    cwd,
+                    detail,
+                )
+            })?
     };
     let env = index.as_ref().map(|i| i.env.clone()).unwrap_or_default();
-    let mut result = numstat("GitVcsDriver.readBranchChangeTotals", cwd, &merge_base, env.clone()).await?;
-    if result.exit_code != 0 && merge_base == "HEAD" && driver::is_unborn_head_stderr(&result.stderr) {
+    let mut result = numstat(
+        "GitVcsDriver.readBranchChangeTotals",
+        cwd,
+        &merge_base,
+        env.clone(),
+    )
+    .await?;
+    if result.exit_code != 0
+        && merge_base == "HEAD"
+        && driver::is_unborn_head_stderr(&result.stderr)
+    {
         let empty = empty_tree_hash(cwd).await?;
         result = numstat("GitVcsDriver.readBranchChangeTotals", cwd, &empty, env).await?;
     }
     if result.exit_code != 0 {
         return Err(GitCommandError {
             exit_code: Some(result.exit_code),
-            ..GitCommandError::new("GitVcsDriver.readBranchChangeTotals", "git diff --numstat", cwd, "Could not read Changes totals.")
+            ..GitCommandError::new(
+                "GitVcsDriver.readBranchChangeTotals",
+                "git diff --numstat",
+                cwd,
+                "Could not read Changes totals.",
+            )
         });
     }
     let (mut insertions, mut deletions) = (0u64, 0u64);
@@ -307,10 +462,19 @@ async fn branch_change_totals(cwd: &str, branch: Option<&str>, untracked_roots: 
 /// `resolveHostingProvider` for the status chip: the primary remote's known host.
 async fn hosting_provider(cwd: &str) -> Option<Value> {
     let remote = driver::find_primary_remote_name(cwd).await?;
-    let url = driver::stdout("GitVcsDriver.readRemoteUrl", cwd, &["remote", "get-url", "--", &remote], true).await.ok()?;
+    let url = driver::stdout(
+        "GitVcsDriver.readRemoteUrl",
+        cwd,
+        &["remote", "get-url", "--", &remote],
+        true,
+    )
+    .await
+    .ok()?;
     let url = url.trim().to_lowercase();
     let host_of = |host: &str| {
-        url.contains(&format!("@{host}:")) || url.contains(&format!("://{host}/")) || url.contains(&format!("@{host}/"))
+        url.contains(&format!("@{host}:"))
+            || url.contains(&format!("://{host}/"))
+            || url.contains(&format!("@{host}/"))
     };
     if host_of("github.com") {
         return Some(json!({"kind": "github", "name": "GitHub", "baseUrl": "https://github.com"}));
@@ -322,7 +486,10 @@ async fn hosting_provider(cwd: &str) -> Option<Value> {
 }
 
 /// `GitManager.readLocalStatus` over `readStatusDetailsLocal` (no divergence).
-pub async fn local_status(cwd: &str, include_branch_changes: bool) -> Result<Value, GitCommandError> {
+pub async fn local_status(
+    cwd: &str,
+    include_branch_changes: bool,
+) -> Result<Value, GitCommandError> {
     if !std::path::Path::new(cwd).is_dir() {
         return Ok(non_repository_local());
     }
@@ -334,18 +501,36 @@ pub async fn local_status(cwd: &str, include_branch_changes: bool) -> Result<Val
         status_args.push("--untracked-files=normal");
     }
     status_args.push("--no-ahead-behind");
-    let path_args = ["rev-parse", "--path-format=absolute", "--git-path", "index", "--git-common-dir", "--show-toplevel"];
-    let probe = driver::exec("GitVcsDriver.statusDetails.indexPath", cwd, &path_args, Opts {
-        env: vec![("LANGUAGE".into(), "C".into())],
-        ..Opts::lenient()
-    })
+    let path_args = [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "index",
+        "--git-common-dir",
+        "--show-toplevel",
+    ];
+    let probe = driver::exec(
+        "GitVcsDriver.statusDetails.indexPath",
+        cwd,
+        &path_args,
+        Opts {
+            env: vec![("LANGUAGE".into(), "C".into())],
+            ..Opts::lenient()
+        },
+    )
     .await?;
     if probe.exit_code != 0 && driver::is_non_repository_stderr(&probe.stderr) {
         return Ok(non_repository_local());
     }
     let fields: Vec<&str> = probe.stdout.trim_end_matches('\n').split('\n').collect();
-    let (index, root) = if probe.exit_code == 0 && fields.len() == 3 && fields.iter().all(|f| paths::is_absolute(f)) {
-        (Some(fields[0].to_owned()), Some(paths::normalize(fields[2])))
+    let (index, root) = if probe.exit_code == 0
+        && fields.len() == 3
+        && fields.iter().all(|f| paths::is_absolute(f))
+    {
+        (
+            Some(fields[0].to_owned()),
+            Some(paths::normalize(fields[2])),
+        )
     } else {
         (None, None)
     };
@@ -365,16 +550,36 @@ pub async fn local_status(cwd: &str, include_branch_changes: bool) -> Result<Val
     };
     // GIT_OPTIONAL_LOCKS=0: a status read must not rewrite the index, which the HEAD watch
     // treats as a commit.
-    let status_future = driver::exec("GitVcsDriver.statusDetails.status", cwd, &status_args, Opts {
-        max_output_bytes: Some(REVIEW_METADATA_MAX_OUTPUT_BYTES),
-        env: vec![("LANGUAGE".into(), "C".into()), ("GIT_OPTIONAL_LOCKS".into(), "0".into())],
-        ..Opts::lenient()
-    });
+    let status_future = driver::exec(
+        "GitVcsDriver.statusDetails.status",
+        cwd,
+        &status_args,
+        Opts {
+            max_output_bytes: Some(REVIEW_METADATA_MAX_OUTPUT_BYTES),
+            env: vec![
+                ("LANGUAGE".into(), "C".into()),
+                ("GIT_OPTIONAL_LOCKS".into(), "0".into()),
+            ],
+            ..Opts::lenient()
+        },
+    );
     let numstat_future = async {
-        let mut result = numstat("GitVcsDriver.statusDetails.numstat", cwd, "HEAD", Vec::new()).await?;
+        let mut result = numstat(
+            "GitVcsDriver.statusDetails.numstat",
+            cwd,
+            "HEAD",
+            Vec::new(),
+        )
+        .await?;
         if result.exit_code != 0 && driver::is_unborn_head_stderr(&result.stderr) {
             let empty = empty_tree_hash(cwd).await?;
-            result = numstat("GitVcsDriver.statusDetails.numstat", cwd, &empty, Vec::new()).await?;
+            result = numstat(
+                "GitVcsDriver.statusDetails.numstat",
+                cwd,
+                &empty,
+                Vec::new(),
+            )
+            .await?;
         }
         if result.exit_code != 0 {
             return Err(GitCommandError {
@@ -382,17 +587,27 @@ pub async fn local_status(cwd: &str, include_branch_changes: bool) -> Result<Val
                 exit_code: Some(result.exit_code),
                 stdout_length: Some(js_len(&result.stdout)),
                 stderr_length: Some(js_len(&result.stderr)),
-                ..GitCommandError::new("GitVcsDriver.statusDetails.numstat", "git", cwd, "git diff-index HEAD --numstat failed.")
+                ..GitCommandError::new(
+                    "GitVcsDriver.statusDetails.numstat",
+                    "git",
+                    cwd,
+                    "git diff-index HEAD --numstat failed.",
+                )
             });
         }
         Ok(parse_numstat(&result.stdout))
     };
     let remote_future = async {
         let has_remote = driver::has_any_remote(cwd).await;
-        let default = if has_remote { driver::resolve_primary_default_branch_name(cwd).await } else { None };
+        let default = if has_remote {
+            driver::resolve_primary_default_branch_name(cwd).await
+        } else {
+            None
+        };
         (has_remote, default)
     };
-    let (status, numstat_entries, (has_primary_remote, default_branch)) = tokio::join!(status_future, numstat_future, remote_future);
+    let (status, numstat_entries, (has_primary_remote, default_branch)) =
+        tokio::join!(status_future, numstat_future, remote_future);
     let status = status?;
     if status.exit_code != 0 {
         if driver::is_non_repository_stderr(&status.stderr) {
@@ -403,7 +618,12 @@ pub async fn local_status(cwd: &str, include_branch_changes: bool) -> Result<Val
             exit_code: Some(status.exit_code),
             stdout_length: Some(js_len(&status.stdout)),
             stderr_length: Some(js_len(&status.stderr)),
-            ..GitCommandError::new("GitVcsDriver.statusDetails.status", "git", cwd, "Git status failed.")
+            ..GitCommandError::new(
+                "GitVcsDriver.statusDetails.status",
+                "git",
+                cwd,
+                "Git status failed.",
+            )
         });
     }
     let numstat_entries = numstat_entries?;
@@ -441,12 +661,18 @@ pub async fn local_status(cwd: &str, include_branch_changes: bool) -> Result<Val
         i += 1;
     }
     let is_default = ref_name.as_deref().is_some_and(|name| {
-        Some(name) == default_branch.as_deref() || (default_branch.is_none() && (name == "main" || name == "master"))
+        Some(name) == default_branch.as_deref()
+            || (default_branch.is_none() && (name == "main" || name == "master"))
     });
     let branch_changes = if include_branch_changes {
-        branch_change_totals(root.as_deref().unwrap_or(cwd), ref_name.as_deref(), &untracked_roots, index.as_deref())
-            .await
-            .ok()
+        branch_change_totals(
+            root.as_deref().unwrap_or(cwd),
+            ref_name.as_deref(),
+            &untracked_roots,
+            index.as_deref(),
+        )
+        .await
+        .ok()
     } else {
         None
     };
@@ -517,12 +743,29 @@ fn fetches() -> &'static Mutex<HashMap<String, FetchState>> {
 pub async fn refresh_upstream_if_stale(cwd: &str, head_ref: Option<&str>) -> Option<String> {
     let head_ref = match head_ref {
         Some(h) => h.to_owned(),
-        None => trim_ascii(&driver::stdout("GitVcsDriver.refreshStatusUpstreamIfStale.headRef", cwd, &["symbolic-ref", "--quiet", "HEAD"], true).await.ok()?).to_owned(),
+        None => trim_ascii(
+            &driver::stdout(
+                "GitVcsDriver.refreshStatusUpstreamIfStale.headRef",
+                cwd,
+                &["symbolic-ref", "--quiet", "HEAD"],
+                true,
+            )
+            .await
+            .ok()?,
+        )
+        .to_owned(),
     };
     if head_ref.is_empty() {
         return None;
     }
-    let result = driver::exec("GitVcsDriver.refreshStatusUpstreamIfStale.upstreamRemote", cwd, &["for-each-ref", "--format=%(upstream:remotename)", &head_ref], Opts::lenient()).await.ok()?;
+    let result = driver::exec(
+        "GitVcsDriver.refreshStatusUpstreamIfStale.upstreamRemote",
+        cwd,
+        &["for-each-ref", "--format=%(upstream:remotename)", &head_ref],
+        Opts::lenient(),
+    )
+    .await
+    .ok()?;
     if result.exit_code != 0 {
         return None;
     }
@@ -533,8 +776,14 @@ pub async fn refresh_upstream_if_stale(cwd: &str, head_ref: Option<&str>) -> Opt
     let common = driver::repository_paths(cwd).await?.git_common_dir;
     let key = format!("{common}\0{remote}");
     let waiter = {
-        let mut map = fetches().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = map.entry(key.clone()).or_insert(FetchState { fresh_until: Instant::now(), failures: 0, running: None });
+        let mut map = fetches()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = map.entry(key.clone()).or_insert(FetchState {
+            fresh_until: Instant::now(),
+            failures: 0,
+            running: None,
+        });
         if let Some(running) = &state.running {
             Some(running.clone())
         } else if Instant::now() < state.fresh_until {
@@ -542,26 +791,46 @@ pub async fn refresh_upstream_if_stale(cwd: &str, head_ref: Option<&str>) -> Opt
         } else {
             let (tx, rx) = tokio::sync::watch::channel(false);
             state.running = Some(rx.clone());
-            let fetch_cwd = if paths::basename(&common) == ".git" { paths::dirname(&common) } else { common.clone() };
+            let fetch_cwd = if paths::basename(&common) == ".git" {
+                paths::dirname(&common)
+            } else {
+                common.clone()
+            };
             let remote_name = remote.clone();
             let key = key.clone();
             tokio::spawn(async move {
                 let ok = driver::exec(
                     "GitVcsDriver.refreshStatusUpstream",
                     &fetch_cwd,
-                    &["--git-dir", &common, "fetch", "--quiet", "--no-write-fetch-head", "--", &remote_name],
+                    &[
+                        "--git-dir",
+                        &common,
+                        "fetch",
+                        "--quiet",
+                        "--no-write-fetch-head",
+                        "--",
+                        &remote_name,
+                    ],
                     Opts {
                         timeout_ms: Some(STATUS_UPSTREAM_FETCH_TIMEOUT_MS),
-                        env: [("GCM_INTERACTIVE", "never"), ("GIT_ASKPASS", ""), ("GIT_TERMINAL_PROMPT", "0"), ("SSH_ASKPASS", ""), ("SSH_ASKPASS_REQUIRE", "never")]
-                            .iter()
-                            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                            .collect(),
+                        env: [
+                            ("GCM_INTERACTIVE", "never"),
+                            ("GIT_ASKPASS", ""),
+                            ("GIT_TERMINAL_PROMPT", "0"),
+                            ("SSH_ASKPASS", ""),
+                            ("SSH_ASKPASS_REQUIRE", "never"),
+                        ]
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                        .collect(),
                         ..Opts::default()
                     },
                 )
                 .await
                 .is_ok();
-                let mut map = fetches().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut map = fetches()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(state) = map.get_mut(&key) {
                     state.running = None;
                     if ok {
@@ -569,7 +838,9 @@ pub async fn refresh_upstream_if_stale(cwd: &str, head_ref: Option<&str>) -> Opt
                         state.fresh_until = Instant::now() + STATUS_UPSTREAM_REFRESH_INTERVAL;
                     } else {
                         state.failures += 1;
-                        let backoff = Duration::from_secs(30).saturating_mul(2u32.saturating_pow(state.failures - 1)).min(Duration::from_secs(15 * 60));
+                        let backoff = Duration::from_secs(30)
+                            .saturating_mul(2u32.saturating_pow(state.failures - 1))
+                            .min(Duration::from_secs(15 * 60));
                         state.fresh_until = Instant::now() + backoff;
                     }
                 }
@@ -579,18 +850,34 @@ pub async fn refresh_upstream_if_stale(cwd: &str, head_ref: Option<&str>) -> Opt
         }
     };
     if let Some(mut waiter) = waiter {
-        let _ = tokio::time::timeout(STATUS_UPSTREAM_REFRESH_TIMEOUT, waiter.wait_for(|done| *done)).await;
+        let _ = tokio::time::timeout(
+            STATUS_UPSTREAM_REFRESH_TIMEOUT,
+            waiter.wait_for(|done| *done),
+        )
+        .await;
     }
     Some(remote)
 }
 
 /// `GitManager.readRemoteStatus` over `readStatusDetailsRemote`. The pull request lookup needs the
 /// forge layer, so `pr` is always null here.
-pub async fn remote_status(cwd: &str, refresh_upstream: bool) -> Result<Option<Value>, GitCommandError> {
+pub async fn remote_status(
+    cwd: &str,
+    refresh_upstream: bool,
+) -> Result<Option<Value>, GitCommandError> {
     if !std::path::Path::new(cwd).is_dir() {
         return Ok(None);
     }
-    let head = driver::exec("GitVcsDriver.statusDetailsRemote.branch", cwd, &["rev-parse", "--symbolic-full-name", "HEAD"], Opts { env: vec![("LANGUAGE".into(), "C".into())], ..Opts::lenient() }).await?;
+    let head = driver::exec(
+        "GitVcsDriver.statusDetailsRemote.branch",
+        cwd,
+        &["rev-parse", "--symbolic-full-name", "HEAD"],
+        Opts {
+            env: vec![("LANGUAGE".into(), "C".into())],
+            ..Opts::lenient()
+        },
+    )
+    .await?;
     let (branch, head_ref) = if head.exit_code != 0 {
         if driver::is_non_repository_stderr(&head.stderr) {
             return Ok(None);
@@ -601,19 +888,44 @@ pub async fn remote_status(cwd: &str, refresh_upstream: bool) -> Result<Option<V
                 exit_code: Some(head.exit_code),
                 stdout_length: Some(js_len(&head.stdout)),
                 stderr_length: Some(js_len(&head.stderr)),
-                ..GitCommandError::new("GitVcsDriver.statusDetailsRemote.branch", "git", cwd, "Git branch lookup failed.")
+                ..GitCommandError::new(
+                    "GitVcsDriver.statusDetailsRemote.branch",
+                    "git",
+                    cwd,
+                    "Git branch lookup failed.",
+                )
             });
         }
-        let value = driver::stdout("GitVcsDriver.statusDetailsRemote.unbornBranch", cwd, &["symbolic-ref", "--quiet", "HEAD"], false).await?;
+        let value = driver::stdout(
+            "GitVcsDriver.statusDetailsRemote.unbornBranch",
+            cwd,
+            &["symbolic-ref", "--quiet", "HEAD"],
+            false,
+        )
+        .await?;
         (branch_from_head_ref(&value), String::new())
     } else {
-        (branch_from_head_ref(&head.stdout), trim_ascii(&head.stdout).to_owned())
+        (
+            branch_from_head_ref(&head.stdout),
+            trim_ascii(&head.stdout).to_owned(),
+        )
     };
     let mut upstream_remote = None;
     if refresh_upstream {
-        upstream_remote = refresh_upstream_if_stale(cwd, Some(if head_ref.starts_with("refs/") { &head_ref } else { "" })).await;
+        upstream_remote = refresh_upstream_if_stale(
+            cwd,
+            Some(if head_ref.starts_with("refs/") {
+                &head_ref
+            } else {
+                ""
+            }),
+        )
+        .await;
     }
-    let status_branch = branch.as_ref().filter(|_| head_ref.starts_with("refs/heads/")).cloned();
+    let status_branch = branch
+        .as_ref()
+        .filter(|_| head_ref.starts_with("refs/heads/"))
+        .cloned();
     let upstream_ref = if upstream_remote.as_deref() == Some("") {
         None
     } else {
@@ -621,12 +933,17 @@ pub async fn remote_status(cwd: &str, refresh_upstream: bool) -> Result<Option<V
             Some(name) => format!("{name}@{{upstream}}"),
             None => "@{upstream}".into(),
         };
-        driver::exec("GitVcsDriver.readCurrentUpstreamRef", cwd, &["rev-parse", "--symbolic-full-name", &spec], Opts::lenient())
-            .await
-            .ok()
-            .filter(|r| r.exit_code == 0)
-            .map(|r| trim_ascii(&r.stdout).to_owned())
-            .filter(|r| !r.is_empty())
+        driver::exec(
+            "GitVcsDriver.readCurrentUpstreamRef",
+            cwd,
+            &["rev-parse", "--symbolic-full-name", &spec],
+            Opts::lenient(),
+        )
+        .await
+        .ok()
+        .filter(|r| r.exit_code == 0)
+        .map(|r| trim_ascii(&r.stdout).to_owned())
+        .filter(|r| !r.is_empty())
     };
     let (mut ahead, mut behind) = (0u64, 0u64);
     if upstream_ref.is_some() {
@@ -634,7 +951,13 @@ pub async fn remote_status(cwd: &str, refresh_upstream: bool) -> Result<Option<V
             Some(name) => format!("{head_ref}...{name}@{{upstream}}"),
             None => "HEAD...@{upstream}".into(),
         };
-        if let Ok(result) = driver::exec("GitVcsDriver.statusDetailsRemote.divergence", cwd, &["rev-list", "--left-right", "--count", &range], Opts::lenient()).await
+        if let Ok(result) = driver::exec(
+            "GitVcsDriver.statusDetailsRemote.divergence",
+            cwd,
+            &["rev-list", "--left-right", "--count", &range],
+            Opts::lenient(),
+        )
+        .await
             && result.exit_code == 0
         {
             let mut parts = result.stdout.split_whitespace();
@@ -642,17 +965,30 @@ pub async fn remote_status(cwd: &str, refresh_upstream: bool) -> Result<Option<V
             behind = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
         }
     } else if let Some(name) = &branch {
-        let head_for_count = if status_branch.is_some() { head_ref.as_str() } else { "HEAD" };
+        let head_for_count = if status_branch.is_some() {
+            head_ref.as_str()
+        } else {
+            "HEAD"
+        };
         ahead = driver::ahead_count_against_base(cwd, name, head_for_count).await;
     }
     let has_primary_remote = driver::has_any_remote(cwd).await;
-    let default_branch = if has_primary_remote { driver::resolve_primary_default_branch_name(cwd).await } else { None };
+    let default_branch = if has_primary_remote {
+        driver::resolve_primary_default_branch_name(cwd).await
+    } else {
+        None
+    };
     let is_default = branch.as_deref().is_some_and(|name| {
-        Some(name) == default_branch.as_deref() || (default_branch.is_none() && (name == "main" || name == "master"))
+        Some(name) == default_branch.as_deref()
+            || (default_branch.is_none() && (name == "main" || name == "master"))
     });
     let ahead_of_default = match &branch {
         Some(name) if !is_default => {
-            if upstream_ref.is_none() { ahead } else { driver::ahead_count_against_base(cwd, name, "HEAD").await }
+            if upstream_ref.is_none() {
+                ahead
+            } else {
+                driver::ahead_count_against_base(cwd, name, "HEAD").await
+            }
         }
         _ => 0,
     };
@@ -666,13 +1002,26 @@ pub async fn remote_status(cwd: &str, refresh_upstream: bool) -> Result<Option<V
 }
 
 fn branch_from_head_ref(value: &str) -> Option<String> {
-    trim_ascii(value).strip_prefix("refs/heads/").filter(|s| !s.is_empty()).map(str::to_owned)
+    trim_ascii(value)
+        .strip_prefix("refs/heads/")
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 /// `readBranchPickerRefs` + worktree stamp, hashed: the digest clients compare to decide whether
 /// their branch list is stale (`readRefSnapshot`).
 pub async fn ref_snapshot_digest(cwd: &str) -> Option<String> {
-    let refs = driver::exec("GitVcsDriver.readBranchPickerRefs", cwd, &["show-ref", "--head"], Opts { max_output_bytes: Some(16 * 1024 * 1024), ..Opts::lenient() }).await.ok()?;
+    let refs = driver::exec(
+        "GitVcsDriver.readBranchPickerRefs",
+        cwd,
+        &["show-ref", "--head"],
+        Opts {
+            max_output_bytes: Some(16 * 1024 * 1024),
+            ..Opts::lenient()
+        },
+    )
+    .await
+    .ok()?;
     if refs.exit_code != 0 || refs.stdout_truncated {
         return None;
     }
@@ -681,7 +1030,14 @@ pub async fn ref_snapshot_digest(cwd: &str) -> Option<String> {
         .split_inclusive('\n')
         .filter(|line| !line.contains(" refs/t3/"))
         .collect();
-    let head = driver::exec("GitVcsDriver.readBranchPickerRefs", cwd, &["symbolic-ref", "--quiet", "HEAD"], Opts::lenient()).await.ok()?;
+    let head = driver::exec(
+        "GitVcsDriver.readBranchPickerRefs",
+        cwd,
+        &["symbolic-ref", "--quiet", "HEAD"],
+        Opts::lenient(),
+    )
+    .await
+    .ok()?;
     if head.exit_code != 0 && head.exit_code != 1 {
         return None;
     }
@@ -699,7 +1055,10 @@ mod tests {
 
     #[test]
     fn parses_porcelain_paths_with_spaces() {
-        assert_eq!(parse_porcelain_path("? space dir/a b.txt").as_deref(), Some("space dir/a b.txt"));
+        assert_eq!(
+            parse_porcelain_path("? space dir/a b.txt").as_deref(),
+            Some("space dir/a b.txt")
+        );
         assert_eq!(
             parse_porcelain_path("1 .M N... 100644 100644 100644 abc def README.md").as_deref(),
             Some("README.md")

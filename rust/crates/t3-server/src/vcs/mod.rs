@@ -62,7 +62,10 @@ async fn handle(state: &SharedState, tag: &str, payload: &Value) -> Result<Reply
         "subscribeVcsStatus" => {
             let include_remote = payload["includeRemote"].as_bool() != Some(false);
             let omit_files = payload["omitWorkingTreeFiles"].as_bool() == Some(true);
-            match broadcaster.stream_status(cwd, include_remote, omit_files).await {
+            match broadcaster
+                .stream_status(cwd, include_remote, omit_files)
+                .await
+            {
                 Ok(rx) => Reply::Feed(rx),
                 Err(error) => git_error(&error),
             }
@@ -95,7 +98,7 @@ async fn handle(state: &SharedState, tag: &str, payload: &Value) -> Result<Reply
         },
         "vcs.pull" => match refs::pull_current_branch(cwd).await {
             Ok(result) => {
-                broadcaster.refresh_git_status(cwd).await;
+                broadcaster.refresh_in_background(cwd);
                 success(result)
             }
             Err(error) => git_error(&error),
@@ -108,7 +111,7 @@ async fn handle(state: &SharedState, tag: &str, payload: &Value) -> Result<Reply
                     if switch {
                         broadcaster.refresh_after_checkout(cwd).await;
                     } else {
-                        broadcaster.refresh_git_status(cwd).await;
+                        broadcaster.refresh_in_background(cwd);
                     }
                     success(result)
                 }
@@ -148,7 +151,7 @@ async fn handle(state: &SharedState, tag: &str, payload: &Value) -> Result<Reply
             };
             match process::run(run).await {
                 Ok(_) => {
-                    broadcaster.refresh_git_status(cwd).await;
+                    broadcaster.refresh_in_background(cwd);
                     success(Value::Null)
                 }
                 Err(error) => fail(error.fields),
@@ -161,7 +164,7 @@ async fn handle(state: &SharedState, tag: &str, payload: &Value) -> Result<Reply
             let directory = crate::workspace::known::worktrees_directory(state);
             match refs::create_worktree(payload, &directory).await {
                 Ok(result) => {
-                    broadcaster.refresh_git_status(cwd).await;
+                    broadcaster.refresh_in_background(cwd);
                     success(result)
                 }
                 Err(error) => git_error(&error),

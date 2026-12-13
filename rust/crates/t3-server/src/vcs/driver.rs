@@ -170,7 +170,8 @@ pub fn classify_git_failure(stderr: &str) -> Option<&'static str> {
     static LINE: OnceLock<regex::Regex> = OnceLock::new();
     static SSH: OnceLock<regex::Regex> = OnceLock::new();
     static NOT_COMMIT: OnceLock<regex::Regex> = OnceLock::new();
-    let line = LINE.get_or_init(|| regex::Regex::new(r"^(?:fatal|error):|^!\s|^\s+!\s").expect("valid"));
+    let line =
+        LINE.get_or_init(|| regex::Regex::new(r"^(?:fatal|error):|^!\s|^\s+!\s").expect("valid"));
     let ssh = SSH.get_or_init(|| {
         regex::Regex::new(r"(?i)Permission denied \((?:publickey|password|keyboard-interactive)|Permission denied, please try again|Host key verification failed").expect("valid")
     });
@@ -280,7 +281,12 @@ pub async fn exec(
     })
 }
 
-pub async fn stdout(operation: &str, cwd: &str, args: &[&str], allow_non_zero: bool) -> Result<String, GitCommandError> {
+pub async fn stdout(
+    operation: &str,
+    cwd: &str,
+    args: &[&str],
+    allow_non_zero: bool,
+) -> Result<String, GitCommandError> {
     let opts = Opts {
         allow_non_zero_exit: allow_non_zero,
         ..Opts::default()
@@ -290,9 +296,14 @@ pub async fn stdout(operation: &str, cwd: &str, args: &[&str], allow_non_zero: b
 
 /// `readConfigValue`.
 pub async fn read_config_value(cwd: &str, key: &str) -> Option<String> {
-    let value = stdout("GitVcsDriver.readConfigValue", cwd, &["config", "--get", key], true)
-        .await
-        .ok()?;
+    let value = stdout(
+        "GitVcsDriver.readConfigValue",
+        cwd,
+        &["config", "--get", key],
+        true,
+    )
+    .await
+    .ok()?;
     let trimmed = trim_ascii(&value);
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
@@ -309,17 +320,35 @@ pub async fn read_branch_base(cwd: &str, branch: &str) -> Option<String> {
 }
 
 pub async fn show_ref_exists(operation: &str, cwd: &str, full_ref: &str) -> bool {
-    exec(operation, cwd, &["show-ref", "--verify", "--quiet", full_ref], Opts { timeout_ms: Some(5_000), ..Opts::lenient() })
-        .await
-        .is_ok_and(|r| r.exit_code == 0)
+    exec(
+        operation,
+        cwd,
+        &["show-ref", "--verify", "--quiet", full_ref],
+        Opts {
+            timeout_ms: Some(5_000),
+            ..Opts::lenient()
+        },
+    )
+    .await
+    .is_ok_and(|r| r.exit_code == 0)
 }
 
 pub async fn branch_exists(cwd: &str, name: &str) -> bool {
-    show_ref_exists("GitVcsDriver.branchExists", cwd, &format!("refs/heads/{name}")).await
+    show_ref_exists(
+        "GitVcsDriver.branchExists",
+        cwd,
+        &format!("refs/heads/{name}"),
+    )
+    .await
 }
 
 pub async fn remote_branch_exists(cwd: &str, remote: &str, name: &str) -> bool {
-    show_ref_exists("GitVcsDriver.remoteBranchExists", cwd, &format!("refs/remotes/{remote}/{name}")).await
+    show_ref_exists(
+        "GitVcsDriver.remoteBranchExists",
+        cwd,
+        &format!("refs/remotes/{remote}/{name}"),
+    )
+    .await
 }
 
 /// `parseRemoteNamesInGitOrder`.
@@ -353,9 +382,14 @@ pub async fn find_primary_remote_name(cwd: &str) -> Option<String> {
     if names.is_empty() {
         return None;
     }
-    let origin = exec("GitVcsDriver.remoteExists", cwd, &["remote", "get-url", "--", "origin"], Opts::lenient())
-        .await
-        .is_ok_and(|r| r.exit_code == 0);
+    let origin = exec(
+        "GitVcsDriver.remoteExists",
+        cwd,
+        &["remote", "get-url", "--", "origin"],
+        Opts::lenient(),
+    )
+    .await
+    .is_ok_and(|r| r.exit_code == 0);
     if origin {
         return Some("origin".into());
     }
@@ -369,11 +403,28 @@ fn parse_default_branch(value: &str, remote: &str) -> Option<String> {
 }
 
 /// `resolveDefaultBranchName`.
-pub async fn resolve_default_branch_name(cwd: &str, remote: &str, git_dir_args: &[&str]) -> Option<String> {
+pub async fn resolve_default_branch_name(
+    cwd: &str,
+    remote: &str,
+    git_dir_args: &[&str],
+) -> Option<String> {
     let head = format!("refs/remotes/{remote}/HEAD");
     let mut args = git_dir_args.to_vec();
-    args.extend(["rev-parse", "--verify", "--quiet", "--symbolic-full-name", head.as_str()]);
-    let result = exec("GitVcsDriver.resolveDefaultBranchName", cwd, &args, Opts::lenient()).await.ok()?;
+    args.extend([
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "--symbolic-full-name",
+        head.as_str(),
+    ]);
+    let result = exec(
+        "GitVcsDriver.resolveDefaultBranchName",
+        cwd,
+        &args,
+        Opts::lenient(),
+    )
+    .await
+    .ok()?;
     if result.exit_code != 0 {
         return None;
     }
@@ -401,40 +452,69 @@ pub struct Base {
 }
 
 async fn resolve_comparison_base_ref(cwd: &str, base_ref: &str) -> Option<Base> {
-    let comparison = if base_ref.starts_with("refs/heads/") || base_ref.starts_with("refs/remotes/") {
+    let comparison = if base_ref.starts_with("refs/heads/") || base_ref.starts_with("refs/remotes/")
+    {
         base_ref.to_owned()
     } else if base_ref.contains('/') && !base_ref.starts_with("refs/") {
         format!("refs/remotes/{base_ref}")
     } else {
         return None;
     };
-    exec("GitVcsDriver.resolveComparisonBaseRef", cwd, &["show-ref", "--verify", "--quiet", &comparison], Opts::lenient())
-        .await
-        .ok()
-        .filter(|r| r.exit_code == 0)
-        .map(|_| Base { base_ref: base_ref.to_owned(), comparison_ref: comparison })
+    exec(
+        "GitVcsDriver.resolveComparisonBaseRef",
+        cwd,
+        &["show-ref", "--verify", "--quiet", &comparison],
+        Opts::lenient(),
+    )
+    .await
+    .ok()
+    .filter(|r| r.exit_code == 0)
+    .map(|_| Base {
+        base_ref: base_ref.to_owned(),
+        comparison_ref: comparison,
+    })
 }
 
 async fn resolve_tracked_remote_base_ref(cwd: &str, name: &str) -> Option<Base> {
     let spec = format!("{name}@{{upstream}}");
-    let result = exec("GitVcsDriver.resolveTrackedRemoteBaseRef", cwd, &["rev-parse", "--symbolic-full-name", &spec], Opts::lenient())
-        .await
-        .ok()?;
+    let result = exec(
+        "GitVcsDriver.resolveTrackedRemoteBaseRef",
+        cwd,
+        &["rev-parse", "--symbolic-full-name", &spec],
+        Opts::lenient(),
+    )
+    .await
+    .ok()?;
     let comparison = trim_ascii(&result.stdout).to_owned();
     if result.exit_code != 0 || !comparison.starts_with("refs/remotes/") {
         return None;
     }
-    Some(Base { base_ref: comparison["refs/remotes/".len()..].to_owned(), comparison_ref: comparison })
+    Some(Base {
+        base_ref: comparison["refs/remotes/".len()..].to_owned(),
+        comparison_ref: comparison,
+    })
 }
 
 /// `findBaseBranchForNoUpstream`.
-pub async fn resolve_base_branch_for_no_upstream(cwd: &str, ref_name: &str, allow_remote_of_current: bool) -> Option<Base> {
-    if let Some(configured) = read_config_value(cwd, &format!("branch.{ref_name}.t3-merge-base-ref")).await
+pub async fn resolve_base_branch_for_no_upstream(
+    cwd: &str,
+    ref_name: &str,
+    allow_remote_of_current: bool,
+) -> Option<Base> {
+    if let Some(configured) =
+        read_config_value(cwd, &format!("branch.{ref_name}.t3-merge-base-ref")).await
         && (configured.starts_with("refs/heads/") || configured.starts_with("refs/remotes/"))
         && let Some(base) = resolve_comparison_base_ref(cwd, &configured).await
     {
-        let short = configured.strip_prefix("refs/remotes/").unwrap_or(&configured).to_owned();
-        let base_ref = if branch_exists(cwd, &short).await { configured.clone() } else { short };
+        let short = configured
+            .strip_prefix("refs/remotes/")
+            .unwrap_or(&configured)
+            .to_owned();
+        let base_ref = if branch_exists(cwd, &short).await {
+            configured.clone()
+        } else {
+            short
+        };
         return Some(Base { base_ref, ..base });
     }
     let configured_branch = read_branch_base(cwd, ref_name).await.unwrap_or_default();
@@ -445,7 +525,10 @@ pub async fn resolve_base_branch_for_no_upstream(cwd: &str, ref_name: &str, allo
         && branch_exists(cwd, &configured_branch).await
     {
         let comparison = format!("refs/heads/{configured_branch}");
-        return Some(Base { base_ref: comparison.clone(), comparison_ref: comparison });
+        return Some(Base {
+            base_ref: comparison.clone(),
+            comparison_ref: comparison,
+        });
     }
     if configured_base.is_some() {
         return configured_base;
@@ -462,15 +545,25 @@ pub async fn resolve_base_branch_for_no_upstream(cwd: &str, ref_name: &str, allo
         Some(remote) => resolve_default_branch_name(cwd, remote, &[]).await,
         None => None,
     });
-    candidates.extend(DEFAULT_BASE_BRANCH_CANDIDATES.iter().map(|c| Some((*c).to_owned())));
+    candidates.extend(
+        DEFAULT_BASE_BRANCH_CANDIDATES
+            .iter()
+            .map(|c| Some((*c).to_owned())),
+    );
     for candidate in candidates.into_iter().flatten() {
         if candidate.is_empty() {
             continue;
         }
-        let remote_prefix = primary.as_ref().filter(|r| r.as_str() != "origin").map(|r| format!("{r}/"));
+        let remote_prefix = primary
+            .as_ref()
+            .filter(|r| r.as_str() != "origin")
+            .map(|r| format!("{r}/"));
         let normalized = if let Some(rest) = candidate.strip_prefix("origin/") {
             rest.to_owned()
-        } else if let Some(rest) = remote_prefix.as_ref().and_then(|p| candidate.strip_prefix(p.as_str())) {
+        } else if let Some(rest) = remote_prefix
+            .as_ref()
+            .and_then(|p| candidate.strip_prefix(p.as_str()))
+        {
             rest.to_owned()
         } else {
             candidate.clone()
@@ -503,7 +596,10 @@ pub async fn resolve_base_branch_for_no_upstream(cwd: &str, ref_name: &str, allo
             });
         }
         if branch_exists(cwd, &normalized).await {
-            return Some(Base { base_ref: normalized.clone(), comparison_ref: format!("refs/heads/{normalized}") });
+            return Some(Base {
+                base_ref: normalized.clone(),
+                comparison_ref: format!("refs/heads/{normalized}"),
+            });
         }
     }
     None
@@ -515,7 +611,14 @@ pub async fn ahead_count_against_base(cwd: &str, ref_name: &str, head: &str) -> 
         return 0;
     };
     let range = format!("{}..{head}", base.comparison_ref);
-    match exec("GitVcsDriver.computeAheadCountAgainstBase", cwd, &["rev-list", "--count", "--end-of-options", &range], Opts::lenient()).await {
+    match exec(
+        "GitVcsDriver.computeAheadCountAgainstBase",
+        cwd,
+        &["rev-list", "--count", "--end-of-options", &range],
+        Opts::lenient(),
+    )
+    .await
+    {
         Ok(r) if r.exit_code == 0 => trim_ascii(&r.stdout).parse().unwrap_or(0),
         _ => 0,
     }
@@ -532,7 +635,12 @@ pub async fn repository_paths(cwd: &str) -> Option<RepositoryPaths> {
     let result = exec(
         "GitVcsDriver.resolveRepositoryPaths",
         cwd,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"],
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--show-toplevel",
+        ],
         Opts::lenient(),
     )
     .await
@@ -541,11 +649,16 @@ pub async fn repository_paths(cwd: &str) -> Option<RepositoryPaths> {
         return None;
     }
     let fields: Vec<&str> = result.stdout.trim_end_matches('\n').split('\n').collect();
-    let [common, root] = fields.as_slice() else { return None };
+    let [common, root] = fields.as_slice() else {
+        return None;
+    };
     let common = std::fs::canonicalize(common)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| paths::normalize(common));
-    Some(RepositoryPaths { git_common_dir: common, worktree_root: paths::normalize(root) })
+    Some(RepositoryPaths {
+        git_common_dir: common,
+        worktree_root: paths::normalize(root),
+    })
 }
 
 /// `GitWorkflowService.currentBranch`.
@@ -553,7 +666,16 @@ pub async fn current_branch(cwd: &str) -> Result<Option<String>, GitCommandError
     if !std::path::Path::new(cwd).exists() {
         return Ok(None);
     }
-    let result = exec("GitWorkflowService.currentBranch", cwd, &["symbolic-ref", "--quiet", "HEAD"], Opts { timeout_ms: Some(5_000), ..Opts::lenient() }).await?;
+    let result = exec(
+        "GitWorkflowService.currentBranch",
+        cwd,
+        &["symbolic-ref", "--quiet", "HEAD"],
+        Opts {
+            timeout_ms: Some(5_000),
+            ..Opts::lenient()
+        },
+    )
+    .await?;
     match result.exit_code {
         0 => {
             let name = trim_ascii(&result.stdout);
@@ -568,14 +690,26 @@ pub async fn current_branch(cwd: &str) -> Result<Option<String>, GitCommandError
             exit_code: Some(code),
             stdout_length: Some(js_len(&result.stdout)),
             stderr_length: Some(js_len(&result.stderr)),
-            ..GitCommandError::new("GitWorkflowService.currentBranch", "git symbolic-ref", cwd, "Failed to read the checked-out branch.")
+            ..GitCommandError::new(
+                "GitWorkflowService.currentBranch",
+                "git symbolic-ref",
+                cwd,
+                "Failed to read the checked-out branch.",
+            )
         }),
     }
 }
 
 /// `GitWorkflowService.repositoryRoot`.
 pub async fn repository_root(cwd: &str) -> Option<String> {
-    let result = exec("GitVcsDriver.detectRepository", cwd, &["rev-parse", "--show-toplevel"], Opts::lenient()).await.ok()?;
+    let result = exec(
+        "GitVcsDriver.detectRepository",
+        cwd,
+        &["rev-parse", "--show-toplevel"],
+        Opts::lenient(),
+    )
+    .await
+    .ok()?;
     (result.exit_code == 0).then(|| result.stdout.trim_end_matches('\n').to_owned())
 }
 
@@ -584,15 +718,35 @@ pub async fn head_path(cwd: &str) -> Option<String> {
     if !std::path::Path::new(cwd).exists() {
         return None;
     }
-    let result = exec("GitWorkflowService.headPath", cwd, &["rev-parse", "--path-format=absolute", "--git-path", "HEAD"], Opts::lenient()).await.ok()?;
+    let result = exec(
+        "GitWorkflowService.headPath",
+        cwd,
+        &["rev-parse", "--path-format=absolute", "--git-path", "HEAD"],
+        Opts::lenient(),
+    )
+    .await
+    .ok()?;
     let path = result.stdout.trim();
     (result.exit_code == 0 && !path.is_empty()).then(|| path.to_owned())
 }
 
 /// `readWorktreeBranchPaths`: branch name to checkout path for every live worktree.
-pub async fn worktree_branch_paths(git_common_dir: &str) -> Option<(HashMap<String, String>, String)> {
-    let cwd = if paths::basename(git_common_dir) == ".git" { paths::dirname(git_common_dir) } else { git_common_dir.to_owned() };
-    let result = super::git::worktree_list("GitVcsDriver.readWorktreeBranchPaths", &cwd, &["--git-dir", git_common_dir], 16 * 1024 * 1024).await.ok()?;
+pub async fn worktree_branch_paths(
+    git_common_dir: &str,
+) -> Option<(HashMap<String, String>, String)> {
+    let cwd = if paths::basename(git_common_dir) == ".git" {
+        paths::dirname(git_common_dir)
+    } else {
+        git_common_dir.to_owned()
+    };
+    let result = super::git::worktree_list(
+        "GitVcsDriver.readWorktreeBranchPaths",
+        &cwd,
+        &["--git-dir", git_common_dir],
+        16 * 1024 * 1024,
+    )
+    .await
+    .ok()?;
     if result.exit_code != 0 {
         return None;
     }
@@ -615,7 +769,10 @@ pub async fn worktree_branch_paths(git_common_dir: &str) -> Option<(HashMap<Stri
             }
         }
     }
-    let mut stamp: Vec<String> = entries.iter().map(|(n, p)| json!([n, p]).to_string()).collect();
+    let mut stamp: Vec<String> = entries
+        .iter()
+        .map(|(n, p)| json!([n, p]).to_string())
+        .collect();
     stamp.sort();
     Some((entries.into_iter().collect(), stamp.join("\n")))
 }
@@ -631,16 +788,27 @@ mod tests {
             Some("branch_already_exists")
         );
         assert_eq!(
-            classify_git_failure("error: pathspec 'nope' did not match any file(s) known to git\nfatal: invalid reference: nope"),
+            classify_git_failure(
+                "error: pathspec 'nope' did not match any file(s) known to git\nfatal: invalid reference: nope"
+            ),
             Some("ref_not_found")
         );
         assert_eq!(classify_git_failure("hint: nothing"), None);
-        assert_eq!(classify_git_failure("fatal: not a git repository"), Some("not_a_repository"));
+        assert_eq!(
+            classify_git_failure("fatal: not a git repository"),
+            Some("not_a_repository")
+        );
     }
 
     #[test]
     fn parses_default_branch_refs() {
-        assert_eq!(parse_default_branch("refs/remotes/origin/main\n", "origin").as_deref(), Some("main"));
-        assert_eq!(parse_default_branch("refs/remotes/origin/HEAD", "origin"), None);
+        assert_eq!(
+            parse_default_branch("refs/remotes/origin/main\n", "origin").as_deref(),
+            Some("main")
+        );
+        assert_eq!(
+            parse_default_branch("refs/remotes/origin/HEAD", "origin"),
+            None
+        );
     }
 }

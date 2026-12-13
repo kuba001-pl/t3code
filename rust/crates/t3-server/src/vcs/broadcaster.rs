@@ -109,7 +109,9 @@ pub fn get() -> &'static Arc<Broadcaster> {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// `normalizeCwd`: the real path, or the path as given.
@@ -117,7 +119,10 @@ pub fn normalize_cwd(cwd: &str) -> String {
     std::fs::canonicalize(cwd).map_or_else(|_| cwd.to_owned(), |p| p.to_string_lossy().into_owned())
 }
 
-fn keyed(map: &Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>, cwd: &str) -> Arc<tokio::sync::Mutex<()>> {
+fn keyed(
+    map: &Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    cwd: &str,
+) -> Arc<tokio::sync::Mutex<()>> {
     lock(map).entry(cwd.to_owned()).or_default().clone()
 }
 
@@ -135,7 +140,10 @@ fn project_local(local: &Value, omit_files: bool) -> Value {
         return local.clone();
     }
     let mut local = local.clone();
-    let files = local["workingTree"]["files"].as_array().cloned().unwrap_or_default();
+    let files = local["workingTree"]["files"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     let tree = &mut local["workingTree"];
     tree["files"] = json!([]);
     tree["filesOmitted"] = json!(true);
@@ -181,7 +189,11 @@ impl Broadcaster {
     fn publish_change(&self, state: &mut State, cwd: &str, event: Value) {
         Self::note_activity(state, cwd);
         state.status_revision += 1;
-        let _ = self.changes.send(Change { cwd: cwd.to_owned(), revision: state.status_revision, event });
+        let _ = self.changes.send(Change {
+            cwd: cwd.to_owned(),
+            revision: state.status_revision,
+            event,
+        });
     }
 
     fn publish_branch(&self, cwd: &str, ref_name: Option<String>, is_repo: bool, observation: u64) {
@@ -197,9 +209,22 @@ impl Broadcaster {
         }
         state.branch_revision += 1;
         let revision = state.branch_revision;
-        state.branches.insert(cwd.to_owned(), Branch { ref_name: ref_name.clone(), is_repo, revision, observation });
+        state.branches.insert(
+            cwd.to_owned(),
+            Branch {
+                ref_name: ref_name.clone(),
+                is_repo,
+                revision,
+                observation,
+            },
+        );
         Self::note_activity(&mut state, cwd);
-        let _ = self.branch_changes.send(BranchChange { cwd: cwd.to_owned(), ref_name, is_repo, revision });
+        let _ = self.branch_changes.send(BranchChange {
+            cwd: cwd.to_owned(),
+            ref_name,
+            is_repo,
+            revision,
+        });
     }
 
     fn next_observation(&self) -> u64 {
@@ -217,7 +242,14 @@ impl Broadcaster {
         Ok((local, include))
     }
 
-    fn update_cached_local(&self, cwd: &str, local: &Value, includes: bool, observation: u64, publish: bool) {
+    fn update_cached_local(
+        &self,
+        cwd: &str,
+        local: &Value,
+        includes: bool,
+        observation: u64,
+        publish: bool,
+    ) {
         let fingerprint = local.to_string();
         let ref_name = local["refName"].as_str().map(str::to_owned);
         let is_repo = local["isRepo"].as_bool().unwrap_or(false);
@@ -225,12 +257,17 @@ impl Broadcaster {
             let mut state = lock(&self.state);
             let previous = state.cache.get(cwd).cloned().unwrap_or_default();
             let remote = previous.remote.clone().filter(|r| r.branch == ref_name);
-            let local_changed = previous.local.as_ref().map(|l| &l.fingerprint) != Some(&fingerprint);
+            let local_changed =
+                previous.local.as_ref().map(|l| &l.fingerprint) != Some(&fingerprint);
             let remote_cleared = previous.remote.is_some() && remote.is_none();
             state.cache.insert(
                 cwd.to_owned(),
                 Cached {
-                    local: Some(CachedLocal { fingerprint, value: local.clone(), includes_branch_changes: includes }),
+                    local: Some(CachedLocal {
+                        fingerprint,
+                        value: local.clone(),
+                        includes_branch_changes: includes,
+                    }),
                     remote,
                 },
             );
@@ -238,24 +275,51 @@ impl Broadcaster {
             self.publish_branch(cwd, ref_name, is_repo, observation);
             let mut state = lock(&self.state);
             if publish && remote_cleared {
-                self.publish_change(&mut state, cwd, json!({"_tag": "remoteUpdated", "remote": null}));
+                self.publish_change(
+                    &mut state,
+                    cwd,
+                    json!({"_tag": "remoteUpdated", "remote": null}),
+                );
             }
             if publish && local_changed {
-                self.publish_change(&mut state, cwd, json!({"_tag": "localUpdated", "local": local}));
+                self.publish_change(
+                    &mut state,
+                    cwd,
+                    json!({"_tag": "localUpdated", "local": local}),
+                );
             }
         }
     }
 
-    fn update_cached_remote(&self, cwd: &str, remote: Option<CachedRemote>, publish: bool) -> Value {
+    fn update_cached_remote(
+        &self,
+        cwd: &str,
+        remote: Option<CachedRemote>,
+        publish: bool,
+    ) -> Value {
         let mut state = lock(&self.state);
         let previous = state.cache.get(cwd).cloned().unwrap_or_default();
-        let local_branch = previous.local.as_ref().map(|l| l.value["refName"].as_str().map(str::to_owned));
+        let local_branch = previous
+            .local
+            .as_ref()
+            .map(|l| l.value["refName"].as_str().map(str::to_owned));
         let next = remote.filter(|r| Some(&r.branch) == local_branch.as_ref());
-        let changed = previous.remote.as_ref().map(|r| &r.fingerprint) != next.as_ref().map(|r| &r.fingerprint);
+        let changed = previous.remote.as_ref().map(|r| &r.fingerprint)
+            != next.as_ref().map(|r| &r.fingerprint);
         let value = next.as_ref().map_or(Value::Null, |r| r.value.clone());
-        state.cache.insert(cwd.to_owned(), Cached { remote: next, ..previous });
+        state.cache.insert(
+            cwd.to_owned(),
+            Cached {
+                remote: next,
+                ..previous
+            },
+        );
         if publish && changed {
-            self.publish_change(&mut state, cwd, json!({"_tag": "remoteUpdated", "remote": value}));
+            self.publish_change(
+                &mut state,
+                cwd,
+                json!({"_tag": "remoteUpdated", "remote": value}),
+            );
         }
         value
     }
@@ -267,8 +331,15 @@ impl Broadcaster {
         Ok(local)
     }
 
-    async fn get_or_load_local_unlocked(&self, cwd: &str, reload: bool) -> Result<Value, GitCommandError> {
-        let cached = lock(&self.state).cache.get(cwd).and_then(|c| c.local.clone());
+    async fn get_or_load_local_unlocked(
+        &self,
+        cwd: &str,
+        reload: bool,
+    ) -> Result<Value, GitCommandError> {
+        let cached = lock(&self.state)
+            .cache
+            .get(cwd)
+            .and_then(|c| c.local.clone());
         if let Some(cached) = cached
             && !reload
         {
@@ -322,17 +393,36 @@ impl Broadcaster {
                 state.generation_sequence
             }
         };
-        state.refs_generation.insert(cwd.to_owned(), (digest, generation));
+        state
+            .refs_generation
+            .insert(cwd.to_owned(), (digest, generation));
         Some(generation)
     }
 
     /// `readRemoteStatus`: the remote part for the branch still checked out after the read.
-    async fn read_remote(&self, cwd: &str, refresh_upstream: bool, poll: bool) -> Result<(Option<CachedRemote>, bool, Option<String>), GitCommandError> {
+    async fn read_remote(
+        &self,
+        cwd: &str,
+        refresh_upstream: bool,
+        poll: bool,
+    ) -> Result<(Option<CachedRemote>, bool, Option<String>), GitCommandError> {
         let branch = driver::current_branch(cwd).await?;
-        let previous = lock(&self.state).cache.get(cwd).and_then(|c| c.remote.clone());
+        let previous = lock(&self.state)
+            .cache
+            .get(cwd)
+            .and_then(|c| c.remote.clone());
         let digest = if poll {
             if refresh_upstream {
-                status::refresh_upstream_if_stale(cwd, Some(&branch.as_ref().map(|b| format!("refs/heads/{b}")).unwrap_or_default())).await;
+                status::refresh_upstream_if_stale(
+                    cwd,
+                    Some(
+                        &branch
+                            .as_ref()
+                            .map(|b| format!("refs/heads/{b}"))
+                            .unwrap_or_default(),
+                    ),
+                )
+                .await;
             }
             status::ref_snapshot_digest(cwd).await
         } else {
@@ -342,7 +432,11 @@ impl Broadcaster {
         let revision = if poll {
             self.refs_generation(cwd, digest.clone())
         } else {
-            previous.as_ref().and_then(|p| p.value.get("refsRevision")).and_then(Value::as_u64)
+            previous
+                .as_ref()
+                .and_then(|p| p.value.get("refsRevision"))
+                .and_then(Value::as_u64)
+                .or_else(|| lock(&self.state).refs_generation.get(cwd).map(|(_, g)| *g))
         };
         let value = match remote {
             None => Value::Null,
@@ -354,27 +448,38 @@ impl Broadcaster {
             }
         };
         let current = driver::current_branch(cwd).await?;
-        let cached_ref = lock(&self.state)
-            .cache
-            .get(cwd)
-            .and_then(|c| c.local.as_ref().map(|l| l.value["refName"].as_str().map(str::to_owned)));
+        let cached_ref = lock(&self.state).cache.get(cwd).and_then(|c| {
+            c.local
+                .as_ref()
+                .map(|l| l.value["refName"].as_str().map(str::to_owned))
+        });
         let refreshed_local = branch != current || cached_ref != Some(current.clone());
         if refreshed_local {
             self.refresh_local_core(cwd).await?;
         }
         let fingerprint = value.to_string();
         Ok((
-            (branch == current).then_some(CachedRemote { branch, value, fingerprint }),
+            (branch == current).then_some(CachedRemote {
+                branch,
+                value,
+                fingerprint,
+            }),
             refreshed_local,
             digest,
         ))
     }
 
     /// One poll: remote status, and local totals again when refs moved since the last local read.
-    async fn refresh_remote_status(&self, cwd: &str, refresh_upstream: bool, last_digest: &mut Option<String>) -> Result<(), GitCommandError> {
+    async fn refresh_remote_status(
+        &self,
+        cwd: &str,
+        refresh_upstream: bool,
+        last_digest: &mut Option<String>,
+    ) -> Result<(), GitCommandError> {
         let guard = keyed(&self.remote_locks, cwd);
         let _held = guard.lock().await;
-        let (remote, refreshed_local, digest) = self.read_remote(cwd, refresh_upstream, true).await?;
+        let (remote, refreshed_local, digest) =
+            self.read_remote(cwd, refresh_upstream, true).await?;
         if digest.is_none() || digest != *last_digest {
             if !refreshed_local {
                 self.refresh_local_core(cwd).await?;
@@ -385,7 +490,11 @@ impl Broadcaster {
         Ok(())
     }
 
-    async fn refresh_remote_and_local_totals(&self, cwd: &str, digest_before: Option<String>) -> Result<Value, GitCommandError> {
+    async fn refresh_remote_and_local_totals(
+        &self,
+        cwd: &str,
+        digest_before: Option<String>,
+    ) -> Result<Value, GitCommandError> {
         let guard = keyed(&self.remote_locks, cwd);
         let _held = guard.lock().await;
         let refresh_upstream = !self.fetch_interval().is_zero();
@@ -395,19 +504,30 @@ impl Broadcaster {
         if digest_before.is_none() || after != digest_before {
             self.refresh_local_core(cwd).await?;
         }
-        let (local, remote) = self.status_parts(cwd).unwrap_or_else(|| (status::non_repository_local(), None));
+        let (local, remote) = self
+            .status_parts(cwd)
+            .unwrap_or_else(|| (status::non_repository_local(), None));
         Ok(status::merge_status(&local, remote.as_ref()))
     }
 
     /// `vcs.refreshStatus`.
-    pub async fn refresh_status(self: &Arc<Self>, raw_cwd: &str, local_only: bool) -> Result<Value, GitCommandError> {
+    pub async fn refresh_status(
+        self: &Arc<Self>,
+        raw_cwd: &str,
+        local_only: bool,
+    ) -> Result<Value, GitCommandError> {
         let cwd = normalize_cwd(raw_cwd);
         self.retain_demand(&cwd);
         let result = async {
             if local_only {
-                let (digest, local) = tokio::join!(status::ref_snapshot_digest(&cwd), self.refresh_local_core(&cwd));
+                let (digest, local) = tokio::join!(
+                    status::ref_snapshot_digest(&cwd),
+                    self.refresh_local_core(&cwd)
+                );
                 local?;
-                let (local, remote) = self.status_parts(&cwd).unwrap_or_else(|| (status::non_repository_local(), None));
+                let (local, remote) = self
+                    .status_parts(&cwd)
+                    .unwrap_or_else(|| (status::non_repository_local(), None));
                 return Ok((status::merge_status(&local, remote.as_ref()), digest));
             }
             let before = status::ref_snapshot_digest(&cwd).await;
@@ -425,7 +545,10 @@ impl Broadcaster {
     }
 
     /// `refreshLocalStatus`, for callers that changed the working tree (turn end, `projects.*`).
-    pub async fn refresh_local_status(self: &Arc<Self>, raw_cwd: &str) -> Result<Value, GitCommandError> {
+    pub async fn refresh_local_status(
+        self: &Arc<Self>,
+        raw_cwd: &str,
+    ) -> Result<Value, GitCommandError> {
         self.refresh_local_core(&normalize_cwd(raw_cwd)).await
     }
 
@@ -467,19 +590,31 @@ impl Broadcaster {
         }
     }
 
-    async fn read_head_branch(&self, cwd: &str) -> Result<(u64, Option<String>, bool), GitCommandError> {
+    async fn read_head_branch(
+        &self,
+        cwd: &str,
+    ) -> Result<(u64, Option<String>, bool), GitCommandError> {
         let observation = self.next_observation();
         let ref_name = driver::current_branch(cwd).await?;
         let is_repo = ref_name.is_some() || driver::repository_root(cwd).await.is_some();
         Ok((observation, ref_name, is_repo))
     }
 
-    async fn refresh_branch_core(&self, cwd: &str) -> Result<(Option<String>, bool, u64), GitCommandError> {
+    async fn refresh_branch_core(
+        &self,
+        cwd: &str,
+    ) -> Result<(Option<String>, bool, u64), GitCommandError> {
         let guard = keyed(&self.local_locks, cwd);
         let _held = guard.lock().await;
         let branch_of = |this: &Self, local: &Value| {
             lock(&this.state).branches.get(cwd).map_or_else(
-                || (local["refName"].as_str().map(str::to_owned), local["isRepo"].as_bool().unwrap_or(false), 0),
+                || {
+                    (
+                        local["refName"].as_str().map(str::to_owned),
+                        local["isRepo"].as_bool().unwrap_or(false),
+                        0,
+                    )
+                },
                 |b| (b.ref_name.clone(), b.is_repo, b.revision),
             )
         };
@@ -496,7 +631,10 @@ impl Broadcaster {
             return Ok(branch_of(self, &local));
         }
         self.publish_branch(cwd, ref_name.clone(), is_repo, observation);
-        let revision = lock(&self.state).branches.get(cwd).map_or(0, |b| b.revision);
+        let revision = lock(&self.state)
+            .branches
+            .get(cwd)
+            .map_or(0, |b| b.revision);
         Ok((ref_name, is_repo, revision))
     }
 
@@ -521,13 +659,17 @@ impl Broadcaster {
         if lock(&self.state).detailed.contains_key(cwd) {
             let (observation, ref_name, is_repo) = self.read_head_branch(cwd).await?;
             self.publish_branch(cwd, ref_name, is_repo, observation);
-            let has_remote = lock(&self.state).cache.get(cwd).is_some_and(|c| c.remote.is_some());
+            let has_remote = lock(&self.state)
+                .cache
+                .get(cwd)
+                .is_some_and(|c| c.remote.is_some());
             if has_remote {
                 let guard = keyed(&self.remote_locks, cwd);
                 let _held = guard.lock().await;
-                let (remote, _, _) = self.read_remote(cwd, false, false).await?;
-                drop(_held);
-                self.refresh_local_core(cwd).await?;
+                let (remote, refreshed_local, _) = self.read_remote(cwd, false, false).await?;
+                if !refreshed_local {
+                    self.refresh_local_core(cwd).await?;
+                }
                 self.update_cached_remote(cwd, remote, true);
             } else {
                 self.refresh_local_core(cwd).await?;
@@ -550,7 +692,9 @@ impl Broadcaster {
         let this = self.clone();
         let watched = cwd.to_owned();
         let task = tokio::spawn(async move { this.watch_head(watched).await });
-        state.head_watchers.insert(cwd.to_owned(), Retained { count, task });
+        state
+            .head_watchers
+            .insert(cwd.to_owned(), Retained { count, task });
     }
 
     fn release_head_watcher(&self, cwd: &str) {
@@ -575,11 +719,19 @@ impl Broadcaster {
                 let _ = tx.send(event);
             }
         };
-        let Ok(mut watcher) = notify::recommended_watcher(handler) else { return };
+        let Ok(mut watcher) = notify::recommended_watcher(handler) else {
+            return;
+        };
         let head = match driver::head_path(&cwd).await {
             Some(head) => head,
             None => {
-                if watcher.watch(std::path::Path::new(&cwd), notify::RecursiveMode::NonRecursive).is_err() {
+                if watcher
+                    .watch(
+                        std::path::Path::new(&cwd),
+                        notify::RecursiveMode::NonRecursive,
+                    )
+                    .is_err()
+                {
                     return;
                 }
                 loop {
@@ -596,12 +748,21 @@ impl Broadcaster {
             }
         };
         let directory = crate::workspace::paths::dirname(&head);
-        if watcher.watch(std::path::Path::new(&directory), notify::RecursiveMode::NonRecursive).is_err() {
+        if watcher
+            .watch(
+                std::path::Path::new(&directory),
+                notify::RecursiveMode::NonRecursive,
+            )
+            .is_err()
+        {
             return;
         }
         while let Some(event) = rx.recv().await {
             let relevant = event.paths.iter().any(|p| {
-                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 name == "HEAD" || name == "index" || (name == "HEAD.lock" && event.kind.is_remove())
             });
             if !relevant {
@@ -626,7 +787,9 @@ impl Broadcaster {
         let this = self.clone();
         let polled = cwd.to_owned();
         let task = tokio::spawn(async move { this.poll(polled, refresh_immediately).await });
-        state.pollers.insert(cwd.to_owned(), Retained { count: 1, task });
+        state
+            .pollers
+            .insert(cwd.to_owned(), Retained { count: 1, task });
     }
 
     fn release_poller(&self, cwd: &str) {
@@ -650,28 +813,52 @@ impl Broadcaster {
         let mut last_digest = None;
         if !needs_initial {
             let interval = self.fetch_interval();
-            tokio::time::sleep(if interval.is_zero() { DEFAULT_FETCH_INTERVAL } else { interval }).await;
+            tokio::time::sleep(if interval.is_zero() {
+                DEFAULT_FETCH_INTERVAL
+            } else {
+                interval
+            })
+            .await;
         }
         lock(&self.state).activity.insert(cwd.clone(), 0);
         loop {
             let configured = self.fetch_interval();
-            let active = if configured.is_zero() { DEFAULT_FETCH_INTERVAL } else { configured };
+            let active = if configured.is_zero() {
+                DEFAULT_FETCH_INTERVAL
+            } else {
+                configured
+            };
             let mut delay = active;
             let run = if configured.is_zero() && !needs_initial {
                 false
             } else {
                 ticks += 1;
-                let max_idle = (IDLE_POLL_MAX_DELAY.as_millis() / active.as_millis().max(1)).max(1) as u64;
+                let max_idle =
+                    (IDLE_POLL_MAX_DELAY.as_millis() / active.as_millis().max(1)).max(1) as u64;
                 let activity = lock(&self.state).activity.get(&cwd).copied().unwrap_or(0);
-                needs_initial || activity != seen_activity || ticks >= 2u64.saturating_pow(streak).min(max_idle)
+                needs_initial
+                    || activity != seen_activity
+                    || ticks >= 2u64.saturating_pow(streak).min(max_idle)
             };
             if run {
-                let result = self.refresh_remote_status(&cwd, !configured.is_zero(), &mut last_digest).await;
+                let result = self
+                    .refresh_remote_status(&cwd, !configured.is_zero(), &mut last_digest)
+                    .await;
+                if let Err(error) = &result {
+                    eprintln!(
+                        "vcs: remote status poll failed for {cwd}: {}",
+                        error.message()
+                    );
+                }
                 let activity = lock(&self.state).activity.get(&cwd).copied().unwrap_or(0);
                 if result.is_ok() {
                     needs_initial = false;
                     failures = 0;
-                    streak = if activity == seen_activity { (streak + 1).min(30) } else { 0 };
+                    streak = if activity == seen_activity {
+                        (streak + 1).min(30)
+                    } else {
+                        0
+                    };
                 } else {
                     streak = 0;
                     failures += 1;
@@ -688,7 +875,12 @@ impl Broadcaster {
     }
 
     /// `subscribeVcsStatus`.
-    pub async fn stream_status(self: &Arc<Self>, raw_cwd: &str, include_remote: bool, omit_files: bool) -> Result<mpsc::Receiver<Vec<Value>>, GitCommandError> {
+    pub async fn stream_status(
+        self: &Arc<Self>,
+        raw_cwd: &str,
+        include_remote: bool,
+        omit_files: bool,
+    ) -> Result<mpsc::Receiver<Vec<Value>>, GitCommandError> {
         let cwd = normalize_cwd(raw_cwd);
         let first = {
             let mut state = lock(&self.state);
@@ -746,8 +938,14 @@ impl Broadcaster {
             let state = lock(&self.state);
             (state.status_revision, state.cache.get(&cwd).cloned())
         };
-        let mut latest_local = cached.as_ref().and_then(|c| c.local.as_ref().map(|l| l.value.clone())).unwrap_or(loaded);
-        let mut latest_remote = cached.as_ref().and_then(|c| c.remote.as_ref().map(|r| r.value.clone())).unwrap_or(Value::Null);
+        let mut latest_local = cached
+            .as_ref()
+            .and_then(|c| c.local.as_ref().map(|l| l.value.clone()))
+            .unwrap_or(loaded);
+        let mut latest_remote = cached
+            .as_ref()
+            .and_then(|c| c.remote.as_ref().map(|r| r.value.clone()))
+            .unwrap_or(Value::Null);
         if include_remote {
             self.retain_poller(&cwd, cached.as_ref().is_none_or(|c| c.remote.is_none()));
         }
@@ -759,16 +957,22 @@ impl Broadcaster {
                 tokio::select! {
                     () = tx.closed() => break,
                     change = changes.recv() => match change {
-                        Ok(change) => {
-                            if change.cwd != cwd || change.revision <= snapshot_revision {
-                                continue;
+                        Ok(first) => {
+                            // Changes already waiting go out in one chunk, as Effect streams do.
+                            let mut batch = Vec::new();
+                            let mut next = Some(first);
+                            while let Some(change) = next.take() {
+                                if change.cwd == cwd && change.revision > snapshot_revision {
+                                    match change.event["_tag"].as_str() {
+                                        Some("localUpdated") => latest_local = change.event["local"].clone(),
+                                        Some("remoteUpdated") => latest_remote = change.event["remote"].clone(),
+                                        _ => {}
+                                    }
+                                    batch.push(project_event(&change.event, omit_files));
+                                }
+                                next = changes.try_recv().ok();
                             }
-                            match change.event["_tag"].as_str() {
-                                Some("localUpdated") => latest_local = change.event["local"].clone(),
-                                Some("remoteUpdated") => latest_remote = change.event["remote"].clone(),
-                                _ => {}
-                            }
-                            if tx.send(vec![project_event(&change.event, omit_files)]).await.is_err() {
+                            if !batch.is_empty() && tx.send(batch).await.is_err() {
                                 break;
                             }
                         }
@@ -794,7 +998,10 @@ impl Broadcaster {
     }
 
     /// `subscribeVcsBranch`.
-    pub async fn stream_branch(self: &Arc<Self>, raw_cwd: &str) -> Result<mpsc::Receiver<Vec<Value>>, GitCommandError> {
+    pub async fn stream_branch(
+        self: &Arc<Self>,
+        raw_cwd: &str,
+    ) -> Result<mpsc::Receiver<Vec<Value>>, GitCommandError> {
         let cwd = normalize_cwd(raw_cwd);
         let mut changes = self.branch_changes.subscribe();
         self.retain_head_watcher(&cwd);
