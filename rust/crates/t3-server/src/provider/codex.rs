@@ -14,10 +14,12 @@ use tokio::sync::mpsc;
 
 use super::acp::{AcpClient, Inbound, Spawn};
 use super::codex_adapter::{self, CodexContext, CodexTurn, Pending};
+use super::mcp::McpLease;
 use super::{
     Event, ProviderError, Providers, RunStartContext, Writer, begin_run, canonical_session,
     checkpoint_effects, failed, finalize, instance_config, lock, run_settled, session_events,
 };
+use crate::mcp::sessions::McpProviderSessionConfig;
 use crate::orchestration::str_field;
 use crate::time::now_iso;
 
@@ -147,16 +149,42 @@ pub fn turn_permissions(runtime_mode: &str) -> (Value, &'static str, Value) {
     }
 }
 
+/// `request_secret` can wait an hour; Codex's MCP timeout stays above that.
+const T3_MCP_TOOL_TIMEOUT_SEC: u64 = 65 * 60;
+const T3_MCP_SERVER: &str = "t3-code";
+/// Holds the T3 tools Codex must call directly, never from Code Mode.
+const T3_DIRECT_MCP_SERVER: &str = "t3-code-direct";
+/// `CODEX_DIRECT_ONLY_T3_TOOLS`.
+const DIRECT_ONLY_T3_TOOLS: [&str; 2] = ["t3_thread_wait", "delegate_task"];
+/// `MCP_DIRECT_TOOLS_HEADER`.
+const DIRECT_TOOLS_HEADER: &str = "t3-direct-tools";
+
 /// T3 Code's own MCP servers for a thread, as `thread/start` config entries
-/// (`mcp_servers.t3-code`, `mcp_servers.t3-code-direct`).
-///
-/// This is where the thread-bound MCP server and its token plug in once the server issues
-/// per-session MCP tokens: return the two entries the TS adapter builds in
-/// `codexThreadRuntimeParams` (url `<origin>/mcp`, `http_headers.Authorization: Bearer <token>`,
-/// `tool_timeout_sec: 3900`, the direct server's `t3-direct-tools` header and tool split). Until
-/// then turns run without T3 tools, which the TS adapter also tolerates.
-fn t3_mcp_config(_thread_id: &str) -> Map<String, Value> {
-    Map::new()
+/// (`codexThreadRuntimeParams`): `t3-code`, and a direct-only registration of the tools Code
+/// Mode would otherwise run as nested calls.
+fn t3_mcp_config(session: Option<&McpProviderSessionConfig>) -> Map<String, Value> {
+    let mut config = Map::new();
+    let Some(session) = session else {
+        return config;
+    };
+    let server = |headers: Value| {
+        json!({
+            "url": session.endpoint,
+            "tool_timeout_sec": T3_MCP_TOOL_TIMEOUT_SEC,
+            "http_headers": headers,
+        })
+    };
+    let mut t3 = server(json!({"Authorization": session.authorization_header}));
+    t3["disabled_tools"] = json!(DIRECT_ONLY_T3_TOOLS);
+    let mut direct = server(json!({
+        "Authorization": session.authorization_header,
+        DIRECT_TOOLS_HEADER: "1",
+    }));
+    direct["enabled_tools"] = json!(DIRECT_ONLY_T3_TOOLS);
+    direct["omit_tools_from"] = json!(["code_mode", "deferred"]);
+    config.insert(format!("mcp_servers.{T3_MCP_SERVER}"), t3);
+    config.insert(format!("mcp_servers.{T3_DIRECT_MCP_SERVER}"), direct);
+    config
 }
 
 pub struct CodexSession {
@@ -173,6 +201,8 @@ pub struct CodexSession {
     turns: Mutex<HashMap<String, Arc<ActiveTurn>>>,
     /// Turns started per app thread; the idle detach only fires if none started since.
     thread_turns: Mutex<HashMap<String, u64>>,
+    /// The MCP credential each attached thread's config carries, held while this app-server runs.
+    mcp: Mutex<HashMap<String, McpLease>>,
 }
 
 /// What `startupPhase` describes (`currentStartupPhase`): a thread resuming, else the latest
@@ -273,7 +303,28 @@ impl Sessions {
             .collect();
         for session in sessions {
             session.client.shutdown(Duration::from_secs(2)).await;
+            lock(&session.mcp).clear();
         }
+    }
+
+    /// `provider-session.detach` for one thread of the shared app-server: the thread is unloaded
+    /// (`unloadThread`); its MCP credential stays with the live app-server unless revoked.
+    pub async fn detach(&self, provider_session_id: &str, thread_id: &str, revoke: bool) -> bool {
+        let Some(session) = self.find(provider_session_id).await else {
+            return false;
+        };
+        if revoke {
+            lock(&session.mcp).remove(thread_id);
+        }
+        let native = lock(&session.phase)
+            .app_by_native
+            .iter()
+            .find(|(_, app)| *app == thread_id)
+            .map(|(native, _)| native.clone());
+        if let Some(native) = native {
+            session.unload(&native, thread_id).await;
+        }
+        true
     }
 }
 
@@ -358,6 +409,7 @@ async fn open_session(
         loaded: Mutex::new(HashSet::new()),
         turns: Mutex::new(HashMap::new()),
         thread_turns: Mutex::new(HashMap::new()),
+        mcp: Mutex::new(HashMap::new()),
     });
     let routed = Arc::downgrade(&session);
     let weak_providers = Arc::downgrade(providers);
@@ -381,10 +433,8 @@ async fn open_session(
                 && method == "mcpServer/startupStatus/updated"
             {
                 let events = session.on_mcp_startup(params);
-                if let Some(providers) = weak_providers.upgrade()
-                    && !events.is_empty()
-                {
-                    let _ = providers.engine().write(events, Vec::new()).await;
+                if let Some(providers) = weak_providers.upgrade() {
+                    let _ = write_by_thread(providers.engine(), events).await;
                 }
                 continue;
             }
@@ -392,6 +442,8 @@ async fn open_session(
                 for (_, route) in lock(&session.routes).drain() {
                     let _ = route.send(Inbound::Exited);
                 }
+                // Credentials end with the process that held them.
+                lock(&session.mcp).clear();
                 break;
             }
             let route = thread_id.and_then(|id| lock(&session.routes).get(&id).cloned());
@@ -428,7 +480,9 @@ fn thread_config(
     thread_id: &str,
     effort: Option<&str>,
     codex_config: &Value,
+    mcp: Option<&McpProviderSessionConfig>,
 ) -> Map<String, Value> {
+    let mcp_config = t3_mcp_config(mcp);
     let mut config = Map::new();
     config.insert("tools.update_plan.enabled".into(), json!(true));
     config.insert("mcp_optional_startup_grace_ms".into(), json!(10000));
@@ -443,15 +497,16 @@ fn thread_config(
         "shell_environment_policy.set.T3CODE_THREAD_ID".into(),
         json!(thread_id),
     );
-    // User stdio MCP servers see the thread too.
+    // User stdio MCP servers see the thread too. Codex splits override keys on every dot, and
+    // may apply overlapping parent and child overrides in either order.
     for (name, server) in codex_config["mcp_servers"]
         .as_object()
         .into_iter()
         .flatten()
     {
-        if server
-            .get("command")
-            .is_some_and(|command| !command.is_null())
+        if !name.contains('.')
+            && server.get("command").is_some_and(Value::is_string)
+            && !mcp_config.contains_key(&format!("mcp_servers.{name}"))
         {
             config.insert(
                 format!("mcp_servers.{name}.env.T3CODE_THREAD_ID"),
@@ -459,7 +514,7 @@ fn thread_config(
             );
         }
     }
-    config.extend(t3_mcp_config(thread_id));
+    config.extend(mcp_config);
     config
 }
 
@@ -496,16 +551,15 @@ pub(crate) async fn start_turn(
         attached
     };
     let write = |events: Vec<Event>| async {
-        if events.is_empty() {
-            return Ok(());
-        }
-        providers
-            .engine()
-            .write(events, Vec::new())
+        write_by_thread(providers.engine(), events)
             .await
-            .map(|_| ())
             .map_err(|error| failed(error.to_string()))
     };
+    if attached && let Some((credential, _)) = start.prepare_mcp(providers, false) {
+        let lease = providers.mcp.hold(&credential);
+        lock(&session.mcp).insert(start.thread_id.clone(), lease);
+    }
+    let mcp = providers.mcp.read(&start.thread_id);
     if attached {
         let payload = lock(&session.payload).clone();
         write(vec![
@@ -528,7 +582,7 @@ pub(crate) async fn start_turn(
             let (approval, reviewer, sandbox) = turn_permissions(&start.runtime_mode);
             let mut params = json!({
                 "threadId": native,
-                "config": thread_config(&start.thread_id, effort.as_deref(), &codex_config),
+                "config": thread_config(&start.thread_id, effort.as_deref(), &codex_config, mcp.as_ref()),
                 "cwd": start.cwd,
                 "model": model,
                 "approvalsReviewer": reviewer,
@@ -562,7 +616,7 @@ pub(crate) async fn start_turn(
                 .request(
                     "thread/start",
                     json!({
-                        "config": thread_config(&start.thread_id, effort.as_deref(), &codex_config),
+                        "config": thread_config(&start.thread_id, effort.as_deref(), &codex_config, mcp.as_ref()),
                         "cwd": start.cwd,
                         "model": model,
                         "threadSource": "user",
@@ -717,7 +771,15 @@ async fn run_turn(
         phase.open.insert(native_thread_id.clone());
         phase.forget_starting(&native_thread_id);
     }
-    let mut opening = session.report_phase();
+    // Other attached threads see the shared session change in their own commits.
+    let (mut opening, others): (Vec<Event>, Vec<Event>) = session
+        .report_phase()
+        .into_iter()
+        .partition(|event| event.thread_id == started.thread_id);
+    if !others.is_empty() {
+        let engine = engine.clone();
+        tokio::spawn(async move { write_by_thread(&engine, others).await });
+    }
     opening.push(turn.started_event());
     writer.emit(opening);
     let client = session.client.clone();
@@ -834,6 +896,25 @@ async fn run_turn(
     });
 }
 
+/// Commits events one thread at a time: a commit is published to one thread's subscribers, so
+/// the shared session's update for every attached thread must not go out as one batch.
+async fn write_by_thread(
+    engine: &super::Engine,
+    events: Vec<Event>,
+) -> Result<(), crate::orchestration::engine::CommitError> {
+    let mut batch: Vec<Event> = Vec::new();
+    for event in events {
+        if batch
+            .last()
+            .is_some_and(|last| last.thread_id != event.thread_id)
+        {
+            engine.write(std::mem::take(&mut batch), Vec::new()).await?;
+        }
+        batch.push(event);
+    }
+    engine.write(batch, Vec::new()).await
+}
+
 /// Unloads a thread that ran no turn for [`super::IDLE_TIMEOUT`] from the shared app-server
 /// (`thread/unsubscribe`) and records `provider-session.detached`; its next turn resumes it.
 async fn detach_idle(
@@ -847,19 +928,7 @@ async fn detach_idle(
     if lock(&session.thread_turns).get(thread_id).copied() != generation {
         return;
     }
-    let _ = session
-        .client
-        .request("thread/unsubscribe", json!({"threadId": native_thread_id}))
-        .await;
-    lock(&session.loaded).remove(native_thread_id);
-    lock(&session.routes).remove(native_thread_id);
-    lock(&session.bound).retain(|bound| bound != thread_id);
-    {
-        let mut phase = lock(&session.phase);
-        phase.app_by_native.remove(native_thread_id);
-        phase.forget_starting(native_thread_id);
-    }
-    lock(&session.thread_turns).remove(thread_id);
+    session.unload(native_thread_id, thread_id).await;
     let now = now_iso();
     let event = Event::new(
         thread_id,
@@ -879,6 +948,24 @@ async fn detach_idle(
 }
 
 impl CodexSession {
+    /// Unloads a thread from the app-server (`thread/unsubscribe`) and forgets it; its next turn
+    /// attaches and resumes it.
+    async fn unload(&self, native_thread_id: &str, thread_id: &str) {
+        let _ = self
+            .client
+            .request("thread/unsubscribe", json!({"threadId": native_thread_id}))
+            .await;
+        lock(&self.loaded).remove(native_thread_id);
+        lock(&self.routes).remove(native_thread_id);
+        lock(&self.bound).retain(|bound| bound != thread_id);
+        {
+            let mut phase = lock(&self.phase);
+            phase.app_by_native.remove(native_thread_id);
+            phase.forget_starting(native_thread_id);
+        }
+        lock(&self.thread_turns).remove(thread_id);
+    }
+
     /// Republishes the session to every attached thread when its startup phase changed
     /// (`reportStartupPhase`).
     fn report_phase(&self) -> Vec<Event> {
@@ -972,9 +1059,40 @@ mod tests {
             "t1",
             Some("medium"),
             &json!({"mcp_servers": {"local": {"command": "x"}, "remote": {"url": "http://x"}}}),
+            None,
         );
         assert_eq!(config["mcp_servers.local.env.T3CODE_THREAD_ID"], "t1");
         assert!(!config.contains_key("mcp_servers.remote.env.T3CODE_THREAD_ID"));
         assert_eq!(config["model_reasoning_effort"], "medium");
+    }
+
+    #[test]
+    fn t3_mcp_servers_match_the_ts_adapter() {
+        let session = McpProviderSessionConfig {
+            environment_id: "env".into(),
+            thread_id: "t1".into(),
+            provider_session_id: "psid".into(),
+            provider_instance_id: "codex".into(),
+            endpoint: "http://127.0.0.1:3773/mcp".into(),
+            authorization_header: "Bearer TOKEN".into(),
+            capabilities: vec![],
+        };
+        let config = thread_config(
+            "t1",
+            None,
+            &json!({"mcp_servers": {"t3-code": {"command": "x"}, "a.b": {"command": "y"}}}),
+            Some(&session),
+        );
+        assert_eq!(
+            serde_json::to_string(&config["mcp_servers.t3-code"]).unwrap(),
+            r#"{"url":"http://127.0.0.1:3773/mcp","tool_timeout_sec":3900,"http_headers":{"Authorization":"Bearer TOKEN"},"disabled_tools":["t3_thread_wait","delegate_task"]}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&config["mcp_servers.t3-code-direct"]).unwrap(),
+            r#"{"url":"http://127.0.0.1:3773/mcp","tool_timeout_sec":3900,"http_headers":{"Authorization":"Bearer TOKEN","t3-direct-tools":"1"},"enabled_tools":["t3_thread_wait","delegate_task"],"omit_tools_from":["code_mode","deferred"]}"#
+        );
+        // T3's own names and dotted names get no per-thread env override.
+        assert!(!config.contains_key("mcp_servers.t3-code.env.T3CODE_THREAD_ID"));
+        assert!(!config.keys().any(|key| key.starts_with("mcp_servers.a.b")));
     }
 }

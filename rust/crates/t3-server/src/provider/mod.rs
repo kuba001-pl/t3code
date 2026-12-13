@@ -9,10 +9,12 @@
 
 pub mod acp;
 pub mod acp_adapter;
+pub mod child;
 pub mod claude;
 pub mod claude_adapter;
 pub mod codex;
 pub mod codex_adapter;
+pub mod mcp;
 pub mod status;
 pub mod stream_json;
 pub mod streaming;
@@ -135,6 +137,8 @@ pub struct Providers {
     claude: claude::Sessions,
     /// Provider status probes for the config's provider list.
     pub status: Arc<status::Status>,
+    /// Thread-bound credentials for T3's own MCP server.
+    pub mcp: Arc<mcp::McpSessions>,
 }
 
 /// Everything a run start reads, in one snapshot.
@@ -154,9 +158,33 @@ pub(crate) struct RunStartContext {
     pub project_id: String,
     /// The project's `responseStreamingMode`.
     pub streaming: streaming::Mode,
+    /// A delegated child task's thread.
+    pub subagent: bool,
 }
 
 impl RunStartContext {
+    /// `prepareMcpSession` for this run's thread: its credential, reused or issued now (`true`).
+    pub fn prepare_mcp(
+        &self,
+        providers: &Providers,
+        background_wait: bool,
+    ) -> Option<(crate::mcp::sessions::McpProviderSessionConfig, bool)> {
+        let access = mcp::access(
+            &read_settings(&providers.engine.config.settings_path()),
+            &self.project_id,
+        );
+        providers
+            .mcp
+            .prepare(&crate::mcp::sessions::CredentialRequest {
+                thread_id: &self.thread_id,
+                provider_instance_id: self.instance_id(),
+                browser_tools: access.browser,
+                device_tools: access.device,
+                background_wait,
+                subagent: self.subagent,
+            })
+    }
+
     pub fn instance_id(&self) -> &str {
         str_field(&self.run, "providerInstanceId").unwrap_or_default()
     }
@@ -255,6 +283,7 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
             .unwrap_or_default()
             .to_owned(),
         streaming: streaming::Mode::Paragraph,
+        subagent: thread["lineage"]["relationshipToParent"] == "subagent",
     })
 }
 
@@ -433,6 +462,7 @@ impl Providers {
             codex: codex::Sessions::default(),
             claude: claude::Sessions::default(),
             status,
+            mcp: Arc::default(),
         }
     }
 
@@ -472,6 +502,8 @@ impl Providers {
         let driver = str_field(&start.provider_thread, "driver")
             .unwrap_or("acpRegistry")
             .to_owned();
+        // A provider turn keeps the thread's MCP credential alive however long it goes unused.
+        self.mcp.touch(&start.thread_id);
         match driver.as_str() {
             "codex" => codex::start_turn(self, start, run_id).await,
             "claudeAgent" => claude::start_turn(self, start, run_id).await,
@@ -854,12 +886,24 @@ impl Providers {
         }
     }
 
-    /// The `provider-session.detach` effect: an agent session serves one thread, so detaching
-    /// it releases the process. Nothing is recorded for the detached thread.
-    pub async fn detach(&self, provider_session_id: &str) {
-        let session = self.sessions.lock().await.remove(provider_session_id);
-        if let Some(session) = session {
-            session.client.kill().await;
+    /// The `provider-session.detach` effect. A Claude or ACP session serves one thread, so
+    /// detaching releases its process; a thread detached from Codex's shared app-server is
+    /// unloaded from it. Nothing is recorded for the detached thread. Archiving or deleting the
+    /// thread also revokes its MCP credential (`revokeMcpCredential`).
+    pub async fn detach(&self, thread_id: &str, provider_session_id: &str, revoke_mcp: bool) {
+        if !self
+            .codex
+            .detach(provider_session_id, thread_id, revoke_mcp)
+            .await
+            && !self.claude.detach(provider_session_id).await
+        {
+            let session = self.sessions.lock().await.remove(provider_session_id);
+            if let Some(session) = session {
+                session.client.kill().await;
+            }
+        }
+        if revoke_mcp {
+            self.mcp.clear(thread_id, None);
         }
     }
 

@@ -236,7 +236,7 @@ pub struct Auth {
     pub descriptor: Value,
     trusted_origins: Vec<String>,
     /// `McpSessionRegistry`: launched agents' thread-bound `/mcp` credentials.
-    pub thread_credentials: crate::mcp::registry::Registry,
+    pub thread_credentials: std::sync::Arc<crate::mcp::registry::Registry>,
 }
 
 type HmacSha256 = Hmac<Sha256>;
@@ -292,7 +292,7 @@ impl Auth {
             legacy_cookie_name,
             descriptor,
             trusted_origins,
-            thread_credentials: crate::mcp::registry::Registry::new(),
+            thread_credentials: std::sync::Arc::default(),
         }
     }
 

@@ -433,7 +433,11 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
         "provider-session.detach" => {
             orchestrator
                 .providers
-                .detach(str_field(payload, "providerSessionId").unwrap_or_default())
+                .detach(
+                    &effect.thread_id,
+                    str_field(payload, "providerSessionId").unwrap_or_default(),
+                    payload["revokeMcpCredential"] == true,
+                )
                 .await;
             Ok(())
         }

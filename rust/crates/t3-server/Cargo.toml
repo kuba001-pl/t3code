@@ -24,6 +24,7 @@ icu_properties = "2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 regex = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
+rustix = { version = "1", features = ["process"] }
 serde.workspace = true
 # float_roundtrip: stored doubles (e.g. thread `opens.score`) must re-encode bit-exactly.
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
