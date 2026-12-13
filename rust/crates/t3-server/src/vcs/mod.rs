@@ -1,6 +1,187 @@
-//! Version control: the git process runner, status broadcasting, refs and worktrees
-//! (`apps/server/src/vcs`, `apps/server/src/git`).
+//! Version control RPCs: `vcs.*`, `subscribeVcsStatus`, `subscribeVcsBranch`
+//! (`apps/server/src/vcs`, `apps/server/src/git`; handlers in `apps/server/src/ws.ts`). Scopes
+//! follow `RpcAuthorization.ts` and `CLIENT_GUARDED_RPC_SCOPES`.
 
+// Errors carry the whole wire context and are built once per failed request.
+#![allow(clippy::result_large_err)]
+
+pub mod binary_format;
+pub mod broadcaster;
 pub mod driver;
 pub mod git;
 pub mod process;
+pub mod refs;
+pub mod status;
+
+use serde_json::{Value, json};
+
+use crate::SharedState;
+use crate::auth::Session;
+use crate::rpc::Reply;
+use crate::workspace::wire::{die, fail, non_blank, require, success};
+
+const READ: &str = "orchestration:read";
+const SOURCE_CONTROL: &str = "source-control:write";
+
+fn scope(tag: &str) -> Option<&'static str> {
+    Some(match tag {
+        "subscribeVcsStatus" | "subscribeVcsBranch" | "vcs.refreshBranch" | "vcs.refreshStatus"
+        | "vcs.listRefs" => READ,
+        "vcs.pull" | "vcs.createWorktree" | "vcs.removeWorktree" | "vcs.createRef"
+        | "vcs.switchRef" | "vcs.init" => SOURCE_CONTROL,
+        _ => return None,
+    })
+}
+
+/// Handles `tag` if it is a VCS method.
+pub async fn dispatch(
+    state: &SharedState,
+    session: &Session,
+    tag: &str,
+    payload: &Value,
+) -> Option<Reply> {
+    let scope = scope(tag)?;
+    if let Some(denied) = require(session, &[scope]) {
+        return Some(denied);
+    }
+    let broadcaster = broadcaster::get();
+    broadcaster.set_settings_path(state.config.settings_path());
+    Some(match handle(state, tag, payload).await {
+        Ok(reply) | Err(reply) => reply,
+    })
+}
+
+fn git_error(error: &driver::GitCommandError) -> Reply {
+    fail(error.to_wire())
+}
+
+async fn handle(state: &SharedState, tag: &str, payload: &Value) -> Result<Reply, Reply> {
+    let broadcaster = broadcaster::get();
+    let cwd = non_blank(payload, "cwd")?;
+    Ok(match tag {
+        "subscribeVcsStatus" => {
+            let include_remote = payload["includeRemote"].as_bool() != Some(false);
+            let omit_files = payload["omitWorkingTreeFiles"].as_bool() == Some(true);
+            match broadcaster.stream_status(cwd, include_remote, omit_files).await {
+                Ok(rx) => Reply::Feed(rx),
+                Err(error) => git_error(&error),
+            }
+        }
+        "subscribeVcsBranch" => match broadcaster.stream_branch(cwd).await {
+            Ok(rx) => Reply::Feed(rx),
+            Err(error) => git_error(&error),
+        },
+        "vcs.refreshBranch" => match broadcaster.refresh_branch(cwd).await {
+            Ok(()) => success(Value::Null),
+            Err(error) => git_error(&error),
+        },
+        "vcs.refreshStatus" => {
+            let local_only = payload["localOnly"].as_bool() == Some(true);
+            match broadcaster.refresh_status(cwd, local_only).await {
+                Ok(result) if payload["omitResult"].as_bool() == Some(true) => {
+                    let mut omitted = json!({"omitted": true});
+                    if let Some(digest) = result.get("refsDigest") {
+                        omitted["refsDigest"] = digest.clone();
+                    }
+                    success(omitted)
+                }
+                Ok(result) => success(result),
+                Err(error) => git_error(&error),
+            }
+        }
+        "vcs.listRefs" => match refs::list_refs(payload).await {
+            Ok(result) => success(result),
+            Err(error) => git_error(&error),
+        },
+        "vcs.pull" => match refs::pull_current_branch(cwd).await {
+            Ok(result) => {
+                broadcaster.refresh_git_status(cwd).await;
+                success(result)
+            }
+            Err(error) => git_error(&error),
+        },
+        "vcs.createRef" => {
+            let ref_name = non_blank(payload, "refName")?;
+            let switch = payload["switchRef"].as_bool() == Some(true);
+            match refs::create_ref(cwd, ref_name, switch).await {
+                Ok(result) => {
+                    if switch {
+                        broadcaster.refresh_after_checkout(cwd).await;
+                    } else {
+                        broadcaster.refresh_git_status(cwd).await;
+                    }
+                    success(result)
+                }
+                Err(error) => git_error(&error),
+            }
+        }
+        "vcs.switchRef" => {
+            let ref_name = non_blank(payload, "refName")?;
+            match refs::switch_ref(cwd, ref_name).await {
+                Ok(result) => {
+                    broadcaster.refresh_after_checkout(cwd).await;
+                    success(result)
+                }
+                Err(error) => git_error(&error),
+            }
+        }
+        "vcs.init" => {
+            match payload["kind"].as_str() {
+                None | Some("git") => {}
+                Some(kind) => {
+                    let detail = if kind == "unknown" {
+                        "A concrete VCS driver kind is required for repository provisioning."
+                    } else {
+                        "This server provisions Git repositories only."
+                    };
+                    return Err(fail(json!({
+                        "_tag": "VcsUnsupportedOperationError",
+                        "operation": "VcsProvisioningService.resolveRequestedKind",
+                        "kind": kind,
+                        "detail": detail,
+                    })));
+                }
+            }
+            let run = process::Run {
+                max_output_bytes: Some(64 * 1024),
+                ..process::Run::git("GitVcsDriver.initRepository", cwd, &["init"]).timeout(10_000)
+            };
+            match process::run(run).await {
+                Ok(_) => {
+                    broadcaster.refresh_git_status(cwd).await;
+                    success(Value::Null)
+                }
+                Err(error) => fail(error.fields),
+            }
+        }
+        "vcs.createWorktree" => {
+            if !payload.get("path").is_some_and(Value::is_null) {
+                return Err(die("Expected null, got a path\n  at [\"path\"]"));
+            }
+            let directory = crate::workspace::known::worktrees_directory(state);
+            match refs::create_worktree(payload, &directory).await {
+                Ok(result) => {
+                    broadcaster.refresh_git_status(cwd).await;
+                    success(result)
+                }
+                Err(error) => git_error(&error),
+            }
+        }
+        "vcs.removeWorktree" => {
+            let path = non_blank(payload, "path")?;
+            let force = payload["force"].as_bool() == Some(true);
+            match refs::remove_worktree(cwd, path, force).await {
+                Ok(()) => {
+                    let removed = path.to_owned();
+                    let broadcaster = broadcaster.clone();
+                    tokio::spawn(async move {
+                        let _ = broadcaster.refresh_local_status(&removed).await;
+                    });
+                    success(Value::Null)
+                }
+                Err(error) => git_error(&error),
+            }
+        }
+        _ => die(format!("Unknown request tag: {tag}")),
+    })
+}

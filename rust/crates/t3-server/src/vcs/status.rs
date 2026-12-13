@@ -363,9 +363,11 @@ pub async fn local_status(cwd: &str, include_branch_changes: bool) -> Result<Val
         Some(root) => Some(root),
         None => driver::repository_paths(cwd).await.map(|p| p.worktree_root),
     };
+    // GIT_OPTIONAL_LOCKS=0: a status read must not rewrite the index, which the HEAD watch
+    // treats as a commit.
     let status_future = driver::exec("GitVcsDriver.statusDetails.status", cwd, &status_args, Opts {
         max_output_bytes: Some(REVIEW_METADATA_MAX_OUTPUT_BYTES),
-        env: vec![("LANGUAGE".into(), "C".into())],
+        env: vec![("LANGUAGE".into(), "C".into()), ("GIT_OPTIONAL_LOCKS".into(), "0".into())],
         ..Opts::lenient()
     });
     let numstat_future = async {

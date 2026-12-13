@@ -7090,6 +7090,7 @@ dependencies = [
  "icu_normalizer",
  "icu_properties",
  "image",
+ "notify",
  "regex",
  "rusqlite",
  "serde",

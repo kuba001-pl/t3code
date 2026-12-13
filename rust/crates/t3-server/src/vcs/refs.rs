@@ -227,13 +227,16 @@ fn checkout_failure_detail(stderr: &str) -> &'static str {
 /// `vcs.switchRef`.
 pub async fn switch_ref(cwd: &str, ref_name: &str) -> Result<Value, GitCommandError> {
     let quick = Opts { timeout_ms: Some(5_000), ..Opts::lenient() };
+    let local_ref = format!("refs/heads/{ref_name}");
+    let remote_ref = format!("refs/remotes/{ref_name}");
+    let local_args = ["show-ref", "--verify", "--quiet", local_ref.as_str()];
+    let remote_args = ["show-ref", "--verify", "--quiet", remote_ref.as_str()];
     let (local_exists, remote_exists) = tokio::join!(
-        driver::exec("GitVcsDriver.switchRef.localInputExists", cwd, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{ref_name}")], quick.clone()),
-        driver::exec("GitVcsDriver.switchRef.remoteExists", cwd, &["show-ref", "--verify", "--quiet", &format!("refs/remotes/{ref_name}")], quick.clone()),
+        driver::exec("GitVcsDriver.switchRef.localInputExists", cwd, &local_args, quick.clone()),
+        driver::exec("GitVcsDriver.switchRef.remoteExists", cwd, &remote_args, quick.clone()),
     );
     let local_exists = local_exists?.exit_code == 0;
     let remote_exists = remote_exists?.exit_code == 0;
-    let remote_ref = format!("refs/remotes/{ref_name}");
     let tracking = if remote_exists && !local_exists {
         let result = driver::exec("GitVcsDriver.switchRef.localTrackingBranch", cwd, &["for-each-ref", "--format=%(refname:lstrip=2)\t%(upstream)", "refs/heads"], quick.clone()).await?;
         (result.exit_code == 0)
