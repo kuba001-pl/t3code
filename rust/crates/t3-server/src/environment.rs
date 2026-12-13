@@ -165,6 +165,16 @@ fn capabilities() -> Value {
     json!({
         // `server.probe` answers with serverTime.
         "connectionProbe": true,
+        // `server.getDatabaseStorage` / `server.reclaimDatabaseSpace` (host/storage.rs).
+        "databaseStorage": true,
+        // `server.checkOtlpEndpoint`, `server.checkSecretSource`, `server.getNpmRelease`.
+        "otlpEndpointCheck": true,
+        "secretSourceCheck": true,
+        "npmReleaseLookup": true,
+        // Settings patches take `{ update }` text generator entries.
+        "textGeneratorUpdates": true,
+        // `subscribeHtmlPreviewTheme`.
+        "htmlPreviewTheme": true,
         // `thread.auto-settle.set` is decided as Node does.
         "threadAutoSettleOptOut": true,
         // `thread.stop` stops a thread without a run id.

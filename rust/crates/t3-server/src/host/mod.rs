@@ -4,9 +4,12 @@
 
 pub mod access;
 pub mod agent_mcp;
+pub mod assets;
 pub mod checks;
 pub mod host_resources;
+pub mod keybindings;
 pub mod lifecycle;
+pub mod relay_client;
 pub mod settings;
 pub mod settings_patch;
 pub mod settings_secrets;
@@ -42,10 +45,13 @@ pub struct HostState {
     next_theme: std::sync::atomic::AtomicU64,
     /// The latest storage cleanup report (`StorageCleanup.reports`).
     pub cleanup_reports: tokio::sync::watch::Sender<Value>,
+    /// `{keybindings, issues}` after each keybindings write (`Keybindings.streamChanges`).
+    keybinding_changes: tokio::sync::broadcast::Sender<Value>,
 }
 
 impl HostState {
     pub fn new(config: &crate::config::ServerConfig, environment: &Value) -> Self {
+        keybindings::sync_defaults_on_startup(&config.keybindings_path());
         Self {
             settings: settings::SettingsStore::new(config.settings_path(), config.secrets_dir()),
             connections: access::Connections::default(),
@@ -57,6 +63,7 @@ impl HostState {
                 "automatic",
                 &crate::time::now_iso(),
             )),
+            keybinding_changes: tokio::sync::broadcast::channel(8).0,
         }
     }
 
@@ -171,8 +178,13 @@ fn scopes(tag: &str, payload: &Value) -> Option<Vec<&'static str>> {
         | "server.getDatabaseStorage"
         | "server.getStorageCleanupReport"
         | "tools.list" => vec![READ],
-        "server.runStorageCleanup" => vec![SETTINGS_WRITE],
-        "server.reclaimDatabaseSpace" => vec!["environment:maintain"],
+        "server.runStorageCleanup" | "server.upsertKeybinding" | "server.removeKeybinding" => {
+            vec![SETTINGS_WRITE]
+        }
+        "server.reclaimDatabaseSpace"
+        | "server.updateServer"
+        | "server.updateServerWithProgress"
+        | "server.commitDesktopUpdate" => vec!["environment:maintain"],
         "server.checkSecretSource" | "server.checkOtlpEndpoint" => vec![SETTINGS_WRITE],
         "server.listTextGeneratorModels" => {
             if payload.get("config").is_some_and(contains_secret_reference) {
@@ -182,6 +194,7 @@ fn scopes(tag: &str, payload: &Value) -> Option<Vec<&'static str>> {
             }
         }
         "tools.agentMcpServers" => vec![PROVIDERS_MANAGE],
+        "cloud.getRelayClientStatus" => vec!["relay:read"],
         "server.updateSettings" => settings_update_scopes(payload),
         "subscribeAuthAccess" => vec!["access:read"],
         "secrets.answerRequest" => {
@@ -203,6 +216,9 @@ pub async fn dispatch(
     tag: &str,
     payload: &Value,
 ) -> Option<Reply> {
+    if let Some(reply) = assets::dispatch(state, session, tag, payload).await {
+        return Some(reply);
+    }
     let required = scopes(tag, payload)?;
     if let Some(denied) = require(session, &required) {
         return Some(denied);
@@ -329,6 +345,9 @@ async fn handle(
             )}))
         }
         "tools.agentMcpServers" => success(agent_mcp::list()),
+        "cloud.getRelayClientStatus" => {
+            success(relay_client::resolve(&state.config.base_dir).await)
+        }
         "tools.list" => match tools_list::list(state, payload).await {
             Ok(list) => success(list),
             Err(error) => fail(error),
@@ -344,6 +363,34 @@ async fn handle(
         "server.reclaimDatabaseSpace" => fail(storage::reclaim_error(&state.config)),
         "server.getStorageCleanupReport" => storage::subscribe_cleanup_reports(state),
         "server.runStorageCleanup" => success(storage::run_cleanup(state)),
+        "server.upsertKeybinding" | "server.removeKeybinding" => {
+            let path = state.config.keybindings_path();
+            let result = if tag == "server.upsertKeybinding" {
+                keybindings::upsert(&path, payload)
+            } else {
+                keybindings::remove(&path, payload)
+            };
+            match result {
+                Ok(result) => {
+                    let loaded = keybindings::load(&path);
+                    let _ = host
+                        .keybinding_changes
+                        .send(json!({"keybindings": loaded.keybindings, "issues": loaded.issues}));
+                    success(keybindings::compact_result(result, payload))
+                }
+                Err(error) => fail(error),
+            }
+        }
+        // `ServerSelfUpdate`: this server runs neither under the desktop app nor the background
+        // service launcher, so it answers as a hand-started Node server does.
+        "server.updateServer" | "server.updateServerWithProgress" => fail(json!({
+            "_tag": "ServerSelfUpdateError",
+            "reason": "Remote updates require the T3 Code background service. Run `t3 service install` on the server machine.",
+        })),
+        "server.commitDesktopUpdate" => fail(json!({
+            "_tag": "ServerSelfUpdateError",
+            "reason": "This server cannot commit a desktop app update.",
+        })),
         "secrets.answerRequest" => answer_request(state, payload, RequestKind::Secret).await,
         "agentFeedback.answerRequest" => {
             answer_request(state, payload, RequestKind::Feedback).await
@@ -367,8 +414,34 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
     let mut changes = state.host.settings.subscribe();
     let config = state.config.clone();
     let mut last_sent = crate::settings_redaction::redact(&state.host.settings.get(), client);
+    let overrides_only = payload.get("keybindingsOverridesOnly") == Some(&json!(true))
+        && payload
+            .get("keybindingsDefaultsDigest")
+            .and_then(Value::as_str)
+            == Some(keybindings::defaults_digest());
+    let mut keybinding_changes = state.host.keybinding_changes.subscribe();
+    let loaded = keybindings::load(&state.config.keybindings_path());
+    let compacted = overrides_only
+        .then(|| keybindings::extract_overrides(&loaded.keybindings))
+        .flatten();
+    // `compactSnapshot` only when something was compacted (`withCompactServerConfigStream`).
+    first["type"] = json!(if sparse || compacted.is_some() {
+        "compactSnapshot"
+    } else {
+        "snapshot"
+    });
     // The snapshot carries the decoded settings, sparse only for a sparse subscriber.
     if let Some(snapshot) = first["config"].as_object_mut() {
+        snapshot.remove("keybindingsOverridesOnly");
+        let is_compacted = compacted.is_some();
+        snapshot.insert(
+            "keybindings".into(),
+            compacted.unwrap_or_else(|| loaded.keybindings.clone()),
+        );
+        if is_compacted {
+            snapshot.insert("keybindingsOverridesOnly".into(), json!(true));
+        }
+        snapshot.insert("issues".into(), loaded.issues.clone());
         snapshot.remove("settings");
         snapshot.remove("sparseSettings");
         if sparse {
@@ -411,6 +484,19 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
                     };
                     last_sent = redacted;
                     event
+                }
+                change = keybinding_changes.recv() => {
+                    let Ok(change) = change else {
+                        continue;
+                    };
+                    let mut payload = change.clone();
+                    if overrides_only
+                        && let Some(extracted) = keybindings::extract_overrides(&change["keybindings"])
+                    {
+                        payload = json!({"keybindings": extracted, "issues": change["issues"],
+                            "overridesOnly": true});
+                    }
+                    json!({"version": 1, "type": "keybindingsUpdated", "payload": payload})
                 }
                 () = tx.closed() => return,
             };
