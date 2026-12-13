@@ -47,19 +47,38 @@ pub struct SteerInput<'a> {
     pub model_selection: Value,
 }
 
-fn payload(connection: &Connection, table: &str, column: &str, id: &str) -> Result<Option<Value>, Refusal> {
+fn payload(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    id: &str,
+) -> Result<Option<Value>, Refusal> {
     read_payload(connection, table, column, id).map_err(sql)
 }
 
-fn run_by_id(connection: &Connection, active: &Value, run_id: &str) -> Result<Option<Value>, Refusal> {
+fn run_by_id(
+    connection: &Connection,
+    active: &Value,
+    run_id: &str,
+) -> Result<Option<Value>, Refusal> {
     if str_field(active, "id") == Some(run_id) {
         return Ok(Some(active.clone()));
     }
-    payload(connection, "orchestration_v2_projection_runs", "run_id", run_id)
+    payload(
+        connection,
+        "orchestration_v2_projection_runs",
+        "run_id",
+        run_id,
+    )
 }
 
 fn message(connection: &Connection, message_id: &str) -> Result<Option<Value>, Refusal> {
-    payload(connection, "orchestration_v2_projection_messages", "message_id", message_id)
+    payload(
+        connection,
+        "orchestration_v2_projection_messages",
+        "message_id",
+        message_id,
+    )
 }
 
 fn attachment_count(message: &Value) -> usize {
@@ -138,7 +157,11 @@ fn group(value: usize) -> String {
 }
 
 /// The running provider turn of an attempt.
-fn running_turn(connection: &Connection, thread_id: &str, attempt_id: &str) -> Result<Option<Value>, Refusal> {
+fn running_turn(
+    connection: &Connection,
+    thread_id: &str,
+    attempt_id: &str,
+) -> Result<Option<Value>, Refusal> {
     connection
         .query_row(
             "SELECT payload_json FROM orchestration_v2_projection_provider_turns
@@ -154,8 +177,15 @@ fn running_turn(connection: &Connection, thread_id: &str, attempt_id: &str) -> R
 }
 
 /// `latestProviderTurnForAttempt` over the turns of the run's root node.
-fn latest_turn(connection: &Connection, thread_id: &str, run: &Value) -> Result<Option<Value>, Refusal> {
-    let (Some(node_id), Some(attempt_id)) = (str_field(run, "rootNodeId"), str_field(run, "activeAttemptId")) else {
+fn latest_turn(
+    connection: &Connection,
+    thread_id: &str,
+    run: &Value,
+) -> Result<Option<Value>, Refusal> {
+    let (Some(node_id), Some(attempt_id)) = (
+        str_field(run, "rootNodeId"),
+        str_field(run, "activeAttemptId"),
+    ) else {
         return Ok(None);
     };
     connection
@@ -173,7 +203,11 @@ fn latest_turn(connection: &Connection, thread_id: &str, run: &Value) -> Result<
 }
 
 /// `hasRunInterruptRequest`: Stop reached the run.
-pub fn stop_reached(connection: &Connection, thread_id: &str, run_id: &str) -> Result<bool, Refusal> {
+pub fn stop_reached(
+    connection: &Connection,
+    thread_id: &str,
+    run_id: &str,
+) -> Result<bool, Refusal> {
     connection
         .query_row(
             "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items
@@ -187,7 +221,12 @@ pub fn stop_reached(connection: &Connection, thread_id: &str, run_id: &str) -> R
 
 fn provider_thread(connection: &Connection, run: &Value) -> Result<Option<Value>, Refusal> {
     match str_field(run, "providerThreadId") {
-        Some(id) => payload(connection, "orchestration_v2_projection_provider_threads", "provider_thread_id", id),
+        Some(id) => payload(
+            connection,
+            "orchestration_v2_projection_provider_threads",
+            "provider_thread_id",
+            id,
+        ),
         None => Ok(None),
     }
 }
@@ -197,14 +236,20 @@ fn session(connection: &Connection, run: &Value) -> Result<Option<Value>, Refusa
         return Ok(None);
     };
     match str_field(&thread, "providerSessionId") {
-        Some(id) => payload(connection, "orchestration_v2_projection_provider_sessions", "provider_session_id", id),
+        Some(id) => payload(
+            connection,
+            "orchestration_v2_projection_provider_sessions",
+            "provider_session_id",
+            id,
+        ),
         None => Ok(None),
     }
 }
 
 /// `providerTurnCapabilities`.
 fn turn_capabilities(connection: &Connection, run: &Value) -> Result<Option<Value>, Refusal> {
-    Ok(session(connection, run)?.and_then(|session| session.pointer("/capabilities/turns").cloned()))
+    Ok(session(connection, run)?
+        .and_then(|session| session.pointer("/capabilities/turns").cloned()))
 }
 
 fn capable(turns: &Value, key: &str) -> bool {
@@ -214,7 +259,8 @@ fn capable(turns: &Value, key: &str) -> bool {
 /// `providerSwitchWaitsForTurn`.
 fn switch_waits_for_turn(turns: &Value) -> bool {
     capable(turns, "supportsQueuedMessages")
-        && !(capable(turns, "supportsInterrupt") && capable(turns, "supportsSteeringByInterruptRestart"))
+        && !(capable(turns, "supportsInterrupt")
+            && capable(turns, "supportsSteeringByInterruptRestart"))
 }
 
 /// `decideSteeringExecution`: `true` for an interrupt-restart, `false` for steering in place.
@@ -238,7 +284,11 @@ fn is_status(run: &Value, statuses: &[&str]) -> bool {
 
 /// `resolveMessageDispatch` and the dispatch-mode adjustments before `dispatchSteerIntoRun`, for a
 /// send while `active` (the latest active run, capture hold included) owns the thread.
-pub fn route(connection: &Connection, command: &MessageDispatch, active: &Value) -> Result<Route, Refusal> {
+pub fn route(
+    connection: &Connection,
+    command: &MessageDispatch,
+    active: &Value,
+) -> Result<Route, Refusal> {
     let thread_id = command.thread_id.as_str();
     let attachments = command.attachments.len();
     let active_id = str_field(active, "id").unwrap_or_default().to_owned();
@@ -246,8 +296,8 @@ pub fn route(connection: &Connection, command: &MessageDispatch, active: &Value)
     // `resolveDeliveryIntent`.
     let mut mode = match command.delivery_intent {
         None => match &command.dispatch_mode {
-            DispatchMode::SteerActive { target_run_id } => Mode::Steer(target_run_id.to_string()),
-            DispatchMode::RestartActive { target_run_id } => Mode::Restart(target_run_id.to_string()),
+            DispatchMode::SteerActive { target_run_id } => Mode::Steer(target_run_id.clone()),
+            DispatchMode::RestartActive { target_run_id } => Mode::Restart(target_run_id.clone()),
             DispatchMode::QueueAfterActive => Mode::Queue,
             _ => Mode::Start,
         },
@@ -262,9 +312,13 @@ pub fn route(connection: &Connection, command: &MessageDispatch, active: &Value)
                 Mode::Queue
             } else {
                 match turn_capabilities(connection, active)? {
-                    Some(turns) if capable(&turns, "supportsActiveSteering") => Mode::Steer(active_id),
+                    Some(turns) if capable(&turns, "supportsActiveSteering") => {
+                        Mode::Steer(active_id)
+                    }
                     Some(turns) if capable(&turns, "supportsQueuedMessages") => Mode::Queue,
-                    Some(turns) if capable(&turns, "supportsSteeringByInterruptRestart") => Mode::Restart(active_id),
+                    Some(turns) if capable(&turns, "supportsSteeringByInterruptRestart") => {
+                        Mode::Restart(active_id)
+                    }
                     _ => Mode::Queue,
                 }
             }
@@ -273,13 +327,22 @@ pub fn route(connection: &Connection, command: &MessageDispatch, active: &Value)
     // `resolveMessageDispatchIntent`, then commands never steer.
     if let Mode::Steer(target_id) = &mode {
         if let Some(target) = run_by_id(connection, active, target_id)? {
-            let target_message = message(connection, str_field(&target, "userMessageId").unwrap_or_default())?;
-            if target_message.is_some_and(|m| is_native_maintenance(str_field(&m, "text").unwrap_or_default(), attachment_count(&m))) {
-                mode = Mode::Queue;
-            } else if mutations::is_active_run(&target)
-                && turn_capabilities(connection, &target)?
-                    .is_some_and(|turns| !capable(&turns, "supportsActiveSteering") && switch_waits_for_turn(&turns))
-            {
+            let target_message = message(
+                connection,
+                str_field(&target, "userMessageId").unwrap_or_default(),
+            )?;
+            let maintenance = target_message.is_some_and(|m| {
+                is_native_maintenance(
+                    str_field(&m, "text").unwrap_or_default(),
+                    attachment_count(&m),
+                )
+            });
+            // A provider that can neither steer nor restart takes the message after the turn.
+            let waits = mutations::is_active_run(&target)
+                && turn_capabilities(connection, &target)?.is_some_and(|turns| {
+                    !capable(&turns, "supportsActiveSteering") && switch_waits_for_turn(&turns)
+                });
+            if maintenance || waits {
                 mode = Mode::Queue;
             }
         }
@@ -292,12 +355,16 @@ pub fn route(connection: &Connection, command: &MessageDispatch, active: &Value)
         let restart = matches!(mode, Mode::Restart(_));
         if let Some(target) = run_by_id(connection, active, target_id)? {
             let turn = latest_turn(connection, thread_id, &target)?;
-            let turn_status = turn.as_ref().and_then(|t| str_field(t, "status")).map(str::to_owned);
+            let turn_status = turn
+                .as_ref()
+                .and_then(|t| str_field(t, "status"))
+                .map(str::to_owned);
             let too_late = is_status(&target, &["completed"])
                 || (restart && !mutations::is_active_run(&target))
                 || (is_status(&target, &["running", "waiting"])
                     && turn_status.as_deref().is_some_and(|status| {
-                        status == "completed" || (restart && status != "pending" && status != "running")
+                        status == "completed"
+                            || (restart && status != "pending" && status != "running")
                     }));
             if too_late {
                 mode = Mode::Start;
@@ -316,7 +383,11 @@ pub fn route(connection: &Connection, command: &MessageDispatch, active: &Value)
         mode = Mode::Start;
     }
     let fresh = command.extra.get("freshContext") == Some(&json!(true));
-    if (fresh || command.extra.get("outputSchema").is_some_and(|s| !s.is_null()))
+    if (fresh
+        || command
+            .extra
+            .get("outputSchema")
+            .is_some_and(|s| !s.is_null()))
         && matches!(mode, Mode::Steer(_) | Mode::Restart(_))
     {
         mode = Mode::Queue;
@@ -334,13 +405,23 @@ pub fn route(connection: &Connection, command: &MessageDispatch, active: &Value)
         if not_running_yet && !stop_reached(connection, thread_id, target_id)? {
             steering_restarts(&crate::provider::acp_capabilities()["turns"], false)?;
             ensure_steering_message(&command.text, attachments)?;
-            return Ok(Route::Queue { steer_when_ready: Some(target_id.clone()) });
+            return Ok(Route::Queue {
+                steer_when_ready: Some(target_id.clone()),
+            });
         }
     }
     Ok(match mode {
-        Mode::Steer(target) => Route::Steer { target, force_restart: false },
-        Mode::Restart(target) => Route::Steer { target, force_restart: true },
-        Mode::Queue | Mode::Start => Route::Queue { steer_when_ready: None },
+        Mode::Steer(target) => Route::Steer {
+            target,
+            force_restart: false,
+        },
+        Mode::Restart(target) => Route::Steer {
+            target,
+            force_restart: true,
+        },
+        Mode::Queue | Mode::Start => Route::Queue {
+            steer_when_ready: None,
+        },
     })
 }
 
@@ -355,20 +436,34 @@ pub fn steer_into_run(
 ) -> Result<(Vec<Event>, Vec<Effect>), Refusal> {
     let thread_id = input.thread_id;
     let attachments = input.attachments.as_array().map_or(0, Vec::len);
-    let target = payload(connection, "orchestration_v2_projection_runs", "run_id", target_id)?
-        .filter(|run| str_field(run, "threadId") == Some(thread_id))
-        .ok_or_else(|| Refusal(format!("Target run {target_id} was not found.")))?;
+    let target = payload(
+        connection,
+        "orchestration_v2_projection_runs",
+        "run_id",
+        target_id,
+    )?
+    .filter(|run| str_field(run, "threadId") == Some(thread_id))
+    .ok_or_else(|| Refusal(format!("Target run {target_id} was not found.")))?;
     ensure_steering_message(input.text, attachments)?;
     if !force_restart && is_slash_command(input.text, attachments) {
         return Err(Refusal(
-            "Commands must run as a separate turn. Queue it or wait for the active turn to finish.".into(),
+            "Commands must run as a separate turn. Queue it or wait for the active turn to finish."
+                .into(),
         ));
     }
-    if let Some(target_message) = message(connection, str_field(&target, "userMessageId").unwrap_or_default())?
-        && is_native_maintenance(str_field(&target_message, "text").unwrap_or_default(), attachment_count(&target_message))
-    {
+    if let Some(target_message) = message(
+        connection,
+        str_field(&target, "userMessageId").unwrap_or_default(),
+    )? && is_native_maintenance(
+        str_field(&target_message, "text").unwrap_or_default(),
+        attachment_count(&target_message),
+    ) {
         return Err(Refusal(
-            if str_field(&target_message, "text").unwrap_or_default().trim().eq_ignore_ascii_case("/compact") {
+            if str_field(&target_message, "text")
+                .unwrap_or_default()
+                .trim()
+                .eq_ignore_ascii_case("/compact")
+            {
                 "Wait for context compaction to finish before steering the thread.".into()
             } else {
                 "Wait for sign-out to finish before steering the thread.".into()
@@ -380,10 +475,14 @@ pub fn steer_into_run(
     };
     let status = str_field(&target, "status").unwrap_or_default();
     if status != "running" {
-        return Err(Refusal(format!("Target run {target_id} is {status} and cannot be steered.")));
+        return Err(Refusal(format!(
+            "Target run {target_id} is {status} and cannot be steered."
+        )));
     }
     if stop_reached(connection, thread_id, target_id)? {
-        return Err(Refusal(format!("Target run {target_id} is stopping and cannot be steered.")));
+        return Err(Refusal(format!(
+            "Target run {target_id} is stopping and cannot be steered."
+        )));
     }
     let provider_thread = provider_thread(connection, &target)?;
     let provider_session_id = provider_thread
@@ -397,12 +496,21 @@ pub fn steer_into_run(
             ))
         })?;
     let provider_thread = provider_thread.unwrap_or_default();
-    let provider_thread_id = str_field(&provider_thread, "id").unwrap_or_default().to_owned();
-    let attempt_id = str_field(&target, "activeAttemptId").unwrap_or_default().to_owned();
-    let provider_turn = running_turn(connection, thread_id, &attempt_id)?
-        .ok_or_else(|| Refusal(format!("No running provider turn found for active run {target_id}.")))?;
+    let provider_thread_id = str_field(&provider_thread, "id")
+        .unwrap_or_default()
+        .to_owned();
+    let attempt_id = str_field(&target, "activeAttemptId")
+        .unwrap_or_default()
+        .to_owned();
+    let provider_turn = running_turn(connection, thread_id, &attempt_id)?.ok_or_else(|| {
+        Refusal(format!(
+            "No running provider turn found for active run {target_id}."
+        ))
+    })?;
     if !live_sessions.contains(&provider_session_id) {
-        return Err(Refusal(format!("Provider session {provider_session_id} is not active.")));
+        return Err(Refusal(format!(
+            "Provider session {provider_session_id} is not active."
+        )));
     }
     let session = payload(
         connection,
@@ -423,10 +531,22 @@ pub fn steer_into_run(
     }
 
     let now = crate::time::now_iso();
-    let instance_id = str_field(&input.model_selection, "instanceId").unwrap_or_default().to_owned();
+    let instance_id = str_field(&input.model_selection, "instanceId")
+        .unwrap_or_default()
+        .to_owned();
     let target_instance = str_field(&target, "providerInstanceId").map(str::to_owned);
-    let current_attempt = payload(connection, "orchestration_v2_projection_run_attempts", "attempt_id", &attempt_id)?;
-    let current_root = payload(connection, "orchestration_v2_projection_nodes", "node_id", &root_node_id)?;
+    let current_attempt = payload(
+        connection,
+        "orchestration_v2_projection_run_attempts",
+        "attempt_id",
+        &attempt_id,
+    )?;
+    let current_root = payload(
+        connection,
+        "orchestration_v2_projection_nodes",
+        "node_id",
+        &root_node_id,
+    )?;
     let attempt_ordinal: i64 = connection
         .query_row(
             "SELECT COALESCE(MAX(attempt_ordinal), 0) + 1 FROM orchestration_v2_projection_run_attempts
@@ -458,7 +578,12 @@ pub fn steer_into_run(
     if let Some(mut attempt) = current_attempt {
         attempt["status"] = json!("superseded");
         attempt["completedAt"] = json!(now);
-        events.push(old(Event::new(thread_id, "run-attempt.updated", &now, attempt)));
+        events.push(old(Event::new(
+            thread_id,
+            "run-attempt.updated",
+            &now,
+            attempt,
+        )));
     }
     if let Some(mut root) = current_root {
         root["status"] = json!("interrupted");
@@ -534,7 +659,19 @@ pub fn steer_into_run(
         }),
     )));
     let ordinal = commands::next_turn_item_ordinal(connection, thread_id)?;
-    events.extend(steering_message(input, target_id, &next_root_id, None, &provider_thread_id, &now, ordinal).into_iter().map(new));
+    events.extend(
+        steering_message(
+            input,
+            target_id,
+            &next_root_id,
+            None,
+            &provider_thread_id,
+            &now,
+            ordinal,
+        )
+        .into_iter()
+        .map(new),
+    );
     let effects = vec![Effect {
         id: format!(
             "effect:{}:provider-turn.restart:{}",
@@ -565,7 +702,8 @@ fn steering_message(
     now: &str,
     ordinal: i64,
 ) -> [Event; 2] {
-    let mut message = json!({"createdBy": input.created_by, "creationSource": input.creation_source});
+    let mut message =
+        json!({"createdBy": input.created_by, "creationSource": input.creation_source});
     for (key, value) in [
         ("id", json!(input.message_id)),
         ("threadId", json!(input.thread_id)),
@@ -605,7 +743,11 @@ fn steering_message(
         ("messageId", json!(input.message_id)),
         (
             "inputIntent",
-            json!(if input.promoted { "promoted_queued_to_steer" } else { "steer" }),
+            json!(if input.promoted {
+                "promoted_queued_to_steer"
+            } else {
+                "steer"
+            }),
         ),
         ("text", json!(input.text)),
         ("attachments", input.attachments.clone()),
@@ -639,25 +781,49 @@ pub fn decide_promote(
     if !thread["archivedAt"].is_null() || thread.get("deletedAt").is_some_and(|d| !d.is_null()) {
         return Err(Refusal(format!("Thread {thread_id} is not active.")));
     }
-    let queued_run = payload(connection, "orchestration_v2_projection_runs", "run_id", queued_run_id)?
-        .filter(|run| str_field(run, "threadId") == Some(thread_id) && is_status(run, &["queued"]))
-        .ok_or_else(|| Refusal(format!("Queued run {queued_run_id} is not queued.")))?;
-    let missing = || Refusal(format!("Queued run {queued_run_id} is missing message or execution state."));
+    let queued_run = payload(
+        connection,
+        "orchestration_v2_projection_runs",
+        "run_id",
+        queued_run_id,
+    )?
+    .filter(|run| str_field(run, "threadId") == Some(thread_id) && is_status(run, &["queued"]))
+    .ok_or_else(|| Refusal(format!("Queued run {queued_run_id} is not queued.")))?;
+    let missing = || {
+        Refusal(format!(
+            "Queued run {queued_run_id} is missing message or execution state."
+        ))
+    };
     let root = match str_field(&queued_run, "rootNodeId") {
-        Some(id) => payload(connection, "orchestration_v2_projection_nodes", "node_id", id)?,
+        Some(id) => payload(
+            connection,
+            "orchestration_v2_projection_nodes",
+            "node_id",
+            id,
+        )?,
         None => None,
     }
     .ok_or_else(missing)?;
     let attempt = match str_field(&queued_run, "activeAttemptId") {
-        Some(id) => payload(connection, "orchestration_v2_projection_run_attempts", "attempt_id", id)?,
+        Some(id) => payload(
+            connection,
+            "orchestration_v2_projection_run_attempts",
+            "attempt_id",
+            id,
+        )?,
         None => None,
     }
     .ok_or_else(missing)?;
-    let queued_message = message(connection, str_field(&queued_run, "userMessageId").unwrap_or_default())?
-        .ok_or_else(missing)?;
+    let queued_message = message(
+        connection,
+        str_field(&queued_run, "userMessageId").unwrap_or_default(),
+    )?
+    .ok_or_else(missing)?;
     let present = |key: &str| queued_message.get(key).is_some_and(|v| !v.is_null());
     if present("delegatedCompletion") || present("notification") {
-        return Err(Refusal("Automatic completion deliveries cannot be promoted to Steer.".into()));
+        return Err(Refusal(
+            "Automatic completion deliveries cannot be promoted to Steer.".into(),
+        ));
     }
     let now = crate::time::now_iso();
     let root_id = str_field(&root, "id").unwrap_or_default().to_owned();
@@ -674,12 +840,22 @@ pub fn decide_promote(
     } else {
         queued_run["modelSelection"].clone()
     };
-    let text = str_field(&queued_message, "text").unwrap_or_default().to_owned();
+    let text = str_field(&queued_message, "text")
+        .unwrap_or_default()
+        .to_owned();
     let attachments = attachment_count(&queued_message);
-    let target = payload(connection, "orchestration_v2_projection_runs", "run_id", target_run_id)?
-        .filter(|run| str_field(run, "threadId") == Some(thread_id));
+    let target = payload(
+        connection,
+        "orchestration_v2_projection_runs",
+        "run_id",
+        target_run_id,
+    )?
+    .filter(|run| str_field(run, "threadId") == Some(thread_id));
     let target_message = match &target {
-        Some(target) => message(connection, str_field(target, "userMessageId").unwrap_or_default())?,
+        Some(target) => message(
+            connection,
+            str_field(target, "userMessageId").unwrap_or_default(),
+        )?,
         None => None,
     };
     let first = |events: &mut Vec<Event>| {
@@ -690,7 +866,10 @@ pub fn decide_promote(
     // A compacting turn cannot take steering input, so steering skips the compaction instead.
     if let (Some(target), Some(target_message)) = (&target, &target_message)
         && str_field(target_message, "role") == Some("user")
-        && str_field(target_message, "text").unwrap_or_default().trim().eq_ignore_ascii_case("/compact")
+        && str_field(target_message, "text")
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case("/compact")
         && attachment_count(target_message) == 0
     {
         let mut events = Vec::new();
@@ -711,10 +890,14 @@ pub fn decide_promote(
         return Ok((events, effects));
     }
     if queued_run.get("freshContext") == Some(&json!(true)) {
-        return Err(Refusal("A message that starts a fresh session can't steer the current turn.".into()));
+        return Err(Refusal(
+            "A message that starts a fresh session can't steer the current turn.".into(),
+        ));
     }
     if queued_run.get("outputSchema").is_some_and(|s| !s.is_null()) {
-        return Err(Refusal("A message that asks for a result can't steer the current turn.".into()));
+        return Err(Refusal(
+            "A message that asks for a result can't steer the current turn.".into(),
+        ));
     }
     // A steered command replaces the turn's task, so promoting one only moves it first.
     if is_slash_command(&text, attachments) {
@@ -723,7 +906,9 @@ pub fn decide_promote(
             .find(|(_, automatic)| !automatic)
             .is_some_and(|(run, _)| str_field(&run, "id") == Some(queued_run_id));
         if already_first {
-            return Err(Refusal("Commands can't be sent into a running turn; it will run next.".into()));
+            return Err(Refusal(
+                "Commands can't be sent into a running turn; it will run next.".into(),
+            ));
         }
         let mut events = Vec::new();
         first(&mut events);
@@ -753,7 +938,10 @@ pub fn decide_promote(
             steering_restarts(&crate::provider::acp_capabilities()["turns"], false)?;
             let mut parked = queued_run.clone();
             parked["steerWhenReadyRunId"] = json!(target_run_id);
-            return Ok((vec![tag(Event::new(thread_id, "run.updated", &now, parked))], Vec::new()));
+            return Ok((
+                vec![tag(Event::new(thread_id, "run.updated", &now, parked))],
+                Vec::new(),
+            ));
         }
     }
     let cancel = |mut value: Value| {
@@ -767,7 +955,12 @@ pub fn decide_promote(
     cancelled_run["completedAt"] = json!(now);
     let mut events = vec![
         tag(Event::new(thread_id, "run.updated", &now, cancelled_run)),
-        tag(Event::new(thread_id, "run-attempt.updated", &now, cancel(attempt))),
+        tag(Event::new(
+            thread_id,
+            "run-attempt.updated",
+            &now,
+            cancel(attempt),
+        )),
         tag(Event::new(thread_id, "node.updated", &now, cancel(root))),
     ];
     let input = SteerInput {
@@ -782,7 +975,8 @@ pub fn decide_promote(
         creation_source: queued_message["creationSource"].clone(),
         model_selection,
     };
-    let (steer_events, effects) = steer_into_run(connection, &input, target_run_id, false, live_sessions)?;
+    let (steer_events, effects) =
+        steer_into_run(connection, &input, target_run_id, false, live_sessions)?;
     events.extend(steer_events);
     Ok((events, effects))
 }
@@ -821,7 +1015,13 @@ fn stop_for_queued_command(
         return Ok(());
     };
     // A failed interrupt leaves the queued command waiting for the turn to end.
-    if let Ok(mut plan) = commands::decide_interrupt(connection, command_id, thread_id, Some(target_run_id), Some(reason)) {
+    if let Ok(mut plan) = commands::decide_interrupt(
+        connection,
+        command_id,
+        thread_id,
+        Some(target_run_id),
+        Some(reason),
+    ) {
         plan.effects
             .retain(|effect| effect.request["type"] != json!("delegated-tasks.stop"));
         events.extend(plan.events);

@@ -308,7 +308,10 @@ impl Orchestrator {
             .read(move |connection| {
                 let runs = mutations::runs(connection, &id).unwrap_or_default();
                 let mut out = Vec::new();
-                for run in runs.iter().filter(|run| str_field(run, "status") == Some("running")) {
+                for run in runs
+                    .iter()
+                    .filter(|run| str_field(run, "status") == Some("running"))
+                {
                     let attempt = str_field(run, "activeAttemptId").unwrap_or_default();
                     let running: bool = connection
                         .query_row(
@@ -693,7 +696,9 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
         "thread.interaction-mode.set" => &["commandId", "threadId", "interactionMode"],
         "thread.user-input.dismiss" => &["commandId", "threadId", "requestId"],
         "checkpoint.rollback" => &["commandId", "threadId", "scopeId", "checkpointId"],
-        "queued-message.promote-to-steer" => &["commandId", "threadId", "queuedRunId", "targetRunId"],
+        "queued-message.promote-to-steer" => {
+            &["commandId", "threadId", "queuedRunId", "targetRunId"]
+        }
         "queued-run.cancel" | "queued-run.start" | "queued-run.reorder" => {
             &["commandId", "threadId", "runId"]
         }

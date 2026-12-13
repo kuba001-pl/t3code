@@ -484,7 +484,9 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
         "provider-turn.start" | "provider-turn.restart"
     ) && succeeded
     {
-        orchestrator.deliver_deferred_steers(&effect.thread_id).await;
+        orchestrator
+            .deliver_deferred_steers(&effect.thread_id)
+            .await;
     }
     if effect.effect_type == "checkpoint.capture" {
         // The run-end reaction waits for the capture to settle, then starts the next queued run.

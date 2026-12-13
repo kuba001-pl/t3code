@@ -284,14 +284,9 @@ impl Providers {
                 if start.session_payload.is_some() {
                     let payload = lock(&session.payload).clone();
                     events.push(
-                        Event::new(
-                            &start.thread_id,
-                            "provider-session.updated",
-                            &now,
-                            payload,
-                        )
-                        .driver(Some(&driver))
-                        .instance(Some(&instance_id)),
+                        Event::new(&start.thread_id, "provider-session.updated", &now, payload)
+                            .driver(Some(&driver))
+                            .instance(Some(&instance_id)),
                     );
                 }
                 session
@@ -937,7 +932,9 @@ async fn handle_inbound(
 /// The run moved to another attempt (a steering restart), so this turn ends alone.
 async fn superseded(engine: &Engine, start: &TurnStart) -> bool {
     let run_id = start.ctx.run_id.clone();
-    let attempt_id = str_field(&start.attempt, "id").unwrap_or_default().to_owned();
+    let attempt_id = str_field(&start.attempt, "id")
+        .unwrap_or_default()
+        .to_owned();
     engine
         .read(move |connection| {
             read_payload(

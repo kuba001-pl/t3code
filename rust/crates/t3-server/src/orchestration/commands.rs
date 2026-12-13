@@ -5,9 +5,7 @@
 
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Map, Value, json};
-use t3_protocol::commands::{
-    MessageDispatch, RuntimeRequestRespond, ThreadLaunch,
-};
+use t3_protocol::commands::{MessageDispatch, RuntimeRequestRespond, ThreadLaunch};
 
 use super::engine::{Plan, Refusal, require};
 use super::ids;
@@ -1468,7 +1466,10 @@ fn request_turn_item(
 }
 
 /// `ProjectionStore.getNextTurnItemOrdinal`; the commit still normalizes it into the run range.
-pub(super) fn next_turn_item_ordinal(connection: &Connection, thread_id: &str) -> Result<i64, Refusal> {
+pub(super) fn next_turn_item_ordinal(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<i64, Refusal> {
     connection
         .query_row(
             "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM orchestration_v2_turn_item_positions
