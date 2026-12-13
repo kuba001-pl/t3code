@@ -10,6 +10,7 @@ pub mod auth;
 pub mod config;
 pub mod device;
 pub mod environment;
+pub mod host;
 pub mod http;
 pub mod mcp;
 pub mod orchestration;
@@ -55,6 +56,7 @@ pub struct AppState {
     pub descriptor: Value,
     pub devices: device::DeviceService,
     pub orchestrator: Arc<orchestration::runtime::Orchestrator>,
+    pub host: host::HostState,
 }
 
 pub type SharedState = Arc<AppState>;

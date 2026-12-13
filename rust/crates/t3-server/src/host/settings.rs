@@ -1,0 +1,604 @@
+//! `ServerSettingsService` (`apps/server/src/serverSettings.ts`): the full settings (encoded
+//! defaults under the sparse `settings.json`), updates that persist credentials to the secret
+//! store and write the sparse file atomically, and a change feed for `subscribeServerConfig`.
+//!
+//! Not ported: managed policies (the server refuses to start under one), load-time migrations of
+//! legacy provider settings, and the file watcher (edits by another process show on next read).
+
+use std::path::PathBuf;
+use std::sync::LazyLock;
+
+use serde_json::{Map, Value, json};
+use tokio::sync::{Mutex, broadcast};
+
+use super::settings_patch;
+use super::settings_secrets::{self, Change};
+use crate::secrets::SecretStore;
+use crate::settings_redaction::{self, SettingsClient};
+
+static DEFAULTS_FIXTURE: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("settings_defaults.json")).expect("settings defaults")
+});
+
+/// `ENCODED_DEFAULT_SERVER_SETTINGS`, generated from the contracts (see
+/// `.t3/tc/tools/gen-defaults.ts` in the evidence).
+pub fn defaults() -> &'static Map<String, Value> {
+    DEFAULTS_FIXTURE["defaults"].as_object().expect("defaults")
+}
+
+/// Rebuilds decoded settings in `ServerSettings` field order, as Schema decoding does; unknown
+/// keys follow.
+fn in_schema_order(settings: Map<String, Value>) -> Map<String, Value> {
+    let mut rest = settings;
+    let mut ordered = Map::new();
+    for key in DEFAULTS_FIXTURE["order"].as_array().into_iter().flatten() {
+        if let Some(key) = key.as_str()
+            && let Some(value) = rest.shift_remove(key)
+        {
+            ordered.insert(key.to_owned(), value);
+        }
+    }
+    ordered.extend(rest);
+    ordered
+}
+
+/// `SERVER_SETTINGS_DEFAULTS_DIGEST`: sparse wire forms apply only when the client's matches.
+pub fn defaults_digest() -> &'static str {
+    DEFAULTS_FIXTURE["digest"].as_str().expect("digest")
+}
+
+const SPARSE_NESTED_KEYS: &[&str] = &[
+    "storageCleanup",
+    "agentFeedback",
+    "cloudSpeechCredentials",
+    "observability",
+    "sourceControlWritingStyle",
+];
+
+const LEGACY_PROJECT_KEYS: &[&str] = &[
+    "projectAgentBrowserAccessOverrides",
+    "projectAutoPullOverrides",
+    "projectScriptOverrides",
+];
+
+/// Keys written whole when they differ from the default (`ATOMIC_SETTINGS_KEYS`).
+fn is_atomic(key: &str) -> bool {
+    matches!(
+        key,
+        "backgroundActivity"
+            | "automaticGitFetchInterval"
+            | "providerHealthRefreshInterval"
+            | "sourceControlWriterModelSelection"
+            | "reviewGuideModelSelection"
+            | "textGenerationModelSelection"
+            | "fallbackModelSelection"
+            | "pullRequestMergeMethod"
+    ) || defaults().get(key).is_some_and(Value::is_null)
+}
+
+/// `sameJsonValue`: structural equality where an absent key equals `undefined`.
+fn same(left: &Value, right: &Value) -> bool {
+    left == right
+}
+
+/// `stripDefaultServerSettings` (the file form): nested objects strip per key, except atomic keys.
+fn strip_for_file(current: &Value, default: Option<&Value>, top: bool) -> Option<Value> {
+    match (current, default) {
+        (Value::Array(_), _) | (_, Some(Value::Array(_))) => {
+            (Some(current) != default).then(|| current.clone())
+        }
+        (Value::Object(record), Some(Value::Object(defaults))) => {
+            let mut next = Map::new();
+            for (key, value) in record {
+                if top && is_atomic(key) {
+                    if Some(value) != defaults.get(key) {
+                        next.insert(key.clone(), value.clone());
+                    }
+                } else if let Some(stripped) = strip_for_file(value, defaults.get(key), false) {
+                    next.insert(key.clone(), stripped);
+                }
+            }
+            (!next.is_empty()).then_some(Value::Object(next))
+        }
+        _ => (Some(current) != default).then(|| current.clone()),
+    }
+}
+
+/// `stripDefaultEncodedServerSettings` (the sparse wire form).
+pub fn encode_sparse(settings: &Map<String, Value>) -> Map<String, Value> {
+    let mut derived = settings.clone();
+    settings_patch::derive_legacy_project_overrides(&mut derived);
+    let defaults = defaults();
+    let mut sparse = Map::new();
+    for (key, value) in settings {
+        if LEGACY_PROJECT_KEYS.contains(&key.as_str()) {
+            if !same(value, &derived[key]) {
+                sparse.insert(key.clone(), value.clone());
+            }
+            continue;
+        }
+        let default = defaults.get(key);
+        if SPARSE_NESTED_KEYS.contains(&key.as_str())
+            && let (Value::Object(nested), Some(Value::Object(default))) = (value, default)
+        {
+            let kept: Map<String, Value> = nested
+                .iter()
+                .filter(|(sub, v)| default.get(*sub) != Some(*v))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if !kept.is_empty() {
+                sparse.insert(key.clone(), Value::Object(kept));
+            }
+            continue;
+        }
+        if default != Some(value) {
+            sparse.insert(key.clone(), value.clone());
+        }
+    }
+    sparse
+}
+
+/// `diffServerSettingsWire`: the `settingsPatched` payload between two full settings.
+pub fn diff_wire(previous: &Map<String, Value>, next: &Map<String, Value>) -> Value {
+    let before = encode_sparse(previous);
+    let after = encode_sparse(next);
+    let mut set = Map::new();
+    for (key, value) in &after {
+        if before.get(key) != Some(value) {
+            set.insert(key.clone(), value.clone());
+        }
+    }
+    let reset: Vec<&String> = before.keys().filter(|k| !after.contains_key(*k)).collect();
+    if reset.is_empty() {
+        json!({"set": set})
+    } else {
+        json!({"set": set, "reset": reset})
+    }
+}
+
+fn enabled_instance(settings: &Map<String, Value>, instance_id: &str) -> bool {
+    if let Some(generator) = settings
+        .get("textGenerators")
+        .and_then(|g| g.get(instance_id))
+    {
+        return generator.get("enabled") != Some(&json!(false));
+    }
+    match settings
+        .get("providerInstances")
+        .and_then(|p| p.get(instance_id))
+    {
+        Some(instance) => {
+            let driver = instance
+                .get("driver")
+                .and_then(Value::as_str)
+                .unwrap_or(instance_id);
+            let explicit = instance.get("enabled").and_then(Value::as_bool);
+            let config = instance
+                .get("config")
+                .and_then(|c| c.get("enabled"))
+                .and_then(Value::as_bool);
+            if driver == "grok" || explicit == Some(false) || config == Some(false) {
+                return false;
+            }
+            explicit.or(config).unwrap_or(!matches!(
+                driver,
+                "cursor" | "fx" | "kiro" | "muse" | "pi" | "opencode" | "antigravity"
+            ))
+        }
+        None => matches!(instance_id, "codex" | "claudeAgent"),
+    }
+}
+
+fn text_generation_model(driver: &str) -> &'static str {
+    match driver {
+        "codex" => "gpt-6-luna",
+        "antigravity" => "antigravity-default",
+        "claudeAgent" => "claude-haiku-5-5",
+        "cursor" => "composer-2.5",
+        "opencode" => "opencode/big-pickle",
+        "muse" | "pi" => "default",
+        _ => "gpt-6-luna",
+    }
+}
+
+/// `resolveTextGenerationProvider`: a disabled text generation provider falls back to the first
+/// enabled default instance (then configured instances) of a text-capable driver.
+fn resolve_text_generation(settings: &mut Map<String, Value>) {
+    let instance_id = settings
+        .get("textGenerationModelSelection")
+        .and_then(|s| s.get("instanceId"))
+        .and_then(Value::as_str)
+        .unwrap_or("codex")
+        .to_owned();
+    if enabled_instance(settings, &instance_id) {
+        return;
+    }
+    const DRIVERS: [&str; 7] = [
+        "codex",
+        "claudeAgent",
+        "cursor",
+        "muse",
+        "pi",
+        "opencode",
+        "antigravity",
+    ];
+    let mut candidates: Vec<(String, String)> = DRIVERS
+        .iter()
+        .map(|d| ((*d).to_owned(), (*d).to_owned()))
+        .collect();
+    if let Some(Value::Object(instances)) = settings.get("providerInstances") {
+        for (id, instance) in instances {
+            if let Some(driver) = instance.get("driver").and_then(Value::as_str)
+                && DRIVERS.contains(&driver)
+            {
+                candidates.push((id.clone(), driver.to_owned()));
+            }
+        }
+    }
+    for (id, driver) in candidates {
+        let configured_driver = settings
+            .get("providerInstances")
+            .and_then(|p| p.get(&id))
+            .and_then(|i| i.get("driver"))
+            .and_then(Value::as_str);
+        if configured_driver.is_some_and(|d| d != driver) {
+            continue;
+        }
+        if enabled_instance(settings, &id) {
+            settings.insert(
+                "textGenerationModelSelection".into(),
+                json!({"instanceId": id, "model": text_generation_model(&driver)}),
+            );
+            return;
+        }
+    }
+}
+
+/// `migrateProviderDisplayNames`: older builds named these providers "Cursor" and "Grok"; the
+/// flag is saved with the next write so the rename happens once.
+fn migrate_provider_display_names(settings: &mut Map<String, Value>) {
+    if settings.get("providerDisplayNamesMigrated") == Some(&Value::Bool(true)) {
+        return;
+    }
+    if let Some(Value::Object(instances)) = settings.get_mut("providerInstances") {
+        for instance in instances.values_mut() {
+            let renamed = match (
+                instance["driver"].as_str(),
+                instance["displayName"].as_str(),
+            ) {
+                (Some("cursor"), Some("Cursor")) => "Grok Build",
+                (Some("grok"), Some("Grok")) => "Grok Build (legacy ACP)",
+                _ => continue,
+            };
+            instance["displayName"] = json!(renamed);
+        }
+    }
+    settings.insert("providerDisplayNamesMigrated".into(), json!(true));
+}
+
+#[derive(Debug)]
+pub struct SettingsError {
+    pub operation: &'static str,
+    pub provider_instance_id: Option<String>,
+    pub cause: Option<String>,
+}
+
+impl SettingsError {
+    fn new(operation: &'static str) -> Self {
+        Self {
+            operation,
+            provider_instance_id: None,
+            cause: None,
+        }
+    }
+
+    /// The wire `ServerSettingsError`.
+    pub fn to_wire(&self, settings_path: &str) -> Value {
+        let mut error = json!({
+            "_tag": "ServerSettingsError",
+            "settingsPath": settings_path,
+            "operation": self.operation,
+        });
+        if let Some(id) = &self.provider_instance_id {
+            error["providerInstanceId"] = json!(id);
+        }
+        if let Some(cause) = &self.cause {
+            error["cause"] = json!({"name": "Error", "message": cause});
+        }
+        error
+    }
+}
+
+/// Each touched secret with its previous bytes, restored when the file write fails.
+type Rollback = Vec<(String, Option<Vec<u8>>)>;
+
+pub struct SettingsStore {
+    path: PathBuf,
+    secrets: SecretStore,
+    lock: Mutex<()>,
+    changes: broadcast::Sender<Map<String, Value>>,
+}
+
+impl SettingsStore {
+    pub fn new(path: PathBuf, secrets_dir: PathBuf) -> Self {
+        Self {
+            path,
+            secrets: SecretStore::new(secrets_dir),
+            lock: Mutex::new(()),
+            changes: broadcast::channel(16).0,
+        }
+    }
+
+    pub fn path(&self) -> String {
+        self.path.display().to_string()
+    }
+
+    fn read_file(&self) -> Result<Map<String, Value>, SettingsError> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) if text.trim().is_empty() => Ok(Map::new()),
+            Ok(text) => match serde_json::from_str::<Value>(&text) {
+                Ok(Value::Object(map)) => Ok(map),
+                Ok(_) => Ok(Map::new()),
+                Err(error) => Err(SettingsError {
+                    cause: Some(error.to_string()),
+                    ..SettingsError::new("read-file")
+                }),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+            Err(error) => Err(SettingsError {
+                cause: Some(error.to_string()),
+                ..SettingsError::new("read-file")
+            }),
+        }
+    }
+
+    /// Stored settings with defaults under them, normalized (no fallback resolution).
+    fn decode(stored: &Map<String, Value>) -> Map<String, Value> {
+        let merged = settings_patch::deep_merge(
+            &Value::Object(defaults().clone()),
+            &Value::Object(stored.clone()),
+        );
+        let mut settings = in_schema_order(merged.as_object().cloned().unwrap_or_default());
+        settings_patch::normalize_provider_instances(&mut settings);
+        migrate_provider_display_names(&mut settings);
+        settings_patch::normalize(&mut settings);
+        settings
+    }
+
+    /// The effective full settings (`getSettings`), credentials still as stored markers.
+    pub fn get(&self) -> Map<String, Value> {
+        let mut settings = Self::decode(&self.read_file().unwrap_or_default());
+        resolve_text_generation(&mut settings);
+        settings
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Map<String, Value>> {
+        self.changes.subscribe()
+    }
+
+    /// `updateSettings` / `updateProviderInstance`.
+    pub async fn update(
+        &self,
+        patch: &Map<String, Value>,
+        mutation: Option<&Value>,
+    ) -> Result<Map<String, Value>, SettingsError> {
+        let _guard = self.lock.lock().await;
+        let current = Self::decode(&self.read_file()?);
+        for (id, entry) in patch
+            .get("secretProviders")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            if entry.is_null() {
+                continue;
+            }
+            let kind = entry
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let problem = if kind != "one_password" {
+                format!("Unsupported secret provider kind: {kind}.")
+            } else if !entry.get("config").is_some_and(Value::is_object) {
+                format!("Invalid {kind} config for secret provider {id}.")
+            } else {
+                continue;
+            };
+            return Err(SettingsError {
+                cause: Some(problem),
+                ..SettingsError::new("write-secret-provider")
+            });
+        }
+        let mut updated = settings_patch::apply_patch(&current, patch);
+        if let Some(mutation) = mutation {
+            let instance_id = mutation["instanceId"].as_str().unwrap_or_default();
+            if mutation["operation"] == "create"
+                && current
+                    .get("providerInstances")
+                    .and_then(|p| p.get(instance_id))
+                    .is_some()
+            {
+                return Err(SettingsError {
+                    provider_instance_id: Some(instance_id.to_owned()),
+                    ..SettingsError::new("create-provider-instance")
+                });
+            }
+            settings_patch::apply_provider_instance_mutation(&mut updated, mutation);
+        }
+        echo_observability_urls(&current, &mut updated);
+        settings_secrets::with_echoed_references(&current, &mut updated);
+        updated = in_schema_order(updated);
+        settings_patch::normalize(&mut updated);
+        let (mut next, changes) = settings_secrets::plan(&current, &updated);
+        settings_patch::normalize(&mut next);
+        let rollback = self.apply_secret_changes(&changes)?;
+        let stripped = strip_for_file(
+            &Value::Object(next.clone()),
+            Some(&Value::Object(defaults().clone())),
+            true,
+        )
+        .unwrap_or_else(|| json!({}));
+        let text = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&stripped).expect("settings encode")
+        );
+        if let Err(error) = write_atomically(&self.path, &text) {
+            self.rollback(rollback);
+            return Err(SettingsError {
+                cause: Some(error.to_string()),
+                ..SettingsError::new("write-file")
+            });
+        }
+        let mut effective = next;
+        resolve_text_generation(&mut effective);
+        let _ = self.changes.send(effective.clone());
+        Ok(effective)
+    }
+
+    fn apply_secret_changes(&self, changes: &[Change]) -> Result<Rollback, SettingsError> {
+        let mut sources = std::collections::HashMap::new();
+        for change in changes {
+            if let Change::Copy(_, from) = change {
+                sources.insert(from.clone(), self.secrets.get(from).ok().flatten());
+            }
+        }
+        let mut applied = Vec::new();
+        for change in changes {
+            let (name, result) = match change {
+                Change::Write(name, bytes) => (name, Some(bytes.clone())),
+                Change::Copy(name, from) => (name, sources.get(from).cloned().flatten()),
+                Change::Remove(name) => (name, None),
+            };
+            let previous = self.secrets.get(name).ok().flatten();
+            let outcome = match &result {
+                Some(bytes) => self.secrets.set(name, bytes),
+                None => self.secrets.remove(name),
+            };
+            if let Err(error) = outcome {
+                self.rollback(applied);
+                return Err(SettingsError {
+                    cause: Some(error.to_string()),
+                    ..SettingsError::new(if result.is_some() {
+                        "write-secret"
+                    } else {
+                        "remove-secret"
+                    })
+                });
+            }
+            applied.push((name.clone(), previous));
+        }
+        Ok(applied)
+    }
+
+    fn rollback(&self, applied: Vec<(String, Option<Vec<u8>>)>) {
+        for (name, previous) in applied.into_iter().rev() {
+            let _ = match previous {
+                Some(bytes) => self.secrets.set(&name, &bytes),
+                None => self.secrets.remove(&name),
+            };
+        }
+    }
+}
+
+/// `withEchoedObservabilityUrls`: a client sends back the redacted URL it was shown.
+fn echo_observability_urls(current: &Map<String, Value>, next: &mut Map<String, Value>) {
+    let Some(Value::Object(observability)) = next.get_mut("observability") else {
+        return;
+    };
+    for key in ["otlpTracesUrl", "otlpMetricsUrl", "otlpLogsUrl"] {
+        let saved = current
+            .get("observability")
+            .and_then(|o| o.get(key))
+            .and_then(Value::as_str);
+        if let (Some(Value::String(url)), Some(saved)) = (observability.get_mut(key), saved)
+            && url != saved
+            && *url == settings_redaction::redact_url(saved)
+        {
+            *url = saved.to_owned();
+        }
+    }
+}
+
+fn write_atomically(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    {
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&temp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })
+}
+
+/// Settings as a client sees them.
+pub fn for_client(settings: &Map<String, Value>, client: SettingsClient) -> Value {
+    Value::Object(settings_redaction::redact(settings, client))
+}
+
+/// `server.updateSettings`'s result: sparse when asked and the defaults digest matches.
+pub fn update_result(
+    settings: &Map<String, Value>,
+    client: SettingsClient,
+    payload: &Value,
+) -> Value {
+    let redacted = settings_redaction::redact(settings, client);
+    if payload.get("sparseResult") == Some(&json!(true))
+        && payload
+            .get("settingsDefaultsDigest")
+            .and_then(Value::as_str)
+            == Some(defaults_digest())
+    {
+        json!({"_tag": "SparseServerSettings", "settings": encode_sparse(&redacted)})
+    } else {
+        Value::Object(redacted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_strip_to_an_empty_file() {
+        let decoded = SettingsStore::decode(&Map::new());
+        let stripped = strip_for_file(
+            &Value::Object(decoded.clone()),
+            Some(&Value::Object(defaults().clone())),
+            true,
+        );
+        // Loading migrates display names and normalization adds the mode next to the legacy
+        // switch, as Node's first write does.
+        let expected = json!({"providerDisplayNamesMigrated": true, "idleCompaction": "onReturn"});
+        assert_eq!(stripped, Some(expected.clone()));
+        assert_eq!(Value::Object(encode_sparse(&decoded)), expected);
+    }
+
+    #[tokio::test]
+    async fn update_writes_sparse_file_and_secrets() {
+        let dir = std::env::temp_dir().join(format!("t3-settings-{}", uuid::Uuid::new_v4()));
+        let store = SettingsStore::new(dir.join("settings.json"), dir.join("secrets"));
+        let patch = json!({"defaultAutoPull": true, "textGenerators": {"g": {
+            "kind": "openai-compatible", "apiKey": "sk-x", "baseUrl": "https://x"}}});
+        let settings = store
+            .update(patch.as_object().unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(settings["defaultAutoPull"], true);
+        let file: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(file["defaultAutoPull"], true);
+        assert_eq!(
+            file["textGenerators"]["g"]["apiKey"],
+            settings_redaction::SECRET_REDACTED
+        );
+        let secrets: Vec<_> = std::fs::read_dir(dir.join("secrets")).unwrap().collect();
+        assert_eq!(secrets.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -116,9 +116,10 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         db,
         auth,
         environment_id,
-        descriptor,
+        descriptor: descriptor.clone(),
         devices: crate::device::DeviceService::new(config.state_dir.clone()),
         orchestrator: orchestrator.clone(),
+        host: crate::host::HostState::new(&config, &descriptor),
     });
 
     let ttl = if config.is_dev() {
