@@ -168,7 +168,7 @@ impl Palette {
     }
 
     /// Automation: types into the search field.
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    #[cfg_attr(not(automation), allow(dead_code))]
     pub fn set_query(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.input
             .update(cx, |input, cx| input.set_value(query, window, cx));

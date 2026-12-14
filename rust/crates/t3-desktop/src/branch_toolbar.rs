@@ -409,7 +409,7 @@ impl BranchToolbar {
     }
 
     /// Types into the picker's search (debug automation).
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    #[cfg_attr(not(automation), allow(dead_code))]
     pub fn set_query(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |search, cx| {
             search.set_value(query.to_owned(), window, cx);
@@ -420,7 +420,7 @@ impl BranchToolbar {
     }
 
     /// Picks the picker's row at `index` (debug automation).
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    #[cfg_attr(not(automation), allow(dead_code))]
     pub fn pick(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(item) = self.items(cx).get(index).cloned() {
             self.select(item, cx);

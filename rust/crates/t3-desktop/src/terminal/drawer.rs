@@ -696,7 +696,7 @@ impl TerminalDrawer {
     }
 
     /// Types into the active terminal (debug automation).
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    #[cfg_attr(not(automation), allow(dead_code))]
     pub fn write_active(&mut self, data: String, cx: &mut Context<Self>) {
         let Some(thread_id) = self.thread_id(cx) else {
             return;

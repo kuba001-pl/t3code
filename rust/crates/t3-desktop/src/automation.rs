@@ -200,6 +200,54 @@ fn run(
             list.scroll_to(gpui_kit::ListOffset::default());
             cx.notify();
         }
+        "scroll-bottom" => {
+            let list = session.read(cx).thread.read(cx).list.clone();
+            list.scroll_to_end();
+            cx.notify();
+        }
+        // `scroll-run <steps> <px>`: scrolls the timeline by <px> every 8 ms, flipping direction
+        // at either end; `type-run <text>`: types one character every 30 ms. Both pair with
+        // `frames` for frame timing.
+        "scroll-run" => {
+            let mut parts = rest.split_whitespace().map(str::parse::<f32>);
+            let (Some(Ok(steps)), Some(Ok(step))) = (parts.next(), parts.next()) else {
+                return Err("scroll-run <steps> <px>".into());
+            };
+            let list = session.read(cx).thread.read(cx).list.clone();
+            let thread = session.read(cx).thread.clone();
+            cx.spawn(async move |_, cx| {
+                let mut step = step;
+                let mut last = None;
+                for _ in 0..steps as usize {
+                    list.scroll_by(gpui_kit::px(step));
+                    let top = list.logical_scroll_top();
+                    if last == Some((top.item_ix, top.offset_in_item)) {
+                        step = -step;
+                    }
+                    last = Some((top.item_ix, top.offset_in_item));
+                    thread.update(cx, |_, cx| cx.notify());
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(8))
+                        .await;
+                }
+            })
+            .detach();
+        }
+        "type-run" => {
+            let text = rest.to_owned();
+            let composer = composer.clone();
+            cx.spawn_in(window, async move |_, cx| {
+                for ch in text.chars() {
+                    let _ = composer.update_in(cx, |composer, window, cx| {
+                        composer.insert_text(&ch.to_string(), window, cx);
+                    });
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(30))
+                        .await;
+                }
+            })
+            .detach();
+        }
         "dump" => {
             let session = session.read(cx);
             eprintln!(
@@ -257,7 +305,7 @@ fn run(
             .terminal
             .update(cx, |drawer, cx| drawer.request_close(None, cx)),
         // `frames`: logs terminal frame intervals and paint times since the last call.
-        "frames" => eprintln!("[frames] {}", crate::terminal::frames::summary()),
+        "frames" => eprintln!("[frames] {}", crate::frames::summary()),
         // The draft's branch toolbar: `branch-menu`, `branch-mode local|worktree`,
         // `branch-picker`, `branch-search <text>`, `branch-pick <index>`.
         "branch-menu" => workspace

@@ -1,7 +1,7 @@
 //! T3 Code native desktop client.
 
 mod assets;
-#[cfg(debug_assertions)]
+#[cfg(automation)]
 mod automation;
 mod branch_toolbar;
 mod bridge;
@@ -13,6 +13,7 @@ mod device_stream;
 mod device_video;
 mod dialog;
 mod file_icons;
+mod frames;
 mod mentions;
 mod model_name;
 mod palette;
@@ -117,7 +118,7 @@ fn open_main_window(cx: &mut App) {
         cx.new(|cx| Workspace::new(window, cx))
     });
     // Debug builds can be driven through `T3_DESKTOP_AUTOMATION` (see `automation.rs`).
-    #[cfg(debug_assertions)]
+    #[cfg(automation)]
     cx.spawn(async move |cx| {
         let (window, workspace): (gpui_kit::AnyWindowHandle, gpui_kit::Entity<Workspace>) =
             opened.await?;
@@ -127,7 +128,7 @@ fn open_main_window(cx: &mut App) {
         gpui_kit::Result::<()>::Ok(())
     })
     .detach_and_log_err(cx);
-    #[cfg(not(debug_assertions))]
+    #[cfg(not(automation))]
     opened.detach_and_log_err(cx);
 }
 

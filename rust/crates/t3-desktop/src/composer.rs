@@ -279,7 +279,7 @@ impl Composer {
     }
 
     /// Types `text` at the caret, as keystrokes would (debug automation).
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    #[cfg_attr(not(automation), allow(dead_code))]
     pub fn insert_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.input
             .update(cx, |input, cx| input.insert(text.to_owned(), window, cx));
@@ -419,7 +419,7 @@ impl Composer {
     }
 
     /// Picks option `number` (1-based) of the shown question.
-    #[cfg(debug_assertions)]
+    #[cfg(automation)]
     pub fn choose_option(
         &mut self,
         number: usize,

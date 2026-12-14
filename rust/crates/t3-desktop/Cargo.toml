@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The FIFO automation driver and frame log in a release build, for release-mode measurements.
+automation = []
+
 [dependencies]
 futures-util.workspace = true
 gpui-kit.workspace = true

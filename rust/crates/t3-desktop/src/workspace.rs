@@ -23,7 +23,7 @@ use crate::{NewLocalThread, TogglePalette, ToggleRightPanel, ToggleSidebar};
 pub struct Workspace {
     pub session: Entity<Session>,
     /// Driven by the debug automation hook.
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    #[cfg_attr(not(automation), allow(dead_code))]
     pub composer: Entity<Composer>,
     sidebar: AnyView,
     thread_view: AnyView,
@@ -35,7 +35,7 @@ pub struct Workspace {
     pub right_panel_open: bool,
     pub terminal: Entity<TerminalDrawer>,
     /// Driven by the debug automation hook.
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    #[cfg_attr(not(automation), allow(dead_code))]
     pub branch_toolbar: Entity<crate::branch_toolbar::BranchToolbar>,
     /// A destructive confirmation waiting for an answer (`ConfirmDialogHost`).
     confirm: Option<PendingConfirm>,
@@ -403,6 +403,7 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::frames::frame_started();
         let connection = self.session.read(cx).connection.clone();
         let theme = theme(cx).clone();
         let root = div()
@@ -493,5 +494,11 @@ impl Render for Workspace {
         }
         .children(self.palette.clone())
         .children(self.confirm_dialog(cx))
+        // Painted last: closes the automation frame log's timing of this frame.
+        .child(
+            gpui_kit::canvas(|_, _, _| {}, |_, _, _, _| crate::frames::frame_painted())
+                .absolute()
+                .size_0(),
+        )
     }
 }
