@@ -1102,7 +1102,7 @@ pub async fn delete_stale_refs(cwd: &str, refs: &[String]) -> Result<(), String>
 /// `CheckpointDiffQuery` errors, with the message their getter derives.
 #[derive(Debug)]
 pub struct DiffError {
-    pub tag: &'static str,
+    pub tag: String,
     pub message: String,
     pub fields: Value,
 }
@@ -1240,7 +1240,7 @@ fn turn_diff_result(thread_id: &str, from: i64, to: i64, diff: &str) -> Value {
 fn diff_error(operation: &str, tag: &'static str, message: String, mut fields: Value) -> DiffError {
     fields["operation"] = json!(operation);
     DiffError {
-        tag,
+        tag: tag.to_owned(),
         message,
         fields,
     }
@@ -1369,7 +1369,6 @@ pub async fn get_turn_diff(
             .map(|id| ordinal_ref(id, 0))
     } else {
         parent
-            .copied()
             .or_else(|| {
                 turn_checkpoints
                     .iter()
@@ -1395,7 +1394,7 @@ pub async fn get_turn_diff(
     let diff = patch_between(&base, git::DIFF_MAX_OUTPUT_BYTES)
         .await
         .map_err(|error| DiffError {
-            tag: "VcsError",
+            tag: error.tag().to_owned(),
             message: error.to_string(),
             fields: match &error {
                 git::Error::Vcs(vcs) => vcs.fields.clone(),
@@ -1405,4 +1404,32 @@ pub async fn get_turn_diff(
             },
         })?;
     Ok(turn_diff_result(thread_id, from, to, &diff))
+}
+
+impl DiffError {
+    /// The error as the `cause` defect of the RPC failure that wraps it.
+    pub fn defect(&self) -> Value {
+        json!({"name": self.tag, "message": self.message})
+    }
+}
+
+/// `CheckpointDiffQuery.getFullThreadDiff`: every turn up to `to`, from the thread's start.
+pub async fn get_full_thread_diff(
+    engine: &super::engine::Engine,
+    thread_id: &str,
+    to: i64,
+    ignore_whitespace: bool,
+) -> Result<Value, DiffError> {
+    if to == 0 {
+        return Ok(turn_diff_result(thread_id, 0, 0, ""));
+    }
+    get_turn_diff(
+        engine,
+        "CheckpointDiffQuery.getTurnDiff",
+        thread_id,
+        0,
+        to,
+        ignore_whitespace,
+    )
+    .await
 }

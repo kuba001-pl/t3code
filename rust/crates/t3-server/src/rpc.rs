@@ -60,7 +60,9 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
         "server.probe"
         | "server.getConfig"
         | "server.refreshProviders"
-        | "orchestration.getArchivedShellSnapshot" => (READ, Kind::Unary),
+        | "orchestration.getArchivedShellSnapshot"
+        | "orchestration.getTurnDiff"
+        | "orchestration.getFullThreadDiff" => (READ, Kind::Unary),
         "orchestration.subscribeShell" | "orchestration.subscribeThread" => (READ, Kind::Stream),
         "orchestration.dispatchCommand" | "orchestration.launchThread" | "projects.mutate" => {
             ("orchestration:operate", Kind::Unary)
@@ -210,7 +212,64 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             }
         }
         "orchestration.subscribeThread" => subscribe_thread(state, payload).await,
+        "orchestration.getTurnDiff" | "orchestration.getFullThreadDiff" => {
+            turn_diff(state, tag, &payload).await
+        }
         _ => Reply::Exit(die(format!("Unknown request tag: {tag}"))),
+    }
+}
+
+/// `orchestration.getTurnDiff` / `getFullThreadDiff` (`CheckpointDiffQuery`).
+async fn turn_diff(state: &SharedState, tag: &str, payload: &Value) -> Reply {
+    use crate::orchestration::checkpoints;
+    let full = tag == "orchestration.getFullThreadDiff";
+    let count = |key: &str| payload.get(key).and_then(Value::as_i64).filter(|n| *n >= 0);
+    let thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty());
+    let from = if full { Some(0) } else { count("fromTurnCount") };
+    let (Some(thread_id), Some(from), Some(to)) = (thread_id, from, count("toTurnCount")) else {
+        return Reply::Exit(die(format!("Invalid {tag} payload")));
+    };
+    if from > to {
+        return Reply::Exit(die(
+            "fromTurnCount must be less than or equal to toTurnCount",
+        ));
+    }
+    let ignore_whitespace = payload
+        .get("ignoreWhitespace")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let engine = &state.orchestrator.engine;
+    let result = if full {
+        checkpoints::get_full_thread_diff(engine, thread_id, to, ignore_whitespace).await
+    } else {
+        checkpoints::get_turn_diff(
+            engine,
+            "CheckpointDiffQuery.getTurnDiff",
+            thread_id,
+            from,
+            to,
+            ignore_whitespace,
+        )
+        .await
+    };
+    match result {
+        Ok(diff) => success(diff),
+        Err(error) => Reply::Exit(fail(if full {
+            json!({
+                "_tag": "OrchestrationGetFullThreadDiffError",
+                "message": "Failed to load full thread diff",
+                "cause": error.defect(),
+            })
+        } else {
+            json!({
+                "_tag": "OrchestrationGetTurnDiffError",
+                "message": "Failed to load turn diff",
+                "cause": error.defect(),
+            })
+        })),
     }
 }
 

@@ -452,7 +452,6 @@ fn normalize(path: &Path) -> String {
 struct CaptureRepository {
     git_common_dir: String,
     index_path: Option<String>,
-    top_level: Option<String>,
     prefix: String,
     head_exists: bool,
     head: Option<String>,
@@ -484,7 +483,7 @@ async fn resolve_capture_repository(cwd: &str) -> Result<CaptureRepository> {
         return Ok(CaptureRepository {
             git_common_dir: lines[0].to_owned(),
             index_path: Some(lines[1].to_owned()),
-            top_level: Some(lines[2].to_owned()),
+
             prefix: lines[3].to_owned(),
             head_exists,
             head: head_exists.then(|| lines[4].to_owned()),
@@ -499,7 +498,7 @@ async fn resolve_capture_repository(cwd: &str) -> Result<CaptureRepository> {
     Ok(CaptureRepository {
         git_common_dir,
         index_path: None,
-        top_level: None,
+
         prefix: prefix.strip_suffix('\n').unwrap_or(&prefix).to_owned(),
         head_exists: if head_checked {
             head_exists

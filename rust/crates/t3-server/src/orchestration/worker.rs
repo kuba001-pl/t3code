@@ -7,7 +7,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-use super::engine::{OwnedCommand, Plan, Refusal, require};
+use super::engine::{OwnedCommand, Plan};
 use super::runtime::Orchestrator;
 use super::sink::Event;
 use super::{ids, parse_payload, str_field};
@@ -394,25 +394,14 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
             interrupted.and(settled.map(|_| ()).map_err(|error| error.to_string()))
         }
         "checkpoint.capture" => {
-            let run_id = str_field(payload, "runId").unwrap_or_default().to_owned();
-            let scope_id = str_field(payload, "scopeId").unwrap_or_default().to_owned();
-            let thread_id = effect.thread_id.clone();
-            let command_id = effect.command_id.clone();
-            orchestrator
-                .engine
-                .command(
-                    OwnedCommand {
-                        command_id,
-                        command_type: "checkpoint.capture".into(),
-                        thread_id: thread_id.clone(),
-                    },
-                    move |connection| {
-                        capture_checkpoint(connection, &thread_id, &run_id, &scope_id)
-                    },
-                )
-                .await
-                .map(|_| ())
-                .map_err(|error| error.to_string())
+            super::checkpoints::execute_capture(
+                &orchestrator,
+                &effect.thread_id,
+                &effect.command_id,
+                str_field(payload, "runId").unwrap_or_default(),
+                str_field(payload, "scopeId").unwrap_or_default(),
+            )
+            .await
         }
         "provider-thread.rollback" => {
             let outcome = execute_rollback(&orchestrator, &effect.thread_id, payload).await;
@@ -795,131 +784,3 @@ async fn fail_run(orchestrator: &Orchestrator, thread_id: &str, run_id: &str, _r
     let _ = orchestrator.engine.write(events, Vec::new()).await;
 }
 
-/// `CheckpointCaptureService` for a workspace that is not a git repository: the scope records
-/// its baseline and this run's checkpoint as `missing`, with no files.
-fn capture_checkpoint(
-    connection: &Connection,
-    thread_id: &str,
-    run_id: &str,
-    scope_id: &str,
-) -> Result<Plan, Refusal> {
-    let mut run = require(
-        connection,
-        "orchestration_v2_projection_runs",
-        "run_id",
-        run_id,
-        "Run",
-    )?;
-    let ordinal = run["ordinal"].as_i64().unwrap_or(1);
-    let node_id = str_field(&run, "rootNodeId").unwrap_or_default().to_owned();
-    let instance = str_field(&run, "providerInstanceId")
-        .unwrap_or_default()
-        .to_owned();
-    let driver = super::sink::read_payload(
-        connection,
-        "orchestration_v2_projection_provider_threads",
-        "provider_thread_id",
-        str_field(&run, "providerThreadId").unwrap_or_default(),
-    )
-    .map_err(|e| Refusal(e.to_string()))?
-    .and_then(|thread| str_field(&thread, "driver").map(str::to_owned))
-    .unwrap_or_else(|| instance.clone());
-    let now = now_iso();
-    let reference = |n: i64| {
-        use sha2::Digest;
-        let digest = sha2::Sha256::digest(scope_id.as_bytes());
-        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        use base64::Engine as _;
-        let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&hex[..32]);
-        format!("refs/t3/orchestration-v2/checkpoints/{key}/ordinal/{n}")
-    };
-    let checkpoint = |n: i64, run: Option<&str>, parent: Option<String>, at: &str| {
-        json!({
-            "id": ids::checkpoint(scope_id, n),
-            "threadId": thread_id,
-            "scopeId": scope_id,
-            "runId": run,
-            "nodeId": node_id,
-            "parentCheckpointId": parent,
-            "ordinalWithinScope": n,
-            "appRunOrdinal": run.map(|_| n),
-            "ref": reference(n),
-            "status": "missing",
-            "files": [],
-            "capturedAt": at,
-        })
-    };
-    let requested_at = str_field(&run, "requestedAt").unwrap_or(&now).to_owned();
-    let checkpoint_id = ids::checkpoint(scope_id, ordinal);
-    let tag = |event: Event, with_run: bool| {
-        event
-            .run(with_run.then_some(run_id))
-            .node(Some(&node_id))
-            .instance(Some(&instance))
-    };
-    let item_key = format!("checkpoint:{checkpoint_id}");
-    let events = vec![
-        tag(
-            Event::new(
-                thread_id,
-                "checkpoint.captured",
-                &now,
-                checkpoint(0, None, None, &requested_at),
-            ),
-            false,
-        )
-        .driver(Some(&driver)),
-        tag(
-            Event::new(
-                thread_id,
-                "checkpoint.captured",
-                &now,
-                checkpoint(
-                    ordinal,
-                    Some(run_id),
-                    Some(ids::checkpoint(scope_id, ordinal - 1)),
-                    &now,
-                ),
-            ),
-            true,
-        )
-        .driver(Some(&driver)),
-        tag(
-            Event::new(
-                thread_id,
-                "turn-item.updated",
-                &now,
-                json!({
-                    "id": format!("turn-item:provider:{driver}:native-item:{}", ids::enc(&item_key)),
-                    "threadId": thread_id,
-                    "runId": run_id,
-                    "nodeId": node_id,
-                    "providerThreadId": run["providerThreadId"],
-                    "providerTurnId": null,
-                    "nativeItemRef": null,
-                    "parentItemId": null,
-                    "ordinal": 0,
-                    "status": "completed",
-                    "title": null,
-                    "startedAt": now,
-                    "completedAt": now,
-                    "updatedAt": now,
-                    "type": "checkpoint",
-                    "checkpointId": checkpoint_id,
-                    "scopeId": scope_id,
-                    "files": [],
-                }),
-            ),
-            true,
-        )
-        .driver(Some(&driver)),
-        {
-            run["checkpointId"] = json!(checkpoint_id);
-            tag(Event::new(thread_id, "run.updated", &now, run), true)
-        },
-    ];
-    Ok(Plan {
-        events,
-        effects: Vec::new(),
-    })
-}
