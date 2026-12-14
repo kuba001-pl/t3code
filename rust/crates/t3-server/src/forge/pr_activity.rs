@@ -20,9 +20,7 @@ use super::pr_reads::{Ref, github_failure};
 use super::pull_requests::ListProject;
 use crate::SharedState;
 
-const ACTIVITY_TTL_MS: i64 = 60_000;
 const REVIEW_THREAD_PAGES: usize = 10;
-const REFUSED_REVIEWERS_TTL_MS: i64 = 10 * 60_000;
 
 fn cache() -> &'static Mutex<HashMap<String, (i64, Value)>> {
     static CACHE: OnceLock<Mutex<HashMap<String, (i64, Value)>>> = OnceLock::new();
@@ -457,23 +455,16 @@ async fn first_thread_page(
     number: u64,
 ) -> Result<Value, GitHubError> {
     let host = project.host.as_str();
-    let key = format!("{host}\0{}\0{number}", project.repository.to_lowercase());
+    let key = super::pr_detail::refusal_key(settings, host, &project.repository, number).await?;
     let now = crate::time::now_ms();
-    let refused = super::pr_detail::refused_reviewers()
-        .lock()
-        .expect("refused reviewers")
-        .get(&key)
-        .is_some_and(|at| now - at < REFUSED_REVIEWERS_TTL_MS);
+    let refused = super::pr_detail::refused_recently(&key, now);
     if refused {
         return review_threads_read(settings, host, owner, name, number, 0, None).await;
     }
     let refusal = AtomicBool::new(false);
     let result = review_threads_read(settings, host, owner, name, number, 50, Some(&refusal)).await;
     if refusal.load(Ordering::Relaxed) {
-        super::pr_detail::refused_reviewers()
-            .lock()
-            .expect("refused reviewers")
-            .insert(key, now);
+        super::pr_detail::remember_refusal(key, now);
         return review_threads_read(settings, host, owner, name, number, 0, None).await;
     }
     result
@@ -805,7 +796,7 @@ fn join(host: &str, pr: Conversation, threads: Threads) -> Value {
     })
 }
 
-/// `activity`: held a minute per pull request.
+/// `activity`: held a minute per pull request, ten once its summary says merged.
 pub async fn activity(state: &SharedState, reference: &Ref) -> Result<Value, Value> {
     let project = github_project(state, reference).await?;
     let key = super::pr_reads::ref_key(
@@ -816,7 +807,7 @@ pub async fn activity(state: &SharedState, reference: &Ref) -> Result<Value, Val
     );
     let now = crate::time::now_ms();
     if let Some((at, value)) = cache().lock().expect("activity cache").get(&key).cloned()
-        && now - at < ACTIVITY_TTL_MS
+        && now - at < super::pr_reads::detail_ttl_for(&key)
     {
         return Ok(value);
     }

@@ -389,8 +389,50 @@ fn summary_query(stacks: bool) -> String {
 }
 
 /// `summary` (`toSummary` over `toPullRequestSummary`).
+/// The state each pull request's last good summary held (`lastGoodSummary.peek(key)?.state`),
+/// which sets how long its activity stays cached.
+fn known_states() -> &'static Mutex<HashMap<String, String>> {
+    static STATES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    STATES.get_or_init(Default::default)
+}
+
+pub fn note_state(key: &str, state: &Value) {
+    if let Some(state) = state.as_str() {
+        let mut held = known_states().lock().expect("known states");
+        if held.len() >= 256 && !held.contains_key(key) {
+            held.clear();
+        }
+        held.insert(key.to_owned(), state.to_owned());
+    }
+}
+
+/// `detailTimeToLive`: ten minutes once merged, else a minute.
+pub fn detail_ttl_for(key: &str) -> i64 {
+    match known_states().lock().expect("known states").get(key) {
+        Some(state) if state == "merged" => MERGED_DETAIL_TTL_MS,
+        _ => DETAIL_TTL_MS,
+    }
+}
+
 pub async fn summary(state: &SharedState, reference: &Ref) -> Result<Value, Value> {
     let project = require_project(state, reference).await?;
+    let held_key = ref_key(
+        &project.project_id,
+        Some(&project.host),
+        &project.repository,
+        reference.number,
+    );
+    let read = summary_read(state, reference, &project).await?;
+    note_state(&held_key, &read["state"]);
+    Ok(read)
+}
+
+async fn summary_read(
+    state: &SharedState,
+    reference: &Ref,
+    project: &ListProject,
+) -> Result<Value, Value> {
+    let project = project.clone();
     let (owner, name, number) = lookup_or_fail(&project, reference.number, "summary")?;
     let stacks = project.host.eq_ignore_ascii_case("github.com");
     let settings = crate::forge::settings(state);
