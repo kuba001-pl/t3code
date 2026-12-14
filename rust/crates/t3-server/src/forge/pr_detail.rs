@@ -368,7 +368,10 @@ pub(super) fn remember_refusal(key: String, now: i64) {
     let mut held = refused_reviewers().lock().expect("refused reviewers");
     held.retain(|_, at| now - *at < REFUSED_REVIEWERS_TTL_MS);
     if held.len() >= REFUSED_REVIEWERS_CAPACITY
-        && let Some(oldest) = held.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone())
+        && let Some(oldest) = held
+            .iter()
+            .min_by_key(|(_, at)| **at)
+            .map(|(k, _)| k.clone())
     {
         held.remove(&oldest);
     }

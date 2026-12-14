@@ -389,12 +389,7 @@ pub async fn creates_change_requests_in(
             &["config", "--get-regexp", "^remote\\..*\\.gh-resolved$"]
         )
     );
-    let (_, locator) = resolve_repository(
-        &remotes,
-        &resolved,
-        host,
-        host.unwrap_or("github.com"),
-    );
+    let (_, locator) = resolve_repository(&remotes, &resolved, host, host.unwrap_or("github.com"));
     match locator {
         None => true,
         Some(locator) => Some(locator.repository().to_lowercase()) == target,

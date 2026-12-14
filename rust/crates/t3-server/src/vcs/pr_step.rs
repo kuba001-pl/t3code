@@ -149,7 +149,8 @@ impl Forge {
             return Err(Failure {
                 message: format!(
                     "Source control provider {} failed in createChangeRequest: {}",
-                    self.kind, wire["detail"].as_str().unwrap_or_default()
+                    self.kind,
+                    wire["detail"].as_str().unwrap_or_default()
                 ),
                 wire,
             });
@@ -294,16 +295,14 @@ async fn targets_remote(cwd: &str, remote: &RemoteRepository) -> bool {
     if provider.kind != "github" {
         return true;
     }
-    let host = reqwest::Url::parse(&provider.base_url).ok().and_then(|url| {
-        url.host_str()
-            .map(|h| url.port().map_or(h.to_owned(), |p| format!("{h}:{p}")))
-    });
-    repository::creates_change_requests_in(
-        cwd,
-        host.as_deref(),
-        remote.name_with_owner.as_deref(),
-    )
-    .await
+    let host = reqwest::Url::parse(&provider.base_url)
+        .ok()
+        .and_then(|url| {
+            url.host_str()
+                .map(|h| url.port().map_or(h.to_owned(), |p| format!("{h}:{p}")))
+        });
+    repository::creates_change_requests_in(cwd, host.as_deref(), remote.name_with_owner.as_deref())
+        .await
 }
 
 fn append_unique(values: &mut Vec<String>, next: Option<&str>) {
@@ -522,8 +521,8 @@ async fn resolve_pr_base(
 ) -> (String, String) {
     let configured_ref =
         driver::read_config_value(cwd, &format!("branch.{branch}.t3-merge-base-ref")).await;
-    if let Some(configured) = configured_ref
-        .filter(|r| r.starts_with("refs/heads/") || r.starts_with("refs/remotes/"))
+    if let Some(configured) =
+        configured_ref.filter(|r| r.starts_with("refs/heads/") || r.starts_with("refs/remotes/"))
         && let Some(name) = resolve_branch_name(cwd, &configured).await
     {
         return (name, configured);
@@ -720,12 +719,7 @@ async fn resolve_base_range_ref(cwd: &str, base: &str) -> String {
     }
 }
 
-async fn capped(
-    operation: &str,
-    cwd: &str,
-    args: &[&str],
-    max: usize,
-) -> Result<String, Failure> {
+async fn capped(operation: &str, cwd: &str, args: &[&str], max: usize) -> Result<String, Failure> {
     let output = driver::exec(
         operation,
         cwd,
@@ -834,7 +828,9 @@ fn template_entries(output: &str) -> Vec<(String, String)> {
             let mut parts = meta.split(' ');
             let (mode, kind, id) = (parts.next()?, parts.next()?, parts.next()?);
             let valid_id = (40..=64).contains(&id.len())
-                && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
             (kind == "blob" && (mode == "100644" || mode == "100755") && valid_id)
                 .then(|| (id.to_owned(), path.to_owned()))
         })
@@ -914,11 +910,7 @@ async fn detect_template(cwd: &str, treeish: &str) -> Option<String> {
         _ => Vec::new(),
     };
     let mut paths: Vec<String> = Vec::new();
-    for path in TEMPLATE_PATHS
-        .iter()
-        .map(|p| (*p).to_owned())
-        .chain(found)
-    {
+    for path in TEMPLATE_PATHS.iter().map(|p| (*p).to_owned()).chain(found) {
         if !paths.contains(&path) {
             paths.push(path);
         }
@@ -1012,7 +1004,11 @@ pub async fn run(
             ),
         ));
     }
-    let Some(branch) = details.branch.clone().or(fallback_branch.map(str::to_owned)) else {
+    let Some(branch) = details
+        .branch
+        .clone()
+        .or(fallback_branch.map(str::to_owned))
+    else {
         return Err(manager(
             "runPrStep",
             cwd,
