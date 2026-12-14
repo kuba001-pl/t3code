@@ -15,6 +15,7 @@ mod device_stream;
 mod device_video;
 mod dialog;
 mod file_icons;
+mod file_link;
 mod frames;
 mod mentions;
 mod model_name;

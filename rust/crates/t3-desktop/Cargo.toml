@@ -18,6 +18,8 @@ gpui-kit = { workspace = true, features = ["syntect"] }
 alacritty_terminal = "0.26"
 # Device frames arrive as JPEG; the same `image` GPUI's RenderImage is built from.
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+# Inline code that names a file (`file_link.rs`).
+regex = "1"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

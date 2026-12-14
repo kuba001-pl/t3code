@@ -56,6 +56,7 @@ fn build() -> MarkdownExtensions {
             )
         })
         .block_renderer(NODE, render)
+        .plugin(crate::file_link::FileLinks)
 }
 
 /// `syntheticFileNameForLanguageId`, for the header icon.

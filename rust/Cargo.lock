@@ -7551,6 +7551,7 @@ dependencies = [
  "futures-util",
  "gpui-kit",
  "image",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
