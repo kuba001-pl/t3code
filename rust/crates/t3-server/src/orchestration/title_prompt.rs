@@ -38,7 +38,7 @@ fn js_space(c: char) -> bool {
     c.is_whitespace() && c != '\u{85}' || c == '\u{feff}'
 }
 
-fn js_trim(text: &str) -> &str {
+pub(crate) fn js_trim(text: &str) -> &str {
     text.trim_matches(js_space)
 }
 
@@ -80,7 +80,7 @@ pub fn limit_title_message(text: &str, budget: usize) -> String {
 }
 
 /// `limitSection`.
-fn limit_section(value: &str, max_chars: usize) -> String {
+pub(crate) fn limit_section(value: &str, max_chars: usize) -> String {
     let all = units(value);
     if all.len() <= max_chars {
         return value.to_owned();
@@ -94,7 +94,7 @@ fn limit_section(value: &str, max_chars: usize) -> String {
 }
 
 /// `policyInstruction`.
-fn policy_instruction(instruction: Option<&str>, heading: &str) -> Vec<String> {
+pub(crate) fn policy_instruction(instruction: Option<&str>, heading: &str) -> Vec<String> {
     match instruction.map(js_trim).filter(|text| !text.is_empty()) {
         Some(text) => vec![
             String::new(),

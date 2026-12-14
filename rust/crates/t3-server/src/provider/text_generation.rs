@@ -39,6 +39,32 @@ pub struct TitleRequest {
     pub project_id: String,
 }
 
+/// One text generation request (`TextGenerationOperations.Request`): the prompt, the JSON schema
+/// of the reply and a check that a decoded reply has the schema's shape.
+pub struct TextRequest {
+    /// `TextGenerationOperations.Operation`, such as `generateCommitMessage`.
+    pub operation: &'static str,
+    pub cwd: String,
+    pub prompt: String,
+    /// The output schema as JSON Schema text (`toJsonSchemaObject`).
+    pub schema: String,
+    pub accepts: fn(&Value) -> bool,
+    pub selection: Value,
+    pub project_id: String,
+}
+
+/// `CODEX_THREAD_SOURCE`: Codex's own feature names for its ephemeral threads.
+fn codex_thread_source(operation: &str) -> &'static str {
+    match operation {
+        "generateCommitMessage" => "commit_message",
+        "generatePrContent" => "pr_content",
+        "generateBranchName" => "branch_name",
+        "generateReviewGuide" => "review_guide",
+        "generateTranscriptionPostProcessing" => "transcription_post_processing",
+        _ => "thread_title",
+    }
+}
+
 /// `DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER` / `DEFAULT_MODEL_BY_PROVIDER`.
 fn default_text_model(driver: &str) -> &'static str {
     match driver {
@@ -86,6 +112,24 @@ impl Providers {
         &self,
         request: TitleRequest,
     ) -> Result<(String, bool), String> {
+        let reply = self
+            .generate(TextRequest {
+                operation: "generateThreadTitle",
+                cwd: request.cwd,
+                prompt: request.prompt,
+                schema: OUTPUT_SCHEMA.to_owned(),
+                accepts: |value| title_prompt::decode_reply(value).is_some(),
+                selection: request.selection,
+                project_id: request.project_id,
+            })
+            .await?;
+        title_prompt::decode_reply(&reply)
+            .ok_or_else(|| "The model returned invalid structured output.".to_owned())
+    }
+
+    /// `TextGeneration.generate`: the selected instance, else a usable fallback; `Err` is the
+    /// `TextGenerationError` detail. The reply is the decoded JSON object.
+    pub async fn generate(&self, request: TextRequest) -> Result<Value, String> {
         let config = &self.engine.config;
         // The selection is checked against the provider snapshots, which the first probe round
         // writes shortly after startup.
@@ -189,7 +233,12 @@ impl Providers {
                 run_codex(&instance_config, snapshot.as_ref(), &selection, &request).await
             }
             "claudeAgent" => {
-                let directory = config.caches_dir().join("claude-title");
+                // One fixed folder for titles: Claude Code keeps a projects entry per cwd.
+                let directory = if request.operation == "generateThreadTitle" {
+                    config.caches_dir().join("claude-title")
+                } else {
+                    PathBuf::from(&request.cwd)
+                };
                 run_claude(&instance_config, &directory, &selection, &request).await
             }
             other if !RUNNABLE_DRIVERS.contains(&other) => Err(format!(
@@ -285,8 +334,8 @@ async fn run_codex(
     config: &Value,
     snapshot: Option<&Value>,
     selection: &Value,
-    request: &TitleRequest,
-) -> Result<(String, bool), String> {
+    request: &TextRequest,
+) -> Result<Value, String> {
     let binary = str_field(config, "binaryPath")
         .filter(|path| !path.is_empty())
         .unwrap_or("codex")
@@ -370,7 +419,7 @@ async fn run_codex(
     let version = snapshot.and_then(|snapshot| {
         str_field(snapshot, "installedVersion").or_else(|| str_field(snapshot, "version"))
     });
-    let (_schema_dir, schema_path) = temp_file("codex-schema", OUTPUT_SCHEMA)?;
+    let (_schema_dir, schema_path) = temp_file("codex-schema", &request.schema)?;
     let (_output_dir, output_path) = temp_file("codex-output", "")?;
     let mut args = vec!["exec".to_owned()];
     if !servers.is_empty() {
@@ -397,7 +446,10 @@ async fn run_codex(
     }
     args.push("--ephemeral".into());
     if version.is_some_and(|version| semver_at_least(version, (0, 150, 0))) {
-        args.extend(["--thread-source".to_owned(), "thread_title".to_owned()]);
+        args.extend([
+            "--thread-source".to_owned(),
+            codex_thread_source(request.operation).to_owned(),
+        ]);
     }
     args.extend(["--skip-git-repo-check", "-s", "read-only", "--model"].map(str::to_owned));
     args.push(model);
@@ -446,8 +498,7 @@ async fn run_codex(
         .map_err(|_| "Failed to read Codex output file.".to_owned())?;
     serde_json::from_str::<Value>(&output)
         .ok()
-        .as_ref()
-        .and_then(title_prompt::decode_reply)
+        .filter(request.accepts)
         .ok_or_else(|| "Codex returned invalid structured output.".to_owned())
 }
 
@@ -486,8 +537,8 @@ async fn run_claude(
     config: &Value,
     directory: &Path,
     selection: &Value,
-    request: &TitleRequest,
-) -> Result<(String, bool), String> {
+    request: &TextRequest,
+) -> Result<Value, String> {
     std::fs::create_dir_all(directory)
         .map_err(|_| "Failed to create title directory".to_owned())?;
     let base = super::claude::launch_base(config);
@@ -511,7 +562,7 @@ async fn run_claude(
             "--output-format",
             "json",
             "--json-schema",
-            OUTPUT_SCHEMA,
+            &request.schema,
             "--model",
         ]
         .map(str::to_owned)
@@ -580,8 +631,8 @@ async fn run_claude(
         _ => return Err("Claude CLI returned unexpected output format.".into()),
     };
     envelope
-        .as_ref()
-        .and_then(|envelope| title_prompt::decode_reply(&envelope["structured_output"]))
+        .map(|envelope| envelope["structured_output"].clone())
+        .filter(request.accepts)
         .ok_or_else(|| "Claude returned invalid structured output.".to_owned())
 }
 
@@ -627,10 +678,7 @@ fn describe_status(label: &str, status: u16, message: Option<&str>) -> String {
 }
 
 /// A model API from settings `textGenerators` (`TextGenerators.runner`).
-async fn generate_with_api(
-    config: &Value,
-    request: &TitleRequest,
-) -> Result<(String, bool), String> {
+async fn generate_with_api(config: &Value, request: &TextRequest) -> Result<Value, String> {
     let label = generator_label(config);
     if config["enabled"] == json!(false) {
         return Err(format!(
@@ -723,8 +771,7 @@ async fn generate_with_api(
     }
     serde_json::from_str::<Value>(&extract_json_object(&text))
         .ok()
-        .as_ref()
-        .and_then(title_prompt::decode_reply)
+        .filter(request.accepts)
         .ok_or_else(|| format!("{label} returned invalid structured output."))
 }
 
