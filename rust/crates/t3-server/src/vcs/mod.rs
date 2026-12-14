@@ -7,6 +7,7 @@
 
 pub mod binary_format;
 pub mod broadcaster;
+pub mod checkpoints;
 pub mod driver;
 pub mod git;
 pub mod process;

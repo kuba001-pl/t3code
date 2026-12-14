@@ -8,6 +8,7 @@
 
 pub mod attachments;
 pub mod branch_name;
+pub mod checkpoints;
 pub mod commands;
 pub mod engine;
 pub mod handoff;
