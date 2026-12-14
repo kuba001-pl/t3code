@@ -435,12 +435,20 @@ impl Session {
                         self.environment_label = Some(config.environment.label.clone());
                         self.environment_id = Some(config.environment.environment_id.clone());
                         self.capabilities = Some(config.environment.capabilities.clone());
+                        crate::keybindings::apply(&config.keybindings, cx);
                         self.keybindings = Some(config.keybindings);
                         if let Some(settings) = &config.settings {
                             self.favorites = parse_favorites(settings);
                         }
                         self.providers = config.providers;
                         changed = true;
+                    }
+                    ServerConfigEvent::KeybindingsUpdated { payload } => {
+                        if let Some(resolved) = payload["keybindings"].as_array() {
+                            crate::keybindings::apply(resolved, cx);
+                            self.keybindings = Some(resolved.clone());
+                            changed = true;
+                        }
                     }
                     ServerConfigEvent::SettingsUpdated { payload } => {
                         self.favorites = parse_favorites(&payload["settings"]);

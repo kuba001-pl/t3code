@@ -85,7 +85,8 @@ struct Item {
     terms: Vec<String>,
     detail: Detail,
     timestamp: Option<String>,
-    shortcut: Option<&'static str>,
+    /// The web's label spec (`mod+shift+n`), from the server's keybindings when it sent them.
+    shortcut: Option<String>,
     submenu: bool,
     /// Listed last in its group (the open thread).
     secondary: bool,
@@ -249,7 +250,12 @@ impl Palette {
             .collect()
     }
 
-    fn action_items(&self, session: &Session, current_project: Option<&ProjectId>) -> Vec<Item> {
+    fn action_items(
+        &self,
+        session: &Session,
+        current_project: Option<&ProjectId>,
+        cx: &App,
+    ) -> Vec<Item> {
         let mut items = Vec::new();
         if !session.shell.projects.is_empty() {
             if let Some(project) = current_project.and_then(|id| {
@@ -275,7 +281,7 @@ impl Palette {
                     title: title.into(),
                     detail: Detail::None,
                     timestamp: None,
-                    shortcut: Some("mod+shift+n"),
+                    shortcut: crate::keybindings::shortcut("chat.newLocal", "mod+shift+n", cx),
                     submenu: false,
                     secondary: false,
                     act: Act::NewThread(project.id.clone()),
@@ -322,7 +328,7 @@ impl Palette {
             .to_vec(),
             detail: Detail::None,
             timestamp: None,
-            shortcut: Some("mod+alt+shift+a"),
+            shortcut: crate::keybindings::shortcut("appearance.cycle", "mod+alt+shift+a", cx),
             submenu: true,
             secondary: false,
             act: Act::Open(View::Appearance),
@@ -401,7 +407,7 @@ impl Palette {
             .to_lowercase();
         let current_project = session.current_project(cx);
         let now = crate::time::now();
-        let actions = self.action_items(session, current_project.as_ref());
+        let actions = self.action_items(session, current_project.as_ref(), cx);
         let view_groups = match self.view {
             View::Root => {
                 let current_thread = match &session.selection {
@@ -1000,9 +1006,9 @@ impl Palette {
                         .child(stamp),
                 )
             })
-            .when_some(item.shortcut, |row, spec| {
+            .when_some(item.shortcut.clone(), |row, spec| {
                 row.child(div().flex().flex_none().ml_auto().gap_1().children(
-                    shortcut_keys(spec).into_iter().map(|key| {
+                    shortcut_keys(&spec).into_iter().map(|key| {
                         kbd(key, theme.foreground.opacity(0.07), theme.muted_foreground)
                     }),
                 ))

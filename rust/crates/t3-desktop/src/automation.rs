@@ -207,6 +207,17 @@ fn run(
             composer.picker_provider = Some(rest.to_owned());
             cx.notify();
         }),
+        // `key ctrl-k`: one keystroke through the window's key dispatch, bindings included.
+        // Deferred: the workspace is mid-update here and an action may need it.
+        "key" => {
+            // `parse` wants a static string; automation keystrokes are few.
+            let source: &'static str = Box::leak(rest.to_owned().into_boxed_str());
+            let keystroke =
+                gpui_kit::Keystroke::parse(source).map_err(|error| error.to_string())?;
+            window.defer(cx, move |window, cx| {
+                window.dispatch_keystroke(keystroke, cx);
+            });
+        }
         "activate" => window.activate_window(),
         "scroll-top" => {
             let list = session.read(cx).thread.read(cx).list.clone();
