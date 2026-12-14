@@ -10,6 +10,8 @@ const USAGE: &str = "usage:
   t3 pair  [--base-dir <dir>] [--label <text>] [--scope <scope>]...
   t3 mcp-token [--base-dir <dir>] [--label <text>]   bearer token for /mcp
   t3 mcp-token --thread <id> [--base-dir <dir>]      a launched agent's token for that thread
+  t3 acp-mcp-bridge                                   MCP stdio bridge for ACP agents
+  t3 acp-mcp-call <tool> <arguments-json|->           one T3 tool call from a terminal
   t3 --version
 
 Environment: T3CODE_PORT, T3CODE_HOST, T3CODE_HOME, T3CODE_MODE, VITE_DEV_SERVER_URL,
@@ -97,6 +99,28 @@ fn main() {
             match t3_server::mcp::token::run(base_dir, label, thread) {
                 Ok(token) => println!("{token}"),
                 Err(error) => fail(error, 1),
+            }
+        }
+        // ACP agents spawn the bridge per session and the call per terminal tool call.
+        Some("acp-mcp-bridge") => {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap_or_else(|error| fail(error, 1));
+            if let Err(error) =
+                runtime.block_on(t3_server::provider::mcp_bridge::run_stdio_bridge())
+            {
+                fail(error, 2);
+            }
+        }
+        Some("acp-mcp-call") => {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap_or_else(|error| fail(error, 1));
+            match runtime.block_on(t3_server::provider::mcp_bridge::run_call(&args[1..])) {
+                Ok(result) => println!("{result}"),
+                Err(error) => fail(error, 2),
             }
         }
         Some("help" | "--help" | "-h") | None => println!("{USAGE}"),

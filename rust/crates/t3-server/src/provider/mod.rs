@@ -9,6 +9,7 @@
 
 pub mod acp;
 pub mod acp_adapter;
+pub mod acp_flavor;
 pub mod child;
 mod rollback;
 pub use rollback::RollbackTarget;
@@ -17,7 +18,9 @@ pub mod claude_adapter;
 pub mod codex;
 pub mod codex_adapter;
 mod handoffs;
+pub mod instructions;
 pub mod mcp;
+pub mod mcp_bridge;
 pub mod status;
 pub mod stream_json;
 pub mod streaming;
@@ -27,7 +30,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension};
@@ -117,6 +120,15 @@ struct Session {
     payload: Mutex<Value>,
     /// Bumped by every turn start, so an idle stop knows the session stayed idle.
     turns: AtomicU64,
+    flavor: acp_flavor::Flavor,
+    /// `configOptions`, `models` and `modes` as the agent last reported them.
+    config: Arc<Mutex<acp_flavor::ConfigState>>,
+    /// The instruction state and runtime notes the agent last took (`promptInstructionStates`,
+    /// `promptRuntimeInstructions`).
+    delivered: Mutex<(Option<instructions::AcpInstructionState>, Option<String>)>,
+    /// The MCP credential this agent holds while it runs.
+    _mcp_lease: Option<mcp::McpLease>,
+    mcp_over_acp: Option<Arc<mcp_bridge::McpOverAcp>>,
 }
 
 impl Session {
@@ -486,21 +498,15 @@ impl Providers {
         &self.engine
     }
 
-    fn launch_command(&self, instance_id: &str) -> Result<(String, Vec<String>), ProviderError> {
-        let config = instance_config(&self.engine, instance_id);
-        let command = str_field(&config, "commandPath").ok_or_else(|| {
-            failed(format!(
-                "Provider instance {instance_id} has no local ACP command; this server runs \
-                 ACP agents configured with source \"local\"."
-            ))
-        })?;
-        let args = config["commandArgs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|arg| arg.as_str().map(str::to_owned))
-            .collect();
-        Ok((command.to_owned(), args))
+    /// The ACP flavor for a provider instance.
+    fn flavor(&self, driver: &str, instance_id: &str) -> Result<acp_flavor::Flavor, ProviderError> {
+        let settings = read_settings(&self.engine.config.settings_path());
+        let instance = settings
+            .get("providerInstances")
+            .and_then(|instances| instances.get(instance_id))
+            .cloned()
+            .unwrap_or(Value::Null);
+        acp_flavor::Flavor::for_instance(driver, instance_id, &instance).map_err(failed)
     }
 
     /// The `provider-turn.start` effect: open or reuse the thread's agent session, mark the run
@@ -577,13 +583,13 @@ impl Providers {
         {
             let mut current = session.model.lock().await;
             if *current != model {
-                session
-                    .client
-                    .request(
-                        "session/set_model",
-                        json!({"sessionId": session.native_id(), "modelId": model}),
-                    )
-                    .await?;
+                acp_flavor::Configurer {
+                    client: &session.client,
+                    session_id: &session.native_id(),
+                    state: &session.config,
+                }
+                .switch_model(&session.flavor, &model)
+                .await?;
                 *current = model.clone();
             }
         }
@@ -601,7 +607,7 @@ impl Providers {
                 if thread.get("nativeMetadata").is_none_or(Value::is_null) {
                     thread["nativeMetadata"] = json!({"itemIdentityVersion": 2});
                 }
-                handoffs.shape_running_thread(&start, thread, false);
+                handoffs.shape_running_thread(&start, thread, true);
             },
         );
         events.extend(begun);
@@ -700,6 +706,7 @@ impl Providers {
         };
         session.turns.fetch_add(1, Ordering::Relaxed);
         let text = handoffs.prompt(&start.text);
+        let prompt = self.acp_prompt(&session, &start, &model, &text);
         tokio::spawn(run_turn(
             self.clone(),
             session,
@@ -707,9 +714,50 @@ impl Providers {
             inbound_rx,
             interrupt_rx,
             turn,
-            text,
+            prompt,
         ));
         Ok(())
+    }
+
+    /// `resolvePromptParts`: the user's text wrapped in T3's instructions while the agent lacks
+    /// them, and the runtime notes appended until the agent has this text of them.
+    fn acp_prompt(
+        &self,
+        session: &Session,
+        start: &RunStartContext,
+        model: &str,
+        text: &str,
+    ) -> AcpPrompt {
+        let mcp = self.mcp.read(&start.thread_id);
+        let state = acp_flavor::instruction_state(
+            &session.flavor,
+            mcp.as_ref(),
+            start.interaction_mode == "plan",
+        );
+        let settings = read_settings(&self.engine.config.settings_path());
+        let feedback = settings
+            .get("agentFeedback")
+            .and_then(|feedback| feedback.get("mode"))
+            .and_then(Value::as_str)
+            .unwrap_or("off");
+        let notes = acp_flavor::runtime_notes(&session.flavor, model, mcp.is_some(), feedback);
+        let (previous_state, previous_notes) = lock(&session.delivered).clone();
+        let slash = text.trim_start().starts_with('/');
+        let wrapped =
+            instructions::acp_prompt_with_instructions(text, &state, previous_state.as_ref());
+        let send_notes = !slash && previous_notes.as_deref() != Some(notes.as_str());
+        let mut blocks = Vec::new();
+        if !wrapped.is_empty() {
+            blocks.push(json!({"type": "text", "text": wrapped}));
+        }
+        if send_notes {
+            blocks.push(json!({"type": "text", "text": notes}));
+        }
+        AcpPrompt {
+            blocks,
+            state: (wrapped != text).then_some(state),
+            notes: send_notes.then_some(notes),
+        }
     }
 
     async fn open_session(
@@ -720,50 +768,147 @@ impl Providers {
         provider_session_id: &str,
         model: &str,
     ) -> Result<(Arc<Session>, Value), ProviderError> {
-        let (command, args) = self.launch_command(instance_id)?;
+        let flavor = self.flavor(driver, instance_id)?;
+        let credential = start.prepare_mcp(self, false).map(|(config, _)| config);
+        let context = acp_flavor::mcp_context(credential.as_ref(), &flavor);
         let cwd = PathBuf::from(&start.cwd);
-        let (client, mut inbound) = AcpClient::spawn(&command, &args, &cwd)?;
-        client
-            .request(
-                "initialize",
-                json!({"protocolVersion": 1, "clientCapabilities": {
-                    "fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false}}),
-            )
+        let mut env = flavor.env.clone();
+        env.extend(context.process_env.iter().cloned());
+        let (client, mut inbound) = AcpClient::spawn_with(&acp::Spawn {
+            command: &flavor.command,
+            args: &flavor.args,
+            cwd: &cwd,
+            env,
+            env_remove: Vec::new(),
+            jsonrpc_member: true,
+            log_label: "acp agent",
+        })?;
+        let initialize = client
+            .request("initialize", flavor.initialize_params())
             .await?;
+        let servers = context.session_servers(&initialize);
         // A provider thread that already has a native session resumes it.
         let resume = start.provider_thread["nativeThreadRef"]["nativeId"]
             .as_str()
             .map(str::to_owned);
-        let (native_id, current_model) = match resume {
+        let (native_id, setup) = match resume {
             Some(native_id) => {
+                let can_load = initialize["agentCapabilities"]["loadSession"] == true;
+                let method = if !can_load
+                    && !initialize["agentCapabilities"]["sessionCapabilities"]["resume"].is_null()
+                {
+                    "session/resume"
+                } else {
+                    "session/load"
+                };
                 let result = client
                     .request(
-                        "session/load",
-                        json!({"sessionId": native_id, "cwd": start.cwd, "mcpServers": []}),
+                        method,
+                        flavor.session_params(
+                            json!({"sessionId": native_id, "cwd": start.cwd}),
+                            servers,
+                        ),
                     )
                     .await?;
-                (
-                    native_id,
-                    result["models"]["currentModelId"]
-                        .as_str()
-                        .map(str::to_owned),
-                )
+                (native_id, result)
             }
             None => {
                 let result = client
-                    .request("session/new", json!({"cwd": start.cwd, "mcpServers": []}))
+                    .request(
+                        "session/new",
+                        flavor.session_params(json!({"cwd": start.cwd}), servers),
+                    )
                     .await?;
                 let native_id = str_field(&result, "sessionId")
                     .ok_or_else(|| failed("session/new returned no sessionId"))?
                     .to_owned();
-                (
-                    native_id,
-                    result["models"]["currentModelId"]
-                        .as_str()
-                        .map(str::to_owned),
-                )
+                (native_id, result)
             }
         };
+        let config = Arc::new(Mutex::new(acp_flavor::ConfigState::from_setup(&setup)));
+        let mcp_over_acp = match (&context.endpoint, &context.authorization) {
+            (Some(endpoint), Some(authorization))
+                if initialize["agentCapabilities"]["mcpCapabilities"]["acp"] == true =>
+            {
+                Some(Arc::new(mcp_bridge::McpOverAcp::new(
+                    endpoint,
+                    authorization,
+                    flavor.tool_exposure,
+                )))
+            }
+            _ => None,
+        };
+        // MCP over ACP and configuration updates are handled here; the rest goes to whichever
+        // turn is running.
+        let (routed_tx, routed_rx) = mpsc::unbounded_channel();
+        {
+            let client = client.clone();
+            let config = config.clone();
+            let bridge = mcp_over_acp.clone();
+            tokio::spawn(async move {
+                while let Some(message) = inbound.recv().await {
+                    match &message {
+                        Inbound::Notification { method, params } if method == "session/update" => {
+                            lock(&config).on_update(&params["update"]);
+                        }
+                        Inbound::Notification { method, params } if method == "mcp/message" => {
+                            if let Some(bridge) = bridge.clone() {
+                                let params = params.clone();
+                                tokio::spawn(async move { bridge.notify(&params).await });
+                            }
+                            continue;
+                        }
+                        Inbound::Request { id, method, params } if method.starts_with("mcp/") => {
+                            let (client, bridge) = (client.clone(), bridge.clone());
+                            let (id, method, params) = (id.clone(), method.clone(), params.clone());
+                            tokio::spawn(async move {
+                                let answer = match &bridge {
+                                    Some(bridge) => bridge.handle(&method, &params).await,
+                                    None => None,
+                                };
+                                let _ = match answer {
+                                    Some(Ok(result)) => client.respond(id, result).await,
+                                    Some(Err(message)) => {
+                                        client.respond_error(id, -32603, &message).await
+                                    }
+                                    None => {
+                                        client.respond_error(id, -32601, "Method not found").await
+                                    }
+                                };
+                            });
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    if routed_tx.send(message).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        let options = start.run["modelSelection"]["options"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        acp_flavor::Configurer {
+            client: &client,
+            session_id: &native_id,
+            state: &config,
+        }
+        .configure(
+            &flavor,
+            &acp_flavor::Selection {
+                model,
+                options: &options,
+                runtime_mode: &start.runtime_mode,
+                plan_mode: start.interaction_mode == "plan",
+            },
+        )
+        .await?;
+        let current_model = setup["models"]["currentModelId"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| model.to_owned());
         let now = now_iso();
         let payload = json!({
             "id": provider_session_id,
@@ -777,19 +922,25 @@ impl Providers {
             "updatedAt": now,
             "lastError": null,
         });
+        let lease = credential.as_ref().map(|config| self.mcp.hold(config));
         let session = Arc::new(Session {
             client,
             native_id: Mutex::new(native_id),
             thread_id: start.thread_id.clone(),
-            model: tokio::sync::Mutex::new(current_model.unwrap_or_default()),
+            model: tokio::sync::Mutex::new(current_model),
             active: Mutex::new(None),
             payload: Mutex::new(payload.clone()),
             turns: AtomicU64::new(0),
+            flavor,
+            config,
+            delivered: Mutex::new((None, None)),
+            _mcp_lease: lease,
+            mcp_over_acp,
         });
-        // Route the agent's own traffic to whichever turn is running.
         let routed = Arc::downgrade(&session);
         let providers = Arc::downgrade(self);
         let routed_session_id = provider_session_id.to_owned();
+        let mut inbound = routed_rx;
         tokio::spawn(async move {
             while let Some(message) = inbound.recv().await {
                 let Some(session) = routed.upgrade() else {
@@ -809,9 +960,25 @@ impl Providers {
                     (None, _) => {}
                 }
             }
-            // The agent exited: forget the session so the next turn starts a new one.
+            // The agent exited on its own: forget the session so the next turn starts a new one,
+            // and record it stopped (`handleRuntimeTermination`).
             if let Some(providers) = providers.upgrade() {
-                providers.sessions.lock().await.remove(&routed_session_id);
+                let mut sessions = providers.sessions.lock().await;
+                let exited = sessions
+                    .get(&routed_session_id)
+                    .filter(|live| Weak::ptr_eq(&Arc::downgrade(live), &routed))
+                    .cloned();
+                if let Some(session) = exited {
+                    sessions.remove(&routed_session_id);
+                    drop(sessions);
+                    // The turn it ran settles first.
+                    let active = lock(&session.active).clone();
+                    if let Some(active) = active {
+                        let mut ended = active.ended.subscribe();
+                        let _ = ended.wait_for(|ended| *ended).await;
+                    }
+                    providers.record_stopped(&session).await;
+                }
             }
         });
         self.sessions
@@ -916,7 +1083,7 @@ impl Providers {
         if session.turns.load(Ordering::Relaxed) != generation || lock(&session.active).is_some() {
             return;
         }
-        let mut payload = lock(&session.payload).clone();
+        let payload = lock(&session.payload).clone();
         let Some(id) = str_field(&payload, "id").map(str::to_owned) else {
             return;
         };
@@ -930,6 +1097,15 @@ impl Providers {
         sessions.remove(&id);
         drop(sessions);
         session.client.kill().await;
+        self.record_stopped(session).await;
+    }
+
+    /// The session record marked stopped.
+    async fn record_stopped(&self, session: &Session) {
+        if let Some(bridge) = &session.mcp_over_acp {
+            bridge.dispose().await;
+        }
+        let mut payload = lock(&session.payload).clone();
         let now = now_iso();
         payload["status"] = json!("stopped");
         payload["updatedAt"] = json!(now);
@@ -971,8 +1147,17 @@ impl Providers {
 
     /// Stops every agent process (server shutdown).
     pub async fn shutdown(&self) {
-        for (_, session) in self.sessions.lock().await.drain() {
+        let sessions: Vec<Arc<Session>> = self
+            .sessions
+            .lock()
+            .await
+            .drain()
+            .map(|(_, session)| session)
+            .collect();
+        for session in sessions {
             session.client.kill().await;
+            // `ProviderSessionManager` stops every session it holds and records it.
+            self.record_stopped(&session).await;
         }
         self.codex.shutdown().await;
         self.claude.shutdown().await;
@@ -1225,6 +1410,13 @@ pub(crate) fn checkpoint_effects(started: &Started) -> Vec<Effect> {
         .collect()
 }
 
+/// A turn's `session/prompt` content and what it delivers once the agent takes it.
+struct AcpPrompt {
+    blocks: Vec<Value>,
+    state: Option<instructions::AcpInstructionState>,
+    notes: Option<String>,
+}
+
 async fn run_turn(
     providers: Arc<Providers>,
     session: Arc<Session>,
@@ -1232,7 +1424,7 @@ async fn run_turn(
     mut inbound: mpsc::UnboundedReceiver<Inbound>,
     mut interrupts: mpsc::UnboundedReceiver<()>,
     start: TurnStart,
-    text: String,
+    prompt_parts: AcpPrompt,
 ) {
     let engine = providers.engine.clone();
     let writer = Writer::new(engine.clone(), start.started.streaming);
@@ -1240,7 +1432,7 @@ async fn run_turn(
     let mut turn = AcpTurn::new(start.ctx.clone());
     let client = session.client.clone();
     let native_id = session.native_id();
-    let prompt_params = json!({"sessionId": native_id, "prompt": [{"type": "text", "text": text}]});
+    let prompt_params = json!({"sessionId": native_id, "prompt": prompt_parts.blocks});
     // Its answer arrives on `inbound` after every update the agent sent before it.
     let prompt = client
         .request_in_order("session/prompt", prompt_params)
@@ -1297,6 +1489,21 @@ async fn run_turn(
         }
     };
     *lock(&session.active) = None;
+    // Cancelled, refused or failed prompts may have been dropped: their notes go out again.
+    if let Ok(result) = &outcome
+        && !matches!(
+            result["stopReason"].as_str(),
+            Some("cancelled" | "refusal" | "error")
+        )
+    {
+        let mut delivered = lock(&session.delivered);
+        if let Some(state) = prompt_parts.state {
+            delivered.0 = Some(state);
+        }
+        if let Some(notes) = prompt_parts.notes {
+            delivered.1 = Some(notes);
+        }
+    }
     let status = match &outcome {
         Ok(result) => match result["stopReason"].as_str() {
             Some("end_turn") | None => "completed",

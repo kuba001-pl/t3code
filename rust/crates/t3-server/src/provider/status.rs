@@ -60,6 +60,7 @@ pub fn apply_presentation(provider: &mut Value, instance_id: &str, driver: &str)
             "supportsTextGeneration": false,
             "supportedRuntimeModes": modes(&["approval-required", "auto-accept-edits", "auto", "full-access"])})
         }
+        "acpRegistry" => json!({}),
         _ => json!({"showInteractionModeToggle": false}),
     };
     let Value::Object(object) = provider else {
@@ -1128,6 +1129,49 @@ fn title_case(value: &str) -> String {
 
 // ---------------------------------------------------------------- ACP and the rest
 
+/// The probes' `clientCapabilities` (`AcpRegistryProviderAuth`, `probeAcpRegistryConfiguration`).
+fn acp_probe_initialize(client_name: &str) -> Value {
+    super::acp_flavor::initialize_params(
+        json!({
+            "fs": {"readTextFile": false, "writeTextFile": false},
+            "terminal": false,
+            "session": {"notices": {}, "compaction": {}},
+            "auth": {"terminal": true},
+            "elicitation": {"url": {}},
+        }),
+        json!({"name": client_name, "version": "0.0.0"}),
+    )
+}
+
+/// `modelsFromDiscovery` for an agent's `models` state ("Default" when it lists none).
+fn acp_discovered_models(setup: &Value) -> Vec<Value> {
+    let current = setup["models"]["currentModelId"].as_str();
+    let models: Vec<Value> = setup["models"]["availableModels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            let slug = model["modelId"].as_str()?;
+            let mut entry = json!({"slug": slug, "name": model["name"].as_str().unwrap_or(slug),
+                "isCustom": false});
+            if Some(slug) == current {
+                entry["isDefault"] = json!(true);
+            }
+            entry["capabilities"] = json!({"optionDescriptors": []});
+            Some(entry)
+        })
+        .collect();
+    if models.is_empty() {
+        return vec![
+            json!({"slug": "default", "name": "Default", "isCustom": false,
+            "isDefault": true, "capabilities": {"optionDescriptors": []}}),
+        ];
+    }
+    models
+}
+
+/// A local ACP Registry agent's status (`checkAcpRegistryProviderStatus`): the auth-method
+/// discovery `initialize`, then a test session in the server's folder.
 async fn probe_acp(config: &Value, cwd: &Path) -> Value {
     let command = str_field(config, "commandPath").unwrap_or_default();
     let args: Vec<String> = config["commandArgs"]
@@ -1136,55 +1180,84 @@ async fn probe_acp(config: &Value, cwd: &Path) -> Value {
         .flatten()
         .filter_map(|arg| arg.as_str().map(str::to_owned))
         .collect();
+    let Ok((auth_client, _inbound)) = AcpClient::spawn(command, &args, cwd) else {
+        return json!({"installed": false, "version": null, "status": "error",
+            "auth": {"status": "unknown", "canLogout": false},
+            "setup": {"canInstall": false, "canAuthenticate": false},
+            "message": format!("{command} could not be started.")});
+    };
+    let _ = auth_client
+        .request("initialize", acp_probe_initialize("t3-code-provider-auth"))
+        .await;
+    auth_client.kill().await;
     let Ok((client, _inbound)) = AcpClient::spawn(command, &args, cwd) else {
         return json!({"installed": false, "version": null, "status": "error",
-            "auth": {"status": "unknown"}, "message": format!("{command} could not be started.")});
+            "auth": {"status": "unknown", "canLogout": false},
+            "setup": {"canInstall": false, "canAuthenticate": false},
+            "message": format!("{command} could not be started.")});
     };
     let result = async {
         let initialize = client
-            .request(
-                "initialize",
-                json!({"protocolVersion": 1, "clientCapabilities": {
-                    "fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false}}),
-            )
+            .request("initialize", acp_probe_initialize("t3-code-provider-test"))
             .await?;
         let session = client
             .request(
                 "session/new",
                 json!({"cwd": cwd.display().to_string(), "mcpServers": []}),
             )
-            .await?;
+            .await;
         Ok::<_, super::acp::AcpError>((initialize, session))
     }
     .await;
     client.kill().await;
     match result {
-        Ok((initialize, session)) => {
-            let current = session["models"]["currentModelId"].as_str();
-            let models: Vec<Value> = session["models"]["availableModels"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|model| {
-                    let mut entry =
-                        json!({"slug": model["modelId"], "name": model["name"], "isCustom": false});
-                    if model["modelId"].as_str() == current {
-                        entry["isDefault"] = json!(true);
-                    }
-                    entry["capabilities"] = json!({"optionDescriptors": []});
-                    entry
-                })
-                .collect();
+        Ok((initialize, Ok(session))) => {
+            let capabilities = &initialize["agentCapabilities"];
+            let session_capabilities = &capabilities["sessionCapabilities"];
+            let auth_methods = initialize["authMethods"].as_array().map_or(0, Vec::len);
+            let version = initialize["agentInfo"]["version"]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
             json!({
                 "installed": true,
-                "version": initialize["agentInfo"]["version"],
+                "version": version,
                 "status": "ready",
-                "auth": {"status": "authenticated"},
-                "models": models,
+                "auth": {"status": "unknown", "canLogout": !capabilities["auth"]["logout"].is_null()},
+                "setup": {"canInstall": false, "canAuthenticate": auth_methods > 0},
+                "models": acp_discovered_models(&session),
+                "nativeSessions": {
+                    "canList": !session_capabilities["list"].is_null(),
+                    "canLoad": capabilities["loadSession"] == true,
+                    "canResume": !session_capabilities["resume"].is_null(),
+                    "canDelete": !session_capabilities["delete"].is_null(),
+                },
+                "configurableProviders": !capabilities["providers"].is_null(),
+                "slashCommands": [],
+                "skills": [],
             })
         }
-        Err(error) => json!({"installed": true, "version": null, "status": "error",
-            "auth": {"status": "unknown"}, "message": format!("The ACP agent failed to start a session: {error}")}),
+        Ok((initialize, Err(error))) => {
+            let message = error.to_string();
+            let auth = matches!(error, super::acp::AcpError::Rpc { code: -32000, .. })
+                || ["authenticat", "credential", "login", "log in", "log-in"]
+                    .iter()
+                    .any(|word| message.to_lowercase().contains(word));
+            let methods = initialize["authMethods"].as_array().map_or(0, Vec::len);
+            json!({"installed": true, "version": initialize["agentInfo"]["version"], "status": "warning",
+                "auth": {"status": if auth { "unauthenticated" } else { "unknown" }, "canLogout": false},
+                "setup": {"canInstall": false, "canAuthenticate": methods > 0},
+                "models": acp_discovered_models(&Value::Null),
+                "slashCommands": [], "skills": [],
+                "message": if auth { "The ACP agent could not complete authentication." }
+                    else { "The ACP agent could not create a test session." }})
+        }
+        Err(_) => json!({"installed": true, "version": null, "status": "warning",
+            "auth": {"status": "unknown", "canLogout": false},
+            "setup": {"canInstall": false, "canAuthenticate": false},
+            "models": acp_discovered_models(&Value::Null),
+            "slashCommands": [], "skills": [],
+            "message": "The ACP agent could not create a test session."}),
     }
 }
 
