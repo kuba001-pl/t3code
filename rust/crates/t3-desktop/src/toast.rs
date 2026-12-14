@@ -313,7 +313,12 @@ fn toast_height(toast: &Toast) -> f32 {
     24. + 20. * lines as f32 + 2.
 }
 
-fn card(live: &Live, content: bool, theme: &Theme, cx: &mut Context<Toasts>) -> gpui_kit::Stateful<gpui_kit::Div> {
+fn card(
+    live: &Live,
+    content: bool,
+    theme: &Theme,
+    cx: &mut Context<Toasts>,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
     let key = live.key;
     let toast = &live.toast;
     let close_hover = theme.popover;

@@ -33,8 +33,7 @@ struct Code {
 /// The chat markdown extensions: fenced code becomes a [`Code`] card. Built once: a new set
 /// carries a new parser revision, which would make every text view parse again.
 pub fn extensions() -> MarkdownExtensions {
-    static EXTENSIONS: std::sync::LazyLock<MarkdownExtensions> =
-        std::sync::LazyLock::new(build);
+    static EXTENSIONS: std::sync::LazyLock<MarkdownExtensions> = std::sync::LazyLock::new(build);
     EXTENSIONS.clone()
 }
 

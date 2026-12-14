@@ -478,7 +478,9 @@ impl BranchToolbar {
                     }
                     cx.notify();
                 }
-                Some(Err(error)) => this.failed("Failed to switch ref.", Some(error.to_string()), cx),
+                Some(Err(error)) => {
+                    this.failed("Failed to switch ref.", Some(error.to_string()), cx)
+                }
                 None => this.failed("Failed to switch ref.", None, cx),
             });
         })
@@ -513,7 +515,11 @@ impl BranchToolbar {
                     cx.notify();
                 }
                 Some(Err(error)) => {
-                    this.failed("Failed to create and switch ref.", Some(error.to_string()), cx);
+                    this.failed(
+                        "Failed to create and switch ref.",
+                        Some(error.to_string()),
+                        cx,
+                    );
                 }
                 None => this.failed("Failed to create and switch ref.", None, cx),
             });

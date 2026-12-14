@@ -216,7 +216,11 @@ impl Activity {
         is_retry: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.in_flight.as_ref().is_some_and(|(at, _, _)| *at == attempt) {
+        if self
+            .in_flight
+            .as_ref()
+            .is_some_and(|(at, _, _)| *at == attempt)
+        {
             self.in_flight = None;
         }
         if attempt != self.latest_attempt {

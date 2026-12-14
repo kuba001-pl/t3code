@@ -26,8 +26,8 @@ mod terminal;
 mod theme;
 mod thread_view;
 mod time;
-mod toast;
 mod timeline;
+mod toast;
 mod ui;
 mod workspace;
 

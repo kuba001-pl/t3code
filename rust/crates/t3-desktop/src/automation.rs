@@ -266,7 +266,10 @@ fn run(
             }
             crate::toast::show(toast, cx);
         }
-        "activity" => eprintln!("[automation] activity {}", workspace.activity.read(cx).describe()),
+        "activity" => eprintln!(
+            "[automation] activity {}",
+            workspace.activity.read(cx).describe()
+        ),
         "dump" => {
             let session = session.read(cx);
             eprintln!(
