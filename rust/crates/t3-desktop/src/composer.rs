@@ -11,8 +11,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
-    deferred, div, px,
+    KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window, deferred, div, px,
 };
 use t3_client::store::{
     DraftAnswer, build_answers, is_option_selected, set_custom_answer, toggle_option,
@@ -50,7 +50,7 @@ pub struct Composer {
     /// The `@` file menu above the card.
     mentions: Mentions,
     /// The provider tab the picker shows.
-    picker_provider: Option<String>,
+    pub picker_provider: Option<String>,
     /// The pending question's request, its draft answers by question id, and the question the
     /// banner shows. The text box is that question's typed answer.
     question_request: Option<String>,
@@ -325,10 +325,32 @@ impl Composer {
         cx.notify();
     }
 
-    pub fn set_picker_open(&mut self, open: bool, cx: &mut Context<Self>) {
+    /// Opening focuses the model search, as the web does; closing gives focus back to the editor.
+    pub fn set_picker_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.picker_open = open;
-        if open {
-            self.picker_provider = self.effective_model(cx).map(|model| model.instance_id);
+        if !open {
+            self.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        self.picker_search.update(cx, |search, cx| {
+            search.set_value("", window, cx);
+            search.focus(window, cx);
+        });
+        {
+            // Opens on Favorites when one of them can be picked, like the web.
+            let session = self.session.read(cx);
+            let pickable_favorite = session.favorites.iter().any(|(provider, model)| {
+                session.usable_providers().any(|usable| {
+                    usable.instance_id == *provider
+                        && usable.models.iter().any(|option| option.slug == *model)
+                })
+            });
+            self.picker_provider = if pickable_favorite {
+                Some(FAVORITES_TAB.to_owned())
+            } else {
+                self.effective_model(cx).map(|model| model.instance_id)
+            };
         }
         cx.notify();
     }
@@ -704,7 +726,7 @@ impl Composer {
         )
     }
 
-    fn model_picker(&self, theme: &Theme, cx: &Context<Self>) -> AnyElement {
+    fn model_picker(&self, theme: &Theme, window: &Window, cx: &Context<Self>) -> AnyElement {
         let session = self.session.read(cx);
         let current = self.effective_model(cx);
         let tab = self
@@ -712,27 +734,44 @@ impl Composer {
             .clone()
             .or_else(|| current.as_ref().map(|model| model.instance_id.clone()));
         let query = self.picker_search.read(cx).value().trim().to_lowercase();
+        let search_focused = self
+            .picker_search
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
         let hover = theme.foreground.opacity(0.09);
+        let rail_hover = theme.foreground.opacity(0.1);
 
         let mut rail = div()
             .flex()
             .flex_col()
             .items_center()
             .gap_1()
-            .w(px(44.))
+            .w(px(45.))
             .p_1()
             .bg(theme.muted.opacity(0.3))
             .border_r_1()
             .border_color(theme.border.opacity(0.7))
-            .child(
+            .child({
+                let selected = tab.as_deref() == Some(FAVORITES_TAB);
                 div()
+                    .id("rail-favorites")
+                    .relative()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(35.))
-                    .child(icon("star", px(18.), theme.foreground)),
-            )
-            .child(div().w(px(24.)).h(px(1.)).my_1().bg(theme.border));
+                    .size(px(36.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(rail_hover))
+                    .child(icon("star-filled", px(20.), theme.foreground))
+                    .when(selected, |item| item.child(rail_indicator(theme)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.picker_provider = Some(FAVORITES_TAB.to_owned());
+                        cx.notify();
+                    }))
+            })
+            .child(div().w_full().h(px(1.)).bg(theme.border.opacity(0.7)));
         for provider in session.usable_providers() {
             let selected = tab.as_deref() == Some(provider.instance_id.as_str());
             let id = provider.instance_id.clone();
@@ -743,29 +782,17 @@ impl Composer {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(35.))
+                    .size(px(36.))
                     .rounded(px(6.))
                     .cursor_pointer()
-                    .when(selected, |item| item.bg(theme.foreground.opacity(0.1)))
-                    .hover(move |style| style.bg(hover))
+                    .hover(move |style| style.bg(rail_hover))
                     .child(provider_icon(
                         &provider.instance_id,
                         session,
                         px(20.),
                         theme,
                     ))
-                    .when(selected, |item| {
-                        item.child(
-                            div()
-                                .absolute()
-                                .right(px(-5.))
-                                .top(px(7.5))
-                                .w(px(3.))
-                                .h(px(20.))
-                                .rounded_full()
-                                .bg(theme.primary),
-                        )
-                    })
+                    .when(selected, |item| item.child(rail_indicator(theme)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.picker_provider = Some(id.clone());
                         cx.notify();
@@ -777,13 +804,32 @@ impl Composer {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(35.))
+                .size(px(36.))
                 .child(icon("plus", px(18.), theme.muted_foreground)),
         );
 
-        let provider = tab
-            .as_deref()
-            .and_then(|id| session.providers.iter().find(|p| p.instance_id == id));
+        // `sortProviderModelItems`: Favorites lists every starred model in provider order; a
+        // provider tab puts its starred models first.
+        let mut models: Vec<_> = match tab.as_deref() {
+            Some(FAVORITES_TAB) => session
+                .usable_providers()
+                .flat_map(|provider| provider.models.iter().map(move |model| (provider, model)))
+                .filter(|(provider, model)| session.is_favorite(&provider.instance_id, &model.slug))
+                .collect(),
+            Some(id) => session
+                .providers
+                .iter()
+                .filter(|provider| provider.instance_id == id)
+                .flat_map(|provider| provider.models.iter().map(move |model| (provider, model)))
+                .collect(),
+            None => Vec::new(),
+        };
+        if tab.as_deref() != Some(FAVORITES_TAB) {
+            models.sort_by_key(|(provider, model)| {
+                !session.is_favorite(&provider.instance_id, &model.slug)
+            });
+        }
+        let favorites_tab = tab.as_deref() == Some(FAVORITES_TAB);
         let mut rows = div()
             .id("model-list")
             .flex()
@@ -792,14 +838,20 @@ impl Composer {
             .min_h_0()
             .overflow_y_scroll()
             .px_3()
-            .py_2()
-            .gap(px(5.));
-        if let Some(provider) = provider {
-            for model in provider
-                .models
-                .iter()
-                .filter(|model| query.is_empty() || model.name.to_lowercase().contains(&query))
+            .pt(px(10.))
+            .pb_1()
+            .gap(px(2.));
+        {
+            for (provider, model) in models
+                .into_iter()
+                .filter(|(_, model)| query.is_empty() || model.name.to_lowercase().contains(&query))
             {
+                let favorite = session.is_favorite(&provider.instance_id, &model.slug);
+                let group = SharedString::from(format!(
+                    "model-row-{}-{}",
+                    provider.instance_id, model.slug
+                ));
+                let star_target = (provider.instance_id.clone(), model.slug.clone());
                 let selection = ModelSelection::new(&provider.instance_id, &model.slug);
                 let selected = current.as_ref().is_some_and(|current| {
                     current.instance_id == selection.instance_id && current.model == selection.model
@@ -810,15 +862,15 @@ impl Composer {
                             "model-{}-{}",
                             provider.instance_id, model.slug
                         )))
+                        .group(group.clone())
                         .flex()
                         .items_center()
                         .gap_2()
-                        .h(px(31.))
+                        .h(px(32.))
                         .px_2()
                         .rounded(px(4.))
                         .text_sm()
                         .cursor_pointer()
-                        .when(selected, |row| row.bg(hover))
                         .hover(move |style| style.bg(hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.select_model(selection.clone(), cx);
@@ -832,30 +884,71 @@ impl Composer {
                         .child(div().truncate().child(model.name.clone()))
                         .children(selected.then(|| icon("check", px(14.), theme.muted_foreground)))
                         .child(div().flex_1())
-                        .child(icon("star", px(14.), theme.muted_foreground)),
+                        .child(
+                            // `size-3` star in an `icon-xs` ghost button: filled amber when
+                            // starred, otherwise (and always in Favorites) only on row hover.
+                            div()
+                                .id("favorite")
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .size(px(24.))
+                                .rounded(px(6.))
+                                .hover(move |style| style.bg(hover))
+                                .when(!favorite || favorites_tab, |button| {
+                                    button
+                                        .invisible()
+                                        .group_hover(group, gpui_kit::StyleRefinement::visible)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let (provider, model) = &star_target;
+                                    this.session.update(cx, |session, cx| {
+                                        session.toggle_favorite(provider, model, cx);
+                                    });
+                                }))
+                                .child(if favorite {
+                                    icon("star-filled", px(12.), theme.warning)
+                                } else {
+                                    icon("star", px(12.), theme.muted_foreground)
+                                }),
+                        ),
                 );
             }
         }
         let list = div()
             .flex()
             .flex_col()
-            .w(px(310.))
+            .w(px(315.))
+            // `ComboboxSearchInput`: an underline that takes the ring colour while focused.
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .mx_3()
-                    .mt_2()
-                    .h(px(33.))
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(icon("search", px(16.), theme.muted_foreground))
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&self.picker_search).appearance(false)),
-                    ),
+                div().flex_none().px_3().pt(px(9.)).child(
+                    div()
+                        .relative()
+                        .pb(px(6.))
+                        .border_b_1()
+                        .border_color(if search_focused {
+                            theme.primary
+                        } else {
+                            theme.border.opacity(0.7)
+                        })
+                        .child(div().absolute().top(px(5.)).left_0().child(icon(
+                            "search",
+                            px(16.),
+                            theme.muted_foreground.opacity(0.55),
+                        )))
+                        .child(
+                            div().flex().items_center().h(px(26.)).child(
+                                Input::new(&self.picker_search)
+                                    .appearance(false)
+                                    .xsmall()
+                                    .pl(px(20.))
+                                    .pr_0()
+                                    .text_sm(),
+                            ),
+                        ),
+                ),
             )
             .child(rows);
 
@@ -877,17 +970,21 @@ impl Composer {
         let mut effort_column = div()
             .flex()
             .flex_col()
-            .w(px(188.))
+            .w(px(192.))
             .border_l_1()
             .border_color(theme.border.opacity(0.7))
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .h(px(40.))
+                    .flex_none()
+                    .items_start()
+                    .pt(px(1.))
+                    .h(px(33.))
+                    .mt(px(9.))
+                    .mb_px()
                     .mx_3()
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(theme.border.opacity(0.7))
                     .child(
                         div()
                             .flex_1()
@@ -900,6 +997,7 @@ impl Composer {
                     )
                     .child(
                         div()
+                            .mt(px(2.))
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child(model_short),
@@ -925,13 +1023,18 @@ impl Composer {
                 effort_column = effort_column.child(list);
             }
             None => {
+                // `NoEffortRow`.
                 effort_column = effort_column.child(
-                    div()
-                        .px_4()
-                        .py_3()
-                        .text_sm()
-                        .text_color(theme.foreground)
-                        .child("No effort levels"),
+                    div().px_2().pt(px(10.)).child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(32.))
+                            .px_2()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("No effort levels"),
+                    ),
                 );
             }
         }
@@ -940,8 +1043,8 @@ impl Composer {
             .id("model-picker")
             .flex()
             .flex_col()
-            .w(px(541.))
-            .h(px(384.))
+            .w(px(554.))
+            .h(px(393.))
             .rounded(RADIUS)
             .border_1()
             .border_color(theme.border)
@@ -951,6 +1054,12 @@ impl Composer {
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.picker_open = false;
                 cx.notify();
+            }))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.set_picker_open(false, window, cx);
+                }
             }))
             .child(
                 div()
@@ -967,8 +1076,8 @@ impl Composer {
                     .flex_none()
                     .justify_end()
                     .items_center()
-                    .h(px(47.))
-                    .px_4()
+                    .h(px(45.))
+                    .px_3()
                     .border_t_1()
                     .border_color(theme.border)
                     .child(
@@ -976,7 +1085,9 @@ impl Composer {
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .text_sm()
+                            .h(px(28.))
+                            .px_2()
+                            .text_xs()
                             .text_color(theme.muted_foreground)
                             .child(icon("shield-off", px(14.), theme.muted_foreground))
                             .child("Full access")
@@ -1318,9 +1429,9 @@ impl Render for Composer {
                 .cursor_pointer()
                 .when(self.picker_open, |trigger| trigger.bg(hover))
                 .hover(move |style| style.bg(hover))
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_click(cx.listener(|this, _, window, cx| {
                     let open = !this.picker_open;
-                    this.set_picker_open(open, cx);
+                    this.set_picker_open(open, window, cx);
                 }))
                 .children(selection.as_ref().map(|selection| {
                     provider_icon(&selection.instance_id, session, px(16.), &theme)
@@ -1382,7 +1493,7 @@ impl Render for Composer {
                                         .absolute()
                                         .bottom(px(32.))
                                         .right_0()
-                                        .child(self.model_picker(&theme, cx)),
+                                        .child(self.model_picker(&theme, window, cx)),
                                 )
                                 .with_priority(1)
                             }),
@@ -1472,4 +1583,18 @@ impl Render for Composer {
             )
             .into_any_element()
     }
+}
+
+/// The model picker's Favorites tab (`selectedInstanceId === "favorites"` on the web).
+const FAVORITES_TAB: &str = "favorites";
+
+fn rail_indicator(theme: &Theme) -> gpui_kit::Div {
+    div()
+        .absolute()
+        .right_0()
+        .top(px(8.))
+        .w(px(3.))
+        .h(px(20.))
+        .rounded_full()
+        .bg(theme.primary)
 }

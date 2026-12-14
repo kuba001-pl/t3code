@@ -40,11 +40,13 @@ pub struct Workspace {
     /// A destructive confirmation waiting for an answer (`ConfirmDialogHost`).
     confirm: Option<PendingConfirm>,
     pub palette: Option<Entity<Palette>>,
+    /// The palette playing its close transition, gone after `palette::MOTION`.
+    palette_leaving: Option<Entity<Palette>>,
     /// Where focus returns when the palette closes (`finalFocus`).
     palette_return: Option<gpui_kit::FocusHandle>,
     _palette_events: Option<gpui_kit::Subscription>,
     pub activity: Entity<crate::activity::Activity>,
-    toasts: Entity<crate::toast::Toasts>,
+    pub toasts: Entity<crate::toast::Toasts>,
 }
 
 type ConfirmAction = dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
@@ -121,6 +123,7 @@ impl Workspace {
             branch_toolbar,
             confirm: None,
             palette: None,
+            palette_leaving: None,
             palette_return: None,
             _palette_events: None,
             activity,
@@ -158,8 +161,21 @@ impl Workspace {
     }
 
     fn close_palette(&mut self, focus_composer: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette = None;
         self._palette_events = None;
+        if let Some(palette) = self.palette.take() {
+            palette.update(cx, Palette::leave);
+            self.palette_leaving = Some(palette.clone());
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(crate::palette::MOTION).await;
+                this.update(cx, |this, cx| {
+                    if this.palette_leaving.as_ref() == Some(&palette) {
+                        this.palette_leaving = None;
+                        cx.notify();
+                    }
+                })
+            })
+            .detach();
+        }
         match self.palette_return.take() {
             Some(handle) if !focus_composer => window.focus(&handle, cx),
             _ => self
@@ -508,6 +524,7 @@ impl Render for Workspace {
                     }),
             ),
         }
+        .children(self.palette_leaving.clone())
         .children(self.palette.clone())
         .children(self.confirm_dialog(cx))
         .child(self.toasts.clone())

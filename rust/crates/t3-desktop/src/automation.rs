@@ -192,8 +192,21 @@ fn run(
         }
         "picker" => {
             let open = rest != "close";
-            composer.update(cx, |composer, cx| composer.set_picker_open(open, cx));
+            composer.update(cx, |composer, cx| {
+                composer.set_picker_open(open, window, cx);
+            });
         }
+        // `favorite <provider instance> <model slug>`: the star in the model picker.
+        "favorite" => {
+            let (provider, model) = rest.split_once(' ').ok_or("favorite <provider> <model>")?;
+            session.update(cx, |session, cx| {
+                session.toggle_favorite(provider, model, cx);
+            });
+        }
+        "picker-tab" => composer.update(cx, |composer, cx| {
+            composer.picker_provider = Some(rest.to_owned());
+            cx.notify();
+        }),
         "activate" => window.activate_window(),
         "scroll-top" => {
             let list = session.read(cx).thread.read(cx).list.clone();
@@ -266,6 +279,11 @@ fn run(
             }
             crate::toast::show(toast, cx);
         }
+        // `toast-hover on|off`: the pointer resting on the stack (fans it out).
+        "toast-hover" => workspace
+            .toasts
+            .clone()
+            .update(cx, |toasts, cx| toasts.set_hovered(rest == "on", cx)),
         "activity" => eprintln!(
             "[automation] activity {}",
             workspace.activity.read(cx).describe()

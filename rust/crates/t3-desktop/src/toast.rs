@@ -93,7 +93,12 @@ pub struct Toasts {
     live: Vec<Live>,
     next_key: u64,
     hovered: bool,
+    /// The toast whose error text was just copied (its button shows a check).
+    copied: Option<u64>,
 }
+
+/// How long the copy button shows its check (`useCopyToClipboard`).
+const COPIED_FOR: Duration = Duration::from_millis(2000);
 
 struct ToastsGlobal(gpui_kit::WeakEntity<Toasts>);
 impl Global for ToastsGlobal {}
@@ -117,6 +122,7 @@ impl Toasts {
             live: Vec::new(),
             next_key: 0,
             hovered: false,
+            copied: None,
         }
     }
 
@@ -190,7 +196,23 @@ impl Toasts {
         cx.notify();
     }
 
-    fn set_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+    fn copy(&mut self, key: u64, text: SharedString, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.to_string()));
+        self.copied = Some(key);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_FOR).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.copied == Some(key) {
+                    this.copied = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn set_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
         if self.hovered == hovered {
             return;
         }
@@ -241,7 +263,7 @@ fn kind_icon(kind: Kind, theme: &Theme) -> Option<(&'static str, Hsla)> {
 impl Render for Toasts {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
-        let mut stack = div()
+        let stack = div()
             .id("toasts")
             .absolute()
             .top(TOPBAR_HEIGHT + px(INSET))
@@ -252,24 +274,37 @@ impl Render for Toasts {
             return stack;
         }
         let ease = cubic_bezier(0.22, 1., 0.36, 1.);
-        // Newest first: index 0 is in front.
+        let front_height = self
+            .live
+            .iter()
+            .rev()
+            .find(|live| !live.leaving)
+            .map_or(0., |live| toast_height(&live.toast));
+        // Newest first: index 0 is in front, so it is painted last.
         let mut index = 0usize;
-        let mut front_height = 0f32;
         let mut offset = 0f32;
+        let mut cards = Vec::new();
         for live in self.live.iter().rev() {
             let front = index == 0;
             let fanned = self.hovered;
-            let (top, scale) = if live.leaving || fanned {
-                (offset, 1.)
+            // Collapsed, a back toast takes the front one's height and is scaled about its
+            // centre, then pushed down so `--toast-peek` of it shows under the one before.
+            let (top, scale, height) = if live.leaving || fanned {
+                (offset, 1., None)
             } else {
-                (index as f32 * GAP, (1. - index as f32 * 0.1).max(0.))
+                let scale = (1. - index as f32 * 0.1).max(0.);
+                let shrink = 1. - scale;
+                let top = index as f32 * GAP + 1.5 * shrink * front_height;
+                (top, scale, (!front).then_some(front_height * scale))
             };
             let width = WIDTH * scale;
-            let card = card(live, front || fanned, &theme, cx)
+            let copied = self.copied == Some(live.key);
+            let card = card(live, front || fanned, copied, &theme, cx)
                 .absolute()
                 .top(px(top))
                 .left(px((WIDTH - width) / 2.))
-                .w(px(width));
+                .w(px(width))
+                .when_some(height, |card, height| card.h(px(height)).overflow_hidden());
             // Enter and leave: slide in from the right edge, out the same way.
             let travel = WIDTH + INSET;
             let animated = if live.leaving {
@@ -287,35 +322,35 @@ impl Render for Toasts {
                 )
                 .into_any_element()
             };
-            stack = stack.child(animated);
+            cards.push(animated);
             if !live.leaving {
-                if index == 0 {
-                    front_height = toast_height(&live.toast);
-                }
                 index += 1;
                 // A fanned stack lays the toasts out at their own heights; roughly one line each.
                 offset += toast_height(&live.toast) + GAP;
             }
         }
+        cards.reverse();
         // The stack's own box covers the cards, so the pointer resting on any of them holds it.
         let height = if self.hovered {
             offset
         } else {
             front_height + index.saturating_sub(1) as f32 * GAP
         };
-        stack.h(px(height))
+        stack.children(cards).h(px(height))
     }
 }
 
-/// The card's height for the fanned layout: `py-3` around a 20px title and 20px description lines.
+/// The card's height for the stack layout, assuming the title and description don't wrap.
 fn toast_height(toast: &Toast) -> f32 {
     let lines = 1 + usize::from(toast.description.is_some());
-    24. + 20. * lines as f32 + 2.
+    // `py-3`, the lines with `gap-0.5` between them, and the 1px border.
+    24. + 20. * lines as f32 + 2. * (lines - 1) as f32 + 2.
 }
 
 fn card(
     live: &Live,
     content: bool,
+    copied: bool,
     theme: &Theme,
     cx: &mut Context<Toasts>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
@@ -323,6 +358,11 @@ fn card(
     let toast = &live.toast;
     let close_hover = theme.popover;
     let close_hover_fg = theme.foreground;
+    // `copyErrorText`: an error with a description gets a copy button at the end.
+    let copy_text = (toast.kind == Kind::Error)
+        .then(|| toast.description.clone())
+        .flatten();
+    let trailing = copy_text.is_some();
     div()
         .id(("toast", key))
         .rounded(RADIUS)
@@ -336,38 +376,70 @@ fn card(
         .child(
             div()
                 .flex()
-                .flex_col()
-                .gap(px(2.))
+                .items_center()
+                .gap(px(6.))
                 .pl(px(14.))
-                .pr(px(14.))
+                .pr(px(if trailing { 24. } else { 14. }))
                 .py_3()
                 .when(!content, |body| body.opacity(0.))
                 .child(
                     div()
                         .flex()
-                        .gap_2()
-                        .pr_6()
-                        .children(kind_icon(toast.kind, theme).map(|(name, color)| {
-                            div()
-                                .flex()
-                                .items_center()
-                                .h(px(20.))
-                                .child(icon(name, px(16.), color))
-                        }))
+                        .flex_1()
+                        .min_w_0()
+                        .flex_col()
+                        .gap(px(2.))
                         .child(
                             div()
+                                .flex()
+                                .gap_2()
+                                .when(!trailing, Styled::pr_6)
+                                .children(kind_icon(toast.kind, theme).map(|(name, color)| {
+                                    div().flex().items_center().h(px(20.)).child(icon(
+                                        name,
+                                        px(16.),
+                                        color,
+                                    ))
+                                }))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .line_height(px(20.))
+                                        .child(toast.title.clone()),
+                                ),
+                        )
+                        .children(toast.description.clone().map(|description| {
+                            div()
                                 .min_w_0()
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .line_height(px(20.))
-                                .child(toast.title.clone()),
-                        ),
+                                .text_color(theme.muted_foreground)
+                                .child(description)
+                        })),
                 )
-                .children(toast.description.clone().map(|description| {
+                .children(copy_text.map(|text| {
                     div()
-                        .min_w_0()
-                        .line_height(px(20.))
-                        .text_color(theme.muted_foreground)
-                        .child(description)
+                        .id(("toast-copy", key))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(px(20.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .tooltip(crate::ui::tip(if copied {
+                            "Copied error"
+                        } else {
+                            "Copy error"
+                        }))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.copy(key, text.clone(), cx)),
+                        )
+                        .child(if copied {
+                            icon("check", px(12.), theme.success_foreground)
+                        } else {
+                            icon("copy", px(12.), theme.muted_foreground.opacity(0.8))
+                        })
                 })),
         )
         // The corner dismiss orb (`toastCornerOrbClass`).
@@ -389,7 +461,7 @@ fn card(
                 .text_color(theme.muted_foreground)
                 .cursor_pointer()
                 .hover(move |style| style.bg(close_hover).text_color(close_hover_fg))
-                .when(!content, |orb| orb.invisible())
+                .when(!content, Styled::invisible)
                 .child(
                     gpui_kit::svg()
                         .path("icons/x.svg")

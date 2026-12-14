@@ -85,7 +85,7 @@ impl Activity {
         let interval = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(REPORT_INTERVAL).await;
-                if this.update(cx, |this, cx| this.request(cx)).is_err() {
+                if this.update(cx, Activity::request).is_err() {
                     break;
                 }
             }

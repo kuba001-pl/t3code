@@ -6,10 +6,10 @@
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, BoxShadow, Context, Entity, EventEmitter, FontWeight,
-    HighlightStyle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledText, Subscription,
-    Window, div, point, px, relative,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, BoxShadow, Context, Entity,
+    EventEmitter, FontWeight, HighlightStyle, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    StyledText, Subscription, Window, div, point, px, relative,
 };
 use serde_json::Value;
 use t3_client::t3_protocol::common::{ProjectId, ThreadId};
@@ -110,8 +110,14 @@ pub struct Palette {
     root_query: String,
     highlight: Option<String>,
     scroll: ScrollHandle,
+    /// Set while the close transition plays; the workspace drops the palette after `MOTION`.
+    leaving: bool,
     _subscriptions: Vec<Subscription>,
 }
+
+/// `transition-all duration-200 ease-in-out` on the backdrop and popup. GPUI can't scale a div,
+/// so the popup's `scale-98` start is left out; both fade.
+pub const MOTION: std::time::Duration = std::time::Duration::from_millis(200);
 
 impl EventEmitter<PaletteEvent> for Palette {}
 
@@ -135,8 +141,14 @@ impl Palette {
             root_query: String::new(),
             highlight: None,
             scroll: ScrollHandle::new(),
+            leaving: false,
             _subscriptions: subscriptions,
         }
+    }
+
+    pub fn leave(&mut self, cx: &mut Context<Self>) {
+        self.leaving = true;
+        cx.notify();
     }
 
     fn query(&self, cx: &App) -> String {
@@ -1160,15 +1172,16 @@ impl Render for Palette {
             .pt(top)
             .pb(viewport * 0.1)
             .bg(backdrop)
-            .occlude()
-            .on_mouse_down(
-                gpui_kit::MouseButton::Left,
-                cx.listener(|_, _, _, cx| {
-                    cx.emit(PaletteEvent::Close {
-                        focus_composer: false,
-                    });
-                }),
-            )
+            .when(!self.leaving, |backdrop| {
+                backdrop.occlude().on_mouse_down(
+                    gpui_kit::MouseButton::Left,
+                    cx.listener(|_, _, _, cx| {
+                        cx.emit(PaletteEvent::Close {
+                            focus_composer: false,
+                        });
+                    }),
+                )
+            })
             .child(
                 div()
                     .id("command-palette-popup")
@@ -1186,8 +1199,10 @@ impl Render for Palette {
                     .bg(theme.background)
                     .shadow(shadows)
                     .text_color(theme.foreground)
-                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
+                    .when(!self.leaving, |popup| {
+                        popup.on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                     })
                     .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         this.on_key(event, window, cx);
@@ -1241,6 +1256,19 @@ impl Render for Palette {
                             .into_any_element()
                     })
                     .child(self.footer(&theme)),
+            )
+            .with_animation(
+                if self.leaving {
+                    "command-palette-leave"
+                } else {
+                    "command-palette-enter"
+                },
+                // Tailwind `ease-in-out`.
+                Animation::new(MOTION).with_easing(crate::toast::cubic_bezier(0.4, 0., 0.2, 1.)),
+                {
+                    let leaving = self.leaving;
+                    move |palette, delta| palette.opacity(if leaving { 1. - delta } else { delta })
+                },
             )
     }
 }
