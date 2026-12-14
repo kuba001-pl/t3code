@@ -69,9 +69,11 @@ pub fn setup_script(scripts: &[Value]) -> Option<Value> {
 enum CompletionShell {
     Posix,
     Fish,
+    Nushell,
+    PowerShell,
 }
 
-/// `resolveCompletionShell` for the shells this server wraps; others run unobserved.
+/// `resolveCompletionShell`: cmd has no wrapper, so its scripts run unobserved.
 fn completion_shell(shell: &str) -> Option<CompletionShell> {
     let name = shell
         .rsplit(['/', '\\'])
@@ -80,8 +82,10 @@ fn completion_shell(shell: &str) -> Option<CompletionShell> {
         .to_lowercase();
     let name = name.trim_end_matches(".exe");
     match name {
-        "cmd" | "nu" | "pwsh" | "powershell" => None,
+        "cmd" => None,
         "fish" => Some(CompletionShell::Fish),
+        "nu" => Some(CompletionShell::Nushell),
+        "pwsh" | "powershell" => Some(CompletionShell::PowerShell),
         _ => Some(CompletionShell::Posix),
     }
 }
@@ -142,7 +146,38 @@ fn wrap(command: &str, shell: CompletionShell, sentinel: &str) -> String {
             let body = command.replace("\r\n", "\r").replace('\n', "\r");
             format!("begin\r{body}\rend; printf '\\n{sentinel}%s\\n' $status")
         }
+        CompletionShell::PowerShell => {
+            let body = command.replace("\r\n", "\r").replace('\n', "\r");
+            format!(
+                "$global:LASTEXITCODE = $null; & {{\r{body}\r}}; if ($null -ne $LASTEXITCODE) {{ $__t3c = $LASTEXITCODE }} elseif ($?) {{ $__t3c = 0 }} else {{ $__t3c = 1 }}; Write-Host \"{sentinel}$__t3c\""
+            )
+        }
+        CompletionShell::Nushell => wrap_nushell(command, sentinel),
     }
+}
+
+/// Nu resolves imports before running cd, so the script is sourced from a file in the worktree.
+fn wrap_nushell(command: &str, sentinel: &str) -> String {
+    let mut escaped = String::new();
+    for c in command.chars() {
+        match c {
+            '"' | '\\' => {
+                escaped.push('\\');
+                escaped.push(c);
+            }
+            c if (c as u32) <= 0x1f => escaped.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => escaped.push(c),
+        }
+    }
+    [
+        "$env.LAST_EXIT_CODE = 0".to_owned(),
+        "let __t3f = try { mktemp --tmpdir-path $env.T3CODE_WORKTREE_PATH --suffix .nu .t3-setup-XXXXXXXX } catch {|e| print -e $e.msg; null }".to_owned(),
+        format!("if $__t3f == null {{ $env.LAST_EXIT_CODE = 1 }} else {{ try {{ [$\"rm --permanent ($__t3f | to nuon)\" \"{escaped}\"] | str join (char newline) | save --force --raw $__t3f; ^$nu.current-exe --login --commands $\"cd $env.T3CODE_WORKTREE_PATH; source ($__t3f | to nuon)\" }} catch {{|e| if $e != null and $e.exit_code? == null {{ print -e $e.msg }}; if $env.LAST_EXIT_CODE == 0 {{ $env.LAST_EXIT_CODE = 1 }} }} }}"),
+        "let __t3c = $env.LAST_EXIT_CODE".to_owned(),
+        "try { if $__t3f != null and ($__t3f | path exists) { rm --permanent $__t3f } } catch {|e| print -e $e.msg }".to_owned(),
+        format!("print $\"\\n{sentinel}($__t3c)\""),
+    ]
+    .join("; ")
 }
 
 static CONTROL: LazyLock<Regex> = LazyLock::new(|| {
@@ -297,7 +332,13 @@ pub async fn start(
         let mut reading = false;
         let mut carry = String::new();
         let mut ready = false;
+        // PowerShell and cmd have no line-editor signal.
+        let signals_reading = !matches!(completion_shell, None | Some(CompletionShell::PowerShell));
         loop {
+            if !signals_reading {
+                ready = true;
+                break;
+            }
             match tokio::time::timeout(SHELL_QUIET_FALLBACK, events.recv()).await {
                 Err(_) => break,
                 Ok(None) => return None,
@@ -388,6 +429,23 @@ pub async fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wraps_powershell_and_nushell_like_t3() {
+        // T3's wrappers for the same command (ProjectSetupScriptRunner.ts).
+        let command = "echo \"a\\b\"\n\tnpm i";
+        assert_eq!(
+            wrap(command, CompletionShell::PowerShell, "S:"),
+            "$global:LASTEXITCODE = $null; & {\recho \"a\\b\"\r\tnpm i\r}; if ($null -ne $LASTEXITCODE) { $__t3c = $LASTEXITCODE } elseif ($?) { $__t3c = 0 } else { $__t3c = 1 }; Write-Host \"S:$__t3c\""
+        );
+        assert_eq!(
+            wrap(command, CompletionShell::Nushell, "S:"),
+            "$env.LAST_EXIT_CODE = 0; let __t3f = try { mktemp --tmpdir-path $env.T3CODE_WORKTREE_PATH --suffix .nu .t3-setup-XXXXXXXX } catch {|e| print -e $e.msg; null }; if $__t3f == null { $env.LAST_EXIT_CODE = 1 } else { try { [$\"rm --permanent ($__t3f | to nuon)\" \"echo \\\"a\\\\b\\\"\\u{a}\\u{9}npm i\"] | str join (char newline) | save --force --raw $__t3f; ^$nu.current-exe --login --commands $\"cd $env.T3CODE_WORKTREE_PATH; source ($__t3f | to nuon)\" } catch {|e| if $e != null and $e.exit_code? == null { print -e $e.msg }; if $env.LAST_EXIT_CODE == 0 { $env.LAST_EXIT_CODE = 1 } } }; let __t3c = $env.LAST_EXIT_CODE; try { if $__t3f != null and ($__t3f | path exists) { rm --permanent $__t3f } } catch {|e| print -e $e.msg }; print $\"\\nS:($__t3c)\""
+        );
+        assert!(completion_shell("/usr/bin/pwsh") == Some(CompletionShell::PowerShell));
+        assert!(completion_shell("/usr/bin/nu") == Some(CompletionShell::Nushell));
+        assert!(completion_shell("cmd.exe").is_none());
+    }
 
     #[test]
     fn posix_wrapping_matches_t3() {
