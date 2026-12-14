@@ -776,6 +776,152 @@ pub fn decide_prepared_fail(
     })
 }
 
+/// `prepared-run.retry`: a run whose workspace preparation failed, or was stopped before its
+/// worktree was ready, prepares again.
+pub fn decide_prepared_retry(
+    connection: &Connection,
+    thread_id: &str,
+    run_id: &str,
+) -> Result<Plan, Refusal> {
+    let nothing = || Refusal(format!("Run {run_id} has no workspace preparation to retry."));
+    let thread = thread(connection, thread_id).map_err(|_| nothing())?;
+    let mut run = read_payload(connection, "orchestration_v2_projection_runs", "run_id", run_id)
+        .map_err(sql)?
+        .ok_or_else(nothing)?;
+    let status = str_field(&run, "status").unwrap_or_default().to_owned();
+    if !matches!(status.as_str(), "failed" | "interrupted") {
+        return Err(nothing());
+    }
+    let read = |table: &str, key: &str, id: &str| {
+        read_payload(connection, table, key, id)
+            .map_err(sql)?
+            .ok_or_else(nothing)
+    };
+    let mut attempt = read(
+        "orchestration_v2_projection_run_attempts",
+        "attempt_id",
+        str_field(&run, "activeAttemptId").unwrap_or_default(),
+    )?;
+    let node_id = str_field(&run, "rootNodeId").unwrap_or_default().to_owned();
+    let mut node = read("orchestration_v2_projection_nodes", "node_id", &node_id)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items
+             WHERE run_id = ?1 AND json_extract(payload_json, '$.type') IN
+               ('command_execution', 'error', 'run_interrupt_request', 'run_interrupt_result')
+             ORDER BY ordinal",
+        )
+        .map_err(sql)?;
+    let items: Vec<Value> = statement
+        .query_map([run_id], |row| row.get::<_, String>(0))
+        .map_err(sql)?
+        .filter_map(Result::ok)
+        .filter_map(|text| super::parse_payload(&text).ok())
+        .collect();
+    let preparation = items
+        .iter()
+        .find(|item| {
+            item["type"] == "command_execution" && item["input"] == WORKSPACE_PREPARATION_INPUT
+        })
+        .cloned()
+        .ok_or_else(nothing)?;
+    let failure_id = items
+        .iter()
+        .find(|item| {
+            item["type"] == "error"
+                && item["status"] == "failed"
+                && item["failure"]["code"] == "workspace_preparation_failed"
+        })
+        .map(|item| item["id"].clone());
+    let interrupted = status == "interrupted";
+    let retryable = match run.get("workspacePreparation") {
+        None | Some(Value::Null) => false,
+        Some(preparation_strategy) if interrupted => {
+            preparation_strategy["type"] == "worktree"
+                && run["startedAt"].is_null()
+                && preparation["status"] == "interrupted"
+        }
+        Some(_) => failure_id.is_some(),
+    };
+    if !retryable || !thread["archivedAt"].is_null() {
+        return Err(nothing());
+    }
+    let runs = super::mutations::runs(connection, thread_id)?;
+    if runs.iter().any(|other| {
+        str_field(other, "id") != Some(run_id)
+            && matches!(
+                str_field(other, "status"),
+                Some("preparing" | "starting" | "running" | "waiting")
+            )
+    }) {
+        return Err(Refusal("Another run is active on this thread.".into()));
+    }
+    let now = crate::time::now_iso();
+    let instance = str_field(&run, "providerInstanceId").map(str::to_owned);
+    let tag = |event: Event| {
+        event
+            .run(Some(run_id))
+            .node(Some(&node_id))
+            .instance(instance.as_deref())
+    };
+    let mut events = Vec::new();
+    // Retry reuses the run, so an earlier Stop must stop applying to it.
+    for item in &items {
+        let stop_item = matches!(
+            item["type"].as_str(),
+            Some("run_interrupt_request" | "run_interrupt_result")
+        );
+        if Some(&item["id"]) != failure_id.as_ref() && !(interrupted && stop_item) {
+            continue;
+        }
+        let mut item = item.clone();
+        item["status"] = json!("cancelled");
+        item["updatedAt"] = json!(now);
+        events.push(tag(Event::new(thread_id, "turn-item.updated", &now, item)));
+    }
+    let mut preparation = preparation;
+    if let Some(fields) = preparation.as_object_mut() {
+        for key in ["output", "exitCode", "outputIndicatesFailure"] {
+            fields.remove(key);
+        }
+    }
+    preparation["status"] = json!("running");
+    preparation["title"] = json!(WORKSPACE_PREPARATION_INPUT);
+    preparation["completedAt"] = Value::Null;
+    preparation["updatedAt"] = json!(now);
+    events.push(tag(Event::new(thread_id, "turn-item.updated", &now, preparation)));
+    attempt["status"] = json!("pending");
+    attempt["completedAt"] = Value::Null;
+    events.push(tag(Event::new(thread_id, "run-attempt.updated", &now, attempt)));
+    node["status"] = json!("pending");
+    node["completedAt"] = Value::Null;
+    events.push(tag(Event::new(thread_id, "node.updated", &now, node)));
+    run["status"] = json!("preparing");
+    run["completedAt"] = Value::Null;
+    events.push(tag(Event::new(thread_id, "run.updated", &now, run)));
+    // Messages held by this preparation follow the run again; a later run's hold stays.
+    if latest_executed_run(&runs).and_then(|run| str_field(run, "id")) == Some(run_id) {
+        for queued in &runs {
+            if str_field(queued, "status") != Some("queued") || queued["queueHeld"] != json!(true) {
+                continue;
+            }
+            let mut queued = queued.clone();
+            queued["queueHeld"] = json!(false);
+            let queued_id = str_field(&queued, "id").unwrap_or_default().to_owned();
+            let queued_instance = str_field(&queued, "providerInstanceId").map(str::to_owned);
+            events.push(
+                Event::new(thread_id, "run.updated", &now, queued)
+                    .run(Some(&queued_id))
+                    .instance(queued_instance.as_deref()),
+            );
+        }
+    }
+    Ok(Plan {
+        events,
+        effects: Vec::new(),
+    })
+}
+
 /// `message.dispatch` that starts a turn on an idle thread.
 pub fn decide_message_dispatch(
     connection: &Connection,
@@ -1857,6 +2003,27 @@ pub fn decide_interrupt(
                 }),
             )),
         ];
+        let preparation: Option<String> = connection
+            .query_row(
+                "SELECT payload_json FROM orchestration_v2_projection_turn_items
+                 WHERE run_id = ?1 AND json_extract(payload_json, '$.type') = 'command_execution'
+                   AND json_extract(payload_json, '$.input') = ?2
+                   AND json_extract(payload_json, '$.status') = 'running'
+                 ORDER BY ordinal LIMIT 1",
+                [run_id.as_str(), WORKSPACE_PREPARATION_INPUT],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql)?;
+        if let Some(text) = preparation {
+            let mut item = super::parse_payload(&text).map_err(sql)?;
+            item["status"] = json!("interrupted");
+            item["title"] = json!("Workspace preparation interrupted");
+            item["output"] = json!(reason.unwrap_or("Interrupted before provider start"));
+            item["completedAt"] = json!(now);
+            item["updatedAt"] = json!(now);
+            events.push(tag(Event::new(thread_id, "turn-item.updated", &now, item)));
+        }
         let settle = |mut value: Value| {
             value["status"] = json!("interrupted");
             value["completedAt"] = json!(now);

@@ -96,6 +96,8 @@ struct Inputs {
     root: String,
     strategy: Value,
     message: Option<(String, Vec<Value>)>,
+    /// The base ref of a worktree a retry reuses (`reusedWorktree`).
+    reused_base: Option<String>,
 }
 
 fn read_inputs(
@@ -146,6 +148,21 @@ fn read_inputs(
             message["attachments"].as_array().cloned().unwrap_or_default(),
         )
     });
+    let mut strategy = run
+        .get("workspacePreparation")
+        .cloned()
+        .unwrap_or_else(|| json!({"type": "root"}));
+    // `scheduleRunPreparation`: a retried worktree run whose worktree is bound keeps it.
+    let mut reused_base = None;
+    if strategy["type"] == "worktree"
+        && let (Some(path), Some(branch)) = (
+            str_field(&thread, "worktreePath"),
+            str_field(&thread, "branch"),
+        )
+    {
+        reused_base = Some(str_field(&strategy, "baseRef").unwrap_or_default().to_owned());
+        strategy = json!({"type": "existing_worktree", "worktreePath": path, "branch": branch});
+    }
     Ok(Some(Inputs {
         thread_id: thread_id.to_owned(),
         command_id: command_id.to_owned(),
@@ -153,10 +170,8 @@ fn read_inputs(
         project_id,
         project_title,
         root,
-        strategy: run
-            .get("workspacePreparation")
-            .cloned()
-            .unwrap_or_else(|| json!({"type": "root"})),
+        strategy,
+        reused_base,
         message,
     }))
 }
@@ -209,7 +224,7 @@ fn reserve(command_id: &str) -> Option<impl Drop> {
 impl Orchestrator {
     /// Prepares the launched run's workspace and releases it, or fails it
     /// (`schedulePreparation` + `prepareInBackground`).
-    pub(super) async fn prepare_workspace(self: &Arc<Self>, thread_id: &str, command_id: &str) {
+    pub async fn prepare_workspace(self: &Arc<Self>, thread_id: &str, command_id: &str) {
         let Some(_reservation) = reserve(command_id) else {
             return;
         };
@@ -234,15 +249,23 @@ impl Orchestrator {
                 return;
             }
         };
-        let tracked = str_field(&inputs.strategy, "type") == Some("worktree");
+        let tracked = str_field(&inputs.strategy, "type") == Some("worktree")
+            || inputs.reused_base.is_some();
         let cancel = Arc::new(Cancel::default());
         let setup = tracked.then(|| {
             let hook_cancel = cancel.clone();
+            let (base_ref, stages): (Option<&str>, &[&str]) = match &inputs.reused_base {
+                Some(base) => (Some(base), &["setup-script", "agent"]),
+                None => (
+                    str_field(&inputs.strategy, "baseRef"),
+                    &["fetch", "checkout", "submodules", "setup-script", "agent"],
+                ),
+            };
             Setup::begin(
                 thread_id,
                 str_field(&inputs.strategy, "branch"),
-                str_field(&inputs.strategy, "baseRef"),
-                &["fetch", "checkout", "submodules", "setup-script", "agent"],
+                base_ref,
+                stages,
                 Box::new(move || hook_cancel.cancel()),
             )
         });
@@ -396,7 +419,8 @@ impl Orchestrator {
         // The agent waits for this model call; start it now so it overlaps fetch and checkout.
         let mut branch_name_task = match (&inputs.message, &branch) {
             (Some((text, attachments)), Some(current))
-                if (kind == "worktree" || worktree_path.is_some())
+                if inputs.reused_base.is_none()
+                    && (kind == "worktree" || worktree_path.is_some())
                     && (generated_temporary || branch_name::is_temporary(current)) =>
             {
                 Some(self.generate_branch_name(
@@ -539,7 +563,10 @@ impl Orchestrator {
             (None, Some(path)) => commands::git_branch(path),
             (None, None) => None,
         };
-        {
+        // A reused worktree is not rewritten; that could undo the original branch rename.
+        if inputs.reused_base.is_some() {
+            created.recorded = true;
+        } else {
             let thread = inputs.thread_id.clone();
             let (recorded, path) = (json!(recorded_branch), json!(worktree_path));
             self.thread_command(

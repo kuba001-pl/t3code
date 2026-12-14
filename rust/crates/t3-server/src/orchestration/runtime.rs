@@ -243,6 +243,11 @@ impl Orchestrator {
                     "queued-run.reorder" => {
                         mutations::decide_queued_reorder(connection, &cmd, &now)
                     }
+                    "prepared-run.retry" => commands::decide_prepared_retry(
+                        connection,
+                        cmd.thread_id,
+                        cmd.str("runId").unwrap_or_default(),
+                    ),
                     kind if MUTATIONS.contains(&kind) => {
                         mutations::decide_thread_mutation(connection, &cmd, &settings, &now)
                     }

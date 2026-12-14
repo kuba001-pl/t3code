@@ -255,10 +255,12 @@ async fn subscribe_thread(state: &SharedState, payload: Value) -> Reply {
 }
 
 fn dispatch_error(command: &Value, error: &CommitError) -> Value {
-    json!({
+    let command_id = command.get("commandId").cloned().unwrap_or(Value::Null);
+    let command_type = command.get("type").cloned().unwrap_or(Value::Null);
+    let mut wire = json!({
         "_tag": "OrchestrationV2DispatchCommandError",
-        "commandId": command.get("commandId").cloned().unwrap_or(Value::Null),
-        "commandType": command.get("type").cloned().unwrap_or(Value::Null),
+        "commandId": command_id,
+        "commandType": command_type,
         "message": match error {
             CommitError::Refused(refusal) => refusal.0.clone(),
             CommitError::Storage(_) | CommitError::Invalid(_) => {
@@ -266,12 +268,34 @@ fn dispatch_error(command: &Value, error: &CommitError) -> Value {
             }
         },
         "detail": error.to_string(),
-    })
+    });
+    // The orchestrator's refusal travels as the cause, as T3's `OrchestratorDispatchError`.
+    if let CommitError::Refused(refusal) = error {
+        wire["cause"] = json!({
+            "cause": refusal.0,
+            "message": format!(
+                "Failed to dispatch orchestration command {} ({}).",
+                command_type.as_str().unwrap_or_default(),
+                command_id.as_str().unwrap_or_default()
+            ),
+            "name": "OrchestratorDispatchError",
+        });
+    }
+    wire
 }
 
 async fn dispatch_command(state: &SharedState, payload: Value) -> Reply {
     match state.orchestrator.dispatch_json(payload.clone()).await {
-        Ok(sequence) => success(json!({"sequence": sequence})),
+        Ok(sequence) => {
+            if payload["type"] == "prepared-run.retry" {
+                // `retryPreparation` then `prepareRun`: the run prepares again under the retry's id.
+                let orchestrator = state.orchestrator.clone();
+                let thread = payload["threadId"].as_str().unwrap_or_default().to_owned();
+                let command = payload["commandId"].as_str().unwrap_or_default().to_owned();
+                tokio::spawn(async move { orchestrator.prepare_workspace(&thread, &command).await });
+            }
+            success(json!({"sequence": sequence}))
+        }
         Err(CommitError::Invalid(error)) => Reply::Exit(die(format!(
             "Expected OrchestrationV2Command, got an undecodable payload: {error}"
         ))),
