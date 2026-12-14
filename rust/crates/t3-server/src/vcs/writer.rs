@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::SharedState;
 use crate::orchestration::title_prompt::{js_trim, limit_section, policy_instruction};
-use crate::provider::text_generation::TextRequest;
+use crate::provider::text_generation::{GenError, TextRequest};
 
 use super::driver::{self, Opts};
 
@@ -299,10 +299,15 @@ pub struct Suggestion {
 }
 
 /// `TextGenerationError` on the wire, with its message.
-pub fn text_generation_error(operation: &str, detail: &str) -> (Value, String) {
+pub fn text_generation_error(operation: &str, error: &GenError) -> (Value, String) {
+    let mut wire =
+        json!({"_tag": "TextGenerationError", "operation": operation, "detail": error.detail});
+    if let Some(cause) = &error.cause {
+        wire["cause"] = cause.clone();
+    }
     (
-        json!({"_tag": "TextGenerationError", "operation": operation, "detail": detail}),
-        format!("Text generation failed in {operation}: {detail}"),
+        wire,
+        format!("Text generation failed in {operation}: {}", error.detail),
     )
 }
 
@@ -328,7 +333,7 @@ pub async fn generate_commit_message(
     let reply = state
         .orchestrator
         .providers
-        .generate(TextRequest {
+        .generate_detailed(TextRequest {
             operation: "generateCommitMessage",
             cwd: cwd.to_owned(),
             prompt,
@@ -347,7 +352,7 @@ pub async fn generate_commit_message(
             project_id: settings.project_id.clone().unwrap_or_default(),
         })
         .await
-        .map_err(|detail| text_generation_error("generateCommitMessage", &detail))?;
+        .map_err(|error| text_generation_error("generateCommitMessage", &error))?;
     let subject = sanitize_commit_subject(reply["subject"].as_str().unwrap_or_default());
     let body = js_trim(reply["body"].as_str().unwrap_or_default()).to_owned();
     let branch = reply["branch"].as_str().map(sanitize_feature_branch_name);
@@ -679,7 +684,7 @@ pub async fn generate_pr_content(
     let reply = state
         .orchestrator
         .providers
-        .generate(TextRequest {
+        .generate_detailed(TextRequest {
             operation: "generatePrContent",
             cwd: cwd.to_owned(),
             prompt,
@@ -689,7 +694,7 @@ pub async fn generate_pr_content(
             project_id: settings.project_id.clone().unwrap_or_default(),
         })
         .await
-        .map_err(|detail| text_generation_error("generatePrContent", &detail))?;
+        .map_err(|error| text_generation_error("generatePrContent", &error))?;
     let raw = js_trim(reply["title"].as_str().unwrap_or_default());
     let first = js_trim(raw.split('\n').next().unwrap_or_default());
     let first = js_trim(first.strip_suffix('\r').unwrap_or(first));
