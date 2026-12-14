@@ -194,7 +194,8 @@ impl Git {
                 max_output_bytes: self.max,
                 append_truncation_marker: false,
                 not_found_detail: None,
-                host_language: true,
+                // `gitCommand` goes through `VcsProcess`, which asks Git for English.
+                host_language: false,
                 stop_at_limit: false,
             };
             match process::run(input).await {

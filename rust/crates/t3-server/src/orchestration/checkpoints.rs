@@ -1105,6 +1105,8 @@ pub struct DiffError {
     pub tag: String,
     pub message: String,
     pub fields: Value,
+    /// The error this one wraps, as its defect.
+    pub cause: Option<Value>,
 }
 
 struct DiffContext {
@@ -1243,6 +1245,7 @@ fn diff_error(operation: &str, tag: &'static str, message: String, mut fields: V
         tag: tag.to_owned(),
         message,
         fields,
+        cause: None,
     }
 }
 
@@ -1266,14 +1269,23 @@ pub async fn get_turn_diff(
         .ok()
         .flatten()
         .ok_or_else(|| {
-            diff_error(
+            let mut error = diff_error(
                 operation,
                 "CheckpointThreadNotFoundError",
                 format!(
                     "Checkpoint invariant violation in {operation}: Thread '{thread_id}' not found."
                 ),
                 json!({"threadId": thread_id}),
-            )
+            );
+            error.cause = Some(json!({
+                "name": "OrchestratorProjectionError",
+                "message": format!("Failed to load orchestration projection for thread {thread_id}."),
+                "cause": {
+                    "name": "ProjectionStoreThreadNotFoundError",
+                    "message": format!("No orchestration projection exists for thread {thread_id}."),
+                },
+            }));
+            error
         })?;
     let turn_runs: HashSet<&str> = context
         .runs
@@ -1394,6 +1406,7 @@ pub async fn get_turn_diff(
     let diff = patch_between(&base, git::DIFF_MAX_OUTPUT_BYTES)
         .await
         .map_err(|error| DiffError {
+            cause: None,
             tag: error.tag().to_owned(),
             message: error.to_string(),
             fields: match &error {
@@ -1409,7 +1422,11 @@ pub async fn get_turn_diff(
 impl DiffError {
     /// The error as the `cause` defect of the RPC failure that wraps it.
     pub fn defect(&self) -> Value {
-        json!({"name": self.tag, "message": self.message})
+        let mut defect = json!({"name": self.tag, "message": self.message});
+        if let Some(cause) = &self.cause {
+            defect["cause"] = cause.clone();
+        }
+        defect
     }
 }
 
