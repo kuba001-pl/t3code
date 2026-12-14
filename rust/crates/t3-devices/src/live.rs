@@ -406,7 +406,8 @@ impl RingWriter {
             // Every slot moves: a reader that saw the old latest record must not copy from its
             // new offset, so each record reads as unwritten until it is published again.
             for slot in 0..RING_SLOTS as u64 {
-                self.file.write_all_at(&0u64.to_le_bytes(), 64 + 32 * slot)?;
+                self.file
+                    .write_all_at(&0u64.to_le_bytes(), 64 + 32 * slot)?;
             }
             self.file
                 .set_len(RING_HDR + slot_bytes * RING_SLOTS as u64)?;

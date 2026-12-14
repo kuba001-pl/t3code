@@ -96,7 +96,9 @@ fn payload_scopes(tag: &str, payload: &Value) -> &'static [&'static str] {
                 )
             }),
         "orchestration.dispatchCommand" => match text("type") {
-            Some("message.dispatch") => is_sign_out_prompt(text("text"), payload.get("attachments")),
+            Some("message.dispatch") => {
+                is_sign_out_prompt(text("text"), payload.get("attachments"))
+            }
             Some("queued-run.edit") => {
                 payload.get("attachments").is_some()
                     && is_sign_out_prompt(text("text"), payload.get("attachments"))

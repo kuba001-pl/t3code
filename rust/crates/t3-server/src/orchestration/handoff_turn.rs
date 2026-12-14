@@ -153,8 +153,7 @@ impl Records {
                     && !(str_field(run, "status") == Some("cancelled")
                         && run["startedAt"].is_null()
                         && run.get("restartContinuationOfRunId").is_none())
-                    && str_field(run, "id")
-                        .is_none_or(|id| !self.scheduled_fresh_runs.contains(id))
+                    && str_field(run, "id").is_none_or(|id| !self.scheduled_fresh_runs.contains(id))
             })
             .filter_map(|run| run["ordinal"].as_i64())
             .max()
@@ -770,7 +769,10 @@ mod tests {
         let handoff = json!({"id": "h", "status": "ready", "targetRunId": "r2",
             "toProviderThreadId": "pt", "fromProviderThreadIds": ["old"]});
         let deferred = records(runs.clone(), vec![handoff.clone()], &["r2"]);
-        assert_eq!(pending_for_run(&deferred, &runs[1], &[]), vec![handoff.clone()]);
+        assert_eq!(
+            pending_for_run(&deferred, &runs[1], &[]),
+            vec![handoff.clone()]
+        );
         let answered = records(runs.clone(), vec![handoff], &[]);
         assert!(pending_for_run(&answered, &runs[1], &[]).is_empty());
     }
