@@ -276,6 +276,16 @@ pub fn auto_merge_fields(raw: &Value, out: &mut Map<String, Value>) {
     }
 }
 
+/// `getChangeRequest`'s head: a fresh core read, for writes pinned to a commit.
+pub(super) async fn current_head(
+    settings: &Value,
+    project: &ListProject,
+    number: u64,
+) -> Result<Option<String>, GitHubError> {
+    let core = read_core(settings, project, number).await?;
+    Ok(trimmed(&core.pr["headRefOid"]))
+}
+
 /// The parts of `GitHubPullRequestCore` the detail reads past its row fields.
 struct Core {
     pr: Value,

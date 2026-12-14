@@ -301,6 +301,17 @@ async fn invalidate(state: &SharedState, payload: &Value) {
         emit_refresh(None, Some("invalidate"));
         return;
     };
+    invalidate_reference(state, reference, "invalidate").await;
+}
+
+/// `invalidateRefAndEmit(ref, "mutation", { bumpListings: true })` after a write that may have
+/// reached the host.
+pub async fn refresh_after_mutation(state: &SharedState, reference: &Value) {
+    super::pr_list::bump_listings();
+    invalidate_reference(state, reference, "mutation").await;
+}
+
+async fn invalidate_reference(state: &SharedState, reference: &Value, reason: &str) {
     let project_id = reference["projectId"].as_str().unwrap_or_default();
     match supported_project(state, project_id).await {
         Some(project) => {
@@ -351,12 +362,12 @@ async fn invalidate(state: &SharedState, payload: &Value) {
                         .map(|(host, repository)| json!({"host": host, "repository": repository}))
                         .collect::<Vec<_>>(),
                 })),
-                Some("invalidate"),
+                Some(reason),
             );
         }
         None => emit_refresh(
             Some(json!({"projectId": project_id, "reference": refresh_reference(reference)})),
-            Some("invalidate"),
+            Some(reason),
         ),
     }
 }

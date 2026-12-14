@@ -12,6 +12,7 @@ use crate::workspace::wire::{die, fail, require, success};
 
 const READ: &str = "orchestration:read";
 const OPERATE: &str = "orchestration:operate";
+const WRITE: &str = "source-control:write";
 
 fn reply(result: Result<Value, Value>) -> Reply {
     match result {
@@ -191,6 +192,16 @@ pub async fn dispatch(
         | "pullRequests.diffFileContents"
         | "pullRequests.reviewGuide" => READ,
         "pullRequests.generateReviewGuide" => OPERATE,
+        "pullRequests.comment"
+        | "pullRequests.update"
+        | "pullRequests.updateComment"
+        | "pullRequests.submitReview"
+        | "pullRequests.replyToThread"
+        | "pullRequests.setThreadResolution"
+        | "pullRequests.setReaction"
+        | "pullRequests.requestReviewers"
+        | "pullRequests.setLabels"
+        | "pullRequests.setFilesViewed" => WRITE,
         _ => return None,
     };
     if let Some(denied) = require(session, &[scope]) {
@@ -234,6 +245,13 @@ pub async fn dispatch(
     }
     if let Err(error) = verify_account(state, &reference).await {
         return Some(fail(error));
+    }
+    if let Some(write) = tag.strip_prefix("pullRequests.")
+        && WRITE == scope
+    {
+        return Some(reply(
+            super::pr_writes::dispatch(state, write, &reference, payload).await,
+        ));
     }
     Some(match tag {
         "pullRequests.detail" => reply(super::pr_detail::detail(state, &reference).await),
