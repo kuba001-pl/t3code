@@ -718,16 +718,11 @@ pub async fn create_worktree(
             )
             .await;
         }
-        if let Some(base) = base_ref {
-            let _ = driver::exec(
-                "GitVcsDriver.writeConfigValue",
-                cwd,
-                &["config", &driver::branch_base_config_key(new_ref), base],
-                Opts::default(),
-            )
-            .await;
-        }
     }
+    let base = match (new_ref, base_ref) {
+        (Some(_), Some(base)) => super::worktree::resolve_branch_base(cwd, base).await,
+        _ => None,
+    };
     let mut worktree_path = base_path.clone();
     let mut suffix = 2;
     while std::path::Path::new(&worktree_path).exists() {
@@ -769,6 +764,22 @@ pub async fn create_worktree(
             .await;
         }
         return Err(error);
+    }
+    if let (Some(new_ref), Some((base_ref, base_branch))) = (new_ref, base) {
+        let mut entries = vec![(driver::branch_base_config_key(new_ref), base_branch)];
+        // The base key names a branch on the host; this one keeps the remote it came from.
+        if base_ref.starts_with("refs/remotes/") {
+            entries.push((format!("branch.{new_ref}.t3-merge-base-ref"), base_ref));
+        }
+        for (key, value) in entries {
+            let _ = driver::exec(
+                "GitVcsDriver.writeConfigValue",
+                cwd,
+                &["config", &key, &value],
+                Opts::default(),
+            )
+            .await;
+        }
     }
     Ok(json!({"worktree": {"path": worktree_path, "refName": target}}))
 }

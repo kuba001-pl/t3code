@@ -7,6 +7,7 @@
 //! wire-only omissions) is reproduced here explicitly.
 
 pub mod attachments;
+pub mod branch_name;
 pub mod commands;
 pub mod engine;
 pub mod handoff;
@@ -18,6 +19,7 @@ pub mod mutations;
 pub mod opens;
 pub mod rollback;
 pub mod runtime;
+pub mod setup_script;
 pub mod shell;
 pub mod sink;
 pub mod steer;
@@ -27,6 +29,7 @@ pub mod title_prompt;
 pub mod titles;
 pub mod wire;
 pub mod worker;
+pub mod workspace;
 
 use serde_json::{Map, Value};
 

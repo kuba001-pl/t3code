@@ -11,7 +11,7 @@ use tokio::io::AsyncWriteExt;
 
 use super::Providers;
 use crate::orchestration::str_field;
-use crate::orchestration::title_prompt::{self, OUTPUT_SCHEMA};
+
 use crate::server_config::read_settings;
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(180);
@@ -31,12 +31,24 @@ const CODEX_NO_PLUGIN_ARGS: &[&str] = &[
 ];
 const NO_SESSION_PERSISTENCE: &str = "--no-session-persistence";
 
-/// A title request, its prompt already built.
+/// A text generation request, its prompt already built: a thread title
+/// (`title_prompt::OUTPUT_SCHEMA`, `title_prompt::decode_reply`) or a branch name
+/// ([`BRANCH_SCHEMA`], [`decode_branch`]).
 pub struct TitleRequest {
     pub cwd: String,
     pub prompt: String,
     pub selection: Value,
     pub project_id: String,
+    pub schema: &'static str,
+    pub decode: fn(&Value) -> Option<(String, bool)>,
+}
+
+/// The output schema of `buildBranchNamePrompt`.
+pub const BRANCH_SCHEMA: &str = r#"{"type":"object","properties":{"branch":{"type":"string"}},"required":["branch"],"additionalProperties":false}"#;
+
+/// Decodes `{branch}` the way a title request decodes `{title, needsRefinement}`.
+pub fn decode_branch(value: &Value) -> Option<(String, bool)> {
+    Some((value.get("branch")?.as_str()?.to_owned(), false))
 }
 
 /// `DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER` / `DEFAULT_MODEL_BY_PROVIDER`.
@@ -370,7 +382,7 @@ async fn run_codex(
     let version = snapshot.and_then(|snapshot| {
         str_field(snapshot, "installedVersion").or_else(|| str_field(snapshot, "version"))
     });
-    let (_schema_dir, schema_path) = temp_file("codex-schema", OUTPUT_SCHEMA)?;
+    let (_schema_dir, schema_path) = temp_file("codex-schema", request.schema)?;
     let (_output_dir, output_path) = temp_file("codex-output", "")?;
     let mut args = vec!["exec".to_owned()];
     if !servers.is_empty() {
@@ -447,7 +459,7 @@ async fn run_codex(
     serde_json::from_str::<Value>(&output)
         .ok()
         .as_ref()
-        .and_then(title_prompt::decode_reply)
+        .and_then(request.decode)
         .ok_or_else(|| "Codex returned invalid structured output.".to_owned())
 }
 
@@ -511,7 +523,7 @@ async fn run_claude(
             "--output-format",
             "json",
             "--json-schema",
-            OUTPUT_SCHEMA,
+            request.schema,
             "--model",
         ]
         .map(str::to_owned)
@@ -581,7 +593,7 @@ async fn run_claude(
     };
     envelope
         .as_ref()
-        .and_then(|envelope| title_prompt::decode_reply(&envelope["structured_output"]))
+        .and_then(|envelope| (request.decode)(&envelope["structured_output"]))
         .ok_or_else(|| "Claude returned invalid structured output.".to_owned())
 }
 
@@ -724,7 +736,7 @@ async fn generate_with_api(
     serde_json::from_str::<Value>(&extract_json_object(&text))
         .ok()
         .as_ref()
-        .and_then(title_prompt::decode_reply)
+        .and_then(request.decode)
         .ok_or_else(|| format!("{label} returned invalid structured output."))
 }
 

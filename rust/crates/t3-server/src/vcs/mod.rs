@@ -13,6 +13,7 @@ pub mod process;
 pub mod refs;
 pub mod stacked;
 pub mod status;
+pub mod worktree;
 
 use serde_json::{Value, json};
 

@@ -16,7 +16,7 @@ const ICON_BACKGROUNDS: [&str; 15] = [
 const MAX_NAMED_FOLDER_ATTEMPTS: usize = 100;
 const PROJECT_TRACKED_FOLDERS_MAX: usize = 128;
 
-fn fold_latin(text: &str) -> String {
+pub(crate) fn fold_latin(text: &str) -> String {
     use icu_normalizer::DecomposingNormalizerBorrowed;
     let nfd = DecomposingNormalizerBorrowed::new_nfd().normalize(text);
     nfd.chars()

@@ -1,0 +1,396 @@
+//! A new worktree's setup script (`ProjectSetupScriptRunner.runForThread`): the project script
+//! marked `runOnWorktreeCreate` runs in the thread's `setup-<id>` terminal, its command wrapped
+//! so the shell prints a completion sentinel with the exit code.
+
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use regex::Regex;
+use serde_json::{Map, Value, json};
+use tokio::sync::mpsc;
+
+use crate::workspace::worktree_setup::Setup;
+
+const SENTINEL_PREFIX: &str = "__T3_SETUP_DONE__";
+const OUTPUT_LINE_MAX: usize = 400;
+const PARTIAL_LINE_MAX: usize = 4_096;
+const POSIX_MAX_LINE_BYTES: usize = 1_023;
+const POSIX_APPEND: &str = "__t3_command=\"$__t3_command\"";
+const BRACKETED_PASTE_ON: &str = "\x1b[?2004h";
+const BRACKETED_PASTE_OFF: &str = "\x1b[?2004l";
+const SHELL_QUIET_FALLBACK: Duration = Duration::from_secs(3);
+
+/// `resolveProjectScripts`: the project's scripts as settings override them.
+pub fn resolve_scripts(settings: &Map<String, Value>, project_id: &str, scripts: &Value) -> Vec<Value> {
+    let defaults = || {
+        settings
+            .get("defaultProjectScripts")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    if let Some(over) = settings
+        .get("projectSettingsOverrides")
+        .and_then(|o| o.get(project_id))
+        .and_then(|o| o.get("defaultProjectScripts"))
+        .and_then(Value::as_array)
+    {
+        return over.clone();
+    }
+    if settings.get("projectSettingsFolded") == Some(&json!(true)) {
+        return defaults();
+    }
+    match settings
+        .get("projectScriptOverrides")
+        .and_then(|o| o.get(project_id))
+    {
+        Some(Value::Null) => defaults(),
+        Some(Value::Array(legacy)) => legacy.clone(),
+        _ => match scripts.as_array() {
+            Some(own) if !own.is_empty() => own.clone(),
+            _ => defaults(),
+        },
+    }
+}
+
+/// `setupProjectScript`.
+pub fn setup_script(scripts: &[Value]) -> Option<Value> {
+    scripts
+        .iter()
+        .find(|script| script["runOnWorktreeCreate"] == json!(true))
+        .cloned()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompletionShell {
+    Posix,
+    Fish,
+}
+
+/// `resolveCompletionShell` for the shells this server wraps; others run unobserved.
+fn completion_shell(shell: &str) -> Option<CompletionShell> {
+    let name = shell.rsplit(['/', '\\']).next().unwrap_or(shell).to_lowercase();
+    let name = name.trim_end_matches(".exe");
+    match name {
+        "cmd" | "nu" | "pwsh" | "powershell" => None,
+        "fish" => Some(CompletionShell::Fish),
+        _ => Some(CompletionShell::Posix),
+    }
+}
+
+/// `encodePosixScript`.
+fn encode_posix(text: &str) -> String {
+    let mut encoded = String::new();
+    for c in text.chars() {
+        let code = c as u32;
+        if c == '\'' {
+            encoded.push_str("'\\''");
+        } else if c == '\\' || code <= 0x1f || code == 0x7f {
+            encoded.push_str(&format!("\\0{code:03o}"));
+        } else {
+            encoded.push(c);
+        }
+    }
+    encoded
+}
+
+/// `wrapPosixCommand`: every submitted line is a complete command.
+fn wrap_posix(command: &str, sentinel: &str) -> String {
+    let normalized = command.replace("\r\n", "\n");
+    let evaluate = |payload: &str| {
+        format!(
+            "( __t3_command=$(printf '%b_' {payload}); eval \"${{__t3_command%_}}\" ); printf '\\n{sentinel}%s\\n' \"$?\""
+        )
+    };
+    let inline = evaluate(&format!("'{}'", encode_posix(&normalized)));
+    if format!(" {inline}\r").len() <= POSIX_MAX_LINE_BYTES {
+        return inline;
+    }
+    let max_chunk = POSIX_MAX_LINE_BYTES - format!(" {POSIX_APPEND}''\r").len();
+    let mut lines = Vec::new();
+    let mut prefix = "__t3_command=";
+    let mut chunk = String::new();
+    for c in normalized.chars() {
+        let encoded = encode_posix(&c.to_string());
+        if chunk.len() + encoded.len() > max_chunk {
+            lines.push(format!("{prefix}'{chunk}'"));
+            prefix = POSIX_APPEND;
+            chunk.clear();
+        }
+        chunk.push_str(&encoded);
+    }
+    lines.push(format!("{prefix}'{chunk}'"));
+    lines.push(format!(
+        "{}; unset __t3_command",
+        evaluate("\"$__t3_command\"")
+    ));
+    lines.join("\r ")
+}
+
+fn wrap(command: &str, shell: CompletionShell, sentinel: &str) -> String {
+    match shell {
+        CompletionShell::Posix => wrap_posix(command, sentinel),
+        CompletionShell::Fish => {
+            let body = command.replace("\r\n", "\r").replace('\n', "\r");
+            format!("begin\r{body}\rend; printf '\\n{sentinel}%s\\n' $status")
+        }
+    }
+}
+
+static CONTROL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]*\x1b?|[ -/]*)$|\x1b[ -/]*[0-~]")
+        .expect("valid regex")
+});
+static CONTROL_CHARS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]").expect("valid regex"));
+
+/// `stripTerminalControl`.
+fn strip_control(text: &str) -> String {
+    CONTROL_CHARS
+        .replace_all(&CONTROL.replace_all(text, ""), "")
+        .into_owned()
+}
+
+fn cut(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut units = 0;
+    for c in text.chars() {
+        if units + c.len_utf16() > max {
+            break;
+        }
+        units += c.len_utf16();
+        out.push(c);
+    }
+    out
+}
+
+/// `lineEditorReading`.
+fn line_editor_reading(text: &str, previous: bool) -> bool {
+    match (text.rfind(BRACKETED_PASTE_ON), text.rfind(BRACKETED_PASTE_OFF)) {
+        (None, None) => previous,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (Some(on), Some(off)) => on > off,
+    }
+}
+
+/// A started setup script: its terminal and, when observed, how it ends.
+pub struct Started {
+    pub name: String,
+    pub command: String,
+    pub terminal_id: String,
+    pub run_async: bool,
+    completion: Option<tokio::task::JoinHandle<Option<i64>>>,
+}
+
+impl Started {
+    /// `awaitCompletion`: records the exit on the setup stage; a synchronous script that fails
+    /// fails the preparation.
+    pub async fn await_completion(&mut self, setup: Option<&Setup>) -> Result<(), String> {
+        let Some(completion) = self.completion.take() else {
+            if let Some(setup) = setup {
+                setup.stage_status("setup-script", "done", None);
+            }
+            return Ok(());
+        };
+        let exit = completion.await.ok().flatten();
+        let detail = format!(
+            "exited with {}",
+            exit.map_or("no exit code".to_owned(), |code| code.to_string())
+        );
+        if let Some(setup) = setup {
+            setup.stage_status(
+                "setup-script",
+                if exit == Some(0) { "done" } else { "failed" },
+                Some(Some(&detail)),
+            );
+        }
+        if exit != Some(0) && !self.run_async {
+            return Err(format!(
+                "Setup script exited with {}.",
+                exit.map_or("no exit code".to_owned(), |code| code.to_string())
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Starts the setup script in its terminal; `observe` gets each output line and asks for a
+/// completion (`observeCompletion`).
+pub async fn start(
+    thread_id: &str,
+    project_root: &str,
+    worktree_path: &str,
+    script: &Value,
+    observe: Option<mpsc::UnboundedSender<String>>,
+) -> Result<Started, String> {
+    let manager = crate::terminal::manager::get();
+    let script_id = script["id"].as_str().unwrap_or_default();
+    let command = script["command"].as_str().unwrap_or_default().to_owned();
+    let terminal_id = format!("setup-{script_id}");
+    // A surviving setup shell may still hold a deleted worktree directory.
+    manager
+        .close(&json!({"threadId": thread_id, "terminalId": terminal_id}))
+        .await;
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+    let completion_shell = completion_shell(&shell);
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let sentinel = format!("{SENTINEL_PREFIX}_{token}:");
+    let observed = observe.is_some() && completion_shell.is_some();
+    let command_line = match (observed, completion_shell) {
+        (true, Some(shell)) => wrap(&command, shell, &sentinel),
+        _ => command.clone(),
+    };
+    let input = json!({
+        "threadId": thread_id,
+        "terminalId": terminal_id,
+        "cwd": worktree_path,
+        "worktreePath": worktree_path,
+        "stopOnSettle": script["stopOnSettle"] == json!(true),
+        "env": {
+            "T3CODE_PROJECT_ROOT": project_root,
+            "T3CODE_WORKTREE_PATH": worktree_path,
+            "COLORTERM": "",
+            "T3CODE_TERMINAL_SHELL": "",
+            "NO_COLOR": "1",
+            "FORCE_COLOR": "0",
+        },
+    });
+    let mut events = manager
+        .attach(&input, true, None)
+        .map_err(|error| error.to_wire()["message"].as_str().unwrap_or("Could not open the setup terminal.").to_owned())?;
+    let echoed: Vec<String> = command_line
+        .split('\r')
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let write_input = {
+        let thread_id = thread_id.to_owned();
+        let terminal_id = terminal_id.clone();
+        move |ready: bool| {
+            let data = if ready && completion_shell == Some(CompletionShell::Posix) {
+                format!("\x1b[200~ {}\x1b[201~\r", command_line.replace('\r', "\n"))
+            } else {
+                format!(" {command_line}\r")
+            };
+            json!({"threadId": thread_id, "terminalId": terminal_id, "data": data})
+        }
+    };
+    let sentinel_pattern =
+        Regex::new(&format!("{SENTINEL_PREFIX}_{token}:(-?\\d+)")).map_err(|e| e.to_string())?;
+    let completion = tokio::spawn(async move {
+        // Wait until the line editor reads (bracketed paste on) or the shell goes quiet.
+        let mut reading = false;
+        let mut carry = String::new();
+        let mut ready = false;
+        loop {
+            match tokio::time::timeout(SHELL_QUIET_FALLBACK, events.recv()).await {
+                Err(_) => break,
+                Ok(None) => return None,
+                Ok(Some(batch)) => {
+                    let mut exited = false;
+                    for event in batch {
+                        if matches!(event["type"].as_str(), Some("exited" | "closed")) {
+                            exited = true;
+                        }
+                        if event["type"] == "output" {
+                            let text = format!("{carry}{}", event["data"].as_str().unwrap_or_default());
+                            let keep = text.chars().rev().take(BRACKETED_PASTE_ON.len() - 1).collect::<Vec<_>>();
+                            carry = keep.into_iter().rev().collect();
+                            reading = line_editor_reading(&text, reading);
+                        }
+                    }
+                    if exited {
+                        return None;
+                    }
+                    if reading {
+                        ready = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if manager.write(&write_input(ready)).is_err() {
+            return None;
+        }
+        if !observed {
+            return None;
+        }
+        let mut buffer = String::new();
+        while let Some(batch) = events.recv().await {
+            for event in batch {
+                match event["type"].as_str() {
+                    Some("exited" | "closed") => return None,
+                    Some("output") => {
+                        buffer.push_str(event["data"].as_str().unwrap_or_default());
+                        let normalized = buffer.replace("\r\n", "\n").replace('\r', "\n");
+                        let mut lines: Vec<&str> = normalized.split('\n').collect();
+                        let rest = lines.pop().unwrap_or_default().to_owned();
+                        for line in lines {
+                            if let Some(found) = sentinel_pattern.captures(line) {
+                                return found[1].parse::<i64>().ok();
+                            }
+                            let cleaned = strip_control(line).trim_end().to_owned();
+                            if cleaned.is_empty()
+                                || cleaned.contains(&format!("{SENTINEL_PREFIX}_{token}:"))
+                                || echoed.iter().any(|e| cleaned.ends_with(e.as_str()))
+                            {
+                                continue;
+                            }
+                            if let Some(observe) = &observe {
+                                let _ = observe.send(cut(&cleaned, OUTPUT_LINE_MAX));
+                            }
+                        }
+                        buffer = rest;
+                        if buffer.len() > PARTIAL_LINE_MAX {
+                            let start = buffer
+                                .char_indices()
+                                .map(|(i, _)| i)
+                                .find(|i| *i >= buffer.len() - PARTIAL_LINE_MAX)
+                                .unwrap_or(0);
+                            buffer = buffer[start..].to_owned();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
+    });
+    Ok(Started {
+        name: script["name"].as_str().unwrap_or_default().to_owned(),
+        command,
+        terminal_id,
+        run_async: script["async"] != json!(false),
+        completion: observed.then_some(completion),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn posix_wrapping_matches_t3() {
+        assert_eq!(
+            wrap_posix("echo 'hi'\nexit 3", "S:"),
+            "( __t3_command=$(printf '%b_' 'echo '\\''hi'\\''\\0012exit 3'); eval \"${__t3_command%_}\" ); printf '\\nS:%s\\n' \"$?\""
+        );
+        let long = "x".repeat(2_000);
+        let wrapped = wrap_posix(&long, "S:");
+        assert!(wrapped.split("\r ").all(|line| line.len() + 2 <= POSIX_MAX_LINE_BYTES));
+        assert!(wrapped.ends_with("; unset __t3_command"));
+    }
+
+    #[test]
+    fn scripts_resolve_like_t3() {
+        let settings: Map<String, Value> = serde_json::from_value(json!({
+            "defaultProjectScripts": [{"id": "d", "runOnWorktreeCreate": true}],
+        }))
+        .unwrap();
+        let own = json!([{"id": "own", "runOnWorktreeCreate": true}]);
+        assert_eq!(resolve_scripts(&settings, "p", &own)[0]["id"], "own");
+        assert_eq!(resolve_scripts(&settings, "p", &json!([]))[0]["id"], "d");
+        assert_eq!(strip_control("\x1b[1mbold\x1b[0m\x07"), "bold");
+    }
+}
