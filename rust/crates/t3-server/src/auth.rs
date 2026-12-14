@@ -151,6 +151,8 @@ pub struct Session {
     pub expires_at_ms: i64,
     /// What the socket's client can decode; set by `/ws` from `clientCapabilities`.
     pub settings_client: SettingsClient,
+    /// The socket's RPC client id (Effect RPC's per-connection `client.id`); set by `/ws`.
+    pub rpc_client_id: u64,
 }
 
 impl Session {
@@ -431,6 +433,7 @@ impl Auth {
                 .to_owned(),
             expires_at_ms: if peer_link { row.expires_at_ms } else { exp },
             settings_client: SettingsClient::default(),
+            rpc_client_id: 0,
         })
     }
 
@@ -541,6 +544,7 @@ impl Auth {
             method: row.method,
             expires_at_ms: row.expires_at_ms,
             settings_client: SettingsClient::default(),
+            rpc_client_id: 0,
         })
     }
 

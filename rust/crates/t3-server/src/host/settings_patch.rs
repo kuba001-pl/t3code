@@ -477,6 +477,12 @@ pub(crate) fn automatic_git_fetch_interval_ms(settings: &Map<String, Value>) -> 
     resolve_server_activity(settings).git_fetch
 }
 
+/// The resolved profile and `pauseWhenClientLowPower`, which client leases are judged by.
+pub(crate) fn background_lease_policy(settings: &Map<String, Value>) -> (&'static str, bool) {
+    let resolved = resolve_server_activity(settings);
+    (resolved.profile, resolved.client_low_power)
+}
+
 /// `normalizeServerBackgroundActivitySettings`.
 fn normalize_server_activity(settings: &Map<String, Value>) -> Value {
     let r = resolve_server_activity(settings);

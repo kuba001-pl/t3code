@@ -367,6 +367,7 @@ mod tests {
             method: SessionMethod::Bearer.as_str().into(),
             expires_at_ms: i64::MAX,
             settings_client: Default::default(),
+            rpc_client_id: 0,
         });
         assert!(names(&client).is_empty());
         assert_eq!(client.thread_with("device"), None);
