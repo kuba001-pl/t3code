@@ -168,12 +168,15 @@ impl Broadcaster {
         *lock(&self.settings_path) = Some(path);
     }
 
-    /// The automatic fetch interval setting (zero disables fetching).
+    /// The background activity profile's fetch interval (zero disables fetching).
     fn fetch_interval(&self) -> Duration {
         let path = lock(&self.settings_path).clone();
         path.map(|p| crate::server_config::read_settings(&p))
-            .and_then(|s| s.get("automaticGitFetchInterval").and_then(Value::as_u64))
-            .map_or(DEFAULT_FETCH_INTERVAL, Duration::from_millis)
+            .map(|s| crate::host::settings_patch::automatic_git_fetch_interval_ms(&s))
+            .filter(|ms| ms.is_finite() && *ms >= 0.0)
+            .map_or(DEFAULT_FETCH_INTERVAL, |ms| {
+                Duration::from_millis(ms as u64)
+            })
     }
 
     fn wants_branch_changes(&self, cwd: &str) -> bool {

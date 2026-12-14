@@ -472,6 +472,11 @@ fn resolve_server_activity(settings: &Map<String, Value>) -> Resolved {
     resolve_activity(&activity)
 }
 
+/// `VcsAutomaticFetchInterval`: the resolved profile's fetch interval in ms (0 disables fetching).
+pub(crate) fn automatic_git_fetch_interval_ms(settings: &Map<String, Value>) -> f64 {
+    resolve_server_activity(settings).git_fetch
+}
+
 /// `normalizeServerBackgroundActivitySettings`.
 fn normalize_server_activity(settings: &Map<String, Value>) -> Value {
     let r = resolve_server_activity(settings);
