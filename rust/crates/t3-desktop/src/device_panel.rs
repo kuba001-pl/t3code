@@ -272,7 +272,7 @@ impl DevicePanel {
         if !wanted {
             self._pump = None;
             self.state_task = None;
-            self.stream = None;
+            self.drop_stream(cx);
             cx.notify();
             return;
         }
@@ -359,6 +359,16 @@ impl DevicePanel {
     /// Runs the stream of the device shown now and nothing else: a different device (a thread
     /// switch, another device opened) replaces the stream, so frames and input never reach the
     /// device that was shown before. Errors and settings of the old device go with it.
+    /// Ends the stream and frees its last frame's texture: the GPU atlas keeps an image until
+    /// it is dropped explicitly, and the stream swaps frames with `drop_image` only while it runs.
+    fn drop_stream(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, stream)) = self.stream.take()
+            && let Some(image) = stream.update(cx, |stream, _| stream.image.take())
+        {
+            cx.drop_image(image, None);
+        }
+    }
+
     fn sync_stream(&mut self, cx: &mut Context<Self>) {
         let wanted = self
             .visible
@@ -376,7 +386,7 @@ impl DevicePanel {
         }
         self.detail = None;
         self.menu = None;
-        self.stream = None;
+        self.drop_stream(cx);
         let Some(id) = wanted else {
             eprintln!("device: stream stopped");
             return;

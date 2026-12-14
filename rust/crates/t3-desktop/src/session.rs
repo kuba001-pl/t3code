@@ -90,6 +90,11 @@ pub struct Session {
     pub providers: Vec<ServerProvider>,
     /// The server's environment label, shown on every sidebar card.
     pub environment_label: Option<String>,
+    /// The server's environment id and advertised capabilities (`config.environment`).
+    pub environment_id: Option<String>,
+    pub capabilities: Option<t3_client::t3_protocol::http::EnvironmentCapabilities>,
+    /// The server's resolved keybindings (defaults merged with the user's overrides).
+    pub keybindings: Option<Vec<Value>>,
     pub shell: ShellState,
     /// Bumped whenever `shell` changes, so views can skip unrelated notifications.
     pub shell_version: u64,
@@ -141,6 +146,9 @@ impl Session {
             media: None,
             providers: Vec::new(),
             environment_label: None,
+            environment_id: None,
+            capabilities: None,
+            keybindings: None,
             shell: ShellState::default(),
             shell_version: 0,
             config_version: 0,
@@ -428,6 +436,9 @@ impl Session {
                     ServerConfigEvent::Snapshot { config }
                     | ServerConfigEvent::CompactSnapshot { config } => {
                         self.environment_label = Some(config.environment.label.clone());
+                        self.environment_id = Some(config.environment.environment_id.clone());
+                        self.capabilities = Some(config.environment.capabilities.clone());
+                        self.keybindings = Some(config.keybindings);
                         self.providers = config.providers;
                         changed = true;
                     }

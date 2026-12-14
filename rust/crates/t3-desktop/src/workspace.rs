@@ -43,6 +43,7 @@ pub struct Workspace {
     /// Where focus returns when the palette closes (`finalFocus`).
     palette_return: Option<gpui_kit::FocusHandle>,
     _palette_events: Option<gpui_kit::Subscription>,
+    pub activity: Entity<crate::activity::Activity>,
 }
 
 type ConfirmAction = dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
@@ -102,6 +103,7 @@ impl Workspace {
         })
         .detach();
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
+        let activity = cx.new(|cx| crate::activity::Activity::new(session.clone(), window, cx));
         Self {
             session,
             composer,
@@ -119,7 +121,13 @@ impl Workspace {
             palette: None,
             palette_return: None,
             _palette_events: None,
+            activity,
         }
+    }
+
+    fn record_interaction(&mut self, cx: &mut Context<Self>) {
+        self.activity
+            .update(cx, crate::activity::Activity::record_interaction);
     }
 
     /// `commandPalette.toggle`.
@@ -412,6 +420,11 @@ impl Render for Workspace {
             .size_full()
             .bg(theme.background)
             .font_family(UI_FONT)
+            // `pointermove`, `keydown`, `wheel`: the activity report's recent-interaction signal.
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.record_interaction(cx)))
+            .on_mouse_move(cx.listener(|this, _, _, cx| this.record_interaction(cx)))
+            .on_scroll(cx.listener(|this, _, _, cx| this.record_interaction(cx)))
+            .capture_key_down(cx.listener(|this, _, _, cx| this.record_interaction(cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.sidebar_open = !this.sidebar_open;
                 let open = this.sidebar_open;

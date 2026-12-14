@@ -1,5 +1,6 @@
 //! T3 Code native desktop client.
 
+mod activity;
 mod assets;
 #[cfg(automation)]
 mod automation;

@@ -94,6 +94,24 @@ fn make_private(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// This install's stable id for `server.reportClientActivity` (the web keeps it in
+/// `localStorage["t3.backgroundActivity.clientId"]`). Unpersistable: an ephemeral id.
+pub fn activity_client_id() -> String {
+    let Some(path) = config_dir().map(|dir| dir.join("activity-client-id")) else {
+        return "ephemeral-desktop-client".into();
+    };
+    if let Ok(existing) = std::fs::read_to_string(&path)
+        && !existing.trim().is_empty()
+    {
+        return existing.trim().to_owned();
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    match write_private(&path, id.as_bytes()) {
+        Ok(()) => id,
+        Err(_) => "ephemeral-desktop-client".into(),
+    }
+}
+
 pub fn clear() {
     if let Some(path) = credential_path() {
         let _ = std::fs::remove_file(path);

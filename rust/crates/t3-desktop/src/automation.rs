@@ -248,6 +248,7 @@ fn run(
             })
             .detach();
         }
+        "activity" => eprintln!("[automation] activity {}", workspace.activity.read(cx).describe()),
         "dump" => {
             let session = session.read(cx);
             eprintln!(
