@@ -405,10 +405,10 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
         }
         "provider-thread.rollback" => {
             let outcome = execute_rollback(&orchestrator, &effect.thread_id, payload).await;
-            // Every failure here gets the generic message (`rollbackFailureClientMessage`).
             let thread_id = effect.thread_id.clone();
             let request_id = effect.command_id.clone();
-            if outcome.is_err() {
+            if let Err((_, client_message)) = &outcome {
+                let client_message = *client_message;
                 let _ = orchestrator
                     .engine
                     .command(
@@ -422,14 +422,14 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
                                 connection,
                                 &thread_id,
                                 &request_id,
-                                super::mutations::ROLLBACK_FAILED,
+                                client_message,
                                 &now_iso(),
                             )
                         },
                     )
                     .await;
             }
-            outcome
+            outcome.map_err(|(message, _)| message)
         }
         "thread-title.generate" => {
             execute_title(
@@ -645,7 +645,9 @@ async fn execute_rollback(
     orchestrator: &Arc<Orchestrator>,
     thread_id: &str,
     request: &Value,
-) -> Result<(), String> {
+) -> Result<(), (String, &'static str)> {
+    // `rollbackFailureClientMessage`: only a held Git index lock gets its own explanation.
+    let generic = |message: String| (message, super::mutations::ROLLBACK_FAILED);
     let (owned_thread, owned_request) = (thread_id.to_owned(), request.clone());
     let prepared = orchestrator
         .engine
@@ -657,8 +659,8 @@ async fn execute_rollback(
             ))
         })
         .await
-        .map_err(|error| error.to_string())?
-        .map_err(|invalid| format!("rollback refused: {}", invalid.0))?;
+        .map_err(|error| generic(error.to_string()))?
+        .map_err(|invalid| generic(format!("rollback refused: {}", invalid.0)))?;
     let Some(prepared) = prepared else {
         return Ok(());
     };
@@ -694,7 +696,7 @@ async fn execute_rollback(
             Ok((session, model, subagent))
         })
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| generic(error.to_string()))?;
     let (opened, snapshot) = orchestrator
         .providers
         .rollback_thread(crate::provider::RollbackTarget {
@@ -707,19 +709,45 @@ async fn execute_rollback(
             rewind: prepared.rewinds_provider(),
         })
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| generic(error.to_string()))?;
     orchestrator
         .engine
         .write(opened, Vec::new())
         .await
-        .map_err(|error| error.to_string())?;
-    let lock = orchestrator.engine.thread_lock(thread_id);
-    let _guard = lock.lock().await;
-    orchestrator
-        .engine
-        .write(super::rollback::events(&prepared, &snapshot), Vec::new())
-        .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| generic(error.to_string()))?;
+    if let Some(target) = &prepared.restore {
+        super::checkpoints::restore(std::slice::from_ref(target))
+            .await
+            .map_err(|error| {
+                let locked = error.cause.as_ref().is_some_and(|cause| {
+                    cause.tag() == "VcsProcessExitError"
+                        && cause.fields["detail"] == crate::vcs::process::GIT_INDEX_LOCKED_DETAIL
+                });
+                let client = if locked {
+                    crate::vcs::process::GIT_INDEX_LOCKED_DETAIL
+                } else {
+                    super::mutations::ROLLBACK_FAILED
+                };
+                (error.to_string(), client)
+            })?;
+    }
+    {
+        let lock = orchestrator.engine.thread_lock(thread_id);
+        let _guard = lock.lock().await;
+        orchestrator
+            .engine
+            .write(super::rollback::events(&prepared, &snapshot), Vec::new())
+            .await
+            .map_err(|error| generic(error.to_string()))?;
+    }
+    // After the rewind commits, and before this effect ends, so the next baseline follows it.
+    let stale = prepared.stale_refs();
+    if !stale.is_empty()
+        && let Err(cause) = super::checkpoints::delete_stale_refs(&prepared.scope.cwd, &stale).await
+    {
+        eprintln!("Edit from here kept stale checkpoint refs (thread {thread_id}): {cause}");
+    }
+    Ok(())
 }
 
 async fn fail_run(orchestrator: &Orchestrator, thread_id: &str, run_id: &str, _reason: &str) {

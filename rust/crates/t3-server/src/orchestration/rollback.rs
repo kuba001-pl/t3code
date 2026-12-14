@@ -1,6 +1,10 @@
 //! `CheckpointRollbackService.execute` for an accepted `checkpoint.rollback`: the provider
-//! conversation moves back to the checkpoint and the later runs are marked rolled back. File
-//! restore is refused when the rollback is decided, so only the conversation rewinds here.
+//! conversation moves back to the checkpoint, the thread's folder is restored to its snapshot when
+//! asked, and the later runs are marked rolled back.
+//!
+//! Not ported: recreating a removed managed worktree before the restore, task folders and their
+//! repository scopes, and the stopped-subagent exemption of `isCheckpointRestoreIsolated` (a
+//! subagent that shared the worktree still blocks a file restore here).
 
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
@@ -20,8 +24,215 @@ pub struct Prepared {
     stale_checkpoints: Vec<Value>,
     discarded_plans: Vec<Value>,
     discarded_handoffs: Vec<Value>,
+    /// The handoff that opened this provider thread, cleared by a rewind to its start.
+    rewind_handoff: Option<Value>,
+    intermediate_baseline: bool,
     /// The provider never started a native conversation, so there is nothing to rewind.
     provider_never_started: bool,
+    /// The folder snapshot a file rewind restores.
+    pub restore: Option<super::checkpoints::RestoreTarget>,
+    /// The rewound scope, whose later checkpoints' refs are deleted after the rewind commits.
+    pub scope: super::checkpoints::Scope,
+}
+
+impl Prepared {
+    /// The refs of the rewound scope's discarded checkpoints.
+    pub fn stale_refs(&self) -> Vec<String> {
+        self.stale_checkpoints
+            .iter()
+            .filter(|checkpoint| str_field(checkpoint, "scopeId") == Some(self.scope.id.as_str()))
+            .filter_map(|checkpoint| str_field(checkpoint, "ref").map(str::to_owned))
+            .collect()
+    }
+}
+
+/// `isIntermediateCheckpointBaseline`: a baseline taken between runs, with no run of its own.
+pub fn is_intermediate_baseline(checkpoint: &Value) -> bool {
+    checkpoint["appRunOrdinal"].is_null()
+        && checkpoint["runId"].is_null()
+        && checkpoint["ordinalWithinScope"].as_i64().unwrap_or_default() > 0
+}
+
+/// The `rewindHandoff` of `getCheckpointRollbackContext`: the full-thread summary that started
+/// this provider thread after the run before it failed on another provider
+/// (`findProviderHandoffAtRewindBoundary`).
+pub fn rewind_handoff(
+    connection: &Connection,
+    thread_id: &str,
+    provider_thread: &Value,
+    checkpoint: &Value,
+    scope: &Value,
+) -> rusqlite::Result<Option<Value>> {
+    if str_field(scope, "kind") != Some("root_run") || !is_intermediate_baseline(checkpoint) {
+        return Ok(None);
+    }
+    let target_ordinal = checkpoint["appRunOrdinal"]
+        .as_i64()
+        .or_else(|| checkpoint["ordinalWithinScope"].as_i64())
+        .unwrap_or_default();
+    let row: Option<(String, String)> = connection
+        .query_row(
+            "SELECT source.payload_json, handoff.payload_json
+             FROM orchestration_v2_projection_runs AS source
+             JOIN orchestration_v2_projection_runs AS destination
+               ON destination.thread_id = source.thread_id AND destination.ordinal = source.ordinal + 1
+             JOIN orchestration_v2_projection_context_handoffs AS handoff
+               ON handoff.context_handoff_id = json_extract(destination.payload_json, '$.contextHandoffId')
+             WHERE source.thread_id = ?1 AND source.ordinal = ?2
+               AND source.status = 'failed' AND handoff.thread_id = source.thread_id
+               AND json_extract(destination.payload_json, '$.rootNodeId') = ?3",
+            rusqlite::params![thread_id, target_ordinal, str_field(checkpoint, "nodeId")],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((source, handoff)) = row else {
+        return Ok(None);
+    };
+    let (Ok(predecessor), Ok(handoff)) = (parse_payload(&source), parse_payload(&handoff)) else {
+        return Ok(None);
+    };
+    let provider_thread_id = str_field(provider_thread, "id");
+    let source_id = str_field(&predecessor, "providerThreadId");
+    if str_field(&predecessor, "status") != Some("failed")
+        || !predecessor["checkpointId"].is_null()
+        || source_id.is_none()
+        || source_id == provider_thread_id
+        || provider_thread["firstRunOrdinal"].as_i64()
+            != predecessor["ordinal"].as_i64().map(|o| o + 1)
+    {
+        return Ok(None);
+    }
+    let matches = str_field(&handoff, "toProviderThreadId") == provider_thread_id
+        && handoff["fromProviderThreadIds"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id.as_str() == source_id))
+        && handoff["coveredRunOrdinals"]["to"] == predecessor["ordinal"]
+        && str_field(&handoff, "strategy") == Some("full_thread_summary")
+        && str_field(&handoff, "status") == Some("ready");
+    Ok(matches.then_some(handoff))
+}
+
+/// `isCheckpointRestoreIsolated`: a file restore resets the whole checkout, so it needs a worktree
+/// no other thread, side chat or live provider session works in.
+pub fn is_restore_isolated(
+    connection: &Connection,
+    thread: &Value,
+    scope_cwd: &str,
+) -> rusqlite::Result<bool> {
+    use std::path::{Path, PathBuf};
+    let Some(worktree_path) = str_field(thread, "worktreePath") else {
+        return Ok(false);
+    };
+    // Storage cleanup may have removed the worktree; its nearest existing ancestor resolves.
+    let resolve = |target: &str| -> PathBuf {
+        let mut cursor = std::path::absolute(target).unwrap_or_else(|_| PathBuf::from(target));
+        let mut trailing = Vec::new();
+        loop {
+            if let Ok(resolved) = std::fs::canonicalize(&cursor) {
+                return trailing.iter().rev().fold(resolved, |path, name| path.join(name));
+            }
+            let Some(parent) = cursor.parent().map(Path::to_path_buf) else {
+                return trailing.iter().rev().fold(cursor, |path, name| path.join(name));
+            };
+            if let Some(name) = cursor.file_name() {
+                trailing.push(name.to_owned());
+            }
+            cursor = parent;
+        }
+    };
+    let cwd = resolve(scope_cwd);
+    if cwd != resolve(worktree_path) {
+        return Ok(false);
+    }
+    let thread_id = str_field(thread, "id").unwrap_or_default();
+    let others = payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_threads
+         WHERE thread_id <> ?1 AND json_extract(payload_json, '$.deletedAt') IS NULL
+         ORDER BY thread_id ASC",
+        [thread_id],
+    )?;
+    let mut checked = std::collections::HashSet::new();
+    for other in &others {
+        let other_id = str_field(other, "id").unwrap_or_default();
+        let active: bool = connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ?1
+               AND status IN ('queued', 'preparing', 'starting', 'running', 'waiting'))",
+            [other_id],
+            |row| row.get(0),
+        )?;
+        // An idle side chat that only answered questions never touched the shared worktree.
+        if other["lineage"]["sideChat"] == true
+            && !active
+            && str_field(other, "worktreePath") == Some(worktree_path)
+        {
+            let tools: bool = connection.query_row(
+                "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items
+                   WHERE thread_id = ?1
+                     AND type IN ('command_execution', 'file_change', 'dynamic_tool'))",
+                [other_id],
+                |row| row.get(0),
+            )?;
+            if !tools {
+                continue;
+            }
+        }
+        let mut paths: Vec<String> = str_field(other, "worktreePath")
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+        let mut statement = connection.prepare(
+            "SELECT json_extract(payload_json, '$.cwd') FROM orchestration_v2_projection_checkpoint_scopes
+             WHERE thread_id = ?1 ORDER BY ordinal_within_parent ASC, scope_id ASC",
+        )?;
+        paths.extend(
+            statement
+                .query_map([other_id], |row| row.get::<_, Option<String>>(0))?
+                .filter_map(Result::ok)
+                .flatten(),
+        );
+        // Errored sessions can still stream, and a session serving one thread keeps its cwd.
+        paths.extend(
+            payloads(
+                connection,
+                "SELECT payload_json FROM orchestration_v2_projection_provider_sessions
+                 WHERE thread_id = ?1 OR provider_session_id IN (
+                   SELECT json_extract(payload_json, '$.providerSessionId')
+                   FROM orchestration_v2_projection_provider_threads WHERE thread_id = ?1)",
+                [other_id],
+            )?
+            .iter()
+            .filter(|session| {
+                str_field(session, "status") != Some("stopped")
+                    && session["capabilities"]["sessions"]["supportsMultipleProviderThreadsPerSession"]
+                        != true
+            })
+            .filter_map(|session| str_field(session, "cwd").map(str::to_owned)),
+        );
+        if str_field(other, "worktreePath").is_none() {
+            let root: Option<String> = connection
+                .query_row(
+                    "SELECT workspace_root FROM projection_projects WHERE project_id = ?1",
+                    [str_field(other, "projectId").unwrap_or_default()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(root) = root else {
+                return Ok(false);
+            };
+            paths.push(root);
+        }
+        for candidate in paths {
+            if !checked.insert(candidate.clone()) {
+                continue;
+            }
+            let other_cwd = resolve(&candidate);
+            if other_cwd.starts_with(&cwd) || cwd.starts_with(&other_cwd) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 impl Prepared {
@@ -118,11 +329,11 @@ pub fn prepare(
         return Err(invalid);
     };
     let restore_files = request["restoreFiles"].as_bool() != Some(false);
-    let status = str_field(&checkpoint, "status").unwrap_or_default();
+    let status = str_field(&checkpoint, "status").unwrap_or_default().to_owned();
     if provider_thread["providerSessionId"].is_null()
         || scope["repositoryPath"].is_string()
         || str_field(&checkpoint, "scopeId") != str_field(&scope, "id")
-        || !(status == "ready" || (!restore_files && matches!(status, "error" | "missing")))
+        || !(status == "ready" || (!restore_files && matches!(status.as_str(), "error" | "missing")))
     {
         return Err(invalid);
     }
@@ -132,15 +343,35 @@ pub fn prepare(
     {
         return Err(Invalid("active-provider-changed"));
     }
-    // Decided rollbacks never restore files; one that would is refused at decision time.
-    if restore_files {
-        return Err(Invalid("shared-workspace"));
+    let sql_error = |_| Invalid("unexpected-failure");
+    let intermediate_baseline = is_intermediate_baseline(&checkpoint);
+    let rewind_handoff = rewind_handoff(connection, thread_id, &provider_thread, &checkpoint, &scope)
+        .map_err(sql_error)?;
+    if intermediate_baseline
+        && (restore_files
+            || rewind_handoff
+                .as_ref()
+                .is_none_or(|handoff| handoff["delivery"]["status"] != "inline"))
+    {
+        return Err(Invalid("rollback-target-invalid"));
     }
     let target_ordinal = checkpoint["appRunOrdinal"]
         .as_i64()
         .or_else(|| checkpoint["ordinalWithinScope"].as_i64())
         .unwrap_or_default();
-    let sql_error = |_| Invalid("unexpected-failure");
+    let scope_record = super::checkpoints::Scope::from_payload(&scope);
+    if restore_files && !is_restore_isolated(connection, &thread, &scope_record.cwd).map_err(sql_error)? {
+        return Err(Invalid("shared-workspace"));
+    }
+    if restore_files && status != "ready" {
+        return Err(Invalid("rollback-target-invalid"));
+    }
+    let restore = restore_files.then(|| super::checkpoints::RestoreTarget {
+        scope: scope_record.clone(),
+        checkpoint_ref: str_field(&checkpoint, "ref").unwrap_or_default().to_owned(),
+        status: status.clone(),
+        ordinal: checkpoint["ordinalWithinScope"].as_i64().unwrap_or_default(),
+    });
     let target_attempt: Option<(String, Option<String>)> = connection
         .query_row(
             "SELECT attempt.attempt_id, attempt.provider_turn_id
@@ -236,7 +467,7 @@ pub fn prepare(
         rusqlite::params![thread_id, rolled_back_runs],
     )
     .map_err(sql_error)?;
-    if target_ordinal != 0 {
+    if target_ordinal != 0 && !intermediate_baseline {
         // `latestProviderTurnForAttempt`, then the attempt's recorded turn.
         let target_turn = target_attempt_id.as_deref().and_then(|attempt| {
             provider_turns
@@ -278,7 +509,11 @@ pub fn prepare(
         stale_checkpoints,
         discarded_plans,
         discarded_handoffs,
+        rewind_handoff,
+        intermediate_baseline,
         provider_never_started,
+        restore,
+        scope: scope_record,
     }))
 }
 
@@ -293,6 +528,9 @@ pub fn events(prepared: &Prepared, snapshot: &Value) -> Vec<Event> {
     let mut updated = snapshot.clone();
     // Usage measured before the rewind counts discarded turns; the kept turns' reports remain.
     updated["contextUsage"] = Value::Null;
+    if prepared.intermediate_baseline {
+        updated["firstRunOrdinal"] = provider_thread["firstRunOrdinal"].clone();
+    }
     updated["lastRunOrdinal"] = if prepared.target_ordinal == 0 {
         Value::Null
     } else {
@@ -309,7 +547,14 @@ pub fn events(prepared: &Prepared, snapshot: &Value) -> Vec<Event> {
         .driver(str_field(provider_thread, "driver"))
         .instance(instance),
     );
-    for handoff in &prepared.discarded_handoffs {
+    let rewind_id = prepared.rewind_handoff.as_ref().and_then(|h| str_field(h, "id"));
+    let handoffs = prepared.rewind_handoff.iter().chain(
+        prepared
+            .discarded_handoffs
+            .iter()
+            .filter(|handoff| rewind_id.is_none() || str_field(handoff, "id") != rewind_id),
+    );
+    for handoff in handoffs {
         // Inline history was part of the discarded prompt, even if the native session kept its id.
         let mut cleared = handoff.clone();
         if let Some(object) = cleared.as_object_mut() {
