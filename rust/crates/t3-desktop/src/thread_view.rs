@@ -120,13 +120,16 @@ impl ThreadView {
         let session = self.session.read(cx);
         let project = project_id.and_then(|id| session.shell.projects.iter().find(|p| p.id == id));
         let hover = theme.accent;
+        // `Toggle variant="ghost"`: foreground glyphs at 80% opacity, accent when pressed.
+        let glyph = theme.foreground.opacity(0.8);
         let tool = |name: &'static str| {
             div()
                 .flex()
                 .items_center()
                 .justify_center()
                 .size(px(28.))
-                .child(icon(name, px(16.), theme.muted_foreground))
+                .rounded(RADIUS)
+                .child(icon(name, px(16.), glyph))
         };
         div()
             .flex()
@@ -206,13 +209,13 @@ impl ThreadView {
                             .items_center()
                             .justify_center()
                             .size(px(28.))
-                            .rounded(px(6.))
+                            .rounded(RADIUS)
                             .when(self.terminal_open, |button| button.bg(hover))
                             .child(icon(
                                 "panel-bottom",
                                 px(16.),
                                 if available {
-                                    theme.foreground
+                                    glyph
                                 } else {
                                     theme.muted_foreground
                                 },
@@ -233,7 +236,6 @@ impl ThreadView {
                     .child(
                         tool("panel-right")
                             .id("toggle-right-panel")
-                            .rounded(px(6.))
                             .cursor_pointer()
                             .hover(move |style| style.bg(hover))
                             .on_click(|_, window, cx| {
@@ -306,7 +308,7 @@ impl ThreadView {
             .flex_col()
             .flex_1()
             .justify_center()
-            .pb(px(68.))
+            .pb(px(48.))
             .child(content_lane(headline))
             .child(self.composer.clone())
             .into_any_element()
@@ -480,7 +482,8 @@ fn render_row(
                     .pb_2()
                     .border_b_1()
                     .border_color(theme.border.opacity(0.6))
-                    .child(toggle_line(
+                    // The fold's button has `px-1`: its label sits on the text column.
+                    .child(div().px_1().child(toggle_line(
                         SharedString::from(key.clone()),
                         label.clone(),
                         *expanded,
@@ -488,7 +491,7 @@ fn render_row(
                         move |cx| {
                             model_entity.update(cx, |model, cx| model.toggle(key.clone(), cx));
                         },
-                    ))
+                    )))
                     .into_any_element(),
                 px(8.),
             )

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use gpui_kit::Focusable as _;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -27,6 +28,8 @@ use crate::session::{Connection, DraftRestored, Selection, SelectionChanged, Ses
 use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, Theme};
 use crate::ui::{icon, provider_icon, theme};
 
+/// `text-sm leading-relaxed`.
+const BODY_LINE: gpui_kit::Pixels = px(22.75);
 const PLACEHOLDER: &str = "Ask anything. @ files, $ skills, / commands";
 const APPROVAL_PLACEHOLDER: &str = "Send a message to decline and redirect the agent";
 const QUESTION_PLACEHOLDER: &str = "Type your answer";
@@ -554,7 +557,8 @@ impl Composer {
         let banner = div()
             .flex()
             .flex_col()
-            .mx(px(12.))
+            // `--chat-composer-drawer-inset` (1.375rem) in from the card's sides.
+            .mx(px(22.))
             .pb(px(16.))
             .rounded_t(RADIUS_2XL)
             .border_1()
@@ -566,8 +570,9 @@ impl Composer {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px_4()
-                    .py(px(6.))
+                    .h(px(40.))
+                    .pl(px(26.))
+                    .pr(px(20.))
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(div().flex_1().child(question.header.clone()))
@@ -578,8 +583,9 @@ impl Composer {
             )
             .child(
                 div()
-                    .pl_6()
+                    .pl(px(26.))
                     .pr_4()
+                    .pt(px(2.))
                     .pb_1()
                     .text_sm()
                     .line_height(px(22.75))
@@ -1052,6 +1058,19 @@ fn radio(selected: bool, multi: bool, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
+/// `color-mix(in srgb, a <amount>, b)`.
+pub fn mix(a: gpui_kit::Hsla, b: gpui_kit::Hsla, amount: f32) -> gpui_kit::Hsla {
+    let (a, b) = (a.to_rgb(), b.to_rgb());
+    let channel = |x: f32, y: f32| x * amount + y * (1. - amount);
+    gpui_kit::Rgba {
+        r: channel(a.r, b.r),
+        g: channel(a.g, b.g),
+        b: channel(a.b, b.b),
+        a: 1.,
+    }
+    .into()
+}
+
 fn kbd(text: &str, theme: &Theme) -> AnyElement {
     div()
         .flex_none()
@@ -1181,15 +1200,14 @@ impl Render for Composer {
                 } else {
                     build_answers(&questions[index..=index], &self.drafts).is_some()
                 };
-            // `formatPendingPrimaryActionLabel`.
+            // `formatPendingPrimaryActionLabel`, compact: the footer is narrower than the 780px
+            // wide-actions breakpoint (the chat column is at most 736px).
             let label = if responding {
                 "Submitting..."
-            } else if !last {
-                "Next question"
-            } else if index > 0 {
-                "Submit answers"
+            } else if last {
+                "Submit"
             } else {
-                "Submit answer"
+                "Next"
             };
             let hover = theme.primary_hover;
             div()
@@ -1197,7 +1215,7 @@ impl Render for Composer {
                 .flex()
                 .items_center()
                 .h(px(28.))
-                .px_4()
+                .px_3()
                 .rounded_full()
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
@@ -1307,13 +1325,19 @@ impl Render for Composer {
                 .children(selection.as_ref().map(|selection| {
                     provider_icon(&selection.instance_id, session, px(16.), &theme)
                 }))
-                .child(div().max_w(px(224.)).truncate().child(model_name))
-                .children(effort_label.map(|effort| {
+                // Name and effort read as one label ("6 Luna Medium"): a word space apart.
+                .child(
                     div()
-                        .font_weight(FontWeight::NORMAL)
-                        .text_color(theme.muted_foreground)
-                        .child(effort)
-                }));
+                        .flex()
+                        .gap_1()
+                        .child(div().max_w(px(224.)).truncate().child(model_name))
+                        .children(effort_label.map(|effort| {
+                            div()
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(theme.muted_foreground)
+                                .child(effort)
+                        })),
+                );
 
         let card =
             div()
@@ -1326,15 +1350,21 @@ impl Render for Composer {
                 } else {
                     theme.foreground.opacity(0.08)
                 })
-                .bg(theme.card)
+                // The web card is `--chat-composer-glass-surface` at 80% over a blurred
+                // backdrop; without backdrop blur, the same tone mixed over the canvas.
+                .bg(mix(theme.card, theme.background, 0.8))
                 .when(theme.shadow, Styled::shadow_sm)
                 .child(
-                    div()
-                        .px_4()
-                        .pt_4()
-                        .pb_2()
-                        .text_sm()
-                        .child(Textarea::new(&self.input).appearance(false).bordered(false)),
+                    // `px-4 pt-4 pb-2` around the editor; the textarea's own inset (4px at its
+                    // smallest size) is taken out of the horizontal padding.
+                    div().px(px(12.)).pt_4().pb_2().text_sm().child(
+                        Textarea::new(&self.input)
+                            .appearance(false)
+                            .bordered(false)
+                            .xsmall()
+                            .text_sm()
+                            .line_height(BODY_LINE),
+                    ),
                 )
                 .child(
                     div()
@@ -1342,9 +1372,8 @@ impl Render for Composer {
                         .items_center()
                         .px_2()
                         .pb_2()
-                        .when(question.is_none(), |row| {
-                            row.child(ghost_icon_button("attach", "paperclip", &theme))
-                        })
+                        // No attach button: the server advertises no file attachments, and the
+                        // web composer hides it then too (`showComposerAttachAction`).
                         .child(div().flex_1())
                         .child(div().relative().child(picker_trigger).children(
                             self.picker_open.then(|| {
@@ -1373,12 +1402,12 @@ impl Render for Composer {
                                     .child("Supervised"),
                             )
                         })
-                        .child(div().w(px(4.)))
+                        .child(div().w(px(8.)))
                         .child(ghost_icon_button("voice", "mic", &theme))
                         .child(div().w(px(8.)))
                         .children(previous)
                         .child(primary)
-                        .children(stop.map(|stop| div().ml_2().child(stop))),
+                        .children(stop.map(|stop| div().ml(px(6.)).child(stop))),
                 );
 
         div()
