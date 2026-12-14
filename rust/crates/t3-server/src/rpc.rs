@@ -280,7 +280,7 @@ async fn dispatch_command(state: &SharedState, payload: Value) -> Reply {
 }
 
 async fn launch_thread(state: &SharedState, payload: Value) -> Reply {
-    let launch =
+    let mut launch =
         match serde_json::from_value::<t3_protocol::commands::ThreadLaunch>(payload.clone()) {
             Ok(launch) => launch,
             Err(error) => {
@@ -289,6 +289,15 @@ async fn launch_thread(state: &SharedState, payload: Value) -> Reply {
                 )));
             }
         };
+    if let Err(refusal) = state.orchestrator.check_launch(&mut launch).await {
+        return Reply::Exit(fail(json!({
+            "_tag": "OrchestrationV2ThreadLaunchError",
+            "commandId": payload.get("commandId").cloned().unwrap_or(Value::Null),
+            "projectId": payload.get("projectId").cloned().unwrap_or(Value::Null),
+            "message": refusal.message,
+            "cause": {"message": refusal.message, "name": refusal.name},
+        })));
+    }
     match state.orchestrator.launch(launch).await {
         Ok(launched) => success(json!({
             "threadId": launched.thread_id,

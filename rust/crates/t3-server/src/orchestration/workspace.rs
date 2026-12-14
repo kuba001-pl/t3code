@@ -1003,3 +1003,134 @@ fn worktree_is_shared(connection: &Connection, root: &str, owner: &str) -> rusql
     }
     Ok(false)
 }
+
+/// A launch refused before anything is written (`ThreadLaunchBaseRefError` and its siblings):
+/// the error's name and message.
+pub struct LaunchRefusal {
+    pub name: &'static str,
+    pub message: String,
+}
+
+impl Orchestrator {
+    /// `resolveClientWorkspaceStrategy` then `checkWorktreeBase`: a person's worktree request in a
+    /// plain folder runs in the folder; a base ref or branch that cannot work is refused early.
+    pub async fn check_launch(
+        &self,
+        launch: &mut t3_protocol::commands::ThreadLaunch,
+    ) -> Result<(), LaunchRefusal> {
+        use t3_protocol::commands::WorkspaceStrategy;
+        let WorkspaceStrategy::Worktree {
+            base_ref,
+            branch,
+            extra,
+        } = &launch.workspace_strategy
+        else {
+            return Ok(());
+        };
+        let (base_ref, branch) = (base_ref.clone(), branch.clone());
+        let start_from_origin = extra.get("startFromOrigin") == Some(&json!(true));
+        let chose_repositories = extra
+            .get("repositories")
+            .and_then(Value::as_array)
+            .is_some_and(|repositories| !repositories.is_empty());
+        let (project_id, command_id) = (launch.project_id.clone(), launch.command_id.clone());
+        let read = self
+            .engine
+            .read(move |connection| {
+                let project: Option<(String, String)> = connection
+                    .query_row(
+                        "SELECT workspace_root, title FROM projection_projects
+                         WHERE project_id = ?1 AND deleted_at IS NULL",
+                        [&project_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                let accepted: bool = connection
+                    .query_row(
+                        "SELECT EXISTS (SELECT 1 FROM orchestration_command_receipts
+                         WHERE command_id = ?1 AND status = 'accepted')",
+                        [&command_id],
+                        |row| row.get(0),
+                    )?;
+                Ok((project, accepted))
+            })
+            .await;
+        let Ok((Some((root, title)), accepted)) = read else {
+            return Ok(());
+        };
+        let repository = driver::repository_root(&root).await;
+        if repository.is_none() && !chose_repositories {
+            // A person's worktree request in a plain folder runs in the folder.
+            launch.workspace_strategy = WorkspaceStrategy::Root { branch: None };
+            return Ok(());
+        }
+        if accepted {
+            return Ok(());
+        }
+        let has_commit = |reference: String| {
+            let root = root.clone();
+            async move { git::has_commit(&root, &reference).await.unwrap_or(true) }
+        };
+        let base_commit = base_ref.starts_with(':')
+            || has_commit(if base_ref == "-" { "@{-1}".into() } else { base_ref.clone() }).await;
+        let local_branches = match &branch {
+            Some(_) => git::list_local_branch_names(&root).await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        if repository.is_none() {
+            return Err(LaunchRefusal {
+                name: "ThreadLaunchNotRepositoryError",
+                message: format!("Project \"{title}\" ({root}) is not a Git repository."),
+            });
+        }
+        let mut resolves = base_commit;
+        if !resolves {
+            resolves = async {
+                if start_from_origin
+                    && let Some(remote) = git::resolve_worktree_base_remote(&root, &base_ref).await?
+                    && git::fetch_worktree_base_commit(&root, &remote).await?.is_some()
+                {
+                    return Ok::<_, driver::GitCommandError>(true);
+                }
+                if git::has_ref_named(&root, &base_ref).await? {
+                    return Ok(true);
+                }
+                Ok(!git::has_commit(&root, "HEAD").await?)
+            }
+            .await
+            .unwrap_or(true);
+        }
+        if !resolves {
+            return Err(LaunchRefusal {
+                name: "ThreadLaunchBaseRefError",
+                message: format!(
+                    "Base ref \"{base_ref}\" does not resolve to a commit in project \"{title}\" ({root})."
+                ),
+            });
+        }
+        let Some(branch) = branch else {
+            return Ok(());
+        };
+        if local_branches.contains(&branch) {
+            return Err(LaunchRefusal {
+                name: "ThreadLaunchBranchExistsError",
+                message: format!("Branch \"{branch}\" already exists in project \"{title}\"."),
+            });
+        }
+        // Provisioning flattens temporary names that collide, so only explicit names are refused.
+        if branch_name::is_temporary(&branch) {
+            return Ok(());
+        }
+        if let Some(conflicting) = local_branches.iter().find(|existing| {
+            existing.starts_with(&format!("{branch}/")) || branch.starts_with(&format!("{existing}/"))
+        }) {
+            return Err(LaunchRefusal {
+                name: "ThreadLaunchBranchConflictError",
+                message: format!(
+                    "Branch \"{branch}\" cannot be created in project \"{title}\": branch \"{conflicting}\" exists."
+                ),
+            });
+        }
+        Ok(())
+    }
+}
