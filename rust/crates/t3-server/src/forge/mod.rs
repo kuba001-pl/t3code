@@ -7,6 +7,7 @@ pub mod git_pull_requests;
 pub mod github;
 pub mod identity;
 pub mod issue_trackers;
+pub mod issues;
 pub mod kinds;
 pub mod pr_actions;
 pub mod pr_activity;
@@ -64,6 +65,9 @@ pub async fn dispatch(
         return Some(reply);
     }
     if let Some(reply) = git_pull_requests::dispatch(state, session, tag, payload).await {
+        return Some(reply);
+    }
+    if let Some(reply) = issues::dispatch(state, session, tag, payload).await {
         return Some(reply);
     }
     if let Some(reply) = pr_dispatch::dispatch(state, session, tag, payload).await {
