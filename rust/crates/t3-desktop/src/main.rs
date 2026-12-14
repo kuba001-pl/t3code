@@ -26,6 +26,7 @@ mod terminal;
 mod theme;
 mod thread_view;
 mod time;
+mod toast;
 mod timeline;
 mod ui;
 mod workspace;
@@ -153,7 +154,14 @@ fn main() {
             cx.on_action(|_: &CycleAppearance, cx| {
                 let modes = AppearanceMode::ALL;
                 let at = modes.iter().position(|mode| *mode == appearance_mode(cx));
-                set_appearance_mode(modes[at.map_or(0, |at| (at + 1) % modes.len())], cx);
+                let next = modes[at.map_or(0, |at| (at + 1) % modes.len())];
+                set_appearance_mode(next, cx);
+                toast::show(
+                    toast::Toast::new(toast::Kind::Plain, format!("Appearance: {}", next.label()))
+                        .id("appearance-cycle")
+                        .timeout(std::time::Duration::from_millis(1500)),
+                    cx,
+                );
             });
             open_main_window(cx);
             cx.activate(true);

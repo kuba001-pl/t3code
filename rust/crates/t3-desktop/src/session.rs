@@ -109,8 +109,6 @@ pub struct Session {
     pub draft_workspace: WorkspaceStrategy,
     /// The last failed action, shown until the next one.
     pub notice: Option<SharedString>,
-    /// `notice` says a send was refused while offline; it clears once the socket is back.
-    notice_offline: bool,
     /// Approvals and questions answered (or being answered) this connection; their buttons are
     /// disabled so one click sends one response (`respondingRequestIds`).
     pub responding: HashSet<String>,
@@ -157,7 +155,6 @@ impl Session {
             draft_runtime_mode: RuntimeMode::FullAccess,
             draft_workspace: WorkspaceStrategy::Root { branch: None },
             notice: None,
-            notice_offline: false,
             responding: HashSet::new(),
             interrupting: None,
             reconnect_warning: false,
@@ -385,9 +382,6 @@ impl Session {
         } else {
             self.reconnect_timer = None;
             self.reconnect_warning = false;
-            if status == ConnectionStatus::Connected && std::mem::take(&mut self.notice_offline) {
-                self.notice = None;
-            }
         }
         cx.notify();
     }
@@ -642,17 +636,17 @@ impl Session {
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.can_send() {
-            self.notice = Some(
-                "Not connected: message not sent. Reconnecting to the environment; try again once \
-                 it is connected."
-                    .into(),
+            crate::toast::show(
+                crate::toast::Toast::new(
+                    crate::toast::Kind::Warning,
+                    "Not connected: message not sent",
+                )
+                .description("Reconnecting to the environment. Try again once it is connected."),
+                cx,
             );
-            self.notice_offline = true;
-            cx.notify();
             return false;
         }
         self.notice = None;
-        self.notice_offline = false;
         let selection = self.selection.clone();
         match selection.clone() {
             Selection::Thread(thread_id) => {

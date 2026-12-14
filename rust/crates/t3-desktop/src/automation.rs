@@ -248,6 +248,24 @@ fn run(
             })
             .detach();
         }
+        // `toast <plain|success|info|warning|error> <title>[|<description>]`.
+        "toast" => {
+            let (kind, text) = rest.split_once(' ').unwrap_or((rest, ""));
+            let kind = match kind {
+                "success" => crate::toast::Kind::Success,
+                "info" => crate::toast::Kind::Info,
+                "warning" => crate::toast::Kind::Warning,
+                "error" => crate::toast::Kind::Error,
+                _ => crate::toast::Kind::Plain,
+            };
+            let (title, description) = text.split_once('|').unwrap_or((text, ""));
+            let mut toast = crate::toast::Toast::new(kind, title.to_owned())
+                .timeout(std::time::Duration::from_secs(60));
+            if !description.is_empty() {
+                toast = toast.description(description.to_owned());
+            }
+            crate::toast::show(toast, cx);
+        }
         "activity" => eprintln!("[automation] activity {}", workspace.activity.read(cx).describe()),
         "dump" => {
             let session = session.read(cx);

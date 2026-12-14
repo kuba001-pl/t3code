@@ -44,6 +44,7 @@ pub struct Workspace {
     palette_return: Option<gpui_kit::FocusHandle>,
     _palette_events: Option<gpui_kit::Subscription>,
     pub activity: Entity<crate::activity::Activity>,
+    toasts: Entity<crate::toast::Toasts>,
 }
 
 type ConfirmAction = dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
@@ -104,6 +105,7 @@ impl Workspace {
         .detach();
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         let activity = cx.new(|cx| crate::activity::Activity::new(session.clone(), window, cx));
+        let toasts = crate::toast::stack(cx);
         Self {
             session,
             composer,
@@ -122,6 +124,7 @@ impl Workspace {
             palette_return: None,
             _palette_events: None,
             activity,
+            toasts,
         }
     }
 
@@ -507,6 +510,7 @@ impl Render for Workspace {
         }
         .children(self.palette.clone())
         .children(self.confirm_dialog(cx))
+        .child(self.toasts.clone())
         // Painted last: closes the automation frame log's timing of this frame.
         .child(
             gpui_kit::canvas(|_, _, _| {}, |_, _, _, _| crate::frames::frame_painted())
