@@ -257,7 +257,12 @@ pub fn build_config(inputs: &ConfigInputs<'_>, compact: bool) -> Value {
     }
     object.insert("issues".into(), json!([]));
     object.insert("providers".into(), Value::from(providers));
-    object.insert("availableEditors".into(), json!([]));
+    let editors = crate::workspace::editor::available_editors();
+    object.insert("availableEditors".into(), json!(editors.editors));
+    if let Some(kind) = editors.reveal_kind {
+        object.insert("shellRevealInFileManager".into(), json!(true));
+        object.insert("shellRevealInFileManagerKind".into(), json!(kind));
+    }
     object.insert(
         "observability".into(),
         json!({
