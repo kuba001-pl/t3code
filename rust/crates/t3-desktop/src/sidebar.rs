@@ -100,7 +100,8 @@ impl Sidebar {
             session,
             search,
             settled_open: false,
-            working_open: true,
+            // `WORKING_SHELF_EXPANDED_KEY` defaults to collapsed on the web.
+            working_open: false,
             shelves: Shelves::default(),
             shelves_for: None,
             seen,

@@ -741,6 +741,18 @@ impl Composer {
             .is_focused(window);
         let hover = theme.foreground.opacity(0.09);
         let rail_hover = theme.foreground.opacity(0.1);
+        // The footer names the runtime mode the next turn runs in: the thread's, or the draft's.
+        let mode = match session.selection {
+            Selection::Thread(_) => session
+                .thread
+                .read(cx)
+                .detail
+                .as_ref()
+                .map(|detail| detail.thread.runtime_mode),
+            _ => None,
+        }
+        .unwrap_or(session.draft_runtime_mode);
+        let (mode_label, mode_icon) = crate::ui::runtime_mode_label(mode);
 
         let mut rail = div()
             .flex()
@@ -1089,8 +1101,8 @@ impl Composer {
                             .px_2()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(icon("shield-off", px(14.), theme.muted_foreground))
-                            .child("Full access")
+                            .child(icon(mode_icon, px(14.), theme.muted_foreground))
+                            .child(mode_label)
                             .child(icon("chevron-up", px(12.), theme.muted_foreground)),
                     ),
             )
