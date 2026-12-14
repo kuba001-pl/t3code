@@ -1088,6 +1088,110 @@ pub async fn restore(targets: &[RestoreTarget]) -> Result<(), RestoreError> {
     outcome
 }
 
+/// `StorageCleanup.cleanCheckpointRefs`: deleted threads' checkpoint refs, unless a fork still
+/// shows their history or an effect of theirs is still pending. Ownership comes from tombstones,
+/// never from absence here: another T3 home can own refs in the same repository.
+pub async fn clean_checkpoint_refs(engine: &super::engine::Engine) {
+    let rows = engine
+        .read(|connection| {
+            let mut statement = connection.prepare(
+                "WITH RECURSIVE retained_checkpoint_threads(thread_id) AS (
+                   SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL
+                   UNION
+                   SELECT json_extract(t.payload_json, '$.forkedFrom.threadId')
+                   FROM orchestration_v2_projection_threads t
+                   JOIN retained_checkpoint_threads retained ON retained.thread_id = t.thread_id
+                   WHERE json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
+                 )
+                 SELECT t.thread_id, json_extract(t.payload_json, '$.worktreePath'),
+                   p.workspace_root, s.scope_id, json_extract(s.payload_json, '$.cwd')
+                 FROM orchestration_v2_projection_threads t
+                 LEFT JOIN projection_projects p ON p.project_id = t.project_id
+                 LEFT JOIN orchestration_v2_projection_checkpoint_scopes s ON s.thread_id = t.thread_id
+                 WHERE t.deleted_at IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM retained_checkpoint_threads WHERE thread_id = t.thread_id)
+                   AND NOT EXISTS (
+                     SELECT 1 FROM orchestration_v2_effect_outbox e
+                     WHERE e.thread_id = t.thread_id AND e.status IN ('pending', 'running')
+                   )",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(cause) => {
+            eprintln!("checkpoint ref cleanup failed: {cause}");
+            return;
+        }
+    };
+    let mut targets: Vec<(String, Vec<String>)> = Vec::new();
+    for (thread_id, worktree_path, workspace_root, scope_id, cwd) in rows {
+        let mut prefixes = vec![format!(
+            "refs/t3/checkpoints/{}/turn/",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(thread_id.as_bytes())
+        )];
+        if let Some(scope_id) = &scope_id {
+            let first = ordinal_ref(scope_id, 0);
+            prefixes.push(first[..first.len() - 1].to_owned());
+        }
+        // A worktree may already be gone; its refs live in the shared repository.
+        for cwd in [cwd, worktree_path, workspace_root].into_iter().flatten() {
+            let key = std::path::absolute(&cwd)
+                .map_or(cwd, |path| path.to_string_lossy().into_owned());
+            match targets.iter_mut().find(|(existing, _)| *existing == key) {
+                Some((_, owned)) => {
+                    for prefix in &prefixes {
+                        if !owned.contains(prefix) {
+                            owned.push(prefix.clone());
+                        }
+                    }
+                }
+                None => targets.push((key, prefixes.clone())),
+            }
+        }
+    }
+    let mut repositories: Vec<(std::path::PathBuf, String, Vec<String>)> = Vec::new();
+    for (cwd, prefixes) in targets {
+        if !std::path::Path::new(&cwd).exists() {
+            continue;
+        }
+        let Ok(Some(common_dir)) = git::git_common_dir(&cwd).await else {
+            continue;
+        };
+        let Ok(common_dir) = std::fs::canonicalize(&common_dir) else {
+            continue;
+        };
+        match repositories.iter_mut().find(|(dir, _, _)| *dir == common_dir) {
+            Some((_, _, owned)) => {
+                for prefix in prefixes {
+                    if !owned.contains(&prefix) {
+                        owned.push(prefix);
+                    }
+                }
+            }
+            None => repositories.push((common_dir, cwd, prefixes)),
+        }
+    }
+    for (_, cwd, prefixes) in repositories {
+        let _lock = lock(&cwd).await;
+        match git::delete_owned_checkpoint_refs(&cwd, &prefixes).await {
+            Ok(0) => {}
+            Ok(count) => eprintln!("storage cleanup removed checkpoint refs ({count})"),
+            Err(cause) => eprintln!("checkpoint ref cleanup failed: {cause}"),
+        }
+    }
+}
+
 /// `deleteStaleRefs`: the refs of checkpoints a rewind discarded.
 pub async fn delete_stale_refs(cwd: &str, refs: &[String]) -> Result<(), String> {
     let _lock = lock(cwd).await;

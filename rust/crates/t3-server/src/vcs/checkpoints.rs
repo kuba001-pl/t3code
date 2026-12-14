@@ -2331,3 +2331,59 @@ mod tests {
         assert!(!is_ref_move_subject("commit: add file"));
     }
 }
+
+/// The repository's absolute common Git directory, or `None` outside a repository
+/// (`StorageCleanup.checkpointRepository`).
+pub async fn git_common_dir(cwd: &str) -> Result<Option<String>> {
+    let output = Git::new(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .allow()
+        .run("StorageCleanup.checkpointRepository", cwd)
+        .await?;
+    Ok((output.exit_code == 0).then(|| output.stdout.trim().to_owned()))
+}
+
+/// Deletes the checkpoint refs under `prefixes` that end in an ordinal (`listCheckpointRefs`
+/// then `deleteCheckpointRefs`), returning how many went.
+pub async fn delete_owned_checkpoint_refs(cwd: &str, prefixes: &[String]) -> Result<usize> {
+    // Small sets need not enumerate active threads' refs; large ones keep one broad query.
+    let patterns: Vec<String> = if prefixes.len() <= 64 {
+        prefixes
+            .iter()
+            .map(|prefix| prefix[..prefix.len() - 1].to_owned())
+            .collect()
+    } else {
+        vec![
+            "refs/t3/checkpoints/".to_owned(),
+            "refs/t3/orchestration-v2/checkpoints/".to_owned(),
+        ]
+    };
+    let mut args = vec!["for-each-ref".to_owned(), "--format=%(refname)".to_owned()];
+    args.extend(patterns);
+    let listed = Git::new(args)
+        .max(16 * 1024 * 1024)
+        .run("StorageCleanup.listCheckpointRefs", cwd)
+        .await?;
+    let refs: Vec<&str> = listed
+        .stdout
+        .split('\n')
+        .filter(|reference| {
+            let start = reference.rfind('/').map_or(0, |index| index + 1);
+            let ordinal = &reference[start..];
+            prefixes.iter().any(|prefix| prefix == &reference[..start])
+                && (ordinal == "0"
+                    || (!ordinal.is_empty()
+                        && !ordinal.starts_with('0')
+                        && ordinal.bytes().all(|b| b.is_ascii_digit())))
+        })
+        .collect();
+    if refs.is_empty() {
+        return Ok(0);
+    }
+    // Remove a symbolic checkpoint itself, never its branch or tag target.
+    let stdin: String = refs.iter().map(|r| format!("delete {r}\0\0")).collect();
+    Git::new(["update-ref", "--no-deref", "-z", "--stdin"])
+        .stdin(stdin)
+        .run("StorageCleanup.deleteCheckpointRefs", cwd)
+        .await?;
+    Ok(refs.len())
+}
