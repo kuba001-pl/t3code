@@ -12,7 +12,8 @@ automation = []
 
 [dependencies]
 futures-util.workspace = true
-gpui-kit.workspace = true
+# Code block highlighting: syntect names TextMate scopes like the web's Shiki.
+gpui-kit = { workspace = true, features = ["syntect"] }
 # The terminal drawer's VT emulator (grid, scrollback, modes, selection).
 alacritty_terminal = "0.26"
 # Device frames arrive as JPEG; the same `image` GPUI's RenderImage is built from.

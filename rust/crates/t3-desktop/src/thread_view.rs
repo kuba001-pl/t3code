@@ -690,19 +690,26 @@ fn user_message(item: &TurnItem, theme: &Theme) -> AnyElement {
 /// `ChatMarkdown` typography: 14px body with 10.4px paragraph gaps, 18px semibold `h2`,
 /// borderless tables with a semibold header, 13px code blocks.
 fn chat_markdown_style(theme: &Theme) -> TextViewStyle {
-    let mut table = StyleRefinement::default().bg(gpui_kit::transparent_black());
+    // Cells pad 12px on both sides but the web's first and last columns sit flush with the text
+    // column (`th:first-child { padding-left: 0 }`): the table hangs 12px out on each side.
+    let mut table = StyleRefinement::default()
+        .bg(gpui_kit::transparent_black())
+        .ml(px(-12.))
+        .mr(px(-12.));
     table.border_widths.top = Some(px(0.).into());
     table.border_widths.bottom = Some(px(0.).into());
     table.border_widths.left = Some(px(0.).into());
     table.border_widths.right = Some(px(0.).into());
+    // Header cells pad 8.8px vertically, body cells 7.2px.
     let table_head = StyleRefinement::default()
+        .py(px(1.6))
         .bg(gpui_kit::transparent_black())
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.foreground.opacity(0.9));
+    // No column rules: the web draws only row rules.
     let table_cell = StyleRefinement::default()
         .py(px(7.2))
-        .pl(px(12.))
-        .border_color(theme.foreground.opacity(0.048));
+        .border_color(gpui_kit::transparent_black());
     let code_block = StyleRefinement::default()
         .bg(theme.code_background)
         .px(px(14.4))
@@ -747,7 +754,8 @@ fn assistant_message(item: &TurnItem, terminal: bool, theme: &Theme) -> AnyEleme
         .child(
             TextView::markdown(ElementId::Name(item.base.id.clone().into()), text.clone())
                 .style(chat_markdown_style(theme))
-                .inline_code_style(inline_code_style(theme)),
+                .inline_code_style(inline_code_style(theme))
+                .markdown_extensions(crate::code_block::extensions()),
         )
         // The footer (copy, fork, reply, time) shows on hover; its row keeps its space.
         .when(terminal, |message| {

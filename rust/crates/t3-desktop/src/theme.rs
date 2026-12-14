@@ -240,6 +240,28 @@ impl Theme {
             theme.table_head_foreground = tokens.foreground.opacity(0.9);
             theme.table_hover = gpui_kit::transparent_black();
             theme.table_row_border = tokens.foreground.opacity(0.048);
+            theme.highlight_theme = syntax_theme(tokens.is_dark());
         });
     }
+}
+
+/// The code block palette: the web's `pierre-dark`, and `t3-light` (pierre-light darkened to
+/// read on every light code surface). Generated from the web's themes; see `assets/themes`.
+fn syntax_theme(dark: bool) -> std::sync::Arc<gpui_kit::component::highlighter::HighlightTheme> {
+    use std::sync::{Arc, LazyLock};
+
+    use gpui_kit::component::highlighter::HighlightTheme;
+    static DARK: LazyLock<Arc<HighlightTheme>> = LazyLock::new(|| {
+        Arc::new(
+            serde_json::from_str(include_str!("../assets/themes/t3-dark.json"))
+                .expect("t3-dark.json"),
+        )
+    });
+    static LIGHT: LazyLock<Arc<HighlightTheme>> = LazyLock::new(|| {
+        Arc::new(
+            serde_json::from_str(include_str!("../assets/themes/t3-light.json"))
+                .expect("t3-light.json"),
+        )
+    });
+    if dark { DARK.clone() } else { LIGHT.clone() }
 }
