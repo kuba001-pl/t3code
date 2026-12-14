@@ -5,6 +5,7 @@
 //! Gaps: the GitHub App sign-in credential and secret-provider token references are not read
 //! (a saved literal token, the environment and `gh` are), and quota reserves are not tracked.
 
+pub mod documents;
 pub mod listing;
 pub mod pulls;
 pub mod repository;
@@ -102,6 +103,27 @@ pub enum GitHubError {
         status: u16,
         messages: Option<Vec<String>>,
     },
+    /// An API-level refusal (`GitHubSubjectScopeError`, `GitHubPullRequestReadError`, ...).
+    Other {
+        tag: &'static str,
+        message: String,
+        /// The encoded cause T3 carries, such as a decode failure's `SchemaError`.
+        cause: Option<Value>,
+    },
+}
+
+impl GitHubError {
+    /// `readError`: a GitHub answer that does not decode, with the schema's complaint.
+    pub fn unreadable(operation: &str, schema_message: &str) -> GitHubError {
+        GitHubError::Other {
+            tag: "GitHubPullRequestReadError",
+            message: format!("GitHub returned an unreadable {operation} response."),
+            cause: Some(json!({
+                "_id": "Cause",
+                "reasons": [{"_tag": "Fail", "error": {"_tag": "SchemaError", "message": schema_message}}],
+            })),
+        }
+    }
 }
 
 impl GitHubError {
@@ -157,6 +179,7 @@ impl GitHubError {
                 }
                 _ => format!("GitHub returned HTTP {status}."),
             },
+            GitHubError::Other { message, .. } => message.clone(),
         }
     }
 
@@ -173,12 +196,20 @@ impl GitHubError {
             GitHubError::Paused { .. } => "SourceControlRateLimitPausedError",
             GitHubError::NotFound { .. } => "GitHubApiNotFoundError",
             GitHubError::Response { .. } => "GitHubApiResponseError",
+            GitHubError::Other { tag, .. } => tag,
         }
     }
 
     /// `Schema.Defect` encoding of this error as a cause.
     pub fn defect(&self) -> Value {
-        json!({"message": self.message(), "name": self.tag()})
+        let mut defect = json!({"message": self.message(), "name": self.tag()});
+        if let GitHubError::Other {
+            cause: Some(cause), ..
+        } = self
+        {
+            defect["cause"] = cause.clone();
+        }
+        defect
     }
 
     /// `GitHubApiNotFoundError.accessHint`: which credential was refused and where to change it.
@@ -535,14 +566,41 @@ fn retry_at_from(headers: &reqwest::header::HeaderMap, now: i64) -> Option<i64> 
     (reset.is_finite() && reset as i64 > now).then_some(reset as i64)
 }
 
-fn http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(DEFAULT_TIMEOUT)
-            .build()
-            .expect("http client")
-    })
+/// The client GitHub requests go through, and whether it rides gh's `http_unix_socket`
+/// (`GitHubHttpClient`): gh sends plain HTTP over that socket, keeping the API authority.
+async fn http_client() -> &'static (reqwest::Client, bool) {
+    static CLIENT: tokio::sync::OnceCell<(reqwest::Client, bool)> =
+        tokio::sync::OnceCell::const_new();
+    CLIENT
+        .get_or_init(|| async {
+            let socket = run_gh(
+                "GitHubHttpClient.config",
+                &["config", "get", "http_unix_socket"],
+                &[("GH_DEBUG", ""), ("GH_PROMPT_DISABLED", "1")],
+                10_000,
+            )
+            .await
+            .map(|output| output.stdout.trim().to_owned())
+            .unwrap_or_default();
+            let builder = reqwest::Client::builder().timeout(DEFAULT_TIMEOUT);
+            if socket.is_empty() {
+                return (builder.build().expect("http client"), false);
+            }
+            let client = builder
+                .unix_socket(std::path::PathBuf::from(socket))
+                .build()
+                .expect("http client");
+            (client, true)
+        })
+        .await
+}
+
+/// A request URL as sent: `http:` when it rides gh's socket.
+fn wire_url(url: &str, over_socket: bool) -> String {
+    match url.strip_prefix("https://") {
+        Some(rest) if over_socket => format!("http://{rest}"),
+        _ => url.to_owned(),
+    }
 }
 
 /// One GitHub request: `interactive` requests run through a host's pause (a user is waiting).
@@ -554,10 +612,14 @@ pub struct Request<'a> {
     pub body: Option<Value>,
     pub interactive: bool,
     pub graphql: bool,
+    /// Overrides the `accept` T3 sends by default (GraphQL's, or `application/vnd.github+json`).
+    pub accept: Option<&'a str>,
 }
 
 pub struct Answer {
     pub status: u16,
+    /// The body as sent, for answers that are not JSON (diffs, raw file contents).
+    pub text: String,
     pub headers: reqwest::header::HeaderMap,
     pub body: Value,
     pub credential: Source,
@@ -577,11 +639,20 @@ pub async fn send(settings: &Value, request: Request<'_>) -> Result<Answer, GitH
         return Err(GitHubError::Paused { host, retry_at });
     }
     let _slot = slots().acquire().await.expect("never closed");
-    let mut builder = http_client()
-        .request(request.method.clone(), &request.url)
+    let (client, over_socket) = http_client().await;
+    let mut builder = client
+        .request(request.method.clone(), wire_url(&request.url, *over_socket))
         .header("x-github-api-version", "2022-11-28")
         .header("user-agent", "t3code")
-        .header("authorization", format!("Bearer {}", held.token));
+        .header("authorization", format!("Bearer {}", held.token))
+        .header(
+            "accept",
+            request.accept.unwrap_or(if request.graphql {
+                "application/graphql-response+json, application/json"
+            } else {
+                "application/vnd.github+json"
+            }),
+        );
     if let Some(body) = &request.body {
         builder = builder.json(body);
     }
@@ -673,6 +744,7 @@ pub async fn send(settings: &Value, request: Request<'_>) -> Result<Answer, GitH
     }
     Ok(Answer {
         status,
+        text,
         headers,
         body,
         credential: held.source,
@@ -689,6 +761,29 @@ pub async fn graphql(
     variables: Value,
     interactive: bool,
 ) -> Result<Value, GitHubError> {
+    graphql_tolerating(
+        settings,
+        host,
+        operation,
+        query,
+        variables,
+        interactive,
+        |_| false,
+    )
+    .await
+}
+
+/// `graphql`, keeping an answer's data when every GraphQL error in it is one `tolerated` accepts
+/// (`toleratingMissingPullRef`); the caller sees which errors came along.
+pub async fn graphql_tolerating(
+    settings: &Value,
+    host: &str,
+    operation: &str,
+    query: &str,
+    variables: Value,
+    interactive: bool,
+    tolerated: impl Fn(&[Value]) -> bool,
+) -> Result<Value, GitHubError> {
     let (_, url) = api_urls(host);
     let answer = send(
         settings,
@@ -700,11 +795,14 @@ pub async fn graphql(
             body: Some(json!({"query": query, "variables": variables})),
             interactive,
             graphql: true,
+            accept: None,
         },
     )
     .await?;
     // The GraphQL client fails on any error in an answer, data or not.
-    if let Some(errors) = answer.body["errors"].as_array().filter(|e| !e.is_empty()) {
+    if let Some(errors) = answer.body["errors"].as_array().filter(|e| !e.is_empty())
+        && !(answer.status == 200 && !answer.body["data"].is_null() && tolerated(errors))
+    {
         let described = errors
             .iter()
             .map(|e| {
@@ -783,6 +881,7 @@ pub async fn rest_get(
             body: None,
             interactive,
             graphql: false,
+            accept: None,
         },
     )
     .await
