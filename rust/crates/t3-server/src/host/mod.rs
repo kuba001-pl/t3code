@@ -5,6 +5,7 @@
 pub mod access;
 pub mod agent_mcp;
 pub mod assets;
+pub mod background;
 pub mod checks;
 pub mod host_resources;
 pub mod keybindings;
@@ -23,7 +24,6 @@ pub mod usage;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
@@ -44,7 +44,6 @@ pub struct HostState {
     pub settings: settings::SettingsStore,
     pub connections: access::Connections,
     lifecycle: Vec<Value>,
-    activity: Mutex<HashMap<(String, String), (Instant, Value)>>,
     preview_themes: Mutex<HashMap<String, Vec<(u64, Value)>>>,
     next_theme: std::sync::atomic::AtomicU64,
     /// The latest storage cleanup report (`StorageCleanup.reports`).
@@ -60,7 +59,6 @@ impl HostState {
             settings: settings::SettingsStore::new(config.settings_path(), config.secrets_dir()),
             connections: access::Connections::default(),
             lifecycle: lifecycle::events(config, environment, &crate::time::now_iso()),
-            activity: Mutex::new(HashMap::new()),
             preview_themes: Mutex::new(HashMap::new()),
             next_theme: std::sync::atomic::AtomicU64::new(0),
             cleanup_reports: tokio::sync::watch::Sender::new(storage::empty_report(
@@ -274,23 +272,7 @@ async fn handle(
         "subscribeServerLifecycle" => Reply::Stream(host.lifecycle.clone()),
         "subscribeAuthAccess" => access::subscribe(state, &session.session_id).await,
         "server.reportClientActivity" => {
-            let client_id = payload
-                .get("clientId")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let ttl = payload
-                .get("ttlMs")
-                .and_then(Value::as_f64)
-                .unwrap_or(45_000.0)
-                .clamp(1_000.0, 120_000.0);
-            let mut leases = host.activity.lock().expect("activity");
-            let now = Instant::now();
-            leases.retain(|_, (expires, _)| *expires > now);
-            leases.insert(
-                (session.session_id.clone(), client_id),
-                (now + Duration::from_millis(ttl as u64), payload.clone()),
-            );
+            background::get().report(&session.session_id, session.rpc_client_id, payload);
             success(Value::Null)
         }
         "subscribeHtmlPreviewTheme" => {

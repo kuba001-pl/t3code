@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
-use t3_protocol::commands::{Command, ThreadLaunch};
+use t3_protocol::commands::{Command, ThreadLaunch, WorkspaceStrategy};
 
 use super::commands;
 use super::engine::{CommitError, Engine, OwnedCommand, Plan, Published, Refusal};
@@ -132,14 +132,16 @@ impl Orchestrator {
         let orchestrator = self.clone();
         let release_thread = thread_id.clone();
         let command_id = launch.command_id.clone();
+        // A new worktree can take minutes; commands such as Stop must reach the thread meanwhile.
+        let holds_thread = !matches!(
+            launch.workspace_strategy,
+            WorkspaceStrategy::Worktree { .. }
+        );
         tokio::spawn(async move {
-            let _guard = guard;
-            if let Err(error) = orchestrator
-                .prepare_and_release(&release_thread, &command_id)
-                .await
-            {
-                eprintln!("launch {command_id}: {error}");
-            }
+            let _guard = holds_thread.then_some(guard);
+            orchestrator
+                .prepare_workspace(&release_thread, &command_id)
+                .await;
         });
         Ok(Launched {
             thread_id,
@@ -147,41 +149,6 @@ impl Orchestrator {
             resumed,
             sequence: created,
         })
-    }
-
-    async fn prepare_and_release(
-        &self,
-        thread_id: &str,
-        command_id: &str,
-    ) -> Result<(), CommitError> {
-        let workspace_thread = thread_id.to_owned();
-        self.engine
-            .command(
-                OwnedCommand {
-                    command_id: format!("{command_id}:workspace"),
-                    command_type: "thread.metadata.update".into(),
-                    thread_id: thread_id.to_owned(),
-                },
-                move |connection| commands::decide_workspace_ready(connection, &workspace_thread),
-            )
-            .await?;
-        let settings = self.settings();
-        let release_thread = thread_id.to_owned();
-        let release_command = format!("{command_id}:release");
-        let release_id = release_command.clone();
-        self.engine
-            .command(
-                OwnedCommand {
-                    command_id: release_command,
-                    command_type: "prepared-run.release".into(),
-                    thread_id: thread_id.to_owned(),
-                },
-                move |connection| {
-                    commands::decide_release(connection, &release_thread, &release_id, &settings)
-                },
-            )
-            .await?;
-        Ok(())
     }
 
     /// `orchestration.dispatchCommand`: the turn-flow commands decode into their typed form, the
@@ -279,6 +246,11 @@ impl Orchestrator {
                     "queued-run.reorder" => {
                         mutations::decide_queued_reorder(connection, &cmd, &now)
                     }
+                    "prepared-run.retry" => commands::decide_prepared_retry(
+                        connection,
+                        cmd.thread_id,
+                        cmd.str("runId").unwrap_or_default(),
+                    ),
                     kind if MUTATIONS.contains(&kind) => {
                         mutations::decide_thread_mutation(connection, &cmd, &settings, &now)
                     }

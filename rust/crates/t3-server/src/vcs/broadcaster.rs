@@ -179,6 +179,18 @@ impl Broadcaster {
             })
     }
 
+    /// `shouldRunScopeWork({type: "vcs-status", cwd})`.
+    fn leased(&self, cwd: &str) -> bool {
+        let settings = lock(&self.settings_path)
+            .clone()
+            .map(|path| crate::server_config::read_settings(&path))
+            .unwrap_or_default();
+        crate::host::background::get().should_run_scope_work(
+            &serde_json::json!({"type": "vcs-status", "cwd": cwd}),
+            &settings,
+        )
+    }
+
     fn wants_branch_changes(&self, cwd: &str) -> bool {
         lock(&self.state).demand.contains_key(cwd)
     }
@@ -871,6 +883,9 @@ impl Broadcaster {
                     || activity != seen_activity
                     || ticks >= 2u64.saturating_pow(streak).min(max_idle)
             };
+            // Only a client lease on this folder (in the foreground, unless the profile is
+            // performance) keeps fetching after the first refresh.
+            let run = run && (needs_initial || self.leased(&cwd));
             if run {
                 let result = self
                     .refresh_remote_status(&cwd, !configured.is_zero(), &mut last_digest)

@@ -77,6 +77,9 @@ pub async fn upgrade(
         Ok(session) => session,
         Err(failure) => return crate::http::auth_failure(failure),
     };
+    // Effect RPC numbers each socket's client; activity leases are keyed by it.
+    static NEXT_RPC_CLIENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    session.rpc_client_id = NEXT_RPC_CLIENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     session.settings_client = SettingsClient::from_capabilities(
         query.get("clientCapabilities").map_or("", String::as_str),
     );
@@ -258,6 +261,7 @@ async fn connection(socket: WebSocket, state: SharedState, session: Arc<Session>
     for (_, handle) in lock(&tasks).drain() {
         handle.abort();
     }
+    crate::host::background::get().remove_rpc_client(&session.session_id, session.rpc_client_id);
     drop(tx);
     let _ = writer.await;
 }

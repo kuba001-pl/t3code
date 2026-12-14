@@ -288,11 +288,7 @@ pub fn launch(input: &Value) -> Result<(), Value> {
         ));
         (command, args)
     } else {
-        let graphical = ["DISPLAY", "WAYLAND_DISPLAY"]
-            .iter()
-            .any(|key| std::env::var(key).is_ok_and(|value| !value.trim().is_empty()));
-        let Some(command) = which("xdg-open").filter(|_| graphical && has_directory_handler())
-        else {
+        let Some(command) = usable_file_manager(&editor_env()) else {
             return Err(
                 json!({"_tag": "ExternalLauncherUnsupportedEditorError", "editor": editor.id}),
             );
@@ -311,8 +307,10 @@ pub fn launch(input: &Value) -> Result<(), Value> {
             (command, vec![paths::dirname(&target)])
         }
     };
+    // Editors open on the desktop session, which a boot-started server reads from systemd.
     let mut child = std::process::Command::new(&command)
         .args(&args)
+        .envs(graphical_session_env())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -322,6 +320,152 @@ pub fn launch(input: &Value) -> Result<(), Value> {
     // Reaps the editor CLI when it exits so each launch does not leave a zombie behind.
     std::thread::spawn(move || child.wait());
     Ok(())
+}
+
+/// `GRAPHICAL_SESSION_ENV_KEYS`.
+const GRAPHICAL_SESSION_ENV_KEYS: [&str; 3] = ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"];
+const EDITOR_DISCOVERY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn has_graphical_session(env: &[(String, String)]) -> bool {
+    env.iter().any(|(key, value)| {
+        (key == "DISPLAY" || key == "WAYLAND_DISPLAY") && !value.trim().is_empty()
+    })
+}
+
+fn process_env() -> Vec<(String, String)> {
+    std::env::vars().collect()
+}
+
+/// `readGraphicalSessionEnv`: a server started at boot misses the desktop session imported
+/// later into the systemd user manager, so read DISPLAY and friends from it over D-Bus.
+pub fn graphical_session_env() -> Vec<(String, String)> {
+    if has_graphical_session(&process_env()) {
+        return Vec::new();
+    }
+    let Some(busctl) = which("busctl") else {
+        return Vec::new();
+    };
+    let Some(output) = probe(std::process::Command::new(busctl).args([
+        "--user",
+        "--json=short",
+        "get-property",
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager",
+        "Environment",
+    ])) else {
+        return Vec::new();
+    };
+    manager_environment(&output)
+}
+
+/// The graphical keys of the manager's `{"type":"as","data":["KEY=value", ...]}` environment.
+fn manager_environment(output: &str) -> Vec<(String, String)> {
+    let Ok(parsed) = serde_json::from_str::<Value>(output) else {
+        return Vec::new();
+    };
+    let Some(lines) = parsed["data"].as_array() else {
+        return Vec::new();
+    };
+    if !lines.iter().all(Value::is_string) {
+        return Vec::new();
+    }
+    lines
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (!key.is_empty() && GRAPHICAL_SESSION_ENV_KEYS.contains(&key))
+                .then(|| (key.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
+/// `readEditorEnv`: the process environment, with the desktop session's display when it has none.
+fn editor_env() -> Vec<(String, String)> {
+    let mut env = process_env();
+    if !has_graphical_session(&env) {
+        for (key, value) in graphical_session_env() {
+            env.retain(|(existing, _)| *existing != key);
+            env.push((key, value));
+        }
+    }
+    env
+}
+
+/// `resolveUsableFileManagerCommand` on Linux: xdg-open with a graphical session and a
+/// directory handler.
+fn usable_file_manager(env: &[(String, String)]) -> Option<String> {
+    which("xdg-open").filter(|_| has_graphical_session(env) && has_directory_handler())
+}
+
+/// Editors this host can open, in `EDITORS` order, and the file manager's reveal kind.
+#[derive(Clone)]
+pub struct Discovery {
+    pub editors: Vec<&'static str>,
+    pub reveal_kind: Option<&'static str>,
+}
+
+fn discover() -> Discovery {
+    let env = editor_env();
+    let mut editors = Vec::new();
+    let mut file_manager = false;
+    for editor in EDITORS {
+        if editor.commands.is_empty() {
+            if usable_file_manager(&env).is_some() {
+                editors.push(editor.id);
+                file_manager = true;
+            }
+        } else if editor
+            .commands
+            .iter()
+            .any(|command| which(command).is_some())
+        {
+            editors.push(editor.id);
+        }
+    }
+    Discovery {
+        editors,
+        // `fileManagerRevealKindForPlatform`: Linux reveals through the desktop's Files app.
+        reveal_kind: (file_manager && has_graphical_session(&env)).then_some("files"),
+    }
+}
+
+/// `resolveAvailableEditors` with its 60-second stale-while-revalidate cache.
+pub fn available_editors() -> Discovery {
+    static CACHE: OnceLock<std::sync::Mutex<Option<(std::time::Instant, Discovery)>>> =
+        OnceLock::new();
+    static REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let cache = CACHE.get_or_init(Default::default);
+    let cached = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    match cached {
+        Some((at, discovery)) => {
+            if at.elapsed() > EDITOR_DISCOVERY_CACHE_TTL
+                && !REFRESHING.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                std::thread::spawn(move || {
+                    let fresh = discover();
+                    *cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some((std::time::Instant::now(), fresh));
+                    REFRESHING.store(false, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
+            discovery
+        }
+        None => {
+            let fresh = discover();
+            *cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some((std::time::Instant::now(), fresh.clone()));
+            fresh
+        }
+    }
 }
 
 /// Runs a short helper and returns its stdout once it exits 0 within two seconds.
@@ -398,6 +542,20 @@ fn file_url(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_graphical_keys_from_the_manager_environment() {
+        let output = r#"{"type":"as","data":["PATH=/usr/bin","DISPLAY=:0","WAYLAND_DISPLAY=wayland-1","XAUTHORITY=/run/user/1000/xauth","=x"]}"#;
+        assert_eq!(
+            manager_environment(output),
+            vec![
+                ("DISPLAY".to_owned(), ":0".to_owned()),
+                ("WAYLAND_DISPLAY".to_owned(), "wayland-1".to_owned()),
+                ("XAUTHORITY".to_owned(), "/run/user/1000/xauth".to_owned()),
+            ]
+        );
+        assert!(manager_environment("not json").is_empty());
+    }
 
     #[test]
     fn goto_and_line_column_args() {

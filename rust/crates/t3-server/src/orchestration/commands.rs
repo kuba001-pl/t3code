@@ -177,7 +177,7 @@ impl RunStart<'_> {
         }
     }
 
-    pub fn run_payload(&self, preparing_root: bool) -> Value {
+    pub fn run_payload(&self, preparation: Option<&Value>) -> Value {
         let RunIds { run, node } = self.ids();
         let mut payload = json!({
             "id": run,
@@ -197,13 +197,13 @@ impl RunStart<'_> {
             "checkpointId": null,
             "contextHandoffId": null,
         });
-        if preparing_root {
-            payload["workspacePreparation"] = json!({"type": "root"});
+        if let Some(preparation) = preparation {
+            payload["workspacePreparation"] = preparation.clone();
         }
         payload
     }
 
-    pub fn events(&self, preparing_root: bool) -> Vec<Event> {
+    pub fn events(&self, preparation: Option<&Value>) -> Vec<Event> {
         let RunIds { run, node } = self.ids();
         let at = self.now;
         let tag = |event: Event| {
@@ -217,7 +217,7 @@ impl RunStart<'_> {
                 self.thread_id,
                 "run.created",
                 at,
-                self.run_payload(preparing_root),
+                self.run_payload(preparation),
             )),
             tag(Event::new(
                 self.thread_id,
@@ -323,6 +323,22 @@ impl RunStart<'_> {
     }
 }
 
+/// `launchBranch`: a project-folder launch that names no branch records the folder's checkout.
+pub fn launch_branch(strategy: &Value, root: &str) -> Value {
+    match (str_field(strategy, "type"), str_field(strategy, "branch")) {
+        (Some("root"), None) => json!(git_branch(root)),
+        (_, branch) => json!(branch),
+    }
+}
+
+/// The folder an `existing_worktree` launch binds at once; other strategies bind none yet.
+pub fn strategy_worktree_path(strategy: &Value) -> Value {
+    match str_field(strategy, "type") {
+        Some("existing_worktree") => super::or_null(strategy, "worktreePath"),
+        _ => Value::Null,
+    }
+}
+
 fn workspace_item_id(driver: &str, run_id: &str) -> String {
     format!(
         "turn-item:provider:{driver}:native-item:{}",
@@ -355,6 +371,7 @@ pub fn decide_launch(
         .initial_message
         .as_ref()
         .ok_or_else(|| Refusal("This server launches threads with a first message.".into()))?;
+    let strategy = serde_json::to_value(&launch.workspace_strategy).map_err(json_error)?;
     let instance_id = launch.model_selection.instance_id.clone();
     let driver = instance_driver(settings, &instance_id);
     let creation_source = enum_text(&launch.creation_source).unwrap_or_else(|| "web".into());
@@ -370,8 +387,8 @@ pub fn decide_launch(
         "modelSelection": model_selection,
         "runtimeMode": enum_text(&launch.runtime_mode),
         "interactionMode": enum_text(&launch.interaction_mode),
-        "branch": git_branch(&root),
-        "worktreePath": null,
+        "branch": launch_branch(&strategy, &root),
+        "worktreePath": strategy_worktree_path(&strategy),
         "pullRequests": [],
         "activeProviderThreadId": null,
         "lineage": {"parentThreadId": null, "relationshipToParent": null, "rootThreadId": thread_id},
@@ -461,7 +478,7 @@ pub fn decide_launch(
         checkpoint_scope_id: None,
         now: &now,
     };
-    events.extend(start.events(true));
+    events.extend(start.events(Some(&strategy)));
     events.extend(start.message_events());
     let node = ids::root_node(&run_id);
     events.push(
@@ -495,12 +512,20 @@ pub fn decide_launch(
     Ok(Plan { events, effects })
 }
 
-/// The launch's `:workspace` step for a root workspace: the thread adopts its provider thread.
-pub fn decide_workspace_ready(connection: &Connection, thread_id: &str) -> Result<Plan, Refusal> {
+/// The launch's `:workspace` step (`thread.metadata.update` with the prepared branch and
+/// folder): the thread records them and adopts its provider thread.
+pub fn decide_workspace_ready(
+    connection: &Connection,
+    thread_id: &str,
+    branch: Value,
+    worktree_path: Value,
+) -> Result<Plan, Refusal> {
     let mut thread = thread(connection, thread_id)?;
     let run = active_run(connection, thread_id)?
         .ok_or_else(|| Refusal("The launched run is no longer active.".into()))?;
     let now = crate::time::now_iso();
+    thread["branch"] = branch;
+    thread["worktreePath"] = worktree_path;
     thread["activeProviderThreadId"] = super::or_null(&run, "providerThreadId");
     thread["updatedAt"] = json!(now);
     let instance = str_field(&thread, "providerInstanceId").map(str::to_owned);
@@ -599,6 +624,349 @@ pub fn decide_release(
             thread_id: thread_id.to_owned(),
             request: json!({"type": "provider-turn.start", "runId": run_id}),
         }],
+    })
+}
+
+/// `preparedRunState`: a run still waiting for its workspace, with its attempt, root node and
+/// preparation item.
+struct PreparedRun {
+    run: Value,
+    attempt: Value,
+    node: Value,
+    item: Value,
+    run_id: String,
+    node_id: String,
+    instance_id: String,
+}
+
+fn prepared_run(connection: &Connection, run_id: &str) -> Result<PreparedRun, Refusal> {
+    let not_awaiting = || {
+        Refusal(format!(
+            "Run {run_id} is not awaiting workspace preparation."
+        ))
+    };
+    let run = read_payload(
+        connection,
+        "orchestration_v2_projection_runs",
+        "run_id",
+        run_id,
+    )
+    .map_err(sql)?
+    .filter(|run| str_field(run, "status") == Some("preparing"))
+    .ok_or_else(not_awaiting)?;
+    let read = |table: &str, key: &str, id: &str| {
+        read_payload(connection, table, key, id)
+            .map_err(sql)?
+            .ok_or_else(not_awaiting)
+    };
+    let attempt = read(
+        "orchestration_v2_projection_run_attempts",
+        "attempt_id",
+        str_field(&run, "activeAttemptId").unwrap_or_default(),
+    )?;
+    let node_id = str_field(&run, "rootNodeId").unwrap_or_default().to_owned();
+    let node = read("orchestration_v2_projection_nodes", "node_id", &node_id)?;
+    let text: Option<String> = connection
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items
+             WHERE run_id = ?1 AND json_extract(payload_json, '$.type') = 'command_execution'
+               AND json_extract(payload_json, '$.input') = ?2
+             ORDER BY ordinal LIMIT 1",
+            [run_id, WORKSPACE_PREPARATION_INPUT],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    let item = text
+        .map(|text| super::parse_payload(&text).map_err(sql))
+        .transpose()?
+        .ok_or_else(not_awaiting)?;
+    Ok(PreparedRun {
+        run_id: run_id.to_owned(),
+        instance_id: str_field(&run, "providerInstanceId")
+            .unwrap_or_default()
+            .to_owned(),
+        run,
+        attempt,
+        node,
+        item,
+        node_id,
+    })
+}
+
+impl PreparedRun {
+    fn tag(&self, event: Event) -> Event {
+        event
+            .run(Some(&self.run_id))
+            .node(Some(&self.node_id))
+            .instance(Some(&self.instance_id))
+    }
+}
+
+/// `prepared-run.progress`: the preparation item names the phase it reached.
+pub fn decide_prepared_progress(
+    connection: &Connection,
+    thread_id: &str,
+    run_id: &str,
+    phase: &str,
+) -> Result<Plan, Refusal> {
+    let mut state = prepared_run(connection, run_id)?;
+    let now = crate::time::now_iso();
+    state.item["title"] = json!(if phase == "worktree" {
+        "Preparing worktree"
+    } else {
+        "Starting setup script"
+    });
+    state.item["updatedAt"] = json!(now);
+    Ok(Plan {
+        events: vec![state.tag(Event::new(
+            thread_id,
+            "turn-item.updated",
+            &now,
+            state.item.clone(),
+        ))],
+        effects: Vec::new(),
+    })
+}
+
+/// `prepared-run.fail`: the run, its attempt and root node fail with the preparation's failure.
+pub fn decide_prepared_fail(
+    connection: &Connection,
+    thread_id: &str,
+    run_id: &str,
+    failure: &Value,
+    settings: &Map<String, Value>,
+) -> Result<Plan, Refusal> {
+    let mut state = prepared_run(connection, run_id)?;
+    let driver = instance_driver(settings, &state.instance_id);
+    let now = crate::time::now_iso();
+    state.attempt["status"] = json!("failed");
+    state.attempt["completedAt"] = json!(now);
+    state.node["status"] = json!("failed");
+    state.node["completedAt"] = json!(now);
+    state.item["status"] = json!("failed");
+    state.item["title"] = json!("Workspace preparation failed");
+    state.item["output"] = failure["message"].clone();
+    state.item["exitCode"] = json!(1);
+    state.item["completedAt"] = json!(now);
+    state.item["updatedAt"] = json!(now);
+    let mut failure = failure.clone();
+    failure["code"] = json!("workspace_preparation_failed");
+    let error_item = json!({
+        "id": ids::provider_turn_item(&driver, &format!("workspace-preparation-failure:{run_id}")),
+        "threadId": thread_id,
+        "runId": run_id,
+        "nodeId": state.node_id,
+        "providerThreadId": super::or_null(&state.run, "providerThreadId"),
+        "providerTurnId": null,
+        "nativeItemRef": null,
+        "parentItemId": null,
+        "ordinal": next_turn_item_ordinal(connection, thread_id)?,
+        "status": "failed",
+        "title": "Workspace preparation failed",
+        "startedAt": now,
+        "completedAt": now,
+        "updatedAt": now,
+        "type": "error",
+        "failure": failure,
+    });
+    state.run["status"] = json!("failed");
+    state.run["completedAt"] = json!(now);
+    let events = vec![
+        state.tag(Event::new(
+            thread_id,
+            "run-attempt.updated",
+            &now,
+            state.attempt.clone(),
+        )),
+        state.tag(Event::new(
+            thread_id,
+            "node.updated",
+            &now,
+            state.node.clone(),
+        )),
+        state.tag(Event::new(
+            thread_id,
+            "turn-item.updated",
+            &now,
+            state.item.clone(),
+        )),
+        state.tag(Event::new(thread_id, "turn-item.updated", &now, error_item)),
+        state.tag(Event::new(
+            thread_id,
+            "run.updated",
+            &now,
+            state.run.clone(),
+        )),
+    ];
+    Ok(Plan {
+        events,
+        effects: Vec::new(),
+    })
+}
+
+/// `prepared-run.retry`: a run whose workspace preparation failed, or was stopped before its
+/// worktree was ready, prepares again.
+pub fn decide_prepared_retry(
+    connection: &Connection,
+    thread_id: &str,
+    run_id: &str,
+) -> Result<Plan, Refusal> {
+    let nothing = || {
+        Refusal(format!(
+            "Run {run_id} has no workspace preparation to retry."
+        ))
+    };
+    let thread = thread(connection, thread_id).map_err(|_| nothing())?;
+    let mut run = read_payload(
+        connection,
+        "orchestration_v2_projection_runs",
+        "run_id",
+        run_id,
+    )
+    .map_err(sql)?
+    .ok_or_else(nothing)?;
+    let status = str_field(&run, "status").unwrap_or_default().to_owned();
+    if !matches!(status.as_str(), "failed" | "interrupted") {
+        return Err(nothing());
+    }
+    let read = |table: &str, key: &str, id: &str| {
+        read_payload(connection, table, key, id)
+            .map_err(sql)?
+            .ok_or_else(nothing)
+    };
+    let mut attempt = read(
+        "orchestration_v2_projection_run_attempts",
+        "attempt_id",
+        str_field(&run, "activeAttemptId").unwrap_or_default(),
+    )?;
+    let node_id = str_field(&run, "rootNodeId").unwrap_or_default().to_owned();
+    let mut node = read("orchestration_v2_projection_nodes", "node_id", &node_id)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items
+             WHERE run_id = ?1 AND json_extract(payload_json, '$.type') IN
+               ('command_execution', 'error', 'run_interrupt_request', 'run_interrupt_result')
+             ORDER BY ordinal",
+        )
+        .map_err(sql)?;
+    let items: Vec<Value> = statement
+        .query_map([run_id], |row| row.get::<_, String>(0))
+        .map_err(sql)?
+        .filter_map(Result::ok)
+        .filter_map(|text| super::parse_payload(&text).ok())
+        .collect();
+    let preparation = items
+        .iter()
+        .find(|item| {
+            item["type"] == "command_execution" && item["input"] == WORKSPACE_PREPARATION_INPUT
+        })
+        .cloned()
+        .ok_or_else(nothing)?;
+    let failure_id = items
+        .iter()
+        .find(|item| {
+            item["type"] == "error"
+                && item["status"] == "failed"
+                && item["failure"]["code"] == "workspace_preparation_failed"
+        })
+        .map(|item| item["id"].clone());
+    let interrupted = status == "interrupted";
+    let retryable = match run.get("workspacePreparation") {
+        None | Some(Value::Null) => false,
+        Some(preparation_strategy) if interrupted => {
+            preparation_strategy["type"] == "worktree"
+                && run["startedAt"].is_null()
+                && preparation["status"] == "interrupted"
+        }
+        Some(_) => failure_id.is_some(),
+    };
+    if !retryable || !thread["archivedAt"].is_null() {
+        return Err(nothing());
+    }
+    let runs = super::mutations::runs(connection, thread_id)?;
+    if runs.iter().any(|other| {
+        str_field(other, "id") != Some(run_id)
+            && matches!(
+                str_field(other, "status"),
+                Some("preparing" | "starting" | "running" | "waiting")
+            )
+    }) {
+        return Err(Refusal("Another run is active on this thread.".into()));
+    }
+    let now = crate::time::now_iso();
+    let instance = str_field(&run, "providerInstanceId").map(str::to_owned);
+    let tag = |event: Event| {
+        event
+            .run(Some(run_id))
+            .node(Some(&node_id))
+            .instance(instance.as_deref())
+    };
+    let mut events = Vec::new();
+    // Retry reuses the run, so an earlier Stop must stop applying to it.
+    for item in &items {
+        let stop_item = matches!(
+            item["type"].as_str(),
+            Some("run_interrupt_request" | "run_interrupt_result")
+        );
+        if Some(&item["id"]) != failure_id.as_ref() && !(interrupted && stop_item) {
+            continue;
+        }
+        let mut item = item.clone();
+        item["status"] = json!("cancelled");
+        item["updatedAt"] = json!(now);
+        events.push(tag(Event::new(thread_id, "turn-item.updated", &now, item)));
+    }
+    let mut preparation = preparation;
+    if let Some(fields) = preparation.as_object_mut() {
+        for key in ["output", "exitCode", "outputIndicatesFailure"] {
+            fields.remove(key);
+        }
+    }
+    preparation["status"] = json!("running");
+    preparation["title"] = json!(WORKSPACE_PREPARATION_INPUT);
+    preparation["completedAt"] = Value::Null;
+    preparation["updatedAt"] = json!(now);
+    events.push(tag(Event::new(
+        thread_id,
+        "turn-item.updated",
+        &now,
+        preparation,
+    )));
+    attempt["status"] = json!("pending");
+    attempt["completedAt"] = Value::Null;
+    events.push(tag(Event::new(
+        thread_id,
+        "run-attempt.updated",
+        &now,
+        attempt,
+    )));
+    node["status"] = json!("pending");
+    node["completedAt"] = Value::Null;
+    events.push(tag(Event::new(thread_id, "node.updated", &now, node)));
+    run["status"] = json!("preparing");
+    run["completedAt"] = Value::Null;
+    events.push(tag(Event::new(thread_id, "run.updated", &now, run)));
+    // Messages held by this preparation follow the run again; a later run's hold stays.
+    if latest_executed_run(&runs).and_then(|run| str_field(run, "id")) == Some(run_id) {
+        for queued in &runs {
+            if str_field(queued, "status") != Some("queued") || queued["queueHeld"] != json!(true) {
+                continue;
+            }
+            let mut queued = queued.clone();
+            queued["queueHeld"] = json!(false);
+            let queued_id = str_field(&queued, "id").unwrap_or_default().to_owned();
+            let queued_instance = str_field(&queued, "providerInstanceId").map(str::to_owned);
+            events.push(
+                Event::new(thread_id, "run.updated", &now, queued)
+                    .run(Some(&queued_id))
+                    .instance(queued_instance.as_deref()),
+            );
+        }
+    }
+    Ok(Plan {
+        events,
+        effects: Vec::new(),
     })
 }
 
@@ -704,7 +1072,7 @@ pub fn decide_message_dispatch(
         .driver(driver.as_deref())
         .instance(Some(&instance_id)),
     );
-    events.extend(start.events(false));
+    events.extend(start.events(None));
     if let Some(scope) = scope.as_mut() {
         scope["runId"] = json!(run);
         scope["nodeId"] = json!(node);
@@ -1683,6 +2051,27 @@ pub fn decide_interrupt(
                 }),
             )),
         ];
+        let preparation: Option<String> = connection
+            .query_row(
+                "SELECT payload_json FROM orchestration_v2_projection_turn_items
+                 WHERE run_id = ?1 AND json_extract(payload_json, '$.type') = 'command_execution'
+                   AND json_extract(payload_json, '$.input') = ?2
+                   AND json_extract(payload_json, '$.status') = 'running'
+                 ORDER BY ordinal LIMIT 1",
+                [run_id.as_str(), WORKSPACE_PREPARATION_INPUT],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql)?;
+        if let Some(text) = preparation {
+            let mut item = super::parse_payload(&text).map_err(sql)?;
+            item["status"] = json!("interrupted");
+            item["title"] = json!("Workspace preparation interrupted");
+            item["output"] = json!(reason.unwrap_or("Interrupted before provider start"));
+            item["completedAt"] = json!(now);
+            item["updatedAt"] = json!(now);
+            events.push(tag(Event::new(thread_id, "turn-item.updated", &now, item)));
+        }
         let settle = |mut value: Value| {
             value["status"] = json!("interrupted");
             value["completedAt"] = json!(now);

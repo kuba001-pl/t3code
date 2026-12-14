@@ -316,6 +316,32 @@ fn hash_id(id: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(id.as_bytes()))
 }
 
+/// `legacySafeThreadId`: each UTF-16 unit outside `[a-zA-Z0-9._-]` becomes `_`.
+fn legacy_safe_thread_id(thread_id: &str) -> String {
+    thread_id
+        .chars()
+        .flat_map(|c| {
+            let kept = c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+            let units = if kept { 1 } else { c.len_utf16() };
+            std::iter::repeat_n(if kept { c } else { '_' }, units)
+        })
+        .collect()
+}
+
+/// `hasLegacyHistoryName`: a legacy name inside the `terminal_` namespace would alias another
+/// thread's history (case-insensitively on some filesystems), so such threads have none.
+fn legacy_history_name(thread_id: &str) -> Option<String> {
+    let safe = legacy_safe_thread_id(thread_id);
+    (!safe.to_lowercase().starts_with("terminal_")).then(|| format!("{safe}.log"))
+}
+
+fn history_file_name(thread_part: String, terminal_part: Option<String>) -> String {
+    match terminal_part {
+        None => format!("{thread_part}.log"),
+        Some(terminal) => format!("{thread_part}_{terminal}.log"),
+    }
+}
+
 fn shell_args(shell: &str) -> Vec<String> {
     if paths::basename(shell).to_lowercase() == "zsh" {
         vec!["-o".into(), "nopromptsp".into()]
@@ -422,32 +448,108 @@ impl Manager {
         }
     }
 
+    fn encoded_history_name(thread_id: &str, terminal_id: &str) -> String {
+        history_file_name(
+            format!("terminal_{}", base64url(thread_id)),
+            (terminal_id != DEFAULT_TERMINAL_ID).then(|| base64url(terminal_id)),
+        )
+    }
+
     fn history_path(&self, thread_id: &str, terminal_id: &str) -> Option<PathBuf> {
         let dir = lock(&self.logs_dir).clone()?;
-        let terminal_part = (terminal_id != DEFAULT_TERMINAL_ID).then(|| base64url(terminal_id));
-        let join = |thread: String, terminal: Option<String>| match terminal {
-            None => format!("{thread}.log"),
-            Some(t) => format!("{thread}_{t}.log"),
-        };
-        let encoded = join(format!("terminal_{}", base64url(thread_id)), terminal_part);
+        let encoded = Self::encoded_history_name(thread_id, terminal_id);
         if encoded.len() <= MAX_HISTORY_FILENAME_BYTES {
             return Some(dir.join(encoded));
         }
-        let hashed_terminal = (terminal_id != DEFAULT_TERMINAL_ID).then(|| hash_id(terminal_id));
-        Some(dir.join(join(
+        Some(dir.join(history_file_name(
             format!("terminal_sha256.{}", hash_id(thread_id)),
-            hashed_terminal,
+            (terminal_id != DEFAULT_TERMINAL_ID).then(|| hash_id(terminal_id)),
         )))
     }
 
+    /// `historyPaths`: the current name first, then the names older versions wrote.
+    fn history_paths(&self, thread_id: &str, terminal_id: &str) -> Vec<PathBuf> {
+        let Some(dir) = lock(&self.logs_dir).clone() else {
+            return Vec::new();
+        };
+        let mut paths = Vec::new();
+        let candidates = [
+            self.history_path(thread_id, terminal_id),
+            Some(dir.join(Self::encoded_history_name(thread_id, terminal_id))),
+            (terminal_id == DEFAULT_TERMINAL_ID)
+                .then(|| legacy_history_name(thread_id).map(|name| dir.join(name)))
+                .flatten(),
+        ];
+        for path in candidates.into_iter().flatten() {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        paths
+    }
+
+    /// `readHistory`: the first history found; one under an older name moves to the current
+    /// name, capped like a live history.
     fn read_history(&self, thread_id: &str, terminal_id: &str) -> String {
-        let Some(path) = self.history_path(thread_id, terminal_id) else {
+        let Some(next) = self.history_path(thread_id, terminal_id) else {
             return String::new();
         };
-        let Ok(bytes) = std::fs::read(&path) else {
-            return String::new();
+        for source in self.history_paths(thread_id, terminal_id) {
+            let Ok(bytes) = std::fs::read(&source) else {
+                continue;
+            };
+            let raw = history::read_tail(&bytes);
+            if source == next {
+                return raw;
+            }
+            let capped = History::new(&raw).value();
+            let temporary = next.with_file_name(format!(".history-{}", uuid::Uuid::new_v4()));
+            let migrated = std::fs::write(&temporary, &capped)
+                .and_then(|()| std::fs::rename(&temporary, &next));
+            if let Err(error) = migrated {
+                let _ = std::fs::remove_file(&temporary);
+                eprintln!(
+                    "terminal: failed to migrate history {}: {error}",
+                    source.display()
+                );
+            } else if let Err(error) = std::fs::remove_file(&source) {
+                eprintln!("terminal: failed to remove legacy terminal history: {error}");
+            }
+            return capped;
+        }
+        String::new()
+    }
+
+    /// `deleteHistory`: every name this terminal's history may have.
+    fn delete_history(&self, thread_id: &str, terminal_id: &str) {
+        for path in self.history_paths(thread_id, terminal_id) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// `deleteAllHistoryForThread`: every terminal's history of the thread, legacy name included.
+    fn delete_all_history_for_thread(&self, thread_id: &str) {
+        let Some(dir) = lock(&self.logs_dir).clone() else {
+            return;
         };
-        history::read_tail(&bytes)
+        let parts = [
+            format!("terminal_{}", base64url(thread_id)),
+            format!("terminal_sha256.{}", hash_id(thread_id)),
+        ];
+        let legacy = legacy_history_name(thread_id);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let matches = legacy.as_deref() == Some(name.as_str())
+                || parts.iter().any(|part| {
+                    name == format!("{part}.log") || name.starts_with(&format!("{part}_"))
+                });
+            if matches {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 
     fn schedule_persist(self: &Arc<Self>, session: &Arc<Session>) {
@@ -1199,11 +1301,16 @@ impl Manager {
             };
             let _ = session.events.send(event);
             let _ = self.metadata.send(json!({"type": "remove", "threadId": session.thread_id, "terminalId": session.terminal_id}));
-            if delete_history
-                && let Some(path) = self.history_path(&session.thread_id, &session.terminal_id)
-            {
+            if delete_history && input["terminalId"].is_string() {
                 let _file = lock(&session.file);
-                let _ = std::fs::remove_file(path);
+                self.delete_history(&session.thread_id, &session.terminal_id);
+            }
+        }
+        if delete_history {
+            match input["terminalId"].as_str() {
+                // A closed or never-opened terminal's saved history goes too.
+                Some(terminal_id) => self.delete_history(&thread_id, terminal_id),
+                None => self.delete_all_history_for_thread(&thread_id),
             }
         }
     }
@@ -1266,6 +1373,13 @@ fn signal_number(status: &portable_pty::ExitStatus) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_history_names_follow_t3() {
+        assert_eq!(legacy_safe_thread_id("thread:1/é😀"), "thread_1____");
+        assert_eq!(legacy_history_name("abc-1"), Some("abc-1.log".to_owned()));
+        assert_eq!(legacy_history_name("Terminal_x"), None);
+    }
 
     #[test]
     fn labels_like_ts() {

@@ -342,7 +342,7 @@ pub fn decide_switch_dispatch(
             prepared.clone(),
         )));
     }
-    let mut run_events = start.events(false);
+    let mut run_events = start.events(None);
     if let Some((prepared, _, _)) = &handoff {
         run_events[0].payload["contextHandoffId"] = prepared["id"].clone();
     }

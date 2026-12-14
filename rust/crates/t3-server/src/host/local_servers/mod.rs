@@ -5,9 +5,8 @@ mod parse;
 mod scanner;
 
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::SharedState;
 use crate::auth::Session;
@@ -119,70 +118,15 @@ fn subscribe(state: &SharedState, configured_urls: Vec<String>) -> Reply {
     Reply::Feed(rx)
 }
 
-/// `BackgroundPolicy.shouldRunOpportunisticWork`: a foreground client lease that is not paused
-/// for low power. This server has no host power monitor, so the host is never constrained.
+/// `BackgroundPolicy.shouldRunOpportunisticWork`.
 fn should_run_opportunistic_work(state: &SharedState) -> bool {
-    let now = Instant::now();
-    let leases: Vec<Value> = {
-        let leases = state.host.activity.lock().expect("activity");
-        leases
-            .values()
-            .filter(|(expires, _)| *expires > now)
-            .map(|(_, lease)| lease.clone())
-            .collect()
-    };
-    let flag = |lease: &Value, key: &str| lease.get(key).and_then(Value::as_bool) == Some(true);
-    let foreground: Vec<&Value> = leases
-        .iter()
-        .filter(|lease| {
-            flag(lease, "visible") && (flag(lease, "focused") || flag(lease, "recentlyInteracted"))
-        })
-        .collect();
-    if foreground.is_empty() {
-        return false;
-    }
-    let low_power =
-        |lease: &&Value| lease.get("lowPowerMode").and_then(Value::as_str) == Some("true");
-    if !foreground.iter().any(low_power) {
-        return true;
-    }
-    let pause_when_client_low_power = pause_when_client_low_power(&state.host.settings.get());
-    foreground
-        .iter()
-        .any(|lease| !(pause_when_client_low_power && low_power(lease)))
-}
-
-/// `resolveServerBackgroundActivitySettings(...).pauseWhenClientLowPower`.
-fn pause_when_client_low_power(settings: &Map<String, Value>) -> bool {
-    let preset = |profile: &str| profile != "performance";
-    let activity = settings.get("backgroundActivity");
-    let field = |key: &str| activity.and_then(|a| a.get(key));
-    let profile = field("profile")
-        .and_then(Value::as_str)
-        .unwrap_or("balanced");
-    let base = field("baseProfile").and_then(Value::as_str);
-    let overrides = field("overrides").and_then(Value::as_object);
-    if profile == "custom" {
-        return overrides
-            .and_then(|o| o.get("pauseWhenClientLowPower"))
-            .and_then(Value::as_bool)
-            .unwrap_or_else(|| preset(base.unwrap_or("balanced")));
-    }
-    let is_default = profile == "balanced" && base.is_none() && overrides.is_none_or(Map::is_empty);
-    let legacy = settings
-        .get("backgroundActivityProfile")
-        .and_then(Value::as_str)
-        .unwrap_or("balanced");
-    if is_default {
-        preset(legacy)
-    } else {
-        preset(profile)
-    }
+    crate::host::background::get().should_run_opportunistic_work(&state.host.settings.get())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Map;
 
     #[test]
     fn decodes_configured_urls_with_schema_messages() {
@@ -224,6 +168,9 @@ mod tests {
     #[test]
     fn resolves_client_low_power_pause_from_profiles() {
         let settings = |value: Value| value.as_object().cloned().unwrap();
+        let pause_when_client_low_power = |settings: &Map<String, Value>| {
+            crate::host::settings_patch::background_lease_policy(settings).1
+        };
         assert!(pause_when_client_low_power(&Map::new()));
         assert!(!pause_when_client_low_power(&settings(json!({
             "backgroundActivity": {"profile": "performance", "overrides": {}}
