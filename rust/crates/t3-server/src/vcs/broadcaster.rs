@@ -760,13 +760,41 @@ impl Broadcaster {
         {
             return;
         }
+        // Reftable repos keep a static HEAD placeholder and replace tables.list (and commondir's
+        // in worktrees).
+        let reftable = crate::workspace::paths::join(&[&directory, "reftable"]);
+        if std::path::Path::new(&reftable).is_dir() {
+            let _ = watcher.watch(
+                std::path::Path::new(&reftable),
+                notify::RecursiveMode::NonRecursive,
+            );
+            let common =
+                std::fs::read_to_string(crate::workspace::paths::join(&[&directory, "commondir"]))
+                    .ok()
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty())
+                    .map(|value| {
+                        crate::workspace::paths::resolve(&[&directory, &value, "reftable"])
+                    });
+            if let Some(common) = common.filter(|c| *c != reftable)
+                && std::path::Path::new(&common).is_dir()
+            {
+                let _ = watcher.watch(
+                    std::path::Path::new(&common),
+                    notify::RecursiveMode::NonRecursive,
+                );
+            }
+        }
         while let Some(event) = rx.recv().await {
             let relevant = event.paths.iter().any(|p| {
                 let name = p
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                name == "HEAD" || name == "index" || (name == "HEAD.lock" && event.kind.is_remove())
+                name == "HEAD"
+                    || name == "index"
+                    || (name == "HEAD.lock" && event.kind.is_remove())
+                    || (name == "tables.list" && !event.kind.is_remove())
             });
             if !relevant {
                 continue;
