@@ -63,6 +63,9 @@ pub struct Run<'a> {
     /// With a truncation marker: stop reading and end the process once stdout hits the cap,
     /// reporting exit 0 (`stopAtOutputLimit`).
     pub stop_at_limit: bool,
+    /// Receives each stdout and stderr line (`\r\n`, `\r` or `\n` ended) as it arrives, even
+    /// past the output cap (`progress` with `keepLineCallbacksAfterTruncation`).
+    pub lines: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 }
 
 impl<'a> Run<'a> {
@@ -253,21 +256,66 @@ fn trim_partial_utf8(bytes: &mut Vec<u8>) {
     }
 }
 
+/// Splits output into lines for a line callback, keeping an unfinished line for the next chunk.
+fn send_lines(
+    lines: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+    pending: &mut Vec<u8>,
+    chunk: &[u8],
+    end: bool,
+) {
+    let Some(lines) = lines else {
+        return;
+    };
+    pending.extend_from_slice(chunk);
+    let mut start = 0;
+    let mut index = 0;
+    while index < pending.len() {
+        match pending[index] {
+            b'\n' => {
+                let _ = lines.send(String::from_utf8_lossy(&pending[start..index]).into_owned());
+                start = index + 1;
+            }
+            b'\r' => {
+                // A `\r` closing the chunk may be half of a `\r\n`.
+                if index + 1 == pending.len() && !end {
+                    break;
+                }
+                let _ = lines.send(String::from_utf8_lossy(&pending[start..index]).into_owned());
+                if pending.get(index + 1) == Some(&b'\n') {
+                    index += 1;
+                }
+                start = index + 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    pending.drain(..start);
+    if end && !pending.is_empty() {
+        let _ = lines.send(String::from_utf8_lossy(pending).into_owned());
+        pending.clear();
+    }
+}
+
 async fn collect(
     mut reader: impl tokio::io::AsyncRead + Unpin,
     max: usize,
     marker: &str,
     stop_at_limit: bool,
+    lines: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> std::io::Result<Collected> {
     let mut kept = Vec::new();
     let mut truncated = false;
     let mut overflow_length = None;
     let mut buffer = vec![0u8; 64 * 1024];
+    let mut pending = Vec::new();
     loop {
         let read = reader.read(&mut buffer).await?;
         if read == 0 {
+            send_lines(lines, &mut pending, &[], true);
             break;
         }
+        send_lines(lines, &mut pending, &buffer[..read], false);
         if truncated {
             continue;
         }
@@ -371,7 +419,7 @@ async fn run_unbounded(input: &Run<'_>) -> Result<Output, VcsError> {
             }
         };
         let read_stdout = async {
-            let out = collect(stdout, max, marker, stop_at_limit).await;
+            let out = collect(stdout, max, marker, stop_at_limit, input.lines.as_ref()).await;
             // SIGTERM lets git remove its lock files; it reads no further than the cap.
             if out.as_ref().is_ok_and(|o| o.truncated && stop_at_limit)
                 && let Some(pid) = pid.and_then(|p| rustix::process::Pid::from_raw(p as i32))
@@ -380,7 +428,8 @@ async fn run_unbounded(input: &Run<'_>) -> Result<Output, VcsError> {
             }
             out
         };
-        let (out, err, ()) = tokio::join!(read_stdout, collect(stderr, max, marker, false), write);
+        let read_stderr = collect(stderr, max, marker, false, input.lines.as_ref());
+        let (out, err, ()) = tokio::join!(read_stdout, read_stderr, write);
         let stopped = out.as_ref().is_ok_and(|o| o.truncated && stop_at_limit);
         let status = child.wait().await;
         (out, err, status, stopped)

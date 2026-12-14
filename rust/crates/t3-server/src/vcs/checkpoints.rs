@@ -197,6 +197,7 @@ impl Git {
                 // `gitCommand` goes through `VcsProcess`, which asks Git for English.
                 host_language: false,
                 stop_at_limit: false,
+                lines: None,
             };
             match process::run(input).await {
                 Ok(output) => {

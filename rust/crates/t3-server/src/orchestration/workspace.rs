@@ -215,6 +215,80 @@ fn project_text(
         .unwrap_or_else(|| default.to_owned())
 }
 
+/// The launch's worktree setup stages, fed by the worktree's creation (`CreateWorktreeProgress`).
+struct SetupProgress {
+    setup: Setup,
+    reported_at: Mutex<Option<std::time::Instant>>,
+}
+
+/// `parseGitCloneProgressLine` recognizing a line, which is all the submodule stage needs.
+fn is_clone_progress_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    [
+        "remote: Enumerating objects",
+        "remote: Counting objects",
+        "remote: Compressing objects",
+        "Receiving objects",
+        "Resolving deltas",
+        "Updating files",
+        "Checking out files",
+        "Filtering content",
+    ]
+    .iter()
+    .any(|prefix| trimmed.starts_with(prefix))
+}
+
+impl crate::vcs::worktree_create::Progress for SetupProgress {
+    fn checkout(&self, percent: i64) {
+        self.setup.stage("checkout", Some(percent), None);
+    }
+
+    fn submodules_started(&self) {
+        self.setup.stage_status("checkout", "done", None);
+        self.setup.stage_status("submodules", "running", None);
+    }
+
+    fn submodules_disabled(&self, source: &str) {
+        let detail = format!("disabled in {source}");
+        self.setup
+            .stage_status("submodules", "skipped", Some(Some(&detail)));
+    }
+
+    fn submodule_line(&self, line: &str) {
+        // Paths may contain quotes; git closes the path with "': ".
+        static PATH: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"^\s*Submodule path '(.+)': ").expect("valid"));
+        if let Some(found) = PATH.captures(line) {
+            self.setup.stage("submodules", None, Some(&found[1]));
+            return;
+        }
+        if !is_clone_progress_line(line) {
+            return;
+        }
+        // Git redraws on every percent; hold the websocket to one update a second.
+        let mut reported = self
+            .reported_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if reported.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        *reported = Some(std::time::Instant::now());
+        let detail = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.setup.stage("submodules", None, Some(&detail));
+    }
+
+    fn submodules_finished(&self, ok: bool, detail: Option<&str>) {
+        if ok {
+            self.setup.stage_status("submodules", "done", None);
+        } else {
+            let detail = detail.unwrap_or("submodule checkout failed");
+            self.setup
+                .stage_status("submodules", "warning", Some(Some(detail)));
+        }
+    }
+}
+
 /// What a failed or cancelled preparation must undo.
 #[derive(Default)]
 struct Created {
@@ -574,7 +648,22 @@ impl Orchestrator {
                 "path": null,
             });
             let directory = self.worktrees_directory(&settings);
-            let made = refs::create_worktree(&request, &directory).await.map_err(|error| {
+            let progress = setup.as_ref().map(|setup| {
+                Arc::new(SetupProgress {
+                    setup: setup.clone(),
+                    reported_at: Mutex::new(None),
+                }) as Arc<dyn crate::vcs::worktree_create::Progress>
+            });
+            let submodules = project_setting(&settings, &inputs.project_id, "worktreeSubmodules")
+                .and_then(|value| value.as_str().map(str::to_owned));
+            let made = refs::create_worktree_with(
+                &request,
+                &directory,
+                progress,
+                submodules.as_deref(),
+            )
+            .await
+            .map_err(|error| {
                 if error.reason == Some("ref_not_found") {
                     Failure::Step(
                         "provision-worktree",
@@ -600,7 +689,6 @@ impl Orchestrator {
             worktree_path = Some(path.clone());
             branch = Some(ref_name.clone());
             if let Some(setup) = setup.as_ref() {
-                setup.stage("checkout", Some(100), None);
                 setup.update(|snapshot| {
                     snapshot["worktreePath"] = json!(path);
                     snapshot["branch"] = json!(ref_name);
