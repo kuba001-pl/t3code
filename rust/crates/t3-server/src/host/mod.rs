@@ -48,6 +48,8 @@ pub struct HostState {
     next_theme: std::sync::atomic::AtomicU64,
     /// The latest storage cleanup report (`StorageCleanup.reports`).
     pub cleanup_reports: tokio::sync::watch::Sender<Value>,
+    /// One storage sweep at a time (`makeDrainableWorker`).
+    pub cleanup_sweep: tokio::sync::Mutex<()>,
     /// `{keybindings, issues}` after each keybindings write (`Keybindings.streamChanges`).
     keybinding_changes: tokio::sync::broadcast::Sender<Value>,
 }
@@ -65,6 +67,7 @@ impl HostState {
                 "automatic",
                 &crate::time::now_iso(),
             )),
+            cleanup_sweep: tokio::sync::Mutex::new(()),
             keybinding_changes: tokio::sync::broadcast::channel(8).0,
         }
     }
@@ -364,7 +367,7 @@ async fn handle(
         "server.getDatabaseStorage" => storage::subscribe_database_storage(state),
         "server.reclaimDatabaseSpace" => fail(storage::reclaim_error(&state.config)),
         "server.getStorageCleanupReport" => storage::subscribe_cleanup_reports(state),
-        "server.runStorageCleanup" => success(storage::run_cleanup(state)),
+        "server.runStorageCleanup" => success(storage::run_cleanup(state).await),
         "server.upsertKeybinding" | "server.removeKeybinding" => {
             let path = state.config.keybindings_path();
             let result = if tag == "server.upsertKeybinding" {

@@ -7,7 +7,7 @@
 mod commits;
 mod contents;
 mod index;
-mod numstat;
+pub(crate) mod numstat;
 mod preview;
 
 use serde_json::{Value, json};
