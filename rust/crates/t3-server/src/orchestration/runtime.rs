@@ -63,6 +63,15 @@ impl Orchestrator {
 
     pub async fn shutdown(&self) {
         self.providers.shutdown().await;
+        match self.engine.read(worker::shutdown_session_events).await {
+            Ok(events) if !events.is_empty() => {
+                if let Err(error) = self.engine.write(events, Vec::new()).await {
+                    eprintln!("shutdown: failed to record stopped provider sessions: {error}");
+                }
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("shutdown: failed to read provider sessions: {error}"),
+        }
     }
 
     fn settings(&self) -> Map<String, Value> {
