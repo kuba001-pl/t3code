@@ -359,6 +359,43 @@ pub async fn resolve_for_checkout(cwd: &str, host_hint: Option<&str>) -> Result<
     })
 }
 
+/// `GitHubSourceControlProvider.createsChangeRequestsIn`: whether change requests opened here go
+/// to `repository`. A GH_REPO naming another spelling of a renamed repository is not looked up.
+pub async fn creates_change_requests_in(
+    cwd: &str,
+    host: Option<&str>,
+    repository: Option<&str>,
+) -> bool {
+    let target = repository.map(str::to_lowercase);
+    if let Ok(selector) = std::env::var("GH_REPO")
+        && let Some(selected) = parse_repository_selector(&selector, host.unwrap_or_default())
+    {
+        let (Some(host), Some(target)) = (host, target) else {
+            return false;
+        };
+        let same_host = url::Url::parse(&format!("https://{}", selected.host))
+            .ok()
+            .and_then(|url| {
+                url.host_str()
+                    .map(|h| url.port().map_or(h.to_owned(), |p| format!("{h}:{p}")))
+            })
+            .is_some_and(|selected_host| selected_host == host);
+        return same_host && selected.repository().to_lowercase() == target;
+    }
+    let (remotes, resolved) = tokio::join!(
+        git_read(cwd, &["remote", "-v"]),
+        git_read(
+            cwd,
+            &["config", "--get-regexp", "^remote\\..*\\.gh-resolved$"]
+        )
+    );
+    let (_, locator) = resolve_repository(&remotes, &resolved, host, host.unwrap_or("github.com"));
+    match locator {
+        None => true,
+        Some(locator) => Some(locator.repository().to_lowercase()) == target,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

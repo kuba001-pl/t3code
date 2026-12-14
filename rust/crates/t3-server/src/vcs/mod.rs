@@ -7,13 +7,17 @@
 
 pub mod binary_format;
 pub mod broadcaster;
+pub mod commit;
 pub mod driver;
 pub mod git;
+pub mod pr_step;
 pub mod process;
+pub mod push;
 pub mod refs;
 pub mod stacked;
 pub mod status;
 pub mod worktree;
+pub mod writer;
 
 use serde_json::{Value, json};
 
@@ -112,7 +116,7 @@ async fn handle(state: &SharedState, tag: &str, payload: &Value) -> Result<Reply
             }
         }
         "git.runStackedAction" => {
-            let (rx, exit) = stacked::start(payload.clone());
+            let (rx, exit) = stacked::start(state.clone(), payload.clone());
             Reply::FeedThenExit(rx, exit)
         }
         "vcs.listRefs" => match refs::list_refs(payload).await {

@@ -825,24 +825,26 @@ impl Orchestrator {
             "sourceControlWriterModelSelection",
         )
         .unwrap_or_else(|| super::titles::title_settings(settings, &inputs.project_id).0);
-        let request = crate::provider::text_generation::TitleRequest {
+        let request = crate::provider::text_generation::TextRequest {
+            operation: "generateBranchName",
             cwd: cwd.to_owned(),
             prompt: branch_name::prompt(text, attachments, &mode, &instructions),
+            schema: crate::provider::text_generation::BRANCH_SCHEMA.to_owned(),
+            accepts: |reply| reply.get("branch").is_some_and(Value::is_string),
             selection,
             project_id: inputs.project_id.clone(),
-            schema: crate::provider::text_generation::BRANCH_SCHEMA,
-            decode: crate::provider::text_generation::decode_branch,
         };
         let orchestrator = self.clone();
         tokio::spawn(async move {
             let generated = tokio::time::timeout(
                 BRANCH_NAME_TIMEOUT,
-                orchestrator.providers.generate_thread_title(request),
+                orchestrator.providers.generate(request),
             )
             .await
             .map_err(|_| "Text generation timed out.".to_owned())??;
+            let branch = generated["branch"].as_str().unwrap_or_default();
             Ok((
-                branch_name::format_generated(&generated.0, &mode, &prefix),
+                branch_name::format_generated(branch, &mode, &prefix),
                 mode == "custom",
             ))
         })

@@ -336,6 +336,48 @@ pub(super) fn refused_reviewers() -> &'static Mutex<HashMap<String, i64>> {
     CACHE.get_or_init(Default::default)
 }
 
+const REFUSED_REVIEWERS_CAPACITY: usize = 512;
+const REFUSED_REVIEWERS_TTL_MS: i64 = 10 * 60_000;
+
+/// `readRequestedReviewers`' key: a refusal is the credential's, since another account may see
+/// the team.
+pub(super) async fn refusal_key(
+    settings: &Value,
+    host: &str,
+    repository: &str,
+    number: u64,
+) -> Result<String, GitHubError> {
+    let host = github::normalize_host(host);
+    let held = github::credential(settings, &host).await?;
+    Ok(format!(
+        "{}\0{host}\0{}\0{number}",
+        held.fingerprint,
+        repository.to_lowercase()
+    ))
+}
+
+pub(super) fn refused_recently(key: &str, now: i64) -> bool {
+    refused_reviewers()
+        .lock()
+        .expect("refused reviewers")
+        .get(key)
+        .is_some_and(|at| now - at < REFUSED_REVIEWERS_TTL_MS)
+}
+
+pub(super) fn remember_refusal(key: String, now: i64) {
+    let mut held = refused_reviewers().lock().expect("refused reviewers");
+    held.retain(|_, at| now - *at < REFUSED_REVIEWERS_TTL_MS);
+    if held.len() >= REFUSED_REVIEWERS_CAPACITY
+        && let Some(oldest) = held
+            .iter()
+            .min_by_key(|(_, at)| **at)
+            .map(|(k, _)| k.clone())
+    {
+        held.remove(&oldest);
+    }
+    held.insert(key, now);
+}
+
 async fn core_read(
     settings: &Value,
     host: &str,
@@ -398,13 +440,9 @@ async fn read_core(
 ) -> Result<Core, GitHubError> {
     let (owner, name) = owner_name(&project.repository);
     let host = project.host.as_str();
-    let refusal_key = format!("{host}\0{}\0{number}", project.repository.to_lowercase());
+    let refusal_key = refusal_key(settings, host, &project.repository, number).await?;
     let now = crate::time::now_ms();
-    let refused = refused_reviewers()
-        .lock()
-        .expect("refused reviewers")
-        .get(&refusal_key)
-        .is_some_and(|at| now - at < 10 * 60_000);
+    let refused = refused_recently(&refusal_key, now);
     let data = if refused {
         core_read(settings, host, &owner, &name, number, 0)
             .await
@@ -412,10 +450,7 @@ async fn read_core(
     } else {
         match core_read(settings, host, &owner, &name, number, 100).await {
             (Ok(_), true) => {
-                refused_reviewers()
-                    .lock()
-                    .expect("refused reviewers")
-                    .insert(refusal_key, now);
+                remember_refusal(refusal_key, now);
                 core_read(settings, host, &owner, &name, number, 0)
                     .await
                     .0?
@@ -878,6 +913,7 @@ pub async fn detail(state: &SharedState, reference: &Ref) -> Result<Value, Value
         .expect("checks")
         .entry(key.clone())
         .or_insert((observed_at, checks));
+    super::pr_reads::note_state(&key, &value["state"]);
     details()
         .lock()
         .expect("details")

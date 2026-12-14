@@ -207,7 +207,7 @@ pub fn classify_git_failure(stderr: &str) -> Option<&'static str> {
     None
 }
 
-fn failure_detail(reason: Option<&str>) -> &'static str {
+pub fn failure_detail(reason: Option<&str>) -> &'static str {
     match reason {
         Some("push_rejected_by_remote") => {
             "The remote rejected the push. Push this branch from a terminal to see the server's message."

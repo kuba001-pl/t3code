@@ -295,6 +295,25 @@ async fn collect(
     })
 }
 
+/// The environment every git process gets: inherited repository selectors unset, optional
+/// locks off (or English diagnostics), `env`, then the server's own config entries.
+pub fn apply_git_env(command: &mut Command, env: &[(String, String)], host_language: bool) {
+    for selector in REPOSITORY_SELECTORS {
+        command.env_remove(selector);
+    }
+    if host_language {
+        command.env("GIT_OPTIONAL_LOCKS", "0");
+    } else {
+        command.env("LANGUAGE", "C");
+    }
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    for (key, value) in server_git_config_env(env) {
+        command.env(key, value);
+    }
+}
+
 /// Runs one process with `VcsProcess` semantics.
 pub async fn run(input: Run<'_>) -> Result<Output, VcsError> {
     let permits = if input.command == "git" {
@@ -327,20 +346,14 @@ async fn run_unbounded(input: &Run<'_>) -> Result<Output, VcsError> {
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     if input.command == "git" {
-        for selector in REPOSITORY_SELECTORS {
-            command.env_remove(selector);
+        apply_git_env(&mut command, &input.env, input.host_language);
+    } else {
+        for (key, value) in &input.env {
+            command.env(key, value);
         }
-        if input.host_language {
-            command.env("GIT_OPTIONAL_LOCKS", "0");
-        } else {
-            command.env("LANGUAGE", "C");
+        for (key, value) in server_git_config_env(&input.env) {
+            command.env(key, value);
         }
-    }
-    for (key, value) in &input.env {
-        command.env(key, value);
-    }
-    for (key, value) in server_git_config_env(&input.env) {
-        command.env(key, value);
     }
     let mut child = command.spawn().map_err(|error| {
         let mut fields = base(input);

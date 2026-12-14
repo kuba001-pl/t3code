@@ -1,22 +1,34 @@
-//! `git.runStackedAction` (`GitManager.runStackedAction`): commit, push, or both, reported as
-//! progress events. Writing a commit message or branch name needs a text-generation provider and
-//! opening a pull request needs the source control provider; those steps fail with a
-//! `GitManagerError` that says so.
+//! `git.runStackedAction` (`GitManager.runStackedAction`): an optional feature branch, a commit,
+//! a push and a pull request, reported as progress events. Commit messages, branch names and
+//! pull request content come from the source control writer model when none is given.
 
 use serde_json::{Value, json};
 use t3_protocol::rpc::{CauseReason, Exit};
 use tokio::sync::{mpsc, oneshot};
 
-use super::driver::{self, GitCommandError, Opts, js_len, trim_ascii};
+use super::commit::{self, CommitEvent, CommitOptions, CommitOutcome, Stage};
+use super::driver::{self, GitCommandError, Opts, trim_ascii};
 use super::status;
+use super::writer::{self, Suggestion, WriterSettings};
+use crate::SharedState;
 
 /// `COMMIT_TIMEOUT_MS`: a hung commit hook fails the step instead of holding it forever.
 const COMMIT_TIMEOUT_MS: u64 = 10 * 60_000;
+/// `TOAST_DESCRIPTION_MAX`.
+const TOAST_DESCRIPTION_MAX: usize = 72;
+/// `MAX_PROGRESS_TEXT_LENGTH`.
+const MAX_PROGRESS_TEXT_LENGTH: usize = 500;
+const COMMIT_INDEX_SYNC_FAILED_DESCRIPTION: &str =
+    "Git could not update its index after the commit. Check git status before your next commit.";
+
+/// JavaScript `\s`.
+pub fn js_space(c: char) -> bool {
+    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
+}
 
 /// `parseCustomCommitMessage`: drops blank lines around the body but keeps its first line's
 /// indentation (indented code).
 fn parse_custom_commit_message(raw: &str) -> Option<(String, String)> {
-    let js_space = |c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}';
     let normalized = raw.replace("\r\n", "\n");
     let normalized = normalized.trim_matches(js_space);
     let (first, mut body) = normalized.split_once('\n').unwrap_or((normalized, ""));
@@ -33,37 +45,52 @@ fn parse_custom_commit_message(raw: &str) -> Option<(String, String)> {
     ))
 }
 
-enum StepError {
-    Git(Box<GitCommandError>),
-    Manager(String),
+/// A failed step: the error on the wire and its `message`.
+pub struct Failure {
+    pub wire: Value,
+    pub message: String,
 }
 
-impl StepError {
-    fn message(&self) -> String {
-        match self {
-            Self::Git(error) => error.message(),
-            Self::Manager(detail) => format!("Git manager failed in runStackedAction: {detail}"),
-        }
-    }
-
-    fn to_wire(&self, cwd: &str) -> Value {
-        match self {
-            Self::Git(error) => error.to_wire(),
-            Self::Manager(detail) => {
-                json!({"_tag": "GitManagerError", "operation": "runStackedAction", "cwd": cwd, "detail": detail})
-            }
+impl From<GitCommandError> for Failure {
+    fn from(error: GitCommandError) -> Self {
+        Self {
+            message: error.message(),
+            wire: error.to_wire(),
         }
     }
 }
 
-struct Progress<'a> {
-    tx: &'a mpsc::Sender<Vec<Value>>,
+impl From<Box<GitCommandError>> for Failure {
+    fn from(error: Box<GitCommandError>) -> Self {
+        (*error).into()
+    }
+}
+
+/// `GitManagerError`.
+pub fn manager(operation: &str, cwd: &str, reason: Option<&str>, detail: &str) -> Failure {
+    let mut wire = json!({"_tag": "GitManagerError", "operation": operation, "cwd": cwd});
+    if let Some(reason) = reason {
+        wire["reason"] = json!(reason);
+    }
+    wire["detail"] = json!(detail);
+    Failure {
+        wire,
+        message: format!("Git manager failed in {operation}: {detail}"),
+    }
+}
+
+fn text_failure((wire, message): (Value, String)) -> Failure {
+    Failure { wire, message }
+}
+
+/// Progress events, each sent as it happens.
+pub struct Progress {
+    tx: mpsc::Sender<Vec<Value>>,
     base: Value,
-    pending: Vec<Value>,
 }
 
-impl Progress<'_> {
-    fn event(&self, kind: &str, extra: Value) -> Value {
+impl Progress {
+    pub async fn emit(&self, kind: &str, extra: Value) {
         let mut event = self.base.clone();
         event["kind"] = json!(kind);
         if let (Some(target), Some(source)) = (event.as_object_mut(), extra.as_object()) {
@@ -71,18 +98,7 @@ impl Progress<'_> {
                 target.insert(k.clone(), v.clone());
             }
         }
-        event
-    }
-
-    fn queue(&mut self, kind: &str, extra: Value) {
-        let event = self.event(kind, extra);
-        self.pending.push(event);
-    }
-
-    async fn flush(&mut self) {
-        if !self.pending.is_empty() {
-            let _ = self.tx.send(std::mem::take(&mut self.pending)).await;
-        }
+        let _ = self.tx.send(vec![event]).await;
     }
 }
 
@@ -90,140 +106,468 @@ fn short_sha(sha: &str) -> String {
     sha.chars().take(7).collect()
 }
 
+/// `truncateText`: at most 72 UTF-16 units, cut at a grapheme boundary.
+fn truncate_text(value: &str) -> String {
+    if value.encode_utf16().count() <= TOAST_DESCRIPTION_MAX {
+        return value.to_owned();
+    }
+    format!(
+        "{}...",
+        writer::slice_whole_graphemes(value, TOAST_DESCRIPTION_MAX - 3).trim_end_matches(js_space)
+    )
+}
+
 fn with_description(title: String, description: Option<&str>) -> Value {
     match description.filter(|d| !d.is_empty()) {
-        Some(description) => {
-            let units: Vec<u16> = description.encode_utf16().collect();
-            let text = if units.len() <= 160 {
-                description.to_owned()
-            } else {
-                format!("{}...", String::from_utf16_lossy(&units[..157]).trim_end())
-            };
-            json!({"title": title, "description": text})
-        }
+        Some(description) => json!({"title": title, "description": truncate_text(description)}),
         None => json!({"title": title}),
     }
 }
 
-fn strip_vt(text: &str) -> String {
-    let re =
-        regex::Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(\x07|\x1b\\)").expect("valid");
-    re.replace_all(text, "").into_owned()
+/// `sanitizeProgressText`: hook output without colours, trimmed, at most 500 units.
+fn sanitize_progress_text(text: &str) -> Option<String> {
+    let re = regex::Regex::new(
+        r"[\x1b\x{9b}][\[\]()#;?]*(?:(?:(?:(?:;[-a-zA-Z\d/#&.:=?%@~_]+)*|[a-zA-Z\d]+(?:;[-a-zA-Z\d/#&.:=?%@~_]*)*)?\x07)|(?:(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-ntqry=><~]))",
+    )
+    .expect("valid");
+    let stripped = re.replace_all(text, "");
+    let trimmed = stripped.trim_matches(js_space);
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.encode_utf16().count() <= MAX_PROGRESS_TEXT_LENGTH {
+        return Some(trimmed.to_owned());
+    }
+    Some(
+        writer::slice_whole_graphemes(trimmed, MAX_PROGRESS_TEXT_LENGTH)
+            .trim_end_matches(js_space)
+            .to_owned(),
+    )
 }
 
-/// `pushCurrentBranch` for the common cases: up to date, first push (sets the upstream), push.
-async fn push(cwd: &str, expected: Option<&str>) -> Result<Value, StepError> {
-    let _ = status::refresh_upstream_if_stale(cwd, None).await;
-    let branch = driver::current_branch(cwd)
-        .await
-        .map_err(|e| StepError::Git(Box::new(e)))?;
-    let base = |detail: &str| GitCommandError {
-        argument_count: Some(1),
-        ..GitCommandError::new("GitVcsDriver.pushCurrentBranch", "git", cwd, detail)
-    };
-    if let Some(expected) = expected
-        && branch.as_deref() != Some(expected)
-    {
-        return Err(StepError::Git(Box::new(base(&format!(
-            "{expected} is no longer checked out at {cwd}. Nothing was pushed."
-        )))));
+/// `statusDetails`: the checkout's branch and its upstream, after a stale upstream is fetched.
+pub struct Details {
+    pub branch: Option<String>,
+    pub upstream_ref: Option<String>,
+    pub has_upstream: bool,
+    pub ahead: u64,
+    pub behind: u64,
+    pub is_default: bool,
+}
+
+pub async fn status_details(cwd: &str, refresh: bool) -> Result<Details, GitCommandError> {
+    if refresh {
+        let _ = status::refresh_upstream_if_stale(cwd, None).await;
     }
-    let Some(branch) = branch else {
-        return Err(StepError::Git(Box::new(base(
-            "Cannot push from detached HEAD.",
-        ))));
-    };
+    let local = status::local_status(cwd, false).await?;
     let remote = status::remote_status(cwd, false)
-        .await
-        .map_err(|e| StepError::Git(Box::new(e)))?
+        .await?
         .unwrap_or(Value::Null);
-    let has_upstream = remote["hasUpstream"].as_bool() == Some(true);
-    let upstream = driver::exec(
-        "GitVcsDriver.readCurrentUpstreamRef",
+    let branch = local["refName"].as_str().map(str::to_owned);
+    let upstream_ref = match &branch {
+        Some(name) => super::push::read_current_upstream_ref(cwd, Some(name)).await,
+        None => None,
+    };
+    Ok(Details {
+        has_upstream: upstream_ref.is_some(),
+        upstream_ref,
+        ahead: remote["aheadCount"].as_u64().unwrap_or(0),
+        behind: remote["behindCount"].as_u64().unwrap_or(0),
+        is_default: local["isDefaultRef"] == true,
+        branch,
+    })
+}
+
+/// `resolveCommitAndBranchSuggestion`: the user's message, else one generated from the staged
+/// changes. `None` when nothing would be committed.
+async fn suggestion(
+    state: &SharedState,
+    settings: &WriterSettings,
+    cwd: &str,
+    branch: Option<&str>,
+    commit_message: Option<&str>,
+    include_branch: bool,
+    file_paths: Option<&[String]>,
+) -> Result<Option<Suggestion>, Failure> {
+    let custom = parse_custom_commit_message(commit_message.unwrap_or_default());
+    let Some((summary, patch)) =
+        commit::prepare_commit_context(cwd, file_paths, custom.is_none()).await?
+    else {
+        return Ok(None);
+    };
+    if let Some((subject, body)) = custom {
+        let branch = include_branch.then(|| writer::sanitize_feature_branch_name(&subject));
+        return Ok(Some(Suggestion {
+            subject,
+            body,
+            branch,
+        }));
+    }
+    writer::generate_commit_message(
+        state,
+        settings,
         cwd,
-        &[
-            "rev-parse",
-            "--abbrev-ref",
-            "--symbolic-full-name",
-            "@{upstream}",
-        ],
-        Opts::lenient(),
+        branch,
+        &summary,
+        &patch,
+        include_branch,
     )
     .await
-    .ok()
-    .filter(|r| r.exit_code == 0)
-    .map(|r| trim_ascii(&r.stdout).to_owned());
-    if has_upstream && remote["aheadCount"] == 0 && remote["behindCount"] == 0 {
-        let mut result = json!({"status": "skipped_up_to_date", "branch": branch});
-        if let Some(upstream) = upstream {
-            result["upstreamBranch"] = json!(upstream);
+    .map(Some)
+    .map_err(text_failure)
+}
+
+/// What the action knows while it runs, for `action_failed`.
+#[derive(Default)]
+struct Run {
+    phase: Option<&'static str>,
+    created_branch: Option<String>,
+}
+
+/// `runFeatureBranchStep`: a new branch named for the change, checked out before the commit.
+async fn feature_branch_step(
+    state: &SharedState,
+    settings: &WriterSettings,
+    cwd: &str,
+    branch: Option<&str>,
+    commit_message: Option<&str>,
+    file_paths: Option<&[String]>,
+    run: &mut Run,
+) -> Result<(String, Suggestion), Failure> {
+    let start_point = |checked_out: Option<String>| async move {
+        match checked_out {
+            Some(branch) => Some(format!("refs/heads/{branch}")),
+            None => driver::exec(
+                "GitVcsDriver.resolveCommit",
+                cwd,
+                &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+                Opts::lenient(),
+            )
+            .await
+            .ok()
+            .filter(|r| r.exit_code == 0)
+            .map(|r| trim_ascii(&r.stdout).to_owned()),
         }
-        return Ok(result);
-    }
-    let source = format!("refs/heads/{branch}");
-    if has_upstream {
-        driver::exec(
-            "GitVcsDriver.pushCurrentBranch.push",
+    };
+    let start = start_point(branch.map(str::to_owned)).await;
+    let Some(suggestion) = suggestion(
+        state,
+        settings,
+        cwd,
+        branch,
+        commit_message,
+        true,
+        file_paths,
+    )
+    .await?
+    else {
+        return Err(manager(
+            "runFeatureBranchStep",
             cwd,
-            &["push"],
-            Opts {
-                timeout_ms: Some(u64::MAX / 4),
-                env: vec![("LANGUAGE".into(), "C".into())],
-                ..Opts::default()
+            None,
+            "Cannot create a feature branch because there are no changes to commit.",
+        ));
+    };
+    let preferred = suggestion
+        .branch
+        .clone()
+        .unwrap_or_else(|| writer::sanitize_feature_branch_name(&suggestion.subject));
+    let existing: Vec<String> = driver::exec(
+        "GitVcsDriver.listLocalBranchNames",
+        cwd,
+        &["branch", "--list", "--format=%(refname:short)"],
+        Opts::default(),
+    )
+    .await?
+    .stdout
+    .lines()
+    .map(str::trim)
+    .filter(|line| !line.is_empty())
+    .map(str::to_owned)
+    .collect();
+    let resolved = writer::resolve_auto_feature_branch_name(&existing, Some(&preferred));
+    // Another checkout can switch HEAD while the branch name is generated.
+    let checked_out = driver::current_branch(cwd).await?;
+    if checked_out.as_deref() != branch || start_point(checked_out).await != start {
+        return Err(manager(
+            "runFeatureBranchStep",
+            cwd,
+            None,
+            &format!(
+                "{} is no longer checked out at {cwd}. Nothing was changed.",
+                branch.unwrap_or("The starting commit")
+            ),
+        ));
+    }
+    super::refs::create_ref(cwd, &resolved, false).await?;
+    match super::refs::switch_ref(cwd, &resolved).await {
+        Ok(_) => run.created_branch = Some(resolved.clone()),
+        Err(error) => {
+            // A failing post-checkout hook can leave HEAD on the new branch.
+            if driver::current_branch(cwd).await.ok().flatten().as_deref() == Some(&resolved) {
+                run.created_branch = Some(resolved.clone());
+            }
+            return Err(error.into());
+        }
+    }
+    Ok((resolved, suggestion))
+}
+
+/// `runCommitStep`.
+#[allow(clippy::too_many_arguments)]
+async fn commit_step(
+    state: &SharedState,
+    settings: &WriterSettings,
+    progress: &Progress,
+    cwd: &str,
+    branch: Option<&str>,
+    commit_message: Option<&str>,
+    pre_resolved: Option<Suggestion>,
+    file_paths: Option<&[String]>,
+    expected_branch: Option<&str>,
+) -> Result<(Value, bool), Failure> {
+    let custom = parse_custom_commit_message(commit_message.unwrap_or_default());
+    let was_pre_resolved = pre_resolved.is_some();
+    let mut chosen = pre_resolved.or_else(|| {
+        custom.clone().map(|(subject, body)| Suggestion {
+            subject,
+            body,
+            branch: None,
+        })
+    });
+    if chosen.is_none() {
+        if commit_message.is_none_or(|m| m.trim_matches(js_space).is_empty()) {
+            progress
+                .emit(
+                    "phase_started",
+                    json!({"phase": "commit", "label": "Generating commit message..."}),
+                )
+                .await;
+        }
+        chosen = suggestion(
+            state,
+            settings,
+            cwd,
+            branch,
+            commit_message,
+            false,
+            file_paths,
+        )
+        .await?;
+    }
+    let Some(chosen) = chosen else {
+        return Ok((json!({"status": "skipped_no_changes"}), false));
+    };
+    progress
+        .emit(
+            "phase_started",
+            json!({"phase": "commit", "label": "Committing..."}),
+        )
+        .await;
+    let (events_tx, mut events) = mpsc::unbounded_channel();
+    let committing = async move {
+        let outcome = commit::commit(
+            cwd,
+            &chosen.subject,
+            &chosen.body,
+            CommitOptions {
+                timeout_ms: COMMIT_TIMEOUT_MS,
+                expected_branch,
+                stage: Some(Stage {
+                    file_paths,
+                    unverified: !was_pre_resolved && custom.is_some(),
+                }),
+                progress: Some(&events_tx),
             },
         )
-        .await
-        .map_err(|e| StepError::Git(Box::new(e)))?;
-        return Ok(
-            json!({"status": "pushed", "branch": branch, "upstreamBranch": upstream, "setUpstream": false}),
-        );
-    }
-    let Some(remote_name) = driver::find_primary_remote_name(cwd).await else {
-        return Err(StepError::Git(Box::new(base(
-            "Cannot push because no git remote is configured for this repository.",
-        ))));
+        .await;
+        drop(events_tx);
+        (outcome, chosen.subject)
     };
-    let refspec = format!("{source}:refs/heads/{branch}");
-    driver::exec(
-        "GitVcsDriver.pushCurrentBranch.pushWithUpstream",
-        cwd,
-        &["push", "--set-upstream", "--", &remote_name, &refspec],
-        Opts {
-            timeout_ms: Some(u64::MAX / 4),
-            env: vec![("LANGUAGE".into(), "C".into())],
-            ..Opts::default()
-        },
-    )
-    .await
-    .map_err(|e| StepError::Git(Box::new(e)))?;
-    Ok(
-        json!({"status": "pushed", "branch": branch, "upstreamBranch": format!("{remote_name}/{branch}"), "setUpstream": true}),
-    )
+    let mut current_hook: Option<String> = None;
+    let forwarding = async {
+        while let Some(event) = events.recv().await {
+            match event {
+                CommitEvent::HookStarted(name) => {
+                    current_hook = Some(name.clone());
+                    progress
+                        .emit("hook_started", json!({"hookName": name}))
+                        .await;
+                }
+                CommitEvent::HookFinished {
+                    name,
+                    exit_code,
+                    duration_ms,
+                } => {
+                    if current_hook.as_deref() == Some(&name) {
+                        current_hook = None;
+                    }
+                    progress
+                        .emit(
+                            "hook_finished",
+                            json!({"hookName": name, "exitCode": exit_code, "durationMs": duration_ms}),
+                        )
+                        .await;
+                }
+                CommitEvent::Output { stream, text } => {
+                    if let Some(text) = sanitize_progress_text(&text) {
+                        progress
+                            .emit(
+                                "hook_output",
+                                json!({"hookName": current_hook, "stream": stream, "text": text}),
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+    };
+    let ((outcome, subject), ()) = tokio::join!(committing, forwarding);
+    match outcome? {
+        CommitOutcome::NothingToCommit => Ok((json!({"status": "skipped_no_changes"}), false)),
+        CommitOutcome::Created {
+            commit_sha,
+            index_sync_failed,
+        } => {
+            if let Some(name) = current_hook {
+                progress
+                    .emit(
+                        "hook_finished",
+                        json!({"hookName": name, "exitCode": 0, "durationMs": null}),
+                    )
+                    .await;
+            }
+            Ok((
+                json!({"status": "created", "commitSha": commit_sha, "subject": subject}),
+                index_sync_failed,
+            ))
+        }
+    }
+}
+
+/// `changeRequestTermsFor`: the host's words for a change request.
+async fn change_request_terms(cwd: &str) -> super::pr_step::Terms {
+    let kind = crate::forge::kinds::detect_provider_context(cwd)
+        .await
+        .map_or("unknown", |context| context.provider.kind);
+    super::pr_step::terms_for(kind)
+}
+
+/// `summarizeGitActionResult` + `buildCompletionToast`.
+async fn completion_toast(
+    cwd: &str,
+    action: &str,
+    branch_step: &Value,
+    commit: &Value,
+    push: &Value,
+    pr: &Value,
+) -> Value {
+    let terms = change_request_terms(cwd).await;
+    let mut toast = if pr["status"] == "created" || pr["status"] == "opened_existing" {
+        let number = pr["number"]
+            .as_u64()
+            .map(|n| format!(" #{n}"))
+            .unwrap_or_default();
+        let verb = if pr["status"] == "created" {
+            "Created"
+        } else {
+            "Opened"
+        };
+        with_description(
+            format!("{verb} {}{number}", terms.short_label),
+            pr["title"].as_str(),
+        )
+    } else if push["status"] == "pushed" {
+        let sha = commit["commitSha"]
+            .as_str()
+            .map(|s| format!(" {}", short_sha(s)))
+            .unwrap_or_default();
+        let target = push["upstreamBranch"]
+            .as_str()
+            .or(push["branch"].as_str())
+            .map(|b| format!(" to {b}"))
+            .unwrap_or_default();
+        with_description(format!("Pushed{sha}{target}"), commit["subject"].as_str())
+    } else if commit["status"] == "created" {
+        let title = commit["commitSha"].as_str().map_or_else(
+            || "Committed changes".to_owned(),
+            |s| format!("Committed {}", short_sha(s)),
+        );
+        with_description(title, commit["subject"].as_str())
+    } else {
+        json!({"title": "Done"})
+    };
+    let final_status = if action == "commit" {
+        None
+    } else {
+        status_details(cwd, false).await.ok()
+    };
+    let final_branch = final_status
+        .as_ref()
+        .and_then(|details| details.branch.as_ref());
+    let current_is_default = final_branch.is_some()
+        && final_status
+            .as_ref()
+            .is_some_and(|details| details.is_default);
+    let explicit_pr = ((pr["status"] == "created" || pr["status"] == "opened_existing")
+        && pr["url"].is_string())
+    .then(|| pr["url"].clone());
+    let open_pr = explicit_pr;
+    let is_push_action = matches!(
+        action,
+        "push" | "create_pr" | "commit_push" | "commit_push_pr"
+    );
+    let cta = if action == "commit" && commit["status"] == "created" {
+        json!({"kind": "run_action", "label": "Push", "action": {"kind": "push"}})
+    } else if is_push_action
+        && open_pr.is_some()
+        && (!current_is_default || pr["status"] == "created" || pr["status"] == "opened_existing")
+    {
+        json!({"kind": "open_pr", "label": format!("View {}", terms.short_label), "url": open_pr})
+    } else if matches!(action, "push" | "commit_push")
+        && push["status"] == "pushed"
+        && final_status.is_some()
+        && !current_is_default
+    {
+        json!({"kind": "run_action", "label": format!("Create {}", terms.short_label), "action": {"kind": "create_pr"}})
+    } else {
+        json!({"kind": "none"})
+    };
+    let _ = branch_step;
+    toast["cta"] = cta;
+    toast
 }
 
 async fn run(
+    state: &SharedState,
     input: &Value,
-    progress: &mut Progress<'_>,
-    phase: &mut Option<&'static str>,
-) -> Result<Value, StepError> {
+    progress: &Progress,
+    run: &mut Run,
+) -> Result<Value, Failure> {
     let cwd = input["cwd"].as_str().unwrap_or_default();
     let action = input["action"].as_str().unwrap_or_default();
-    let local = status::local_status(cwd, false)
-        .await
-        .map_err(|e| StepError::Git(Box::new(e)))?;
-    let branch = local["refName"].as_str().map(str::to_owned);
+    let commit_message = input["commitMessage"].as_str();
+    let expected_branch = input["expectedBranch"].as_str();
+    let file_paths: Option<Vec<String>> = input["filePaths"].as_array().map(|paths| {
+        paths
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    });
+    let initial = status_details(cwd, true).await?;
     let wants_commit = matches!(action, "commit" | "commit_push" | "commit_push_pr");
     let wants_pr = matches!(action, "create_pr" | "commit_push_pr");
-    let remote = status::remote_status(cwd, false)
-        .await
-        .map_err(|e| StepError::Git(Box::new(e)))?
-        .unwrap_or(Value::Null);
     let wants_push = matches!(action, "push" | "commit_push" | "commit_push_pr")
-        || (action == "create_pr" && remote["hasUpstream"] != true);
+        || (action == "create_pr"
+            && (!initial.has_upstream || super::pr_step::create_needs_push(cwd, &initial).await));
     let feature_branch = input["featureBranch"].as_bool() == Some(true);
     if feature_branch && !wants_commit {
-        return Err(StepError::Manager(
-            "Feature-branch checkout is only supported for commit actions.".into(),
+        return Err(manager(
+            "runStackedAction",
+            cwd,
+            None,
+            "Feature-branch checkout is only supported for commit actions.",
         ));
     }
     let mut phases = Vec::new();
@@ -239,248 +583,211 @@ async fn run(
     if wants_pr {
         phases.push("pr");
     }
-    progress.queue("action_started", json!({"phases": phases}));
-    if !feature_branch && wants_push && branch.is_none() {
-        return Err(StepError::Manager("Cannot push from detached HEAD.".into()));
-    }
-    if !feature_branch && wants_pr && branch.is_none() {
-        return Err(StepError::Manager(
-            "Cannot create a pull request from detached HEAD.".into(),
+    progress
+        .emit("action_started", json!({"phases": phases}))
+        .await;
+    if !feature_branch && wants_push && initial.branch.is_none() {
+        return Err(manager(
+            "runStackedAction",
+            cwd,
+            None,
+            "Cannot push from detached HEAD.",
         ));
     }
-    if let Some(expected) = input["expectedBranch"].as_str()
-        && branch.as_deref() != Some(expected)
-    {
-        return Err(StepError::Manager(format!(
-            "{expected} is no longer checked out at {cwd}. Nothing was changed."
-        )));
-    }
-    if feature_branch {
-        return Err(StepError::Manager("Naming a feature branch needs a text generation provider, which this server does not run yet.".into()));
-    }
-    let branch_step = json!({"status": "skipped_not_requested"});
-    let mut commit = json!({"status": "skipped_not_requested"});
-    if wants_commit {
-        progress.queue(
-            "phase_started",
-            json!({"phase": "commit", "label": "Committing..."}),
-        );
-        progress.flush().await;
-        *phase = Some("commit");
-        let Some((subject, body)) = input["commitMessage"]
-            .as_str()
-            .and_then(parse_custom_commit_message)
-        else {
-            return Err(StepError::Manager("Writing a commit message needs a text generation provider, which this server does not run yet.".into()));
-        };
-        let files: Vec<String> = input["filePaths"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if files.is_empty() {
-            driver::exec(
-                "GitVcsDriver.commit.addAll",
-                cwd,
-                &["add", "-A"],
-                Opts::default(),
-            )
-            .await
-            .map_err(|e| StepError::Git(Box::new(e)))?;
-        } else {
-            let mut args = vec!["add", "-A", "--"];
-            args.extend(files.iter().map(String::as_str));
-            driver::exec(
-                "GitVcsDriver.commit.addSelected",
-                cwd,
-                &args,
-                Opts::default(),
-            )
-            .await
-            .map_err(|e| StepError::Git(Box::new(e)))?;
-        }
-        let staged = driver::exec(
-            "GitVcsDriver.commit.hasStaged",
+    if !feature_branch && wants_pr && initial.branch.is_none() {
+        return Err(manager(
+            "runStackedAction",
             cwd,
-            &["diff", "--cached", "--quiet"],
-            Opts::lenient(),
-        )
-        .await
-        .map_err(|e| StepError::Git(Box::new(e)))?;
-        if staged.exit_code == 0 {
-            commit = json!({"status": "skipped_no_changes"});
-        } else {
-            let mut args: Vec<&str> = Vec::new();
-            if !files.is_empty() {
-                args.extend(["-c", "core.abbrev=no"]);
-            }
-            args.extend(["commit", "-m", &subject]);
-            if !body.is_empty() {
-                args.extend(["-m", &body]);
-            }
-            if !files.is_empty() {
-                args.push("--only");
-                args.push("--");
-                args.extend(files.iter().map(String::as_str));
-            }
-            let result = driver::exec(
-                "GitVcsDriver.commit",
-                cwd,
-                &args,
-                Opts {
-                    timeout_ms: Some(COMMIT_TIMEOUT_MS),
-                    ..Opts::lenient()
-                },
-            )
-            .await
-            .map_err(|e| StepError::Git(Box::new(e)))?;
-            for line in result.stdout.lines() {
-                let text = strip_vt(line);
-                let text = text.trim();
-                if !text.is_empty() {
-                    progress.queue(
-                        "hook_output",
-                        json!({"hookName": null, "stream": "stdout", "text": text}),
-                    );
-                }
-            }
-            progress.flush().await;
-            if result.exit_code != 0 {
-                return Err(StepError::Git(Box::new(GitCommandError {
-                    argument_count: Some(3),
-                    exit_code: Some(result.exit_code),
-                    stdout_length: Some(js_len(&result.stdout)),
-                    stderr_length: Some(js_len(&result.stderr)),
-                    reason: driver::classify_git_failure(&result.stderr),
-                    ..GitCommandError::new(
-                        "GitVcsDriver.commit",
-                        "git",
-                        cwd,
-                        "Git command exited with a non-zero status.",
-                    )
-                })));
-            }
-            let sha = driver::stdout(
-                "GitVcsDriver.commit.head",
-                cwd,
-                &["rev-parse", "HEAD"],
-                false,
-            )
-            .await
-            .map_err(|e| StepError::Git(Box::new(e)))?
-            .trim()
-            .to_owned();
-            commit = json!({"status": "created", "commitSha": sha, "subject": subject});
-        }
+            None,
+            "Cannot create a pull request from detached HEAD.",
+        ));
     }
-    let mut push_step = json!({"status": "skipped_not_requested"});
-    if wants_push {
-        progress.queue(
-            "phase_started",
-            json!({"phase": "push", "label": "Pushing..."}),
-        );
-        progress.flush().await;
-        *phase = Some("push");
-        push_step = push(cwd, input["expectedBranch"].as_str()).await?;
-    }
-    if wants_pr {
-        progress.queue(
-            "phase_started",
-            json!({"phase": "pr", "label": "Preparing PR..."}),
-        );
-        progress.flush().await;
-        *phase = Some("pr");
-        return Err(StepError::Manager("Opening a pull request needs the source control provider, which this server does not run yet.".into()));
-    }
-    let pr = json!({"status": "skipped_not_requested"});
-    let title = if push_step["status"] == "pushed" {
-        let sha = commit["commitSha"]
-            .as_str()
-            .map(short_sha)
-            .map(|s| format!(" {s}"))
-            .unwrap_or_default();
-        let target = push_step["upstreamBranch"]
-            .as_str()
-            .or(push_step["branch"].as_str())
-            .map(|b| format!(" to {b}"))
-            .unwrap_or_default();
-        with_description(format!("Pushed{sha}{target}"), commit["subject"].as_str())
-    } else if commit["status"] == "created" {
-        let title = commit["commitSha"].as_str().map_or_else(
-            || "Committed changes".to_owned(),
-            |s| format!("Committed {}", short_sha(s)),
-        );
-        with_description(title, commit["subject"].as_str())
-    } else {
-        json!({"title": "Done"})
-    };
-    let is_default = if action == "commit" {
-        false
-    } else {
-        status::remote_status(cwd, false)
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-            && local["isDefaultRef"] == true
-    };
-    let cta = if action == "commit" && commit["status"] == "created" {
-        json!({"kind": "run_action", "label": "Push", "action": {"kind": "push"}})
-    } else if matches!(action, "push" | "commit_push")
-        && push_step["status"] == "pushed"
-        && !is_default
-        && branch.is_some()
+    if let Some(expected) = expected_branch
+        && initial.branch.as_deref() != Some(expected)
     {
-        json!({"kind": "run_action", "label": "Create PR", "action": {"kind": "create_pr"}})
+        return Err(manager(
+            "runStackedAction",
+            cwd,
+            None,
+            &format!("{expected} is no longer checked out at {cwd}. Nothing was changed."),
+        ));
+    }
+    // A feature branch moves the checkout on purpose; otherwise later steps keep the same branch.
+    let step_branch = if feature_branch {
+        None
     } else {
-        json!({"kind": "none"})
+        expected_branch
     };
-    let mut toast = title;
-    toast["cta"] = cta;
+    let settings = writer::writer_settings(state);
+    let mut branch_step = json!({"status": "skipped_not_requested"});
+    let mut pre_resolved = None;
+    if feature_branch {
+        run.phase = Some("branch");
+        progress
+            .emit(
+                "phase_started",
+                json!({"phase": "branch", "label": "Preparing feature branch..."}),
+            )
+            .await;
+        let (name, suggestion) = feature_branch_step(
+            state,
+            &settings,
+            cwd,
+            initial.branch.as_deref(),
+            commit_message,
+            file_paths.as_deref(),
+            run,
+        )
+        .await?;
+        branch_step = json!({"status": "created", "name": name});
+        pre_resolved = Some(suggestion);
+    }
+    let current_branch = branch_step["name"]
+        .as_str()
+        .map(str::to_owned)
+        .or(initial.branch.clone());
+    let terms = if wants_pr {
+        Some(change_request_terms(cwd).await)
+    } else {
+        None
+    };
+    // A stale or missing origin/HEAD hides the default branch from status, so check here
+    // before anything is committed or pushed to it.
+    if wants_pr
+        && !feature_branch
+        && let Some(branch) = &initial.branch
+    {
+        super::pr_step::ensure_head_is_not_base(state, cwd, &initial, branch).await?;
+    }
+    let mut index_sync_failed = false;
+    let commit = if wants_commit {
+        run.phase = Some("commit");
+        let (commit, failed) = commit_step(
+            state,
+            &settings,
+            progress,
+            cwd,
+            current_branch.as_deref(),
+            commit_message,
+            pre_resolved,
+            file_paths.as_deref(),
+            step_branch,
+        )
+        .await?;
+        index_sync_failed = failed;
+        commit
+    } else {
+        json!({"status": "skipped_not_requested"})
+    };
+    let push_step = if wants_push {
+        progress
+            .emit(
+                "phase_started",
+                json!({"phase": "push", "label": "Pushing..."}),
+            )
+            .await;
+        run.phase = Some("push");
+        let named = step_branch.or(if wants_pr {
+            current_branch.as_deref()
+        } else {
+            None
+        });
+        let pushed =
+            super::push::push_current_branch(cwd, current_branch.as_deref(), named, None).await?;
+        if pushed["status"] == "pushed"
+            && let Some(branch) = pushed["branch"].as_str()
+        {
+            super::pr_step::share_branch_base(state, cwd, branch).await;
+        }
+        pushed
+    } else {
+        json!({"status": "skipped_not_requested"})
+    };
+    let pr = if let Some(terms) = terms {
+        progress
+            .emit(
+                "phase_started",
+                json!({"phase": "pr", "label": format!("Preparing {}...", terms.short_label)}),
+            )
+            .await;
+        run.phase = Some("pr");
+        let push_remote = match (
+            push_step["pushRemote"].as_str(),
+            push_step["upstreamBranch"].as_str(),
+        ) {
+            (Some(remote), Some(upstream)) if !remote.is_empty() && !upstream.is_empty() => {
+                Some((remote.to_owned(), upstream.to_owned()))
+            }
+            _ => None,
+        };
+        // The push sent this branch, so the request must not follow a later checkout.
+        super::pr_step::run(
+            state,
+            &settings,
+            progress,
+            cwd,
+            current_branch.as_deref(),
+            push_remote,
+            current_branch.as_deref(),
+        )
+        .await?
+    } else {
+        json!({"status": "skipped_not_requested"})
+    };
+    let mut toast = completion_toast(cwd, action, &branch_step, &commit, &push_step, &pr).await;
+    if index_sync_failed {
+        toast["description"] = json!(COMMIT_INDEX_SYNC_FAILED_DESCRIPTION);
+    }
     let result = json!({"action": action, "branch": branch_step, "commit": commit, "push": push_step, "pr": pr, "toast": toast});
-    progress.queue("action_finished", json!({"result": result}));
-    progress.flush().await;
+    progress
+        .emit("action_finished", json!({"result": result}))
+        .await;
     Ok(result)
 }
 
 /// Starts the action; its events arrive on the feed, then its exit.
-pub fn start(input: Value) -> (mpsc::Receiver<Vec<Value>>, oneshot::Receiver<Exit>) {
+pub fn start(
+    state: SharedState,
+    input: Value,
+) -> (mpsc::Receiver<Vec<Value>>, oneshot::Receiver<Exit>) {
     let (tx, rx) = mpsc::channel(64);
     let (exit_tx, exit_rx) = oneshot::channel();
     tokio::spawn(async move {
         let cwd = input["cwd"].as_str().unwrap_or_default().to_owned();
-        let mut progress = Progress {
-            tx: &tx,
-            base: json!({"actionId": input["actionId"], "cwd": cwd, "action": input["action"]}),
-            pending: Vec::new(),
-        };
-        let mut phase = None;
-        let outcome = run(&input, &mut progress, &mut phase).await;
         let broadcaster = super::broadcaster::get();
+        // `ensureGit`: a folder that is no repository fails before any progress.
+        if driver::repository_root(&cwd).await.is_none() {
+            let error = crate::forge::git_pull_requests::unresolved_driver(
+                "GitWorkflowService.runStackedAction",
+                &cwd,
+            );
+            drop(tx);
+            let _ = exit_tx.send(Exit::Failure {
+                cause: vec![CauseReason::Fail { error }],
+            });
+            return;
+        }
+        let progress = Progress {
+            tx,
+            base: json!({"actionId": input["actionId"], "cwd": cwd, "action": input["action"]}),
+        };
+        let mut state_run = Run::default();
+        let outcome = run(&state, &input, &progress, &mut state_run).await;
         let exit = match outcome {
             Ok(_) => Exit::Success { value: Value::Null },
             Err(error) => {
-                // Events emitted before the failure go out on their own, as T3's do.
-                progress.flush().await;
-                progress.queue(
-                    "action_failed",
-                    json!({"phase": phase, "message": error.message()}),
-                );
-                progress.flush().await;
+                let mut extra = json!({"phase": state_run.phase, "message": error.message});
+                if let Some(branch) = &state_run.created_branch {
+                    extra["createdBranch"] = json!(branch);
+                }
+                progress.emit("action_failed", extra).await;
                 Exit::Failure {
-                    cause: vec![CauseReason::Fail {
-                        error: error.to_wire(&cwd),
-                    }],
+                    cause: vec![CauseReason::Fail { error: error.wire }],
                 }
             }
         };
         broadcaster.refresh_in_background(&cwd);
         drop(progress);
-        drop(tx);
         let _ = exit_tx.send(exit);
     });
     (rx, exit_rx)
@@ -497,5 +804,14 @@ mod tests {
             Some(("Fix it".into(), "    let x = 1;".into()))
         );
         assert_eq!(parse_custom_commit_message(" \n "), None);
+    }
+
+    #[test]
+    fn progress_text_drops_colours() {
+        assert_eq!(
+            sanitize_progress_text("  \u{1b}[31merror\u{1b}[0m  "),
+            Some("error".into())
+        );
+        assert_eq!(sanitize_progress_text(" \t "), None);
     }
 }

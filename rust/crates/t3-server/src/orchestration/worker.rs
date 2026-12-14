@@ -594,8 +594,6 @@ async fn execute_title(
                         prompt: prompt.clone(),
                         selection: selection.clone(),
                         project_id: inputs.project_id.clone(),
-                        schema: super::title_prompt::OUTPUT_SCHEMA,
-                        decode: super::title_prompt::decode_reply,
                     })
                     .await
                     .and_then(|(raw, _)| super::title_prompt::generated_title(&raw));

@@ -11,7 +11,7 @@ use tokio::io::AsyncWriteExt;
 
 use super::Providers;
 use crate::orchestration::str_field;
-
+use crate::orchestration::title_prompt::{self, OUTPUT_SCHEMA};
 use crate::server_config::read_settings;
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(180);
@@ -31,24 +31,56 @@ const CODEX_NO_PLUGIN_ARGS: &[&str] = &[
 ];
 const NO_SESSION_PERSISTENCE: &str = "--no-session-persistence";
 
-/// A text generation request, its prompt already built: a thread title
-/// (`title_prompt::OUTPUT_SCHEMA`, `title_prompt::decode_reply`) or a branch name
-/// ([`BRANCH_SCHEMA`], [`decode_branch`]).
+/// A title request, its prompt already built.
 pub struct TitleRequest {
     pub cwd: String,
     pub prompt: String,
     pub selection: Value,
     pub project_id: String,
-    pub schema: &'static str,
-    pub decode: fn(&Value) -> Option<(String, bool)>,
+}
+
+/// One text generation request (`TextGenerationOperations.Request`): the prompt, the JSON schema
+/// of the reply and a check that a decoded reply has the schema's shape.
+pub struct TextRequest {
+    /// `TextGenerationOperations.Operation`, such as `generateCommitMessage`.
+    pub operation: &'static str,
+    pub cwd: String,
+    pub prompt: String,
+    /// The output schema as JSON Schema text (`toJsonSchemaObject`).
+    pub schema: String,
+    pub accepts: fn(&Value) -> bool,
+    pub selection: Value,
+    pub project_id: String,
+}
+
+/// A `TextGenerationError`: its detail and, for model API failures, its cause.
+pub struct GenError {
+    pub detail: String,
+    pub cause: Option<Value>,
+}
+
+impl From<String> for GenError {
+    fn from(detail: String) -> Self {
+        Self {
+            detail,
+            cause: None,
+        }
+    }
 }
 
 /// The output schema of `buildBranchNamePrompt`.
 pub const BRANCH_SCHEMA: &str = r#"{"type":"object","properties":{"branch":{"type":"string"}},"required":["branch"],"additionalProperties":false}"#;
 
-/// Decodes `{branch}` the way a title request decodes `{title, needsRefinement}`.
-pub fn decode_branch(value: &Value) -> Option<(String, bool)> {
-    Some((value.get("branch")?.as_str()?.to_owned(), false))
+/// `CODEX_THREAD_SOURCE`: Codex's own feature names for its ephemeral threads.
+fn codex_thread_source(operation: &str) -> &'static str {
+    match operation {
+        "generateCommitMessage" => "commit_message",
+        "generatePrContent" => "pr_content",
+        "generateBranchName" => "branch_name",
+        "generateReviewGuide" => "review_guide",
+        "generateTranscriptionPostProcessing" => "transcription_post_processing",
+        _ => "thread_title",
+    }
 }
 
 /// `DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER` / `DEFAULT_MODEL_BY_PROVIDER`.
@@ -98,6 +130,31 @@ impl Providers {
         &self,
         request: TitleRequest,
     ) -> Result<(String, bool), String> {
+        let reply = self
+            .generate(TextRequest {
+                operation: "generateThreadTitle",
+                cwd: request.cwd,
+                prompt: request.prompt,
+                schema: OUTPUT_SCHEMA.to_owned(),
+                accepts: |value| title_prompt::decode_reply(value).is_some(),
+                selection: request.selection,
+                project_id: request.project_id,
+            })
+            .await?;
+        title_prompt::decode_reply(&reply)
+            .ok_or_else(|| "The model returned invalid structured output.".to_owned())
+    }
+
+    /// `TextGeneration.generate`: the selected instance, else a usable fallback; `Err` is the
+    /// `TextGenerationError` detail. The reply is the decoded JSON object.
+    pub async fn generate(&self, request: TextRequest) -> Result<Value, String> {
+        self.generate_detailed(request)
+            .await
+            .map_err(|error| error.detail)
+    }
+
+    /// [`Self::generate`] with the error's `cause` as `TextGenerationError` carries it.
+    pub async fn generate_detailed(&self, request: TextRequest) -> Result<Value, GenError> {
         let config = &self.engine.config;
         let instance = str_field(&request.selection, "instanceId")
             .unwrap_or_default()
@@ -192,22 +249,31 @@ impl Providers {
             .unwrap_or_default()
             .to_owned();
         if selected_disabled && chosen == instance {
-            return Err("No text generation provider is available. Enable a provider that can generate text in Settings → Providers.".into());
+            return Err(GenError::from("No text generation provider is available. Enable a provider that can generate text in Settings → Providers.".to_owned()));
         }
         let driver = crate::orchestration::commands::instance_driver(&settings, &chosen);
         let instance_config = super::instance_config(&self.engine, &chosen);
         match driver.as_str() {
             "codex" => {
                 let snapshot = super::status::cached_snapshot(&config.caches_dir(), &chosen);
-                run_codex(&instance_config, snapshot.as_ref(), &selection, &request).await
+                run_codex(&instance_config, snapshot.as_ref(), &selection, &request)
+                    .await
+                    .map_err(GenError::from)
             }
             "claudeAgent" => {
-                let directory = config.caches_dir().join("claude-title");
-                run_claude(&instance_config, &directory, &selection, &request).await
+                // One fixed folder for titles: Claude Code keeps a projects entry per cwd.
+                let directory = if request.operation == "generateThreadTitle" {
+                    config.caches_dir().join("claude-title")
+                } else {
+                    PathBuf::from(&request.cwd)
+                };
+                run_claude(&instance_config, &directory, &selection, &request)
+                    .await
+                    .map_err(GenError::from)
             }
-            other if !RUNNABLE_DRIVERS.contains(&other) => Err(format!(
+            other if !RUNNABLE_DRIVERS.contains(&other) => Err(GenError::from(format!(
                 "Text generation with {other} is not supported by this server yet."
-            )),
+            ))),
             _ => unreachable!(),
         }
     }
@@ -298,8 +364,8 @@ async fn run_codex(
     config: &Value,
     snapshot: Option<&Value>,
     selection: &Value,
-    request: &TitleRequest,
-) -> Result<(String, bool), String> {
+    request: &TextRequest,
+) -> Result<Value, String> {
     let binary = str_field(config, "binaryPath")
         .filter(|path| !path.is_empty())
         .unwrap_or("codex")
@@ -383,7 +449,7 @@ async fn run_codex(
     let version = snapshot.and_then(|snapshot| {
         str_field(snapshot, "installedVersion").or_else(|| str_field(snapshot, "version"))
     });
-    let (_schema_dir, schema_path) = temp_file("codex-schema", request.schema)?;
+    let (_schema_dir, schema_path) = temp_file("codex-schema", &request.schema)?;
     let (_output_dir, output_path) = temp_file("codex-output", "")?;
     let mut args = vec!["exec".to_owned()];
     if !servers.is_empty() {
@@ -410,7 +476,10 @@ async fn run_codex(
     }
     args.push("--ephemeral".into());
     if version.is_some_and(|version| semver_at_least(version, (0, 150, 0))) {
-        args.extend(["--thread-source".to_owned(), "thread_title".to_owned()]);
+        args.extend([
+            "--thread-source".to_owned(),
+            codex_thread_source(request.operation).to_owned(),
+        ]);
     }
     args.extend(["--skip-git-repo-check", "-s", "read-only", "--model"].map(str::to_owned));
     args.push(model);
@@ -459,8 +528,7 @@ async fn run_codex(
         .map_err(|_| "Failed to read Codex output file.".to_owned())?;
     serde_json::from_str::<Value>(&output)
         .ok()
-        .as_ref()
-        .and_then(request.decode)
+        .filter(request.accepts)
         .ok_or_else(|| "Codex returned invalid structured output.".to_owned())
 }
 
@@ -499,8 +567,8 @@ async fn run_claude(
     config: &Value,
     directory: &Path,
     selection: &Value,
-    request: &TitleRequest,
-) -> Result<(String, bool), String> {
+    request: &TextRequest,
+) -> Result<Value, String> {
     std::fs::create_dir_all(directory)
         .map_err(|_| "Failed to create title directory".to_owned())?;
     let base = super::claude::launch_base(config);
@@ -524,7 +592,7 @@ async fn run_claude(
             "--output-format",
             "json",
             "--json-schema",
-            request.schema,
+            &request.schema,
             "--model",
         ]
         .map(str::to_owned)
@@ -593,8 +661,8 @@ async fn run_claude(
         _ => return Err("Claude CLI returned unexpected output format.".into()),
     };
     envelope
-        .as_ref()
-        .and_then(|envelope| (request.decode)(&envelope["structured_output"]))
+        .map(|envelope| envelope["structured_output"].clone())
+        .filter(request.accepts)
         .ok_or_else(|| "Claude returned invalid structured output.".to_owned())
 }
 
@@ -640,16 +708,63 @@ fn describe_status(label: &str, status: u16, message: Option<&str>) -> String {
 }
 
 /// A model API from settings `textGenerators` (`TextGenerators.runner`).
-async fn generate_with_api(
-    config: &Value,
-    request: &TitleRequest,
-) -> Result<(String, bool), String> {
+async fn generate_with_api(config: &Value, request: &TextRequest) -> Result<Value, GenError> {
     let label = generator_label(config);
     if config["enabled"] == json!(false) {
-        return Err(format!(
-            "{label} is off. Turn it on in Settings → Providers."
-        ));
+        return Err(format!("{label} is off. Turn it on in Settings → Providers.").into());
     }
+    let text = api_text(config, request, &label)
+        .await
+        .map_err(|detail| GenError {
+            detail,
+            cause: Some(json!({"message": "", "name": "TextGeneratorRequestError"})),
+        })?;
+    let invalid = |message: String| GenError {
+        detail: format!("{label} returned invalid structured output."),
+        cause: Some(json!({"message": message, "name": "SchemaError"})),
+    };
+    let value = serde_json::from_str::<Value>(&extract_json_object(&text))
+        .map_err(|_| invalid("Expected a valid JSON string".into()))?;
+    if (request.accepts)(&value) {
+        return Ok(value);
+    }
+    Err(invalid(schema_issue(&request.schema, &value)))
+}
+
+/// Effect Schema's message for the first problem decoding `value` with a struct of required
+/// fields: `Expected object`, `Missing key` or the field's expected type, with its path.
+fn schema_issue(schema: &str, value: &Value) -> String {
+    let Some(object) = value.as_object() else {
+        return "Expected object".into();
+    };
+    let schema: Value = serde_json::from_str(schema).unwrap_or(Value::Null);
+    for key in schema["required"].as_array().into_iter().flatten() {
+        let Some(key) = key.as_str() else { continue };
+        let at = serde_json::to_string(key).unwrap_or_default();
+        let expected = schema["properties"][key]["type"]
+            .as_str()
+            .unwrap_or("string");
+        match object.get(key) {
+            None => return format!("Missing key\n  at [{at}]"),
+            Some(field) => {
+                let matches = match expected {
+                    "string" => field.is_string(),
+                    "boolean" => field.is_boolean(),
+                    "number" => field.is_number(),
+                    _ => true,
+                };
+                if !matches {
+                    return format!("Expected {expected}\n  at [{at}]");
+                }
+            }
+        }
+    }
+    "Invalid data".into()
+}
+
+/// The request to a model API, up to its reply text; `Err` is a `TextGeneratorRequestError`.
+async fn api_text(config: &Value, request: &TextRequest, label: &str) -> Result<String, String> {
+    let label = label.to_owned();
     let api_key = match &config["apiKey"] {
         Value::String(key) => key.clone(),
         Value::Null => String::new(),
@@ -734,11 +849,7 @@ async fn generate_with_api(
     if text.is_empty() {
         return Err(format!("{label} returned no text."));
     }
-    serde_json::from_str::<Value>(&extract_json_object(&text))
-        .ok()
-        .as_ref()
-        .and_then(request.decode)
-        .ok_or_else(|| format!("{label} returned invalid structured output."))
+    Ok(text)
 }
 
 /// `extractJsonObject`: the first balanced `{...}` that parses, else the first balanced one.
