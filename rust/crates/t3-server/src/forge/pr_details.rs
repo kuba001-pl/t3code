@@ -69,6 +69,7 @@ pub fn next_cursor(page_info: &Value) -> Option<String> {
 
 /// `readPages` over `GraphQLClient.pages`: the first page without `after`, then each end cursor,
 /// until GitHub has no more or `max_pages` were read. A cursor handed back twice stops truncated.
+#[allow(clippy::too_many_arguments)]
 pub async fn graphql_pages(
     settings: &Value,
     host: &str,
