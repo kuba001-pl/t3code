@@ -7,7 +7,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -123,10 +123,14 @@ struct State {
     writer: Option<Box<dyn Write + Send>>,
     master: Option<Box<dyn MasterPty + Send>>,
     killer: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
+    /// Set once the shell is reaped: its pid may then belong to another process.
+    reaped: Arc<AtomicBool>,
     deltas: VecDeque<(u64, String)>,
     delta_base: u64,
     startup_error: Option<String>,
     persist_scheduled: bool,
+    /// What the history file holds, so a debounced write only appends new output.
+    persisted: Option<history::Cursor>,
     closed: bool,
 }
 
@@ -135,6 +139,9 @@ pub struct Session {
     terminal_id: String,
     state: Mutex<State>,
     events: broadcast::Sender<Value>,
+    /// Held across a history file write so a late debounced append never lands after the
+    /// close's full write or `deleteHistory`.
+    file: Mutex<()>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -188,7 +195,7 @@ impl State {
 
 impl Session {
     fn snapshot_locked(&self, state: &State) -> Value {
-        let mut history_text = state.history.value().to_owned();
+        let mut history_text = state.history.value();
         history_text.push_str(&state.pending_sequence);
         let mut snapshot = json!({
             "threadId": self.thread_id,
@@ -440,12 +447,7 @@ impl Manager {
         let Ok(bytes) = std::fs::read(&path) else {
             return String::new();
         };
-        let start = bytes.len().saturating_sub(history::HISTORY_BYTE_LIMIT);
-        let mut slice = &bytes[start..];
-        while start > 0 && slice.first().is_some_and(|b| b & 0xc0 == 0x80) {
-            slice = &slice[1..];
-        }
-        String::from_utf8_lossy(slice).into_owned()
+        history::read_tail(&bytes)
     }
 
     fn schedule_persist(self: &Arc<Self>, session: &Arc<Session>) {
@@ -460,18 +462,42 @@ impl Manager {
         let session = session.clone();
         tokio::spawn(async move {
             tokio::time::sleep(PERSIST_DEBOUNCE).await;
-            this.persist_now(&session);
+            let _ = tokio::task::spawn_blocking(move || this.persist(&session, false)).await;
         });
     }
 
-    fn persist_now(&self, session: &Session) {
-        let text = {
+    /// Writes the history file: only the new output after a debounce (`persistenceUpdate`), the
+    /// whole history when `immediate`. Blocking file IO.
+    fn persist(&self, session: &Session, immediate: bool) {
+        let _file = lock(&session.file);
+        let update = {
             let mut state = lock(&session.state);
             state.persist_scheduled = false;
-            state.history.value().to_owned()
+            // A closed terminal's history was written (or deleted) when it closed.
+            if state.closed && !immediate {
+                return;
+            }
+            let previous = if immediate { None } else { state.persisted };
+            let update = state.history.persistence_update(previous);
+            if update.append && update.data.is_empty() {
+                return;
+            }
+            // A failed append may have written part of its data: the next write replaces the file.
+            state.persisted = None;
+            update
         };
-        if let Some(path) = self.history_path(&session.thread_id, &session.terminal_id) {
-            let _ = std::fs::write(path, text);
+        let Some(path) = self.history_path(&session.thread_id, &session.terminal_id) else {
+            return;
+        };
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(update.append)
+            .truncate(!update.append)
+            .open(path)
+            .and_then(|mut file| file.write_all(update.data.as_bytes()));
+        if written.is_ok() {
+            lock(&session.state).persisted = Some(update.cursor);
         }
     }
 
@@ -604,10 +630,12 @@ impl Manager {
             .map_err(|e| TerminalError::Spawn(e.to_string()))?;
         let pid = child.process_id();
         let killer = child.clone_killer();
+        let reaped = Arc::new(AtomicBool::new(false));
         {
             let mut state = lock(&session.state);
             state.status = "running";
             state.pid = pid;
+            state.reaped = reaped.clone();
             state.exit_code = None;
             state.exit_signal = None;
             state.writer = Some(writer);
@@ -642,6 +670,7 @@ impl Manager {
             .name("t3-pty-wait".into())
             .spawn(move || {
                 let status = child.wait();
+                reaped.store(true, Ordering::SeqCst);
                 let result = match status {
                     Ok(status) => {
                         let code = status.exit_code() as i32;
@@ -814,6 +843,7 @@ impl Manager {
             thread_id: thread_id.to_owned(),
             terminal_id: terminal_id.to_owned(),
             events: broadcast::channel(1024).0,
+            file: Mutex::new(()),
             state: Mutex::new(State {
                 cwd: input["cwd"].as_str().unwrap_or_default().to_owned(),
                 worktree_path: input["worktreePath"].as_str().map(str::to_owned),
@@ -837,10 +867,12 @@ impl Manager {
                 writer: None,
                 master: None,
                 killer: None,
+                reaped: Arc::default(),
                 deltas: VecDeque::new(),
                 delta_base: 0,
                 startup_error: None,
                 persist_scheduled: false,
+                persisted: None,
                 closed: false,
             }),
         })
@@ -1139,11 +1171,14 @@ impl Manager {
             };
             if let Some(mut killer) = killer {
                 let _ = killer.kill();
-                let pid = lock(&session.state).pid;
+                let (pid, reaped) = {
+                    let state = lock(&session.state);
+                    (state.pid, state.reaped.clone())
+                };
                 tokio::spawn(async move {
                     tokio::time::sleep(KILL_GRACE).await;
                     if let Some(pid) = pid
-                        && std::path::Path::new(&format!("/proc/{pid}")).exists()
+                        && !reaped.load(Ordering::SeqCst)
                     {
                         let _ = std::process::Command::new("kill")
                             .args(["-KILL", &pid.to_string()])
@@ -1151,7 +1186,10 @@ impl Manager {
                     }
                 });
             }
-            self.persist_now(&session);
+            {
+                let (this, session) = (self.clone(), session.clone());
+                let _ = tokio::task::spawn_blocking(move || this.persist(&session, true)).await;
+            }
             lock(&self.sessions).remove(&(session.thread_id.clone(), session.terminal_id.clone()));
             let event = {
                 let mut state = lock(&session.state);
@@ -1164,6 +1202,7 @@ impl Manager {
             if delete_history
                 && let Some(path) = self.history_path(&session.thread_id, &session.terminal_id)
             {
+                let _file = lock(&session.file);
                 let _ = std::fs::remove_file(path);
             }
         }

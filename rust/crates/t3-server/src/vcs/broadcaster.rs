@@ -168,12 +168,15 @@ impl Broadcaster {
         *lock(&self.settings_path) = Some(path);
     }
 
-    /// The automatic fetch interval setting (zero disables fetching).
+    /// The background activity profile's fetch interval (zero disables fetching).
     fn fetch_interval(&self) -> Duration {
         let path = lock(&self.settings_path).clone();
         path.map(|p| crate::server_config::read_settings(&p))
-            .and_then(|s| s.get("automaticGitFetchInterval").and_then(Value::as_u64))
-            .map_or(DEFAULT_FETCH_INTERVAL, Duration::from_millis)
+            .map(|s| crate::host::settings_patch::automatic_git_fetch_interval_ms(&s))
+            .filter(|ms| ms.is_finite() && *ms >= 0.0)
+            .map_or(DEFAULT_FETCH_INTERVAL, |ms| {
+                Duration::from_millis(ms as u64)
+            })
     }
 
     fn wants_branch_changes(&self, cwd: &str) -> bool {
@@ -757,13 +760,41 @@ impl Broadcaster {
         {
             return;
         }
+        // Reftable repos keep a static HEAD placeholder and replace tables.list (and commondir's
+        // in worktrees).
+        let reftable = crate::workspace::paths::join(&[&directory, "reftable"]);
+        if std::path::Path::new(&reftable).is_dir() {
+            let _ = watcher.watch(
+                std::path::Path::new(&reftable),
+                notify::RecursiveMode::NonRecursive,
+            );
+            let common =
+                std::fs::read_to_string(crate::workspace::paths::join(&[&directory, "commondir"]))
+                    .ok()
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty())
+                    .map(|value| {
+                        crate::workspace::paths::resolve(&[&directory, &value, "reftable"])
+                    });
+            if let Some(common) = common.filter(|c| *c != reftable)
+                && std::path::Path::new(&common).is_dir()
+            {
+                let _ = watcher.watch(
+                    std::path::Path::new(&common),
+                    notify::RecursiveMode::NonRecursive,
+                );
+            }
+        }
         while let Some(event) = rx.recv().await {
             let relevant = event.paths.iter().any(|p| {
                 let name = p
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                name == "HEAD" || name == "index" || (name == "HEAD.lock" && event.kind.is_remove())
+                name == "HEAD"
+                    || name == "index"
+                    || (name == "HEAD.lock" && event.kind.is_remove())
+                    || (name == "tables.list" && !event.kind.is_remove())
             });
             if !relevant {
                 continue;

@@ -11,12 +11,14 @@ use gpui_kit::{
 use crate::assets::UI_FONT;
 use crate::composer::Composer;
 use crate::device_panel::DevicePanel;
+use crate::palette::{Palette, PaletteEvent};
 use crate::session::{Connection, Session};
 use crate::sidebar::Sidebar;
+use crate::terminal::drawer::{ConfirmClose, TerminalDrawer, ToggleTerminal};
 use crate::theme::{RADIUS, RADIUS_2XL, RADIUS_XL, SIDEBAR_WIDTH};
 use crate::thread_view::ThreadView;
 use crate::ui::{ButtonKind, button, icon, theme};
-use crate::{ToggleRightPanel, ToggleSidebar};
+use crate::{NewLocalThread, TogglePalette, ToggleRightPanel, ToggleSidebar};
 
 pub struct Workspace {
     pub session: Entity<Session>,
@@ -31,6 +33,23 @@ pub struct Workspace {
     pub sidebar_open: bool,
     pub device_panel: Entity<DevicePanel>,
     pub right_panel_open: bool,
+    pub terminal: Entity<TerminalDrawer>,
+    /// Driven by the debug automation hook.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    pub branch_toolbar: Entity<crate::branch_toolbar::BranchToolbar>,
+    /// A destructive confirmation waiting for an answer (`ConfirmDialogHost`).
+    confirm: Option<PendingConfirm>,
+    pub palette: Option<Entity<Palette>>,
+    /// Where focus returns when the palette closes (`finalFocus`).
+    palette_return: Option<gpui_kit::FocusHandle>,
+    _palette_events: Option<gpui_kit::Subscription>,
+}
+
+type ConfirmAction = dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
+
+struct PendingConfirm {
+    dialog: crate::dialog::Confirm,
+    on_confirm: Box<ConfirmAction>,
 }
 
 impl Workspace {
@@ -38,6 +57,11 @@ impl Workspace {
         let session = cx.new(Session::new);
         let composer = cx.new(|cx| Composer::new(session.clone(), window, cx));
         let sidebar = cx.new(|cx| Sidebar::new(session.clone(), window, cx));
+        let branch_toolbar =
+            cx.new(|cx| crate::branch_toolbar::BranchToolbar::new(session.clone(), window, cx));
+        composer.update(cx, |composer, _| {
+            composer.context_strip = Some(branch_toolbar.clone().into());
+        });
         let thread_view = cx.new(|cx| ThreadView::new(session.clone(), composer.clone(), cx));
         let device_panel = cx.new(|cx| DevicePanel::new(session.clone(), cx));
         let server_input =
@@ -45,6 +69,38 @@ impl Workspace {
         let pairing_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Paste a one-time token or pairing secret")
         });
+        let terminal = cx.new(|cx| TerminalDrawer::new(session.clone(), cx));
+        cx.subscribe(&terminal, |this, _, event: &ConfirmClose, cx| {
+            let thread_id = event.thread_id.clone();
+            let terminal_id = event.terminal_id.clone();
+            this.confirm = Some(PendingConfirm {
+                dialog: crate::dialog::Confirm {
+                    title: format!("Close terminal \"{}\"?", event.label).into(),
+                    description: Some(
+                        "This stops the running process and clears its history.".into(),
+                    ),
+                },
+                on_confirm: Box::new(move |this, window, cx| {
+                    this.terminal.update(cx, |drawer, cx| {
+                        drawer.close(&thread_id, &terminal_id, window, cx);
+                    });
+                }),
+            });
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&terminal, |this, terminal, cx| {
+            let open = terminal.read(cx).is_open(cx);
+            let available = terminal.read(cx).available(cx);
+            this.thread_view_entity.update(cx, |view, cx| {
+                if view.terminal_open != open || view.terminal_available != available {
+                    view.terminal_open = open;
+                    view.terminal_available = available;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         Self {
             session,
@@ -57,7 +113,97 @@ impl Workspace {
             sidebar_open: true,
             device_panel,
             right_panel_open: false,
+            terminal,
+            branch_toolbar,
+            confirm: None,
+            palette: None,
+            palette_return: None,
+            _palette_events: None,
         }
+    }
+
+    /// `commandPalette.toggle`.
+    pub fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_some() {
+            self.close_palette(false, window, cx);
+            return;
+        }
+        if self.session.read(cx).client().is_none() {
+            return;
+        }
+        self.palette_return = window.focused(cx);
+        let palette = cx.new(|cx| Palette::new(self.session.clone(), window, cx));
+        self._palette_events = Some(cx.subscribe_in(
+            &palette,
+            window,
+            |this, _, event: &PaletteEvent, window, cx| match event {
+                PaletteEvent::Close { focus_composer } => {
+                    this.close_palette(*focus_composer, window, cx);
+                }
+            },
+        ));
+        self.palette = Some(palette);
+        cx.notify();
+    }
+
+    fn close_palette(&mut self, focus_composer: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette = None;
+        self._palette_events = None;
+        match self.palette_return.take() {
+            Some(handle) if !focus_composer => window.focus(&handle, cx),
+            _ => self
+                .composer
+                .update(cx, |composer, cx| composer.focus(window, cx)),
+        }
+        cx.notify();
+    }
+
+    /// `chat.newLocal`: a new thread in the current project.
+    fn new_local_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let project = self.session.read(cx).current_project(cx);
+        if let Some(project) = project {
+            self.session
+                .update(cx, |session, cx| session.start_draft(project, cx));
+            self.composer
+                .update(cx, |composer, cx| composer.focus(window, cx));
+        }
+    }
+
+    pub fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_open = self.terminal.read(cx).is_open(cx);
+        self.terminal
+            .update(cx, |drawer, cx| drawer.toggle(window, cx));
+        if was_open {
+            self.composer
+                .update(cx, |composer, cx| composer.focus(window, cx));
+        }
+    }
+
+    /// Answers the pending confirmation: Confirm runs its action, Cancel just dismisses.
+    pub fn answer_confirm(&mut self, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pending) = self.confirm.take()
+            && accept
+        {
+            (pending.on_confirm)(self, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn confirm_dialog(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let pending = self.confirm.as_ref()?;
+        let theme = theme(cx).clone();
+        let cancel = cx.entity().downgrade();
+        let accept = cx.entity().downgrade();
+        Some(crate::dialog::render(
+            &pending.dialog,
+            &theme,
+            move |window, cx| {
+                let _ = cancel.update(cx, |this, cx| this.answer_confirm(false, window, cx));
+            },
+            move |window, cx| {
+                let _ = accept.update(cx, |this, cx| this.answer_confirm(true, window, cx));
+            },
+        ))
     }
 
     /// The header's right-panel toggle.
@@ -261,6 +407,7 @@ impl Render for Workspace {
         let theme = theme(cx).clone();
         let root = div()
             .id("workspace")
+            .relative()
             .size_full()
             .bg(theme.background)
             .font_family(UI_FONT)
@@ -275,6 +422,15 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &ToggleRightPanel, _, cx| {
                 this.toggle_right_panel(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTerminal, window, cx| {
+                this.toggle_terminal(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
+                this.toggle_palette(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewLocalThread, window, cx| {
+                this.new_local_thread(window, cx);
             }));
         match connection {
             Connection::Pairing { error, busy } => root.child(self.pairing_screen(error, busy, cx)),
@@ -306,10 +462,20 @@ impl Render for Workspace {
                             ),
                         )
                     })
+                    // The chat column: thread, then the terminal drawer across its width.
                     .child(
-                        self.thread_view
-                            .clone()
-                            .cached(StyleRefinement::default().flex_1().h_full().min_w_0()),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .h_full()
+                            .min_w_0()
+                            .child(
+                                self.thread_view
+                                    .clone()
+                                    .cached(StyleRefinement::default().flex_1().min_h_0().w_full()),
+                            )
+                            .child(self.terminal.clone()),
                     )
                     .when(self.right_panel_open, |row| {
                         row.child(
@@ -325,5 +491,7 @@ impl Render for Workspace {
                     }),
             ),
         }
+        .children(self.palette.clone())
+        .children(self.confirm_dialog(cx))
     }
 }

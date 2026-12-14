@@ -141,3 +141,37 @@ pub fn provider_icon(
         _ => icon("bot", size, theme.muted_foreground).into_any_element(),
     }
 }
+
+/// The web's tooltip-style popover (`PopoverPopup tooltipStyle`): `w-fit rounded-md text-xs
+/// shadow-md/5`, `py-1 px-2`, on the popover surface.
+pub struct Tip(SharedString);
+
+impl gpui_kit::Render for Tip {
+    fn render(
+        &mut self,
+        _: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> impl gpui_kit::IntoElement {
+        let theme = theme(cx);
+        div()
+            .font_family(crate::assets::UI_FONT)
+            .px_2()
+            .py_1()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .text_xs()
+            .text_color(theme.foreground)
+            .shadow_md()
+            .child(self.0.clone())
+    }
+}
+
+/// `.tooltip(tip("…"))`.
+pub fn tip(
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut gpui_kit::Window, &mut App) -> gpui_kit::AnyView + 'static {
+    let text = text.into();
+    move |_, cx| gpui_kit::AppContext::new(cx, |_| Tip(text.clone())).into()
+}

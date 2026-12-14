@@ -261,12 +261,21 @@ fn latest_slot(header: &[u8], file_len: u64, seen: u64) -> Option<Slot> {
 
 impl FrameRing {
     pub fn open(path: &std::path::Path) -> Option<Self> {
+        if !std::fs::metadata(path).ok()?.is_file() {
+            return None;
+        }
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(path)
             .ok()?;
         let meta = file.metadata().ok()?;
+        // `want_frames` writes into the header: never into a file that is not a frame ring (the
+        // path can come from a server).
+        let mut magic = [0u8; 4];
+        if !meta.is_file() || file.read_exact_at(&mut magic, 0).is_err() || &magic != RING_MAGIC {
+            return None;
+        }
         Some(Self {
             file,
             ino: meta.ino(),
@@ -394,6 +403,12 @@ impl RingWriter {
         if len > self.slot_bytes {
             // Readers check every slot against the file's length, so grow before advertising it.
             let slot_bytes = len.next_multiple_of(4096);
+            // Every slot moves: a reader that saw the old latest record must not copy from its
+            // new offset, so each record reads as unwritten until it is published again.
+            for slot in 0..RING_SLOTS as u64 {
+                self.file
+                    .write_all_at(&0u64.to_le_bytes(), 64 + 32 * slot)?;
+            }
             self.file
                 .set_len(RING_HDR + slot_bytes * RING_SLOTS as u64)?;
             self.file

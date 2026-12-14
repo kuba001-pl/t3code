@@ -149,6 +149,20 @@ pub fn relative(iso: &str, now: i64) -> String {
     }
 }
 
+/// The command palette's age (`formatRelativeTimeLabel`): "just now", "5m ago", "2h ago", "3d ago".
+pub fn relative_ago(iso: &str, now: i64) -> String {
+    let Some(at) = parse_iso(iso) else {
+        return String::new();
+    };
+    let seconds = (now - at).max(0);
+    match seconds {
+        0..60 => "just now".into(),
+        60..3_600 => format!("{}m ago", seconds / 60),
+        3_600..86_400 => format!("{}h ago", seconds / 3_600),
+        _ => format!("{}d ago", seconds / 86_400),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

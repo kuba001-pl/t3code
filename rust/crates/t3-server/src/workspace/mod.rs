@@ -346,9 +346,11 @@ async fn handle(state: &SharedState, tag: &str, payload: &Value) -> Result<Reply
             if !editor::is_known(opt_str(payload, "editor").unwrap_or_default()) {
                 return Err(wire::die(editor::editor_decode_error()));
             }
-            match editor::launch(payload) {
-                Ok(()) => success(Value::Null),
-                Err(error) => fail(error),
+            let payload = payload.clone();
+            match tokio::task::spawn_blocking(move || editor::launch(&payload)).await {
+                Ok(Ok(())) => success(Value::Null),
+                Ok(Err(error)) => fail(error),
+                Err(error) => return Err(wire::die(error.to_string())),
             }
         }
         "subscribeWorktreeSetup" => {

@@ -99,6 +99,9 @@ pub struct Session {
     pub thread: Entity<ThreadModel>,
     /// The permission mode a new thread starts in (the draft's "Full access" control).
     pub draft_runtime_mode: RuntimeMode,
+    /// Where a new thread runs (the draft's branch toolbar): the checkout on its branch, or a
+    /// new worktree from a base ref.
+    pub draft_workspace: WorkspaceStrategy,
     /// The last failed action, shown until the next one.
     pub notice: Option<SharedString>,
     /// `notice` says a send was refused while offline; it clears once the socket is back.
@@ -144,6 +147,7 @@ impl Session {
             selection: Selection::None,
             thread,
             draft_runtime_mode: RuntimeMode::FullAccess,
+            draft_workspace: WorkspaceStrategy::Root { branch: None },
             notice: None,
             notice_offline: false,
             responding: HashSet::new(),
@@ -701,7 +705,7 @@ impl Session {
             model_selection: model,
             runtime_mode: self.draft_runtime_mode,
             interaction_mode: InteractionMode::Default,
-            workspace_strategy: WorkspaceStrategy::Root { branch: None },
+            workspace_strategy: self.draft_workspace.clone(),
             initial_message: Some(InitialMessage {
                 message_id: Some(new_id()),
                 text: text.clone(),
