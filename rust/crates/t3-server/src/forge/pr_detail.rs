@@ -286,6 +286,19 @@ pub(super) async fn current_head(
     Ok(trimmed(&core.pr["headRefOid"]))
 }
 
+/// `getViewerPermissions` with `includeUpdateBranch`: the core read's access, with whether the
+/// viewer may update the branch now.
+pub(super) async fn viewer_permissions_with_branch(
+    settings: &Value,
+    project: &ListProject,
+    number: u64,
+) -> Result<Map<String, Value>, GitHubError> {
+    let core = read_core(settings, project, number).await?;
+    let mut access = core.access.clone();
+    access.can_update_branch = Some(core.comparison.as_ref().is_some_and(|(_, can)| *can));
+    Ok(viewer_permissions(&access))
+}
+
 /// The parts of `GitHubPullRequestCore` the detail reads past its row fields.
 struct Core {
     pr: Value,

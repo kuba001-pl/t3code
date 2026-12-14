@@ -193,6 +193,7 @@ pub async fn dispatch(
         | "pullRequests.reviewGuide" => READ,
         "pullRequests.generateReviewGuide" => OPERATE,
         "pullRequests.comment"
+        | "pullRequests.runAction"
         | "pullRequests.update"
         | "pullRequests.updateComment"
         | "pullRequests.submitReview"
@@ -249,9 +250,11 @@ pub async fn dispatch(
     if let Some(write) = tag.strip_prefix("pullRequests.")
         && WRITE == scope
     {
-        return Some(reply(
-            super::pr_writes::dispatch(state, write, &reference, payload).await,
-        ));
+        return Some(reply(if write == "runAction" {
+            super::pr_actions::dispatch(state, &reference, payload).await
+        } else {
+            super::pr_writes::dispatch(state, write, &reference, payload).await
+        }));
     }
     Some(match tag {
         "pullRequests.detail" => reply(super::pr_detail::detail(state, &reference).await),

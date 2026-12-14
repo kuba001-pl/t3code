@@ -1,0 +1,547 @@
+//! `PullRequestService.runAction` over GitHub (`runActionAndInvalidate`,
+//! `GitHubPullRequestApi.runPullRequestAction`): the service's refusals and permission read,
+//! then the mutation the action names; the reply is the pull request's summary when asked.
+//!
+//! Gaps: stack actions (`runGitHubStackAction`), `approve-workflows`, and rewriting the merge
+//! message without agent credits answer that this server cannot run them yet.
+
+use serde_json::{Map, Value, json};
+
+use super::github::documents as docs;
+use super::github::listing::{self, trimmed};
+use super::github::{self, GitHubError};
+use super::pr_details::{
+    github_project, operation_error, owner_name, read_viewer_access, viewer_permissions,
+};
+use super::pr_reads::{Ref, github_failure};
+use super::pr_writes::{node_id, pinned_head};
+use super::pull_requests::ListProject;
+use crate::SharedState;
+
+const ACTIONS: [&str; 11] = [
+    "merge",
+    "ready",
+    "draft",
+    "close",
+    "reopen",
+    "delete-branch",
+    "update-branch",
+    "enable-auto-merge",
+    "disable-auto-merge",
+    "revert",
+    "approve-workflows",
+];
+
+fn access_refusal(action: &str) -> &'static str {
+    match action {
+        "merge" => "You need write access on this repository to merge.",
+        "ready" => {
+            "You need write access on this repository, or to have opened this change request, to mark it ready for review."
+        }
+        "draft" => {
+            "You need write access on this repository, or to have opened this change request, to return it to a draft."
+        }
+        "close" => {
+            "You need write access on this repository, or to have opened this change request, to close it."
+        }
+        "update-branch" => {
+            "You need write access on this repository, or to have opened this change request, to update its branch."
+        }
+        "reopen" => {
+            "You need write access on this repository, or to have opened this change request, to reopen it."
+        }
+        "enable-auto-merge" => {
+            "Auto-merge needs write access on this repository, and the repository has to allow it."
+        }
+        "disable-auto-merge" => {
+            "You need write access on this repository to stop it being merged for you once it is ready."
+        }
+        "revert" => "You need write access on this repository to open a revert pull request.",
+        "delete-branch" => "You need write access on the source repository to delete its branch.",
+        _ => {
+            "You need write access on this repository to approve workflows from a fork pull request."
+        }
+    }
+}
+
+fn not_found(host: &str, operation: &str) -> GitHubError {
+    GitHubError::NotFound {
+        host: github::normalize_host(host),
+        operation: operation.to_owned(),
+        github_errors: Vec::new(),
+        credential: None,
+        account: None,
+        repository_visible: false,
+    }
+}
+
+fn refused(number: u64, reason: &str) -> GitHubError {
+    let message = match reason {
+        "open-pr" => {
+            format!("Close or merge pull request #{number} before deleting its source branch.")
+        }
+        "source-unavailable" => {
+            format!("GitHub did not report a complete source branch for pull request #{number}.")
+        }
+        "unsafe-branch" => {
+            "The source branch is a default or base branch and cannot be deleted here.".to_owned()
+        }
+        _ => "The source branch has new commits and was not deleted.".to_owned(),
+    };
+    GitHubError::Other {
+        tag: "GitHubBranchDeletionRefusedError",
+        message,
+        cause: None,
+    }
+}
+
+fn merge_method(method: Option<&str>) -> &'static str {
+    match method {
+        Some("squash") => "SQUASH",
+        Some("rebase") => "REBASE",
+        _ => "MERGE",
+    }
+}
+
+/// `toPullRequestActionSummary` of the pull request a mutation answered with.
+fn action_summary(raw: &Value) -> Option<Value> {
+    if !raw.is_object() {
+        return None;
+    }
+    let mut out = Map::new();
+    out.insert("number".into(), raw["number"].clone());
+    out.insert("title".into(), raw["title"].clone());
+    out.insert("url".into(), raw["url"].clone());
+    out.insert("headBranch".into(), raw["headRefName"].clone());
+    out.insert("baseBranch".into(), raw["baseRefName"].clone());
+    out.insert("state".into(), json!(listing::to_state(raw)));
+    out.insert("isDraft".into(), raw["isDraft"].clone());
+    out.insert("updatedAt".into(), raw["updatedAt"].clone());
+    out.insert("mergedAt".into(), json!(trimmed(&raw["mergedAt"])));
+    out.insert("closedAt".into(), json!(trimmed(&raw["closedAt"])));
+    out.insert("author".into(), super::pr_details::actor(&raw["author"]));
+    out.insert("headSha".into(), raw["headRefOid"].clone());
+    super::pr_detail::auto_merge_fields(raw, &mut out);
+    Some(Value::Object(out))
+}
+
+/// `toSummary(project, summary, observedAt, reply)`.
+fn to_summary(project: &ListProject, raw: &Value, observed_at: i64) -> Value {
+    let mut out = json!({
+        "provider": "github",
+        "projectId": project.project_id,
+        "repository": project.repository,
+        "number": raw["number"],
+        "title": raw["title"],
+        "url": raw["url"],
+        "state": raw["state"],
+        "headBranch": raw["headBranch"],
+        "baseBranch": raw["baseBranch"],
+        "closedAt": raw["closedAt"],
+        "mergedAt": raw["mergedAt"],
+        "updatedAt": raw["updatedAt"],
+        "observedAt": observed_at,
+        "isDraft": raw["isDraft"],
+        "author": raw["author"],
+    });
+    if let Some(head) = raw["headSha"]
+        .as_str()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        out["headSha"] = json!(head);
+    }
+    for key in ["autoMergeEnabled", "autoMergeMethod", "mergeQueue"] {
+        if !raw[key].is_null() {
+            out[key] = raw[key].clone();
+        }
+    }
+    out
+}
+
+async fn graphql(
+    settings: &Value,
+    project: &ListProject,
+    operation: &str,
+    document: &str,
+    variables: Value,
+) -> Result<Value, GitHubError> {
+    github::graphql(
+        settings,
+        &project.host,
+        operation,
+        document,
+        variables,
+        true,
+    )
+    .await
+}
+
+/// The mutation an action names; `Some` carries the pull request it answered with.
+async fn run(
+    settings: &Value,
+    project: &ListProject,
+    number: u64,
+    payload: &Value,
+    expected_head: Option<&str>,
+) -> Result<Option<Value>, GitHubError> {
+    let action = payload["action"].as_str().unwrap_or_default();
+    let (owner, name) = owner_name(&project.repository);
+    let op = "runPullRequestAction";
+    match action {
+        "delete-branch" => {
+            let op = "deletePullRequestBranch";
+            let data = graphql(
+                settings,
+                project,
+                op,
+                docs::PULL_REQUEST_BRANCH_TO_DELETE,
+                json!({"owner": owner, "name": name, "number": number}),
+            )
+            .await?;
+            let branch = &data["repository"]["pullRequest"];
+            if !branch.is_object() {
+                return Err(not_found(&project.host, op));
+            }
+            if branch["state"] == "OPEN" {
+                return Err(refused(number, "open-pr"));
+            }
+            let (Some(repository_id), Some(head), Some(head_oid)) = (
+                trimmed(&branch["headRepository"]["id"]),
+                trimmed(&branch["headRefName"]),
+                trimmed(&branch["headRefOid"]),
+            ) else {
+                return Err(refused(number, "source-unavailable"));
+            };
+            if branch["baseRefName"].as_str() == Some(head.as_str()) {
+                return Err(refused(number, "unsafe-branch"));
+            }
+            let reference = format!("refs/heads/{head}");
+            let source = graphql(
+                settings,
+                project,
+                op,
+                docs::PULL_REQUEST_SOURCE_BRANCH,
+                json!({"repositoryId": repository_id, "ref": reference}),
+            )
+            .await?;
+            let repository = &source["node"];
+            if repository["__typename"] != "Repository" {
+                return Err(refused(number, "source-unavailable"));
+            }
+            if repository["ref"].is_null() {
+                return Ok(None);
+            }
+            if repository["defaultBranchRef"].is_null()
+                || repository["defaultBranchRef"]["name"].as_str() == Some(head.as_str())
+            {
+                return Err(refused(number, "unsafe-branch"));
+            }
+            if repository["ref"]["target"]["oid"].as_str() != Some(head_oid.as_str()) {
+                return Err(refused(number, "head-changed"));
+            }
+            graphql(settings, project, op, docs::DELETE_PULL_REQUEST_BRANCH, json!({"input": {
+                "repositoryId": repository_id,
+                "refUpdates": [{"name": reference, "beforeOid": head_oid, "afterOid": "0000000000000000000000000000000000000000"}],
+            }}))
+            .await?;
+            Ok(None)
+        }
+        "revert" => {
+            let op = "revertPullRequest";
+            let id = node_id(settings, project, number, op).await?;
+            graphql(
+                settings,
+                project,
+                op,
+                docs::REVERT_PULL_REQUEST,
+                json!({"pullRequestId": id}),
+            )
+            .await?;
+            Ok(None)
+        }
+        "ready" | "draft" | "close" | "reopen" => {
+            let (document, field) = match action {
+                "ready" => (
+                    docs::MARK_PULL_REQUEST_READY_FOR_REVIEW,
+                    "markPullRequestReadyForReview",
+                ),
+                "draft" => (
+                    docs::CONVERT_PULL_REQUEST_TO_DRAFT,
+                    "convertPullRequestToDraft",
+                ),
+                "close" => (docs::CLOSE_PULL_REQUEST, "closePullRequest"),
+                _ => (docs::REOPEN_PULL_REQUEST, "reopenPullRequest"),
+            };
+            let id = node_id(settings, project, number, op).await?;
+            let data = graphql(
+                settings,
+                project,
+                op,
+                document,
+                json!({"pullRequestId": id}),
+            )
+            .await?;
+            Ok(action_summary(&data[field]["pullRequest"]))
+        }
+        _ => {
+            let data = github::graphql_tolerating(
+                settings,
+                &project.host,
+                op,
+                docs::PULL_REQUEST_ACTION_STATE,
+                json!({"owner": owner, "name": name, "number": number, "headRef": format!("refs/pull/{number}/head")}),
+                true,
+                |errors| errors.iter().all(super::pr_detail::is_missing_pull_ref),
+            )
+            .await?;
+            let repository = &data["repository"];
+            let state = &repository["pullRequest"];
+            if !repository.is_object() || !state.is_object() {
+                return Err(not_found(&project.host, op));
+            }
+            let id = state["id"].clone();
+            if action == "disable-auto-merge" {
+                return Ok(if state["isInMergeQueue"] == json!(true) {
+                    let data = graphql(
+                        settings,
+                        project,
+                        op,
+                        docs::DEQUEUE_PULL_REQUEST,
+                        json!({"pullRequestId": id}),
+                    )
+                    .await?;
+                    action_summary(&data["dequeuePullRequest"]["mergeQueueEntry"]["pullRequest"])
+                } else {
+                    let data = graphql(
+                        settings,
+                        project,
+                        op,
+                        docs::DISABLE_PULL_REQUEST_AUTO_MERGE,
+                        json!({"pullRequestId": id}),
+                    )
+                    .await?;
+                    action_summary(&data["disablePullRequestAutoMerge"]["pullRequest"])
+                });
+            }
+            if action == "update-branch" {
+                if state["baseRef"]["compare"]["behindBy"] == json!(0) {
+                    return Ok(None);
+                }
+                let method = if payload["updateMethod"] == "rebase" {
+                    "REBASE"
+                } else {
+                    "MERGE"
+                };
+                let data = graphql(
+                    settings,
+                    project,
+                    op,
+                    docs::UPDATE_PULL_REQUEST_BRANCH,
+                    json!({
+                        "pullRequestId": id,
+                        "expectedHeadOid": state["headRefOid"],
+                        "updateMethod": method,
+                    }),
+                )
+                .await?;
+                return Ok(action_summary(
+                    &data["updatePullRequestBranch"]["pullRequest"],
+                ));
+            }
+            let ready = state["mergeStateStatus"]
+                .as_str()
+                .is_some_and(|s| matches!(s, "CLEAN" | "HAS_HOOKS" | "UNSTABLE"));
+            let queue = state["isMergeQueueEnabled"] == json!(true);
+            if queue && (ready || repository["autoMergeAllowed"] != json!(true)) {
+                let expected = expected_head
+                    .map(Value::from)
+                    .unwrap_or_else(|| state["headRefOid"].clone());
+                let data = graphql(
+                    settings,
+                    project,
+                    op,
+                    docs::ENQUEUE_PULL_REQUEST,
+                    json!({"input": {
+                        "pullRequestId": id,
+                        "expectedHeadOid": expected,
+                    }}),
+                )
+                .await?;
+                return Ok(action_summary(
+                    &data["enqueuePullRequest"]["mergeQueueEntry"]["pullRequest"],
+                ));
+            }
+            let auto = queue || (action == "enable-auto-merge" && !ready);
+            let mut merge = json!({
+                "pullRequestId": id,
+                "mergeMethod": merge_method(payload["mergeMethod"].as_str()),
+            });
+            if let Some(head) = expected_head {
+                merge["expectedHeadOid"] = json!(head);
+            }
+            Ok(if auto {
+                let data = graphql(
+                    settings,
+                    project,
+                    op,
+                    docs::ENABLE_PULL_REQUEST_AUTO_MERGE,
+                    json!({"input": merge}),
+                )
+                .await?;
+                action_summary(&data["enablePullRequestAutoMerge"]["pullRequest"])
+            } else {
+                let data = graphql(
+                    settings,
+                    project,
+                    op,
+                    docs::MERGE_PULL_REQUEST,
+                    json!({"input": merge}),
+                )
+                .await?;
+                action_summary(&data["mergePullRequest"]["pullRequest"])
+            })
+        }
+    }
+}
+
+/// `runAction`'s refusals, then the action; a summary when the action answered with one.
+async fn run_action(
+    state: &SharedState,
+    project: &ListProject,
+    reference: &Ref,
+    payload: &Value,
+) -> Result<Option<Value>, Value> {
+    let operation = "runAction";
+    let action = payload["action"].as_str().unwrap_or_default();
+    let stack = !payload["stackNumber"].is_null();
+    if stack {
+        let auto = matches!(action, "enable-auto-merge" | "disable-auto-merge");
+        if !(matches!(action, "merge" | "update-branch") || auto)
+            || (payload["expectedStackHeads"].is_null() && action != "disable-auto-merge")
+            || (action == "update-branch" && payload["updateMethod"] != "rebase")
+        {
+            return Err(operation_error(
+                operation,
+                "This stack action is not supported or has no expected head revision.",
+            ));
+        }
+    }
+    if !ACTIONS.contains(&action) {
+        return Err(operation_error(
+            operation,
+            &format!("This host cannot {action} a change request."),
+        ));
+    }
+    let settings = crate::forge::settings(state);
+    let number = reference.number;
+    if action == "delete-branch" {
+        verify_credential(&settings, project).await?;
+    }
+    let viewer = if action == "update-branch" {
+        match super::pr_detail::viewer_permissions_with_branch(&settings, project, number).await {
+            Ok(viewer) => Ok(viewer),
+            Err(error)
+                if !matches!(
+                    error.tag(),
+                    "GitHubApiRateLimitError" | "SourceControlRateLimitPausedError"
+                ) =>
+            {
+                read_viewer_access(&settings, project, number)
+                    .await
+                    .map(|a| viewer_permissions(&a))
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        read_viewer_access(&settings, project, number)
+            .await
+            .map(|a| viewer_permissions(&a))
+    }
+    .map_err(|e| github_failure(operation, "getViewerPermissions", &e))?;
+    let stack_rebase = stack && action == "update-branch";
+    let permitted = if stack_rebase {
+        viewer.get("stackRebase") == Some(&json!(true))
+    } else {
+        viewer
+            .get("actions")
+            .and_then(Value::as_array)
+            .is_some_and(|actions| actions.iter().any(|a| a == action))
+    };
+    if !permitted {
+        return Err(operation_error(operation, access_refusal(action)));
+    }
+    if let Some(method) = payload["updateMethod"].as_str()
+        && !stack_rebase
+        && !viewer
+            .get("updateMethods")
+            .and_then(Value::as_array)
+            .is_some_and(|methods| methods.iter().any(|m| m == method))
+    {
+        return Err(operation_error(operation, access_refusal("update-branch")));
+    }
+    let expected = pinned_head(
+        &settings,
+        project,
+        number,
+        payload["expectedHeadSha"].as_str(),
+        operation,
+    )
+    .await?;
+    if stack || action == "approve-workflows" {
+        return Err(operation_error(
+            operation,
+            "This action is not supported by this server yet.",
+        ));
+    }
+    let observed_at = crate::time::now_ms();
+    let summary = run(&settings, project, number, payload, expected.as_deref())
+        .await
+        .map_err(|e| github_failure(operation, "runAction", &e))?;
+    Ok(summary.map(|raw| to_summary(project, &raw, observed_at)))
+}
+
+/// `withVerifiedCredential` for a branch deletion: the repository's credential is verified once
+/// per ten minutes before it deletes anything.
+async fn verify_credential(settings: &Value, project: &ListProject) -> Result<(), Value> {
+    static VERIFIED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
+        std::sync::OnceLock::new();
+    let verified = VERIFIED.get_or_init(Default::default);
+    let key = format!(
+        "{}\0{}",
+        project.host.to_lowercase(),
+        project.repository.to_lowercase()
+    );
+    let now = crate::time::now_ms();
+    if verified
+        .lock()
+        .expect("verified credentials")
+        .get(&key)
+        .is_some_and(|at| now - at < 10 * 60_000)
+    {
+        return Ok(());
+    }
+    super::pr_reads::routing_identity_of(settings, &project.host).await?;
+    verified
+        .lock()
+        .expect("verified credentials")
+        .insert(key, now);
+    Ok(())
+}
+
+/// `runActionAndInvalidate`: readers refresh whether the action ran or was refused.
+pub async fn dispatch(
+    state: &SharedState,
+    reference: &Ref,
+    payload: &Value,
+) -> Result<Value, Value> {
+    let project = github_project(state, reference).await?;
+    let result = run_action(state, &project, reference, payload).await;
+    super::pull_requests::refresh_after_mutation(state, payload).await;
+    let summary = result?;
+    Ok(if payload["replyWithSummary"] == json!(true) {
+        summary.unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    })
+}

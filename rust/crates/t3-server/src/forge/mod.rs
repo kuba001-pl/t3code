@@ -8,6 +8,7 @@ pub mod github;
 pub mod identity;
 pub mod issue_trackers;
 pub mod kinds;
+pub mod pr_actions;
 pub mod pr_activity;
 pub mod pr_detail;
 pub mod pr_details;
