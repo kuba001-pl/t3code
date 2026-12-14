@@ -12,7 +12,7 @@ use gpui_kit::{
     App, AppContext, Context, Entity, EventEmitter, FollowMode, ListAlignment, ListState,
     SharedString, Task, px,
 };
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use t3_client::store::{NeedsResync, RowsChange, ShellState, ThreadChange, ThreadDetail};
 use t3_client::t3_protocol::commands::{
     Command, InitialMessage, MessageDispatch, RuntimeRequestRespond, ThreadLaunch,
@@ -90,6 +90,13 @@ pub struct Session {
     pub providers: Vec<ServerProvider>,
     /// The server's environment label, shown on every sidebar card.
     pub environment_label: Option<String>,
+    /// The server's environment id and advertised capabilities (`config.environment`).
+    pub environment_id: Option<String>,
+    pub capabilities: Option<t3_client::t3_protocol::http::EnvironmentCapabilities>,
+    /// The server's resolved keybindings (defaults merged with the user's overrides).
+    pub keybindings: Option<Vec<Value>>,
+    /// `settings.favorites` as `(provider instance, model slug)`, in the order they were added.
+    pub favorites: Vec<(String, String)>,
     pub shell: ShellState,
     /// Bumped whenever `shell` changes, so views can skip unrelated notifications.
     pub shell_version: u64,
@@ -104,8 +111,6 @@ pub struct Session {
     pub draft_workspace: WorkspaceStrategy,
     /// The last failed action, shown until the next one.
     pub notice: Option<SharedString>,
-    /// `notice` says a send was refused while offline; it clears once the socket is back.
-    notice_offline: bool,
     /// Approvals and questions answered (or being answered) this connection; their buttons are
     /// disabled so one click sends one response (`respondingRequestIds`).
     pub responding: HashSet<String>,
@@ -141,6 +146,10 @@ impl Session {
             media: None,
             providers: Vec::new(),
             environment_label: None,
+            environment_id: None,
+            capabilities: None,
+            keybindings: None,
+            favorites: Vec::new(),
             shell: ShellState::default(),
             shell_version: 0,
             config_version: 0,
@@ -149,7 +158,6 @@ impl Session {
             draft_runtime_mode: RuntimeMode::FullAccess,
             draft_workspace: WorkspaceStrategy::Root { branch: None },
             notice: None,
-            notice_offline: false,
             responding: HashSet::new(),
             interrupting: None,
             reconnect_warning: false,
@@ -377,9 +385,6 @@ impl Session {
         } else {
             self.reconnect_timer = None;
             self.reconnect_warning = false;
-            if status == ConnectionStatus::Connected && std::mem::take(&mut self.notice_offline) {
-                self.notice = None;
-            }
         }
         cx.notify();
     }
@@ -428,7 +433,25 @@ impl Session {
                     ServerConfigEvent::Snapshot { config }
                     | ServerConfigEvent::CompactSnapshot { config } => {
                         self.environment_label = Some(config.environment.label.clone());
+                        self.environment_id = Some(config.environment.environment_id.clone());
+                        self.capabilities = Some(config.environment.capabilities.clone());
+                        crate::keybindings::apply(&config.keybindings, cx);
+                        self.keybindings = Some(config.keybindings);
+                        if let Some(settings) = &config.settings {
+                            self.favorites = parse_favorites(settings);
+                        }
                         self.providers = config.providers;
+                        changed = true;
+                    }
+                    ServerConfigEvent::KeybindingsUpdated { payload } => {
+                        if let Some(resolved) = payload["keybindings"].as_array() {
+                            crate::keybindings::apply(resolved, cx);
+                            self.keybindings = Some(resolved.clone());
+                            changed = true;
+                        }
+                    }
+                    ServerConfigEvent::SettingsUpdated { payload } => {
+                        self.favorites = parse_favorites(&payload["settings"]);
                         changed = true;
                     }
                     ServerConfigEvent::ProviderStatuses { payload } => {
@@ -631,17 +654,17 @@ impl Session {
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.can_send() {
-            self.notice = Some(
-                "Not connected: message not sent. Reconnecting to the environment; try again once \
-                 it is connected."
-                    .into(),
+            crate::toast::show(
+                crate::toast::Toast::new(
+                    crate::toast::Kind::Warning,
+                    "Not connected: message not sent",
+                )
+                .description("Reconnecting to the environment. Try again once it is connected."),
+                cx,
             );
-            self.notice_offline = true;
-            cx.notify();
             return false;
         }
         self.notice = None;
-        self.notice_offline = false;
         let selection = self.selection.clone();
         match selection.clone() {
             Selection::Thread(thread_id) => {
@@ -892,6 +915,57 @@ impl Session {
                     cx.notify();
                 });
             }
+        })
+        .detach();
+    }
+
+    pub fn is_favorite(&self, provider: &str, model: &str) -> bool {
+        self.favorites
+            .iter()
+            .any(|(p, m)| p == provider && m == model)
+    }
+
+    /// `useToggleEnvironmentModelFavorite`: sends the desired state (not a toggle) so two
+    /// clients starring at once don't cancel out. Shown at once; the server's
+    /// `settingsUpdated` then confirms it, or a failure puts it back.
+    pub fn toggle_favorite(&mut self, provider: &str, model: &str, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let favorite = !self.is_favorite(provider, model);
+        let entry = (provider.to_owned(), model.to_owned());
+        if favorite {
+            self.favorites.push(entry.clone());
+        } else {
+            self.favorites.retain(|existing| *existing != entry);
+        }
+        self.config_version += 1;
+        cx.notify();
+        let input = json!({ "patch": { "setModelFavorites": [
+            { "provider": provider, "model": model, "favorite": favorite }
+        ] } });
+        let request =
+            bridge::spawn(
+                async move { client.call::<Value>("server.updateSettings", input).await },
+            );
+        cx.spawn(async move |this, cx| {
+            if matches!(request.await, Some(Ok(_))) {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if favorite {
+                    this.favorites.retain(|existing| *existing != entry);
+                } else if !this.favorites.contains(&entry) {
+                    this.favorites.push(entry);
+                }
+                this.config_version += 1;
+                cx.notify();
+                crate::toast::show(
+                    crate::toast::Toast::new(crate::toast::Kind::Error, "Favorites not saved")
+                        .description("Could not save model preferences. Try again."),
+                    cx,
+                );
+            });
         })
         .detach();
     }
@@ -1202,4 +1276,21 @@ fn new_list_state(count: usize) -> ListState {
     let state = ListState::new(count, ListAlignment::Top, px(800.));
     state.set_follow_mode(FollowMode::Tail);
     state
+}
+
+fn parse_favorites(settings: &Value) -> Vec<(String, String)> {
+    settings["favorites"]
+        .as_array()
+        .map(|favorites| {
+            favorites
+                .iter()
+                .filter_map(|favorite| {
+                    Some((
+                        favorite["provider"].as_str()?.to_owned(),
+                        favorite["model"].as_str()?.to_owned(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }

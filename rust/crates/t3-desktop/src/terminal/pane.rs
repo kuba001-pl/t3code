@@ -469,7 +469,7 @@ impl Render for TerminalPane {
                         (handle, metrics)
                     },
                     move |bounds, (handle, metrics), window, cx| {
-                        let started = super::frames::start();
+                        let started = crate::frames::start();
                         let emulator = lock(&handle.emulator);
                         let anchor = emulator.history_len() > 0;
                         let origin_y =
@@ -482,7 +482,7 @@ impl Render for TerminalPane {
                         paint::paint(&emulator, bounds, metrics, &colors, focused, window, cx);
                         paint::paint_scrollbar(&emulator, bounds, theme(cx), window);
                         drop(emulator);
-                        super::frames::record(started);
+                        crate::frames::TERMINAL.record(started);
                         register_drag(selecting, entity, window);
                     },
                 )

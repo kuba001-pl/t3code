@@ -23,7 +23,7 @@ use crate::{NewLocalThread, TogglePalette, ToggleRightPanel, ToggleSidebar};
 pub struct Workspace {
     pub session: Entity<Session>,
     /// Driven by the debug automation hook.
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    #[cfg_attr(not(automation), allow(dead_code))]
     pub composer: Entity<Composer>,
     sidebar: AnyView,
     thread_view: AnyView,
@@ -35,14 +35,18 @@ pub struct Workspace {
     pub right_panel_open: bool,
     pub terminal: Entity<TerminalDrawer>,
     /// Driven by the debug automation hook.
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    #[cfg_attr(not(automation), allow(dead_code))]
     pub branch_toolbar: Entity<crate::branch_toolbar::BranchToolbar>,
     /// A destructive confirmation waiting for an answer (`ConfirmDialogHost`).
     confirm: Option<PendingConfirm>,
     pub palette: Option<Entity<Palette>>,
+    /// The palette playing its close transition, gone after `palette::MOTION`.
+    palette_leaving: Option<Entity<Palette>>,
     /// Where focus returns when the palette closes (`finalFocus`).
     palette_return: Option<gpui_kit::FocusHandle>,
     _palette_events: Option<gpui_kit::Subscription>,
+    pub activity: Entity<crate::activity::Activity>,
+    pub toasts: Entity<crate::toast::Toasts>,
 }
 
 type ConfirmAction = dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
@@ -102,6 +106,8 @@ impl Workspace {
         })
         .detach();
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
+        let activity = cx.new(|cx| crate::activity::Activity::new(session.clone(), window, cx));
+        let toasts = crate::toast::stack(cx);
         Self {
             session,
             composer,
@@ -117,9 +123,17 @@ impl Workspace {
             branch_toolbar,
             confirm: None,
             palette: None,
+            palette_leaving: None,
             palette_return: None,
             _palette_events: None,
+            activity,
+            toasts,
         }
+    }
+
+    fn record_interaction(&mut self, cx: &mut Context<Self>) {
+        self.activity
+            .update(cx, crate::activity::Activity::record_interaction);
     }
 
     /// `commandPalette.toggle`.
@@ -147,8 +161,21 @@ impl Workspace {
     }
 
     fn close_palette(&mut self, focus_composer: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette = None;
         self._palette_events = None;
+        if let Some(palette) = self.palette.take() {
+            palette.update(cx, Palette::leave);
+            self.palette_leaving = Some(palette.clone());
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(crate::palette::MOTION).await;
+                this.update(cx, |this, cx| {
+                    if this.palette_leaving.as_ref() == Some(&palette) {
+                        this.palette_leaving = None;
+                        cx.notify();
+                    }
+                })
+            })
+            .detach();
+        }
         match self.palette_return.take() {
             Some(handle) if !focus_composer => window.focus(&handle, cx),
             _ => self
@@ -403,6 +430,7 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::frames::frame_started();
         let connection = self.session.read(cx).connection.clone();
         let theme = theme(cx).clone();
         let root = div()
@@ -411,6 +439,11 @@ impl Render for Workspace {
             .size_full()
             .bg(theme.background)
             .font_family(UI_FONT)
+            // `pointermove`, `keydown`, `wheel`: the activity report's recent-interaction signal.
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.record_interaction(cx)))
+            .on_mouse_move(cx.listener(|this, _, _, cx| this.record_interaction(cx)))
+            .on_scroll(cx.listener(|this, _, _, cx| this.record_interaction(cx)))
+            .capture_key_down(cx.listener(|this, _, _, cx| this.record_interaction(cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.sidebar_open = !this.sidebar_open;
                 let open = this.sidebar_open;
@@ -491,7 +524,15 @@ impl Render for Workspace {
                     }),
             ),
         }
+        .children(self.palette_leaving.clone())
         .children(self.palette.clone())
         .children(self.confirm_dialog(cx))
+        .child(self.toasts.clone())
+        // Painted last: closes the automation frame log's timing of this frame.
+        .child(
+            gpui_kit::canvas(|_, _, _| {}, |_, _, _, _| crate::frames::frame_painted())
+                .absolute()
+                .size_0(),
+        )
     }
 }

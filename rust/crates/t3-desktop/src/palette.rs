@@ -6,10 +6,10 @@
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, BoxShadow, Context, Entity, EventEmitter, FontWeight,
-    HighlightStyle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledText, Subscription,
-    Window, div, point, px, relative,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, BoxShadow, Context, Entity,
+    EventEmitter, FontWeight, HighlightStyle, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    StyledText, Subscription, Window, div, point, px, relative,
 };
 use serde_json::Value;
 use t3_client::t3_protocol::common::{ProjectId, ThreadId};
@@ -85,7 +85,8 @@ struct Item {
     terms: Vec<String>,
     detail: Detail,
     timestamp: Option<String>,
-    shortcut: Option<&'static str>,
+    /// The web's label spec (`mod+shift+n`), from the server's keybindings when it sent them.
+    shortcut: Option<String>,
     submenu: bool,
     /// Listed last in its group (the open thread).
     secondary: bool,
@@ -110,8 +111,14 @@ pub struct Palette {
     root_query: String,
     highlight: Option<String>,
     scroll: ScrollHandle,
+    /// Set while the close transition plays; the workspace drops the palette after `MOTION`.
+    leaving: bool,
     _subscriptions: Vec<Subscription>,
 }
+
+/// `transition-all duration-200 ease-in-out` on the backdrop and popup. GPUI can't scale a div,
+/// so the popup's `scale-98` start is left out; both fade.
+pub const MOTION: std::time::Duration = std::time::Duration::from_millis(200);
 
 impl EventEmitter<PaletteEvent> for Palette {}
 
@@ -135,8 +142,14 @@ impl Palette {
             root_query: String::new(),
             highlight: None,
             scroll: ScrollHandle::new(),
+            leaving: false,
             _subscriptions: subscriptions,
         }
+    }
+
+    pub fn leave(&mut self, cx: &mut Context<Self>) {
+        self.leaving = true;
+        cx.notify();
     }
 
     fn query(&self, cx: &App) -> String {
@@ -168,7 +181,7 @@ impl Palette {
     }
 
     /// Automation: types into the search field.
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    #[cfg_attr(not(automation), allow(dead_code))]
     pub fn set_query(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.input
             .update(cx, |input, cx| input.set_value(query, window, cx));
@@ -237,7 +250,12 @@ impl Palette {
             .collect()
     }
 
-    fn action_items(&self, session: &Session, current_project: Option<&ProjectId>) -> Vec<Item> {
+    fn action_items(
+        &self,
+        session: &Session,
+        current_project: Option<&ProjectId>,
+        cx: &App,
+    ) -> Vec<Item> {
         let mut items = Vec::new();
         if !session.shell.projects.is_empty() {
             if let Some(project) = current_project.and_then(|id| {
@@ -263,7 +281,7 @@ impl Palette {
                     title: title.into(),
                     detail: Detail::None,
                     timestamp: None,
-                    shortcut: Some("mod+shift+n"),
+                    shortcut: crate::keybindings::shortcut("chat.newLocal", "mod+shift+n", cx),
                     submenu: false,
                     secondary: false,
                     act: Act::NewThread(project.id.clone()),
@@ -310,7 +328,7 @@ impl Palette {
             .to_vec(),
             detail: Detail::None,
             timestamp: None,
-            shortcut: Some("mod+alt+shift+a"),
+            shortcut: crate::keybindings::shortcut("appearance.cycle", "mod+alt+shift+a", cx),
             submenu: true,
             secondary: false,
             act: Act::Open(View::Appearance),
@@ -389,7 +407,7 @@ impl Palette {
             .to_lowercase();
         let current_project = session.current_project(cx);
         let now = crate::time::now();
-        let actions = self.action_items(session, current_project.as_ref());
+        let actions = self.action_items(session, current_project.as_ref(), cx);
         let view_groups = match self.view {
             View::Root => {
                 let current_thread = match &session.selection {
@@ -988,9 +1006,9 @@ impl Palette {
                         .child(stamp),
                 )
             })
-            .when_some(item.shortcut, |row, spec| {
+            .when_some(item.shortcut.clone(), |row, spec| {
                 row.child(div().flex().flex_none().ml_auto().gap_1().children(
-                    shortcut_keys(spec).into_iter().map(|key| {
+                    shortcut_keys(&spec).into_iter().map(|key| {
                         kbd(key, theme.foreground.opacity(0.07), theme.muted_foreground)
                     }),
                 ))
@@ -1160,15 +1178,16 @@ impl Render for Palette {
             .pt(top)
             .pb(viewport * 0.1)
             .bg(backdrop)
-            .occlude()
-            .on_mouse_down(
-                gpui_kit::MouseButton::Left,
-                cx.listener(|_, _, _, cx| {
-                    cx.emit(PaletteEvent::Close {
-                        focus_composer: false,
-                    });
-                }),
-            )
+            .when(!self.leaving, |backdrop| {
+                backdrop.occlude().on_mouse_down(
+                    gpui_kit::MouseButton::Left,
+                    cx.listener(|_, _, _, cx| {
+                        cx.emit(PaletteEvent::Close {
+                            focus_composer: false,
+                        });
+                    }),
+                )
+            })
             .child(
                 div()
                     .id("command-palette-popup")
@@ -1186,8 +1205,10 @@ impl Render for Palette {
                     .bg(theme.background)
                     .shadow(shadows)
                     .text_color(theme.foreground)
-                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
+                    .when(!self.leaving, |popup| {
+                        popup.on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                     })
                     .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         this.on_key(event, window, cx);
@@ -1241,6 +1262,19 @@ impl Render for Palette {
                             .into_any_element()
                     })
                     .child(self.footer(&theme)),
+            )
+            .with_animation(
+                if self.leaving {
+                    "command-palette-leave"
+                } else {
+                    "command-palette-enter"
+                },
+                // Tailwind `ease-in-out`.
+                Animation::new(MOTION).with_easing(crate::toast::cubic_bezier(0.4, 0., 0.2, 1.)),
+                {
+                    let leaving = self.leaving;
+                    move |palette, delta| palette.opacity(if leaving { 1. - delta } else { delta })
+                },
             )
     }
 }
