@@ -228,7 +228,11 @@ async fn turn_diff(state: &SharedState, tag: &str, payload: &Value) -> Reply {
         .get("threadId")
         .and_then(Value::as_str)
         .filter(|id| !id.trim().is_empty());
-    let from = if full { Some(0) } else { count("fromTurnCount") };
+    let from = if full {
+        Some(0)
+    } else {
+        count("fromTurnCount")
+    };
     let (Some(thread_id), Some(from), Some(to)) = (thread_id, from, count("toTurnCount")) else {
         return Reply::Exit(die(format!("Invalid {tag} payload")));
     };

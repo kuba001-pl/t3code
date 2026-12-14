@@ -50,7 +50,10 @@ impl Prepared {
 pub fn is_intermediate_baseline(checkpoint: &Value) -> bool {
     checkpoint["appRunOrdinal"].is_null()
         && checkpoint["runId"].is_null()
-        && checkpoint["ordinalWithinScope"].as_i64().unwrap_or_default() > 0
+        && checkpoint["ordinalWithinScope"]
+            .as_i64()
+            .unwrap_or_default()
+            > 0
 }
 
 /// The `rewindHandoff` of `getCheckpointRollbackContext`: the full-thread summary that started
@@ -129,10 +132,16 @@ pub fn is_restore_isolated(
         let mut trailing = Vec::new();
         loop {
             if let Ok(resolved) = std::fs::canonicalize(&cursor) {
-                return trailing.iter().rev().fold(resolved, |path, name| path.join(name));
+                return trailing
+                    .iter()
+                    .rev()
+                    .fold(resolved, |path, name| path.join(name));
             }
             let Some(parent) = cursor.parent().map(Path::to_path_buf) else {
-                return trailing.iter().rev().fold(cursor, |path, name| path.join(name));
+                return trailing
+                    .iter()
+                    .rev()
+                    .fold(cursor, |path, name| path.join(name));
             };
             if let Some(name) = cursor.file_name() {
                 trailing.push(name.to_owned());
@@ -329,11 +338,14 @@ pub fn prepare(
         return Err(invalid);
     };
     let restore_files = request["restoreFiles"].as_bool() != Some(false);
-    let status = str_field(&checkpoint, "status").unwrap_or_default().to_owned();
+    let status = str_field(&checkpoint, "status")
+        .unwrap_or_default()
+        .to_owned();
     if provider_thread["providerSessionId"].is_null()
         || scope["repositoryPath"].is_string()
         || str_field(&checkpoint, "scopeId") != str_field(&scope, "id")
-        || !(status == "ready" || (!restore_files && matches!(status.as_str(), "error" | "missing")))
+        || !(status == "ready"
+            || (!restore_files && matches!(status.as_str(), "error" | "missing")))
     {
         return Err(invalid);
     }
@@ -345,8 +357,9 @@ pub fn prepare(
     }
     let sql_error = |_| Invalid("unexpected-failure");
     let intermediate_baseline = is_intermediate_baseline(&checkpoint);
-    let rewind_handoff = rewind_handoff(connection, thread_id, &provider_thread, &checkpoint, &scope)
-        .map_err(sql_error)?;
+    let rewind_handoff =
+        rewind_handoff(connection, thread_id, &provider_thread, &checkpoint, &scope)
+            .map_err(sql_error)?;
     if intermediate_baseline
         && (restore_files
             || rewind_handoff
@@ -360,7 +373,9 @@ pub fn prepare(
         .or_else(|| checkpoint["ordinalWithinScope"].as_i64())
         .unwrap_or_default();
     let scope_record = super::checkpoints::Scope::from_payload(&scope);
-    if restore_files && !is_restore_isolated(connection, &thread, &scope_record.cwd).map_err(sql_error)? {
+    if restore_files
+        && !is_restore_isolated(connection, &thread, &scope_record.cwd).map_err(sql_error)?
+    {
         return Err(Invalid("shared-workspace"));
     }
     if restore_files && status != "ready" {
@@ -370,7 +385,9 @@ pub fn prepare(
         scope: scope_record.clone(),
         checkpoint_ref: str_field(&checkpoint, "ref").unwrap_or_default().to_owned(),
         status: status.clone(),
-        ordinal: checkpoint["ordinalWithinScope"].as_i64().unwrap_or_default(),
+        ordinal: checkpoint["ordinalWithinScope"]
+            .as_i64()
+            .unwrap_or_default(),
     });
     let target_attempt: Option<(String, Option<String>)> = connection
         .query_row(
@@ -547,7 +564,10 @@ pub fn events(prepared: &Prepared, snapshot: &Value) -> Vec<Event> {
         .driver(str_field(provider_thread, "driver"))
         .instance(instance),
     );
-    let rewind_id = prepared.rewind_handoff.as_ref().and_then(|h| str_field(h, "id"));
+    let rewind_id = prepared
+        .rewind_handoff
+        .as_ref()
+        .and_then(|h| str_field(h, "id"));
     let handoffs = prepared.rewind_handoff.iter().chain(
         prepared
             .discarded_handoffs

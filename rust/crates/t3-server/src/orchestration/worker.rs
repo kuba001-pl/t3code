@@ -811,4 +811,3 @@ async fn fail_run(orchestrator: &Orchestrator, thread_id: &str, run_id: &str, _r
     }
     let _ = orchestrator.engine.write(events, Vec::new()).await;
 }
-

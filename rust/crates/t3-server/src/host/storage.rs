@@ -186,7 +186,9 @@ pub fn start_cleanup(state: &SharedState) {
             match published.recv().await {
                 Ok(batch) => {
                     if let crate::orchestration::engine::Published::Thread { events, .. } = &*batch
-                        && events.iter().any(|stored| stored.event.kind == "thread.deleted")
+                        && events
+                            .iter()
+                            .any(|stored| stored.event.kind == "thread.deleted")
                     {
                         deletions.notify_one();
                     }

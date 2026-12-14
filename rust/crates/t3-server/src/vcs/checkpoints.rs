@@ -266,9 +266,7 @@ pub fn git_bool(value: Option<&str>) -> bool {
             .get(1)
             .or_else(|| captures.get(2))
             .map_or("", |m| m.as_str());
-        digits
-            .chars()
-            .any(|c| c.is_ascii_hexdigit() && c != '0')
+        digits.chars().any(|c| c.is_ascii_hexdigit() && c != '0')
     })
 }
 
@@ -477,10 +475,7 @@ async fn resolve_capture_repository(cwd: &str) -> Result<CaptureRepository> {
     let head_exists = output.exit_code == 0;
     let head_checked = head_exists || output.exit_code == 1;
     let lines: Vec<&str> = output.stdout.split('\n').collect();
-    if head_checked
-        && lines.len() == if head_exists { 6 } else { 5 }
-        && lines.last() == Some(&"")
-    {
+    if head_checked && lines.len() == if head_exists { 6 } else { 5 } && lines.last() == Some(&"") {
         return Ok(CaptureRepository {
             git_common_dir: lines[0].to_owned(),
             index_path: Some(lines[1].to_owned()),
@@ -595,8 +590,8 @@ struct HeadMove {
 /// Newest first: the commit each HEAD move landed on, when, and Git's reason for it.
 async fn read_head_moves(cwd: &str) -> Vec<HeadMove> {
     static LINE: OnceLock<regex::Regex> = OnceLock::new();
-    let line =
-        LINE.get_or_init(|| regex::Regex::new(r"^([0-9a-f]+) HEAD@\{(\d+)\} (.*)$").expect("valid"));
+    let line = LINE
+        .get_or_init(|| regex::Regex::new(r"^([0-9a-f]+) HEAD@\{(\d+)\} (.*)$").expect("valid"));
     let limit = HEAD_MOVES_SCAN_LIMIT.to_string();
     let Ok(output) = Git::new([
         "-c",
@@ -919,8 +914,8 @@ async fn branch_switch_turn_start(
         regex::Regex::new(r"^:[0-7]{6} ([0-7]{6}) [0-9a-f]+ ([0-9a-f]+) [A-Z]\t").expect("valid")
     });
     static GITLINK: OnceLock<regex::Regex> = OnceLock::new();
-    let gitlink =
-        GITLINK.get_or_init(|| regex::Regex::new(r"^:(?:160000 |[0-7]{6} 160000 )").expect("valid"));
+    let gitlink = GITLINK
+        .get_or_init(|| regex::Regex::new(r"^:(?:160000 |[0-7]{6} 160000 )").expect("valid"));
     for (from, to) in &switches {
         let changes = Git::new([
             "-c",
@@ -1004,7 +999,11 @@ async fn stage_files(
     let stage = |extra: Vec<String>, ignore_errors: bool| {
         let mut args: Vec<String> = INDEX_CONFIG.iter().map(|a| (*a).to_owned()).collect();
         args.extend(DURABLE_WRITE.iter().map(|a| (*a).to_owned()));
-        args.extend(["-c".to_owned(), "core.safecrlf=false".to_owned(), "add".to_owned()]);
+        args.extend([
+            "-c".to_owned(),
+            "core.safecrlf=false".to_owned(),
+            "add".to_owned(),
+        ]);
         if ignore_errors {
             args.push("--ignore-errors".into());
         }
@@ -1102,8 +1101,9 @@ pub async fn capture_checkpoint(input: &CaptureInput) -> Result<Option<Range>> {
                 };
                 if let Err(cause) = Box::pin(capture_checkpoint(&nested)).await {
                     eprintln!("submodule checkpoint capture failed in {cwd}: {cause}");
-                    let _ = delete_checkpoint_refs(&cwd, std::slice::from_ref(&input.checkpoint_ref))
-                        .await;
+                    let _ =
+                        delete_checkpoint_refs(&cwd, std::slice::from_ref(&input.checkpoint_ref))
+                            .await;
                 }
             }
         }
@@ -1152,9 +1152,14 @@ async fn capture_root(input: &CaptureInput) -> Result<Option<Range>> {
         .join(format!("t3-checkpoint-index-{}", uuid::Uuid::new_v4()))
         .to_string_lossy()
         .into_owned();
-    let env: Vec<(String, String)> = std::iter::once(("GIT_INDEX_FILE".to_owned(), temp_index.clone()))
-        .chain(IDENTITY.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())))
-        .collect();
+    let env: Vec<(String, String)> =
+        std::iter::once(("GIT_INDEX_FILE".to_owned(), temp_index.clone()))
+            .chain(
+                IDENTITY
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
+            )
+            .collect();
     let result = capture_into(
         input,
         &repository,
@@ -1213,8 +1218,7 @@ async fn capture_into(
             .get_or_init(|| regex::Regex::new(r"--(?:\[no-\])?sparse\b").expect("valid"));
         sparse = flag.is_match(&format!("{}{}", help.stdout, help.stderr));
     }
-    if repository.head_exists && !reuse_user_index(cwd, repository, temp_index, env, sparse).await
-    {
+    if repository.head_exists && !reuse_user_index(cwd, repository, temp_index, env, sparse).await {
         if sparse {
             let cone = Git::new(["config", "--bool", "core.sparseCheckoutCone"])
                 .allow()
@@ -1405,7 +1409,10 @@ async fn capture_into(
             .as_ref()
             .map_or_else(|| previous.head.clone(), |s| s.landed_on.clone()),
         end_head: parent_head,
-        unchanged: tree == turn_start.as_ref().map_or(previous.tree.as_str(), |s| &s.tree),
+        unchanged: tree
+            == turn_start
+                .as_ref()
+                .map_or(previous.tree.as_str(), |s| &s.tree),
     }))
 }
 
@@ -1423,7 +1430,10 @@ async fn has_flagged_index_entries(cwd: &str) -> Result<bool> {
     let index = Path::new(cwd).join(".git").join("index");
     let stat = std::fs::metadata(&index).ok().and_then(|meta| {
         let modified = meta.modified().ok()?;
-        let ms = modified.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_millis();
+        let ms = modified
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()?
+            .as_millis();
         Some(format!("{ms}:{}", meta.len()))
     });
     if let Some(stat) = &stat
@@ -1476,14 +1486,21 @@ pub async fn resolve_clean_head(cwd: &str) -> Result<Option<String>> {
     if output.stdout_truncated {
         return Ok(None);
     }
-    let lines: Vec<&str> = output.stdout.split('\n').filter(|l| !l.is_empty()).collect();
+    let lines: Vec<&str> = output
+        .stdout
+        .split('\n')
+        .filter(|l| !l.is_empty())
+        .collect();
     if lines.iter().any(|line| !line.starts_with("# ")) {
         return Ok(None);
     }
     let Some(head) = lines.iter().find_map(|l| l.strip_prefix("# branch.oid ")) else {
         return Ok(None);
     };
-    let valid = (40..=64).contains(&head.len()) && head.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+    let valid = (40..=64).contains(&head.len())
+        && head
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
     if !valid {
         return Ok(None);
     }
@@ -1517,7 +1534,12 @@ pub async fn capture_head_checkpoint(
     if let Some(seen) = seen_at {
         git = git.env([("GIT_COMMITTER_DATE", format!("@{seen} +0000"))]);
     }
-    let commit = git.run(CAPTURE_OPERATION, cwd).await?.stdout.trim().to_owned();
+    let commit = git
+        .run(CAPTURE_OPERATION, cwd)
+        .await?
+        .stdout
+        .trim()
+        .to_owned();
     let mut update: Vec<&str> = DURABLE_WRITE.to_vec();
     update.extend(["update-ref", checkpoint_ref, &commit]);
     Git::new(update).run(CAPTURE_OPERATION, cwd).await?;
@@ -1586,7 +1608,11 @@ pub async fn restore_checkpoint(
             .await?,
         )
     };
-    let enabled = |key: &str| config.as_ref().is_some_and(|c| config_enabled(&c.stdout, key));
+    let enabled = |key: &str| {
+        config
+            .as_ref()
+            .is_some_and(|c| config_enabled(&c.stdout, key))
+    };
     let sparse = enabled("core.sparsecheckout");
     let ignore_case = enabled("core.ignorecase");
     let recreate = || {
@@ -1808,7 +1834,8 @@ async fn resolve_turn_start(cwd: &str, from: &str, to: &str) -> String {
     let start = start_fields.next().unwrap_or_default();
     let _ = start_fields.next();
     let started_from = start_fields.next();
-    if output.exit_code == 0 && started_from == Some(from_line.split(' ').next().unwrap_or_default())
+    if output.exit_code == 0
+        && started_from == Some(from_line.split(' ').next().unwrap_or_default())
     {
         start.to_owned()
     } else {
@@ -1854,10 +1881,15 @@ pub async fn diff_checkpoints(input: &DiffInput) -> Result<Diff> {
         args.push("--patch".into());
     }
     args.extend(
-        ["--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short"]
-            .iter()
-            .chain(PATCH_PREFIX_ARGS.iter())
-            .map(|a| (*a).to_owned()),
+        [
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--submodule=short",
+        ]
+        .iter()
+        .chain(PATCH_PREFIX_ARGS.iter())
+        .map(|a| (*a).to_owned()),
     );
     if input.ignore_whitespace {
         args.push("--ignore-all-space".into());
@@ -2001,15 +2033,10 @@ pub async fn list_authored_paths(
         })
     };
     let list_paths = |args: Vec<String>, stdin: Option<String>| async move {
-        let mut full: Vec<String> = [
-            "-c",
-            "diff.relative=false",
-            "-c",
-            "log.showSignature=false",
-        ]
-        .iter()
-        .map(|a| (*a).to_owned())
-        .collect();
+        let mut full: Vec<String> = ["-c", "diff.relative=false", "-c", "log.showSignature=false"]
+            .iter()
+            .map(|a| (*a).to_owned())
+            .collect();
         full.extend(args);
         full.extend(
             ["--name-only", "-z", "--no-renames", "--no-ext-diff"]
@@ -2020,9 +2047,13 @@ pub async fn list_authored_paths(
         if let Some(stdin) = stdin {
             git = git.stdin(stdin);
         }
-        git.run(operation, cwd)
-            .await
-            .map(|output| output.stdout.split('\0').map(str::to_owned).collect::<Vec<_>>())
+        git.run(operation, cwd).await.map(|output| {
+            output
+                .stdout
+                .split('\0')
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
     };
     let s = |items: &[&str]| items.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
     let remerge = supports_remerge_diff(cwd).await;
@@ -2038,7 +2069,11 @@ pub async fn list_authored_paths(
         combined.extend(["--format=".to_owned(), "--cc".to_owned()]);
         let mut paths = list_paths(combined, stdin.clone()).await?;
         // Older Git: also every path more than one parent changed since the merge base.
-        let mut merges_args = vec!["rev-list".to_owned(), "--merges".to_owned(), "--parents".to_owned()];
+        let mut merges_args = vec![
+            "rev-list".to_owned(),
+            "--merges".to_owned(),
+            "--parents".to_owned(),
+        ];
         merges_args.extend(args);
         for merge in list_lines(merges_args, stdin, None).await? {
             let parents: Vec<String> = merge.split(' ').skip(1).map(str::to_owned).collect();
@@ -2081,10 +2116,17 @@ pub async fn list_authored_paths(
             None
         ),
         list_paths(
-            vec!["diff".into(), start_head.clone(), format!("{turn_start}^{{commit}}")],
+            vec![
+                "diff".into(),
+                start_head.clone(),
+                format!("{turn_start}^{{commit}}")
+            ],
             None
         ),
-        list_paths(vec!["diff".into(), end_head.clone(), format!("{to}^{{commit}}")], None),
+        list_paths(
+            vec!["diff".into(), end_head.clone(), format!("{to}^{{commit}}")],
+            None
+        ),
         list_commit_paths(vec![format!("{end_head}..{start_head}")], None),
     );
     let recent = recent?;
@@ -2094,8 +2136,9 @@ pub async fn list_authored_paths(
     }
     // Local creation evidence already overrides fetched history in the full scan.
     let mut unproven: HashSet<String> = recent.iter().cloned().collect();
-    if !recent.is_empty() && recent.len() <= HEAD_MOVES_SCAN_LIMIT {
-        if let Ok(lines) = list_lines(
+    if !recent.is_empty()
+        && recent.len() <= HEAD_MOVES_SCAN_LIMIT
+        && let Ok(lines) = list_lines(
             vec![
                 "log".into(),
                 "--walk-reflogs".into(),
@@ -2108,12 +2151,11 @@ pub async fn list_authored_paths(
             Some(1_000),
         )
         .await
-        {
-            for line in lines {
-                let entry = parse_reflog_entry(&line);
-                if is_local_creation(&entry) {
-                    unproven.remove(&entry.commit);
-                }
+    {
+        for line in lines {
+            let entry = parse_reflog_entry(&line);
+            if is_local_creation(&entry) {
+                unproven.remove(&entry.commit);
             }
         }
     }
@@ -2128,9 +2170,13 @@ pub async fn list_authored_paths(
     if !own.is_empty() {
         let stdin = format!(
             "{}\n",
-            own.iter().map(|c| c.as_str()).collect::<Vec<_>>().join("\n")
+            own.iter()
+                .map(|c| c.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
         );
-        let own_paths = list_commit_paths(s(&["--no-walk=unsorted", "--stdin"]), Some(stdin)).await?;
+        let own_paths =
+            list_commit_paths(s(&["--no-walk=unsorted", "--stdin"]), Some(stdin)).await?;
         paths.extend(own_paths.into_iter().filter(|p| !p.is_empty()));
     }
     Ok(Some(paths))
@@ -2168,7 +2214,12 @@ async fn imported_commits(
             commits.iter().cloned().collect::<Vec<_>>().join("\n")
         );
         let roots: Vec<String> = lines(
-            vec!["rev-list".into(), "--no-walk=unsorted".into(), "--parents".into(), "--stdin".into()],
+            vec![
+                "rev-list".into(),
+                "--no-walk=unsorted".into(),
+                "--parents".into(),
+                "--stdin".into(),
+            ],
             stdin,
         )
         .await?
@@ -2214,7 +2265,12 @@ async fn imported_commits(
         ]);
         lines(args, format!("{}\n", refs.join("\n")))
             .await
-            .map(|lines| lines.iter().map(|l| parse_reflog_entry(l)).collect::<Vec<_>>())
+            .map(|lines| {
+                lines
+                    .iter()
+                    .map(|l| parse_reflog_entry(l))
+                    .collect::<Vec<_>>()
+            })
     };
     let remote = refs_containing(candidates.clone(), "refs/remotes").await?;
     if remote.is_empty() {
@@ -2232,7 +2288,11 @@ async fn imported_commits(
     let mut stdin_items = fetched_tips;
     stdin_items.push(format!("^{start_head}"));
     let fetched: HashSet<String> = lines(
-        vec!["rev-list".into(), format!("--max-age={captured_at}"), "--stdin".into()],
+        vec![
+            "rev-list".into(),
+            format!("--max-age={captured_at}"),
+            "--stdin".into(),
+        ],
         format!("{}\n", stdin_items.join("\n")),
     )
     .await?
@@ -2243,16 +2303,16 @@ async fn imported_commits(
         return Ok(fetched);
     }
     let local = refs_containing(fetched.clone(), "refs/heads").await?;
-    let created: HashSet<String> = walk(
-        vec!["--exclude=refs/*".into(), "--all".into()],
-        local,
-    )
-    .await?
-    .into_iter()
-    .filter(is_local_creation)
-    .map(|e| e.commit)
-    .collect();
-    Ok(fetched.into_iter().filter(|c| !created.contains(c)).collect())
+    let created: HashSet<String> = walk(vec!["--exclude=refs/*".into(), "--all".into()], local)
+        .await?
+        .into_iter()
+        .filter(is_local_creation)
+        .map(|e| e.commit)
+        .collect();
+    Ok(fetched
+        .into_iter()
+        .filter(|c| !created.contains(c))
+        .collect())
 }
 
 /// `--diff-merges=remerge` needs Git 2.36.
@@ -2302,34 +2362,6 @@ pub async fn delete_checkpoint_refs(cwd: &str, refs: &[String]) -> Result<()> {
         Box::pin(delete_checkpoint_refs(&nested, refs)).await?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_git_booleans_like_git() {
-        assert!(git_bool(None));
-        assert!(git_bool(Some("Yes")));
-        assert!(!git_bool(Some("")));
-        assert!(!git_bool(Some("0")));
-        assert!(git_bool(Some("0x10")));
-        assert!(git_bool(Some(" 2k")));
-        assert!(!git_bool(Some("false")));
-        assert_eq!(
-            last_config_value("core.ignorecase\ntrue\0core.ignorecase\0", "core.ignorecase"),
-            Some(None)
-        );
-    }
-
-    #[test]
-    fn tells_ref_moves_from_creations() {
-        assert!(is_ref_move_subject("checkout: moving from a to b"));
-        assert!(is_ref_move_subject("rebase (finish): returning to refs/heads/x"));
-        assert!(is_ref_move_subject("pull: fast-forward"));
-        assert!(!is_ref_move_subject("commit: add file"));
-    }
 }
 
 /// The repository's absolute common Git directory, or `None` outside a repository
@@ -2386,4 +2418,37 @@ pub async fn delete_owned_checkpoint_refs(cwd: &str, prefixes: &[String]) -> Res
         .run("StorageCleanup.deleteCheckpointRefs", cwd)
         .await?;
     Ok(refs.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_git_booleans_like_git() {
+        assert!(git_bool(None));
+        assert!(git_bool(Some("Yes")));
+        assert!(!git_bool(Some("")));
+        assert!(!git_bool(Some("0")));
+        assert!(git_bool(Some("0x10")));
+        assert!(git_bool(Some(" 2k")));
+        assert!(!git_bool(Some("false")));
+        assert_eq!(
+            last_config_value(
+                "core.ignorecase\ntrue\0core.ignorecase\0",
+                "core.ignorecase"
+            ),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn tells_ref_moves_from_creations() {
+        assert!(is_ref_move_subject("checkout: moving from a to b"));
+        assert!(is_ref_move_subject(
+            "rebase (finish): returning to refs/heads/x"
+        ));
+        assert!(is_ref_move_subject("pull: fast-forward"));
+        assert!(!is_ref_move_subject("commit: add file"));
+    }
 }

@@ -7,6 +7,9 @@
 //! a task folder's worktrees, each with checkpoints of their own); a thread here checkpoints its
 //! own folder only.
 
+// Errors carry the whole wire context and are built once per failed request.
+#![allow(clippy::result_large_err)]
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -120,18 +123,17 @@ async fn capture_workspace(
             .map_err(CaptureError::Git)
     };
     let cwd = input.cwd.as_str();
-    match &result {
-        Err(CaptureError::Budget) | Err(CaptureError::Git(git::Error::Vcs(_)))
-            if matches!(&result, Err(CaptureError::Budget))
-                || matches!(&result, Err(CaptureError::Git(error)) if error.is_timeout()) =>
-        {
-            *guard(&state().timeouts).entry(cwd.to_owned()).or_insert(0) += 1;
-            note_capture(cwd, !baseline);
-        }
-        _ => {
-            guard(&state().timeouts).remove(cwd);
-            note_capture(cwd, false);
-        }
+    let timed_out = match &result {
+        Err(CaptureError::Budget) => true,
+        Err(CaptureError::Git(error)) => error.is_timeout(),
+        Ok(_) => false,
+    };
+    if timed_out {
+        *guard(&state().timeouts).entry(cwd.to_owned()).or_insert(0) += 1;
+        note_capture(cwd, !baseline);
+    } else {
+        guard(&state().timeouts).remove(cwd);
+        note_capture(cwd, false);
     }
     result
 }
@@ -170,7 +172,11 @@ impl Scope {
 
 /// `captureBaseline` for the thread's own folder: the snapshot a turn starts from, copied from
 /// `source` when no run since it has run. Bounded so a slow folder only delays the turn so long.
-pub async fn capture_baseline(scope: &Scope, ordinal: i64, source: Option<i64>) -> Result<(), String> {
+pub async fn capture_baseline(
+    scope: &Scope,
+    ordinal: i64,
+    source: Option<i64>,
+) -> Result<(), String> {
     if source.is_none() && skip_baseline_after_timeouts(&scope.id, &scope.cwd, ordinal) {
         return Ok(());
     }
@@ -336,7 +342,10 @@ pub fn parse_numstat(numstat: &str) -> Vec<FileSummary> {
         let mut previous_path = None;
         if path.is_empty() {
             previous_path = records.get(index).map(|p| (*p).to_owned());
-            path = records.get(index + 1).map(|p| (*p).to_owned()).unwrap_or_default();
+            path = records
+                .get(index + 1)
+                .map(|p| (*p).to_owned())
+                .unwrap_or_default();
             index += 2;
         }
         if path.is_empty() {
@@ -344,8 +353,16 @@ pub fn parse_numstat(numstat: &str) -> Vec<FileSummary> {
         }
         let binary = &captures[1] == "-" || crate::vcs::binary_format::is_binary_format(&path);
         files.push(FileSummary {
-            additions: if binary { 0 } else { captures[1].parse().unwrap_or(0) },
-            deletions: if binary { 0 } else { captures[2].parse().unwrap_or(0) },
+            additions: if binary {
+                0
+            } else {
+                captures[1].parse().unwrap_or(0)
+            },
+            deletions: if binary {
+                0
+            } else {
+                captures[2].parse().unwrap_or(0)
+            },
             path,
             previous_path,
         });
@@ -451,20 +468,18 @@ pub async fn capture(request: &CaptureRequest<'_>) -> Value {
         ..git::DiffInput::default()
     })
     .await;
-    let authored = match git::list_authored_paths(
-        &scope.cwd,
-        &previous_ref,
-        &checkpoint_ref,
-        Some(&range),
-    )
-    .await
-    {
-        Ok(authored) => authored,
-        Err(cause) => {
-            eprintln!("orchestration V2 checkpoint authored paths failed ({checkpoint_ref}): {cause}");
-            None
-        }
-    };
+    let authored =
+        match git::list_authored_paths(&scope.cwd, &previous_ref, &checkpoint_ref, Some(&range))
+            .await
+        {
+            Ok(authored) => authored,
+            Err(cause) => {
+                eprintln!(
+                    "orchestration V2 checkpoint authored paths failed ({checkpoint_ref}): {cause}"
+                );
+                None
+            }
+        };
     let files = match numstat {
         Ok(numstat) => Value::Array(
             parse_numstat(&numstat.text)
@@ -481,7 +496,9 @@ pub async fn capture(request: &CaptureRequest<'_>) -> Value {
                 .collect(),
         ),
         Err(cause) => {
-            eprintln!("orchestration V2 checkpoint diff summary failed ({checkpoint_ref}): {cause}");
+            eprintln!(
+                "orchestration V2 checkpoint diff summary failed ({checkpoint_ref}): {cause}"
+            );
             json!([])
         }
     };
@@ -518,10 +535,20 @@ fn load_capture_context(
     let Some(side_chat) = side_chat else {
         return Ok(None);
     };
-    let run = read_payload(connection, "orchestration_v2_projection_runs", "run_id", run_id)?
-        .filter(|run| str_field(run, "threadId").is_none_or(|t| t == thread_id));
+    let run = read_payload(
+        connection,
+        "orchestration_v2_projection_runs",
+        "run_id",
+        run_id,
+    )?
+    .filter(|run| str_field(run, "threadId").is_none_or(|t| t == thread_id));
     let root_node = match run.as_ref().and_then(|r| str_field(r, "rootNodeId")) {
-        Some(node) => read_payload(connection, "orchestration_v2_projection_nodes", "node_id", node)?,
+        Some(node) => read_payload(
+            connection,
+            "orchestration_v2_projection_nodes",
+            "node_id",
+            node,
+        )?,
         None => None,
     };
     let scope = read_payload(
@@ -551,7 +578,9 @@ fn load_capture_context(
            AND ordinal_within_scope IN (0, ?3)",
     )?;
     let preserved = statement
-        .query_map(rusqlite::params![thread_id, scope_id, baseline], |row| row.get(0))?
+        .query_map(rusqlite::params![thread_id, scope_id, baseline], |row| {
+            row.get(0)
+        })?
         .collect::<rusqlite::Result<Vec<i64>>>()?;
     Ok(Some(CaptureContext {
         run,
@@ -643,7 +672,10 @@ pub async fn execute_capture(
     let baseline = if preserved(baseline_ordinal) {
         None
     } else {
-        Some(materialize_baseline(&scope, baseline_ordinal, &node_id, &requested_at, side_chat).await)
+        Some(
+            materialize_baseline(&scope, baseline_ordinal, &node_id, &requested_at, side_chat)
+                .await,
+        )
     };
     let checkpoint = capture(&CaptureRequest {
         scope: &scope,
@@ -661,7 +693,9 @@ pub async fn execute_capture(
         .unwrap_or_default()
         .to_owned();
     let instance = str_field(run, "providerInstanceId").map(str::to_owned);
-    let provider_thread_id = str_field(provider_thread, "id").unwrap_or_default().to_owned();
+    let provider_thread_id = str_field(provider_thread, "id")
+        .unwrap_or_default()
+        .to_owned();
     let active_attempt = run["activeAttemptId"].clone();
     let lock = orchestrator.engine.thread_lock(thread_id);
     let _guard = lock.lock().await;
@@ -920,8 +954,12 @@ pub async fn capture_run_baseline(engine: &super::engine::Engine, run_id: &str) 
     let owned = run_id.to_owned();
     let loaded = engine
         .read(move |connection| {
-            let Some(run) =
-                read_payload(connection, "orchestration_v2_projection_runs", "run_id", &owned)?
+            let Some(run) = read_payload(
+                connection,
+                "orchestration_v2_projection_runs",
+                "run_id",
+                &owned,
+            )?
             else {
                 return Ok(None);
             };
@@ -1030,7 +1068,11 @@ pub async fn restore(targets: &[RestoreTarget]) -> Result<(), RestoreError> {
         match git::has_checkpoint_ref(&target.scope.cwd, &target.checkpoint_ref).await {
             Ok(true) => {}
             Ok(false) => {
-                return Err(failed(target, None, "Checkpoint ref is unavailable.".into()));
+                return Err(failed(
+                    target,
+                    None,
+                    "Checkpoint ref is unavailable.".into(),
+                ));
             }
             Err(error) => return Err(from_git(target, error)),
         }
@@ -1058,7 +1100,11 @@ pub async fn restore(targets: &[RestoreTarget]) -> Result<(), RestoreError> {
         match step.await {
             Ok(true) => {}
             Ok(false) => {
-                outcome = Err(failed(target, None, "Checkpoint ref is unavailable.".into()));
+                outcome = Err(failed(
+                    target,
+                    None,
+                    "Checkpoint ref is unavailable.".into(),
+                ));
                 break;
             }
             Err(error) => {
@@ -1146,8 +1192,8 @@ pub async fn clean_checkpoint_refs(engine: &super::engine::Engine) {
         }
         // A worktree may already be gone; its refs live in the shared repository.
         for cwd in [cwd, worktree_path, workspace_root].into_iter().flatten() {
-            let key = std::path::absolute(&cwd)
-                .map_or(cwd, |path| path.to_string_lossy().into_owned());
+            let key =
+                std::path::absolute(&cwd).map_or(cwd, |path| path.to_string_lossy().into_owned());
             match targets.iter_mut().find(|(existing, _)| *existing == key) {
                 Some((_, owned)) => {
                     for prefix in &prefixes {
@@ -1171,7 +1217,10 @@ pub async fn clean_checkpoint_refs(engine: &super::engine::Engine) {
         let Ok(common_dir) = std::fs::canonicalize(&common_dir) else {
             continue;
         };
-        match repositories.iter_mut().find(|(dir, _, _)| *dir == common_dir) {
+        match repositories
+            .iter_mut()
+            .find(|(dir, _, _)| *dir == common_dir)
+        {
             Some((_, _, owned)) => {
                 for prefix in prefixes {
                     if !owned.contains(&prefix) {
@@ -1219,7 +1268,10 @@ struct DiffContext {
     scopes: Vec<Value>,
 }
 
-fn load_diff_context(connection: &Connection, thread_id: &str) -> rusqlite::Result<Option<DiffContext>> {
+fn load_diff_context(
+    connection: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<Option<DiffContext>> {
     let exists: bool = connection.query_row(
         "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ?1)",
         [thread_id],
@@ -1261,10 +1313,7 @@ fn batch_file_paths(files: &[FileSummary]) -> Vec<Vec<String>> {
             Some(previous) => vec![previous.clone(), file.path.clone()],
             None => vec![file.path.clone()],
         };
-        let size: usize = paths
-            .iter()
-            .map(|p| p.encode_utf16().count() + 16)
-            .sum();
+        let size: usize = paths.iter().map(|p| p.encode_utf16().count() + 16).sum();
         if !batch.is_empty() && length + size > MAX_PATHSPEC_CHARS {
             batches.push(std::mem::take(&mut batch));
             length = 0;
@@ -1503,7 +1552,9 @@ pub async fn get_turn_diff(
     let base = git::DiffInput {
         cwd: str_field(to_scope, "cwd").unwrap_or_default().to_owned(),
         from_ref,
-        to_ref: str_field(to_checkpoint, "ref").unwrap_or_default().to_owned(),
+        to_ref: str_field(to_checkpoint, "ref")
+            .unwrap_or_default()
+            .to_owned(),
         ignore_whitespace,
         ..git::DiffInput::default()
     };
@@ -1553,4 +1604,42 @@ pub async fn get_full_thread_diff(
         ignore_whitespace,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_refs_match_t3s_digest() {
+        // The ref Node wrote for this scope in the checkpoint parity run.
+        assert_eq!(
+            ordinal_ref("checkpoint-scope:thread:thread-cp-1:name:root", 1),
+            "refs/t3/orchestration-v2/checkpoints/ZDI2NGNiN2MyMDU2NzEyYWZmYzhjMzEwMWU2YTg5YTA/ordinal/1"
+        );
+    }
+
+    #[test]
+    fn numstat_reads_renames_and_binary_files() {
+        let files = parse_numstat("3\t1\tb.txt\0-\t-\timg.png\x002\t0\t\0old.txt\0new.txt\0");
+        let summary: Vec<_> = files
+            .iter()
+            .map(|f| {
+                (
+                    f.path.as_str(),
+                    f.previous_path.as_deref(),
+                    f.additions,
+                    f.deletions,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("b.txt", None, 3, 1),
+                ("img.png", None, 0, 0),
+                ("new.txt", Some("old.txt"), 2, 0),
+            ]
+        );
+    }
 }
