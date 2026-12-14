@@ -7,7 +7,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -123,6 +123,8 @@ struct State {
     writer: Option<Box<dyn Write + Send>>,
     master: Option<Box<dyn MasterPty + Send>>,
     killer: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
+    /// Set once the shell is reaped: its pid may then belong to another process.
+    reaped: Arc<AtomicBool>,
     deltas: VecDeque<(u64, String)>,
     delta_base: u64,
     startup_error: Option<String>,
@@ -628,10 +630,12 @@ impl Manager {
             .map_err(|e| TerminalError::Spawn(e.to_string()))?;
         let pid = child.process_id();
         let killer = child.clone_killer();
+        let reaped = Arc::new(AtomicBool::new(false));
         {
             let mut state = lock(&session.state);
             state.status = "running";
             state.pid = pid;
+            state.reaped = reaped.clone();
             state.exit_code = None;
             state.exit_signal = None;
             state.writer = Some(writer);
@@ -666,6 +670,7 @@ impl Manager {
             .name("t3-pty-wait".into())
             .spawn(move || {
                 let status = child.wait();
+                reaped.store(true, Ordering::SeqCst);
                 let result = match status {
                     Ok(status) => {
                         let code = status.exit_code() as i32;
@@ -862,6 +867,7 @@ impl Manager {
                 writer: None,
                 master: None,
                 killer: None,
+                reaped: Arc::default(),
                 deltas: VecDeque::new(),
                 delta_base: 0,
                 startup_error: None,
@@ -1165,11 +1171,14 @@ impl Manager {
             };
             if let Some(mut killer) = killer {
                 let _ = killer.kill();
-                let pid = lock(&session.state).pid;
+                let (pid, reaped) = {
+                    let state = lock(&session.state);
+                    (state.pid, state.reaped.clone())
+                };
                 tokio::spawn(async move {
                     tokio::time::sleep(KILL_GRACE).await;
                     if let Some(pid) = pid
-                        && std::path::Path::new(&format!("/proc/{pid}")).exists()
+                        && !reaped.load(Ordering::SeqCst)
                     {
                         let _ = std::process::Command::new("kill")
                             .args(["-KILL", &pid.to_string()])
