@@ -10,6 +10,29 @@ use tokio::sync::{mpsc, oneshot};
 use super::driver::{self, GitCommandError, Opts, js_len, trim_ascii};
 use super::status;
 
+/// `COMMIT_TIMEOUT_MS`: a hung commit hook fails the step instead of holding it forever.
+const COMMIT_TIMEOUT_MS: u64 = 10 * 60_000;
+
+/// `parseCustomCommitMessage`: drops blank lines around the body but keeps its first line's
+/// indentation (indented code).
+fn parse_custom_commit_message(raw: &str) -> Option<(String, String)> {
+    let js_space = |c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}';
+    let normalized = raw.replace("\r\n", "\n");
+    let normalized = normalized.trim_matches(js_space);
+    let (first, mut body) = normalized.split_once('\n').unwrap_or((normalized, ""));
+    let subject = first.trim_matches(js_space);
+    if subject.is_empty() {
+        return None;
+    }
+    while let Some(rest) = body.trim_start_matches([' ', '\t']).strip_prefix('\n') {
+        body = rest;
+    }
+    Some((
+        subject.to_owned(),
+        body.trim_end_matches(js_space).to_owned(),
+    ))
+}
+
 enum StepError {
     Git(Box<GitCommandError>),
     Manager(String),
@@ -244,10 +267,9 @@ async fn run(
         );
         progress.flush().await;
         *phase = Some("commit");
-        let Some(message) = input["commitMessage"]
+        let Some((subject, body)) = input["commitMessage"]
             .as_str()
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
+            .and_then(parse_custom_commit_message)
         else {
             return Err(StepError::Manager("Writing a commit message needs a text generation provider, which this server does not run yet.".into()));
         };
@@ -292,17 +314,13 @@ async fn run(
         if staged.exit_code == 0 {
             commit = json!({"status": "skipped_no_changes"});
         } else {
-            let (subject, body) = message
-                .split_once('\n')
-                .map_or((message, ""), |(s, b)| (s.trim(), b));
-            let body = body.trim_start_matches(['\n', ' ', '\t']).trim_end();
             let mut args: Vec<&str> = Vec::new();
             if !files.is_empty() {
                 args.extend(["-c", "core.abbrev=no"]);
             }
-            args.extend(["commit", "-m", subject]);
+            args.extend(["commit", "-m", &subject]);
             if !body.is_empty() {
-                args.extend(["-m", body]);
+                args.extend(["-m", &body]);
             }
             if !files.is_empty() {
                 args.push("--only");
@@ -314,7 +332,7 @@ async fn run(
                 cwd,
                 &args,
                 Opts {
-                    timeout_ms: Some(u64::MAX / 4),
+                    timeout_ms: Some(COMMIT_TIMEOUT_MS),
                     ..Opts::lenient()
                 },
             )
@@ -466,4 +484,18 @@ pub fn start(input: Value) -> (mpsc::Receiver<Vec<Value>>, oneshot::Receiver<Exi
         let _ = exit_tx.send(exit);
     });
     (rx, exit_rx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_commit_messages_keep_an_indented_body() {
+        assert_eq!(
+            parse_custom_commit_message(" Fix it \r\n\r\n  \n    let x = 1;\r\n\n"),
+            Some(("Fix it".into(), "    let x = 1;".into()))
+        );
+        assert_eq!(parse_custom_commit_message(" \n "), None);
+    }
 }

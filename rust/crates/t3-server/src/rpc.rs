@@ -69,6 +69,57 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
     })
 }
 
+/// `isProviderSignOutPrompt`: `/logout` without attachments signs the provider account out.
+fn is_sign_out_prompt(text: Option<&str>, attachments: Option<&Value>) -> bool {
+    let no_attachments = attachments
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    let trimmed = text
+        .unwrap_or_default()
+        .trim_matches(|c: char| c.is_whitespace() && c != '\u{85}' || c == '\u{feff}');
+    no_attachments && trimmed.to_lowercase() == "/logout"
+}
+
+/// The scopes `requiredScopesForRpcCall` adds from the payload: project scripts are commands the
+/// host runs (`requiredScopesForProjectMutation`), and a sign-out prompt is provider authority
+/// (`sendsProviderSignOutPrompt`).
+fn payload_scopes(tag: &str, payload: &Value) -> &'static [&'static str] {
+    let text = |key: &str| payload.get(key).and_then(Value::as_str);
+    let signs_out = match tag {
+        "orchestration.launchThread" => payload
+            .get("initialMessage")
+            .filter(|message| message.is_object())
+            .is_some_and(|message| {
+                is_sign_out_prompt(
+                    message.get("text").and_then(Value::as_str),
+                    message.get("attachments"),
+                )
+            }),
+        "orchestration.dispatchCommand" => match text("type") {
+            Some("message.dispatch") => {
+                is_sign_out_prompt(text("text"), payload.get("attachments"))
+            }
+            Some("queued-run.edit") => {
+                payload.get("attachments").is_some()
+                    && is_sign_out_prompt(text("text"), payload.get("attachments"))
+            }
+            Some("delegated_task.request") => is_sign_out_prompt(text("task"), None),
+            _ => false,
+        },
+        _ => false,
+    };
+    if signs_out {
+        return &["providers:manage"];
+    }
+    if tag == "projects.mutate"
+        && text("type") != Some("project.delete")
+        && payload.get("scripts").is_some()
+    {
+        return &["settings:write"];
+    }
+    &[]
+}
+
 fn authorization_error(scope: &str) -> Value {
     json!({
         "_tag": "EnvironmentAuthorizationError",
@@ -105,8 +156,11 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
         eprintln!("rpc: {tag} is not implemented by this server");
         return Reply::Exit(die(format!("Unknown request tag: {tag}")));
     };
-    if !session.has_scope(scope) {
-        return Reply::Exit(fail(authorization_error(scope)));
+    if let Some(missing) = std::iter::once(scope)
+        .chain(payload_scopes(tag, &payload).iter().copied())
+        .find(|scope| !session.has_scope(scope))
+    {
+        return Reply::Exit(fail(authorization_error(missing)));
     }
     match tag {
         "server.probe" => success(json!({"serverTime": crate::time::now_iso()})),
