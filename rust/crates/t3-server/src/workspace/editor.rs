@@ -416,7 +416,11 @@ fn discover() -> Discovery {
                 editors.push(editor.id);
                 file_manager = true;
             }
-        } else if editor.commands.iter().any(|command| which(command).is_some()) {
+        } else if editor
+            .commands
+            .iter()
+            .any(|command| which(command).is_some())
+        {
             editors.push(editor.id);
         }
     }
@@ -444,7 +448,9 @@ pub fn available_editors() -> Discovery {
             {
                 std::thread::spawn(move || {
                     let fresh = discover();
-                    *cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    *cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
                         Some((std::time::Instant::now(), fresh));
                     REFRESHING.store(false, std::sync::atomic::Ordering::SeqCst);
                 });
@@ -453,7 +459,9 @@ pub fn available_editors() -> Discovery {
         }
         None => {
             let fresh = discover();
-            *cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            *cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some((std::time::Instant::now(), fresh.clone()));
             fresh
         }

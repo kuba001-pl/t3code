@@ -5,8 +5,8 @@
 //! snapshots; a failure fails the run and removes what it created.
 
 use std::collections::HashSet;
-use std::sync::{Arc, LazyLock, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension};
@@ -106,9 +106,13 @@ fn read_inputs(
     command_id: &str,
 ) -> Result<Option<Inputs>, Refusal> {
     let sql = |error: rusqlite::Error| Refusal(error.to_string());
-    let Some(thread) =
-        read_payload(connection, "orchestration_v2_projection_threads", "thread_id", thread_id)
-            .map_err(sql)?
+    let Some(thread) = read_payload(
+        connection,
+        "orchestration_v2_projection_threads",
+        "thread_id",
+        thread_id,
+    )
+    .map_err(sql)?
     else {
         return Ok(None);
     };
@@ -121,10 +125,15 @@ fn read_inputs(
         )
         .optional()
         .map_err(sql)?;
-    let Some(run) = run.map(|text| parse_payload(&text).map_err(sql)).transpose()? else {
+    let Some(run) = run
+        .map(|text| parse_payload(&text).map_err(sql))
+        .transpose()?
+    else {
         return Ok(None);
     };
-    let project_id = str_field(&thread, "projectId").unwrap_or_default().to_owned();
+    let project_id = str_field(&thread, "projectId")
+        .unwrap_or_default()
+        .to_owned();
     let project: Option<(String, String)> = connection
         .query_row(
             "SELECT workspace_root, title FROM projection_projects
@@ -134,7 +143,8 @@ fn read_inputs(
         )
         .optional()
         .map_err(sql)?;
-    let (root, project_title) = project.ok_or_else(|| Refusal("Project no longer exists.".into()))?;
+    let (root, project_title) =
+        project.ok_or_else(|| Refusal("Project no longer exists.".into()))?;
     let message = read_payload(
         connection,
         "orchestration_v2_projection_messages",
@@ -145,7 +155,10 @@ fn read_inputs(
     .map(|message| {
         (
             str_field(&message, "text").unwrap_or_default().to_owned(),
-            message["attachments"].as_array().cloned().unwrap_or_default(),
+            message["attachments"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
         )
     });
     let mut strategy = run
@@ -160,7 +173,11 @@ fn read_inputs(
             str_field(&thread, "branch"),
         )
     {
-        reused_base = Some(str_field(&strategy, "baseRef").unwrap_or_default().to_owned());
+        reused_base = Some(
+            str_field(&strategy, "baseRef")
+                .unwrap_or_default()
+                .to_owned(),
+        );
         strategy = json!({"type": "existing_worktree", "worktreePath": path, "branch": branch});
     }
     Ok(Some(Inputs {
@@ -187,7 +204,12 @@ fn project_setting(settings: &Map<String, Value>, project_id: &str, key: &str) -
         .cloned()
 }
 
-fn project_text(settings: &Map<String, Value>, project_id: &str, key: &str, default: &str) -> String {
+fn project_text(
+    settings: &Map<String, Value>,
+    project_id: &str,
+    key: &str,
+    default: &str,
+) -> String {
     project_setting(settings, project_id, key)
         .and_then(|value| value.as_str().map(|text| text.trim().to_owned()))
         .unwrap_or_else(|| default.to_owned())
@@ -232,8 +254,7 @@ impl Orchestrator {
             let (thread, command) = (thread_id.to_owned(), command_id.to_owned());
             self.engine
                 .read(move |connection| {
-                    Ok(read_inputs(connection, &thread, &command)
-                        .map_err(|refusal| refusal.0))
+                    Ok(read_inputs(connection, &thread, &command).map_err(|refusal| refusal.0))
                 })
                 .await
         };
@@ -249,8 +270,8 @@ impl Orchestrator {
                 return;
             }
         };
-        let tracked = str_field(&inputs.strategy, "type") == Some("worktree")
-            || inputs.reused_base.is_some();
+        let tracked =
+            str_field(&inputs.strategy, "type") == Some("worktree") || inputs.reused_base.is_some();
         let cancel = Arc::new(Cancel::default());
         let setup = tracked.then(|| {
             let hook_cancel = cancel.clone();
@@ -359,16 +380,27 @@ impl Orchestrator {
     async fn metadata_update(&self, thread_id: &str, payload: Value) -> Result<i64, CommitError> {
         let settings = crate::server_config::read_settings(&self.engine.config.settings_path());
         let owned_thread = thread_id.to_owned();
-        let command_id = str_field(&payload, "commandId").unwrap_or_default().to_owned();
-        self.thread_command(command_id, "thread.metadata.update", thread_id, move |connection| {
-            let cmd = mutations::Cmd::new(&payload, &owned_thread);
-            let plan =
-                mutations::decide_thread_mutation(connection, &cmd, &settings, &crate::time::now_iso())?;
-            if plan.events.is_empty() {
-                return Err(Refusal(mutations::NO_EVENTS.into()));
-            }
-            Ok(plan)
-        })
+        let command_id = str_field(&payload, "commandId")
+            .unwrap_or_default()
+            .to_owned();
+        self.thread_command(
+            command_id,
+            "thread.metadata.update",
+            thread_id,
+            move |connection| {
+                let cmd = mutations::Cmd::new(&payload, &owned_thread);
+                let plan = mutations::decide_thread_mutation(
+                    connection,
+                    &cmd,
+                    &settings,
+                    &crate::time::now_iso(),
+                )?;
+                if plan.events.is_empty() {
+                    return Err(Refusal(mutations::NO_EVENTS.into()));
+                }
+                Ok(plan)
+            },
+        )
         .await
     }
 
@@ -403,7 +435,14 @@ impl Orchestrator {
             let uuid = ids::uuid().replace('-', "");
             let temporary = branch_name::temporary(&uuid);
             Some(if naming_mode == "static" {
-                let token: String = temporary.chars().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect();
+                let token: String = temporary
+                    .chars()
+                    .rev()
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
                 branch_name::format_generated(&token, "static", &naming_prefix)
             } else {
                 temporary
@@ -434,7 +473,9 @@ impl Orchestrator {
             _ => None,
         };
         if kind == "worktree" {
-            let base_ref = str_field(strategy, "baseRef").unwrap_or_default().to_owned();
+            let base_ref = str_field(strategy, "baseRef")
+                .unwrap_or_default()
+                .to_owned();
             let start_from_origin = strategy["startFromOrigin"] == json!(true);
             self.progress(inputs, "worktree").await?;
             cancel.check()?;
@@ -450,7 +491,11 @@ impl Orchestrator {
             if let Some(setup) = setup.as_ref() {
                 setup.stage_status(
                     "fetch",
-                    if remote.is_some() { "running" } else { "skipped" },
+                    if remote.is_some() {
+                        "running"
+                    } else {
+                        "skipped"
+                    },
                     None,
                 );
             }
@@ -472,9 +517,16 @@ impl Orchestrator {
             // `:/text` bases are commit searches, not refs.
             let resolves = fetched
                 || start_ref.starts_with(':')
-                || git::has_commit(&inputs.root, if start_ref == "-" { "@{-1}" } else { &start_ref })
-                    .await
-                    .map_err(git_step("provision-worktree"))?;
+                || git::has_commit(
+                    &inputs.root,
+                    if start_ref == "-" {
+                        "@{-1}"
+                    } else {
+                        &start_ref
+                    },
+                )
+                .await
+                .map_err(git_step("provision-worktree"))?;
             if !resolves {
                 let remote_name = match &remote {
                     Some(remote) => Some(remote.remote_name.clone()),
@@ -535,8 +587,14 @@ impl Orchestrator {
                     Failure::Step("provision-worktree", error.message())
                 }
             })?;
-            let path = made["worktree"]["path"].as_str().unwrap_or_default().to_owned();
-            let ref_name = made["worktree"]["refName"].as_str().unwrap_or_default().to_owned();
+            let path = made["worktree"]["path"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let ref_name = made["worktree"]["refName"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
             created.worktree_path = Some(path.clone());
             created.branch = Some(ref_name.clone());
             worktree_path = Some(path.clone());
@@ -573,7 +631,9 @@ impl Orchestrator {
                 format!("{}:workspace", inputs.command_id),
                 "thread.metadata.update",
                 &inputs.thread_id,
-                move |connection| commands::decide_workspace_ready(connection, &thread, recorded, path),
+                move |connection| {
+                    commands::decide_workspace_ready(connection, &thread, recorded, path)
+                },
             )
             .await
             .map_err(step("update-thread"))?;
@@ -596,7 +656,10 @@ impl Orchestrator {
             setup.stage_status("setup-script", "running", None);
         }
         let script = match &worktree_path {
-            Some(path) => self.run_setup_script(inputs, &settings, path, setup.as_ref()).await?,
+            Some(path) => {
+                self.run_setup_script(inputs, &settings, path, setup.as_ref())
+                    .await?
+            }
             None => None,
         };
         let mut async_script = None;
@@ -755,10 +818,13 @@ impl Orchestrator {
     ) -> tokio::task::JoinHandle<Result<(String, bool), String>> {
         let mode = project_text(settings, &inputs.project_id, "branchNamingMode", "static");
         let prefix = project_text(settings, &inputs.project_id, "branchNamePrefix", "t3");
-        let instructions =
-            project_text(settings, &inputs.project_id, "branchNameInstructions", "");
-        let selection = project_setting(settings, &inputs.project_id, "sourceControlWriterModelSelection")
-            .unwrap_or_else(|| super::titles::title_settings(settings, &inputs.project_id).0);
+        let instructions = project_text(settings, &inputs.project_id, "branchNameInstructions", "");
+        let selection = project_setting(
+            settings,
+            &inputs.project_id,
+            "sourceControlWriterModelSelection",
+        )
+        .unwrap_or_else(|| super::titles::title_settings(settings, &inputs.project_id).0);
         let request = crate::provider::text_generation::TitleRequest {
             cwd: cwd.to_owned(),
             prompt: branch_name::prompt(text, attachments, &mode, &instructions),
@@ -836,8 +902,10 @@ impl Orchestrator {
                     .read(move |connection| sharing_threads(connection, &path, &old))
                     .await
                     .unwrap_or_default();
-                let sharing: Vec<String> =
-                    sharing.into_iter().filter(|id| !visited.contains(id)).collect();
+                let sharing: Vec<String> = sharing
+                    .into_iter()
+                    .filter(|id| !visited.contains(id))
+                    .collect();
                 if sharing.is_empty() {
                     break;
                 }
@@ -894,7 +962,13 @@ impl Orchestrator {
 
     /// Removes a worktree its failed or cancelled preparation created, unless another thread
     /// uses it, then unbinds the thread.
-    async fn remove_abandoned(&self, inputs: &Inputs, path: &str, branch: Option<&str>, recorded: bool) {
+    async fn remove_abandoned(
+        &self,
+        inputs: &Inputs,
+        path: &str,
+        branch: Option<&str>,
+        recorded: bool,
+    ) {
         let (owner, checkout) = (inputs.thread_id.clone(), path.to_owned());
         let shared = self
             .engine
@@ -905,7 +979,10 @@ impl Orchestrator {
             return;
         }
         if let Err(error) = refs::remove_worktree(&inputs.root, path, true).await {
-            eprintln!("Failed to remove an abandoned thread worktree {path}: {}", error.message());
+            eprintln!(
+                "Failed to remove an abandoned thread worktree {path}: {}",
+                error.message()
+            );
             return;
         }
         if let Some(branch) = branch
@@ -992,7 +1069,11 @@ async fn fallback_base(cwd: &str, remote_name: Option<&str>) -> Option<(String, 
 }
 
 /// Threads bound to this checkout that still record `branch`.
-fn sharing_threads(connection: &Connection, path: &str, branch: &str) -> rusqlite::Result<Vec<String>> {
+fn sharing_threads(
+    connection: &Connection,
+    path: &str,
+    branch: &str,
+) -> rusqlite::Result<Vec<String>> {
     let mut statement = connection.prepare(
         "SELECT thread_id FROM orchestration_v2_projection_threads
          WHERE json_extract(payload_json, '$.worktreePath') = ?1
@@ -1017,7 +1098,9 @@ fn worktree_is_shared(connection: &Connection, root: &str, owner: &str) -> rusql
          WHERE json_extract(payload_json, '$.worktreePath') IS NOT NULL
            AND json_extract(payload_json, '$.deletedAt') IS NULL",
     )?;
-    let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
     for row in rows {
         let (thread, path) = row?;
         if thread == owner {
@@ -1072,13 +1155,12 @@ impl Orchestrator {
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .optional()?;
-                let accepted: bool = connection
-                    .query_row(
-                        "SELECT EXISTS (SELECT 1 FROM orchestration_command_receipts
+                let accepted: bool = connection.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM orchestration_command_receipts
                          WHERE command_id = ?1 AND status = 'accepted')",
-                        [&command_id],
-                        |row| row.get(0),
-                    )?;
+                    [&command_id],
+                    |row| row.get(0),
+                )?;
                 Ok((project, accepted))
             })
             .await;
@@ -1099,9 +1181,16 @@ impl Orchestrator {
             async move { git::has_commit(&root, &reference).await.unwrap_or(true) }
         };
         let base_commit = base_ref.starts_with(':')
-            || has_commit(if base_ref == "-" { "@{-1}".into() } else { base_ref.clone() }).await;
+            || has_commit(if base_ref == "-" {
+                "@{-1}".into()
+            } else {
+                base_ref.clone()
+            })
+            .await;
         let local_branches = match &branch {
-            Some(_) => git::list_local_branch_names(&root).await.unwrap_or_default(),
+            Some(_) => git::list_local_branch_names(&root)
+                .await
+                .unwrap_or_default(),
             None => Vec::new(),
         };
         if repository.is_none() {
@@ -1114,8 +1203,11 @@ impl Orchestrator {
         if !resolves {
             resolves = async {
                 if start_from_origin
-                    && let Some(remote) = git::resolve_worktree_base_remote(&root, &base_ref).await?
-                    && git::fetch_worktree_base_commit(&root, &remote).await?.is_some()
+                    && let Some(remote) =
+                        git::resolve_worktree_base_remote(&root, &base_ref).await?
+                    && git::fetch_worktree_base_commit(&root, &remote)
+                        .await?
+                        .is_some()
                 {
                     return Ok::<_, driver::GitCommandError>(true);
                 }
@@ -1149,7 +1241,8 @@ impl Orchestrator {
             return Ok(());
         }
         if let Some(conflicting) = local_branches.iter().find(|existing| {
-            existing.starts_with(&format!("{branch}/")) || branch.starts_with(&format!("{existing}/"))
+            existing.starts_with(&format!("{branch}/"))
+                || branch.starts_with(&format!("{existing}/"))
         }) {
             return Err(LaunchRefusal {
                 name: "ThreadLaunchBranchConflictError",

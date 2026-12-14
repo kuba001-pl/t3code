@@ -272,7 +272,7 @@ async fn handle(
         "subscribeServerLifecycle" => Reply::Stream(host.lifecycle.clone()),
         "subscribeAuthAccess" => access::subscribe(state, &session.session_id).await,
         "server.reportClientActivity" => {
-            background::get().report(&session.session_id, session.rpc_client_id, &payload);
+            background::get().report(&session.session_id, session.rpc_client_id, payload);
             success(Value::Null)
         }
         "subscribeHtmlPreviewTheme" => {

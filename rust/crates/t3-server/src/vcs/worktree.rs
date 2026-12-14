@@ -119,10 +119,12 @@ pub async fn resolve_worktree_base_remote(
             let remote = fields.get(1).copied().unwrap_or_default();
             let merge = fields.get(2).copied().unwrap_or_default();
             match merge.strip_prefix("refs/heads/") {
-                Some(branch) if remote_names.iter().any(|name| name == remote) => Some(RemoteBase {
-                    remote_name: remote.to_owned(),
-                    branch_name: branch.to_owned(),
-                }),
+                Some(branch) if remote_names.iter().any(|name| name == remote) => {
+                    Some(RemoteBase {
+                        remote_name: remote.to_owned(),
+                        branch_name: branch.to_owned(),
+                    })
+                }
                 _ => None,
             }
         }
@@ -146,9 +148,20 @@ pub async fn resolve_worktree_base_remote(
 }
 
 /// `fetchRemote` for one branch: false when the remote has no such branch.
-async fn fetch_remote_branch(cwd: &str, remote: &str, branch: &str) -> Result<bool, GitCommandError> {
+async fn fetch_remote_branch(
+    cwd: &str,
+    remote: &str,
+    branch: &str,
+) -> Result<bool, GitCommandError> {
     let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
-    let args = ["fetch", "--quiet", "--no-tags", "--", remote, refspec.as_str()];
+    let args = [
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--",
+        remote,
+        refspec.as_str(),
+    ];
     let run = || {
         driver::exec(
             "GitVcsDriver.fetchRemote",
@@ -246,7 +259,12 @@ pub async fn resolve_branch_base(cwd: &str, ref_name: &str) -> Option<(String, S
         let remote = driver::find_primary_remote_name(cwd).await?;
         return driver::remote_branch_exists(cwd, &remote, ref_name)
             .await
-            .then(|| (format!("refs/remotes/{remote}/{ref_name}"), ref_name.to_owned()));
+            .then(|| {
+                (
+                    format!("refs/remotes/{remote}/{ref_name}"),
+                    ref_name.to_owned(),
+                )
+            });
     }
     let full = trim_ascii(&result.stdout).to_owned();
     if let Some(branch) = full.strip_prefix("refs/heads/") {
@@ -372,10 +390,19 @@ mod tests {
     #[test]
     fn available_branch_names_follow_t3() {
         assert_eq!(available_branch_name("main\n", "t3/fix"), "t3/fix");
-        assert_eq!(available_branch_name("main\nt3/fix\n", "t3/fix"), "t3/fix-1");
+        assert_eq!(
+            available_branch_name("main\nt3/fix\n", "t3/fix"),
+            "t3/fix-1"
+        );
         assert_eq!(available_branch_name("t3\n", "t3/fix"), "t3-fix");
-        assert_eq!(available_branch_name("t3/fix/child\n", "t3/fix"), "t3/fix-1");
-        assert_eq!(available_branch_name("T3/Fix\nt3/fix-1\n", "t3/fix"), "t3/fix-2");
+        assert_eq!(
+            available_branch_name("t3/fix/child\n", "t3/fix"),
+            "t3/fix-1"
+        );
+        assert_eq!(
+            available_branch_name("T3/Fix\nt3/fix-1\n", "t3/fix"),
+            "t3/fix-2"
+        );
     }
 
     #[test]

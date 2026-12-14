@@ -112,7 +112,9 @@ pub fn prompt(message: &str, attachments: &[Value], mode: &str, instructions: &s
     if mode == "custom" {
         rules.push("Return the complete branch name, following the user's naming instructions. No prefix or suffix will be added.");
     } else {
-        rules.push("Keep it short and specific (2-6 words), in lowercase with hyphen-separated words.");
+        rules.push(
+            "Keep it short and specific (2-6 words), in lowercase with hyphen-separated words.",
+        );
         rules.push(if mode == "semantic" {
             "Include a semantic prefix and a slash in the branch name, for example feat/add-search, fix/login-error, refactor/auth, docs/setup, or chore/update-deps. Choose the prefix that best describes the work."
         } else {
@@ -167,10 +169,22 @@ mod tests {
 
     #[test]
     fn generated_names_are_formatted_like_t3() {
-        assert_eq!(format_generated("Add README notes", "static", "t3"), "t3/add-readme-notes");
-        assert_eq!(format_generated("feat/Add search", "semantic", "t3"), "feat/add-search");
+        assert_eq!(
+            format_generated("Add README notes", "static", "t3"),
+            "t3/add-readme-notes"
+        );
+        assert_eq!(
+            format_generated("feat/Add search", "semantic", "t3"),
+            "feat/add-search"
+        );
         assert_eq!(format_generated(" My/Exact ", "custom", "t3"), "My/Exact");
-        assert_eq!(format_generated("--", "static", "team//x y"), "team/x-y/update");
-        assert_eq!(sanitize_fragment("Café's \"new\" thing!"), "cafes-new-thing");
+        assert_eq!(
+            format_generated("--", "static", "team//x y"),
+            "team/x-y/update"
+        );
+        assert_eq!(
+            sanitize_fragment("Café's \"new\" thing!"),
+            "cafes-new-thing"
+        );
     }
 }

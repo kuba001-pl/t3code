@@ -21,7 +21,11 @@ const BRACKETED_PASTE_OFF: &str = "\x1b[?2004l";
 const SHELL_QUIET_FALLBACK: Duration = Duration::from_secs(3);
 
 /// `resolveProjectScripts`: the project's scripts as settings override them.
-pub fn resolve_scripts(settings: &Map<String, Value>, project_id: &str, scripts: &Value) -> Vec<Value> {
+pub fn resolve_scripts(
+    settings: &Map<String, Value>,
+    project_id: &str,
+    scripts: &Value,
+) -> Vec<Value> {
     let defaults = || {
         settings
             .get("defaultProjectScripts")
@@ -69,7 +73,11 @@ enum CompletionShell {
 
 /// `resolveCompletionShell` for the shells this server wraps; others run unobserved.
 fn completion_shell(shell: &str) -> Option<CompletionShell> {
-    let name = shell.rsplit(['/', '\\']).next().unwrap_or(shell).to_lowercase();
+    let name = shell
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(shell)
+        .to_lowercase();
     let name = name.trim_end_matches(".exe");
     match name {
         "cmd" | "nu" | "pwsh" | "powershell" => None,
@@ -166,7 +174,10 @@ fn cut(text: &str, max: usize) -> String {
 
 /// `lineEditorReading`.
 fn line_editor_reading(text: &str, previous: bool) -> bool {
-    match (text.rfind(BRACKETED_PASTE_ON), text.rfind(BRACKETED_PASTE_OFF)) {
+    match (
+        text.rfind(BRACKETED_PASTE_ON),
+        text.rfind(BRACKETED_PASTE_OFF),
+    ) {
         (None, None) => previous,
         (Some(_), None) => true,
         (None, Some(_)) => false,
@@ -256,9 +267,12 @@ pub async fn start(
             "FORCE_COLOR": "0",
         },
     });
-    let mut events = manager
-        .attach(&input, true, None)
-        .map_err(|error| error.to_wire()["message"].as_str().unwrap_or("Could not open the setup terminal.").to_owned())?;
+    let mut events = manager.attach(&input, true, None).map_err(|error| {
+        error.to_wire()["message"]
+            .as_str()
+            .unwrap_or("Could not open the setup terminal.")
+            .to_owned()
+    })?;
     let echoed: Vec<String> = command_line
         .split('\r')
         .filter(|line| !line.is_empty())
@@ -294,8 +308,13 @@ pub async fn start(
                             exited = true;
                         }
                         if event["type"] == "output" {
-                            let text = format!("{carry}{}", event["data"].as_str().unwrap_or_default());
-                            let keep = text.chars().rev().take(BRACKETED_PASTE_ON.len() - 1).collect::<Vec<_>>();
+                            let text =
+                                format!("{carry}{}", event["data"].as_str().unwrap_or_default());
+                            let keep = text
+                                .chars()
+                                .rev()
+                                .take(BRACKETED_PASTE_ON.len() - 1)
+                                .collect::<Vec<_>>();
                             carry = keep.into_iter().rev().collect();
                             reading = line_editor_reading(&text, reading);
                         }
@@ -378,7 +397,11 @@ mod tests {
         );
         let long = "x".repeat(2_000);
         let wrapped = wrap_posix(&long, "S:");
-        assert!(wrapped.split("\r ").all(|line| line.len() + 2 <= POSIX_MAX_LINE_BYTES));
+        assert!(
+            wrapped
+                .split("\r ")
+                .all(|line| line.len() + 2 <= POSIX_MAX_LINE_BYTES)
+        );
         assert!(wrapped.ends_with("; unset __t3_command"));
     }
 

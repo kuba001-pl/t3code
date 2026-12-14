@@ -168,8 +168,9 @@ mod tests {
     #[test]
     fn resolves_client_low_power_pause_from_profiles() {
         let settings = |value: Value| value.as_object().cloned().unwrap();
-        let pause_when_client_low_power =
-            |settings: &Map<String, Value>| crate::host::settings_patch::background_lease_policy(settings).1;
+        let pause_when_client_low_power = |settings: &Map<String, Value>| {
+            crate::host::settings_patch::background_lease_policy(settings).1
+        };
         assert!(pause_when_client_low_power(&Map::new()));
         assert!(!pause_when_client_low_power(&settings(json!({
             "backgroundActivity": {"profile": "performance", "overrides": {}}

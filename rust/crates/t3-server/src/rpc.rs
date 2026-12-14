@@ -292,7 +292,9 @@ async fn dispatch_command(state: &SharedState, payload: Value) -> Reply {
                 let orchestrator = state.orchestrator.clone();
                 let thread = payload["threadId"].as_str().unwrap_or_default().to_owned();
                 let command = payload["commandId"].as_str().unwrap_or_default().to_owned();
-                tokio::spawn(async move { orchestrator.prepare_workspace(&thread, &command).await });
+                tokio::spawn(
+                    async move { orchestrator.prepare_workspace(&thread, &command).await },
+                );
             }
             success(json!({"sequence": sequence}))
         }

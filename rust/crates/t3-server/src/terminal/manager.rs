@@ -508,7 +508,10 @@ impl Manager {
                 .and_then(|()| std::fs::rename(&temporary, &next));
             if let Err(error) = migrated {
                 let _ = std::fs::remove_file(&temporary);
-                eprintln!("terminal: failed to migrate history {}: {error}", source.display());
+                eprintln!(
+                    "terminal: failed to migrate history {}: {error}",
+                    source.display()
+                );
             } else if let Err(error) = std::fs::remove_file(&source) {
                 eprintln!("terminal: failed to remove legacy terminal history: {error}");
             }

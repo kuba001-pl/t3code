@@ -121,7 +121,8 @@ impl Policy {
     /// `shouldRunScopeWork`: an active lease names the scope and is not paused for low power;
     /// outside the performance profile it must also be in the foreground.
     pub fn should_run_scope_work(&self, scope: &Value, settings: &Map<String, Value>) -> bool {
-        let (profile, pause_low_power) = crate::host::settings_patch::background_lease_policy(settings);
+        let (profile, pause_low_power) =
+            crate::host::settings_patch::background_lease_policy(settings);
         let key = scope_key(scope);
         self.active_reports().iter().any(|report| {
             let has_scope = report["scopes"]
@@ -161,7 +162,10 @@ mod tests {
         let scope = json!({"type": "vcs-status", "cwd": "/repo"});
         policy.report("s", 1, &report("a", json!([scope]), true));
         assert!(policy.should_run_scope_work(&scope, &settings));
-        assert!(!policy.should_run_scope_work(&json!({"type": "vcs-status", "cwd": "/other"}), &settings));
+        assert!(
+            !policy
+                .should_run_scope_work(&json!({"type": "vcs-status", "cwd": "/other"}), &settings)
+        );
         policy.remove_rpc_client("s", 1);
         assert!(!policy.should_run_scope_work(&scope, &settings));
         assert!(!policy.should_run_opportunistic_work(&settings));

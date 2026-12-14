@@ -133,7 +133,10 @@ impl Orchestrator {
         let release_thread = thread_id.clone();
         let command_id = launch.command_id.clone();
         // A new worktree can take minutes; commands such as Stop must reach the thread meanwhile.
-        let holds_thread = !matches!(launch.workspace_strategy, WorkspaceStrategy::Worktree { .. });
+        let holds_thread = !matches!(
+            launch.workspace_strategy,
+            WorkspaceStrategy::Worktree { .. }
+        );
         tokio::spawn(async move {
             let _guard = holds_thread.then_some(guard);
             orchestrator

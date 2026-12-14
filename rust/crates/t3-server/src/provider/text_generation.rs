@@ -99,6 +99,16 @@ impl Providers {
         request: TitleRequest,
     ) -> Result<(String, bool), String> {
         let config = &self.engine.config;
+        let instance = str_field(&request.selection, "instanceId")
+            .unwrap_or_default()
+            .to_owned();
+        // A model API needs no provider snapshot, so it does not wait for the first probe.
+        if let Some(generator) = read_settings(&config.settings_path())
+            .get("textGenerators")
+            .and_then(|generators| generators.get(&instance))
+        {
+            return generate_with_api(generator, &request).await;
+        }
         // The selection is checked against the provider snapshots, which the first probe round
         // writes shortly after startup.
         let mut rounds = self.status.subscribe();
@@ -106,15 +116,6 @@ impl Providers {
             let _ = tokio::time::timeout(Duration::from_secs(30), rounds.changed()).await;
         }
         let settings = read_settings(&config.settings_path());
-        let instance = str_field(&request.selection, "instanceId")
-            .unwrap_or_default()
-            .to_owned();
-        if let Some(generator) = settings
-            .get("textGenerators")
-            .and_then(|generators| generators.get(&instance))
-        {
-            return generate_with_api(generator, &request).await;
-        }
         let snapshots = crate::server_config::read_providers(&config.caches_dir(), &settings);
         let selected = snapshots
             .iter()

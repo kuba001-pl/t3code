@@ -640,11 +640,20 @@ struct PreparedRun {
 }
 
 fn prepared_run(connection: &Connection, run_id: &str) -> Result<PreparedRun, Refusal> {
-    let not_awaiting = || Refusal(format!("Run {run_id} is not awaiting workspace preparation."));
-    let run = read_payload(connection, "orchestration_v2_projection_runs", "run_id", run_id)
-        .map_err(sql)?
-        .filter(|run| str_field(run, "status") == Some("preparing"))
-        .ok_or_else(not_awaiting)?;
+    let not_awaiting = || {
+        Refusal(format!(
+            "Run {run_id} is not awaiting workspace preparation."
+        ))
+    };
+    let run = read_payload(
+        connection,
+        "orchestration_v2_projection_runs",
+        "run_id",
+        run_id,
+    )
+    .map_err(sql)?
+    .filter(|run| str_field(run, "status") == Some("preparing"))
+    .ok_or_else(not_awaiting)?;
     let read = |table: &str, key: &str, id: &str| {
         read_payload(connection, table, key, id)
             .map_err(sql)?
@@ -764,11 +773,31 @@ pub fn decide_prepared_fail(
     state.run["status"] = json!("failed");
     state.run["completedAt"] = json!(now);
     let events = vec![
-        state.tag(Event::new(thread_id, "run-attempt.updated", &now, state.attempt.clone())),
-        state.tag(Event::new(thread_id, "node.updated", &now, state.node.clone())),
-        state.tag(Event::new(thread_id, "turn-item.updated", &now, state.item.clone())),
+        state.tag(Event::new(
+            thread_id,
+            "run-attempt.updated",
+            &now,
+            state.attempt.clone(),
+        )),
+        state.tag(Event::new(
+            thread_id,
+            "node.updated",
+            &now,
+            state.node.clone(),
+        )),
+        state.tag(Event::new(
+            thread_id,
+            "turn-item.updated",
+            &now,
+            state.item.clone(),
+        )),
         state.tag(Event::new(thread_id, "turn-item.updated", &now, error_item)),
-        state.tag(Event::new(thread_id, "run.updated", &now, state.run.clone())),
+        state.tag(Event::new(
+            thread_id,
+            "run.updated",
+            &now,
+            state.run.clone(),
+        )),
     ];
     Ok(Plan {
         events,
@@ -783,11 +812,20 @@ pub fn decide_prepared_retry(
     thread_id: &str,
     run_id: &str,
 ) -> Result<Plan, Refusal> {
-    let nothing = || Refusal(format!("Run {run_id} has no workspace preparation to retry."));
+    let nothing = || {
+        Refusal(format!(
+            "Run {run_id} has no workspace preparation to retry."
+        ))
+    };
     let thread = thread(connection, thread_id).map_err(|_| nothing())?;
-    let mut run = read_payload(connection, "orchestration_v2_projection_runs", "run_id", run_id)
-        .map_err(sql)?
-        .ok_or_else(nothing)?;
+    let mut run = read_payload(
+        connection,
+        "orchestration_v2_projection_runs",
+        "run_id",
+        run_id,
+    )
+    .map_err(sql)?
+    .ok_or_else(nothing)?;
     let status = str_field(&run, "status").unwrap_or_default().to_owned();
     if !matches!(status.as_str(), "failed" | "interrupted") {
         return Err(nothing());
@@ -889,10 +927,20 @@ pub fn decide_prepared_retry(
     preparation["title"] = json!(WORKSPACE_PREPARATION_INPUT);
     preparation["completedAt"] = Value::Null;
     preparation["updatedAt"] = json!(now);
-    events.push(tag(Event::new(thread_id, "turn-item.updated", &now, preparation)));
+    events.push(tag(Event::new(
+        thread_id,
+        "turn-item.updated",
+        &now,
+        preparation,
+    )));
     attempt["status"] = json!("pending");
     attempt["completedAt"] = Value::Null;
-    events.push(tag(Event::new(thread_id, "run-attempt.updated", &now, attempt)));
+    events.push(tag(Event::new(
+        thread_id,
+        "run-attempt.updated",
+        &now,
+        attempt,
+    )));
     node["status"] = json!("pending");
     node["completedAt"] = Value::Null;
     events.push(tag(Event::new(thread_id, "node.updated", &now, node)));

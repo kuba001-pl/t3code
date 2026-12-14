@@ -185,8 +185,10 @@ impl Broadcaster {
             .clone()
             .map(|path| crate::server_config::read_settings(&path))
             .unwrap_or_default();
-        crate::host::background::get()
-            .should_run_scope_work(&serde_json::json!({"type": "vcs-status", "cwd": cwd}), &settings)
+        crate::host::background::get().should_run_scope_work(
+            &serde_json::json!({"type": "vcs-status", "cwd": cwd}),
+            &settings,
+        )
     }
 
     fn wants_branch_changes(&self, cwd: &str) -> bool {
