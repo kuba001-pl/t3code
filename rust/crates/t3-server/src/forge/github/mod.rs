@@ -731,9 +731,10 @@ pub async fn send(settings: &Value, request: Request<'_>) -> Result<Answer, GitH
         });
     }
     if !(200..300).contains(&status) {
-        let messages = match &graphql_errors {
-            Some(errors) => Some(error_messages(errors)),
-            None => body["message"].as_str().map(|m| vec![m.to_owned()]),
+        let messages = match (&graphql_errors, request.graphql) {
+            (_, false) => rest_error_messages(&body),
+            (Some(errors), true) => Some(error_messages(errors)),
+            (None, true) => body["message"].as_str().map(|m| vec![m.to_owned()]),
         };
         return Err(GitHubError::Response {
             host,
@@ -750,6 +751,49 @@ pub async fn send(settings: &Value, request: Request<'_>) -> Result<Answer, GitH
         credential: held.source,
         account: held.account,
     })
+}
+
+/// `restErrorMessages`: the message, then each of `errors` (a string, its message, or
+/// `field code`); `None` for a body that is not that shape.
+fn rest_error_messages(body: &Value) -> Option<Vec<String>> {
+    let object = body.as_object()?;
+    let message = match object.get("message") {
+        None => None,
+        Some(Value::String(message)) => Some(message.clone()),
+        Some(_) => return None,
+    };
+    let mut details = Vec::new();
+    match object.get("errors") {
+        None => {}
+        Some(Value::Array(errors)) => {
+            for error in errors {
+                let field = |key: &str| match error.get(key) {
+                    None => Ok(None),
+                    Some(Value::String(s)) => Ok(Some(s.clone())),
+                    Some(_) => Err(()),
+                };
+                match error {
+                    Value::String(text) => details.push(text.clone()),
+                    Value::Object(_) => {
+                        let (Ok(message), Ok(field_name), Ok(code)) =
+                            (field("message"), field("field"), field("code"))
+                        else {
+                            return None;
+                        };
+                        if let Some(message) = message {
+                            details.push(message);
+                        } else if let (Some(field_name), Some(code)) = (field_name, code) {
+                            details.push(format!("{field_name} {code}"));
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        Some(_) => return None,
+    }
+    let messages: Vec<String> = message.into_iter().chain(details).collect();
+    (!messages.is_empty()).then_some(messages)
 }
 
 /// A GraphQL query: `data`, or the GraphQL errors as a response error.

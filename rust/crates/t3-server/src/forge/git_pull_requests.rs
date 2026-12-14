@@ -37,7 +37,7 @@ pub fn resolved_pull_request(record: &Value) -> Value {
 }
 
 /// `SourceControlProviderError` as the GitHub provider reports a failed read.
-fn provider_error(operation: &str, cwd: &str, reference: &str, failure: &ReadFailure) -> Value {
+pub fn provider_error(operation: &str, cwd: &str, reference: &str, failure: &ReadFailure) -> Value {
     let mut error = json!({
         "_tag": "SourceControlProviderError",
         "provider": "github",
@@ -57,7 +57,7 @@ fn provider_error(operation: &str, cwd: &str, reference: &str, failure: &ReadFai
 
 /// `unsupportedProvider`: a forge with no provider on this server. Only GitHub is ported, so the
 /// other forges answer as a server whose feature flags leave them out.
-fn unsupported_provider(kind: &str, operation: &str, cwd: &str, reference: &str) -> Value {
+pub fn unsupported_provider(kind: &str, operation: &str, cwd: &str, reference: &str) -> Value {
     json!({
         "_tag": "SourceControlProviderError",
         "provider": kind,
@@ -66,6 +66,13 @@ fn unsupported_provider(kind: &str, operation: &str, cwd: &str, reference: &str)
         "reference": reference,
         "detail": format!("No {kind} source control provider is registered."),
     })
+}
+
+/// `contextHost`: the host (and port) of the provider a context names.
+pub fn context_host(context: &kinds::ProviderContext) -> Option<String> {
+    let url = reqwest::Url::parse(&context.provider.base_url).ok()?;
+    url.host_str()
+        .map(|h| url.port().map_or(h.to_owned(), |p| format!("{h}:{p}")))
 }
 
 /// The `GitManagerError` a workflow raises for a cwd that is no repository.
@@ -107,13 +114,7 @@ pub async fn get_change_request(
             reference,
         ));
     }
-    let host = context
-        .as_ref()
-        .and_then(|c| reqwest::Url::parse(&c.provider.base_url).ok())
-        .and_then(|url| {
-            url.host_str()
-                .map(|h| url.port().map_or(h.to_owned(), |p| format!("{h}:{p}")))
-        });
+    let host = context.as_ref().and_then(context_host);
     pulls::read_pull_request(settings, cwd, reference, host.as_deref())
         .await
         .map_err(|failure| provider_error("getChangeRequest", cwd, reference, &failure))

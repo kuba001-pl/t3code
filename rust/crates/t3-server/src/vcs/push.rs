@@ -17,7 +17,7 @@ fn is_alias_of_upstream_head(branch: &str, upstream_branch: &str, upstream_ref: 
 }
 
 /// `parseRemoteNames`: longest first.
-async fn remote_names(cwd: &str) -> Vec<String> {
+pub(crate) async fn remote_names(cwd: &str) -> Vec<String> {
     let mut names: Vec<String> =
         driver::stdout("GitVcsDriver.listRemoteNames", cwd, &["remote"], false)
             .await
@@ -342,7 +342,7 @@ async fn fetch_remote_tracking_branch(cwd: &str, remote: &str, branch: &str) -> 
     .is_ok()
 }
 
-async fn write_config(cwd: &str, key: &str, value: &str) -> Result<(), GitCommandError> {
+pub(crate) async fn write_config(cwd: &str, key: &str, value: &str) -> Result<(), GitCommandError> {
     driver::exec(
         "GitVcsDriver.writeConfigValue",
         cwd,

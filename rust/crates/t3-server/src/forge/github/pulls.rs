@@ -42,32 +42,9 @@ fn by_number_query() -> String {
     )
 }
 
-fn by_head_query() -> String {
-    format!(
-        "query PullRequestsByHead(
-  $owner: String!
-  $name: String!
-  $head: String!
-  $states: [PullRequestState!]
-  $first: Int!
-) {{
-  repository(owner: $owner, name: $name) {{
-    pullRequests(
-      headRefName: $head
-      states: $states
-      first: $first
-      orderBy: {{ field: CREATED_AT, direction: DESC }}
-    ) {{
-      nodes {{
-        ...PullRequestNode
-      }}
-    }}
-  }}
-}}
-
-{PULL_REQUEST_NODE}"
-    )
-}
+/// `PullRequestsByHead` as T3's batching GraphQL client sends it alone: minified, with its
+/// variables and root field aliased `_0_`.
+const BY_HEAD_QUERY: &str = "query PullRequestsByHead($_0_owner:String!$_0_name:String!$_0_head:String!$_0_states:[PullRequestState!]$_0_first:Int!){_0_repository:repository(owner:$_0_owner name:$_0_name){pullRequests(headRefName:$_0_head states:$_0_states first:$_0_first orderBy:{field:CREATED_AT direction:DESC}){nodes{...PullRequestNode}}}}fragment PullRequestNode on PullRequest{number title url baseRefName headRefName headRefOid state isDraft mergedAt closedAt updatedAt isCrossRepository headRepository{name nameWithOwner}headRepositoryOwner{__typename login}}";
 
 /// `GitHubFailure`: a failed read as the provider reports it.
 #[derive(Debug, Clone)]
@@ -374,14 +351,14 @@ pub async fn list_by_head(
         settings,
         &locator.host,
         "listPullRequestsByHead",
-        &by_head_query(),
-        json!({"owner": locator.owner, "name": locator.name, "head": head,
-            "states": states, "first": first}),
+        BY_HEAD_QUERY,
+        json!({"_0_owner": locator.owner, "_0_name": locator.name, "_0_head": head,
+            "_0_states": states, "_0_first": first}),
         true,
     )
     .await
     .map_err(|e| from_github_error(&e, &unreadable))?;
-    if data["repository"].is_null() {
+    if data["_0_repository"].is_null() {
         let error = GitHubError::NotFound {
             host: locator.host.clone(),
             operation: "listPullRequestsByHead".into(),
@@ -392,7 +369,7 @@ pub async fn list_by_head(
         };
         return Err(from_github_error(&error, &unreadable));
     }
-    Ok(data["repository"]["pullRequests"]["nodes"]
+    Ok(data["_0_repository"]["pullRequests"]["nodes"]
         .as_array()
         .into_iter()
         .flatten()
@@ -400,7 +377,7 @@ pub async fn list_by_head(
         .collect())
 }
 
-fn repository_unreadable(locator: &Locator) -> String {
+pub fn repository_unreadable(locator: &Locator) -> String {
     format!(
         "GitHub could not find the repository {}/{} on {}, or the credential cannot see it.",
         locator.owner, locator.name, locator.host

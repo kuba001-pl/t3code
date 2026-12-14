@@ -11,6 +11,7 @@ pub mod commit;
 pub mod driver;
 pub mod git;
 pub mod process;
+pub mod pr_step;
 pub mod push;
 pub mod refs;
 pub mod stacked;

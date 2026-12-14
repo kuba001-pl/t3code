@@ -446,21 +446,11 @@ async fn commit_step(
 }
 
 /// `changeRequestTermsFor`: the host's words for a change request.
-struct Terms {
-    short_label: &'static str,
-}
-
-async fn change_request_terms(cwd: &str) -> Terms {
+async fn change_request_terms(cwd: &str) -> super::pr_step::Terms {
     let kind = crate::forge::kinds::detect_provider_context(cwd)
         .await
-        .map(|context| context.provider.kind);
-    Terms {
-        short_label: match kind {
-            Some("github") => "PR",
-            Some("gitlab") => "MR",
-            _ => "change request",
-        },
-    }
+        .map_or("unknown", |context| context.provider.kind);
+    super::pr_step::terms_for(kind)
 }
 
 /// `summarizeGitActionResult` + `buildCompletionToast`.
@@ -570,7 +560,7 @@ async fn run(
     let wants_pr = matches!(action, "create_pr" | "commit_push_pr");
     let wants_push = matches!(action, "push" | "commit_push" | "commit_push_pr")
         || (action == "create_pr"
-            && (!initial.has_upstream || (initial.branch.is_some() && initial.ahead > 0)));
+            && (!initial.has_upstream || super::pr_step::create_needs_push(cwd, &initial).await));
     let feature_branch = input["featureBranch"].as_bool() == Some(true);
     if feature_branch && !wants_commit {
         return Err(manager(
@@ -656,6 +646,19 @@ async fn run(
         .as_str()
         .map(str::to_owned)
         .or(initial.branch.clone());
+    let terms = if wants_pr {
+        Some(change_request_terms(cwd).await)
+    } else {
+        None
+    };
+    // A stale or missing origin/HEAD hides the default branch from status, so check here
+    // before anything is committed or pushed to it.
+    if wants_pr
+        && !feature_branch
+        && let Some(branch) = &initial.branch
+    {
+        super::pr_step::ensure_head_is_not_base(state, cwd, &initial, branch).await?;
+    }
     let mut index_sync_failed = false;
     let commit = if wants_commit {
         run.phase = Some("commit");
@@ -689,26 +692,48 @@ async fn run(
         } else {
             None
         });
-        super::push::push_current_branch(cwd, current_branch.as_deref(), named, None).await?
+        let pushed =
+            super::push::push_current_branch(cwd, current_branch.as_deref(), named, None).await?;
+        if pushed["status"] == "pushed"
+            && let Some(branch) = pushed["branch"].as_str()
+        {
+            super::pr_step::share_branch_base(state, cwd, branch).await;
+        }
+        pushed
     } else {
         json!({"status": "skipped_not_requested"})
     };
-    if wants_pr {
+    let pr = if let Some(terms) = terms {
         progress
             .emit(
                 "phase_started",
-                json!({"phase": "pr", "label": "Preparing PR..."}),
+                json!({"phase": "pr", "label": format!("Preparing {}...", terms.short_label)}),
             )
             .await;
         run.phase = Some("pr");
-        return Err(manager(
-            "runStackedAction",
+        let push_remote = match (
+            push_step["pushRemote"].as_str(),
+            push_step["upstreamBranch"].as_str(),
+        ) {
+            (Some(remote), Some(upstream)) if !remote.is_empty() && !upstream.is_empty() => {
+                Some((remote.to_owned(), upstream.to_owned()))
+            }
+            _ => None,
+        };
+        // The push sent this branch, so the request must not follow a later checkout.
+        super::pr_step::run(
+            state,
+            &settings,
+            progress,
             cwd,
-            None,
-            "Opening a pull request needs the source control provider, which this server does not run yet.",
-        ));
-    }
-    let pr = json!({"status": "skipped_not_requested"});
+            current_branch.as_deref(),
+            push_remote,
+            current_branch.as_deref(),
+        )
+        .await?
+    } else {
+        json!({"status": "skipped_not_requested"})
+    };
     let mut toast = completion_toast(cwd, action, &branch_step, &commit, &push_step, &pr).await;
     if index_sync_failed {
         toast["description"] = json!(COMMIT_INDEX_SYNC_FAILED_DESCRIPTION);
