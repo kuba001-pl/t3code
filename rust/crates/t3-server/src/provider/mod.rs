@@ -54,6 +54,12 @@ pub enum ProviderError {
     Acp(#[from] acp::AcpError),
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
+    /// `ProviderSessionOpenError`: the run fails with a "Provider session failed to open" item.
+    #[error("Failed to open {driver} provider session {provider_session_id}.")]
+    SessionOpen {
+        driver: String,
+        provider_session_id: String,
+    },
 }
 
 fn failed(message: impl Into<String>) -> ProviderError {
@@ -129,11 +135,28 @@ struct Session {
     /// The MCP credential this agent holds while it runs.
     _mcp_lease: Option<mcp::McpLease>,
     mcp_over_acp: Option<Arc<mcp_bridge::McpOverAcp>>,
+    /// The agent advertises `session/close`, so stopping closes the session first.
+    can_close: bool,
+    /// Kiro names each prompt (`forkFromTurn.nativeTurnId`).
+    prompt_ids: bool,
 }
 
 impl Session {
     fn native_id(&self) -> String {
         lock(&self.native_id).clone()
+    }
+
+    /// Stops the agent: `session/close` first when it advertises it, then its process group.
+    async fn close(&self) {
+        if self.can_close {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                self.client
+                    .request("session/close", json!({"sessionId": self.native_id()})),
+            )
+            .await;
+        }
+        self.client.kill().await;
     }
 }
 
@@ -472,6 +495,8 @@ struct TurnStart {
     started: Started,
     turn_thread: Value,
     provider_turn: Value,
+    /// The agent's own id for the prompt (Kiro's `userMessageId`).
+    native_prompt_id: Option<String>,
 }
 
 impl Providers {
@@ -569,7 +594,14 @@ impl Providers {
             None => {
                 let (session, payload) = self
                     .open_session(&start, &instance_id, driver, &provider_session_id, &model)
-                    .await?;
+                    .await
+                    .map_err(|error| {
+                        eprintln!("provider: {driver} session failed to open: {error}");
+                        ProviderError::SessionOpen {
+                            driver: driver.to_owned(),
+                            provider_session_id: provider_session_id.clone(),
+                        }
+                    })?;
                 events.extend(session_events(
                     &start.thread_id,
                     driver,
@@ -703,6 +735,7 @@ impl Providers {
             started,
             turn_thread,
             provider_turn,
+            native_prompt_id: None,
         };
         session.turns.fetch_add(1, Ordering::Relaxed);
         let text = handoffs.prompt(&start.text);
@@ -783,6 +816,8 @@ impl Providers {
             jsonrpc_member: true,
             log_label: "acp agent",
         })?;
+        // A session that fails to open takes its agent down with it.
+        let mut killer = KillOnDrop(Some(client.clone()));
         let initialize = client
             .request("initialize", flavor.initialize_params())
             .await?;
@@ -922,7 +957,9 @@ impl Providers {
             "updatedAt": now,
             "lastError": null,
         });
+        killer.0 = None;
         let lease = credential.as_ref().map(|config| self.mcp.hold(config));
+        let flavor_kind = flavor.kind;
         let session = Arc::new(Session {
             client,
             native_id: Mutex::new(native_id),
@@ -936,6 +973,11 @@ impl Providers {
             delivered: Mutex::new((None, None)),
             _mcp_lease: lease,
             mcp_over_acp,
+            can_close: !initialize["agentCapabilities"]["sessionCapabilities"]["close"].is_null(),
+            prompt_ids: flavor_kind == acp_flavor::FlavorKind::Kiro
+                && initialize["agentCapabilities"]["sessionCapabilities"]["fork"]["_meta"]["kiro"]
+                    ["messageId"]
+                    == true,
         });
         let routed = Arc::downgrade(&session);
         let providers = Arc::downgrade(self);
@@ -1096,7 +1138,7 @@ impl Providers {
         }
         sessions.remove(&id);
         drop(sessions);
-        session.client.kill().await;
+        session.close().await;
         self.record_stopped(session).await;
     }
 
@@ -1137,7 +1179,7 @@ impl Providers {
         {
             let session = self.sessions.lock().await.remove(provider_session_id);
             if let Some(session) = session {
-                session.client.kill().await;
+                session.close().await;
             }
         }
         if revoke_mcp {
@@ -1155,7 +1197,7 @@ impl Providers {
             .map(|(_, session)| session)
             .collect();
         for session in sessions {
-            session.client.kill().await;
+            session.close().await;
             // `ProviderSessionManager` stops every session it holds and records it.
             self.record_stopped(&session).await;
         }
@@ -1410,6 +1452,99 @@ pub(crate) fn checkpoint_effects(started: &Started) -> Vec<Effect> {
         .collect()
 }
 
+/// `usage_update` and `session_info_update` (`publishProviderThreadState`): the provider thread
+/// republished with the session's context usage and native metadata. Later snapshots of the
+/// thread (the turn's close, the run's idle) carry them too.
+fn thread_state_update(
+    start: &mut TurnStart,
+    native_id: &str,
+    prompt_ids: bool,
+    message: &Inbound,
+) -> Option<Event> {
+    let Inbound::Notification { method, params } = message else {
+        return None;
+    };
+    let update = &params["update"];
+    let kind = update["sessionUpdate"].as_str()?;
+    if method != "session/update"
+        || !matches!(kind, "usage_update" | "session_info_update")
+        || params["sessionId"].as_str() != Some(native_id)
+    {
+        return None;
+    }
+    let kiro = &update["_meta"]["kiro"];
+    if prompt_ids
+        && kiro["kind"] == "user_message_id_assigned"
+        && let Some(id) = kiro["userMessageId"].as_str()
+    {
+        start.native_prompt_id = Some(id.to_owned());
+    }
+    let field = if kind == "usage_update" {
+        let mut usage = Map::new();
+        usage.insert("usedTokens".into(), update["used"].clone());
+        if update["size"].as_f64().is_some_and(|size| size > 0.0) {
+            usage.insert("maxTokens".into(), update["size"].clone());
+        }
+        let currency: Option<String> = update["cost"]["currency"]
+            .as_str()
+            .map(|c| c.trim().chars().take(32).collect());
+        if let Some(currency) = currency.filter(|c| !c.is_empty()) {
+            usage.insert(
+                "cost".into(),
+                json!({"amount": update["cost"]["amount"], "currency": currency}),
+            );
+        }
+        ("contextUsage", Value::Object(usage))
+    } else {
+        let mut metadata = start.turn_thread["nativeMetadata"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        for (key, limit) in [("title", 1024), ("updatedAt", 128)] {
+            match &update[key] {
+                Value::Null if update.get(key).is_some() => {
+                    metadata.insert(key.into(), Value::Null);
+                }
+                Value::String(text) => {
+                    let text: String = text.trim().chars().take(limit).collect();
+                    if !text.is_empty() {
+                        metadata.insert(key.into(), json!(text));
+                    }
+                }
+                _ => {}
+            }
+        }
+        ("nativeMetadata", Value::Object(metadata))
+    };
+    let now = now_iso();
+    for thread in [&mut start.turn_thread, &mut start.started.provider_thread] {
+        thread[field.0] = field.1.clone();
+    }
+    start.turn_thread["updatedAt"] = json!(now);
+    let started = &start.started;
+    Some(
+        started
+            .tag(Event::new(
+                &started.thread_id,
+                "provider-thread.updated",
+                &now,
+                start.turn_thread.clone(),
+            ))
+            .driver(Some(&started.driver)),
+    )
+}
+
+/// Kills an agent whose session setup failed (disarmed once the session is live).
+struct KillOnDrop(Option<Arc<AcpClient>>);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(client) = self.0.take() {
+            tokio::spawn(async move { client.kill().await });
+        }
+    }
+}
+
 /// A turn's `session/prompt` content and what it delivers once the agent takes it.
 struct AcpPrompt {
     blocks: Vec<Value>,
@@ -1423,7 +1558,7 @@ async fn run_turn(
     active: Arc<ActiveTurn>,
     mut inbound: mpsc::UnboundedReceiver<Inbound>,
     mut interrupts: mpsc::UnboundedReceiver<()>,
-    start: TurnStart,
+    mut start: TurnStart,
     prompt_parts: AcpPrompt,
 ) {
     let engine = providers.engine.clone();
@@ -1458,7 +1593,11 @@ async fn run_turn(
                 Some(Inbound::Response { id, result }) if id == prompt_id => break result,
                 Some(Inbound::Exited) | None => break Err(acp::AcpError::Closed),
                 Some(message) => {
-                    handle_inbound(&mut turn, &active, &client, &native_id, message, &emit).await;
+                    if let Some(event) = thread_state_update(&mut start, &native_id, session.prompt_ids, &message) {
+                        emit(vec![event]);
+                    } else {
+                        handle_inbound(&mut turn, &active, &client, &native_id, message, &emit).await;
+                    }
                 }
             },
             Some(()) = interrupts.recv() => {
@@ -1488,6 +1627,25 @@ async fn run_turn(
             );
         }
     };
+    // Updates the agent wrote right behind its answer still belong to the turn (Node handles
+    // notifications already read before the prompt's settle resumes).
+    if outcome.is_ok() {
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        while let Ok(message) = inbound.try_recv() {
+            if matches!(message, Inbound::Response { .. } | Inbound::Exited) {
+                continue;
+            }
+            if let Some(event) =
+                thread_state_update(&mut start, &native_id, session.prompt_ids, &message)
+            {
+                emit(vec![event]);
+            } else {
+                handle_inbound(&mut turn, &active, &client, &native_id, message, &emit).await;
+            }
+        }
+    }
     *lock(&session.active) = None;
     // Cancelled, refused or failed prompts may have been dropped: their notes go out again.
     if let Ok(result) = &outcome
@@ -1521,6 +1679,11 @@ async fn run_turn(
     let completed_at = now_iso();
     let mut provider_turn = start.provider_turn.clone();
     provider_turn["status"] = json!(status);
+    // `forkFromTurn.nativeTurnId`: the agent named this prompt, so the turn is known by that id.
+    if let Some(prompt_id) = start.native_prompt_id.take() {
+        provider_turn["nativeTurnRef"] =
+            json!({"driver": start.started.driver, "nativeId": prompt_id, "strength": "strong"});
+    }
     provider_turn["completedAt"] = json!(completed_at);
     provider_turn["turnTokenUsage"] =
         json!({"usageScope": "main_agent", "hasSubagents": false, "usageStatus": "unavailable"});

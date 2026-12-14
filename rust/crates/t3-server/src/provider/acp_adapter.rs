@@ -39,9 +39,12 @@ pub enum TextKind {
     Reasoning,
 }
 
+#[derive(Clone)]
 struct Segment {
     native_item_id: String,
     started_at: String,
+    /// The agent's `messageId` for the text, when it names one.
+    source_message_id: Option<String>,
     text: String,
     emitted: bool,
     dirty: bool,
@@ -85,6 +88,8 @@ pub struct AcpTurn {
     pub ctx: TurnContext,
     current: HashMap<TextKind, Segment>,
     next_segment: HashMap<TextKind, usize>,
+    /// Named segments already closed, reopened when their message continues.
+    closed_named: HashMap<(TextKind, String), Segment>,
     tools: HashMap<String, Tool>,
     plans: HashMap<String, PlanState>,
     elicitations: usize,
@@ -100,6 +105,7 @@ impl AcpTurn {
             ctx,
             current: HashMap::new(),
             next_segment: HashMap::new(),
+            closed_named: HashMap::new(),
             tools: HashMap::new(),
             plans: HashMap::new(),
             elicitations: 0,
@@ -141,6 +147,7 @@ impl AcpTurn {
                             TextKind::Reasoning
                         },
                         text,
+                        update["messageId"].as_str().filter(|id| !id.is_empty()),
                     ),
                     _ => Vec::new(),
                 }
@@ -151,7 +158,8 @@ impl AcpTurn {
         }
     }
 
-    fn append_text(&mut self, kind: TextKind, text: &str) -> Vec<Event> {
+    /// `appendText`: a named message continues its own segment; another name closes it.
+    fn append_text(&mut self, kind: TextKind, text: &str, message_id: Option<&str>) -> Vec<Event> {
         if text.is_empty() {
             return Vec::new();
         }
@@ -161,24 +169,54 @@ impl AcpTurn {
                 events.extend(self.close_text(other));
             }
         }
-        if !self.current.contains_key(&kind) {
-            let index = self.next_segment.entry(kind).or_insert(0);
-            let label = match kind {
-                TextKind::Assistant => "assistant",
-                TextKind::Reasoning => "reasoning",
-            };
-            let native_item_id = format!("{}:{label}:{index}", self.ctx.native_turn_id);
-            *index += 1;
-            self.current.insert(
-                kind,
-                Segment {
-                    native_item_id,
-                    started_at: now_iso(),
-                    text: String::new(),
-                    emitted: false,
-                    dirty: false,
-                },
-            );
+        if let (Some(segment), Some(id)) = (self.current.get(&kind), message_id)
+            && segment
+                .source_message_id
+                .as_deref()
+                .is_some_and(|current| current != id)
+        {
+            events.extend(self.close_text(kind));
+        }
+        match self.current.get_mut(&kind) {
+            Some(segment) => {
+                // Agents may omit the first messageId; the segment keeps its id.
+                if segment.source_message_id.is_none() {
+                    segment.source_message_id = message_id.map(str::to_owned);
+                }
+            }
+            None => {
+                let closed = message_id
+                    .and_then(|id| self.closed_named.get(&(kind, id.to_owned())))
+                    .cloned();
+                let segment = match closed {
+                    Some(closed) => Segment {
+                        emitted: false,
+                        dirty: false,
+                        ..closed
+                    },
+                    None => {
+                        let index = self.next_segment.entry(kind).or_insert(0);
+                        let label = match kind {
+                            TextKind::Assistant => "assistant",
+                            TextKind::Reasoning => "reasoning",
+                        };
+                        let native_item_id = match message_id {
+                            Some(id) => format!("{}:{label}:message:{id}", self.ctx.native_turn_id),
+                            None => format!("{}:{label}:{index}", self.ctx.native_turn_id),
+                        };
+                        *index += 1;
+                        Segment {
+                            native_item_id,
+                            started_at: now_iso(),
+                            source_message_id: message_id.map(str::to_owned),
+                            text: String::new(),
+                            emitted: false,
+                            dirty: false,
+                        }
+                    }
+                };
+                self.current.insert(kind, segment);
+            }
         }
         let Some(segment) = self.current.get_mut(&kind) else {
             return events;
@@ -216,7 +254,11 @@ impl AcpTurn {
             return Vec::new();
         }
         let events = self.write_text(kind, true);
-        self.current.remove(&kind);
+        if let Some(segment) = self.current.remove(&kind)
+            && let Some(id) = segment.source_message_id.clone()
+        {
+            self.closed_named.insert((kind, id), segment);
+        }
         events
     }
 
@@ -354,11 +396,11 @@ impl AcpTurn {
     fn close_text_for_new_tool(&mut self) -> Vec<Event> {
         let mut events = Vec::new();
         for kind in [TextKind::Assistant, TextKind::Reasoning] {
-            let inside_code = self
-                .current
-                .get(&kind)
-                .is_some_and(|segment| ends_inside_code(&segment.text));
-            if !inside_code {
+            // Named messages and unclosed code stay open across a tool call.
+            let keep = self.current.get(&kind).is_some_and(|segment| {
+                segment.source_message_id.is_some() || ends_inside_code(&segment.text)
+            });
+            if !keep {
                 events.extend(self.close_text(kind));
             }
         }
