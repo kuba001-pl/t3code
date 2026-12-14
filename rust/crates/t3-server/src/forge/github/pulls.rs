@@ -137,7 +137,9 @@ pub fn from_github_error(error: &GitHubError, not_found: &str) -> ReadFailure {
             },
         ),
         GitHubError::Request { .. } => (non_empty(error.message()), Some("unreachable")),
-        GitHubError::CliFailed { .. } | GitHubError::CliTimeout { .. } => {
+        GitHubError::CliFailed { .. }
+        | GitHubError::CliTimeout { .. }
+        | GitHubError::Other { .. } => {
             (non_empty(error.message()), None)
         }
     };

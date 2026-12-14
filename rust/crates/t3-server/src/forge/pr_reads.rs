@@ -277,7 +277,7 @@ pub fn forget_previews() {
     previews().lock().expect("previews").clear();
 }
 
-const PREVIEW_QUERY: &str = "query PullRequestPreview($owner:String!,$name:String!,$number:Int!){repository(owner:$owner name:$name){pullRequest(number:$number){number title url state isDraft createdAt author{__typename login avatarUrl...on User{name}}}}}";
+const PREVIEW_QUERY: &str = github::documents::PULL_REQUEST_PREVIEW;
 
 fn lookup_or_fail(
     project: &ListProject,
@@ -471,25 +471,69 @@ pub async fn summary(state: &SharedState, reference: &Ref) -> Result<Value, Valu
     Ok(Value::Object(out))
 }
 
-/// `decodePullRequestStacksJson`: the first stack a stacks read lists.
-fn decode_stack(raw: &Value) -> Result<Value, ()> {
-    let stacks = raw.as_array().ok_or(())?;
+fn stack_cache() -> &'static Mutex<Held> {
+    static CACHE: OnceLock<Mutex<Held>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Drops held stacks: one pull request's, or all of them.
+pub fn forget_stacks(key: Option<&str>) {
+    let mut cache = stack_cache().lock().expect("stacks");
+    match key {
+        Some(key) => {
+            cache.remove(key);
+        }
+        None => cache.clear(),
+    }
+}
+
+fn schema_at(path: &str, expected: &str, value: &Value) -> String {
+    if value.is_null() {
+        format!("Missing key\n  at {path}")
+    } else {
+        format!("Expected {expected}, got {value}\n  at {path}")
+    }
+}
+
+fn int_at(value: &Value, path: &str) -> Result<i64, String> {
+    value.as_i64().ok_or_else(|| match value {
+        Value::Null => format!("Missing key\n  at {path}"),
+        _ => format!("Expected number\n  at {path}"),
+    })
+}
+
+fn str_at<'a>(value: &'a Value, path: &str) -> Result<&'a str, String> {
+    value
+        .as_str()
+        .ok_or_else(|| schema_at(path, "string", value))
+}
+
+/// `decodePullRequestStacksJson`: the first stack a stacks read lists; an unreadable answer
+/// carries the schema's complaint.
+fn decode_stack(raw: &Value) -> Result<Value, String> {
+    let stacks = raw
+        .as_array()
+        .ok_or_else(|| format!("Expected array, got {raw}"))?;
     let Some(stack) = stacks.first() else {
         return Ok(Value::Null);
     };
-    let number = stack["number"].as_i64().ok_or(())?;
-    let url = stack["url"].as_str().ok_or(())?;
+    let number = int_at(&stack["number"], "[0][\"number\"]")?;
+    let url = str_at(&stack["url"], "[0][\"url\"]")?;
     let base = match &stack["base"] {
         Value::String(base) => base.clone(),
-        other => other["ref"].as_str().ok_or(())?.to_owned(),
+        other => str_at(&other["ref"], "[0][\"base\"][\"ref\"]")?.to_owned(),
     };
     let id = match &stack["id"] {
         Value::Number(n) => n.to_string(),
         Value::String(s) => s.clone(),
         _ => trimmed(&stack["node_id"]).unwrap_or_else(|| number.to_string()),
     };
+    let rows = stack["pull_requests"]
+        .as_array()
+        .ok_or_else(|| schema_at("[0][\"pull_requests\"]", "array", &stack["pull_requests"]))?;
     let mut layers = Vec::new();
-    for pr in stack["pull_requests"].as_array().ok_or(())? {
+    for (index, pr) in rows.iter().enumerate() {
+        let at = |key: &str| format!("[0][\"pull_requests\"][{index}][\"{key}\"]");
         let mut layer = Map::new();
         if let Some(title) = pr["title"].as_str() {
             layer.insert("title".into(), json!(title));
@@ -500,10 +544,14 @@ fn decode_stack(raw: &Value) -> Result<Value, ()> {
         if let Some(sha) = pr["head"]["sha"].as_str() {
             layer.insert("headSha".into(), json!(sha));
         }
-        layer.insert("number".into(), json!(pr["number"].as_i64().ok_or(())?));
+        layer.insert(
+            "number".into(),
+            json!(int_at(&pr["number"], &at("number"))?),
+        );
+        let head_ref = format!("{}[\"ref\"]", at("head"));
         layer.insert(
             "headBranch".into(),
-            json!(pr["head"]["ref"].as_str().ok_or(())?),
+            json!(str_at(&pr["head"]["ref"], &head_ref)?),
         );
         layer.insert(
             "state".into(),
@@ -522,42 +570,76 @@ fn decode_stack(raw: &Value) -> Result<Value, ()> {
     }))
 }
 
-/// `stack`: the stack a pull request is a layer of, with each layer's details by default.
-pub async fn stack(state: &SharedState, reference: &Ref) -> Result<Value, Value> {
-    let project = require_project(state, reference).await?;
-    let settings = crate::forge::settings(state);
+/// `getPullRequestStack` with details: a host without stacks (404) has none.
+async fn read_stack(
+    settings: &Value,
+    project: &ListProject,
+    number: u64,
+) -> Result<Value, GitHubError> {
+    let operation = "getPullRequestStack";
     let (owner, name) = project
         .repository
         .split_once('/')
         .map(|(o, n)| (o.to_owned(), n.to_owned()))
         .unwrap_or_default();
-    let invalid = || {
-        json!({
-            "_tag": "PullRequestOperationError",
-            "operation": "stack",
-            "detail": "GitHub returned an invalid stack.",
-        })
-    };
-    let read = |path: String| {
-        let settings = &settings;
-        let host = project.host.clone();
-        async move {
-            github::rest_get(settings, &host, "getPullRequestStack", &path, false)
-                .await
-                .map_err(|e| github_failure("stack", "getChangeRequestStack", &e))
+    let host = project.host.as_str();
+    let read = async {
+        let listed = github::rest_get(
+            settings,
+            host,
+            operation,
+            &format!("repos/{owner}/{name}/stacks?pull_request={number}"),
+            false,
+        )
+        .await?;
+        let stack = decode_stack(&listed).map_err(|m| GitHubError::unreadable(operation, &m))?;
+        if stack.is_null() {
+            return Ok(stack);
         }
+        let detailed = github::rest_get(
+            settings,
+            host,
+            operation,
+            &format!("repos/{owner}/{name}/stacks/{}", stack["number"]),
+            false,
+        )
+        .await?;
+        decode_stack(&json!([detailed])).map_err(|m| GitHubError::unreadable(operation, &m))
     };
-    let listed = read(format!(
-        "repos/{owner}/{name}/stacks?pull_request={}",
-        reference.number
-    ))
-    .await?;
-    let stack = decode_stack(&listed).map_err(|()| invalid())?;
-    if stack.is_null() {
-        return Ok(stack);
+    match read.await {
+        Err(GitHubError::NotFound { .. }) => Ok(Value::Null),
+        other => other,
     }
-    let detailed = read(format!("repos/{owner}/{name}/stacks/{}", stack["number"])).await?;
-    decode_stack(&json!([detailed])).map_err(|()| invalid())
+}
+
+/// `stack`: the stack a pull request is a layer of, with each layer's details, held a minute
+/// as `persistedRead` holds it.
+pub async fn stack(state: &SharedState, reference: &Ref) -> Result<Value, Value> {
+    let project = require_project(state, reference).await?;
+    if project.kind != "github" {
+        return Ok(Value::Null);
+    }
+    let key = ref_key(
+        &project.project_id,
+        Some(&project.host),
+        &project.repository,
+        reference.number,
+    );
+    let now = crate::time::now_ms();
+    if let Some((at, value)) = stack_cache().lock().expect("stacks").get(&key).cloned()
+        && now - at < DETAIL_TTL_MS
+    {
+        return Ok(value);
+    }
+    let settings = crate::forge::settings(state);
+    let value = read_stack(&settings, &project, reference.number)
+        .await
+        .map_err(|e| github_failure("stack", "getChangeRequestStack", &e))?;
+    stack_cache()
+        .lock()
+        .expect("stacks")
+        .insert(key, (now, value.clone()));
+    Ok(value)
 }
 
 const STATS_QUERY: &str = "query PullRequestStats($owner:String!,$name:String!,$number:Int!){repository(owner:$owner name:$name){pullRequest(number:$number){additions deletions}}}";

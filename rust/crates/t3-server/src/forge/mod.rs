@@ -2,11 +2,18 @@
 //! repositories and project clones (`apps/server/src/{review,pullRequest,issue,sourceControl}`
 //! over the `packages/source-control-*` forge providers).
 
+pub mod changed_files;
 pub mod git_pull_requests;
 pub mod github;
 pub mod identity;
 pub mod issue_trackers;
 pub mod kinds;
+pub mod pr_activity;
+pub mod pr_detail;
+pub mod pr_details;
+pub mod pr_diff;
+pub mod pr_dispatch;
+pub mod pr_linked;
 pub mod pr_list;
 pub mod pr_reads;
 pub mod pull_requests;
@@ -55,6 +62,9 @@ pub async fn dispatch(
         return Some(reply);
     }
     if let Some(reply) = git_pull_requests::dispatch(state, session, tag, payload).await {
+        return Some(reply);
+    }
+    if let Some(reply) = pr_dispatch::dispatch(state, session, tag, payload).await {
         return Some(reply);
     }
     if let Some(reply) = pull_requests::dispatch(state, session, tag, payload).await {

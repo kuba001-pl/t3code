@@ -295,6 +295,9 @@ async fn invalidate(state: &SharedState, payload: &Value) {
         super::pr_list::forget_viewers();
         super::pr_reads::forget_previews();
         super::pr_reads::forget_stats();
+        super::pr_reads::forget_stacks(None);
+        super::pr_detail::forget(None);
+        super::pr_activity::forget(None);
         emit_refresh(None, Some("invalidate"));
         return;
     };
@@ -332,6 +335,13 @@ async fn invalidate(state: &SharedState, payload: &Value) {
                 add(host, &repository);
             }
             add(&project.host, &repository);
+            if let Some(number) = reference["number"].as_u64() {
+                let key =
+                    super::pr_reads::ref_key(project_id, Some(&project.host), &repository, number);
+                super::pr_reads::forget_stacks(Some(&key));
+                super::pr_detail::forget(Some(&key));
+                super::pr_activity::forget(Some(&key));
+            }
             emit_refresh(
                 Some(json!({
                     "projectId": project_id,
@@ -418,10 +428,8 @@ pub async fn dispatch(
     let handled = matches!(
         tag,
         "pullRequests.subscribeRefreshes"
-            | "pullRequests.subscribeLinkedThreadRefreshes"
             | "pullRequests.invalidate"
             | "pullRequests.reportState"
-            | "pullRequests.linkedThreads"
             | "pullRequests.routingIdentity"
             | "pullRequests.list"
             | "pullRequests.routing"
@@ -446,8 +454,6 @@ pub async fn dispatch(
     }
     Some(match tag {
         "pullRequests.subscribeRefreshes" => subscribe_refreshes(payload["scoped"] == json!(true)),
-        // Linked-thread changes come from PR link sync, which this server does not run yet.
-        "pullRequests.subscribeLinkedThreadRefreshes" => Reply::Stream(Vec::new()),
         // No clone jobs run on this server yet (`projectClone.*`).
         "subscribeProjectClones" => Reply::Stream(vec![json!([])]),
         // With no clone ever tracked, nothing is running to cancel or failed to retry.
@@ -457,7 +463,6 @@ pub async fn dispatch(
             success(Value::Null)
         }
         "pullRequests.reportState" => success(Value::Null),
-        "pullRequests.linkedThreads" => success(json!({"threads": []})),
         "pullRequests.routing"
         | "pullRequests.preview"
         | "pullRequests.summary"
