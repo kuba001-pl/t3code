@@ -156,6 +156,18 @@ fn fields(installed: bool, version: Option<&str>, status: &str, message: Option<
 }
 
 pub async fn probe_muse(instance: &Value, cwd: &Path) -> Value {
+    let mut fields = probe_muse_fields(instance, cwd).await;
+    fields["versionAdvisory"] = super::status_advisory::muse(
+        &muse_rpc::binary(&instance["config"]),
+        &muse_rpc::environment(instance),
+        fields["version"].as_str(),
+        fields["installed"] == true,
+    )
+    .await;
+    fields
+}
+
+async fn probe_muse_fields(instance: &Value, cwd: &Path) -> Value {
     let binary = muse_rpc::binary(&instance["config"]);
     let mut env = muse_rpc::environment(instance);
     env.push((PROBE_ENV.0.to_owned(), PROBE_ENV.1.to_owned()));

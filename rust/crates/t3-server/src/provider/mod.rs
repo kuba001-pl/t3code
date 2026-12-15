@@ -29,6 +29,7 @@ pub mod pi_adapter;
 pub mod pi_launch;
 pub mod pi_rpc;
 pub mod status;
+mod status_advisory;
 mod status_flavors;
 mod status_merge;
 mod status_muse;
