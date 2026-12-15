@@ -1218,6 +1218,22 @@ impl Orchestrator {
         &self,
         launch: &mut t3_protocol::commands::ThreadLaunch,
     ) -> Result<(), LaunchRefusal> {
+        self.check_launch_from(launch, true).await
+    }
+
+    /// `checkWorktreeBase` alone, for an agent's launch: a worktree in a plain folder is refused.
+    pub async fn check_worktree_base(
+        &self,
+        launch: &mut t3_protocol::commands::ThreadLaunch,
+    ) -> Result<(), LaunchRefusal> {
+        self.check_launch_from(launch, false).await
+    }
+
+    async fn check_launch_from(
+        &self,
+        launch: &mut t3_protocol::commands::ThreadLaunch,
+        client: bool,
+    ) -> Result<(), LaunchRefusal> {
         use t3_protocol::commands::WorkspaceStrategy;
         let WorkspaceStrategy::Worktree {
             base_ref,
@@ -1258,7 +1274,7 @@ impl Orchestrator {
             return Ok(());
         };
         let repository = driver::repository_root(&root).await;
-        if repository.is_none() && !chose_repositories {
+        if client && repository.is_none() && !chose_repositories {
             // A person's worktree request in a plain folder runs in the folder.
             launch.workspace_strategy = WorkspaceStrategy::Root { branch: None };
             return Ok(());

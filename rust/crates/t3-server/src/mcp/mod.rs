@@ -661,12 +661,28 @@ async fn run_tool(
         return proxy_call(state, caller, args).await;
     }
     let fields = args.as_object().cloned().unwrap_or_default();
-    schema::check(&tool.tool["inputSchema"], &fields)
+    // `modelSelection` advertises its options as an object but decodes as `ModelSelection`,
+    // which takes the canonical array too.
+    let mut advertised_fields = fields.clone();
+    if let Some(options) = advertised_fields
+        .get_mut("modelSelection")
+        .and_then(|selection| selection.get_mut("options"))
+        .filter(|options| options.is_array())
+    {
+        *options = Value::Object(serde_json::Map::new());
+    }
+    schema::check(&tool.tool["inputSchema"], &advertised_fields)
         .and_then(|()| refine(name, &fields))
         .map_err(|message| format!("Invalid parameters for tool '{name}': {message}"))?;
     // Optional arguments sent as null are absent (`McpClientInput`'s decoding).
     let mut fields: serde_json::Map<String, Value> =
         fields.into_iter().filter(|(_, v)| !v.is_null()).collect();
+    if let Some(options) = fields
+        .get_mut("modelSelection")
+        .and_then(|selection| selection.get_mut("options"))
+    {
+        legacy_options_to_array(options);
+    }
     if let Some(refusal) = linked_environment_refusal(state, caller, name, &mut fields) {
         return Ok(tool_result(Err(refusal)));
     }
@@ -680,6 +696,27 @@ async fn run_tool(
         "orchestration_error",
         &format!("{name} is not available on this server yet."),
     ))))
+}
+
+/// `coerceLegacyOptionsObjectToArray`: `{id: value}` options as selections, trimmed strings and
+/// booleans only.
+fn legacy_options_to_array(options: &mut Value) {
+    let Value::Object(record) = options else {
+        return;
+    };
+    let selections = record
+        .iter()
+        .filter_map(|(key, value)| {
+            let id = key.trim();
+            let value = match value {
+                Value::String(text) if !text.trim().is_empty() => json!(text.trim()),
+                Value::Bool(flag) => json!(flag),
+                _ => return None,
+            };
+            (!id.is_empty()).then(|| json!({"id": id, "value": value}))
+        })
+        .collect();
+    *options = Value::Array(selections);
 }
 
 /// Tools whose `environmentId` names an environment for their own reasons, not where to run.

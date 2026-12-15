@@ -10,6 +10,8 @@ use crate::SharedState;
 
 pub mod access;
 pub mod capabilities;
+pub mod launch;
+pub mod modes;
 pub mod organize;
 pub mod read;
 pub mod search;
@@ -47,6 +49,7 @@ fn call<'a>(
             "tool_search" => search::search(state, caller, &string("query").unwrap_or_default()),
             "t3_thread_list" => threads::list(state, caller, &args).await,
             "t3_thread_read" => read::read(state, caller, &args).await,
+            "t3_thread_launch" => launch::launch(state, caller, &args).await,
             "orchestrator_capabilities" => capabilities::capabilities(state, caller, &args).await,
             "t3_pending_request" => threads::pending_request(state, caller, &args).await,
             "t3_queue" => threads::queue(state, caller, &args).await,

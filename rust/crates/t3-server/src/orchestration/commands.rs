@@ -378,9 +378,14 @@ pub fn decide_launch(
     let driver = instance_driver(settings, &instance_id);
     let creation_source = enum_text(&launch.creation_source).unwrap_or_else(|| "web".into());
     let model_selection = serde_json::to_value(&launch.model_selection).map_err(json_error)?;
+    // An agent's launch (`t3_thread_launch`) records the agent and keeps its title as given.
+    let created_by = match launch.extra.get("createdBy").and_then(Value::as_str) {
+        Some("agent") => "agent",
+        _ => "user",
+    };
     let now = crate::time::now_iso();
     let mut thread = json!({
-        "createdBy": "user",
+        "createdBy": created_by,
         "creationSource": creation_source,
         "id": thread_id,
         "projectId": launch.project_id,
@@ -403,8 +408,11 @@ pub fn decide_launch(
         "snoozedUntil": null,
         "snoozedAt": null,
         "lastVisitedAt": null,
-        "deletedAt": null,
     });
+    if launch.extra.get("titleRenamed") == Some(&json!(true)) {
+        thread["titleRenamed"] = json!(true);
+    }
+    thread["deletedAt"] = Value::Null;
     let mut events = vec![
         Event::new(thread_id, "thread.created", &now, thread.clone()).instance(Some(&instance_id)),
     ];
@@ -427,7 +435,7 @@ pub fn decide_launch(
             message_id,
             text: &initial.text,
             attachments: initial.attachments.len(),
-            created_by_user: true,
+            created_by_user: created_by == "user",
             title_seed: Some(&launch.title),
         };
         if let Some((event, effect)) =
@@ -476,13 +484,34 @@ pub fn decide_launch(
         text: &initial.text,
         attachments: serde_json::to_value(&initial.attachments).map_err(json_error)?,
         creation_source: &creation_source,
-        created_by: "user",
+        created_by,
         status: "preparing",
         checkpoint_scope_id: None,
         now: &now,
     };
     events.extend(start.events(Some(&strategy)));
-    events.extend(start.message_events());
+    let mut message_events = start.message_events();
+    if let Some(sender) = initial
+        .extra
+        .get("senderThreadId")
+        .filter(|s| s.is_string())
+    {
+        // `senderThreadId` follows the provenance fields, as T3 writes the message and its item.
+        for event in &mut message_events {
+            let Value::Object(payload) = &mut event.payload else {
+                continue;
+            };
+            let fields = std::mem::take(payload);
+            for (key, value) in fields {
+                let after_source = key == "creationSource";
+                payload.insert(key, value);
+                if after_source {
+                    payload.insert("senderThreadId".into(), sender.clone());
+                }
+            }
+        }
+    }
+    events.extend(message_events);
     let node = ids::root_node(&run_id);
     events.push(
         Event::new(
@@ -1338,6 +1367,13 @@ fn decide_queue_message(
     let creation_source = enum_text(&command.creation_source).unwrap_or_else(|| "web".into());
     let mut message =
         json!({"createdBy": message_actor(command), "creationSource": creation_source});
+    if let Some(sender) = command
+        .extra
+        .get("senderThreadId")
+        .filter(|s| s.is_string())
+    {
+        message["senderThreadId"] = sender.clone();
+    }
     if follows_thread {
         message["followsThreadSelection"] = json!(true);
     }
@@ -1358,6 +1394,9 @@ fn decide_queue_message(
     message["streaming"] = json!(false);
     message["createdAt"] = json!(now);
     message["updatedAt"] = json!(now);
+    if let Some(notification) = command.extra.get("notification").filter(|n| n.is_object()) {
+        message["notification"] = notification.clone();
+    }
     let tag = |event: Event| {
         event
             .run(Some(&run_id))
@@ -1540,6 +1579,9 @@ pub fn decide_start_next_queued(
     }
     item["createdBy"] = super::or_null(&message, "createdBy");
     item["creationSource"] = super::or_null(&message, "creationSource");
+    if let Some(sender) = message.get("senderThreadId").filter(|s| s.is_string()) {
+        item["senderThreadId"] = sender.clone();
+    }
     item["inputIntent"] = json!("queued_turn");
     item["startedAt"] = json!(now);
     item["completedAt"] = json!(now);
