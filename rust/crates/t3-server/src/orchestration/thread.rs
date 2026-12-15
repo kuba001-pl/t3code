@@ -558,3 +558,11 @@ pub fn read_thread_snapshot(
         projection: project_for_wire(projection),
     })
 }
+
+/// One thread's canonical projection with `visibleTurnItems` (domain rows, not wire-projected).
+pub fn read_thread_projection(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<Value, ThreadReadError> {
+    read_projection(connection, thread_id, &HashSet::new())
+}

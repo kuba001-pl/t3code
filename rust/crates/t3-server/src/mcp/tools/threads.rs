@@ -17,12 +17,12 @@ const DEFAULT_THREAD_LIST_LIMIT: usize = 10;
 const PULL_REQUEST_PREVIEW_LIMIT: usize = 5;
 const LIVE_STATUSES: [&str; 5] = ["queued", "preparing", "starting", "running", "waiting"];
 
-fn ms(value: &Value) -> Option<i64> {
+pub(super) fn ms(value: &Value) -> Option<i64> {
     value.as_str().and_then(crate::time::parse_iso)
 }
 
 /// `isSnoozed` (`ProjectionStore`), as the sidebar decides it.
-fn is_snoozed(shell: &Value, now_ms: i64) -> bool {
+pub(super) fn is_snoozed(shell: &Value, now_ms: i64) -> bool {
     let Some(until) = ms(&shell["snoozedUntil"]) else {
         return false;
     };
@@ -58,7 +58,7 @@ fn background_holds_completion(tasks: &Value) -> bool {
 }
 
 /// `threadStatus`: awaited background work keeps a thread live after its turn ends.
-fn thread_status(shell: &Value) -> Value {
+pub(super) fn thread_status(shell: &Value) -> Value {
     if !shell["activityRunStatus"].is_null() && shell.get("activityRunStatus").is_some() {
         return shell["activityRunStatus"].clone();
     }
@@ -72,12 +72,12 @@ fn thread_status(shell: &Value) -> Value {
     }
 }
 
-fn settled(shell: &Value) -> bool {
+pub(super) fn settled(shell: &Value) -> bool {
     shell["settledOverride"] == "settled"
 }
 
 /// `threadPullRequests` with links.
-fn pull_requests(shell: &Value) -> Map<String, Value> {
+pub(super) fn pull_requests(shell: &Value) -> Map<String, Value> {
     let visible: Vec<&Value> = shell["pullRequests"]
         .as_array()
         .map(|links| {
@@ -137,7 +137,7 @@ fn pull_requests(shell: &Value) -> Map<String, Value> {
 }
 
 /// `threadBackgroundWork`: provider-internal links stay out of agent results.
-fn background_work(shell: &Value) -> (Value, Value) {
+pub(super) fn background_work(shell: &Value) -> (Value, Value) {
     let tasks: Vec<Value> = shell["pendingBackgroundTasks"]
         .as_array()
         .map(|tasks| {
@@ -259,7 +259,7 @@ fn list_item(state: &SharedState, caller: &Caller, shell: &Value, now_ms: i64) -
 }
 
 /// `isProviderNativeSubagentThread`.
-fn is_native_subagent(shell: &Value) -> bool {
+pub(super) fn is_native_subagent(shell: &Value) -> bool {
     shell["lineage"]["relationshipToParent"] == "subagent" && shell["creationSource"] == "provider"
 }
 
@@ -273,7 +273,7 @@ fn is_listed(shell: &Value) -> bool {
 }
 
 /// `OrchestratorMcpService.loadCaller`: the capability, then the calling thread's shell.
-async fn service_caller(state: &SharedState, caller: &Caller) -> Result<Context, Value> {
+pub(super) async fn service_caller(state: &SharedState, caller: &Caller) -> Result<Context, Value> {
     access::require_orchestration(caller)?;
     access::load_caller(state, caller).await
 }
@@ -767,6 +767,67 @@ pub async fn configure(state: &SharedState, caller: &Caller, args: &Value) -> To
         }),
     )
     .await
+}
+
+/// `send_to_user` (`toolkits/message`): the client shows the message; the call only confirms it.
+pub async fn send_to_user(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
+    if caller.thread.is_none() {
+        return Err(failure(
+            "thread_credential_required",
+            "This tool acts as the calling T3 thread, so it needs an agent running inside T3 Code. This MCP client signed in from outside a thread.",
+        ));
+    }
+    access::writing_caller(state, caller).await?;
+    ok(json!({
+        "sentMessage": args["message"],
+        "message": "Shown to the user. Don't repeat it.",
+    }))
+}
+
+/// `t3_thread_group`: joining a group is safe to repeat; moving a grouped thread is the user's.
+pub async fn group(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
+    let thread_id = str_field(args, "threadId");
+    access::writes_threads(state, caller, &[thread_id]).await?;
+    // The tool is hidden while the setting is off; a call that still arrives is refused here too.
+    if !caller.flags.thread_groups {
+        return Err(failure(
+            "capability_denied",
+            "Thread groups is off on this machine. The user can turn it on in its Settings → Labs.",
+        ));
+    }
+    let (_, shell) = read_target(state, caller, thread_id).await?;
+    let current = shell.get("group").cloned().unwrap_or(Value::Null);
+    let requested = args.get("group").filter(|g| !g.is_null());
+    let grouping = args["action"] == "group";
+    if grouping && requested.is_none() {
+        return Err(failure(
+            "invalid_request",
+            "group requires `group` with an id and name.",
+        ));
+    }
+    if grouping && !current.is_null() && requested.is_some_and(|g| g["id"] != current["id"]) {
+        return Err(failure(
+            "invalid_request",
+            &format!(
+                "Thread is already in the group \"{}\" ({}). Use ungroup first to move it.",
+                current["name"].as_str().unwrap_or_default(),
+                current["id"].as_str().unwrap_or_default()
+            ),
+        ));
+    }
+    let mut command = json!({
+        "commandId": access::new_command_id(),
+        "threadId": shell["id"],
+        "type": "thread.group.set",
+    });
+    match requested.filter(|_| grouping) {
+        Some(group) => {
+            command["group"] = group.clone();
+            command["expectedGroup"] = current;
+        }
+        None => command["group"] = Value::Null,
+    }
+    dispatch(state, command).await
 }
 
 /// `stableCommandId`.

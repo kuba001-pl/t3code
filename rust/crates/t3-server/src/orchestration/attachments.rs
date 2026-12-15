@@ -72,6 +72,19 @@ fn file_extension(id: &str) -> Option<String> {
         .map(|extension| extension.as_str().to_lowercase())
 }
 
+/// `attachmentIsPendingUpload`: an upload not yet claimed by a thread.
+pub fn is_pending_upload(id: &str) -> bool {
+    normalize_relative(id)
+        .filter(|normalized| !normalized.contains('/') && !normalized.contains('.'))
+        .and_then(|normalized| {
+            ATTACHMENT_ID
+                .captures(&normalized)?
+                .get(1)
+                .map(|segment| segment.as_str().eq_ignore_ascii_case("pending"))
+        })
+        .unwrap_or(false)
+}
+
 /// `resolveAttachmentPathById`: the stored file for an id, when it exists.
 fn resolve_by_id(dir: &Path, id: &str) -> Option<PathBuf> {
     let normalized = normalize_relative(id)?;

@@ -1072,7 +1072,10 @@ fn apply_project(
     Ok(())
 }
 
-fn read_project_row(connection: &Connection, project_id: &str) -> rusqlite::Result<Option<Value>> {
+pub(crate) fn read_project_row(
+    connection: &Connection,
+    project_id: &str,
+) -> rusqlite::Result<Option<Value>> {
     connection
         .query_row(
             "SELECT title, has_custom_title, workspace_root, default_model_selection_json,

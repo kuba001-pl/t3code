@@ -26,7 +26,7 @@ pub fn event() -> String {
 }
 
 pub fn run(thread_id: &str, ordinal: i64) -> String {
-    format!("run:thread:{thread_id}:ordinal:{ordinal}")
+    format!("run:thread:{}:ordinal:{ordinal}", enc(thread_id))
 }
 
 pub fn root_node(run_id: &str) -> String {
@@ -51,7 +51,7 @@ pub fn run_signal_item(run_id: &str, signal: &str) -> String {
 }
 
 pub fn root_scope(thread_id: &str) -> String {
-    format!("checkpoint-scope:thread:{thread_id}:name:root")
+    format!("checkpoint-scope:thread:{}:name:root", enc(thread_id))
 }
 
 pub fn checkpoint(scope_id: &str, ordinal: i64) -> String {
@@ -60,7 +60,9 @@ pub fn checkpoint(scope_id: &str, ordinal: i64) -> String {
 
 pub fn provider_session(instance_id: &str, thread_id: &str) -> String {
     format!(
-        "provider-session:provider-instance:{instance_id}:thread:{thread_id}:{}",
+        "provider-session:provider-instance:{}:thread:{}:{}",
+        enc(instance_id),
+        enc(thread_id),
         uuid()
     )
 }
@@ -113,7 +115,9 @@ pub fn approval_turn_item(request_id: &str) -> String {
 
 pub fn plan(thread_id: &str, driver: &str, run_id: &str) -> String {
     format!(
-        "plan:thread:{thread_id}:provider:{driver}:run:{}:{}",
+        "plan:thread:{}:provider:{}:run:{}:{}",
+        enc(thread_id),
+        enc(driver),
         enc(run_id),
         uuid()
     )

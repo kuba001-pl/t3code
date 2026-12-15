@@ -661,11 +661,40 @@ async fn run_tool(
         return proxy_call(state, caller, args).await;
     }
     let fields = args.as_object().cloned().unwrap_or_default();
-    schema::check(&tool.tool["inputSchema"], &fields)
+    // `modelSelection` advertises its options as an object but decodes as `ModelSelection`,
+    // which takes the canonical array too.
+    let mut advertised_fields = fields.clone();
+    if let Some(options) = advertised_fields
+        .get_mut("modelSelection")
+        .and_then(|selection| selection.get_mut("options"))
+        .filter(|options| options.is_array())
+    {
+        *options = Value::Object(serde_json::Map::new());
+    }
+    schema::check(&tool.tool["inputSchema"], &advertised_fields)
         .and_then(|()| refine(name, &fields))
         .map_err(|message| format!("Invalid parameters for tool '{name}': {message}"))?;
     // Optional arguments sent as null are absent (`McpClientInput`'s decoding).
-    let args = Value::Object(fields.into_iter().filter(|(_, v)| !v.is_null()).collect());
+    let mut fields: serde_json::Map<String, Value> =
+        fields.into_iter().filter(|(_, v)| !v.is_null()).collect();
+    if let Some(options) = fields
+        .get_mut("modelSelection")
+        .and_then(|selection| selection.get_mut("options"))
+    {
+        legacy_options_to_array(options);
+    }
+    for (tool, key, maximum) in CLAMPED_ARGUMENTS {
+        if tool == name
+            && let Some(value) = fields.get_mut(key)
+            && value.as_f64().is_some_and(|n| n > maximum as f64)
+        {
+            *value = json!(maximum);
+        }
+    }
+    if let Some(refusal) = linked_environment_refusal(state, caller, name, &mut fields) {
+        return Ok(tool_result(Err(refusal)));
+    }
+    let args = Value::Object(fields);
     for toolkit in TOOLKITS.iter().filter(|toolkit| (toolkit.enabled)(caller)) {
         if let Some(result) = (toolkit.call)(state, caller, name, args.clone()).await {
             return Ok(tool_result(result));
@@ -675,6 +704,76 @@ async fn run_tool(
         "orchestration_error",
         &format!("{name} is not available on this server yet."),
     ))))
+}
+
+/// `clampedPositiveInt` arguments: a larger value decodes as the maximum.
+const CLAMPED_ARGUMENTS: [(&str, &str, u32); 7] = [
+    ("t3_preview_list", "limit", 50),
+    ("t3_project_list", "limit", 100),
+    ("t3_queue", "limit", 100),
+    ("t3_thread_list", "limit", 100),
+    ("t3_thread_read", "limit", 100),
+    ("t3_thread_read", "runLimit", 50),
+    ("t3_thread_read", "maxCharsPerItem", 20_000),
+];
+
+/// `coerceLegacyOptionsObjectToArray`: `{id: value}` options as selections, trimmed strings and
+/// booleans only.
+fn legacy_options_to_array(options: &mut Value) {
+    let Value::Object(record) = options else {
+        return;
+    };
+    let selections = record
+        .iter()
+        .filter_map(|(key, value)| {
+            let id = key.trim();
+            let value = match value {
+                Value::String(text) if !text.trim().is_empty() => json!(text.trim()),
+                Value::Bool(flag) => json!(flag),
+                _ => return None,
+            };
+            (!id.is_empty()).then(|| json!({"id": id, "value": value}))
+        })
+        .collect();
+    *options = Value::Array(selections);
+}
+
+/// Tools whose `environmentId` names an environment for their own reasons, not where to run.
+const OWN_ENVIRONMENT_ARGUMENT: [&str; 3] = [
+    "t3_environment_link",
+    "t3_environment_unlink",
+    "t3_thread_handoff",
+];
+
+/// `McpToolAccess.routed`: a call naming this environment runs here without the target; one
+/// naming another goes to that linked environment, and this server links none.
+fn linked_environment_refusal(
+    state: &SharedState,
+    caller: &Caller,
+    name: &str,
+    fields: &mut serde_json::Map<String, Value>,
+) -> Option<Value> {
+    if OWN_ENVIRONMENT_ARGUMENT.contains(&name) {
+        return None;
+    }
+    let target = fields.get("environmentId")?.as_str()?.to_owned();
+    fields.remove("environmentId");
+    if target == state.environment_id {
+        return None;
+    }
+    if !caller.flags.linked_environments {
+        return Some(json!({
+            "_tag": "OrchestratorMcpFailure",
+            "code": "capability_denied",
+            "message": "Linked environments is turned off on this machine by its organization's policy, so no tool can act on another machine. Leave out environmentId to work here.",
+        }));
+    }
+    Some(tools::failure(
+        "invalid_request",
+        &format!(
+            "This environment is not linked to {target}. t3_environment_links lists the linked ones."
+        ),
+    ))
 }
 
 /// The checks the TS input schemas add beyond JSON Schema (`Schema.makeFilter`), for the tools

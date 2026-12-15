@@ -16,7 +16,7 @@ use crate::orchestration::{parse_payload, str_field};
 const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30_000;
 const MAX_WAIT_TIMEOUT_MS: u64 = 45_000;
 
-fn terminal(status: &str) -> bool {
+pub(super) fn terminal(status: &str) -> bool {
     matches!(
         status,
         "completed" | "interrupted" | "failed" | "cancelled" | "rolled_back"
@@ -40,7 +40,11 @@ async fn scoped_target(
     Ok((context, target))
 }
 
-async fn rows(state: &SharedState, sql: &'static str, key: &str) -> Result<Vec<Value>, Value> {
+pub(super) async fn rows(
+    state: &SharedState,
+    sql: &'static str,
+    key: &str,
+) -> Result<Vec<Value>, Value> {
     let key = key.to_owned();
     state
         .read(move |connection| {
@@ -373,7 +377,7 @@ fn latest_unheld(runs: &[Value]) -> Option<&Value> {
 }
 
 /// `latestRestartContinuation`: a cut run continues as the run that names it.
-fn restart_continuation<'a>(runs: &'a [Value], run: &'a Value) -> &'a Value {
+pub(super) fn restart_continuation<'a>(runs: &'a [Value], run: &'a Value) -> &'a Value {
     let mut current = run;
     for _ in 0..runs.len() {
         match runs
@@ -388,7 +392,7 @@ fn restart_continuation<'a>(runs: &'a [Value], run: &'a Value) -> &'a Value {
 }
 
 /// `runOutcome`: a run that ended with awaited background work cut is interrupted.
-fn run_outcome(run: &Value) -> Value {
+pub(super) fn run_outcome(run: &Value) -> Value {
     let cut_awaited = run["restartCancelledBackgroundWork"]
         .as_array()
         .is_some_and(|work| {

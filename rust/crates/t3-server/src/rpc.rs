@@ -434,6 +434,12 @@ async fn launch_thread(state: &SharedState, payload: Value) -> Reply {
                 )));
             }
         };
+    // Only an agent's launch carries these; the client input schema has none of them.
+    launch.extra.remove("createdBy");
+    launch.extra.remove("titleRenamed");
+    if let Some(message) = launch.initial_message.as_mut() {
+        message.extra.remove("senderThreadId");
+    }
     if let Err(refusal) = state.orchestrator.check_launch(&mut launch).await {
         return Reply::Exit(fail(json!({
             "_tag": "OrchestrationV2ThreadLaunchError",

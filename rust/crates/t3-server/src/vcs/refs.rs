@@ -239,19 +239,50 @@ pub async fn list_refs(input: &Value) -> Result<Value, GitCommandError> {
         .as_u64()
         .map_or(GIT_LIST_BRANCHES_DEFAULT_LIMIT, |l| l as usize);
     let total = filtered.len();
-    let page: Vec<Value> = filtered.into_iter().skip(cursor).take(limit).collect();
+    let page: Vec<Value> = filtered
+        .into_iter()
+        .skip(cursor)
+        .take(limit)
+        .map(in_ref_order)
+        .collect();
     let next = (cursor + page.len() < total).then_some(cursor + page.len());
-    let mut result = json!({
-        "refs": page,
-        "isRepo": true,
-        "hasPrimaryRemote": snapshot.has_primary_remote,
-        "nextCursor": next,
-        "totalCount": total,
-    });
+    // `VcsListRefsResult`'s field order, as T3 encodes it.
+    let mut result = serde_json::Map::new();
     if let Some(at_root) = is_at_root {
-        result["isAtRepositoryRoot"] = json!(at_root);
+        result.insert("isAtRepositoryRoot".into(), json!(at_root));
     }
-    Ok(result)
+    result.insert("refs".into(), json!(page));
+    result.insert("isRepo".into(), json!(true));
+    result.insert(
+        "hasPrimaryRemote".into(),
+        json!(snapshot.has_primary_remote),
+    );
+    result.insert("nextCursor".into(), json!(next));
+    result.insert("totalCount".into(), json!(total));
+    Ok(Value::Object(result))
+}
+
+/// A ref in `VcsRef`'s field order.
+fn in_ref_order(entry: Value) -> Value {
+    let Value::Object(mut fields) = entry else {
+        return entry;
+    };
+    let mut ordered = serde_json::Map::new();
+    for key in [
+        "name",
+        "isRemote",
+        "remoteName",
+        "upstreamRef",
+        "current",
+        "isDefault",
+        "worktreePath",
+    ] {
+        if let Some(value) = fields.remove(key) {
+            ordered.insert(key.into(), value);
+        }
+    }
+    ordered.extend(fields);
+    Value::Object(ordered)
 }
 
 fn refuse_option_like(

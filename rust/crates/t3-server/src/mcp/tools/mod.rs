@@ -9,10 +9,16 @@ use super::{Caller, ToolOutput, ToolResult, Toolkit};
 use crate::SharedState;
 
 pub mod access;
+pub mod capabilities;
+pub mod launch;
+pub mod modes;
 pub mod organize;
+pub mod project;
+pub mod read;
 pub mod search;
 pub mod send;
 pub mod threads;
+pub mod worktree;
 
 /// State the toolkits keep between calls.
 #[derive(Default)]
@@ -44,6 +50,15 @@ fn call<'a>(
         Some(match name {
             "tool_search" => search::search(state, caller, &string("query").unwrap_or_default()),
             "t3_thread_list" => threads::list(state, caller, &args).await,
+            "t3_thread_read" => read::read(state, caller, &args).await,
+            "t3_thread_launch" => launch::launch(state, caller, &args).await,
+            "t3_project_list" => project::list(state, caller, &args).await,
+            "t3_project_read" => project::read(state, caller, &args).await,
+            "t3_thread_group" => threads::group(state, caller, &args).await,
+            "send_to_user" => threads::send_to_user(state, caller, &args).await,
+            "t3_worktree_list" => worktree::list(state, caller, &args).await,
+            "t3_worktree_status" => worktree::status(state, caller).await,
+            "orchestrator_capabilities" => capabilities::capabilities(state, caller, &args).await,
             "t3_pending_request" => threads::pending_request(state, caller, &args).await,
             "t3_queue" => threads::queue(state, caller, &args).await,
             "t3_thread_configure" => threads::configure(state, caller, &args).await,
