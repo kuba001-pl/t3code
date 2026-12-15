@@ -28,6 +28,7 @@ pub mod pi_rpc;
 pub mod status;
 mod status_flavors;
 mod status_merge;
+mod status_pi;
 pub mod stream_json;
 pub mod streaming;
 pub mod suggestions;

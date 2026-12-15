@@ -801,12 +801,9 @@ pub(crate) async fn start_turn(
     let handoffs = providers
         .prepare_handoffs(&start, &native_id, true, false)
         .await?;
-    let mut events = if attached {
-        let payload = canonical_session(lock(&session.payload).clone());
-        session_events(&start.thread_id, DRIVER, &instance_id, &payload, true)
-    } else {
-        Vec::new()
-    };
+    // A live session's record is republished at turn start.
+    let payload = canonical_session(lock(&session.payload).clone());
+    let mut events = session_events(&start.thread_id, DRIVER, &instance_id, &payload, attached);
     let (started, begun) = begin_run(
         &start,
         run_id,

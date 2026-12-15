@@ -233,7 +233,7 @@ fn runnable(driver: &str, config: &Value) -> bool {
     match driver {
         "codex" | "claudeAgent" => true,
         "acpRegistry" => str_field(config, "commandPath").is_some(),
-        "fx" | "kiro" => true,
+        "fx" | "kiro" | "pi" => true,
         _ => false,
     }
 }
@@ -278,6 +278,8 @@ impl Status {
             // Claude's machine probe runs in the state dir (`checkClaudeProviderStatus(stateDir)`).
             let cwd = if placeholder["driver"] == "claudeAgent" {
                 self.config.state_dir.clone()
+            } else if placeholder["driver"] == "pi" {
+                caches.join("pi-status-probe")
             } else {
                 self.config.cwd.clone()
             };
@@ -323,6 +325,7 @@ async fn probe_instance(placeholder: Value, instance: &Value, cwd: &Path) -> Val
             "acpRegistry" if runnable(&driver, config) => probe_acp(config, cwd).await,
             "fx" => super::status_flavors::probe_fx(instance, cwd).await,
             "kiro" => super::status_flavors::probe_kiro(instance, cwd).await,
+            "pi" => super::status_pi::probe_pi(instance, cwd).await,
             _ => probe_binary_only(&driver, config, cwd).await,
         }
     })

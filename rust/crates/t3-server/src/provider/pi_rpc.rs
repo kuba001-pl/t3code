@@ -104,9 +104,8 @@ impl PiClient {
                     let _ = waiter.send(result);
                     continue;
                 }
-                if tx.send(record).is_err() {
-                    break;
-                }
+                // Responses keep routing after the event receiver is dropped (status probes).
+                let _ = tx.send(record);
             }
             for (_, waiter) in super::lock(&reader_waiters).drain() {
                 let _ = waiter.send(Err("Pi RPC read failed: the process exited.".into()));
