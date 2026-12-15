@@ -3,6 +3,7 @@
 mod agents;
 mod appearance;
 mod chat;
+mod connections;
 mod desktop_only;
 mod devices;
 mod keybindings;
@@ -66,7 +67,11 @@ pub fn opened(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
         ),
         Page::Licenses => load_licenses(view, cx),
         // `scheduledTasks.subscribe`'s first snapshot; a server without it answers with an error.
-        Page::ScheduledTasks => view.load(
+        Page::Access => {
+            view.load_stream("auth-access", "subscribeAuthAccess", serde_json::json!({}), cx);
+            load_auth_session(view, cx);
+        }
+        Page::ScheduledTasks => view.load_stream(
             "scheduled-tasks",
             "scheduledTasks.subscribe",
             serde_json::json!({}),
@@ -87,6 +92,34 @@ pub fn opened(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
         }
         _ => {}
     }
+}
+
+/// `GET /api/auth/session`: which permissions this client's credential holds.
+fn load_auth_session(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
+    if view.data.contains_key("auth-session") {
+        return;
+    }
+    let Some((base, token)) = view.session.read(cx).media().cloned() else {
+        return;
+    };
+    view.data.insert("auth-session".into(), super::Load::Loading);
+    let request = crate::bridge::spawn(async move {
+        t3_client::http::auth_session(&base, &token).await.ok()
+    });
+    cx.spawn(async move |this, cx| {
+        let state = request.await.flatten();
+        let _ = this.update(cx, |this, cx| {
+            this.data.insert(
+                "auth-session".into(),
+                match state.and_then(|state| serde_json::to_value(state).ok()) {
+                    Some(value) => super::Load::Ready(value),
+                    None => super::Load::Failed("unavailable".into()),
+                },
+            );
+            cx.notify();
+        });
+    })
+    .detach();
 }
 
 /// `third-party-licenses.json` from the server's origin, as the web app fetches it from its own.
@@ -151,6 +184,8 @@ pub fn render(
         Page::Projects => agents::projects(view, theme, window, cx),
         Page::ScheduledTasks => agents::scheduled_tasks(view, theme, window, cx),
         Page::Tools => agents::tools(view, theme, window, cx),
+        Page::Connections => connections::environments(view, theme, window, cx),
+        Page::Access => connections::access(view, theme, window, cx),
         Page::About => more::about(view, theme, window, cx),
         Page::Archived => more::archived(view, theme, window, cx),
         Page::Licenses => more::licenses(view, theme, window, cx),

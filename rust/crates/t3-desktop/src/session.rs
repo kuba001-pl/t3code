@@ -1370,6 +1370,43 @@ impl Session {
         .detach();
     }
 
+    /// The first item of a stream (a subscription's snapshot), then unsubscribes.
+    pub fn stream_first(
+        &mut self,
+        method: &'static str,
+        payload: Value,
+        cx: &mut Context<Self>,
+        on_done: impl FnOnce(&mut Self, Result<Value, String>, &mut Context<Self>) + 'static,
+    ) {
+        let Some(client) = self.client.clone() else {
+            on_done(self, Err("Not connected.".into()), cx);
+            return;
+        };
+        let request = bridge::spawn(async move {
+            let mut stream = client
+                .stream::<Value>(method, payload)
+                .map_err(|error| error.to_string())?;
+            loop {
+                match stream.next().await {
+                    Some(Ok(StreamEvent::Item(value))) => return Ok(value),
+                    Some(Ok(StreamEvent::Resubscribed)) => {}
+                    Some(Err(error)) => return Err(error.to_string()),
+                    None => return Err("The stream ended.".to_owned()),
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = request
+                .await
+                .unwrap_or_else(|| Err("The request was cancelled.".into()));
+            let _ = this.update(cx, |this, cx| {
+                on_done(this, result, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Opens a project the way the palette's project rows do: its latest thread that isn't
     /// settled, else a new draft in it.
     pub fn open_project(&mut self, project: ProjectId, cx: &mut Context<Self>) {

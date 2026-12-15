@@ -666,6 +666,36 @@ impl SettingsView {
         });
     }
 
+    /// `load` for a stream's first item (`subscribe*` snapshots).
+    pub fn load_stream(
+        &mut self,
+        key: &str,
+        method: &'static str,
+        payload: Value,
+        cx: &mut Context<Self>,
+    ) {
+        if self.data.contains_key(key) {
+            return;
+        }
+        self.data.insert(key.to_owned(), Load::Loading);
+        let key = key.to_owned();
+        let view = cx.entity().downgrade();
+        self.session.update(cx, |session, cx| {
+            session.stream_first(method, payload, cx, move |_, result, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.data.insert(
+                        key,
+                        match result {
+                            Ok(value) => Load::Ready(value),
+                            Err(error) => Load::Failed(error),
+                        },
+                    );
+                    cx.notify();
+                });
+            });
+        });
+    }
+
     pub fn loaded(&self, key: &str) -> Option<&Load> {
         self.data.get(key)
     }
