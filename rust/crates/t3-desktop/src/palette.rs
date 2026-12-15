@@ -80,6 +80,7 @@ enum ThreadAct {
     Copy(String),
     Archive,
     Delete,
+    RestartSession,
 }
 
 #[derive(Clone)]
@@ -757,6 +758,30 @@ impl Palette {
                 ThreadAct::CopyReference,
             )
         });
+        // `action:restart-agent-session`. Link pull request, Show linked items and Show
+        // subagents open a dialog and right-panel views this client doesn't have.
+        items.push(Item {
+            key: "action:restart-agent-session".into(),
+            terms: [
+                "Restart agent session",
+                "restart",
+                "reset",
+                "reload",
+                "agent",
+                "session",
+                "skills",
+                "plugins",
+                "mcp",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            ..item(
+                "restart-agent-session",
+                "rotate-ccw",
+                "Restart agent session".into(),
+                ThreadAct::RestartSession,
+            )
+        });
         if let Some(branch) = thread.branch.clone() {
             items.push(item(
                 "new-thread-on-branch",
@@ -1416,6 +1441,11 @@ impl Palette {
             ThreadAct::Delete => {
                 cx.emit(PaletteEvent::ConfirmDelete { thread_id, title });
                 return None;
+            }
+            ThreadAct::RestartSession => {
+                session.update(cx, |session, cx| {
+                    session.restart_agent_session(thread_id, cx);
+                });
             }
         }
         Some(false)
@@ -2397,19 +2427,29 @@ impl Render for Palette {
                             .child(empty)
                             .into_any_element()
                     } else {
+                        // `CommandPanel`'s scroll area: the bar starts 8px down (`mt-2`).
                         div()
-                            .id("command-palette-list")
+                            .relative()
                             .flex()
                             .flex_col()
                             .flex_initial()
                             .min_h_0()
-                            .max_h(px(448.).min(viewport * 0.7))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll)
-                            .px_2()
-                            .py_2()
-                            .rounded_t(px(12.))
-                            .children(rows)
+                            .child(
+                                div()
+                                    .id("command-palette-list")
+                                    .flex()
+                                    .flex_col()
+                                    .flex_initial()
+                                    .min_h_0()
+                                    .max_h(px(448.).min(viewport * 0.7))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.scroll)
+                                    .px_2()
+                                    .py_2()
+                                    .rounded_t(px(12.))
+                                    .children(rows),
+                            )
+                            .child(crate::ui::scrollbar(&self.scroll, &theme).top(px(12.)))
                             .into_any_element()
                     })
                     .child(self.footer(footer_action, &theme)),

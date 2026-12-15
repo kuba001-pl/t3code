@@ -99,6 +99,10 @@ pub struct Session {
     pub favorites: Vec<(String, String)>,
     /// `settings.snoozePresets`, when the server sent them (else the defaults apply).
     pub snooze_presets: Option<Value>,
+    /// The server's whole settings document (`settings` on the config stream).
+    pub server_settings: Value,
+    /// The last config snapshot as JSON (version, paths, auth, observability...).
+    pub server_config: Value,
     /// `config.newProjectsRoot` (where "New project" creates folders) and
     /// `settings.addProjectBaseDirectory` (where "Local folder" starts browsing).
     pub new_projects_root: Option<String>,
@@ -167,6 +171,8 @@ impl Session {
             keybindings: None,
             favorites: Vec::new(),
             snooze_presets: None,
+            server_settings: Value::Null,
+            server_config: Value::Null,
             new_projects_root: None,
             add_project_base_directory: None,
             undo: None,
@@ -454,6 +460,10 @@ impl Session {
                 Ok(StreamEvent::Item(event)) => match event.event {
                     ServerConfigEvent::Snapshot { config }
                     | ServerConfigEvent::CompactSnapshot { config } => {
+                        self.server_config = serde_json::to_value(&config).unwrap_or_default();
+                        if let Some(settings) = &config.settings {
+                            self.server_settings = settings.clone();
+                        }
                         self.environment_label = Some(config.environment.label.clone());
                         self.environment_id = Some(config.environment.environment_id.clone());
                         self.capabilities = Some(config.environment.capabilities.clone());
@@ -476,6 +486,9 @@ impl Session {
                         changed = true;
                     }
                     ServerConfigEvent::KeybindingsUpdated { payload } => {
+                        if let Some(issues) = payload.get("issues") {
+                            self.server_config["issues"] = issues.clone();
+                        }
                         if let Some(resolved) = payload["keybindings"].as_array() {
                             crate::keybindings::apply(resolved, cx);
                             self.keybindings = Some(resolved.clone());
@@ -483,6 +496,9 @@ impl Session {
                         }
                     }
                     ServerConfigEvent::SettingsUpdated { payload } => {
+                        if payload["settings"].is_object() {
+                            self.server_settings = payload["settings"].clone();
+                        }
                         self.favorites = parse_favorites(&payload["settings"]);
                         if let Some(presets) = payload["settings"].get("snoozePresets") {
                             self.snooze_presets = Some(presets.clone());
@@ -1171,6 +1187,111 @@ impl Session {
             ("thread.unpin", "Failed to unpin thread")
         };
         self.thread_action(kind, thread_id, json!({}), failure, None, cx);
+    }
+
+    /// The palette's "Restart agent session": detach every provider session
+    /// (`stopThreadSession`, which reads them from `orchestration.getThreadProjection`), then
+    /// say so and re-probe the provider with `fresh` so skills, plugins and MCP reload.
+    pub fn restart_agent_session(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        let Some(thread) = self.shell.threads.get(&thread_id) else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let has_runtime = thread.latest_run_id.is_some();
+        let instance_id = thread.provider_instance_id.to_string();
+        let cwd = thread
+            .worktree_path
+            .clone()
+            .or_else(|| self.project_root(thread.project_id.as_ref()));
+        let epoch = self.epoch.subscribe();
+        let id = thread_id.to_string();
+        let request = bridge::spawn(async move {
+            if has_runtime {
+                let projection: Value = client
+                    .call(
+                        "orchestration.getThreadProjection",
+                        json!({ "threadId": id, "acceptPrunedOffWindowMessages": true,
+                                "fields": ["providerSessions"] }),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let command_id = new_id();
+                let sessions = projection["projection"]["providerSessions"]
+                    .as_array()
+                    .or_else(|| projection["providerSessions"].as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                for session in sessions {
+                    let session_id = session["id"].as_str().unwrap_or_default().to_owned();
+                    let payload = json!({
+                        "type": "provider-session.detach",
+                        "commandId": format!("{command_id}:detach:{session_id}"),
+                        "threadId": id,
+                        "providerSessionId": session_id,
+                        "reason": "client-requested",
+                    });
+                    resend_after_socket_loss(client.clone(), epoch.clone(), move |client| {
+                        let payload = payload.clone();
+                        async move {
+                            client
+                                .call::<Value>(
+                                    t3_client::t3_protocol::methods::DISPATCH_COMMAND,
+                                    payload,
+                                )
+                                .await
+                        }
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?;
+                }
+            }
+            Ok::<_, String>(client)
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = request.await.unwrap_or(Err("The request was cancelled.".into()));
+            let _ = this.update(cx, |this, cx| match outcome {
+                Err(error) => crate::toast::show(
+                    crate::toast::Toast::new(crate::toast::Kind::Error, "Unable to run command")
+                        .description(error),
+                    cx,
+                ),
+                Ok(_) => {
+                    crate::toast::show(
+                        crate::toast::Toast::new(
+                            crate::toast::Kind::Success,
+                            "Agent session will restart",
+                        )
+                        .description(
+                            "Your next message restarts the agent. This conversation is kept.",
+                        ),
+                        cx,
+                    );
+                    let Some(cwd) = cwd else {
+                        return;
+                    };
+                    this.rpc(
+                        "server.refreshProviders",
+                        json!({ "instanceId": instance_id, "cwd": cwd, "fresh": true }),
+                        cx,
+                        |_, result, cx| {
+                            if let Err(error) = result {
+                                crate::toast::show(
+                                    crate::toast::Toast::new(
+                                        crate::toast::Kind::Error,
+                                        "Unable to run command",
+                                    )
+                                    .description(error),
+                                    cx,
+                                );
+                            }
+                        },
+                    );
+                }
+            });
+        })
+        .detach();
     }
 
     /// A thread command the typed protocol doesn't carry (`thread.settle`, `thread.snooze`, …),

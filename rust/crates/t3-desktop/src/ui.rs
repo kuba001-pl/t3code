@@ -209,3 +209,52 @@ pub fn popup(theme: &Theme) -> gpui_kit::Div {
         .shadow(vec![shadow])
         .overflow_hidden()
 }
+
+/// The web's `ScrollBar` (`scroll-area.tsx`): a 6px rounded thumb, 1px from the right edge and 4px
+/// from the ends, shown while the area is hovered or scrolling. An overlay for a `relative`
+/// parent of the scrolled element; the motion snaps (no animation frames).
+pub fn scrollbar(
+    handle: &(impl gpui_kit::component::scroll::ScrollbarHandle + Clone),
+    theme: &Theme,
+) -> gpui_kit::Div {
+    use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+    let (thumb, thumb_hover): (Hsla, Hsla) = if theme.is_dark() {
+        (
+            gpui_kit::white().opacity(0.36),
+            gpui_kit::white().opacity(0.45),
+        )
+    } else {
+        (
+            gpui_kit::rgb(0xd9_d9_d9).into(),
+            gpui_kit::rgb(0xbf_bf_bf).into(),
+        )
+    };
+    let thumb_style = move |bg: Hsla| {
+        move |style: gpui_kit::component::scroll::ScrollbarThumbStyle| {
+            style.bg(bg).width(px(6.)).inset(px(0.)).radius(px(3.))
+        }
+    };
+    let clear = |style: gpui_kit::component::scroll::ScrollbarTrackStyle| {
+        style.bg(gpui_kit::transparent_black()).width(px(6.))
+    };
+    div()
+        .absolute()
+        .top(px(4.))
+        .bottom(px(4.))
+        .right(px(1.))
+        .w(px(6.))
+        .child(
+            Scrollbar::vertical(handle)
+                .mode(ScrollbarMode::Hover)
+                .viewport_from_layout()
+                .styles(move |styles| {
+                    styles
+                        .track(clear)
+                        .track_hover(clear)
+                        .track_active(clear)
+                        .thumb(thumb_style(thumb))
+                        .thumb_hover(thumb_style(thumb_hover))
+                        .thumb_active(thumb_style(thumb_hover))
+                }),
+        )
+}
