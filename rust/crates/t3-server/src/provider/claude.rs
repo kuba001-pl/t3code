@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use super::claude_adapter::{self, ClaudeContext, ClaudeTurn, Pending};
+use super::instructions;
 use super::mcp::McpLease;
 use super::stream_json::StreamJsonClient;
 use super::{
@@ -22,6 +23,7 @@ use super::{
 };
 use crate::mcp::sessions::McpProviderSessionConfig;
 use crate::orchestration::{ids, str_field};
+use crate::server_config::read_settings;
 
 /// `ClaudeProviderCapabilitiesV2`, reduced to what this port implements: no fork, rollback,
 /// steering, background work or subagent handling yet.
@@ -123,8 +125,70 @@ pub fn permission_mode(runtime_mode: &str, interaction_mode: &str) -> &'static s
     }
 }
 
-/// `buildRuntimeInstructions({harness: "Claude Code"})`: the system prompt append.
-const RUNTIME_INSTRUCTIONS: &str = "<runtime_info>In case you're asked: you are running in T3 Code through the Claude Code harness. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>\n\n<pull_request_linking>\nLink each PR you create, take over, or push to: link_pull_request, or link_pull_requests for several, full URL, every stack layer, as your next call. Host tools don't link for you. If linking fails, say so. Skip PRs you only read or review and PRs named only as background. Call watch_pull_request when asked to monitor or babysit, or when work you were asked to do, such as a merge, still waits on checks or reviews, even after an earlier unwatch. Finish any needed branch update and push first, then watch and end your turn. Otherwise act now or hand back. Delegated children never watch, even if the brief says babysit. After PR work, a child's last line is: PR <full URL>, head <SHA>, checks and reviews <state>. Links and watches persist across pushes. For PR waits, no sleep, loops, gh --watch, Monitor or ScheduleWakeup. Before handback, call unwatch_pull_request on any PR you watch. When pull_request_* tools are listed, use them, ci_logs and ci_rerun for PRs and checks, not forge CLIs, unless the user asks. pull_request_create links for you.\nIf available, call link_issue for each issue you take on or file, even via CLI; skip issues you only read.\n</pull_request_linking>";
+/// `CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS`.
+const BACKGROUND_WAIT_INSTRUCTIONS: &str = "
+
+### Background work you wait on
+
+To wait for a background command or Monitor, call `t3_background_wait` with `taskIds: [\"<id>\"]` before ending your turn. If only the user can end it (a sign-in), add `needsUserAction: true`. Do not mark work you leave running, or PRs.
+";
+
+/// `CLAUDE_SEND_TO_USER_INSTRUCTIONS`.
+const SEND_TO_USER_INSTRUCTIONS: &str = "
+### Text the user must read mid-turn
+
+Text you write before a tool call may reach the user only as a one-line summary. When the user must read something in full before your turn ends, such as a draft, a code block, or what a question you're about to ask refers to, send it with `send_to_user`. Put everything else in your final reply.
+";
+
+/// `CLAUDE_BROWSER_INSTRUCTIONS`.
+fn browser_instructions() -> String {
+    format!(
+        "{} A browser tool that project docs name but that is not installed is no reason to switch: use preview, and do not install it.",
+        instructions::BROWSER_TOOL_INSTRUCTIONS.trim()
+    )
+}
+
+/// The `systemPrompt` append (`makeClaudeQueryOptions`): the runtime notes, and with T3's MCP
+/// server the orchestration, background-wait, send-to-user, browser and device guidance.
+fn append_system_prompt(t3_mcp: bool, browser: bool, device: bool, agent_feedback: &str) -> String {
+    let mut text = instructions::runtime_instructions(&instructions::RuntimeInstructions {
+        harness: "Claude Code",
+        agent_feedback: if t3_mcp { agent_feedback } else { "off" },
+        pull_request_linking: true,
+        ..Default::default()
+    });
+    if t3_mcp {
+        text.push_str(&instructions::orchestration_instructions());
+        text.push_str(BACKGROUND_WAIT_INSTRUCTIONS);
+        text.push_str(SEND_TO_USER_INSTRUCTIONS);
+        if browser {
+            text.push_str(&format!("\n{}\n", browser_instructions()));
+        }
+        if device {
+            text.push_str(&format!(
+                "\n{}\n",
+                instructions::device_instructions_with_tool_search()
+            ));
+        }
+    }
+    text
+}
+
+/// `subagentInstructions`: native subagents start from their task, not this session's system
+/// prompt, so a `SubagentStart` hook hands them the browser and device guidance.
+fn subagent_context(browser: bool, device: bool) -> Option<String> {
+    let mut parts = Vec::new();
+    if browser {
+        parts.push(browser_instructions());
+    }
+    if device {
+        parts.push(instructions::device_instructions_with_tool_search());
+    }
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
+}
+
+/// The Agent SDK version T3 runs Claude through (`CLAUDE_AGENT_SDK_VERSION`, set by the SDK).
+const AGENT_SDK_VERSION: &str = "0.3.321";
 
 /// `request_secret` can wait an hour; exceed Claude's default 60 s MCP timeout.
 const T3_MCP_TOOL_TIMEOUT_MS: u64 = 65 * 60 * 1000;
@@ -147,21 +211,9 @@ fn t3_mcp_servers(session: Option<&McpProviderSessionConfig>) -> Option<Value> {
     }))
 }
 
-/// The default effort of a catalog model (`compileClaudeModelSelection`).
-pub(crate) fn default_effort(model: &str) -> Option<String> {
-    super::status::claude_catalog_models(None)
-        .into_iter()
-        .find(|m| m["slug"] == model)
-        .and_then(|m| {
-            m["capabilities"]["optionDescriptors"]
-                .as_array()?
-                .iter()
-                .find(|d| d["id"] == "effort")?["options"]
-                .as_array()?
-                .iter()
-                .find(|o| o["isDefault"] == true)
-                .and_then(|o| o["id"].as_str().map(str::to_owned))
-        })
+/// The id Claude Code is given for the selected model (`compileClaudeModelSelection().apiModelId`).
+fn api_model(start: &RunStartContext) -> String {
+    super::status::claude_api_model(start.model(), &start.run["modelSelection"]["options"])
 }
 
 /// The SDK's argv for this session (`ProcessTransport`'s flag order).
@@ -175,16 +227,11 @@ fn session_args(
     let mut args = stream_json_args();
     args.push("--thinking=adaptive".into());
     args.push("--thinking-display=summarized".into());
-    let effort = start
-        .model_option("effort")
-        .and_then(Value::as_str)
-        .filter(|effort| !matches!(*effort, "default" | "ultrathink"))
-        .map(str::to_owned)
-        .or_else(|| default_effort(start.model()));
-    if let Some(effort) = effort {
+    let options = &start.run["modelSelection"]["options"];
+    if let Some(effort) = super::status::claude_effort(start.model(), options) {
         args.push(format!("--effort={effort}"));
     }
-    args.push(format!("--model={}", start.model()));
+    args.push(format!("--model={}", api_model(start)));
     args.push("--permission-prompt-tool=stdio".into());
     if resume {
         args.push(format!("--resume={native_id}"));
@@ -231,6 +278,8 @@ pub struct ClaudeSession {
     ledger: Mutex<Option<claude_adapter::Ledger>>,
     /// This process's hold on the thread's MCP credential, released when the CLI ends.
     mcp: Mutex<Option<McpLease>>,
+    /// The `SubagentStart` hook's callback id and the context it answers with.
+    subagent_hook: Option<(String, String)>,
 }
 
 impl ClaudeSession {
@@ -308,7 +357,8 @@ impl Sessions {
         true
     }
 
-    pub async fn shutdown(&self) {
+    /// Server shutdown: every CLI is stopped and its session recorded stopped.
+    pub async fn shutdown(&self, engine: &crate::orchestration::engine::Engine) {
         let sessions: Vec<Arc<ClaudeSession>> = self
             .by_session
             .lock()
@@ -318,6 +368,7 @@ impl Sessions {
             .collect();
         for session in sessions {
             session.close().await;
+            record_stopped(engine, &session).await;
         }
     }
 
@@ -408,19 +459,59 @@ async fn open_session(
     args.extend(base.launch_args.iter().cloned());
     let mut env = base.env.clone();
     env.push(("T3CODE_THREAD_ID".into(), start.thread_id.clone()));
+    // Claude keys task lists by session, so /clear would start an empty one.
+    let task_list = base
+        .env
+        .iter()
+        .find(|(name, _)| name == "CLAUDE_CODE_TASK_LIST_ID")
+        .map(|(_, value)| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| start.thread_id.clone());
+    env.push(("CLAUDE_CODE_TASK_LIST_ID".into(), task_list));
+    env.push(("CLAUDE_AGENT_SDK_VERSION".into(), AGENT_SDK_VERSION.into()));
     env.push(("CLAUDE_CODE_SDK_READS_SESSION_STATE".into(), "1".into()));
     let (client, inbound) =
         StreamJsonClient::spawn(&base.binary, &args, &PathBuf::from(&start.cwd), &env)
             .map_err(|error| failed(error.to_string()))?;
+    let has = |capability: &str| {
+        prepared
+            .as_ref()
+            .is_some_and(|(credential, _)| credential.capabilities.iter().any(|c| c == capability))
+    };
+    let t3_mcp = mcp_servers.is_some();
+    let (browser, device) = (t3_mcp && has("preview"), t3_mcp && has("device"));
+    let settings = read_settings(&providers.engine().config.settings_path());
+    let feedback = settings
+        .get("agentFeedback")
+        .and_then(|feedback| feedback.get("mode"))
+        .and_then(Value::as_str)
+        .unwrap_or("off");
+    // Callback ids number the hooks in registration order, as the SDK assigns them.
+    let subagent_hook =
+        subagent_context(browser, device).map(|context| ("hook_0".to_owned(), context));
+    let mut hooks = Map::new();
+    if subagent_hook.is_some() {
+        hooks.insert(
+            "SubagentStart".into(),
+            json!([{"hookCallbackIds": ["hook_0"]}]),
+        );
+    }
+    let stop_hook = format!("hook_{}", hooks.len());
+    hooks.insert("Stop".into(), json!([{"hookCallbackIds": [stop_hook]}]));
     let mut initialize = json!({
         "subtype": "initialize",
-        "hooks": {"Stop": [{"hookCallbackIds": ["hook_0"]}]},
-        "appendSystemPrompt": RUNTIME_INSTRUCTIONS,
+        "hooks": hooks,
+        "appendSystemPrompt": append_system_prompt(t3_mcp, browser, device, feedback),
     });
     if !start.thread_title.is_empty() {
         initialize["title"] = json!(start.thread_title);
     }
-    initialize["promptSuggestions"] = json!(false);
+    // Delegated threads have no one typing, so they never ask for suggestions.
+    let suggestions = settings
+        .get("promptSuggestionsEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    initialize["promptSuggestions"] = json!(suggestions && !start.delegated);
     initialize["supportedDialogKinds"] = json!(["resume_return"]);
     let initialized =
         match tokio::time::timeout(Duration::from_secs(60), client.control(initialize)).await {
@@ -479,7 +570,7 @@ async fn open_session(
         client,
         thread_id: start.thread_id.clone(),
         native_id,
-        model: tokio::sync::Mutex::new(start.model().to_owned()),
+        model: tokio::sync::Mutex::new(api_model(start)),
         payload,
         inbound: tokio::sync::Mutex::new(inbound),
         active: Mutex::new(None),
@@ -489,6 +580,7 @@ async fn open_session(
         process_gone: std::sync::atomic::AtomicBool::new(false),
         ledger: Mutex::new(ledger),
         mcp: Mutex::new(lease),
+        subagent_hook,
     }))
 }
 
@@ -581,13 +673,14 @@ pub(crate) async fn start_turn(
     let generation = session.turns.fetch_add(1, Ordering::Relaxed) + 1;
     {
         let mut model = session.model.lock().await;
-        if *model != start.model() {
+        let wanted = api_model(&start);
+        if *model != wanted {
             session
                 .client
-                .control(json!({"subtype": "set_model", "model": start.model()}))
+                .control(json!({"subtype": "set_model", "model": wanted}))
                 .await
                 .map_err(|error| failed(error.to_string()))?;
-            *model = start.model().to_owned();
+            *model = wanted;
         }
     }
     // Stop arrived while the CLI opened and already settled the run: the prompt is dropped.
@@ -617,6 +710,10 @@ pub(crate) async fn start_turn(
             .to_owned(),
         provider_turn_ordinal: start.provider_turn_ordinal,
         model: start.model().to_owned(),
+        context_window: super::status::claude_context_window(
+            start.model(),
+            &start.run["modelSelection"]["options"],
+        ),
     };
     let turn = ClaudeTurn::new(ctx);
     events.push(turn.started_event());
@@ -748,11 +845,15 @@ async fn stop_idle(
         sessions.remove(provider_session_id);
     }
     session.close().await;
+    record_stopped(providers.engine(), session).await;
+}
+
+async fn record_stopped(engine: &crate::orchestration::engine::Engine, session: &ClaudeSession) {
     let mut payload = session.payload.clone();
     payload["status"] = json!("stopped");
     let event = phase_event(&session.thread_id, &payload, None);
-    if let Err(error) = providers.engine().write(vec![event], Vec::new()).await {
-        eprintln!("claude: failed to record the idle stop: {error}");
+    if let Err(error) = engine.write(vec![event], Vec::new()).await {
+        eprintln!("claude: failed to record the stop: {error}");
     }
 }
 
@@ -824,6 +925,19 @@ async fn run_turn(
                                 let request_id = str_field(&pending.request, "id").unwrap_or_default().to_owned();
                                 lock(&active.pending).insert(request_id, pending);
                                 writer.emit(events);
+                            }
+                            Some("hook_callback")
+                                if session.subagent_hook.as_ref().is_some_and(|(id, _)| {
+                                    request["callback_id"].as_str() == Some(id.as_str())
+                                }) =>
+                            {
+                                let context = session.subagent_hook.as_ref().map(|(_, c)| c.clone());
+                                let _ = client
+                                    .respond(&control_id, json!({"hookSpecificOutput": {
+                                        "hookEventName": "SubagentStart",
+                                        "additionalContext": context,
+                                    }}))
+                                    .await;
                             }
                             // The registered Stop hook continues as Claude would on its own.
                             _ => {

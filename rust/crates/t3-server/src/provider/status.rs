@@ -861,8 +861,7 @@ pub fn claude_catalog_models(version: Option<&str>) -> Vec<Value> {
         .collect()
 }
 
-/// Context windows from the catalog (`fixedContextWindowTokens`), for token usage reports.
-pub fn claude_context_window(model: &str) -> Option<i64> {
+fn claude_catalog_entry(model: &str) -> Option<(&'static Value, &'static Value)> {
     let provider = &manifest()["providers"]["claudeAgent"];
     let entry = provider["models"].as_array()?.iter().find(|m| {
         m["slug"] == model
@@ -870,8 +869,82 @@ pub fn claude_context_window(model: &str) -> Option<i64> {
                 .as_array()
                 .is_some_and(|a| a.iter().any(|x| x == model))
     })?;
-    let profile = entry["profile"].as_str()?;
-    provider["profiles"][profile]["adapter"]["claudeCode"]["fixedContextWindowTokens"].as_i64()
+    Some((entry, &provider["profiles"][entry["profile"].as_str()?]))
+}
+
+pub fn claude_in_catalog(model: &str) -> bool {
+    claude_catalog_entry(model).is_some()
+}
+
+/// A select option's current value: the selection when the model offers it, else its default.
+fn claude_option_value(profile: &Value, id: &str, options: &Value) -> Option<String> {
+    let descriptor = profile["capabilities"]["optionDescriptors"]
+        .as_array()?
+        .iter()
+        .find(|d| d["id"] == id)?;
+    let choices = descriptor["options"].as_array()?;
+    let selected = options
+        .as_array()
+        .and_then(|list| list.iter().find(|o| o["id"] == id))
+        .and_then(|o| o["value"].as_str())
+        .filter(|value| choices.iter().any(|c| c["id"] == *value));
+    selected
+        .or_else(|| {
+            choices
+                .iter()
+                .find(|c| c["isDefault"] == true)
+                .and_then(|c| c["id"].as_str())
+        })
+        .map(str::to_owned)
+}
+
+/// `resolveClaudeCatalogContextWindowTokens`: the fixed window, else the selected window's size.
+pub fn claude_context_window(model: &str, options: &Value) -> Option<i64> {
+    let (_, profile) = claude_catalog_entry(model)?;
+    let runtime = &profile["adapter"]["claudeCode"];
+    if let Some(fixed) = runtime["fixedContextWindowTokens"].as_i64() {
+        return Some(fixed);
+    }
+    let window = claude_option_value(profile, "contextWindow", options)?;
+    runtime["contextWindowTokens"][window.as_str()].as_i64()
+}
+
+/// `resolveClaudeCatalogEffort` then `normalizeClaudeCatalogEffort`: the effort Claude Code is
+/// launched with (the catalog's `effortMap` renames or drops some levels).
+pub fn claude_effort(model: &str, options: &Value) -> Option<String> {
+    let raw = options
+        .as_array()
+        .and_then(|list| list.iter().find(|o| o["id"] == "effort"))
+        .and_then(|o| o["value"].as_str());
+    let Some((_, profile)) = claude_catalog_entry(model) else {
+        return raw
+            .map(str::trim)
+            .filter(|e| ["low", "medium", "high", "xhigh", "max"].contains(e))
+            .map(str::to_owned);
+    };
+    let effort = claude_option_value(profile, "effort", options)?;
+    match profile["adapter"]["claudeCode"]["effortMap"].get(&effort) {
+        Some(mapped) => mapped.as_str().map(str::to_owned),
+        None => Some(effort),
+    }
+}
+
+/// `resolveClaudeCatalogApiModelId`: the canonical slug plus any option suffix (`[1m]`).
+pub fn claude_api_model(model: &str, options: &Value) -> String {
+    let Some((entry, profile)) = claude_catalog_entry(model) else {
+        return model.to_owned();
+    };
+    let slug = entry["slug"].as_str().unwrap_or(model);
+    if let Some(suffixes) = profile["adapter"]["claudeCode"]["modelSuffixes"].as_object() {
+        for (option, values) in suffixes {
+            if let Some(suffix) = claude_option_value(profile, option, options)
+                .and_then(|value| values[value.as_str()].as_str().map(str::to_owned))
+            {
+                return format!("{slug}{suffix}");
+            }
+        }
+    }
+    slug.to_owned()
 }
 
 const CLAUDE_EFFORT_LABELS: [(&str, &str); 5] = [

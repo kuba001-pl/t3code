@@ -208,6 +208,8 @@ pub(crate) struct RunStartContext {
     pub streaming: streaming::Mode,
     /// A delegated child task's thread.
     pub subagent: bool,
+    /// `isDelegatedAppThread`: a subagent, or a thread another agent delegated.
+    pub delegated: bool,
 }
 
 impl RunStartContext {
@@ -332,6 +334,8 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
             .to_owned(),
         streaming: streaming::Mode::Paragraph,
         subagent: thread["lineage"]["relationshipToParent"] == "subagent",
+        delegated: thread["lineage"]["relationshipToParent"] == "subagent"
+            || !thread["delegatedFrom"].is_null(),
     })
 }
 
@@ -1202,7 +1206,7 @@ impl Providers {
             self.record_stopped(&session).await;
         }
         self.codex.shutdown().await;
-        self.claude.shutdown().await;
+        self.claude.shutdown(&self.engine).await;
     }
 }
 

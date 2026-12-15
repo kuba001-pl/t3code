@@ -28,6 +28,8 @@ pub struct ClaudeContext {
     pub attempt_id: String,
     pub provider_turn_ordinal: i64,
     pub model: String,
+    /// The catalog window for the selected model and options, ahead of what Claude reports.
+    pub context_window: Option<i64>,
 }
 
 impl ClaudeContext {
@@ -186,7 +188,7 @@ pub fn ledger_delta(previous: Option<&Ledger>, current: Option<&Ledger>) -> Opti
 
 /// `resolveClaudeReportedModelSlug`, for catalog slugs and their dated ids.
 fn reported_model_slug(reported: &str) -> String {
-    let catalog = |slug: &str| super::status::claude_context_window(slug).is_some();
+    let catalog = super::status::claude_in_catalog;
     if catalog(reported) {
         return reported.to_owned();
     }
@@ -576,7 +578,7 @@ impl ClaudeTurn {
         let output = token_count(&sample["output_tokens"]).unwrap_or(0);
         let mut snapshot = json!({
             "usedTokens": input + output,
-            "maxTokens": super::status::claude_context_window(&self.ctx.model).or(self.reported_window),
+            "maxTokens": self.ctx.context_window.or(self.reported_window),
             "inputTokens": input,
             "cachedInputTokens": token_count(&sample["cache_read_input_tokens"]).unwrap_or(0),
             "outputTokens": output,
@@ -631,6 +633,42 @@ impl ClaudeTurn {
     fn on_assistant(&mut self, message: &Value) -> Vec<Event> {
         let message_id = message["id"].as_str().unwrap_or_default().to_owned();
         let mut events = Vec::new();
+        // Token usage and model ride on every assistant message, reported before its content.
+        if let Some(model) = message["model"].as_str().filter(|m| *m != "<synthetic>") {
+            let slug = reported_model_slug(model);
+            if !self.root_models.contains(&slug) {
+                self.root_models.push(slug.clone());
+            }
+            self.model = Some(slug);
+        }
+        // CLI-generated <synthetic> frames report zero usage, not context usage.
+        if message["usage"].is_object() && message["model"] != "<synthetic>" {
+            let snapshot = &message["usage"];
+            match self.stream_usage.as_mut() {
+                Some(stream) if stream.message_id == message_id => {
+                    if message_input_tokens(&stream.usage) <= 0
+                        && message_input_tokens(snapshot) > 0
+                    {
+                        let output = token_count(&snapshot["output_tokens"])
+                            .unwrap_or(0)
+                            .max(token_count(&stream.usage["output_tokens"]).unwrap_or(0));
+                        let mut usage = snapshot.clone();
+                        usage["output_tokens"] = json!(output);
+                        stream.usage = usage.clone();
+                        events.extend(self.context_usage(&usage));
+                    }
+                }
+                _ => {
+                    // An assistant snapshot arrives after generation: the cache expiry is unknown.
+                    self.stream_usage = Some(StreamUsage {
+                        message_id: message_id.clone(),
+                        usage: snapshot.clone(),
+                        requested_at: None,
+                    });
+                    events.extend(self.context_usage(snapshot));
+                }
+            }
+        }
         for block in message["content"].as_array().into_iter().flatten() {
             match block["type"].as_str() {
                 Some("text" | "thinking") => {
@@ -669,42 +707,6 @@ impl ClaudeTurn {
                     events.extend(self.tool_events(&id, "running", None));
                 }
                 _ => {}
-            }
-        }
-        // Token usage and model ride on every assistant message.
-        if let Some(model) = message["model"].as_str().filter(|m| *m != "<synthetic>") {
-            let slug = reported_model_slug(model);
-            if !self.root_models.contains(&slug) {
-                self.root_models.push(slug.clone());
-            }
-            self.model = Some(slug);
-        }
-        // CLI-generated <synthetic> frames report zero usage, not context usage.
-        if message["usage"].is_object() && message["model"] != "<synthetic>" {
-            let snapshot = &message["usage"];
-            match self.stream_usage.as_mut() {
-                Some(stream) if stream.message_id == message_id => {
-                    if message_input_tokens(&stream.usage) <= 0
-                        && message_input_tokens(snapshot) > 0
-                    {
-                        let output = token_count(&snapshot["output_tokens"])
-                            .unwrap_or(0)
-                            .max(token_count(&stream.usage["output_tokens"]).unwrap_or(0));
-                        let mut usage = snapshot.clone();
-                        usage["output_tokens"] = json!(output);
-                        stream.usage = usage.clone();
-                        events.extend(self.context_usage(&usage));
-                    }
-                }
-                _ => {
-                    // An assistant snapshot arrives after generation: the cache expiry is unknown.
-                    self.stream_usage = Some(StreamUsage {
-                        message_id: message_id.clone(),
-                        usage: snapshot.clone(),
-                        requested_at: None,
-                    });
-                    events.extend(self.context_usage(snapshot));
-                }
             }
         }
         events
@@ -1206,6 +1208,10 @@ mod tests {
             attempt_id: "run-attempt:run:x:attempt:1".into(),
             provider_turn_ordinal: 1,
             model: "claude-haiku-5-5".into(),
+            context_window: super::super::status::claude_context_window(
+                "claude-haiku-5-5",
+                &serde_json::Value::Null,
+            ),
         }
     }
 
