@@ -652,7 +652,13 @@ pub(crate) async fn start_turn(
         &provider_session_id,
         &native_id,
         |thread| {
-            thread["nativeMetadata"] = json!({"title": title});
+            // The attachment budget carries over while the native session lasts.
+            let mut metadata = thread["nativeMetadata"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            metadata.insert("title".into(), json!(title));
+            thread["nativeMetadata"] = Value::Object(metadata);
             handoffs.shape_running_thread(&start, thread, true);
         },
     );
@@ -733,10 +739,13 @@ pub(crate) async fn start_turn(
     }
     events.push(turn.started_event());
     // The prompt's encoded size counts against Claude's attachment budget.
-    let budget = serde_json::to_string(&prompt).map_or(0, |text| text.len());
     let mut thread = started.provider_thread.clone();
+    let used = &thread["nativeMetadata"]["claudeAttachmentBudget"];
+    let budget = used["bytesUsed"].as_u64().unwrap_or(0) as usize
+        + serde_json::to_string(&prompt).map_or(0, |text| text.len());
+    let pages = used["pagesUsed"].as_u64().unwrap_or(0);
     thread["nativeMetadata"] = json!({"title": start.thread_title,
-        "claudeAttachmentBudget": {"bytesUsed": budget, "pagesUsed": 0}});
+        "claudeAttachmentBudget": {"bytesUsed": budget, "pagesUsed": pages}});
     thread["goal"] = Value::Null;
     thread["pendingBackgroundTasks"] = json!([]);
     thread["updatedAt"] = json!(crate::time::now_iso());
