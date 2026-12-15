@@ -43,8 +43,18 @@ fn thread_caller<'a>(caller: &'a Caller, operation: &str) -> Result<&'a ThreadCa
     })
 }
 
+/// `McpToolAccess.actsAsCaller`: a thread credential whose run is still live.
+pub(super) async fn acts_as_caller<'a>(
+    state: &SharedState,
+    caller: &'a Caller,
+) -> Result<&'a ThreadCaller, Value> {
+    let thread = thread_caller(caller, "This tool")?;
+    access::writing_caller(state, caller).await?;
+    Ok(thread)
+}
+
 /// `stableCommandId`.
-fn stable_command_id(caller: &Caller, key: &str, operation: &str) -> String {
+pub(super) fn stable_command_id(caller: &Caller, key: &str, operation: &str) -> String {
     let part = super::threads::uri_component;
     format!(
         "command:mcp:{}:{}:{}",
@@ -243,7 +253,7 @@ fn task_not_found(connection: &Connection, parent_id: &str, task_id: &str) -> Va
         .filter(|task| {
             task["origin"] == "app_owned"
                 && (!task["childThreadId"].is_null() || task.get("remoteChild").is_some())
-                && !settled_task(task)
+                && !settled_task(connection, task)
         })
         .collect();
     let listed = open
@@ -273,10 +283,21 @@ fn task_not_found(connection: &Connection, parent_id: &str, task_id: &str) -> Va
     )
 }
 
-/// `omitSettledSubagents`: a terminal task whose delivery is settled.
-fn settled_task(task: &Value) -> bool {
+/// `omitSettledSubagents`: a terminal task whose delivery is settled and whose run has ended.
+fn settled_task(connection: &Connection, task: &Value) -> bool {
+    let run_active = str_field(task, "runId").is_some_and(|run| {
+        connection
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE run_id = ?1
+                   AND status IN ('preparing', 'queued', 'starting', 'running', 'waiting'))",
+                [run],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+    });
     terminal(str_field(task, "status").unwrap_or_default())
         && matches!(delivery_state(task), Some("acknowledged" | "delivered" | "disposed"))
+        && !run_active
 }
 
 /// What `readTask` read, and whether the caller now observed a terminal result.
@@ -892,7 +913,7 @@ pub async fn delegate(state: &SharedState, caller: &Caller, args: &Value) -> Too
         ));
     }
     access::require_orchestration(caller)?;
-    let thread = thread_caller(caller, "delegate_task")?;
+    let thread = acts_as_caller(state, caller).await?;
     let Some(parent) = access::shell(state, &thread.thread_id).await? else {
         return Err(orchestration_error(format!(
             "Unable to read thread {}: thread not found",
@@ -1007,7 +1028,7 @@ pub async fn delegate(state: &SharedState, caller: &Caller, args: &Value) -> Too
 }
 
 pub async fn status(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
-    let thread = thread_caller(caller, "task_status")?;
+    let thread = acts_as_caller(state, caller).await?;
     let task_id = str_field(args, "taskId").unwrap_or_default();
     ok(read_task(state, caller, thread, task_id, false, true).await?)
 }
@@ -1023,7 +1044,7 @@ fn agent_stop_reason(reason: Option<&str>) -> String {
 /// removed, and the task's completion delivery is disposed.
 #[allow(clippy::too_many_lines)]
 pub async fn cancel(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
-    let thread = thread_caller(caller, "task_cancel")?;
+    let thread = acts_as_caller(state, caller).await?;
     let task_id = str_field(args, "taskId").unwrap_or_default().to_owned();
     let current = read_task(state, caller, thread, &task_id, false, false).await?;
     let child_id = str_field(&current, "childThreadId").unwrap_or_default().to_owned();

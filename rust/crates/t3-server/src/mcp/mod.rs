@@ -660,7 +660,14 @@ async fn run_tool(
     if name == "tool_call" {
         return proxy_call(state, caller, args).await;
     }
-    let fields = args.as_object().cloned().unwrap_or_default();
+    let mut fields = args.as_object().cloned().unwrap_or_default();
+    // `delegate_task` decodes a target sent as JSON text too (`Schema.fromJsonString`).
+    if name == "delegate_task"
+        && let Some(Value::String(text)) = fields.get("target")
+        && let Ok(target @ Value::Object(_)) = serde_json::from_str::<Value>(text)
+    {
+        fields.insert("target".into(), target);
+    }
     // `modelSelection` advertises its options as an object but decodes as `ModelSelection`,
     // which takes the canonical array too.
     let mut advertised_fields = fields.clone();

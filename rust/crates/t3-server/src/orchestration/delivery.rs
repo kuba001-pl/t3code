@@ -80,7 +80,11 @@ fn latest_first(a: &&Value, b: &&Value) -> std::cmp::Ordering {
 pub fn run_outcome(run: &Value) -> String {
     let lost_awaited = run["restartCancelledBackgroundWork"]
         .as_array()
-        .is_some_and(|work| work.iter().any(|w| w["awaited"] == true));
+        .is_some_and(|work| {
+            work.iter().any(|w| {
+                w["awaited"] == true || !matches!(str_field(w, "kind"), Some("shell" | "monitor"))
+            })
+        });
     if matches!(status(run), "completed" | "cancelled") && lost_awaited {
         "interrupted".into()
     } else {

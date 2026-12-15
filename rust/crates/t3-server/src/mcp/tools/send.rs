@@ -353,6 +353,153 @@ async fn restarted_elsewhere(
         .unwrap_or(false)
 }
 
+const RUNNING_TASK_NEXT: &str = "Completion wakes this thread. Do not wait on it or poll it. Continue other work, and end your turn when none is left.";
+
+/// A wait that timed out on the caller's own delegated child, which nothing blocks: its
+/// completion will wake the caller, so the result says not to wait again.
+async fn wakes_caller(
+    state: &SharedState,
+    caller: &Caller,
+    thread_id: &str,
+    run: &Value,
+) -> Result<bool, Value> {
+    let Some(parent) = caller.thread.as_ref().map(|t| t.thread_id.clone()) else {
+        return Ok(false);
+    };
+    let (child, run) = (thread_id.to_owned(), run.clone());
+    state
+        .read(move |connection| {
+            let Ok(thread) = crate::orchestration::mutations::load_thread(connection, &child) else {
+                return Ok(false);
+            };
+            let task_id = str_field(&run, "delegatedTaskId").map(str::to_owned).or_else(|| {
+                (thread["forkedFrom"]["type"] == "node")
+                    .then(|| str_field(&thread["forkedFrom"], "nodeId").map(str::to_owned))
+                    .flatten()
+            });
+            let Some(task_id) = task_id else {
+                return Ok(false);
+            };
+            let owned = crate::orchestration::delegation::subagents(connection, &parent)
+                .unwrap_or_default()
+                .iter()
+                .any(|task| {
+                    task["id"] == task_id.as_str()
+                        && task["origin"] == "app_owned"
+                        && task["threadId"] == parent.as_str()
+                        && task["childThreadId"] == child.as_str()
+                        && task["completionDelivery"]["state"] != "disposed"
+                        && (run.get("delegatedTaskId").is_some() || task["result"].is_null())
+                });
+            if !owned {
+                return Ok(false);
+            }
+            let blocked = crate::orchestration::delegation::payloads(
+                connection,
+                "SELECT payload_json FROM orchestration_v2_projection_runtime_requests
+                 WHERE thread_id = ?1 AND status = 'pending'",
+                &child,
+            )
+            .unwrap_or_default()
+            .iter()
+            .any(|request| request["responseCapability"]["type"] == "live");
+            Ok(!blocked)
+        })
+        .await
+        .map_err(|_| access::unavailable())
+}
+
+/// `waitForThread`'s `delegatedWorkResult`: the run with the thread's final answer once the work
+/// it delegated has settled, counting only the anchor run's own work and the wakes it led to.
+fn delegated_work_result(
+    connection: &rusqlite::Connection,
+    thread_id: &str,
+    anchor_ordinal: i64,
+    named_run: bool,
+) -> Result<Option<Value>, crate::orchestration::engine::Refusal> {
+    use crate::orchestration::delivery::{ChildControls, child_controls, progress};
+    let all = child_controls(connection, thread_id)?;
+    let ordinal = |run: &Value| run["ordinal"].as_i64().unwrap_or_default();
+    let mut dropped: Vec<String> = Vec::new();
+    let id = |run: &Value| str_field(run, "id").unwrap_or_default().to_owned();
+    if named_run {
+        let anchor = all.runs.iter().find(|run| ordinal(run) == anchor_ordinal);
+        let mut continued: Vec<String> = Vec::new();
+        let mut ancestor = anchor.and_then(|run| str_field(run, "restartContinuationOfRunId")).map(str::to_owned);
+        while let Some(current) = ancestor.filter(|a| !continued.contains(a)) {
+            ancestor = all
+                .runs
+                .iter()
+                .find(|run| run["id"] == current.as_str())
+                .and_then(|run| str_field(run, "restartContinuationOfRunId"))
+                .map(str::to_owned);
+            continued.push(current);
+        }
+        for run in &all.runs {
+            if ordinal(run) < anchor_ordinal && !continued.contains(&id(run)) {
+                dropped.push(id(run));
+            }
+        }
+        let mut later: Vec<&Value> = all.runs.iter().filter(|run| ordinal(run) > anchor_ordinal).collect();
+        later.sort_by_key(|run| ordinal(run));
+        for run in later {
+            if let Some(source) = str_field(run, "restartContinuationOfRunId") {
+                if dropped.iter().any(|d| d == source) {
+                    dropped.push(id(run));
+                }
+                continue;
+            }
+            let own: Vec<&Value> = all.messages.iter().filter(|m| m["runId"] == run["id"]).collect();
+            let wakes: Vec<&str> = own
+                .iter()
+                .filter_map(|m| {
+                    str_field(&m["delegatedCompletion"], "parentRunId")
+                        .or_else(|| str_field(&m["notification"], "sourceRunId"))
+                })
+                .collect();
+            if wakes.iter().any(|w| !dropped.iter().any(|d| d == w)) {
+                continue;
+            }
+            if !wakes.is_empty() || own.iter().any(|m| m.get("notification").is_none()) {
+                dropped.push(id(run));
+            }
+        }
+    }
+    let kept = |run_id: &Value| run_id.as_str().is_none_or(|r| !dropped.iter().any(|d| d == r));
+    // `monitorNotificationsOnly`: the progress reads only monitor notices among the messages.
+    let records = ChildControls {
+        thread: all.thread.clone(),
+        runs: all.runs.iter().filter(|run| kept(&run["id"])).cloned().collect(),
+        messages: all
+            .messages
+            .iter()
+            .filter(|m| kept(&m["runId"]) && m["notification"]["source"]["kind"] == "monitor")
+            .cloned()
+            .collect(),
+        subagents: all.subagents.iter().filter(|task| kept(&task["runId"])).cloned().collect(),
+        provider_threads: all
+            .provider_threads
+            .iter()
+            .map(|thread| {
+                let mut thread = thread.clone();
+                if let Some(tasks) = thread["pendingBackgroundTasks"].as_array() {
+                    let tasks: Vec<Value> = tasks.iter().filter(|t| kept(&t["runId"])).cloned().collect();
+                    thread["pendingBackgroundTasks"] = json!(tasks);
+                }
+                thread
+            })
+            .collect(),
+    };
+    let progress = progress(&records, false);
+    if progress.result_run.is_none() && records.runs.iter().all(|run| terminal(str_field(run, "status").unwrap_or_default())) {
+        return Ok(records.runs.iter().max_by_key(|run| ordinal(run)).cloned());
+    }
+    if progress.state != "result_available" {
+        return Ok(None);
+    }
+    Ok(progress.result_run)
+}
+
 /// `latestUnheldRun`.
 fn latest_unheld(runs: &[Value]) -> Option<&Value> {
     let ms = |value: &Value| value.as_str().and_then(crate::time::parse_iso);
@@ -437,6 +584,8 @@ pub async fn wait(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
     let mut updates = state.orchestrator.engine.subscribe();
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     let mut target: Option<String> = None;
+    let mut anchor_ordinal = 0;
+    let until_delegated = args["untilDelegatedWorkSettled"] == true;
     loop {
         let runs = rows(
             state,
@@ -461,7 +610,10 @@ pub async fn wait(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
                         "threadId": thread_id, "runId": null, "status": "idle", "timedOut": false,
                     }));
                 }
-                (Some(run), _) => target = run["id"].as_str().map(str::to_owned),
+                (Some(run), _) => {
+                    target = run["id"].as_str().map(str::to_owned);
+                    anchor_ordinal = run["ordinal"].as_i64().unwrap_or_default();
+                }
             }
         }
         let found = runs
@@ -495,14 +647,43 @@ pub async fn wait(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
             && run["status"] == "completed"
             && run.get("outputSchema").is_some_and(|s| !s.is_null())
             && run.get("output").is_none_or(Value::is_null);
-        let settled = terminal(run["status"].as_str().unwrap_or_default()) && !owes_output;
+        let mut settled = terminal(run["status"].as_str().unwrap_or_default()) && !owes_output;
+        let mut result_run = None;
+        if settled && until_delegated {
+            if requested.is_some()
+                && run["startedAt"].is_null()
+                && run.get("restartContinuationOfRunId").is_none()
+            {
+                result_run = Some(run.clone());
+            } else {
+                let (id, named) = (thread_id.clone(), requested.is_some());
+                result_run = state
+                    .read(move |connection| {
+                        Ok(delegated_work_result(connection, &id, anchor_ordinal, named))
+                    })
+                    .await
+                    .map_err(|_| access::unavailable())?
+                    .map_err(|error| failure("orchestration_error", &error.0))?;
+                settled = result_run.is_some();
+            }
+        }
         let now = tokio::time::Instant::now();
         if settled || now >= deadline {
+            let status = run_outcome(&run);
             let mut result = Map::new();
             result.insert("threadId".into(), json!(thread_id));
             result.insert("runId".into(), run["id"].clone());
-            result.insert("status".into(), run_outcome(&run));
+            result.insert("status".into(), status.clone());
             result.insert("timedOut".into(), json!(!settled));
+            if !settled && status != "waiting" && wakes_caller(state, caller, &thread_id, &run).await? {
+                result.insert("next".into(), json!(RUNNING_TASK_NEXT));
+            }
+            if let Some(answer) = &result_run {
+                result.insert(
+                    "resultRun".into(),
+                    json!({"runId": answer["id"], "status": run_outcome(answer)}),
+                );
+            }
             if let Some(output) = run.get("output").filter(|o| !o.is_null()) {
                 result.insert("output".into(), output["value"].clone());
             }
