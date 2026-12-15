@@ -347,11 +347,41 @@ fn dispatch_error(command: &Value, error: &CommitError) -> Value {
     wire
 }
 
-async fn dispatch_command(state: &SharedState, mut payload: Value) -> Reply {
-    // A client's message is the user's, whatever it says.
-    if payload["type"] == "message.dispatch" {
-        payload["createdBy"] = json!("user");
+/// `ThreadManagementService.withCreationProvenance` as `ws.ts` applies it to a client's command:
+/// the user created it, from the client's `creationSource` or "web". Only the server stamps a
+/// link's origin or folds in a first message, so a client's `thread.create` loses those.
+fn with_creation_provenance(payload: &mut Value) {
+    let kind = payload["type"].as_str().unwrap_or_default().to_owned();
+    if !matches!(
+        kind.as_str(),
+        "thread.create"
+            | "message.dispatch"
+            | "runtime-request.respond"
+            | "thread.fork"
+            | "thread.merge_back"
+            | "delegated_task.request"
+    ) {
+        return;
     }
+    let Some(command) = payload.as_object_mut() else {
+        return;
+    };
+    if kind == "thread.create" {
+        for field in ["linkOrigin", "delegatedFrom", "initialMessage", "workflowRun"] {
+            command.remove(field);
+        }
+    }
+    let source = command
+        .get("creationSource")
+        .filter(|source| !source.is_null())
+        .cloned()
+        .unwrap_or_else(|| json!("web"));
+    command.insert("createdBy".to_owned(), json!("user"));
+    command.insert("creationSource".to_owned(), source);
+}
+
+async fn dispatch_command(state: &SharedState, mut payload: Value) -> Reply {
+    with_creation_provenance(&mut payload);
     match state.orchestrator.dispatch_json(payload.clone()).await {
         Ok(sequence) => {
             if payload["type"] == "prepared-run.retry" {
@@ -405,5 +435,39 @@ async fn launch_thread(state: &SharedState, payload: Value) -> Reply {
             "message": "Failed to launch thread",
             "detail": error.to_string(),
         }))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::with_creation_provenance;
+
+    #[test]
+    fn client_commands_get_user_provenance_and_lose_server_fields() {
+        let mut create = json!({
+            "type": "thread.create",
+            "createdBy": "agent",
+            "linkOrigin": {"kind": "x"},
+            "delegatedFrom": {"threadId": "t"},
+            "initialMessage": {"text": "hi"},
+            "workflowRun": {"id": "w"},
+            "creationSource": "mobile",
+        });
+        with_creation_provenance(&mut create);
+        assert_eq!(
+            create,
+            json!({"type": "thread.create", "createdBy": "user", "creationSource": "mobile"})
+        );
+
+        let mut message = json!({"type": "message.dispatch", "createdBy": "agent"});
+        with_creation_provenance(&mut message);
+        assert_eq!(message["createdBy"], "user");
+        assert_eq!(message["creationSource"], "web");
+
+        let mut other = json!({"type": "thread.archive", "createdBy": "agent"});
+        with_creation_provenance(&mut other);
+        assert_eq!(other, json!({"type": "thread.archive", "createdBy": "agent"}));
     }
 }
