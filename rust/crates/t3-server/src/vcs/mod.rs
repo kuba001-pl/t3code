@@ -7,6 +7,7 @@
 
 pub mod binary_format;
 pub mod broadcaster;
+pub mod checkpoints;
 pub mod commit;
 pub mod driver;
 pub mod git;
@@ -17,6 +18,7 @@ pub mod refs;
 pub mod stacked;
 pub mod status;
 pub mod worktree;
+pub mod worktree_create;
 pub mod writer;
 
 use serde_json::{Value, json};
@@ -189,7 +191,9 @@ async fn handle(state: &SharedState, tag: &str, payload: &Value) -> Result<Reply
                 return Err(die("Expected null, got a path\n  at [\"path\"]"));
             }
             let directory = crate::workspace::known::worktrees_directory(state);
-            match refs::create_worktree(payload, &directory).await {
+            let submodules = worktree_submodules(state, cwd).await;
+            match refs::create_worktree_with(payload, &directory, None, submodules.as_deref()).await
+            {
                 Ok(result) => {
                     broadcaster.refresh_in_background(cwd);
                     success(result)
@@ -214,4 +218,41 @@ async fn handle(state: &SharedState, tag: &str, payload: &Value) -> Result<Reply
         }
         _ => die(format!("Unknown request tag: {tag}")),
     })
+}
+
+/// `projectSettingsFor(...).worktreeSubmodules`: the project at `cwd` overrides the environment;
+/// unset in both, the worktree's `t3.json` decides.
+async fn worktree_submodules(state: &SharedState, cwd: &str) -> Option<String> {
+    use rusqlite::OptionalExtension;
+    let settings = crate::server_config::read_settings(&state.config.settings_path());
+    let root = cwd.to_owned();
+    let project: Option<String> = state
+        .read(move |connection| {
+            connection
+                .query_row(
+                    "SELECT project_id FROM projection_projects
+                     WHERE workspace_root = ?1 AND deleted_at IS NULL LIMIT 1",
+                    [root],
+                    |row| row.get(0),
+                )
+                .optional()
+        })
+        .await
+        .ok()
+        .flatten();
+    project
+        .and_then(|project| {
+            settings
+                .get("projectSettingsOverrides")
+                .and_then(|overrides| overrides.get(&project))
+                .and_then(|overrides| overrides.get("worktreeSubmodules"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            settings
+                .get("worktreeSubmodules")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
 }

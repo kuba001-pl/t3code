@@ -625,6 +625,16 @@ pub async fn create_worktree(
     input: &Value,
     worktrees_directory: &str,
 ) -> Result<Value, GitCommandError> {
+    create_worktree_with(input, worktrees_directory, None, None).await
+}
+
+/// `createWorktree` with its progress callbacks and the project's `worktreeSubmodules`.
+pub async fn create_worktree_with(
+    input: &Value,
+    worktrees_directory: &str,
+    progress: Option<std::sync::Arc<dyn super::worktree_create::Progress>>,
+    submodules: Option<&str>,
+) -> Result<Value, GitCommandError> {
     let cwd = input["cwd"].as_str().unwrap_or_default();
     let ref_name = input["refName"].as_str().unwrap_or_default();
     let new_ref = input["newRefName"].as_str();
@@ -680,6 +690,11 @@ pub async fn create_worktree(
         short.push(c);
     }
     let base_path = paths::join(&[worktrees_directory, &repo_name, &format!("{short}-{hex}")]);
+    // Older Git still creates worktrees, but cannot prove which registration is this call's.
+    let lock_reason = match new_ref {
+        Some(_) => super::worktree_create::lock_reason(cwd).await,
+        None => None,
+    };
     if let Some(new_ref) = new_ref {
         let start = if ref_name == "-" { "@{-1}" } else { ref_name };
         driver::exec(
@@ -733,26 +748,49 @@ pub async fn create_worktree(
         .await
         .unwrap_or_else(|| "0".into());
     let workers_arg = format!("checkout.workers={workers}");
+    let mut add_args = vec!["-c", &workers_arg, "worktree", "add"];
+    if let Some(reason) = &lock_reason {
+        add_args.extend(["--lock", "--reason", reason]);
+    }
+    add_args.extend(["--", &worktree_path, target]);
+    // Git prints checkout progress to a pipe only once its delay passes; 0 forces it through.
+    let (lines, progress_task) = match &progress {
+        Some(progress) => {
+            let progress = progress.clone();
+            let (sender, task) = super::worktree_create::line_sink(move |line| {
+                if let Some(percent) = super::worktree_create::checkout_percent(line) {
+                    progress.checkout(percent);
+                }
+            });
+            (Some(sender), Some(task))
+        }
+        None => (None, None),
+    };
+    let mut env = vec![("LANGUAGE".to_owned(), "C".to_owned())];
+    if lines.is_some() {
+        env.push(("GIT_PROGRESS_DELAY".into(), "0".into()));
+    }
     let created = driver::exec(
         "GitVcsDriver.createWorktree",
         cwd,
-        &[
-            "-c",
-            &workers_arg,
-            "worktree",
-            "add",
-            "--",
-            &worktree_path,
-            target,
-        ],
+        &add_args,
         Opts {
             timeout_ms: Some(u64::MAX / 4),
             fallback_detail: Some("git worktree add failed".into()),
-            env: vec![("LANGUAGE".into(), "C".into())],
+            env,
+            // Hooks and filter drivers may print without bound; only progress lines are read.
+            append_truncation_marker: true,
+            lines,
             ..Opts::default()
         },
     )
     .await;
+    if let Some(task) = progress_task {
+        let _ = task.await;
+    }
+    if let Some(reason) = &lock_reason {
+        super::worktree_create::release_registration(cwd, reason, false).await;
+    }
     if let Err(error) = created {
         if let Some(new_ref) = new_ref {
             let _ = driver::exec(
@@ -765,6 +803,10 @@ pub async fn create_worktree(
         }
         return Err(error);
     }
+    super::worktree_create::update_submodules(&worktree_path, submodules, progress).await;
+    // Before the worktree is returned: a refresh holds index.lock, so running it in the
+    // background would race the setup script's and the agent's own git commands.
+    super::worktree_create::refresh_index(&worktree_path).await;
     if let (Some(new_ref), Some((base_ref, base_branch))) = (new_ref, base) {
         let mut entries = vec![(driver::branch_base_config_key(new_ref), base_branch)];
         // The base key names a branch on the host; this one keeps the remote it came from.

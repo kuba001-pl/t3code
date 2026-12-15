@@ -1,10 +1,12 @@
 //! T3 Code native desktop client.
 
+mod activity;
 mod assets;
-#[cfg(debug_assertions)]
+#[cfg(automation)]
 mod automation;
 mod branch_toolbar;
 mod bridge;
+mod code_block;
 mod composer;
 mod credentials;
 mod device_frame;
@@ -13,6 +15,9 @@ mod device_stream;
 mod device_video;
 mod dialog;
 mod file_icons;
+mod file_link;
+mod frames;
+mod keybindings;
 mod mentions;
 mod model_name;
 mod palette;
@@ -24,11 +29,12 @@ mod theme;
 mod thread_view;
 mod time;
 mod timeline;
+mod toast;
 mod ui;
 mod workspace;
 
 use gpui_kit::{
-    App, AppContext, Bounds, KeyBinding, TaskExt, TitlebarOptions, WindowAppearance, WindowBounds,
+    App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowAppearance, WindowBounds,
     WindowOptions, actions, px, size,
 };
 use theme::{Appearance, AppearanceMode, Theme};
@@ -78,25 +84,47 @@ pub fn set_appearance_mode(mode: AppearanceMode, cx: &mut App) {
 }
 
 /// `DEFAULT_KEYBINDINGS` (`packages/shared/src/keybindings.ts`) for the commands this client
-/// has; `!terminalFocus` is the `Terminal` key context.
-fn bind_keys(cx: &mut App) {
+/// has, as `(keystrokes, command, key context)`; `!terminalFocus` is the `Terminal` context.
+/// Bound until the server's resolved list replaces them (`keybindings.rs`).
+pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static str>)> {
     let mac = cfg!(target_os = "macos");
     let pick = |mac_key: &'static str, other: &'static str| if mac { mac_key } else { other };
-    cx.bind_keys([
-        KeyBinding::new(pick("cmd-b", "ctrl-b"), ToggleSidebar, None),
-        KeyBinding::new(pick("cmd-alt-b", "ctrl-alt-b"), ToggleRightPanel, None),
-        KeyBinding::new(pick("cmd-k", "ctrl-k"), TogglePalette, Some("!Terminal")),
-        KeyBinding::new(
+    let terminal = Some("Terminal");
+    let not_terminal = Some("!Terminal");
+    vec![
+        (pick("cmd-b", "ctrl-b"), "sidebar.toggle", None),
+        (pick("cmd-alt-b", "ctrl-alt-b"), "rightPanel.toggle", None),
+        (
+            pick("cmd-k", "ctrl-k"),
+            "commandPalette.toggle",
+            not_terminal,
+        ),
+        (
             pick("cmd-shift-n", "ctrl-shift-n"),
-            NewLocalThread,
-            Some("!Terminal"),
+            "chat.newLocal",
+            not_terminal,
         ),
-        KeyBinding::new(
+        (
             pick("cmd-alt-shift-a", "ctrl-alt-shift-a"),
-            CycleAppearance,
-            Some("!Terminal"),
+            "appearance.cycle",
+            not_terminal,
         ),
-    ]);
+        (pick("cmd-j", "ctrl-j"), "terminal.toggle", None),
+        (pick("cmd-d", "ctrl-d"), "terminal.split", terminal),
+        (
+            pick("cmd-shift-d", "ctrl-shift-d"),
+            "terminal.splitVertical",
+            terminal,
+        ),
+        (pick("cmd-n", "ctrl-n"), "terminal.new", terminal),
+        (pick("cmd-w", "ctrl-w"), "terminal.close", terminal),
+        (
+            pick("cmd-shift-[", "ctrl-alt-["),
+            "terminal.previous",
+            terminal,
+        ),
+        (pick("cmd-shift-]", "ctrl-alt-]"), "terminal.next", terminal),
+    ]
 }
 
 fn open_main_window(cx: &mut App) {
@@ -117,7 +145,7 @@ fn open_main_window(cx: &mut App) {
         cx.new(|cx| Workspace::new(window, cx))
     });
     // Debug builds can be driven through `T3_DESKTOP_AUTOMATION` (see `automation.rs`).
-    #[cfg(debug_assertions)]
+    #[cfg(automation)]
     cx.spawn(async move |cx| {
         let (window, workspace): (gpui_kit::AnyWindowHandle, gpui_kit::Entity<Workspace>) =
             opened.await?;
@@ -127,7 +155,7 @@ fn open_main_window(cx: &mut App) {
         gpui_kit::Result::<()>::Ok(())
     })
     .detach_and_log_err(cx);
-    #[cfg(not(debug_assertions))]
+    #[cfg(not(automation))]
     opened.detach_and_log_err(cx);
 }
 
@@ -145,12 +173,24 @@ fn main() {
                 },
                 cx,
             );
-            terminal::drawer::bind_keys(cx);
-            bind_keys(cx);
+            let defaults: Vec<_> = default_bindings()
+                .into_iter()
+                .filter_map(|(keys, command, context)| {
+                    keybindings::binding(keys, command, context, cx)
+                })
+                .collect();
+            cx.bind_keys(defaults);
             cx.on_action(|_: &CycleAppearance, cx| {
                 let modes = AppearanceMode::ALL;
                 let at = modes.iter().position(|mode| *mode == appearance_mode(cx));
-                set_appearance_mode(modes[at.map_or(0, |at| (at + 1) % modes.len())], cx);
+                let next = modes[at.map_or(0, |at| (at + 1) % modes.len())];
+                set_appearance_mode(next, cx);
+                toast::show(
+                    toast::Toast::new(toast::Kind::Plain, format!("Appearance: {}", next.label()))
+                        .id("appearance-cycle")
+                        .timeout(std::time::Duration::from_millis(1500)),
+                    cx,
+                );
             });
             open_main_window(cx);
             cx.activate(true);

@@ -409,7 +409,7 @@ impl BranchToolbar {
     }
 
     /// Types into the picker's search (debug automation).
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    #[cfg_attr(not(automation), allow(dead_code))]
     pub fn set_query(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |search, cx| {
             search.set_value(query.to_owned(), window, cx);
@@ -420,7 +420,7 @@ impl BranchToolbar {
     }
 
     /// Picks the picker's row at `index` (debug automation).
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    #[cfg_attr(not(automation), allow(dead_code))]
     pub fn pick(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(item) = self.items(cx).get(index).cloned() {
             self.select(item, cx);
@@ -478,7 +478,10 @@ impl BranchToolbar {
                     }
                     cx.notify();
                 }
-                _ => this.failed("Failed to switch ref.", cx),
+                Some(Err(error)) => {
+                    this.failed("Failed to switch ref.", Some(error.to_string()), cx);
+                }
+                None => this.failed("Failed to switch ref.", None, cx),
             });
         })
         .detach();
@@ -511,19 +514,27 @@ impl BranchToolbar {
                     this.refs.loaded = false;
                     cx.notify();
                 }
-                _ => this.failed("Failed to create and switch ref.", cx),
+                Some(Err(error)) => {
+                    this.failed(
+                        "Failed to create and switch ref.",
+                        Some(error.to_string()),
+                        cx,
+                    );
+                }
+                None => this.failed("Failed to create and switch ref.", None, cx),
             });
         })
         .detach();
     }
 
-    fn failed(&mut self, title: &str, cx: &mut Context<Self>) {
+    /// An error toast, as `BranchToolbarBranchSelector` raises (`stackedThreadToast`).
+    fn failed(&mut self, title: &str, detail: Option<String>, cx: &mut Context<Self>) {
         self.switching = None;
-        let title: SharedString = title.to_owned().into();
-        self.session.update(cx, |session, cx| {
-            session.notice = Some(title);
-            cx.notify();
-        });
+        let mut toast = crate::toast::Toast::new(crate::toast::Kind::Error, title.to_owned());
+        if let Some(detail) = detail {
+            toast = toast.description(detail);
+        }
+        crate::toast::show(toast, cx);
         cx.notify();
     }
 

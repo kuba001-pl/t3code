@@ -2229,9 +2229,31 @@ pub fn decide_rollback(connection: &Connection, cmd: &Cmd<'_>, now: &str) -> Res
                 "The preceding run has no file checkpoint. Rewind the conversation and keep file changes.",
             );
         }
-        return refuse(
-            "The provider conversation cannot be restored to the start of this handoff.",
-        );
+        let rewind_handoff = read_payload(
+            connection,
+            "orchestration_v2_projection_checkpoint_scopes",
+            "scope_id",
+            cmd.str("scopeId").unwrap_or_default(),
+        )
+        .map_err(sql)?
+        .filter(|scope| {
+            str_field(scope, "threadId") == Some(tid)
+                && str_field(&checkpoint, "scopeId") == str_field(scope, "id")
+                && str_field(&checkpoint, "status") != Some("stale")
+                && str_field(&provider_thread, "providerInstanceId")
+                    == str_field(&thread["modelSelection"], "instanceId")
+        })
+        .map(|scope| {
+            super::rollback::rewind_handoff(connection, tid, &provider_thread, &checkpoint, &scope)
+        })
+        .transpose()
+        .map_err(sql)?
+        .flatten();
+        if rewind_handoff.is_none_or(|handoff| handoff["delivery"]["status"] != "inline") {
+            return refuse(
+                "The provider conversation cannot be restored to the start of this handoff.",
+            );
+        }
     }
     let status = str_field(&checkpoint, "status").unwrap_or_default();
     let restorable = status == "ready"
@@ -2261,7 +2283,14 @@ pub fn decide_rollback(connection: &Connection, cmd: &Cmd<'_>, now: &str) -> Res
             "Checkpoint {checkpoint_id} belongs to a tracked repository; roll back to the thread's own checkpoint instead."
         ));
     }
-    if restore_files != Some(false) {
+    if restore_files != Some(false)
+        && !super::rollback::is_restore_isolated(
+            connection,
+            &thread,
+            str_field(&scope, "cwd").unwrap_or_default(),
+        )
+        .map_err(sql)?
+    {
         return refuse(
             "File restore requires an isolated worktree. This workspace may contain changes from another thread or a side chat. Rewind the conversation without restoring files instead, or delete side chats you no longer need.",
         );

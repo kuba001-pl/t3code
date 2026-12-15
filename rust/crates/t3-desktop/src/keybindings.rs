@@ -1,0 +1,289 @@
+//! The server's resolved keybindings (`config.keybindings`, then `keybindingsUpdated`): the
+//! defaults merged with the user's `keybindings.json`, bound as the web binds them. Each rule
+//! for a command this client has becomes a GPUI binding; until the server's list arrives (or
+//! while it is empty) the compiled defaults (`crate::default_bindings`) stand.
+//!
+//! A rule's `when` maps onto GPUI key contexts. `terminalFocus` is the terminal's `Terminal`
+//! context and `isMac` is known here; a rule that needs any other condition is left unbound
+//! rather than bound too widely.
+
+use gpui_kit::{Action, App, Global, KeyBinding, KeyBindingContextPredicate, Unbind};
+use serde_json::Value;
+
+use crate::terminal::drawer::{
+    CloseTerminal, NewTerminal, NextTerminal, PreviousTerminal, SplitTerminal,
+    SplitTerminalVertical, ToggleTerminal,
+};
+use crate::{CycleAppearance, NewLocalThread, TogglePalette, ToggleRightPanel, ToggleSidebar};
+
+/// One bound rule, kept so the next list can unbind it.
+#[derive(Clone, PartialEq)]
+struct Bound {
+    keys: String,
+    context: Option<String>,
+    command: String,
+    /// The web's label spec, e.g. `mod+shift+n`.
+    spec: String,
+}
+
+#[derive(Default)]
+struct ServerBindings {
+    bound: Vec<Bound>,
+}
+
+impl Global for ServerBindings {}
+
+/// The GPUI action name a command runs here (what an `Unbind` names).
+fn action_name(command: &str) -> Option<&'static str> {
+    Some(match command {
+        "sidebar.toggle" => "t3::ToggleSidebar",
+        "rightPanel.toggle" => "t3::ToggleRightPanel",
+        "commandPalette.toggle" => "t3::TogglePalette",
+        "chat.newLocal" => "t3::NewLocalThread",
+        "appearance.cycle" => "t3::CycleAppearance",
+        "terminal.toggle" => "terminal::ToggleTerminal",
+        "terminal.split" => "terminal::SplitTerminal",
+        "terminal.splitVertical" => "terminal::SplitTerminalVertical",
+        "terminal.new" => "terminal::NewTerminal",
+        "terminal.close" => "terminal::CloseTerminal",
+        "terminal.previous" => "terminal::PreviousTerminal",
+        "terminal.next" => "terminal::NextTerminal",
+        _ => return None,
+    })
+}
+
+fn action(command: &str) -> Option<Box<dyn Action>> {
+    Some(match command {
+        "sidebar.toggle" => Box::new(ToggleSidebar),
+        "rightPanel.toggle" => Box::new(ToggleRightPanel),
+        "commandPalette.toggle" => Box::new(TogglePalette),
+        "chat.newLocal" => Box::new(NewLocalThread),
+        "appearance.cycle" => Box::new(CycleAppearance),
+        "terminal.toggle" => Box::new(ToggleTerminal),
+        "terminal.split" => Box::new(SplitTerminal),
+        "terminal.splitVertical" => Box::new(SplitTerminalVertical),
+        "terminal.new" => Box::new(NewTerminal),
+        "terminal.close" => Box::new(CloseTerminal),
+        "terminal.previous" => Box::new(PreviousTerminal),
+        "terminal.next" => Box::new(NextTerminal),
+        _ => return None,
+    })
+}
+
+/// `action` on `keys` in `context`; `None` for keystrokes or a context GPUI can't parse.
+fn load(
+    keys: &str,
+    action: Box<dyn Action>,
+    context: Option<&str>,
+    cx: &App,
+) -> Option<KeyBinding> {
+    let predicate = match context {
+        Some(context) => Some(KeyBindingContextPredicate::parse(context).ok()?.into()),
+        None => None,
+    };
+    KeyBinding::load(keys, action, predicate, false, None, cx).ok()
+}
+
+/// The binding of `command` to `keys` in `context`, if this client has the command.
+pub fn binding(keys: &str, command: &str, context: Option<&str>, cx: &App) -> Option<KeyBinding> {
+    load(keys, action(command)?, context, cx)
+}
+
+fn unbind(keys: &str, command: &str, context: Option<&str>, cx: &App) -> Option<KeyBinding> {
+    load(
+        keys,
+        Box::new(Unbind(action_name(command)?.into())),
+        context,
+        cx,
+    )
+}
+
+/// A compiled shortcut (`{key, metaKey, ctrlKey, shiftKey, altKey, modKey}`) as GPUI keystrokes
+/// and as the web's label spec.
+fn keystroke(shortcut: &Value) -> Option<(String, String)> {
+    let key = shortcut["key"].as_str()?.to_lowercase();
+    let flag = |name: &str| shortcut[name].as_bool() == Some(true);
+    let mac = cfg!(target_os = "macos");
+    let gpui_key = match key.as_str() {
+        "arrowup" => "up",
+        "arrowdown" => "down",
+        "arrowleft" => "left",
+        "arrowright" => "right",
+        "esc" => "escape",
+        " " => "space",
+        other => other,
+    };
+    let mut gpui = Vec::new();
+    let mut spec = Vec::new();
+    if flag("modKey") {
+        gpui.push(if mac { "cmd" } else { "ctrl" });
+        spec.push("mod");
+    }
+    if flag("ctrlKey") && (mac || !flag("modKey")) {
+        gpui.push("ctrl");
+        spec.push("ctrl");
+    }
+    if flag("metaKey") && !(mac && flag("modKey")) {
+        gpui.push(if mac { "cmd" } else { "super" });
+        spec.push("meta");
+    }
+    if flag("altKey") {
+        gpui.push("alt");
+        spec.push("alt");
+    }
+    if flag("shiftKey") {
+        gpui.push("shift");
+        spec.push("shift");
+    }
+    gpui.push(gpui_key);
+    spec.push(&key);
+    Some((gpui.join("-"), spec.join("+")))
+}
+
+/// A `whenAst` reduced against what this client knows.
+#[derive(Debug, PartialEq)]
+enum When {
+    Always,
+    Never,
+    /// A GPUI key-context predicate.
+    Context(String),
+}
+
+fn when(node: &Value) -> Result<When, ()> {
+    if node.is_null() {
+        return Ok(When::Always);
+    }
+    Ok(match node["type"].as_str() {
+        Some("identifier") => match node["name"].as_str() {
+            Some("terminalFocus") => When::Context("Terminal".to_owned()),
+            Some("isMac") if cfg!(target_os = "macos") => When::Always,
+            Some("isMac") => When::Never,
+            _ => return Err(()),
+        },
+        Some("not") => match when(&node["node"])? {
+            When::Always => When::Never,
+            When::Never => When::Always,
+            When::Context(inner) => When::Context(format!("!{inner}")),
+        },
+        Some(op @ ("and" | "or")) => {
+            let (left, right) = (when(&node["left"])?, when(&node["right"])?);
+            let and = op == "and";
+            match (left, right) {
+                (When::Never, other) | (other, When::Never) if !and => other,
+                (When::Always, other) | (other, When::Always) if and => other,
+                (When::Never, _) | (_, When::Never) => When::Never,
+                (When::Always, _) | (_, When::Always) => When::Always,
+                (When::Context(left), When::Context(right)) => When::Context(format!(
+                    "({left} {} {right})",
+                    if and { "&&" } else { "||" }
+                )),
+            }
+        }
+        _ => return Err(()),
+    })
+}
+
+/// Replaces this client's bindings with the server's resolved rules for its commands.
+pub fn apply(resolved: &[Value], cx: &mut App) {
+    let bound: Vec<Bound> = resolved
+        .iter()
+        .filter_map(|rule| {
+            let command = rule["command"].as_str()?;
+            action_name(command)?;
+            let (keys, spec) = keystroke(&rule["shortcut"])?;
+            let context = match when(&rule["whenAst"]).ok()? {
+                When::Never => return None,
+                When::Always => None,
+                When::Context(context) => Some(context),
+            };
+            Some(Bound {
+                keys,
+                context,
+                command: command.to_owned(),
+                spec,
+            })
+        })
+        .collect();
+    let previous = &mut cx.default_global::<ServerBindings>().bound;
+    if *previous == bound {
+        return;
+    }
+    let stale = std::mem::take(previous);
+    let mut bindings: Vec<KeyBinding> = if stale.is_empty() {
+        crate::default_bindings()
+            .into_iter()
+            .filter_map(|(keys, command, context)| unbind(keys, command, context, cx))
+            .collect()
+    } else {
+        stale
+            .iter()
+            .filter_map(|old| unbind(&old.keys, &old.command, old.context.as_deref(), cx))
+            .collect()
+    };
+    if bound.is_empty() {
+        // Back to the compiled defaults.
+        bindings.extend(
+            crate::default_bindings()
+                .into_iter()
+                .filter_map(|(keys, command, context)| binding(keys, command, context, cx)),
+        );
+    }
+    bindings.extend(
+        bound
+            .iter()
+            .filter_map(|rule| binding(&rule.keys, &rule.command, rule.context.as_deref(), cx)),
+    );
+    cx.bind_keys(bindings);
+    cx.global_mut::<ServerBindings>().bound = bound;
+}
+
+/// The shortcut spec the palette labels a command with; the last rule wins, as in the web's
+/// `shortcutLabelForCommand`. `default` stands until the server's list arrives.
+pub fn shortcut(command: &str, default: &'static str, cx: &App) -> Option<String> {
+    match cx.try_global::<ServerBindings>() {
+        Some(state) if !state.bound.is_empty() => state
+            .bound
+            .iter()
+            .rev()
+            .find(|rule| rule.command == command)
+            .map(|rule| rule.spec.clone()),
+        _ => Some(default.to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{When, keystroke, when};
+
+    #[test]
+    fn maps_compiled_shortcuts_and_when() {
+        let shortcut = json!({"key": "n", "metaKey": false, "ctrlKey": false, "shiftKey": true,
+            "altKey": false, "modKey": true});
+        let (keys, spec) = keystroke(&shortcut).unwrap();
+        assert_eq!(spec, "mod+shift+n");
+        if !cfg!(target_os = "macos") {
+            assert_eq!(keys, "ctrl-shift-n");
+        }
+        let not_terminal =
+            json!({"type": "not", "node": {"type": "identifier", "name": "terminalFocus"}});
+        assert_eq!(
+            when(&not_terminal),
+            Ok(When::Context("!Terminal".to_owned()))
+        );
+        let mac_only = json!({"type": "and",
+            "left": {"type": "identifier", "name": "terminalFocus"},
+            "right": {"type": "identifier", "name": "isMac"}});
+        let expected = if cfg!(target_os = "macos") {
+            When::Context("Terminal".to_owned())
+        } else {
+            When::Never
+        };
+        assert_eq!(when(&mac_only), Ok(expected));
+        assert_eq!(
+            when(&json!({"type": "identifier", "name": "rightPanelOpen"})),
+            Err(())
+        );
+    }
+}

@@ -555,6 +555,8 @@ impl Providers {
             .to_owned();
         // A provider turn keeps the thread's MCP credential alive however long it goes unused.
         self.mcp.touch(&start.thread_id);
+        // The baseline lands before the prompt, so the turn's own edits are what it diffs.
+        crate::orchestration::checkpoints::capture_run_baseline(&self.engine, run_id).await;
         match driver.as_str() {
             "codex" => codex::start_turn(self, start, run_id).await,
             "claudeAgent" => claude::start_turn(self, start, run_id).await,

@@ -5,6 +5,14 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 fn main() {
+    // `cfg(automation)`: the FIFO driver and frame log, in debug builds and in release builds
+    // made with `--features automation` (for release-mode measurements).
+    println!("cargo::rustc-check-cfg=cfg(automation)");
+    if std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some()
+        || std::env::var_os("CARGO_FEATURE_AUTOMATION").is_some()
+    {
+        println!("cargo::rustc-cfg=automation");
+    }
     let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
     let mut code = String::from("pub const EMBEDDED: &[(&str, &[u8])] = &[\n");
     for folder in ["icons", "images"] {

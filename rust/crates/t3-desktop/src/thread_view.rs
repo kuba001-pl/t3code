@@ -120,13 +120,16 @@ impl ThreadView {
         let session = self.session.read(cx);
         let project = project_id.and_then(|id| session.shell.projects.iter().find(|p| p.id == id));
         let hover = theme.accent;
+        // `Toggle variant="ghost"`: foreground glyphs at 80% opacity, accent when pressed.
+        let glyph = theme.foreground.opacity(0.8);
         let tool = |name: &'static str| {
             div()
                 .flex()
                 .items_center()
                 .justify_center()
                 .size(px(28.))
-                .child(icon(name, px(16.), theme.muted_foreground))
+                .rounded(RADIUS)
+                .child(icon(name, px(16.), glyph))
         };
         div()
             .flex()
@@ -206,13 +209,13 @@ impl ThreadView {
                             .items_center()
                             .justify_center()
                             .size(px(28.))
-                            .rounded(px(6.))
+                            .rounded(RADIUS)
                             .when(self.terminal_open, |button| button.bg(hover))
                             .child(icon(
                                 "panel-bottom",
                                 px(16.),
                                 if available {
-                                    theme.foreground
+                                    glyph
                                 } else {
                                     theme.muted_foreground
                                 },
@@ -233,7 +236,6 @@ impl ThreadView {
                     .child(
                         tool("panel-right")
                             .id("toggle-right-panel")
-                            .rounded(px(6.))
                             .cursor_pointer()
                             .hover(move |style| style.bg(hover))
                             .on_click(|_, window, cx| {
@@ -306,7 +308,7 @@ impl ThreadView {
             .flex_col()
             .flex_1()
             .justify_center()
-            .pb(px(68.))
+            .pb(px(48.))
             .child(content_lane(headline))
             .child(self.composer.clone())
             .into_any_element()
@@ -480,7 +482,8 @@ fn render_row(
                     .pb_2()
                     .border_b_1()
                     .border_color(theme.border.opacity(0.6))
-                    .child(toggle_line(
+                    // The fold's button has `px-1`: its label sits on the text column.
+                    .child(div().px_1().child(toggle_line(
                         SharedString::from(key.clone()),
                         label.clone(),
                         *expanded,
@@ -488,7 +491,7 @@ fn render_row(
                         move |cx| {
                             model_entity.update(cx, |model, cx| model.toggle(key.clone(), cx));
                         },
-                    ))
+                    )))
                     .into_any_element(),
                 px(8.),
             )
@@ -687,19 +690,26 @@ fn user_message(item: &TurnItem, theme: &Theme) -> AnyElement {
 /// `ChatMarkdown` typography: 14px body with 10.4px paragraph gaps, 18px semibold `h2`,
 /// borderless tables with a semibold header, 13px code blocks.
 fn chat_markdown_style(theme: &Theme) -> TextViewStyle {
-    let mut table = StyleRefinement::default().bg(gpui_kit::transparent_black());
+    // Cells pad 12px on both sides but the web's first and last columns sit flush with the text
+    // column (`th:first-child { padding-left: 0 }`): the table hangs 12px out on each side.
+    let mut table = StyleRefinement::default()
+        .bg(gpui_kit::transparent_black())
+        .ml(px(-12.))
+        .mr(px(-12.));
     table.border_widths.top = Some(px(0.).into());
     table.border_widths.bottom = Some(px(0.).into());
     table.border_widths.left = Some(px(0.).into());
     table.border_widths.right = Some(px(0.).into());
+    // Header cells pad 8.8px vertically, body cells 7.2px.
     let table_head = StyleRefinement::default()
+        .py(px(1.6))
         .bg(gpui_kit::transparent_black())
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.foreground.opacity(0.9));
+    // No column rules: the web draws only row rules.
     let table_cell = StyleRefinement::default()
         .py(px(7.2))
-        .pl(px(12.))
-        .border_color(theme.foreground.opacity(0.048));
+        .border_color(gpui_kit::transparent_black());
     let code_block = StyleRefinement::default()
         .bg(theme.code_background)
         .px(px(14.4))
@@ -744,7 +754,8 @@ fn assistant_message(item: &TurnItem, terminal: bool, theme: &Theme) -> AnyEleme
         .child(
             TextView::markdown(ElementId::Name(item.base.id.clone().into()), text.clone())
                 .style(chat_markdown_style(theme))
-                .inline_code_style(inline_code_style(theme)),
+                .inline_code_style(inline_code_style(theme))
+                .markdown_extensions(crate::code_block::extensions()),
         )
         // The footer (copy, fork, reply, time) shows on hover; its row keeps its space.
         .when(terminal, |message| {

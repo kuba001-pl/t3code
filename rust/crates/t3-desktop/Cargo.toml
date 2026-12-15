@@ -6,13 +6,20 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The FIFO automation driver and frame log in a release build, for release-mode measurements.
+automation = []
+
 [dependencies]
 futures-util.workspace = true
-gpui-kit.workspace = true
+# Code block highlighting: syntect names TextMate scopes like the web's Shiki.
+gpui-kit = { workspace = true, features = ["syntect"] }
 # The terminal drawer's VT emulator (grid, scrollback, modes, selection).
 alacritty_terminal = "0.26"
 # Device frames arrive as JPEG; the same `image` GPUI's RenderImage is built from.
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+# Inline code that names a file (`file_link.rs`).
+regex = "1"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -22,6 +29,7 @@ t3-devices = { path = "../t3-devices" }
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 url.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

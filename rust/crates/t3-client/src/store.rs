@@ -205,13 +205,33 @@ impl ThreadIndicator {
     }
 }
 
-fn unseen_completion(thread: &ThreadShell) -> bool {
+/// `hasUnseenCompletion`: the latest run finished (not interrupted or cancelled) after the user
+/// last opened the thread. A thread never opened has nothing to compare against: not unread.
+pub fn unseen_completion(thread: &ThreadShell) -> bool {
     let field = |name: &str| thread.extra.get(name).and_then(Value::as_str);
+    if thread.status != ThreadStatus::Completed {
+        return false;
+    }
     match (field("latestRunCompletedAt"), field("lastVisitedAt")) {
         (Some(completed), Some(visited)) => completed > visited,
-        (Some(_), None) => true,
         _ => false,
     }
+}
+
+/// `resolveThreadActivityTimestamp`: the newest of the latest user message and the latest run's
+/// requested, started and completed times, else `updatedAt`.
+pub fn activity_timestamp(thread: &ThreadShell) -> &str {
+    [
+        "latestUserMessageAt",
+        "latestRunRequestedAt",
+        "latestRunStartedAt",
+        "latestRunCompletedAt",
+    ]
+    .into_iter()
+    .filter_map(|name| thread.extra.get(name).and_then(Value::as_str))
+    .filter(|value| !value.is_empty())
+    .max()
+    .unwrap_or(&thread.updated_at)
 }
 
 /// How the timeline rows changed, in terms a virtual list can splice.

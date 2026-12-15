@@ -100,7 +100,8 @@ impl Sidebar {
             session,
             search,
             settled_open: false,
-            working_open: true,
+            // `WORKING_SHELF_EXPANDED_KEY` defaults to collapsed on the web.
+            working_open: false,
             shelves: Shelves::default(),
             shelves_for: None,
             seen,
@@ -217,7 +218,7 @@ impl Sidebar {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.search).appearance(false)),
+                            .child(Input::new(&self.search).appearance(false).px_0()),
                     ),
             )
             .child(
@@ -250,11 +251,16 @@ impl Sidebar {
         let active = session.selection == Selection::Thread(thread.id.clone());
         let indicator = ThreadIndicator::of(thread);
         let status = indicator_style(indicator, theme);
+        // `shouldRecedeThreadListRow`: busy rows, and read rows with nothing new (an approval
+        // the user has seen included), step back.
         let recede = !active
-            && matches!(
-                indicator,
-                ThreadIndicator::Idle | ThreadIndicator::Working | ThreadIndicator::Preparing
-            );
+            && match indicator {
+                ThreadIndicator::Idle | ThreadIndicator::Working | ThreadIndicator::Preparing => {
+                    true
+                }
+                ThreadIndicator::Approval => !t3_client::store::unseen_completion(thread),
+                _ => false,
+            };
         let project = session
             .shell
             .projects
@@ -282,7 +288,10 @@ impl Sidebar {
                 .flex_none()
                 .text_xs()
                 .text_color(theme.secondary_label)
-                .child(time::relative(&thread.updated_at, now))
+                .child(time::relative(
+                    t3_client::store::activity_timestamp(thread),
+                    now,
+                ))
                 .into_any_element(),
         };
         let id = thread.id.clone();
@@ -417,7 +426,7 @@ impl Sidebar {
             ))
     }
 
-    fn footer(&self, theme: &Theme) -> impl IntoElement {
+    fn footer(&self, issues: bool, theme: &Theme) -> impl IntoElement {
         let item = |name: &'static str| {
             div()
                 .flex()
@@ -435,7 +444,8 @@ impl Sidebar {
             .pt_1()
             .child(item("settings"))
             .child(item("git-pull-request-arrow"))
-            .child(item("circle-dot"))
+            // Issues only when the server advertises them (`useIssuesSupported`).
+            .when(issues, |row| row.child(item("circle-dot")))
             .child(item("chart-no-axes-column"))
     }
 }
@@ -482,7 +492,14 @@ impl Render for Sidebar {
         let theme = theme(cx).clone();
         let query = self.search.read(cx).value().trim().to_lowercase();
         let session = self.session.read(cx);
+        let issues = session
+            .capabilities
+            .as_ref()
+            .and_then(|capabilities| capabilities.extra.get("issues"))
+            .and_then(Value::as_bool)
+            == Some(true);
         let now = time::now();
+        let searching = !query.is_empty();
         let key = (session.shell_version, query);
         if self.shelves_for.as_ref() != Some(&key) {
             self.shelves = Shelves::of(&session.shell, &key.1);
@@ -508,6 +525,24 @@ impl Render for Sidebar {
             .overflow_y_scroll()
             .px(px(8.))
             .pt(px(2.));
+        if active.is_empty() && working.is_empty() && settled.is_empty() && !searching {
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_6()
+                    .text_xs()
+                    .text_color(theme.muted_foreground.opacity(0.6))
+                    .child(if session.shell.projects.is_empty() {
+                        "No projects yet"
+                    } else {
+                        "No threads yet"
+                    }),
+            );
+        }
         for thread in &active {
             list = list.child(self.card(session, thread, now, &theme, cx));
         }
@@ -532,7 +567,8 @@ impl Render for Sidebar {
                 }
             }
         }
-        if !settled.is_empty() {
+        // The Settled shelf header shows even when empty (`settled-header` is always listed).
+        if !(active.is_empty() && working.is_empty() && settled.is_empty()) {
             list = list.child(
                 self.shelf_header(
                     "settled-shelf",
@@ -565,6 +601,6 @@ impl Render for Sidebar {
             .child(self.search_row(&theme, cx))
             .child(div().h(px(8.)).flex_none())
             .child(list)
-            .child(self.footer(&theme))
+            .child(self.footer(issues, &theme))
     }
 }

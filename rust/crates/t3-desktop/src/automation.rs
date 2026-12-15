@@ -192,7 +192,31 @@ fn run(
         }
         "picker" => {
             let open = rest != "close";
-            composer.update(cx, |composer, cx| composer.set_picker_open(open, cx));
+            composer.update(cx, |composer, cx| {
+                composer.set_picker_open(open, window, cx);
+            });
+        }
+        // `favorite <provider instance> <model slug>`: the star in the model picker.
+        "favorite" => {
+            let (provider, model) = rest.split_once(' ').ok_or("favorite <provider> <model>")?;
+            session.update(cx, |session, cx| {
+                session.toggle_favorite(provider, model, cx);
+            });
+        }
+        "picker-tab" => composer.update(cx, |composer, cx| {
+            composer.picker_provider = Some(rest.to_owned());
+            cx.notify();
+        }),
+        // `key ctrl-k`: one keystroke through the window's key dispatch, bindings included.
+        // Deferred: the workspace is mid-update here and an action may need it.
+        "key" => {
+            // `parse` wants a static string; automation keystrokes are few.
+            let source: &'static str = Box::leak(rest.to_owned().into_boxed_str());
+            let keystroke =
+                gpui_kit::Keystroke::parse(source).map_err(|error| error.to_string())?;
+            window.defer(cx, move |window, cx| {
+                window.dispatch_keystroke(keystroke, cx);
+            });
         }
         "activate" => window.activate_window(),
         "scroll-top" => {
@@ -200,6 +224,81 @@ fn run(
             list.scroll_to(gpui_kit::ListOffset::default());
             cx.notify();
         }
+        "scroll-bottom" => {
+            let list = session.read(cx).thread.read(cx).list.clone();
+            list.scroll_to_end();
+            cx.notify();
+        }
+        // `scroll-run <steps> <px>`: scrolls the timeline by <px> every 8 ms, flipping direction
+        // at either end; `type-run <text>`: types one character every 30 ms. Both pair with
+        // `frames` for frame timing.
+        "scroll-run" => {
+            let mut parts = rest.split_whitespace().map(str::parse::<f32>);
+            let (Some(Ok(steps)), Some(Ok(step))) = (parts.next(), parts.next()) else {
+                return Err("scroll-run <steps> <px>".into());
+            };
+            let list = session.read(cx).thread.read(cx).list.clone();
+            let thread = session.read(cx).thread.clone();
+            cx.spawn(async move |_, cx| {
+                let mut step = step;
+                let mut last = None;
+                for _ in 0..steps as usize {
+                    list.scroll_by(gpui_kit::px(step));
+                    let top = list.logical_scroll_top();
+                    if last == Some((top.item_ix, top.offset_in_item)) {
+                        step = -step;
+                    }
+                    last = Some((top.item_ix, top.offset_in_item));
+                    thread.update(cx, |_, cx| cx.notify());
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(8))
+                        .await;
+                }
+            })
+            .detach();
+        }
+        "type-run" => {
+            let text = rest.to_owned();
+            let composer = composer.clone();
+            cx.spawn_in(window, async move |_, cx| {
+                for ch in text.chars() {
+                    let _ = composer.update_in(cx, |composer, window, cx| {
+                        composer.insert_text(&ch.to_string(), window, cx);
+                    });
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(30))
+                        .await;
+                }
+            })
+            .detach();
+        }
+        // `toast <plain|success|info|warning|error> <title>[|<description>]`.
+        "toast" => {
+            let (kind, text) = rest.split_once(' ').unwrap_or((rest, ""));
+            let kind = match kind {
+                "success" => crate::toast::Kind::Success,
+                "info" => crate::toast::Kind::Info,
+                "warning" => crate::toast::Kind::Warning,
+                "error" => crate::toast::Kind::Error,
+                _ => crate::toast::Kind::Plain,
+            };
+            let (title, description) = text.split_once('|').unwrap_or((text, ""));
+            let mut toast = crate::toast::Toast::new(kind, title.to_owned())
+                .timeout(std::time::Duration::from_secs(60));
+            if !description.is_empty() {
+                toast = toast.description(description.to_owned());
+            }
+            crate::toast::show(toast, cx);
+        }
+        // `toast-hover on|off`: the pointer resting on the stack (fans it out).
+        "toast-hover" => workspace
+            .toasts
+            .clone()
+            .update(cx, |toasts, cx| toasts.set_hovered(rest == "on", cx)),
+        "activity" => eprintln!(
+            "[automation] activity {}",
+            workspace.activity.read(cx).describe()
+        ),
         "dump" => {
             let session = session.read(cx);
             eprintln!(
@@ -257,7 +356,7 @@ fn run(
             .terminal
             .update(cx, |drawer, cx| drawer.request_close(None, cx)),
         // `frames`: logs terminal frame intervals and paint times since the last call.
-        "frames" => eprintln!("[frames] {}", crate::terminal::frames::summary()),
+        "frames" => eprintln!("[frames] {}", crate::frames::summary()),
         // The draft's branch toolbar: `branch-menu`, `branch-mode local|worktree`,
         // `branch-picker`, `branch-search <text>`, `branch-pick <index>`.
         "branch-menu" => workspace

@@ -233,6 +233,8 @@ pub struct Opts {
     pub fallback_detail: Option<String>,
     pub append_truncation_marker: bool,
     pub stop_at_output_limit: bool,
+    /// Receives each output line as it arrives (`progress` line callbacks).
+    pub lines: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 }
 
 impl Opts {
@@ -266,6 +268,7 @@ pub async fn exec(
         not_found_detail: None,
         host_language: true,
         stop_at_limit: opts.stop_at_output_limit,
+        lines: opts.lines.clone(),
     };
     let result = process::run(run)
         .await

@@ -8,9 +8,8 @@ use gpui_kit::Focusable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, DispatchPhase, Entity, EventEmitter, InteractiveElement,
-    IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
-    Window, actions, div, px,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, actions, div, px,
 };
 use serde_json::Value;
 use t3_client::StreamEvent;
@@ -40,47 +39,6 @@ const DEFAULT_HEIGHT: f32 = 280.;
 const MIN_HEIGHT: f32 = 180.;
 /// `MAX_TERMINALS_PER_GROUP`.
 const MAX_PER_GROUP: usize = 4;
-
-/// `packages/shared/src/keybindings.ts` defaults for the terminal commands.
-pub fn bind_keys(cx: &mut App) {
-    let mac = cfg!(target_os = "macos");
-    let pick = |mac_key: &'static str, other: &'static str| if mac { mac_key } else { other };
-    let mut bindings = vec![
-        KeyBinding::new(pick("cmd-j", "ctrl-j"), ToggleTerminal, None),
-        KeyBinding::new(pick("cmd-d", "ctrl-d"), SplitTerminal, Some("Terminal")),
-        KeyBinding::new(
-            pick("cmd-shift-d", "ctrl-shift-d"),
-            SplitTerminalVertical,
-            Some("Terminal"),
-        ),
-        KeyBinding::new(pick("cmd-n", "ctrl-n"), NewTerminal, Some("Terminal")),
-        KeyBinding::new(pick("cmd-w", "ctrl-w"), CloseTerminal, Some("Terminal")),
-    ];
-    if cfg!(target_os = "macos") {
-        bindings.push(KeyBinding::new(
-            "cmd-shift-[",
-            PreviousTerminal,
-            Some("Terminal"),
-        ));
-        bindings.push(KeyBinding::new(
-            "cmd-shift-]",
-            NextTerminal,
-            Some("Terminal"),
-        ));
-    } else {
-        bindings.push(KeyBinding::new(
-            "ctrl-alt-[",
-            PreviousTerminal,
-            Some("Terminal"),
-        ));
-        bindings.push(KeyBinding::new(
-            "ctrl-alt-]",
-            NextTerminal,
-            Some("Terminal"),
-        ));
-    }
-    cx.bind_keys(bindings);
-}
 
 /// The label a shortcut shows in tooltips (`Ctrl+J` here, `⌘J` on macOS).
 pub fn shortcut_label(keys: &str) -> String {
@@ -696,7 +654,7 @@ impl TerminalDrawer {
     }
 
     /// Types into the active terminal (debug automation).
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    #[cfg_attr(not(automation), allow(dead_code))]
     pub fn write_active(&mut self, data: String, cx: &mut Context<Self>) {
         let Some(thread_id) = self.thread_id(cx) else {
             return;

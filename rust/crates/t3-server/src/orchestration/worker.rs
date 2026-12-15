@@ -7,7 +7,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-use super::engine::{OwnedCommand, Plan, Refusal, require};
+use super::engine::{OwnedCommand, Plan};
 use super::runtime::Orchestrator;
 use super::sink::Event;
 use super::{ids, parse_payload, str_field};
@@ -398,32 +398,21 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
             interrupted.and(settled.map(|_| ()).map_err(|error| error.to_string()))
         }
         "checkpoint.capture" => {
-            let run_id = str_field(payload, "runId").unwrap_or_default().to_owned();
-            let scope_id = str_field(payload, "scopeId").unwrap_or_default().to_owned();
-            let thread_id = effect.thread_id.clone();
-            let command_id = effect.command_id.clone();
-            orchestrator
-                .engine
-                .command(
-                    OwnedCommand {
-                        command_id,
-                        command_type: "checkpoint.capture".into(),
-                        thread_id: thread_id.clone(),
-                    },
-                    move |connection| {
-                        capture_checkpoint(connection, &thread_id, &run_id, &scope_id)
-                    },
-                )
-                .await
-                .map(|_| ())
-                .map_err(|error| error.to_string())
+            super::checkpoints::execute_capture(
+                &orchestrator,
+                &effect.thread_id,
+                &effect.command_id,
+                str_field(payload, "runId").unwrap_or_default(),
+                str_field(payload, "scopeId").unwrap_or_default(),
+            )
+            .await
         }
         "provider-thread.rollback" => {
             let outcome = execute_rollback(&orchestrator, &effect.thread_id, payload).await;
-            // Every failure here gets the generic message (`rollbackFailureClientMessage`).
             let thread_id = effect.thread_id.clone();
             let request_id = effect.command_id.clone();
-            if outcome.is_err() {
+            if let Err((_, client_message)) = &outcome {
+                let client_message = *client_message;
                 let _ = orchestrator
                     .engine
                     .command(
@@ -437,14 +426,14 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
                                 connection,
                                 &thread_id,
                                 &request_id,
-                                super::mutations::ROLLBACK_FAILED,
+                                client_message,
                                 &now_iso(),
                             )
                         },
                     )
                     .await;
             }
-            outcome
+            outcome.map_err(|(message, _)| message)
         }
         "thread-title.generate" => {
             execute_title(
@@ -658,7 +647,9 @@ async fn execute_rollback(
     orchestrator: &Arc<Orchestrator>,
     thread_id: &str,
     request: &Value,
-) -> Result<(), String> {
+) -> Result<(), (String, &'static str)> {
+    // `rollbackFailureClientMessage`: only a held Git index lock gets its own explanation.
+    let generic = |message: String| (message, super::mutations::ROLLBACK_FAILED);
     let (owned_thread, owned_request) = (thread_id.to_owned(), request.clone());
     let prepared = orchestrator
         .engine
@@ -670,8 +661,8 @@ async fn execute_rollback(
             ))
         })
         .await
-        .map_err(|error| error.to_string())?
-        .map_err(|invalid| format!("rollback refused: {}", invalid.0))?;
+        .map_err(|error| generic(error.to_string()))?
+        .map_err(|invalid| generic(format!("rollback refused: {}", invalid.0)))?;
     let Some(prepared) = prepared else {
         return Ok(());
     };
@@ -707,7 +698,7 @@ async fn execute_rollback(
             Ok((session, model, subagent))
         })
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| generic(error.to_string()))?;
     let (opened, snapshot) = orchestrator
         .providers
         .rollback_thread(crate::provider::RollbackTarget {
@@ -720,19 +711,45 @@ async fn execute_rollback(
             rewind: prepared.rewinds_provider(),
         })
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| generic(error.to_string()))?;
     orchestrator
         .engine
         .write(opened, Vec::new())
         .await
-        .map_err(|error| error.to_string())?;
-    let lock = orchestrator.engine.thread_lock(thread_id);
-    let _guard = lock.lock().await;
-    orchestrator
-        .engine
-        .write(super::rollback::events(&prepared, &snapshot), Vec::new())
-        .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| generic(error.to_string()))?;
+    if let Some(target) = &prepared.restore {
+        super::checkpoints::restore(std::slice::from_ref(target))
+            .await
+            .map_err(|error| {
+                let locked = error.cause.as_ref().is_some_and(|cause| {
+                    cause.tag() == "VcsProcessExitError"
+                        && cause.fields["detail"] == crate::vcs::process::GIT_INDEX_LOCKED_DETAIL
+                });
+                let client = if locked {
+                    crate::vcs::process::GIT_INDEX_LOCKED_DETAIL
+                } else {
+                    super::mutations::ROLLBACK_FAILED
+                };
+                (error.to_string(), client)
+            })?;
+    }
+    {
+        let lock = orchestrator.engine.thread_lock(thread_id);
+        let _guard = lock.lock().await;
+        orchestrator
+            .engine
+            .write(super::rollback::events(&prepared, &snapshot), Vec::new())
+            .await
+            .map_err(|error| generic(error.to_string()))?;
+    }
+    // After the rewind commits, and before this effect ends, so the next baseline follows it.
+    let stale = prepared.stale_refs();
+    if !stale.is_empty()
+        && let Err(cause) = super::checkpoints::delete_stale_refs(&prepared.scope.cwd, &stale).await
+    {
+        eprintln!("Edit from here kept stale checkpoint refs (thread {thread_id}): {cause}");
+    }
+    Ok(())
 }
 
 /// A run whose provider turn could not start settles failed. A session that failed to open
@@ -850,133 +867,4 @@ async fn fail_run(
         events.push(tag(Event::new(&thread, "node.updated", &now, fail(root))));
     }
     let _ = orchestrator.engine.write(events, Vec::new()).await;
-}
-
-/// `CheckpointCaptureService` for a workspace that is not a git repository: the scope records
-/// its baseline and this run's checkpoint as `missing`, with no files.
-fn capture_checkpoint(
-    connection: &Connection,
-    thread_id: &str,
-    run_id: &str,
-    scope_id: &str,
-) -> Result<Plan, Refusal> {
-    let mut run = require(
-        connection,
-        "orchestration_v2_projection_runs",
-        "run_id",
-        run_id,
-        "Run",
-    )?;
-    let ordinal = run["ordinal"].as_i64().unwrap_or(1);
-    let node_id = str_field(&run, "rootNodeId").unwrap_or_default().to_owned();
-    let instance = str_field(&run, "providerInstanceId")
-        .unwrap_or_default()
-        .to_owned();
-    let driver = super::sink::read_payload(
-        connection,
-        "orchestration_v2_projection_provider_threads",
-        "provider_thread_id",
-        str_field(&run, "providerThreadId").unwrap_or_default(),
-    )
-    .map_err(|e| Refusal(e.to_string()))?
-    .and_then(|thread| str_field(&thread, "driver").map(str::to_owned))
-    .unwrap_or_else(|| instance.clone());
-    let now = now_iso();
-    let reference = |n: i64| {
-        use sha2::Digest;
-        let digest = sha2::Sha256::digest(scope_id.as_bytes());
-        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        use base64::Engine as _;
-        let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&hex[..32]);
-        format!("refs/t3/orchestration-v2/checkpoints/{key}/ordinal/{n}")
-    };
-    let checkpoint = |n: i64, run: Option<&str>, parent: Option<String>, at: &str| {
-        json!({
-            "id": ids::checkpoint(scope_id, n),
-            "threadId": thread_id,
-            "scopeId": scope_id,
-            "runId": run,
-            "nodeId": node_id,
-            "parentCheckpointId": parent,
-            "ordinalWithinScope": n,
-            "appRunOrdinal": run.map(|_| n),
-            "ref": reference(n),
-            "status": "missing",
-            "files": [],
-            "capturedAt": at,
-        })
-    };
-    let requested_at = str_field(&run, "requestedAt").unwrap_or(&now).to_owned();
-    let checkpoint_id = ids::checkpoint(scope_id, ordinal);
-    let tag = |event: Event, with_run: bool| {
-        event
-            .run(with_run.then_some(run_id))
-            .node(Some(&node_id))
-            .instance(Some(&instance))
-    };
-    let item_key = format!("checkpoint:{checkpoint_id}");
-    let events = vec![
-        tag(
-            Event::new(
-                thread_id,
-                "checkpoint.captured",
-                &now,
-                checkpoint(0, None, None, &requested_at),
-            ),
-            false,
-        )
-        .driver(Some(&driver)),
-        tag(
-            Event::new(
-                thread_id,
-                "checkpoint.captured",
-                &now,
-                checkpoint(
-                    ordinal,
-                    Some(run_id),
-                    Some(ids::checkpoint(scope_id, ordinal - 1)),
-                    &now,
-                ),
-            ),
-            true,
-        )
-        .driver(Some(&driver)),
-        tag(
-            Event::new(
-                thread_id,
-                "turn-item.updated",
-                &now,
-                json!({
-                    "id": format!("turn-item:provider:{driver}:native-item:{}", ids::enc(&item_key)),
-                    "threadId": thread_id,
-                    "runId": run_id,
-                    "nodeId": node_id,
-                    "providerThreadId": run["providerThreadId"],
-                    "providerTurnId": null,
-                    "nativeItemRef": null,
-                    "parentItemId": null,
-                    "ordinal": 0,
-                    "status": "completed",
-                    "title": null,
-                    "startedAt": now,
-                    "completedAt": now,
-                    "updatedAt": now,
-                    "type": "checkpoint",
-                    "checkpointId": checkpoint_id,
-                    "scopeId": scope_id,
-                    "files": [],
-                }),
-            ),
-            true,
-        )
-        .driver(Some(&driver)),
-        {
-            run["checkpointId"] = json!(checkpoint_id);
-            tag(Event::new(thread_id, "run.updated", &now, run), true)
-        },
-    ];
-    Ok(Plan {
-        events,
-        effects: Vec::new(),
-    })
 }
