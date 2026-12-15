@@ -432,6 +432,8 @@ pub struct SettingsView {
     pub scope_machine: bool,
     /// The keybinding row recording a new shortcut: command, key, when.
     pub recording: Option<(String, String, String)>,
+    /// The provider instance the Providers page shows.
+    pub selected_provider: Option<String>,
     /// Blur/Enter subscriptions of the text fields in `inputs`.
     pub field_subscriptions: Vec<Subscription>,
     pub leaving: bool,
@@ -477,6 +479,7 @@ impl SettingsView {
             data: HashMap::new(),
             scope_machine: false,
             recording: None,
+            selected_provider: None,
             field_subscriptions: Vec::new(),
             leaving: false,
             focus,

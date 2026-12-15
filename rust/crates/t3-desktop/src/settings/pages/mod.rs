@@ -6,6 +6,7 @@ mod devices;
 mod keybindings;
 mod maintenance;
 mod more;
+mod providers;
 mod worktrees;
 mod diffs;
 mod general;
@@ -121,6 +122,7 @@ pub fn render(
         Page::Maintenance => maintenance::render(view, theme, window, cx),
         Page::Labs => more::labs(view, theme, window, cx),
         Page::Keybindings => keybindings::render(view, theme, window, cx),
+        Page::Providers => providers::render(view, theme, window, cx),
         Page::About => more::about(view, theme, window, cx),
         Page::Archived => more::archived(view, theme, window, cx),
         Page::Licenses => more::licenses(view, theme, window, cx),
