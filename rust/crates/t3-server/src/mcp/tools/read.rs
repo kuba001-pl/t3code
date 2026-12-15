@@ -195,10 +195,7 @@ fn turn_item_text(item: &Value) -> Option<String> {
             text("message").unwrap_or_default()
         }
         "error" => line(item["failure"].get("message")).unwrap_or_default(),
-        "compaction" => match get("summary").filter(|v| !v.is_null()) {
-            Some(summary) => js(Some(summary)),
-            None => return None,
-        },
+        "compaction" => js(Some(get("summary").filter(|v| !v.is_null())?)),
         "handoff" => match get("summary").filter(|v| !v.is_null()) {
             Some(summary) => js(Some(summary)),
             None => format!(
