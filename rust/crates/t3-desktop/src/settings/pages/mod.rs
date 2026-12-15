@@ -280,14 +280,13 @@ impl SettingsView {
             == Some(true)
     }
 
-    /// `DraftInput`: a text field that commits on blur or Enter, showing `value` while unfocused.
+    /// The input behind `text_field`, without its frame (a number field's middle).
     #[allow(clippy::too_many_arguments)]
-    pub fn text_field(
+    pub fn bare_text_field(
         &mut self,
         id: &str,
         value: &str,
         placeholder: &str,
-        width: Option<f32>,
         window: &mut Window,
         cx: &mut Context<Self>,
         commit: impl Fn(&mut Self, String, &mut Context<Self>) + 'static,
@@ -317,14 +316,29 @@ impl SettingsView {
             let value = value.to_owned();
             input.update(cx, |input, cx| input.set_value(value, window, cx));
         }
+        gpui_kit::component::input::Input::new(&input)
+            .appearance(false)
+            .px_0()
+            .h(px(26.))
+            .text_sm()
+            .into_any_element()
+    }
+
+    /// `DraftInput`: a text field that commits on blur or Enter, showing `value` while unfocused.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_field(
+        &mut self,
+        id: &str,
+        value: &str,
+        placeholder: &str,
+        width: Option<f32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        commit: impl Fn(&mut Self, String, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let input = self.bare_text_field(id, value, placeholder, window, cx, commit);
         widgets::field(theme_of(cx), width)
-            .child(
-                gpui_kit::component::input::Input::new(&input)
-                    .appearance(false)
-                    .px_0()
-                    .h(px(26.))
-                    .text_sm(),
-            )
+            .child(div().flex_1().min_w_0().child(input))
             .into_any_element()
     }
 

@@ -109,7 +109,10 @@ pub fn render(
             .reset(view.reset_for("new-threads", "defaultThreadEnvMode", theme, cx))
             .control(view.select(
                 "new-threads",
-                &view.value("defaultThreadEnvMode", cx),
+                &match view.value("defaultThreadEnvMode", cx) {
+                    Value::Null => Value::from("local"),
+                    mode => mode,
+                },
                 choices(&[("local", "Current checkout"), ("worktree", "New worktree")]),
                 160.,
                 theme,
@@ -411,8 +414,19 @@ fn snooze_presets(
             this.update(vec![("snoozePresets", encode(&presets))], cx);
         }
     };
+    // Listed soonest first, like the menu (`sortSnoozePresets`).
+    let wake = |preset: &Preset| {
+        crate::snooze::presets(Some(&encode(std::slice::from_ref(preset))), now)
+            .into_iter()
+            .find(|preview| preview.id != "indefinitely")
+            .and_then(|preview| crate::time::parse_iso_ms(&preview.until))
+            .unwrap_or(i64::MAX)
+    };
+    let mut order: Vec<usize> = (0..presets.len()).collect();
+    order.sort_by_key(|index| wake(&presets[*index]));
     let mut rows: Vec<AnyElement> = Vec::new();
-    for (index, preset) in presets.iter().enumerate() {
+    for index in order {
+        let preset = &presets[index];
         let when_value = match preset {
             Preset::After(_) => "after".to_owned(),
             Preset::At(day, _) => day.clone(),
@@ -459,11 +473,10 @@ fn snooze_presets(
                 };
                 let minus = step(-1);
                 let plus = step(1);
-                let amount_field = view.text_field(
+                let amount_field = view.bare_text_field(
                     &format!("snooze-amount-{index}"),
                     &amount.to_string(),
                     "",
-                    Some(58.),
                     window,
                     cx,
                     {
@@ -584,7 +597,18 @@ fn snooze_presets(
                             .text_color(theme.muted_foreground)
                             .child("at"),
                     )
-                    .child(time_field);
+                    .child(
+                        div()
+                            .relative()
+                            .child(time_field)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .right(px(10.))
+                                    .top(px(7.))
+                                    .child(icon("clock", px(14.), theme.foreground)),
+                            ),
+                    );
             }
         }
         let preview = crate::snooze::presets(Some(&encode(std::slice::from_ref(preset))), now)

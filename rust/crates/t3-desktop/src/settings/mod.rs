@@ -187,6 +187,27 @@ impl Page {
         }
     }
 
+    /// `SETTINGS_DEVICE_ONLY_PATHS`: pages without the scope sentence.
+    pub fn device_only(self) -> bool {
+        matches!(
+            self,
+            Page::General
+                | Page::Appearance
+                | Page::Chat
+                | Page::Diffs
+                | Page::SnapShot
+                | Page::Connections
+                | Page::Access
+                | Page::About
+                | Page::Licenses
+        )
+    }
+
+    /// Pages scoped to one environment (`singleEnvironment`).
+    pub fn single_environment(self) -> bool {
+        matches!(self, Page::Providers | Page::Secrets | Page::Tools | Page::Diagnostics)
+    }
+
     /// `SETTINGS_DETAIL_PAGE_PARENTS`: the nav entry a detail page highlights.
     fn nav_page(self) -> Page {
         match self {
@@ -407,6 +428,8 @@ pub struct SettingsView {
     pub unfolded: HashSet<String>,
     /// Server data per request key.
     pub data: HashMap<String, Load>,
+    /// The scope sentence's environment pick (`?machine=`): "on <env>" instead of "across".
+    pub scope_machine: bool,
     /// Blur/Enter subscriptions of the text fields in `inputs`.
     pub field_subscriptions: Vec<Subscription>,
     pub leaving: bool,
@@ -450,6 +473,7 @@ impl SettingsView {
             inputs: HashMap::new(),
             unfolded: HashSet::new(),
             data: HashMap::new(),
+            scope_machine: false,
             field_subscriptions: Vec::new(),
             leaving: false,
             focus,
@@ -1082,6 +1106,118 @@ impl SettingsView {
     }
 }
 
+impl SettingsView {
+    /// `SettingsScopeSentence`: "Applying settings for [All projects] across [All environments]",
+    /// or "on [environment]" once one is picked or the page edits one environment.
+    fn scope_sentence(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let session = self.session.read(cx);
+        let environment = session
+            .environment_label
+            .clone()
+            .unwrap_or_else(|| "This environment".into());
+        let on = self.scope_machine || self.page.single_environment();
+        let projects: Vec<String> = session
+            .shell
+            .projects
+            .iter()
+            .map(|project| project.title.clone())
+            .collect();
+        let muted = theme.muted_foreground;
+        let word = |text: &'static str| {
+            div()
+                .flex_none()
+                .text_sm()
+                .line_height(px(20.))
+                .text_color(muted)
+                .child(text)
+        };
+        let menu = |this: &Self,
+                    id: &'static str,
+                    label: String,
+                    options: Vec<(String, bool, bool)>,
+                    cx: &mut Context<Self>| {
+            let menu_id = SharedString::from(id);
+            let open = this.open_menu.as_ref() == Some(&menu_id);
+            let trigger = widgets::outline_button(menu_id.clone(), None, label, false, theme)
+                .gap_1()
+                .child(icon("chevron-down", px(14.), widgets::fade(theme.muted_foreground, 0.7)))
+                .on_click(cx.listener({
+                    let menu_id = menu_id.clone();
+                    move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
+                }));
+            let popup = open.then(|| {
+                let rows: Vec<AnyElement> = options
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (label, selected, enabled))| {
+                        let row = widgets::menu_item(
+                            SharedString::from(format!("{id}-{index}")),
+                            None,
+                            label,
+                            selected,
+                            true,
+                            theme,
+                        );
+                        if enabled {
+                            row.on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_menu = None;
+                                if id == "scope-environment" {
+                                    this.scope_machine = index == 1;
+                                }
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                        } else {
+                            row.opacity(0.64).into_any_element()
+                        }
+                    })
+                    .collect();
+                gpui_kit::deferred(
+                    div().absolute().top(px(32.)).left_0().child(
+                        crate::ui::popup(theme)
+                            .id(SharedString::from(format!("{id}-popup")))
+                            .w(px(320.))
+                            .p_1()
+                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                this.open_menu = None;
+                                cx.notify();
+                            }))
+                            .children(rows),
+                    ),
+                )
+                .with_priority(1)
+            });
+            div().relative().child(trigger).children(popup)
+        };
+        // Project scopes write project overrides, which this client doesn't edit yet.
+        let mut project_options = vec![("All projects".to_owned(), true, true)];
+        project_options.extend(projects.into_iter().map(|title| (title, false, false)));
+        let mut environment_options = Vec::new();
+        if !self.page.single_environment() {
+            environment_options.push(("All environments".to_owned(), !on, true));
+        }
+        environment_options.push((environment.clone(), on, true));
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(6.))
+            .gap_y_1()
+            .px_4()
+            .child(word("Applying settings for"))
+            .child(menu(self, "scope-project", "All projects".into(), project_options, cx))
+            .child(word(if on { "on" } else { "across" }))
+            .child(menu(
+                self,
+                "scope-environment",
+                if on { environment } else { "All environments".into() },
+                environment_options,
+                cx,
+            ))
+            .into_any_element()
+    }
+}
+
 /// Whether a text field has focus, where `/` must type.
 fn text_focused(window: &Window, cx: &gpui_kit::App, view: &SettingsView) -> bool {
     view.inputs
@@ -1112,7 +1248,10 @@ impl Render for SettingsView {
         };
         let nav = self.nav(&theme, window, cx);
         let header = self.header(&theme, cx);
-        let content = pages::render(self, &theme, window, cx);
+        let mut content = pages::render(self, &theme, window, cx);
+        if !self.page.device_only() {
+            content.insert(0, self.scope_sentence(&theme, cx));
+        }
         let shadow = BoxShadow {
             // `shadow-2xl/40`.
             color: gpui_kit::black().opacity(0.4),
