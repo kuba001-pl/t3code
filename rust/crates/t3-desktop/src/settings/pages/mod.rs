@@ -4,6 +4,7 @@ mod chat;
 mod desktop_only;
 mod devices;
 mod maintenance;
+mod more;
 mod worktrees;
 mod diffs;
 mod general;
@@ -51,7 +52,53 @@ fn theme_of(cx: &App) -> &Theme {
 
 /// Loads what a page reads from the server when it opens.
 pub fn opened(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
-    let _ = (view, cx);
+    match view.page {
+        Page::Archived => view.load(
+            "archived",
+            "orchestration.getArchivedShellSnapshot",
+            serde_json::json!({}),
+            cx,
+        ),
+        Page::Licenses => load_licenses(view, cx),
+        _ => {}
+    }
+}
+
+/// `third-party-licenses.json` from the server's origin, as the web app fetches it from its own.
+fn load_licenses(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
+    if view.data.contains_key("licenses") {
+        return;
+    }
+    view.data.insert("licenses".into(), super::Load::Loading);
+    let Some(base) = view.session.read(cx).server_url.clone() else {
+        view.data.insert(
+            "licenses".into(),
+            super::Load::Failed("The license manifest could not load.".into()),
+        );
+        return;
+    };
+    let url = format!("{}/third-party-licenses.json", base.trim_end_matches('/'));
+    let request = crate::bridge::spawn(async move {
+        let response = reqwest::get(url).await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        response.json::<Value>().await.ok()
+    });
+    cx.spawn(async move |this, cx| {
+        let result = request.await.flatten();
+        let _ = this.update(cx, |this, cx| {
+            this.data.insert(
+                "licenses".into(),
+                match result {
+                    Some(manifest) => super::Load::Ready(manifest),
+                    None => super::Load::Failed("The license manifest could not load.".into()),
+                },
+            );
+            cx.notify();
+        });
+    })
+    .detach();
 }
 
 /// The page's sections, top to bottom.
@@ -71,6 +118,10 @@ pub fn render(
         Page::Devices => devices::render(view, theme, window, cx),
         Page::Worktrees => worktrees::render(view, theme, window, cx),
         Page::Maintenance => maintenance::render(view, theme, window, cx),
+        Page::Labs => more::labs(view, theme, window, cx),
+        Page::About => more::about(view, theme, window, cx),
+        Page::Archived => more::archived(view, theme, window, cx),
+        Page::Licenses => more::licenses(view, theme, window, cx),
         page => vec![unported(page, theme)],
     }
 }

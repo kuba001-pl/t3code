@@ -136,6 +136,8 @@ pub fn group(rows: Vec<AnyElement>, theme: &Theme) -> Div {
 /// What a row shows beside its title.
 pub struct Row {
     pub title: SharedString,
+    /// A title with inline parts (a version chip), in place of `title`.
+    pub title_element: Option<AnyElement>,
     pub description: Option<AnyElement>,
     pub status: Option<AnyElement>,
     pub reset: Option<AnyElement>,
@@ -148,6 +150,7 @@ impl Row {
     pub fn new(title: impl Into<SharedString>) -> Self {
         Self {
             title: title.into(),
+            title_element: None,
             description: None,
             status: None,
             reset: None,
@@ -155,6 +158,11 @@ impl Row {
             children: None,
             disabled: false,
         }
+    }
+
+    pub fn title_element(mut self, element: impl IntoElement) -> Self {
+        self.title_element = Some(element.into_any_element());
+        self
     }
 
     pub fn description(mut self, text: impl Into<SharedString>) -> Self {
@@ -233,7 +241,10 @@ impl Row {
                                             } else {
                                                 theme.foreground
                                             })
-                                            .child(self.title),
+                                            .child(match self.title_element {
+                                                Some(element) => element,
+                                                None => self.title.into_any_element(),
+                                            }),
                                     )
                                     .children(self.reset.map(|reset| {
                                         div()
