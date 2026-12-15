@@ -10,6 +10,7 @@ use crate::SharedState;
 
 pub mod access;
 pub mod capabilities;
+pub mod delegate;
 pub mod launch;
 pub mod modes;
 pub mod organize;
@@ -67,6 +68,9 @@ fn call<'a>(
             "t3_thread_update" => organize::update(state, caller, &args).await,
             "t3_thread_send" => send::send(state, caller, &args).await,
             "t3_thread_wait" => send::wait(state, caller, &args).await,
+            "delegate_task" => delegate::delegate(state, caller, &args).await,
+            "task_status" => delegate::status(state, caller, &args).await,
+            "task_cancel" => delegate::cancel(state, caller, &args).await,
             _ => return None,
         })
     }

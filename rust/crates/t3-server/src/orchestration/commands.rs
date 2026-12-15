@@ -1012,6 +1012,14 @@ pub(super) fn message_actor(command: &MessageDispatch) -> &'static str {
     }
 }
 
+/// A completion wake's `delegatedCompletion` (`MessageDispatch.delegatedCompletion`).
+fn delegated_completion(command: &MessageDispatch) -> Option<&Value> {
+    command
+        .extra
+        .get("delegatedCompletion")
+        .filter(|completion| completion.is_object())
+}
+
 pub fn decide_message_dispatch(
     connection: &Connection,
     command: &MessageDispatch,
@@ -1126,7 +1134,18 @@ pub fn decide_message_dispatch(
                 .instance(Some(&instance_id)),
         );
     }
-    events.extend(start.message_events());
+    let mut message_events = start.message_events();
+    if let Some(completion) = delegated_completion(command) {
+        let text = super::delivery::wake_message_text(connection, thread_id, completion)?;
+        for event in &mut message_events {
+            event.payload["text"] = json!(text);
+            if event.kind == "message.updated" {
+                event.payload["delegatedCompletion"] = completion.clone();
+                event.payload = super::delegation::canonical_message(event.payload.take());
+            }
+        }
+    }
+    events.extend(message_events);
     effects.push(Effect {
         id: format!("effect:{}:provider-turn.start:{run}", command.command_id),
         command_id: command.command_id.clone(),
@@ -1397,6 +1416,16 @@ fn decide_queue_message(
     if let Some(notification) = command.extra.get("notification").filter(|n| n.is_object()) {
         message["notification"] = notification.clone();
     }
+    if let Some(completion) = delegated_completion(command) {
+        message["text"] = json!(super::delivery::wake_message_text(
+            connection, thread_id, completion
+        )?);
+        message["delegatedCompletion"] = completion.clone();
+        if let Value::Object(fields) = &mut message {
+            fields.remove("followsThreadSelection");
+        }
+    }
+    let message = super::delegation::canonical_message(message);
     let tag = |event: Event| {
         event
             .run(Some(&run_id))

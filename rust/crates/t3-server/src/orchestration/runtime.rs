@@ -46,6 +46,7 @@ impl Orchestrator {
             .await?;
         self.reconcile(worker::Trigger::Startup).await;
         tokio::spawn(worker::run(self.clone()));
+        tokio::spawn(self.clone().react_to_delegation());
         Ok(())
     }
 
@@ -208,6 +209,8 @@ impl Orchestrator {
         validate(&payload)?;
         let thread_id = if kind == "thread.fork" {
             str_field(&payload, "targetThreadId")
+        } else if kind.starts_with("delegated_task.") {
+            str_field(&payload, "parentThreadId")
         } else {
             str_field(&payload, "threadId")
         }
@@ -247,6 +250,9 @@ impl Orchestrator {
         let selected_run = (kind == "queued-run.start")
             .then(|| str_field(&payload, "runId").map(str::to_owned))
             .flatten();
+        let offers_after_acknowledgement = kind
+            == "delegated_task.completion-delivery.acknowledge"
+            && payload["observedByRunId"].is_null();
         let sequence = self
             .engine
             .command(owned, move |connection| {
@@ -286,6 +292,16 @@ impl Orchestrator {
                     .map(|(events, effects)| Plan { events, effects }),
                     "queued-run.reorder" => {
                         mutations::decide_queued_reorder(connection, &cmd, &now)
+                    }
+                    "delegated_task.request" => {
+                        super::delegation::decide_request(connection, cmd.value, &settings)
+                    }
+                    "delegated_task.completion-delivery.acknowledge"
+                    | "delegated_task.completion-delivery.dispose" => {
+                        super::delivery::decide_resolution(connection, cmd.value, &now)
+                    }
+                    "delegated_task.wake-policy" => {
+                        super::delivery::decide_wake_policy(connection, cmd.value, &now)
                     }
                     "prepared-run.retry" => commands::decide_prepared_retry(
                         connection,
@@ -338,8 +354,12 @@ impl Orchestrator {
                 }?;
                 let unused_delete =
                     cmd.kind == "thread.delete" && cmd.value["onlyIfUnused"] == json!(true);
+                let unobserved_acknowledgement = cmd.kind
+                    == "delegated_task.completion-delivery.acknowledge"
+                    && cmd.value["observedByRunId"].is_null();
                 if plan.events.is_empty()
                     && !unused_delete
+                    && !unobserved_acknowledgement
                     && !mutations::MAY_BE_EMPTY.contains(&cmd.kind)
                 {
                     return Err(Refusal(mutations::NO_EVENTS.into()));
@@ -352,8 +372,152 @@ impl Orchestrator {
             drop(_guard);
             self.start_queued_run(&thread_id, selected_run.as_deref())
                 .await;
+        } else if kind == "delegated_task.wake-policy" || offers_after_acknowledgement {
+            drop(_guard);
+            self.offer_wakes(&thread_id).await;
         }
         Ok(sequence)
+    }
+
+    /// `offerDelegatedCompletionDeliveries`: every reserved wake of the thread's runs.
+    pub async fn offer_wakes(&self, thread_id: &str) {
+        let id = thread_id.to_owned();
+        let runs = self
+            .engine
+            .read(move |connection| Ok(super::delivery::runs_with_delivery(connection, &id)))
+            .await;
+        if let Ok(Ok(runs)) = runs {
+            for run in runs {
+                self.offer_wake(thread_id, &run).await;
+            }
+        }
+    }
+
+    /// `offerDelegatedCompletionDelivery`: the reserved wake message, dispatched once.
+    pub async fn offer_wake(&self, thread_id: &str, parent_run_id: &str) {
+        let (id, run) = (thread_id.to_owned(), parent_run_id.to_owned());
+        let dispatch = self
+            .engine
+            .read(move |connection| Ok(super::delivery::wake_dispatch(connection, &id, &run)))
+            .await;
+        if let Ok(Ok(Some(command))) = dispatch
+            && let Err(error) = Box::pin(self.dispatch_json(command)).await
+        {
+            eprintln!("delegated completion wake on {thread_id} failed: {error}");
+        }
+    }
+
+    /// `handleRunUpdate`'s delegation reactions: a child's ended run settles its parent's task
+    /// (`updateDelegatedParentTask`), and an ended wake settles its delivery.
+    pub async fn react_to_delegation(self: Arc<Self>) {
+        let mut updates = self.engine.subscribe();
+        loop {
+            let published = match updates.recv().await {
+                Ok(published) => published,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            };
+            let Published::Thread { thread_id, events } = &*published else {
+                continue;
+            };
+            for stored in events {
+                let event = &stored.event;
+                if event.kind != "run.updated"
+                    || super::delivery::task_terminal_status(
+                        str_field(&event.payload, "status").unwrap_or_default(),
+                    )
+                    .is_none()
+                {
+                    continue;
+                }
+                let run_id = str_field(&event.payload, "id").unwrap_or_default().to_owned();
+                self.settle_wake(thread_id, &run_id).await;
+                self.finalize_child(thread_id).await;
+            }
+        }
+    }
+
+    async fn settle_wake(&self, thread_id: &str, run_id: &str) {
+        let lock = self.engine.thread_lock(thread_id);
+        let guard = lock.lock().await;
+        let (id, run) = (thread_id.to_owned(), run_id.to_owned());
+        let settled = self
+            .engine
+            .read(move |connection| Ok(super::delivery::settle_wake(connection, &id, &run)))
+            .await;
+        let Ok(Ok(Some((events, offer)))) = settled else {
+            return;
+        };
+        if let Err(error) = self.engine.write(events, Vec::new()).await {
+            eprintln!("settling the delegated wake {run_id} failed: {error}");
+        }
+        drop(guard);
+        if let Some(parent_run) = offer {
+            self.offer_wake(thread_id, &parent_run).await;
+        }
+    }
+
+    /// `syncDelegatedParentTask`: under the parent's lock, then the finished delegate's session
+    /// is released and the parent's wake offered.
+    async fn finalize_child(&self, child_id: &str) {
+        let id = child_id.to_owned();
+        let parent = self
+            .engine
+            .read(move |connection| {
+                Ok(mutations::load_thread(connection, &id)
+                    .ok()
+                    .filter(|thread| thread["lineage"]["relationshipToParent"] == "subagent")
+                    .and_then(|thread| {
+                        str_field(&thread["lineage"], "parentThreadId").map(str::to_owned)
+                    }))
+            })
+            .await;
+        let Ok(Some(parent_id)) = parent else {
+            return;
+        };
+        let lock = self.engine.thread_lock(&parent_id);
+        let guard = lock.lock().await;
+        let id = child_id.to_owned();
+        let finalized = self
+            .engine
+            .read(move |connection| Ok(super::delivery::finalize(connection, &id)))
+            .await;
+        let finalized = match finalized {
+            Ok(Ok(Some(finalized))) => finalized,
+            Ok(Err(refusal)) => {
+                eprintln!("delegated task of {child_id} not settled: {refusal}");
+                return;
+            }
+            _ => return,
+        };
+        if let Err(error) = self.engine.write(finalized.events, Vec::new()).await {
+            eprintln!("settling the delegated task of {child_id} failed: {error}");
+            return;
+        }
+        for run in &finalized.released_runs {
+            let child_lock = self.engine.thread_lock(child_id);
+            let _child = child_lock.lock().await;
+            let (id, run) = (child_id.to_owned(), run.clone());
+            let releases = self
+                .engine
+                .read(move |connection| Ok(super::delivery::release_sessions(connection, &id, &run)))
+                .await;
+            for (command_id, events, effects) in releases.ok().and_then(Result::ok).unwrap_or_default() {
+                let owned = OwnedCommand {
+                    command_id,
+                    command_type: "provider-session.detach".into(),
+                    thread_id: child_id.to_owned(),
+                };
+                let _ = self
+                    .engine
+                    .command(owned, move |_| Ok(Plan { events, effects }))
+                    .await;
+            }
+        }
+        drop(guard);
+        for parent_run in &finalized.offers {
+            self.offer_wake(&finalized.parent_thread_id, parent_run).await;
+        }
     }
 
     /// `deliverDeferredSteers`: once a run's provider turn runs, the steers parked on it

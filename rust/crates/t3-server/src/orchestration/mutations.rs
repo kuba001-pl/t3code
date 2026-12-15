@@ -2599,9 +2599,22 @@ pub fn decide_queued_cancel(
     now: &str,
 ) -> Result<Plan, Refusal> {
     let run = queued_run(connection, cmd)?;
-    let run_id = str_field(&run, "id").unwrap_or_default().to_owned();
-    let node_id = str_field(&run, "rootNodeId").map(str::to_owned);
-    let instance = str_field(&run, "providerInstanceId").map(str::to_owned);
+    Ok(Plan {
+        events: queued_cancel_events(connection, cmd.thread_id, &run, now)?,
+        effects: Vec::new(),
+    })
+}
+
+/// `emitQueuedRunCancellation`: the queued run, its attempt and its root node end cancelled.
+pub fn queued_cancel_events(
+    connection: &Connection,
+    thread_id: &str,
+    run: &Value,
+    now: &str,
+) -> Result<Vec<Event>, Refusal> {
+    let run_id = str_field(run, "id").unwrap_or_default().to_owned();
+    let node_id = str_field(run, "rootNodeId").map(str::to_owned);
+    let instance = str_field(run, "providerInstanceId").map(str::to_owned);
     let tag = |event: Event| {
         event
             .run(Some(&run_id))
@@ -2617,17 +2630,17 @@ pub fn decide_queued_cancel(
     payload["status"] = json!("cancelled");
     payload["queuePosition"] = Value::Null;
     payload["completedAt"] = json!(now);
-    let mut events = vec![tag(Event::new(cmd.thread_id, "run.updated", now, payload))];
+    let mut events = vec![tag(Event::new(thread_id, "run.updated", now, payload))];
     if let Some(attempt) = read_payload(
         connection,
         "orchestration_v2_projection_run_attempts",
         "attempt_id",
-        str_field(&run, "activeAttemptId").unwrap_or_default(),
+        str_field(run, "activeAttemptId").unwrap_or_default(),
     )
     .map_err(sql)?
     {
         events.push(tag(Event::new(
-            cmd.thread_id,
+            thread_id,
             "run-attempt.updated",
             now,
             cancel(attempt),
@@ -2641,17 +2654,9 @@ pub fn decide_queued_cancel(
     )
     .map_err(sql)?
     {
-        events.push(tag(Event::new(
-            cmd.thread_id,
-            "node.updated",
-            now,
-            cancel(root),
-        )));
+        events.push(tag(Event::new(thread_id, "node.updated", now, cancel(root))));
     }
-    Ok(Plan {
-        events,
-        effects: Vec::new(),
-    })
+    Ok(events)
 }
 
 /// `queued-run.edit`.
