@@ -54,6 +54,8 @@ fn call<'a>(
             "t3_thread_launch" => launch::launch(state, caller, &args).await,
             "t3_project_list" => project::list(state, caller, &args).await,
             "t3_project_read" => project::read(state, caller, &args).await,
+            "t3_thread_group" => threads::group(state, caller, &args).await,
+            "send_to_user" => threads::send_to_user(state, caller, &args).await,
             "t3_worktree_list" => worktree::list(state, caller, &args).await,
             "t3_worktree_status" => worktree::status(state, caller).await,
             "orchestrator_capabilities" => capabilities::capabilities(state, caller, &args).await,
