@@ -70,6 +70,7 @@ impl Providers {
                     project_id: String::new(),
                     streaming: streaming::Mode::Paragraph,
                     subagent: target.subagent,
+                    delegated: target.subagent,
                 };
                 let (session, payload) = self
                     .open_session(

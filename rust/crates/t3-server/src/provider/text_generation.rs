@@ -573,11 +573,7 @@ async fn run_claude(
         .map_err(|_| "Failed to create title directory".to_owned())?;
     let base = super::claude::launch_base(config);
     let model = str_field(selection, "model").unwrap_or_default().to_owned();
-    let effort = option(selection, "effort")
-        .and_then(Value::as_str)
-        .filter(|effort| !matches!(*effort, "default" | "ultrathink"))
-        .map(str::to_owned)
-        .or_else(|| super::claude::default_effort(&model));
+    let effort = super::status::claude_effort(&model, &selection["options"]);
     let mut settings = json!({"disableAllHooks": true});
     if let Some(thinking) = option(selection, "thinking").and_then(Value::as_bool) {
         settings["alwaysThinkingEnabled"] = json!(thinking);

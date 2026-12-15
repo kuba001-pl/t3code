@@ -669,6 +669,7 @@ async fn start_run(
         return Ok(());
     };
     let message = error.to_string();
+    let opening = matches!(error, crate::provider::ProviderError::SessionOpen { .. });
     let owned_run = run_id.to_owned();
     let untouched = orchestrator
         .engine
@@ -679,7 +680,7 @@ async fn start_run(
         return Err(message);
     }
     eprintln!("provider turn start failed for run {run_id}: {message}");
-    fail_run(orchestrator, thread_id, run_id, &message).await;
+    fail_run(orchestrator, thread_id, run_id, &message, opening).await;
     Ok(())
 }
 
@@ -1106,7 +1107,15 @@ async fn execute_rollback(
     Ok(())
 }
 
-async fn fail_run(orchestrator: &Orchestrator, thread_id: &str, run_id: &str, _reason: &str) {
+/// A run whose provider turn could not start settles failed. A session that failed to open
+/// (`settleStartFailure`) also gets its error item, written ahead of the run's settle.
+async fn fail_run(
+    orchestrator: &Orchestrator,
+    thread_id: &str,
+    run_id: &str,
+    reason: &str,
+    session_open: bool,
+) {
     let run_id = run_id.to_owned();
     let thread = thread_id.to_owned();
     let loaded = orchestrator
@@ -1131,10 +1140,16 @@ async fn fail_run(orchestrator: &Orchestrator, thread_id: &str, run_id: &str, _r
                 "node_id",
                 str_field(&run, "rootNodeId").unwrap_or_default(),
             )?;
-            Ok(Some((run, attempt, root)))
+            let max_ordinal: i64 = connection.query_row(
+                "SELECT COALESCE(MAX(ordinal), 0) FROM orchestration_v2_projection_turn_items
+                 WHERE run_id = ?1",
+                [&run_id],
+                |row| row.get(0),
+            )?;
+            Ok(Some((run, attempt, root, max_ordinal)))
         })
         .await;
-    let Ok(Some((run, attempt, root))) = loaded else {
+    let Ok(Some((run, attempt, root, max_ordinal))) = loaded else {
         return;
     };
     let now = now_iso();
@@ -1153,15 +1168,56 @@ async fn fail_run(orchestrator: &Orchestrator, thread_id: &str, run_id: &str, _r
             .instance(instance.as_deref())
     };
     let mut events = Vec::new();
-    if let Some(attempt) = attempt {
+    if session_open {
         events.push(tag(Event::new(
             &thread,
-            "run-attempt.updated",
+            "turn-item.updated",
             &now,
-            fail(attempt),
+            json!({
+                "id": ids::run_signal_item(&run_id, "provider-session-open-failure"),
+                "threadId": thread,
+                "runId": run_id,
+                "nodeId": node_id,
+                "providerThreadId": run["providerThreadId"],
+                "providerTurnId": null,
+                "nativeItemRef": null,
+                "parentItemId": null,
+                "ordinal": max_ordinal.max(0) + 1,
+                "status": "failed",
+                "startedAt": now,
+                "completedAt": now,
+                "updatedAt": now,
+                "type": "error",
+                "title": "Provider session failed to open",
+                "failure": {"class": "provider_error", "code": null, "message": reason,
+                    "retryable": null},
+            }),
         )));
+        events.push(tag(Event::new(
+            &thread,
+            "run.updated",
+            &now,
+            fail(run.clone()),
+        )));
+        if let Some(attempt) = attempt {
+            events.push(tag(Event::new(
+                &thread,
+                "run-attempt.updated",
+                &now,
+                fail(attempt),
+            )));
+        }
+    } else {
+        if let Some(attempt) = attempt {
+            events.push(tag(Event::new(
+                &thread,
+                "run-attempt.updated",
+                &now,
+                fail(attempt),
+            )));
+        }
+        events.push(tag(Event::new(&thread, "run.updated", &now, fail(run))));
     }
-    events.push(tag(Event::new(&thread, "run.updated", &now, fail(run))));
     if let Some(root) = root {
         events.push(tag(Event::new(&thread, "node.updated", &now, fail(root))));
     }
