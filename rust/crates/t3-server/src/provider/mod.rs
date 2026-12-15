@@ -142,6 +142,8 @@ struct Session {
     can_close: bool,
     /// Kiro names each prompt (`forkFromTurn.nativeTurnId`).
     prompt_ids: bool,
+    /// `nextElicitationOrdinal`.
+    elicitations: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Session {
@@ -995,6 +997,7 @@ impl Providers {
             _mcp_lease: lease,
             mcp_over_acp,
             can_close: !initialize["agentCapabilities"]["sessionCapabilities"]["close"].is_null(),
+            elicitations: Arc::default(),
             prompt_ids: flavor_kind == acp_flavor::FlavorKind::Kiro
                 && initialize["agentCapabilities"]["sessionCapabilities"]["fork"]["_meta"]["kiro"]
                     ["messageId"]
@@ -1588,7 +1591,7 @@ async fn run_turn(
     let engine = providers.engine.clone();
     let writer = Writer::new(engine.clone(), start.started.streaming);
     let emit = |events: Vec<Event>| writer.emit(events);
-    let mut turn = AcpTurn::new(start.ctx.clone());
+    let mut turn = AcpTurn::new(start.ctx.clone()).with_elicitations(session.elicitations.clone());
     let client = session.client.clone();
     let native_id = session.native_id();
     let prompt_params = json!({"sessionId": native_id, "prompt": prompt_parts.blocks});

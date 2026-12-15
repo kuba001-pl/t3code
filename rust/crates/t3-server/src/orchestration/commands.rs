@@ -1137,11 +1137,26 @@ pub fn decide_message_dispatch(
     let mut message_events = start.message_events();
     if let Some(completion) = delegated_completion(command) {
         let text = super::delivery::wake_message_text(connection, thread_id, completion)?;
+        let tasks = super::delegation::subagents(connection, thread_id)?;
+        let mut message = Value::Null;
         for event in &mut message_events {
             event.payload["text"] = json!(text);
             if event.kind == "message.updated" {
                 event.payload["delegatedCompletion"] = completion.clone();
                 event.payload = super::delegation::canonical_message(event.payload.take());
+                message = event.payload.clone();
+            } else {
+                event.payload = super::notification::turn_item(event.payload.take(), &message, &tasks);
+            }
+        }
+    } else if let Some(notification) = command.extra.get("notification").filter(|n| n.is_object()) {
+        let message = json!({"notification": notification});
+        for event in &mut message_events {
+            if event.kind == "message.updated" {
+                event.payload["notification"] = notification.clone();
+                event.payload = super::delegation::canonical_message(event.payload.take());
+            } else {
+                event.payload = super::notification::turn_item(event.payload.take(), &message, &[]);
             }
         }
     }
@@ -1615,6 +1630,11 @@ pub fn decide_start_next_queued(
     item["startedAt"] = json!(now);
     item["completedAt"] = json!(now);
     item["updatedAt"] = json!(now);
+    let item = super::notification::turn_item(
+        item,
+        &message,
+        &super::delegation::subagents(connection, thread_id)?,
+    );
     let mut run = queued.clone();
     // `queuedRunModelSelection`: a message that named no model runs on the thread's current pick
     // (switching instances needs a provider handoff, which this server does not port).
@@ -1800,12 +1820,18 @@ pub fn decide_respond(
             .and_then(Value::as_str)
             .unwrap_or("web")
             .to_owned();
+        let created_by = match command.extra.get("createdBy").and_then(Value::as_str) {
+            Some("agent") => "agent",
+            _ => "user",
+        };
         events.push(
             Event::new(
                 thread_id,
                 "message.updated",
                 &now,
                 json!({
+                    "createdBy": created_by,
+                    "creationSource": creation_source,
                     "id": message_id,
                     "threadId": thread_id,
                     "runId": run_id,
@@ -1814,8 +1840,6 @@ pub fn decide_respond(
                     "text": text,
                     "attachments": [],
                     "streaming": false,
-                    "createdBy": "user",
-                    "creationSource": creation_source,
                     "createdAt": now,
                     "updatedAt": now,
                 }),
@@ -1843,13 +1867,13 @@ pub fn decide_respond(
                     "startedAt": now,
                     "completedAt": now,
                     "updatedAt": now,
+                    "createdBy": created_by,
+                    "creationSource": creation_source,
                     "type": "user_message",
                     "messageId": message_id,
                     "inputIntent": "steer",
                     "text": text,
                     "attachments": [],
-                    "createdBy": "user",
-                    "creationSource": creation_source,
                 }),
             )
             .run(run_id.as_deref())

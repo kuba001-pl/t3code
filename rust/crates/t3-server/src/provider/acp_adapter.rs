@@ -92,7 +92,8 @@ pub struct AcpTurn {
     closed_named: HashMap<(TextKind, String), Segment>,
     tools: HashMap<String, Tool>,
     plans: HashMap<String, PlanState>,
-    elicitations: usize,
+    /// `nextElicitationOrdinal`: one counter per session, shared by its turns.
+    elicitations: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub interrupted: bool,
 }
 
@@ -108,9 +109,20 @@ impl AcpTurn {
             closed_named: HashMap::new(),
             tools: HashMap::new(),
             plans: HashMap::new(),
-            elicitations: 0,
+            elicitations: std::sync::Arc::default(),
             interrupted: false,
         }
+    }
+
+    /// Shares the session's elicitation counter: an ACP session's form ids keep counting
+    /// across its turns.
+    #[must_use]
+    pub fn with_elicitations(
+        mut self,
+        counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        self.elicitations = counter;
+        self
     }
 
     fn key(&self, native_item_id: &str) -> String {
@@ -739,8 +751,10 @@ impl AcpTurn {
         }
         let mut events = self.close_all_text();
         let ctx = self.ctx.clone();
-        let native_item_id = format!("{}:elicitation:{}", ctx.native_turn_id, self.elicitations);
-        self.elicitations += 1;
+        let ordinal = self
+            .elicitations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let native_item_id = format!("{}:elicitation:{ordinal}", ctx.native_turn_id);
         let key = self.key(&native_item_id);
         let request_id = ids::runtime_request(&ctx.driver, &ctx.provider_turn_id, &native_item_id);
         let node_id = ids::provider_node(&ctx.driver, &key);
