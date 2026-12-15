@@ -184,7 +184,12 @@ pub fn read_providers(caches_dir: &Path, settings: &Map<String, Value>) -> Vec<V
                     }
                     provider
                 }
-                None => placeholder(&instance_id, &driver, &name, enabled, &checked_at),
+                None => {
+                    let mut provider =
+                        placeholder(&instance_id, &driver, &name, enabled, &checked_at);
+                    crate::provider::status::apply_placeholder(&mut provider, &driver, instance);
+                    provider
+                }
             }
         })
         .collect();

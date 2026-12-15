@@ -28,6 +28,8 @@ pub struct ClaudeContext {
     pub attempt_id: String,
     pub provider_turn_ordinal: i64,
     pub model: String,
+    /// The catalog window for the selected model and options, ahead of what Claude reports.
+    pub context_window: Option<i64>,
 }
 
 impl ClaudeContext {
@@ -65,6 +67,10 @@ struct Tool {
     input: Value,
     started_at: String,
     completed: bool,
+    /// `mcpToolPresentation`: `title`, `toolIcon` and `toolSource` for an MCP tool.
+    presentation: Value,
+    /// `claudeNativeToolOutputValue` for a dynamic tool's result.
+    output_value: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -83,6 +89,10 @@ pub struct ClaudeTurn {
     /// `(message id, block index)` → segment key, from the stream's content blocks.
     blocks: HashMap<(String, i64), String>,
     counters: HashMap<(String, &'static str), usize>,
+    /// Text blocks each message's snapshots carried so far (`assistant.snapshotBlockIndex`).
+    snapshot_text_index: HashMap<String, usize>,
+    /// Assistant snapshot uuids already handled (`reasoning.snapshots`).
+    snapshots: std::collections::HashSet<String>,
     current_message: Option<String>,
     tools: HashMap<String, Tool>,
     turn_started_at: String,
@@ -186,7 +196,7 @@ pub fn ledger_delta(previous: Option<&Ledger>, current: Option<&Ledger>) -> Opti
 
 /// `resolveClaudeReportedModelSlug`, for catalog slugs and their dated ids.
 fn reported_model_slug(reported: &str) -> String {
-    let catalog = |slug: &str| super::status::claude_context_window(slug).is_some();
+    let catalog = super::status::claude_in_catalog;
     if catalog(reported) {
         return reported.to_owned();
     }
@@ -373,6 +383,130 @@ pub fn classify(tool: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// `normalizeMcpText`.
+fn mcp_text(value: &Value, max: usize) -> Option<String> {
+    let text = value
+        .as_str()?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!text.is_empty() && text.encode_utf16().count() <= max).then_some(text)
+}
+
+/// `normalizeMcpHttpUrl`.
+fn mcp_http_url(value: &Value) -> Option<String> {
+    let text = value.as_str().filter(|text| text.len() <= 4096)?;
+    let url = url::Url::parse(text).ok()?;
+    (matches!(url.scheme(), "http" | "https") && url.as_str().len() <= 4096)
+        .then(|| url.to_string())
+}
+
+/// `mcpToolPresentation` for a Claude tool: `mcp__<server>__<tool>`, with `tool_use_meta`.
+fn mcp_tool_presentation(tool_name: Option<&str>, meta: &Value) -> Value {
+    let qualified = tool_name.and_then(|name| {
+        let rest = name
+            .get(..5)
+            .filter(|p| p.eq_ignore_ascii_case("mcp__"))
+            .map(|_| &name[5..])?;
+        let (server, tool) = rest.split_once("__")?;
+        (!server.is_empty() && !tool.is_empty()).then_some((server, tool))
+    });
+    let server = mcp_text(
+        &qualified.map_or(meta["server_display_name"].clone(), |(server, _)| {
+            json!(server)
+        }),
+        160,
+    );
+    let tool = mcp_text(&json!(qualified.map(|(_, tool)| tool).or(tool_name)), 160);
+    // T3's own tools present themselves.
+    let t3_server = server.as_deref().is_some_and(|server| {
+        matches!(
+            server.to_lowercase().as_str(),
+            "t3-code" | "t3_code" | "t3code" | "t3-code-direct" | "t3_code_direct"
+        )
+    });
+    if t3_server && tool.is_some() {
+        return json!({});
+    }
+    let title = mcp_text(&meta["display_name"], 160).or_else(|| {
+        server.as_ref()?;
+        mcp_text(&json!(tool.as_ref()?.replace(['_', '-'], " ")), 160)
+    });
+    let mut presentation = json!({});
+    if let Some(title) = &title {
+        presentation["title"] = json!(title);
+    }
+    let Some(server) = server else {
+        return presentation;
+    };
+    let name = mcp_text(&meta["server_display_name"], 160)
+        .or_else(|| mcp_text(&json!(server.replace(['_', '-'], " ")), 160))
+        .unwrap_or_else(|| server.clone());
+    let icon =
+        mcp_http_url(&meta["icon_url"]).map(|url| json!({"_tag": "themed-logo", "logoUrl": url}));
+    let mut source = json!({"key": format!("mcp:{}", server.to_lowercase()), "name": name,
+        "kind": "integration"});
+    if let Some(icon) = &icon {
+        presentation["toolIcon"] = icon.clone();
+        source["icon"] = icon.clone();
+    }
+    presentation["toolSource"] = source;
+    presentation
+}
+
+/// `claudeToolPresentationsFromAssistantMessage`: `tool_use_meta` by tool use id.
+fn tool_presentations(frame: &Value) -> HashMap<String, Value> {
+    let names: HashMap<&str, String> = frame["message"]["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "tool_use")
+        .filter_map(|block| {
+            Some((
+                block["id"].as_str()?,
+                block["name"]
+                    .as_str()?
+                    .replacen("mcp__claude_ai_", "mcp__", 1),
+            ))
+        })
+        .collect();
+    frame["tool_use_meta"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let id = mcp_text(&entry["id"], 512)?;
+            let presentation =
+                mcp_tool_presentation(names.get(id.as_str()).map(String::as_str), entry);
+            Some((id, presentation))
+        })
+        .collect()
+}
+
+/// `claudeNativeToolOutputValue`: the structured `tool_use_result` when there is one (MCP's
+/// `content` beside it only when that carries images), else the result block's content.
+fn native_output_value(structured: Option<&Value>, content: &Value) -> Option<Value> {
+    let Some(structured) = structured else {
+        return (!content.is_null()).then(|| content.clone());
+    };
+    let empty = match structured {
+        Value::Object(map) => map.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        _ => false,
+    };
+    if empty {
+        return (!content.is_null()).then(|| content.clone());
+    }
+    let has_images = content
+        .as_array()
+        .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "image"));
+    Some(if has_images {
+        json!({"content": content, "structuredContent": structured})
+    } else {
+        structured.clone()
+    })
+}
+
 fn tool_result_text(content: &Value) -> String {
     match content {
         Value::String(text) => text.clone(),
@@ -392,6 +526,8 @@ impl ClaudeTurn {
             segments: Vec::new(),
             blocks: HashMap::new(),
             counters: HashMap::new(),
+            snapshot_text_index: HashMap::new(),
+            snapshots: std::collections::HashSet::new(),
             current_message: None,
             tools: HashMap::new(),
             turn_started_at: now_iso(),
@@ -491,10 +627,15 @@ impl ClaudeTurn {
                 self.on_stream_event(&message["event"])
             }
             Some("assistant") if message["parent_tool_use_id"].is_null() => {
-                self.on_assistant(&message["message"])
+                let presentations = tool_presentations(message);
+                self.on_assistant(
+                    &message["message"],
+                    message["uuid"].as_str(),
+                    &presentations,
+                )
             }
             Some("user") if message["parent_tool_use_id"].is_null() => {
-                self.on_user(&message["message"])
+                self.on_user(&message["message"], &message["tool_use_result"])
             }
             _ => Vec::new(),
         }
@@ -576,7 +717,7 @@ impl ClaudeTurn {
         let output = token_count(&sample["output_tokens"]).unwrap_or(0);
         let mut snapshot = json!({
             "usedTokens": input + output,
-            "maxTokens": super::status::claude_context_window(&self.ctx.model).or(self.reported_window),
+            "maxTokens": self.ctx.context_window.or(self.reported_window),
             "inputTokens": input,
             "cachedInputTokens": token_count(&sample["cache_read_input_tokens"]).unwrap_or(0),
             "outputTokens": output,
@@ -628,50 +769,15 @@ impl ClaudeTurn {
         vec![self.turn_event(self.provider_turn())]
     }
 
-    fn on_assistant(&mut self, message: &Value) -> Vec<Event> {
+    fn on_assistant(
+        &mut self,
+        message: &Value,
+        uuid: Option<&str>,
+        presentations: &HashMap<String, Value>,
+    ) -> Vec<Event> {
         let message_id = message["id"].as_str().unwrap_or_default().to_owned();
         let mut events = Vec::new();
-        for block in message["content"].as_array().into_iter().flatten() {
-            match block["type"].as_str() {
-                Some("text" | "thinking") => {
-                    let kind = if block["type"] == "text" {
-                        TextKind::Text
-                    } else {
-                        TextKind::Thinking
-                    };
-                    let text = block["text"]
-                        .as_str()
-                        .or_else(|| block["thinking"].as_str())
-                        .unwrap_or_default()
-                        .to_owned();
-                    let key = self
-                        .segments
-                        .iter()
-                        .find(|s| s.message_id == message_id && s.kind == kind && !s.completed)
-                        .map(|s| s.key.clone())
-                        .unwrap_or_else(|| self.open_segment(&message_id, kind));
-                    if text.is_empty() && kind == TextKind::Text {
-                        continue;
-                    }
-                    events.extend(self.write_segment(&key, true, Some(text)));
-                }
-                Some("tool_use") => {
-                    events.extend(self.close_text_segments());
-                    let id = block["id"].as_str().unwrap_or_default().to_owned();
-                    let name = block["name"].as_str().unwrap_or_default().to_owned();
-                    let tool = Tool {
-                        name,
-                        input: block["input"].clone(),
-                        started_at: now_iso(),
-                        completed: false,
-                    };
-                    self.tools.insert(id.clone(), tool);
-                    events.extend(self.tool_events(&id, "running", None));
-                }
-                _ => {}
-            }
-        }
-        // Token usage and model ride on every assistant message.
+        // Token usage and model ride on every assistant message, reported before its content.
         if let Some(model) = message["model"].as_str().filter(|m| *m != "<synthetic>") {
             let slug = reported_model_slug(model);
             if !self.root_models.contains(&slug) {
@@ -707,11 +813,111 @@ impl ClaudeTurn {
                 }
             }
         }
+        // A repeated snapshot frame must not re-emit its text.
+        let fresh = uuid.is_none_or(|uuid| self.snapshots.insert(uuid.to_owned()));
+        // Snapshot text the stream did not deliver; all of it when none streamed, under the
+        // snapshot's uuid (`unstreamedSnapshotText`, `assistantTextFromSdkMessage`).
+        let mut unstreamed = Vec::new();
+        let mut streamed_any = false;
+        for block in message["content"].as_array().into_iter().flatten() {
+            match block["type"].as_str() {
+                Some("text") if fresh => {
+                    let index = self
+                        .snapshot_text_index
+                        .entry(message_id.clone())
+                        .or_insert(0);
+                    let key = format!("{message_id}:text:{index}");
+                    *index += 1;
+                    let text = block["text"].as_str().unwrap_or_default().to_owned();
+                    if !self.segments.iter().any(|s| s.key == key) {
+                        unstreamed.push(text);
+                        continue;
+                    }
+                    streamed_any = true;
+                    if text.is_empty() {
+                        continue;
+                    }
+                    events.extend(self.write_segment(&key, true, Some(text)));
+                }
+                Some("thinking") => {
+                    let kind = TextKind::Thinking;
+                    let text = block["text"]
+                        .as_str()
+                        .or_else(|| block["thinking"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let key = self
+                        .segments
+                        .iter()
+                        .find(|s| s.message_id == message_id && s.kind == kind && !s.completed)
+                        .map(|s| s.key.clone())
+                        .unwrap_or_else(|| self.open_segment(&message_id, kind));
+                    events.extend(self.write_segment(&key, true, Some(text)));
+                }
+                Some("tool_use") => {
+                    events.extend(self.close_text_segments());
+                    let id = block["id"].as_str().unwrap_or_default().to_owned();
+                    let name = block["name"].as_str().unwrap_or_default().to_owned();
+                    let presentation = presentations.get(&id).cloned().unwrap_or_else(|| {
+                        mcp_tool_presentation(
+                            Some(&name.replacen("mcp__claude_ai_", "mcp__", 1)),
+                            &Value::Null,
+                        )
+                    });
+                    let tool = Tool {
+                        name,
+                        input: block["input"].clone(),
+                        started_at: now_iso(),
+                        completed: false,
+                        presentation,
+                        output_value: None,
+                    };
+                    self.tools.insert(id.clone(), tool);
+                    events.extend(self.tool_events(&id, "running", None));
+                }
+                _ => {}
+            }
+        }
+        let text = if streamed_any {
+            unstreamed.concat()
+        } else {
+            message["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|block| block["type"] == "text")
+                .filter_map(|block| block["text"].as_str())
+                .collect::<String>()
+        };
+        if let Some(uuid) = uuid
+            && fresh
+            && !text.is_empty()
+            && (streamed_any || !unstreamed.is_empty())
+        {
+            self.segments.push(Segment {
+                key: uuid.to_owned(),
+                kind: TextKind::Text,
+                message_id: message_id.clone(),
+                started_at: now_iso(),
+                text: String::new(),
+                dirty: false,
+                completed: false,
+            });
+            events.extend(self.write_segment(uuid, true, Some(text)));
+        }
         events
     }
 
-    fn on_user(&mut self, message: &Value) -> Vec<Event> {
+    fn on_user(&mut self, message: &Value, tool_use_result: &Value) -> Vec<Event> {
         let mut events = Vec::new();
+        let results = message["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] == "tool_result")
+            .count();
+        // The SDK's structured `tool_use_result` belongs to a message's only result.
+        let structured = (results == 1 && !tool_use_result.is_null()).then_some(tool_use_result);
         for block in message["content"].as_array().into_iter().flatten() {
             if block["type"] != "tool_result" {
                 continue;
@@ -728,6 +934,9 @@ impl ClaudeTurn {
                 "completed"
             };
             let output = tool_result_text(&block["content"]);
+            if let Some(tool) = self.tools.get_mut(id) {
+                tool.output_value = native_output_value(structured, &block["content"]);
+            }
             events.extend(self.tool_events(id, status, Some(output)));
         }
         events
@@ -768,7 +977,7 @@ impl ClaudeTurn {
         let title = if tool.name.eq_ignore_ascii_case("read") {
             path.map(|p| format!("Read {p}"))
         } else {
-            None
+            tool.presentation["title"].as_str().map(str::to_owned)
         };
         let mut item = json!({
             "id": turn_item_id(id),
@@ -811,9 +1020,16 @@ impl ClaudeTurn {
             }
             _ => {
                 item["type"] = json!("dynamic_tool");
+                for key in ["toolIcon", "toolSource"] {
+                    if !tool.presentation[key].is_null() {
+                        item[key] = tool.presentation[key].clone();
+                    }
+                }
                 item["toolName"] = json!(tool.name);
                 item["input"] = input.clone();
-                if let Some(output) = output {
+                if let Some(output) = &tool.output_value {
+                    item["output"] = output.clone();
+                } else if let Some(output) = output {
                     item["output"] = json!(output);
                 }
             }
@@ -1206,6 +1422,10 @@ mod tests {
             attempt_id: "run-attempt:run:x:attempt:1".into(),
             provider_turn_ordinal: 1,
             model: "claude-haiku-5-5".into(),
+            context_window: super::super::status::claude_context_window(
+                "claude-haiku-5-5",
+                &Value::Null,
+            ),
         }
     }
 

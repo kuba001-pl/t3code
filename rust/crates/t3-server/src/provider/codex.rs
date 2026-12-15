@@ -21,6 +21,7 @@ use super::{
 };
 use crate::mcp::sessions::McpProviderSessionConfig;
 use crate::orchestration::str_field;
+use crate::server_config::read_settings;
 use crate::time::now_iso;
 
 /// The client name Codex records as the originator (`CODEX_CLIENT_NAME`).
@@ -293,6 +294,8 @@ impl Sessions {
         true
     }
 
+    /// Server shutdown: every app-server is stopped and its session recorded `stopped` on each
+    /// thread it served (`ProviderSessionManager` stops every session it holds).
     pub async fn shutdown(&self) {
         let sessions: Vec<Arc<CodexSession>> = self
             .by_instance
@@ -717,6 +720,9 @@ pub(crate) async fn start_turn(
         settings["reasoning_effort"] = json!(effort);
     }
     params["input"] = json!([{"text": prompt, "type": "text"}]);
+    if let Some(context) = additional_context(providers, mcp.as_ref(), &model, effort.as_deref()) {
+        params["additionalContext"] = context;
+    }
     params["model"] = json!(model);
     params["sandboxPolicy"] = sandbox;
     params["summary"] = codex_config["model_reasoning_summary"]
@@ -776,6 +782,12 @@ pub(crate) async fn start_turn(
             }
         }
     });
+    // Delegated threads share this session but have no one typing, so they never sample.
+    let suggest = !start.delegated
+        && read_settings(&providers.engine().config.settings_path())
+            .get("promptSuggestionsEnabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
     tokio::spawn(run_turn(
         providers.clone(),
         session,
@@ -785,6 +797,7 @@ pub(crate) async fn start_turn(
         CodexTurn::new(ctx),
         started,
         native_thread_id,
+        suggest,
     ));
     Ok(())
 }
@@ -799,6 +812,7 @@ async fn run_turn(
     mut turn: CodexTurn,
     started: super::Started,
     native_thread_id: String,
+    suggest: bool,
 ) {
     let engine = providers.engine().clone();
     let writer = Writer::new(engine.clone(), started.streaming);
@@ -915,6 +929,9 @@ async fn run_turn(
         let settled = finalize(&engine, &started, status, events).await;
         writer.finish(settled, checkpoint_effects(&started)).await;
     }
+    if status == "completed" && suggest {
+        sample_prompt_suggestion(&providers, &client, &started, &native_thread_id, &turn.ctx).await;
+    }
     // A turn that ended with the app-server gone leaves no route behind.
     if status == "failed" && lock(&session.routes).get(&native_thread_id).is_none() {
         lock(&session.loaded).remove(&native_thread_id);
@@ -931,6 +948,93 @@ async fn run_turn(
         )
         .await;
     });
+}
+
+/// `buildCodexAdditionalContext`: T3's orchestration, runtime and tool notes for a thread that
+/// carries T3's MCP server, one entry per section so each stays under Codex's per-entry cap.
+fn additional_context(
+    providers: &Providers,
+    mcp: Option<&McpProviderSessionConfig>,
+    model: &str,
+    effort: Option<&str>,
+) -> Option<Value> {
+    use super::instructions;
+    let mcp = mcp?;
+    let has = |capability: &str| mcp.capabilities.iter().any(|c| c == capability);
+    let settings = read_settings(&providers.engine().config.settings_path());
+    let feedback = settings
+        .get("agentFeedback")
+        .and_then(|feedback| feedback.get("mode"))
+        .and_then(Value::as_str)
+        .unwrap_or("off");
+    let mut context = Map::new();
+    for (index, section) in instructions::orchestration_sections(true, true)
+        .into_iter()
+        .enumerate()
+    {
+        context.insert(
+            format!("t3_code_orchestration_{:02}", index + 1),
+            json!({"kind": "application", "value": section}),
+        );
+    }
+    context.insert(
+        "t3_code_runtime".into(),
+        json!({"kind": "application", "value": instructions::runtime_instructions(
+        &instructions::RuntimeInstructions {
+            harness: "Codex",
+            agent_feedback: feedback,
+            model: Some(model),
+            model_name: None,
+            reasoning_effort: effort,
+            pull_request_linking: true,
+        })}),
+    );
+    let tools: Vec<String> = [
+        has("preview").then(|| instructions::BROWSER_TOOL_INSTRUCTIONS.to_owned()),
+        has("device").then(instructions::device_instructions),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !tools.is_empty() {
+        context.insert(
+            "t3_code_tools".into(),
+            json!({"kind": "application", "value": tools.join("\n\n")}),
+        );
+    }
+    Some(Value::Object(context))
+}
+
+/// `CODEX_PROMPT_SUGGESTION_PROMPT`.
+const PROMPT_SUGGESTION_PROMPT: &str = "Predict the next message the user will send in this conversation. Reply with only that message, written as the user would type it, in under 20 words. Do not use tools. If there is no clear next step, reply with nothing.";
+
+/// `samplePromptSuggestion`: best effort, since older Codex lacks `thread/sample` and a sample
+/// fails once the user sends again.
+async fn sample_prompt_suggestion(
+    providers: &Providers,
+    client: &AcpClient,
+    started: &super::Started,
+    native_thread_id: &str,
+    ctx: &CodexContext,
+) {
+    let Ok(response) = client
+        .request(
+            "thread/sample",
+            json!({"threadId": native_thread_id, "expectedTurnId": ctx.native_turn_id,
+                "prompt": PROMPT_SUGGESTION_PROMPT, "effort": "low"}),
+        )
+        .await
+    else {
+        return;
+    };
+    let text = response["text"].as_str().unwrap_or_default().trim();
+    // Delegated completion wakes arrive as user input, so samples can imitate one.
+    if text.is_empty() || text.starts_with("Delegated task") {
+        return;
+    }
+    providers
+        .suggestions
+        .set(&started.thread_id, &started.run_id, text);
 }
 
 /// Commits events one thread at a time: a commit is published to one thread's subscribers, so
