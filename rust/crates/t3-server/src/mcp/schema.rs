@@ -1,0 +1,267 @@
+//! Tool arguments checked against the tool's advertised input schema, with the TS server's
+//! `InvalidParams` wording: unknown top-level arguments first, then every decode issue as
+//! `<message>\n  at ["key"][0]...`. Optional arguments accept `null` as absent, as the TS
+//! parameter schemas do.
+
+use serde_json::{Map, Value};
+
+/// `Err(message)` for `Invalid parameters for tool '<name>': <message>`.
+pub fn check(schema: &Value, args: &Map<String, Value>) -> Result<(), String> {
+    let properties = schema["properties"].as_object();
+    let unknown: Vec<&String> = args
+        .keys()
+        .filter(|key| properties.is_none_or(|props| !props.contains_key(*key)))
+        .collect();
+    if !unknown.is_empty() {
+        let accepted = properties
+            .map(|props| props.keys().cloned().collect::<Vec<_>>().join(", "))
+            .unwrap_or_default();
+        let names = unknown
+            .iter()
+            .map(|key| format!("\"{key}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let noun = if unknown.len() == 1 {
+            "argument"
+        } else {
+            "arguments"
+        };
+        return Err(format!(
+            "Unknown {noun} {names}. Accepted arguments: {accepted}."
+        ));
+    }
+    let mut issues = Vec::new();
+    object(schema, args, &mut String::new(), &mut issues);
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(issues.join("\n"))
+    }
+}
+
+fn push(issues: &mut Vec<String>, path: &str, message: String) {
+    issues.push(format!("{message}\n  at {path}"));
+}
+
+fn object(schema: &Value, value: &Map<String, Value>, path: &mut String, issues: &mut Vec<String>) {
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .map(|names| names.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if let Some(properties) = schema["properties"].as_object() {
+        for (key, property) in properties {
+            let at = path.len();
+            path.push_str(&format!("[\"{key}\"]"));
+            let is_required = required.contains(&key.as_str());
+            match value.get(key) {
+                None if is_required => push(issues, path, "Missing key".into()),
+                None => {}
+                Some(Value::Null) if !is_required => {}
+                Some(item) => check_value(property, item, !is_required, path, issues),
+            }
+            path.truncate(at);
+        }
+    }
+    if let Some(extra) = schema.get("additionalProperties").filter(|s| s.is_object()) {
+        let known = schema["properties"].as_object();
+        for (key, item) in value {
+            if known.is_some_and(|props| props.contains_key(key)) {
+                continue;
+            }
+            let at = path.len();
+            path.push_str(&format!("[\"{key}\"]"));
+            check_value(extra, item, false, path, issues);
+            path.truncate(at);
+        }
+    }
+}
+
+/// Optional literal unions are not nullable in the TS schemas; optional scalars are.
+fn expected(schema: &Value, optional: bool) -> String {
+    if let Some(values) = schema["enum"].as_array() {
+        let literals = values
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        return format!("Expected {literals}");
+    }
+    let base = {
+        match schema["type"].as_str() {
+            Some("integer") => "number".to_owned(),
+            Some(other) => other.to_owned(),
+            None => "unknown".to_owned(),
+        }
+    };
+    if optional {
+        format!("Expected {base} | null")
+    } else {
+        format!("Expected {base}")
+    }
+}
+
+fn number_bound(value: &Value) -> String {
+    value
+        .as_i64()
+        .map(|n| n.to_string())
+        .or_else(|| value.as_f64().map(|n| n.to_string()))
+        .unwrap_or_default()
+}
+
+fn length(schema: &Value, len: usize, min_key: &str, max_key: &str) -> Option<String> {
+    if let Some(min) = schema[min_key].as_u64()
+        && (len as u64) < min
+    {
+        return Some(format!("Expected a value with a length of at least {min}"));
+    }
+    if let Some(max) = schema[max_key].as_u64()
+        && (len as u64) > max
+    {
+        return Some(format!("Expected a value with a length of at most {max}"));
+    }
+    None
+}
+
+fn check_value(
+    schema: &Value,
+    value: &Value,
+    optional: bool,
+    path: &mut String,
+    issues: &mut Vec<String>,
+) {
+    if let Some(branches) = schema["anyOf"].as_array() {
+        let mut first = None;
+        for branch in branches {
+            let mut found = Vec::new();
+            check_value(branch, value, false, path, &mut found);
+            if found.is_empty() {
+                return;
+            }
+            first.get_or_insert(found);
+        }
+        issues.extend(first.unwrap_or_default());
+        return;
+    }
+    if let Some(values) = schema["enum"].as_array() {
+        if !values.contains(value) {
+            push(issues, path, expected(schema, optional));
+        }
+        return;
+    }
+    match schema["type"].as_str() {
+        Some("string") => match value.as_str() {
+            Some(text) => {
+                if let Some(message) = length(
+                    schema,
+                    text.encode_utf16().count(),
+                    "minLength",
+                    "maxLength",
+                ) {
+                    push(issues, path, message);
+                }
+            }
+            None => push(issues, path, expected(schema, optional)),
+        },
+        Some(kind @ ("integer" | "number")) => match value.as_f64() {
+            Some(n) => {
+                if kind == "integer" && n.fract() != 0.0 {
+                    push(issues, path, "Expected an integer".into());
+                } else if let Some(min) = schema.get("minimum").and_then(Value::as_f64)
+                    && n < min
+                {
+                    push(
+                        issues,
+                        path,
+                        format!(
+                            "Expected a value greater than or equal to {}",
+                            number_bound(&schema["minimum"])
+                        ),
+                    );
+                } else if let Some(max) = schema.get("maximum").and_then(Value::as_f64)
+                    && n > max
+                {
+                    push(
+                        issues,
+                        path,
+                        format!(
+                            "Expected a value less than or equal to {}",
+                            number_bound(&schema["maximum"])
+                        ),
+                    );
+                }
+            }
+            None => push(issues, path, expected(schema, optional)),
+        },
+        Some("boolean") => {
+            if !value.is_boolean() {
+                push(issues, path, expected(schema, optional));
+            }
+        }
+        Some("array") => match value.as_array() {
+            Some(items) => {
+                if let Some(message) = length(schema, items.len(), "minItems", "maxItems") {
+                    push(issues, path, message);
+                    return;
+                }
+                if let Some(item_schema) = schema.get("items") {
+                    for (index, item) in items.iter().enumerate() {
+                        let at = path.len();
+                        path.push_str(&format!("[{index}]"));
+                        check_value(item_schema, item, false, path, issues);
+                        path.truncate(at);
+                    }
+                }
+            }
+            None => push(issues, path, expected(schema, optional)),
+        },
+        Some("object") => match value.as_object() {
+            Some(fields) => object(schema, fields, path, issues),
+            None => push(issues, path, expected(schema, optional)),
+        },
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn read_schema() -> Value {
+        super::super::catalog::find("t3_thread_read").unwrap().tool["inputSchema"].clone()
+    }
+
+    fn run(schema: &Value, args: Value) -> Result<(), String> {
+        check(schema, args.as_object().unwrap())
+    }
+
+    #[test]
+    fn words_issues_like_the_ts_server() {
+        let schema = read_schema();
+        assert_eq!(
+            run(&schema, json!({})).unwrap_err(),
+            "Missing key\n  at [\"threadId\"]"
+        );
+        assert_eq!(
+            run(&schema, json!({"threadId": 5, "limit": "x"})).unwrap_err(),
+            "Expected string\n  at [\"threadId\"]\nExpected number | null\n  at [\"limit\"]"
+        );
+        assert_eq!(
+            run(&schema, json!({"threadId": "x", "limit": 0})).unwrap_err(),
+            "Expected a value greater than or equal to 1\n  at [\"limit\"]"
+        );
+        assert_eq!(
+            run(&schema, json!({"threadId": "x", "limit": 1.5})).unwrap_err(),
+            "Expected an integer\n  at [\"limit\"]"
+        );
+        assert_eq!(
+            run(&schema, json!({"threadId": "x", "view": "z"})).unwrap_err(),
+            "Expected \"messages\" | \"activity\"\n  at [\"view\"]"
+        );
+        assert_eq!(
+            run(&schema, json!({"threadId": "x", "extra": 1, "more": 2})).unwrap_err(),
+            "Unknown arguments \"extra\", \"more\". Accepted arguments: environmentId, threadId, itemId, textOffset, view, afterPosition, beforePosition, limit, runLimit, maxCharsPerItem."
+        );
+        assert!(run(&schema, json!({"threadId": "x", "limit": null})).is_ok());
+    }
+}

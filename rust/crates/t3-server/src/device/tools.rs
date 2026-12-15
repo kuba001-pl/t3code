@@ -449,12 +449,17 @@ mod tests {
             quick_start(&ios, "/my state/agent-device"),
             include_str!("../../tests/fixtures/quickstart-ios.txt")
         );
-        // `tools/list` byte for byte: names, descriptions, input schemas and annotations.
-        let ours: Vec<Value> = tools().iter().map(crate::mcp::listing).collect();
-        assert_eq!(
-            serde_json::to_string_pretty(&ours).unwrap() + "\n",
-            include_str!("../../tests/fixtures/device-tools-list.json")
-        );
+        // `/mcp` lists the catalog; the handlers here must answer the same tools.
+        let listed: Vec<Value> =
+            serde_json::from_str(include_str!("../../tests/fixtures/device-tools-list.json"))
+                .unwrap();
+        for (ours, theirs) in tools().iter().zip(&listed) {
+            let entry = crate::mcp::catalog::find(ours.name).unwrap();
+            assert_eq!(entry.tool["name"], theirs["name"]);
+            assert_eq!(entry.tool["description"], theirs["description"]);
+            assert_eq!(entry.tool["inputSchema"], theirs["inputSchema"]);
+        }
+        assert_eq!(tools().len(), listed.len());
     }
 
     #[test]

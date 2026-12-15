@@ -307,6 +307,11 @@ impl Auth {
             .is_some_and(|claims| claims.get("plk").is_some_and(|plk| !plk.is_null()))
     }
 
+    /// A signed token's claims (`rtc`, `plk`...), if its signature holds.
+    pub fn token_claims(&self, token: &str) -> Option<Value> {
+        self.decode_token(token)
+    }
+
     pub fn trusted_origins(&self) -> &[String] {
         &self.trusted_origins
     }
