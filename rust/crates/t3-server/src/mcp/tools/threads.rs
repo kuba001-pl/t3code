@@ -17,12 +17,12 @@ const DEFAULT_THREAD_LIST_LIMIT: usize = 10;
 const PULL_REQUEST_PREVIEW_LIMIT: usize = 5;
 const LIVE_STATUSES: [&str; 5] = ["queued", "preparing", "starting", "running", "waiting"];
 
-fn ms(value: &Value) -> Option<i64> {
+pub(super) fn ms(value: &Value) -> Option<i64> {
     value.as_str().and_then(crate::time::parse_iso)
 }
 
 /// `isSnoozed` (`ProjectionStore`), as the sidebar decides it.
-fn is_snoozed(shell: &Value, now_ms: i64) -> bool {
+pub(super) fn is_snoozed(shell: &Value, now_ms: i64) -> bool {
     let Some(until) = ms(&shell["snoozedUntil"]) else {
         return false;
     };
@@ -58,7 +58,7 @@ fn background_holds_completion(tasks: &Value) -> bool {
 }
 
 /// `threadStatus`: awaited background work keeps a thread live after its turn ends.
-fn thread_status(shell: &Value) -> Value {
+pub(super) fn thread_status(shell: &Value) -> Value {
     if !shell["activityRunStatus"].is_null() && shell.get("activityRunStatus").is_some() {
         return shell["activityRunStatus"].clone();
     }
@@ -72,12 +72,12 @@ fn thread_status(shell: &Value) -> Value {
     }
 }
 
-fn settled(shell: &Value) -> bool {
+pub(super) fn settled(shell: &Value) -> bool {
     shell["settledOverride"] == "settled"
 }
 
 /// `threadPullRequests` with links.
-fn pull_requests(shell: &Value) -> Map<String, Value> {
+pub(super) fn pull_requests(shell: &Value) -> Map<String, Value> {
     let visible: Vec<&Value> = shell["pullRequests"]
         .as_array()
         .map(|links| {
@@ -137,7 +137,7 @@ fn pull_requests(shell: &Value) -> Map<String, Value> {
 }
 
 /// `threadBackgroundWork`: provider-internal links stay out of agent results.
-fn background_work(shell: &Value) -> (Value, Value) {
+pub(super) fn background_work(shell: &Value) -> (Value, Value) {
     let tasks: Vec<Value> = shell["pendingBackgroundTasks"]
         .as_array()
         .map(|tasks| {
@@ -259,7 +259,7 @@ fn list_item(state: &SharedState, caller: &Caller, shell: &Value, now_ms: i64) -
 }
 
 /// `isProviderNativeSubagentThread`.
-fn is_native_subagent(shell: &Value) -> bool {
+pub(super) fn is_native_subagent(shell: &Value) -> bool {
     shell["lineage"]["relationshipToParent"] == "subagent" && shell["creationSource"] == "provider"
 }
 
@@ -273,7 +273,7 @@ fn is_listed(shell: &Value) -> bool {
 }
 
 /// `OrchestratorMcpService.loadCaller`: the capability, then the calling thread's shell.
-async fn service_caller(state: &SharedState, caller: &Caller) -> Result<Context, Value> {
+pub(super) async fn service_caller(state: &SharedState, caller: &Caller) -> Result<Context, Value> {
     access::require_orchestration(caller)?;
     access::load_caller(state, caller).await
 }

@@ -665,7 +665,12 @@ async fn run_tool(
         .and_then(|()| refine(name, &fields))
         .map_err(|message| format!("Invalid parameters for tool '{name}': {message}"))?;
     // Optional arguments sent as null are absent (`McpClientInput`'s decoding).
-    let args = Value::Object(fields.into_iter().filter(|(_, v)| !v.is_null()).collect());
+    let mut fields: serde_json::Map<String, Value> =
+        fields.into_iter().filter(|(_, v)| !v.is_null()).collect();
+    if let Some(refusal) = linked_environment_refusal(state, caller, name, &mut fields) {
+        return Ok(tool_result(Err(refusal)));
+    }
+    let args = Value::Object(fields);
     for toolkit in TOOLKITS.iter().filter(|toolkit| (toolkit.enabled)(caller)) {
         if let Some(result) = (toolkit.call)(state, caller, name, args.clone()).await {
             return Ok(tool_result(result));
@@ -675,6 +680,44 @@ async fn run_tool(
         "orchestration_error",
         &format!("{name} is not available on this server yet."),
     ))))
+}
+
+/// Tools whose `environmentId` names an environment for their own reasons, not where to run.
+const OWN_ENVIRONMENT_ARGUMENT: [&str; 3] = [
+    "t3_environment_link",
+    "t3_environment_unlink",
+    "t3_thread_handoff",
+];
+
+/// `McpToolAccess.routed`: a call naming this environment runs here without the target; one
+/// naming another goes to that linked environment, and this server links none.
+fn linked_environment_refusal(
+    state: &SharedState,
+    caller: &Caller,
+    name: &str,
+    fields: &mut serde_json::Map<String, Value>,
+) -> Option<Value> {
+    if OWN_ENVIRONMENT_ARGUMENT.contains(&name) {
+        return None;
+    }
+    let target = fields.get("environmentId")?.as_str()?.to_owned();
+    fields.remove("environmentId");
+    if target == state.environment_id {
+        return None;
+    }
+    if !caller.flags.linked_environments {
+        return Some(json!({
+            "_tag": "OrchestratorMcpFailure",
+            "code": "capability_denied",
+            "message": "Linked environments is turned off on this machine by its organization's policy, so no tool can act on another machine. Leave out environmentId to work here.",
+        }));
+    }
+    Some(tools::failure(
+        "invalid_request",
+        &format!(
+            "This environment is not linked to {target}. t3_environment_links lists the linked ones."
+        ),
+    ))
 }
 
 /// The checks the TS input schemas add beyond JSON Schema (`Schema.makeFilter`), for the tools

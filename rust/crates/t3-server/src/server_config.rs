@@ -105,6 +105,34 @@ fn instance_enabled(instance_id: &str, instance: Option<&Value>) -> bool {
         .unwrap_or(!DEFAULT_DISABLED_DRIVERS.contains(&driver))
 }
 
+/// `resolveProjectProviderInstanceEnabled`: a project's override, else the instance's setting.
+pub fn project_instance_enabled(
+    settings: &Map<String, Value>,
+    project_id: Option<&str>,
+    instance_id: &str,
+) -> bool {
+    let instance = settings
+        .get("providerInstances")
+        .and_then(|instances| instances.get(instance_id));
+    if instance
+        .and_then(|i| i.get("driver"))
+        .and_then(Value::as_str)
+        == Some("grok")
+    {
+        return false;
+    }
+    let overridden = project_id.and_then(|project| {
+        settings
+            .get("projectSettingsOverrides")?
+            .get(project)?
+            .get("providerInstances")?
+            .get(instance_id)?
+            .get("enabled")?
+            .as_bool()
+    });
+    overridden.unwrap_or_else(|| instance_enabled(instance_id, instance))
+}
+
 /// The provider list as stored: each instance's cached status, else its pre-check placeholder.
 pub fn read_providers(caches_dir: &Path, settings: &Map<String, Value>) -> Vec<Value> {
     let configured = settings
