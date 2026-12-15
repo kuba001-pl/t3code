@@ -367,7 +367,12 @@ fn with_creation_provenance(payload: &mut Value) {
         return;
     };
     if kind == "thread.create" {
-        for field in ["linkOrigin", "delegatedFrom", "initialMessage", "workflowRun"] {
+        for field in [
+            "linkOrigin",
+            "delegatedFrom",
+            "initialMessage",
+            "workflowRun",
+        ] {
             command.remove(field);
         }
     }
@@ -468,6 +473,9 @@ mod tests {
 
         let mut other = json!({"type": "thread.archive", "createdBy": "agent"});
         with_creation_provenance(&mut other);
-        assert_eq!(other, json!({"type": "thread.archive", "createdBy": "agent"}));
+        assert_eq!(
+            other,
+            json!({"type": "thread.archive", "createdBy": "agent"})
+        );
     }
 }
