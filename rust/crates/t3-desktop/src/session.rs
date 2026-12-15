@@ -103,6 +103,8 @@ pub struct Session {
     pub undo: Option<UndoNotice>,
     /// mod+z undoes the notice even from a text field until another key is pressed.
     pub undo_claims_shortcut: bool,
+    /// The worktree (if any) and branch the next draft starts on, taken by the branch toolbar.
+    pub draft_seed: Option<(Option<String>, String)>,
     pub shell: ShellState,
     /// Bumped whenever `shell` changes, so views can skip unrelated notifications.
     pub shell_version: u64,
@@ -159,6 +161,7 @@ impl Session {
             snooze_presets: None,
             undo: None,
             undo_claims_shortcut: false,
+            draft_seed: None,
             shell: ShellState::default(),
             shell_version: 0,
             config_version: 0,
@@ -1094,6 +1097,49 @@ impl Session {
             None,
             cx,
         );
+    }
+
+    pub fn archive(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        self.leave_if_open(&thread_id, cx);
+        self.thread_action(
+            "thread.archive",
+            thread_id,
+            json!({}),
+            "Failed to archive thread",
+            None,
+            cx,
+        );
+    }
+
+    pub fn delete(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        self.leave_if_open(&thread_id, cx);
+        self.thread_action(
+            "thread.delete",
+            thread_id,
+            json!({}),
+            "Failed to delete thread",
+            None,
+            cx,
+        );
+    }
+
+    /// "New thread on {branch}": a draft in the thread's project on its branch, in its worktree
+    /// when it has one.
+    pub fn start_draft_on_branch(&mut self, thread_id: &ThreadId, cx: &mut Context<Self>) {
+        let Some(thread) = self.shell.threads.get(thread_id) else {
+            return;
+        };
+        let project = thread.project_id.clone();
+        self.draft_seed = thread.branch.clone().map(|branch| {
+            (
+                thread
+                    .worktree_path
+                    .clone()
+                    .filter(|path| !path.trim().is_empty()),
+                branch,
+            )
+        });
+        self.start_draft(project, cx);
     }
 
     pub fn set_pinned(&mut self, thread_id: ThreadId, pinned: bool, cx: &mut Context<Self>) {

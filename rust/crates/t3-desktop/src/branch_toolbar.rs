@@ -200,6 +200,7 @@ impl BranchToolbar {
             _ => None,
         };
         if cwd == self.cwd {
+            self.take_seed(cx);
             return;
         }
         self.cwd = cwd.clone();
@@ -214,6 +215,7 @@ impl BranchToolbar {
         self.refs_task = None;
         self.menu_open = false;
         self.picker_open = false;
+        self.take_seed(cx);
         if let (Some(cwd), Some(client)) = (cwd, self.session.read(cx).client().cloned())
             && let Ok(subscription) =
                 client.stream::<Value>("subscribeVcsBranch", json!({ "cwd": cwd }))
@@ -265,6 +267,21 @@ impl BranchToolbar {
             .find(|entry| entry.is_default)
             .or_else(|| refs.iter().find(|entry| entry.current))
             .map(|entry| entry.name.clone())
+    }
+
+    /// "New thread on {branch}": the draft starts in the thread's worktree on its branch.
+    fn take_seed(&mut self, cx: &mut Context<Self>) {
+        let Some((worktree_path, branch)) = self
+            .session
+            .update(cx, |session, _| session.draft_seed.take())
+        else {
+            return;
+        };
+        self.new_worktree = false;
+        self.chosen = Some(branch);
+        self.worktree_path = worktree_path;
+        self.publish(cx);
+        cx.notify();
     }
 
     /// `resolveBranchToolbarValue` with the optimistic switch.

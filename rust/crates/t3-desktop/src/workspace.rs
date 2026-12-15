@@ -157,6 +157,25 @@ impl Workspace {
                 PaletteEvent::Close { focus_composer } => {
                     this.close_palette(*focus_composer, window, cx);
                 }
+                PaletteEvent::ConfirmDelete { thread_id, title } => {
+                    this.close_palette(false, window, cx);
+                    let thread_id = thread_id.clone();
+                    this.confirm = Some(PendingConfirm {
+                        dialog: crate::dialog::Confirm {
+                            title: format!("Delete thread \"{title}\"?").into(),
+                            description: Some(
+                                "This permanently clears conversation history for this thread."
+                                    .into(),
+                            ),
+                        },
+                        on_confirm: Box::new(move |this, _, cx| {
+                            let thread_id = thread_id.clone();
+                            this.session
+                                .update(cx, |session, cx| session.delete(thread_id, cx));
+                        }),
+                    });
+                    cx.notify();
+                }
             },
         ));
         self.palette = Some(palette);
