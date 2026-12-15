@@ -890,6 +890,45 @@ pub fn runtime_notes(
     })
 }
 
+/// `readFxDefaultChoice`: the backend and model `fx status --json` names for `cwd`.
+async fn fx_default_choice(flavor: &Flavor, cwd: &str) -> Option<(String, String)> {
+    let output = tokio::process::Command::new(&flavor.command)
+        .args(["status", "--json"])
+        .current_dir(cwd)
+        .envs(flavor.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), output)
+        .await
+        .ok()?
+        .ok()
+        .filter(|output| output.status.success())?;
+    let status: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let model = status["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())?;
+    let backend = match status["model_source"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => "gateway".to_owned(),
+        Some(source) => [
+            ("gateway", "Vercel AI Gateway"),
+            ("google", "Google"),
+            ("codex", "Codex subscription"),
+            ("grok", "Grok subscription"),
+        ]
+        .iter()
+        .find(|(_, name)| *name == source)
+        .map_or(source, |(id, _)| id)
+        .to_owned(),
+    };
+    Some((backend, model.to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -954,43 +993,4 @@ mod tests {
             json!([])
         );
     }
-}
-
-/// `readFxDefaultChoice`: the backend and model `fx status --json` names for `cwd`.
-async fn fx_default_choice(flavor: &Flavor, cwd: &str) -> Option<(String, String)> {
-    let output = tokio::process::Command::new(&flavor.command)
-        .args(["status", "--json"])
-        .current_dir(cwd)
-        .envs(flavor.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    let output = tokio::time::timeout(std::time::Duration::from_secs(10), output)
-        .await
-        .ok()?
-        .ok()
-        .filter(|output| output.status.success())?;
-    let status: Value = serde_json::from_slice(&output.stdout).ok()?;
-    let model = status["model"]
-        .as_str()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())?;
-    let backend = match status["model_source"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        None => "gateway".to_owned(),
-        Some(source) => [
-            ("gateway", "Vercel AI Gateway"),
-            ("google", "Google"),
-            ("codex", "Codex subscription"),
-            ("grok", "Grok subscription"),
-        ]
-        .iter()
-        .find(|(_, name)| *name == source)
-        .map_or(source, |(id, _)| id)
-        .to_owned(),
-    };
-    Some((backend, model.to_owned()))
 }

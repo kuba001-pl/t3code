@@ -1424,7 +1424,7 @@ mod tests {
             model: "claude-haiku-5-5".into(),
             context_window: super::super::status::claude_context_window(
                 "claude-haiku-5-5",
-                &serde_json::Value::Null,
+                &Value::Null,
             ),
         }
     }
