@@ -430,6 +430,8 @@ pub struct SettingsView {
     pub data: HashMap<String, Load>,
     /// The scope sentence's environment pick (`?machine=`): "on <env>" instead of "across".
     pub scope_machine: bool,
+    /// The keybinding row recording a new shortcut: command, key, when.
+    pub recording: Option<(String, String, String)>,
     /// Blur/Enter subscriptions of the text fields in `inputs`.
     pub field_subscriptions: Vec<Subscription>,
     pub leaving: bool,
@@ -474,6 +476,7 @@ impl SettingsView {
             unfolded: HashSet::new(),
             data: HashMap::new(),
             scope_machine: false,
+            recording: None,
             field_subscriptions: Vec::new(),
             leaving: false,
             focus,
@@ -528,6 +531,7 @@ impl SettingsView {
         if self.page != page {
             self.page = page;
             self.open_menu = None;
+            self.recording = None;
             self.inputs.clear();
             self.field_subscriptions.clear();
             self.scroll.set_offset(point(px(0.), px(0.)));
@@ -743,7 +747,15 @@ impl SettingsView {
         cx.notify();
     }
 
+    pub fn focus_handle_of(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recording.is_some() && self.record_keybinding(event, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let keys = &event.keystroke;
         let searching = !self.query(cx).trim().is_empty();
         let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);

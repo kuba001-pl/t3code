@@ -3,6 +3,7 @@
 mod chat;
 mod desktop_only;
 mod devices;
+mod keybindings;
 mod maintenance;
 mod more;
 mod worktrees;
@@ -119,6 +120,7 @@ pub fn render(
         Page::Worktrees => worktrees::render(view, theme, window, cx),
         Page::Maintenance => maintenance::render(view, theme, window, cx),
         Page::Labs => more::labs(view, theme, window, cx),
+        Page::Keybindings => keybindings::render(view, theme, window, cx),
         Page::About => more::about(view, theme, window, cx),
         Page::Archived => more::archived(view, theme, window, cx),
         Page::Licenses => more::licenses(view, theme, window, cx),
@@ -294,6 +296,8 @@ impl SettingsView {
         let fresh = !self.inputs.contains_key(id);
         let input = self.input(id, placeholder, value, window, cx);
         if fresh {
+            // A search field re-renders the page as it is typed in.
+            let live = id.ends_with("-search");
             let commit = std::rc::Rc::new(commit);
             let last = std::rc::Rc::new(std::cell::RefCell::new(value.to_owned()));
             self.field_subscriptions.push(cx.subscribe_in(
@@ -301,6 +305,9 @@ impl SettingsView {
                 window,
                 move |this, input, event: &gpui_kit::component::input::InputEvent, _, cx| {
                     use gpui_kit::component::input::InputEvent;
+                    if live && matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
                     if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                         let text = input.read(cx).value().to_string();
                         if *last.borrow() != text {
