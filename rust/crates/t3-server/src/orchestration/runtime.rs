@@ -44,23 +44,14 @@ impl Orchestrator {
         self.engine
             .write_raw(|connection| Ok((worker::recover(connection)?, None)))
             .await?;
-        let orphaned = self.engine.read(worker::orphaned_run_events).await?;
-        let mut by_thread: Vec<(String, Vec<super::sink::Event>)> = Vec::new();
-        for event in orphaned {
-            match by_thread.iter_mut().find(|(id, _)| *id == event.thread_id) {
-                Some((_, events)) => events.push(event),
-                None => by_thread.push((event.thread_id.clone(), vec![event])),
-            }
-        }
-        for (thread_id, events) in by_thread {
-            if let Err(error) = self.engine.write(events, Vec::new()).await {
-                eprintln!("recovery of thread {thread_id} failed: {error}");
-            }
-        }
+        self.reconcile(worker::Trigger::Startup).await;
         tokio::spawn(worker::run(self.clone()));
         Ok(())
     }
 
+    /// `ProviderSessionManager`'s finalizer, then `ProviderRuntimeRecoveryService.reconcile`
+    /// with the `shutdown` trigger: processes end, their sessions and approvals are released,
+    /// and the runs they left are cancelled.
     pub async fn shutdown(&self) {
         self.providers.shutdown().await;
         match self.engine.read(worker::shutdown_session_events).await {
@@ -71,6 +62,44 @@ impl Orchestrator {
             }
             Ok(_) => {}
             Err(error) => eprintln!("shutdown: failed to read provider sessions: {error}"),
+        }
+        self.reconcile(worker::Trigger::Shutdown).await;
+    }
+
+    async fn reconcile(&self, trigger: worker::Trigger) {
+        let pending = match self
+            .engine
+            .read(move |connection| worker::reconcile(connection, trigger))
+            .await
+        {
+            Ok(pending) => pending,
+            Err(error) => {
+                eprintln!("runtime reconcile ({trigger:?}) failed to read: {error}");
+                return;
+            }
+        };
+        for thread in pending {
+            let command = OwnedCommand {
+                command_id: thread.command_id,
+                command_type: "provider-runtime.reconcile".into(),
+                thread_id: thread.thread_id.clone(),
+            };
+            let events = thread.events;
+            if let Err(error) = self
+                .engine
+                .command(command, move |_| {
+                    Ok(Plan {
+                        events,
+                        effects: Vec::new(),
+                    })
+                })
+                .await
+            {
+                eprintln!(
+                    "runtime reconcile ({trigger:?}) of thread {} failed: {error}",
+                    thread.thread_id
+                );
+            }
         }
     }
 

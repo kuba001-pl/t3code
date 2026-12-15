@@ -26,7 +26,7 @@ pub mod text_generation;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -152,6 +152,8 @@ pub struct Providers {
     pub status: Arc<status::Status>,
     /// Thread-bound credentials for T3's own MCP server.
     pub mcp: Arc<mcp::McpSessions>,
+    /// Set by [`Providers::shutdown`]: the server releases what the killed agents were doing.
+    closing: AtomicBool,
 }
 
 /// Everything a run start reads, in one snapshot.
@@ -479,6 +481,7 @@ impl Providers {
             claude: claude::Sessions::default(),
             status,
             mcp: Arc::default(),
+            closing: AtomicBool::new(false),
         }
     }
 
@@ -973,6 +976,7 @@ impl Providers {
 
     /// Stops every agent process (server shutdown).
     pub async fn shutdown(&self) {
+        self.closing.store(true, Ordering::SeqCst);
         for (_, session) in self.sessions.lock().await.drain() {
             session.client.kill().await;
         }
@@ -1308,6 +1312,12 @@ async fn run_turn(
         },
         Err(_) => "failed",
     };
+    // A turn the shutdown's kill ended reports nothing: the release and the shutdown reconcile
+    // settle it (`server_shutdown`).
+    if outcome.is_err() && providers.closing.load(Ordering::SeqCst) {
+        writer.finish(Vec::new(), Vec::new()).await;
+        return;
+    }
     let mut events = turn.close_all_text();
     if status == "interrupted" {
         events.extend(turn.interrupt_open_tools());

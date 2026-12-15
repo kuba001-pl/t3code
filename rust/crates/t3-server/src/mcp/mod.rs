@@ -709,6 +709,6 @@ mod tests {
         let waiting = thread_caller(&["orchestration", "background-wait"], true);
         let listed = names(&waiting);
         assert!(listed.contains(&"t3_background_wait"));
-        assert!(!listed.contains(&"write_pull_request_guides"));
+        assert!(!listed.contains(&"watch_pull_request"));
     }
 }
