@@ -13,10 +13,12 @@ pub mod capabilities;
 pub mod launch;
 pub mod modes;
 pub mod organize;
+pub mod project;
 pub mod read;
 pub mod search;
 pub mod send;
 pub mod threads;
+pub mod worktree;
 
 /// State the toolkits keep between calls.
 #[derive(Default)]
@@ -50,6 +52,10 @@ fn call<'a>(
             "t3_thread_list" => threads::list(state, caller, &args).await,
             "t3_thread_read" => read::read(state, caller, &args).await,
             "t3_thread_launch" => launch::launch(state, caller, &args).await,
+            "t3_project_list" => project::list(state, caller, &args).await,
+            "t3_project_read" => project::read(state, caller, &args).await,
+            "t3_worktree_list" => worktree::list(state, caller, &args).await,
+            "t3_worktree_status" => worktree::status(state, caller).await,
             "orchestrator_capabilities" => capabilities::capabilities(state, caller, &args).await,
             "t3_pending_request" => threads::pending_request(state, caller, &args).await,
             "t3_queue" => threads::queue(state, caller, &args).await,

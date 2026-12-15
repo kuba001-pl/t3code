@@ -683,6 +683,14 @@ async fn run_tool(
     {
         legacy_options_to_array(options);
     }
+    for (tool, key, maximum) in CLAMPED_ARGUMENTS {
+        if tool == name
+            && let Some(value) = fields.get_mut(key)
+            && value.as_f64().is_some_and(|n| n > maximum as f64)
+        {
+            *value = json!(maximum);
+        }
+    }
     if let Some(refusal) = linked_environment_refusal(state, caller, name, &mut fields) {
         return Ok(tool_result(Err(refusal)));
     }
@@ -697,6 +705,17 @@ async fn run_tool(
         &format!("{name} is not available on this server yet."),
     ))))
 }
+
+/// `clampedPositiveInt` arguments: a larger value decodes as the maximum.
+const CLAMPED_ARGUMENTS: [(&str, &str, u32); 7] = [
+    ("t3_preview_list", "limit", 50),
+    ("t3_project_list", "limit", 100),
+    ("t3_queue", "limit", 100),
+    ("t3_thread_list", "limit", 100),
+    ("t3_thread_read", "limit", 100),
+    ("t3_thread_read", "runLimit", 50),
+    ("t3_thread_read", "maxCharsPerItem", 20_000),
+];
 
 /// `coerceLegacyOptionsObjectToArray`: `{id: value}` options as selections, trimmed strings and
 /// booleans only.
