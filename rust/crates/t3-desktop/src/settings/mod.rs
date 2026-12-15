@@ -534,6 +534,14 @@ impl SettingsView {
     }
 
     pub fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
+        // `SecretsSettingsRoute`: without secret providers the page redirects to General.
+        let page = if page == Page::Secrets
+            && !secret_providers_enabled(&self.session.read(cx).server_settings)
+        {
+            Page::General
+        } else {
+            page
+        };
         if self.page != page {
             self.page = page;
             self.open_menu = None;

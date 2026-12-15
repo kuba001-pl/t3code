@@ -6,6 +6,7 @@ mod chat;
 mod connections;
 mod desktop_only;
 mod devices;
+mod diagnostics;
 mod keybindings;
 mod maintenance;
 mod more;
@@ -15,6 +16,7 @@ mod worktrees;
 mod diffs;
 mod general;
 mod threads;
+mod voice;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -67,6 +69,9 @@ pub fn opened(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
         ),
         Page::Licenses => load_licenses(view, cx),
         // `scheduledTasks.subscribe`'s first snapshot; a server without it answers with an error.
+        Page::Diagnostics => {
+            view.load_stream("telemetry", "subscribeResourceTelemetry", serde_json::json!({}), cx);
+        }
         Page::Access => {
             view.load_stream("auth-access", "subscribeAuthAccess", serde_json::json!({}), cx);
             load_auth_session(view, cx);
@@ -186,6 +191,8 @@ pub fn render(
         Page::Tools => agents::tools(view, theme, window, cx),
         Page::Connections => connections::environments(view, theme, window, cx),
         Page::Access => connections::access(view, theme, window, cx),
+        Page::Diagnostics => diagnostics::render(view, theme, window, cx),
+        Page::Voice => voice::render(view, theme, window, cx),
         Page::About => more::about(view, theme, window, cx),
         Page::Archived => more::archived(view, theme, window, cx),
         Page::Licenses => more::licenses(view, theme, window, cx),
