@@ -754,7 +754,7 @@ pub async fn probe_fx(instance: &Value, _cwd: &Path) -> Value {
 // ---------------------------------------------------------------- version advisories
 
 /// `quoteShellWord` for a POSIX shell.
-fn quote_shell_word(word: &str) -> String {
+pub(super) fn quote_shell_word(word: &str) -> String {
     if !word.is_empty()
         && word
             .chars()
@@ -767,7 +767,7 @@ fn quote_shell_word(word: &str) -> String {
 }
 
 /// `createProviderVersionAdvisory` (`deriveVersionAdvisory` with semver order).
-fn version_advisory(
+pub(super) fn version_advisory(
     current: Option<&str>,
     latest: Option<&str>,
     update_command: Option<&str>,
@@ -807,14 +807,26 @@ fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
         let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
         Some((parts.next()??, parts.next()??, parts.next()??))
     };
+    // Muse builds (`1.4.28-R10562.1`) order by their revision within one release.
+    let revision = |text: &str| -> Option<(u64, u64)> {
+        let (_, rest) = text.split_once("-R")?;
+        let mut parts = rest.split('.');
+        let major = parts.next()?.parse().ok()?;
+        Some((major, parts.next().map_or(Some(0), |p| p.parse().ok())?))
+    };
     match (parse(left), parse(right)) {
-        (Some(l), Some(r)) => l.cmp(&r),
+        (Some(l), Some(r)) => l
+            .cmp(&r)
+            .then_with(|| match (revision(left), revision(right)) {
+                (Some(l), Some(r)) => l.cmp(&r),
+                _ => std::cmp::Ordering::Equal,
+            }),
         _ => left.cmp(right),
     }
 }
 
 /// The executable a bare command name resolves to on `PATH`.
-fn resolve_command(binary: &str) -> Option<std::path::PathBuf> {
+pub(super) fn resolve_command(binary: &str) -> Option<std::path::PathBuf> {
     if binary.contains('/') {
         return Some(std::path::PathBuf::from(binary)).filter(|path| path.is_file());
     }

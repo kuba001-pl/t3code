@@ -86,6 +86,13 @@ pub fn launch_base(config: &Value) -> Launch {
             super::codex::expand_home(home),
         ));
     }
+    // Claude Code reads its entrypoint from the process env, not its settings `env`, so a
+    // settings override is applied here (`mergeClaudeProcessEnvironment`).
+    if config["enabled"] != false
+        && let Some(entrypoint) = settings_entrypoint(&env)
+    {
+        env.push(("CLAUDE_CODE_ENTRYPOINT".to_owned(), entrypoint));
+    }
     let launch_args = str_field(config, "launchArgs")
         .unwrap_or_default()
         .split_whitespace()
@@ -96,6 +103,42 @@ pub fn launch_base(config: &Value) -> Launch {
         env,
         launch_args,
     }
+}
+
+/// `readClaudeSettingsEnv(...).CLAUDE_CODE_ENTRYPOINT`: the user settings, then managed
+/// settings, the later file winning.
+fn settings_entrypoint(env: &[(String, String)]) -> Option<String> {
+    let config_dir = env
+        .iter()
+        .rev()
+        .find(|(name, _)| name == "CLAUDE_CONFIG_DIR")
+        .map(|(_, value)| PathBuf::from(value))
+        .or_else(|| {
+            std::env::var("CLAUDE_CONFIG_DIR")
+                .ok()
+                .map(|dir| dir.trim().to_owned())
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude")))?;
+    let managed = if cfg!(target_os = "macos") {
+        PathBuf::from("/Library/Application Support/ClaudeCode/managed-settings.json")
+    } else {
+        PathBuf::from("/etc/claude-code/managed-settings.json")
+    };
+    let mut entrypoint = None;
+    for path in [config_dir.join("settings.json"), managed] {
+        let Some(settings) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        else {
+            continue;
+        };
+        if let Some(value) = settings["env"]["CLAUDE_CODE_ENTRYPOINT"].as_str() {
+            entrypoint = Some(value.to_owned());
+        }
+    }
+    entrypoint.filter(|value| !value.is_empty())
 }
 
 /// The SDK's fixed transport flags.

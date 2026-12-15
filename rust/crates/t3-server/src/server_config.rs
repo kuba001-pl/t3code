@@ -184,6 +184,14 @@ pub fn read_providers(caches_dir: &Path, settings: &Map<String, Value>) -> Vec<V
                     }
                     provider
                 }
+                None if unavailable_reason(&driver).is_some() => unavailable(
+                    &instance_id,
+                    &driver,
+                    &name,
+                    instance,
+                    &unavailable_reason(&driver).unwrap_or_default(),
+                    &checked_at,
+                ),
                 None => {
                     let mut provider =
                         placeholder(&instance_id, &driver, &name, enabled, &checked_at);
@@ -219,6 +227,66 @@ pub fn read_providers(caches_dir: &Path, settings: &Map<String, Value>) -> Vec<V
         key(left).cmp(&key(right))
     });
     providers
+}
+
+/// Drivers this build does not run: Node builds no driver for them.
+fn unavailable_reason(driver: &str) -> Option<String> {
+    const REGISTERED: [&str; 10] = [
+        "codex",
+        "claudeAgent",
+        "cursor",
+        "opencode",
+        "antigravity",
+        "fx",
+        "kiro",
+        "muse",
+        "pi",
+        "acpRegistry",
+    ];
+    if driver == "grok" {
+        return Some(
+            "The legacy Grok Build ACP integration was retired. You can read existing threads and start new work with Grok Build."
+                .into(),
+        );
+    }
+    (!REGISTERED.contains(&driver))
+        .then(|| format!("Driver '{driver}' is not registered in this build."))
+}
+
+/// `buildUnavailableProviderSnapshot`: no driver ran, so setup and presentation stay unknown.
+fn unavailable(
+    instance_id: &str,
+    driver: &str,
+    name: &str,
+    instance: Option<&Value>,
+    reason: &str,
+    checked_at: &str,
+) -> Value {
+    let mut provider = json!({
+        "displayName": name,
+        "enabled": false,
+        "installed": false,
+        "version": null,
+        "status": "disabled",
+        "auth": {"status": "unknown"},
+        "checkedAt": checked_at,
+        "message": reason,
+        "models": [],
+        "slashCommands": [],
+        "skills": [],
+        "instanceId": instance_id,
+    });
+    if let Some(color) = instance
+        .and_then(|instance| instance.get("accentColor"))
+        .and_then(Value::as_str)
+        .filter(|color| !color.is_empty())
+    {
+        provider["accentColor"] = json!(color);
+    }
+    provider["driver"] = json!(driver);
+    provider["availability"] = json!("unavailable");
+    provider["unavailableReason"] = json!(reason);
+    provider
 }
 
 /// `buildServerProvider` before the first status check.
