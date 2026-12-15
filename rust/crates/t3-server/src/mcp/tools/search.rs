@@ -74,7 +74,7 @@ pub fn search(state: &SharedState, caller: &Caller, query: &str) -> ToolResult {
         .filter(|(_, score)| *score > 0)
         .collect();
     // A stable sort, like `Array.prototype.sort`.
-    found.sort_by(|a, b| b.1.cmp(&a.1));
+    found.sort_by_key(|entry| std::cmp::Reverse(entry.1));
     found.truncate(MAX_RESULTS);
     let description = |tool: &catalog::CatalogTool| {
         tool.tool["description"]
