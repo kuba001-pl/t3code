@@ -696,7 +696,7 @@ pub(crate) async fn start_turn(
         .await
         .map_err(|error| failed(error.to_string()))?;
     let mut events = Vec::new();
-    // Claude's first frame after the prompt clears the startup phase, after the turn opened.
+    // Claude's first frame after the prompt clears the startup phase.
     let clears_phase = lock(&session.phase).take().is_some();
     let ctx = ClaudeContext {
         thread_id: start.thread_id.clone(),
@@ -716,6 +716,11 @@ pub(crate) async fn start_turn(
         ),
     };
     let turn = ClaudeTurn::new(ctx);
+    // Claude answers the prompt at once (command lifecycle frames), so T3 records the cleared
+    // phase before the turn it opened.
+    if clears_phase {
+        events.push(phase_event(&start.thread_id, &session.payload, None));
+    }
     events.push(turn.started_event());
     // The prompt's encoded size counts against Claude's attachment budget.
     let budget = serde_json::to_string(&prompt).map_or(0, |text| text.len());
@@ -736,9 +741,6 @@ pub(crate) async fn start_turn(
             ))
             .driver(Some("claudeAgent")),
     );
-    if clears_phase {
-        events.push(phase_event(&start.thread_id, &session.payload, None));
-    }
     providers
         .engine()
         .write(events, Vec::new())
