@@ -11,6 +11,7 @@ use crate::SharedState;
 pub mod access;
 pub mod organize;
 pub mod search;
+pub mod send;
 pub mod threads;
 
 /// State the toolkits keep between calls.
@@ -49,6 +50,8 @@ fn call<'a>(
             "t3_thread_interrupt" => threads::interrupt(state, caller, &args).await,
             "t3_thread_organize" => organize::organize(state, caller, &args).await,
             "t3_thread_update" => organize::update(state, caller, &args).await,
+            "t3_thread_send" => send::send(state, caller, &args).await,
+            "t3_thread_wait" => send::wait(state, caller, &args).await,
             _ => return None,
         })
     }

@@ -855,8 +855,8 @@ pub async fn interrupt(state: &SharedState, caller: &Caller, args: &Value) -> To
     let explicit = run_id.and_then(|id| runs.iter().find(|r| r["id"] == id));
     if let (Some(id), None) = (run_id, explicit) {
         return Err(failure(
-            "invalid_request",
-            &format!("Run {id} was not found in thread {thread_id}."),
+            "run_not_found",
+            &format!("Run {id} does not belong to thread {thread_id}."),
         ));
     }
     if let Some(run) = explicit
@@ -899,18 +899,18 @@ pub async fn interrupt(state: &SharedState, caller: &Caller, args: &Value) -> To
             return ok(json!({"threadId": thread_id, "runId": null, "status": "no_active_run"}));
         }
         return Err(failure(
-            "invalid_request",
+            "thread_not_interruptible",
             &format!(
-                "Thread {thread_id} run {} is not interruptible.",
+                "Run {} is not currently interruptible.",
                 run_id.unwrap_or_default()
             ),
         ));
     };
     if explicit.is_some_and(|run| run["id"] != active["id"]) {
         return Err(failure(
-            "invalid_request",
+            "thread_not_interruptible",
             &format!(
-                "Thread {thread_id} run {} is not interruptible.",
+                "Run {} is not currently interruptible.",
                 run_id.unwrap_or_default()
             ),
         ));
