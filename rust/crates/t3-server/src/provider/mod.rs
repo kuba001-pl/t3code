@@ -21,6 +21,10 @@ mod handoffs;
 pub mod instructions;
 pub mod mcp;
 pub mod mcp_bridge;
+pub mod pi;
+pub mod pi_adapter;
+pub mod pi_launch;
+pub mod pi_rpc;
 pub mod status;
 mod status_flavors;
 mod status_merge;
@@ -186,6 +190,7 @@ pub struct Providers {
     sessions: tokio::sync::Mutex<HashMap<String, Arc<Session>>>,
     codex: codex::Sessions,
     claude: claude::Sessions,
+    pi: pi::Sessions,
     /// Provider status probes for the config's provider list.
     pub status: Arc<status::Status>,
     /// Thread-bound credentials for T3's own MCP server.
@@ -525,6 +530,7 @@ impl Providers {
             sessions: tokio::sync::Mutex::new(HashMap::new()),
             codex: codex::Sessions::default(),
             claude: claude::Sessions::default(),
+            pi: pi::Sessions::default(),
             status,
             mcp: Arc::default(),
             closing: AtomicBool::new(false),
@@ -569,6 +575,7 @@ impl Providers {
         match driver.as_str() {
             "codex" => codex::start_turn(self, start, run_id).await,
             "claudeAgent" => claude::start_turn(self, start, run_id).await,
+            "pi" => pi::start_turn(self, start, run_id).await,
             _ => self.start_acp_turn(start, run_id, &driver).await,
         }
     }
@@ -1067,6 +1074,10 @@ impl Providers {
                 .claude
                 .respond(provider_session_id, request_id, decision, answers)
                 .await?
+            || self
+                .pi
+                .respond(provider_session_id, request_id, decision, answers)
+                .await?
         {
             return Ok(());
         }
@@ -1107,6 +1118,10 @@ impl Providers {
             .await
             || self
                 .claude
+                .interrupt(provider_session_id, provider_turn_id)
+                .await
+            || self
+                .pi
                 .interrupt(provider_session_id, provider_turn_id)
                 .await
         {
@@ -1197,6 +1212,7 @@ impl Providers {
             .detach(provider_session_id, thread_id, revoke_mcp)
             .await
             && !self.claude.detach(provider_session_id).await
+            && !self.pi.detach(provider_session_id).await
         {
             let session = self.sessions.lock().await.remove(provider_session_id);
             if let Some(session) = session {
@@ -1230,6 +1246,7 @@ impl Providers {
         .await;
         self.codex.shutdown().await;
         self.claude.shutdown().await;
+        self.pi.shutdown().await;
     }
 }
 

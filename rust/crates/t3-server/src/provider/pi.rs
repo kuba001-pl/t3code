@@ -1,0 +1,1456 @@
+//! Pi sessions over `pi --mode rpc`, driven the way `packages/provider-pi`'s adapter drives them:
+//! one Pi process per thread holding one native session file, `get_state` / `get_entries` to bind
+//! the thread, `set_model` / `set_thinking_level` per turn, `prompt` with steer streaming, and a
+//! settle probe after `agent_settled`. T3's Pi extension carries the MCP server and the runtime
+//! policy's approval dialogs. The CLI is the user's own install and login.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+use tokio::sync::mpsc;
+
+use super::mcp::McpLease;
+use super::pi_adapter::{self, DRIVER, PendingPrompt, PiContext, PiTurn, TreeRefs, native_ref};
+use super::pi_launch::{self, RpcLaunch};
+use super::pi_rpc::PiClient;
+use super::{
+    ProviderError, Providers, RunStartContext, Started, Writer, begin_run, canonical_session,
+    checkpoint_effects, failed, finalize, lock, run_settled, session_events,
+};
+use crate::orchestration::sink::Event;
+use crate::orchestration::{ids, str_field};
+use crate::time::now_iso;
+
+/// `PI_REQUEST_TIMEOUT_MS`.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// `PI_SESSION_TIMEOUT_MS`: lifecycle requests wait on extension hooks.
+const SESSION_TIMEOUT: Duration = Duration::from_secs(60);
+/// Probes and bookkeeping that must not hold a turn's end.
+const SHORT_TIMEOUT: Duration = Duration::from_secs(2);
+/// `PI_IDLE_CACHE_WARMING_MS`: Pi stays up while its prompt cache is warm.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const SETTLE_PROBE_MAX_ATTEMPTS: u32 = 3;
+const SETTLE_PROBE_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// `PI_INHERIT_MODEL_SLUG`: the model Pi itself defaults to.
+const INHERIT_MODEL: &str = "default";
+const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+/// `PI_STANDARD_SERVICE_TIER`.
+const STANDARD_SERVICE_TIER: &str = "default";
+const SERVICE_TIER_COMMAND: &str = "t3-service-tier";
+const MAX_EXTENSION_STATUSES: usize = 32;
+const MAX_EXTENSION_STATUS_KEY_LENGTH: usize = 256;
+const MAX_EXTENSION_STATUS_TEXT_LENGTH: usize = 4096;
+
+/// `PiProviderCapabilitiesV2`.
+pub fn capabilities() -> Value {
+    json!({
+        "approvals": {"approvalCallbacksAreLiveOnly": true, "approvalsCanOriginateFromSubagents": false,
+            "approvalsHaveNativeRequestIds": true, "supportsApplyPatchApproval": false,
+            "supportsCommandApproval": true, "supportsFileChangeApproval": true,
+            "supportsFileReadApproval": false},
+        "checkpointing": {"appCanCheckpointFilesystem": true, "providerCanReadConversationSnapshot": true,
+            "providerCanRollbackConversation": true, "providerRollbackReturnsSnapshot": true,
+            "supportsNestedCheckpointScopes": false},
+        "context": {"acceptsDeveloperContext": false, "acceptsSyntheticUserContext": true,
+            "acceptsSystemContext": false, "canConsumeHandoffSummaries": true,
+            "canGenerateSummaries": false, "maxRecommendedHandoffChars": null,
+            "supportsDeltaHandoff": true, "supportsFullThreadHandoff": true},
+        "identity": {"nativeItemIds": "strong", "nativeRequestIds": "strong",
+            "nativeThreadIds": "strong", "nativeTurnIds": "weak"},
+        "planning": {"emitsPlanUpdated": false, "emitsProposedPlan": false, "emitsTodoList": false,
+            "planDeltasHaveItemIds": false, "supportsStructuredQuestions": true},
+        "runtimePolicy": {"enforcement": "client-boundary"},
+        "sessions": {"pendingRequestsSurviveRestart": false, "supportsModelSwitchInSession": true,
+            "supportsMultipleProviderThreadsPerSession": false,
+            "supportsProviderSwitchingViaHandoff": true, "supportsRuntimeModeSwitchInSession": false},
+        "streaming": {"emitsMessageCompleted": true, "streamsAssistantText": true,
+            "streamsPlanText": false, "streamsReasoning": true, "streamsToolOutput": true},
+        "subagents": {"canCloseSubagents": false, "canForkSubagentThread": false,
+            "canWaitForSubagents": false, "emitsSubagentLifecycle": true,
+            "exposesSubagentThreadIds": false, "supportsSubagents": true},
+        "threads": {"canCreateEmptyThread": true, "canForkFromSubagentThread": false,
+            "canForkFromTurn": true, "canForkThread": true, "canReadThreadSnapshot": true,
+            "canRollbackThread": true, "exposesNativeThreadId": true},
+        "tools": {"emitsToolCompleted": true, "emitsToolOutput": true, "emitsToolStarted": true,
+            "exposesToolItemIds": true, "supportsDynamicToolCallbacks": false,
+            "supportsMcpTools": true},
+        "turns": {"emitsTurnCompleted": true, "emitsTurnStarted": true, "exposesNativeTurnId": false,
+            "supportsActiveSteering": true, "supportsInterrupt": true, "supportsNativeResume": false,
+            "supportsQueuedMessages": true, "supportsSteeringByInterruptRestart": false,
+            "terminalStatusQuality": "strong"},
+    })
+}
+
+/// What the session last told Pi, and Pi's own defaults (`applySelection`'s state).
+#[derive(Default)]
+struct Selection {
+    applied_model: Option<String>,
+    applied_thinking: Option<String>,
+    applied_session_name: Option<String>,
+    baseline_model: Option<(String, String)>,
+    baseline_thinking: Option<String>,
+    discovered: Option<Vec<Value>>,
+    windows: HashMap<String, i64>,
+    context_window: Option<i64>,
+    service_tier_may_be_set: bool,
+}
+
+impl Selection {
+    /// `rememberModelContextWindow`.
+    fn remember(&mut self, model: &Value) -> Option<i64> {
+        let provider = str_field(model, "provider")?;
+        let id = str_field(model, "id")?;
+        let window = model["contextWindow"]
+            .as_f64()
+            .map(|n| n.trunc() as i64)
+            .filter(|n| *n > 0)?;
+        self.windows.insert(format!("{provider}/{id}"), window);
+        Some(window)
+    }
+
+    fn find_reported(&self, slug: &str) -> Option<(String, String)> {
+        self.discovered.iter().flatten().find_map(|model| {
+            let provider = str_field(model, "provider")?;
+            let id = str_field(model, "id")?;
+            (format!("{provider}/{id}") == slug).then(|| (provider.to_owned(), id.to_owned()))
+        })
+    }
+
+    /// `resolvePiModelSlug`.
+    fn resolve(&self, slug: &str) -> Option<(String, String)> {
+        self.find_reported(slug).or_else(|| {
+            let (provider, model) = slug.split_once('/')?;
+            (!provider.is_empty() && !model.is_empty())
+                .then(|| (provider.to_owned(), model.to_owned()))
+        })
+    }
+}
+
+pub struct PiSession {
+    client: Arc<PiClient>,
+    inbound: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
+    thread_id: String,
+    payload: Mutex<Value>,
+    selection: tokio::sync::Mutex<Selection>,
+    /// The session file Pi has open (`nativeThreadRef`).
+    native_thread_id: Mutex<String>,
+    /// `lastKnownLeaf` and `leafCursorStale`.
+    leaf: Mutex<(Option<String>, bool)>,
+    active: Mutex<Option<Arc<ActiveTurn>>>,
+    turns: AtomicU64,
+    next_prompt: AtomicU64,
+    /// Dialogs answered "for this session" (`sessionApprovals`).
+    approvals: Mutex<HashSet<String>>,
+    mcp: Mutex<Option<McpLease>>,
+    /// Stop asked Pi to exit (`stopRequested`).
+    stop_requested: AtomicBool,
+    gone: AtomicBool,
+}
+
+struct ActiveTurn {
+    provider_turn_id: String,
+    interrupt: mpsc::UnboundedSender<()>,
+    pending: Mutex<HashMap<String, PendingPrompt>>,
+}
+
+#[derive(Default)]
+pub struct Sessions {
+    by_session: tokio::sync::Mutex<HashMap<String, Arc<PiSession>>>,
+}
+
+impl Sessions {
+    pub async fn respond(
+        &self,
+        provider_session_id: &str,
+        request_id: &str,
+        decision: Option<&str>,
+        answers: Option<&Map<String, Value>>,
+    ) -> Result<bool, ProviderError> {
+        let Some(session) = self
+            .by_session
+            .lock()
+            .await
+            .get(provider_session_id)
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        let active = lock(&session.active)
+            .clone()
+            .ok_or_else(|| failed(format!("No pending Pi extension request {request_id}")))?;
+        let pending = lock(&active.pending)
+            .remove(request_id)
+            .ok_or_else(|| failed(format!("No pending Pi extension request {request_id}")))?;
+        if pending
+            .expires_at
+            .is_some_and(|at| at <= tokio::time::Instant::now())
+        {
+            return Err(failed(format!(
+                "Pi extension request {request_id} has expired"
+            )));
+        }
+        let mut response = pi_adapter::ui_response(&pending, decision, answers);
+        response["type"] = json!("extension_ui_response");
+        response["id"] = json!(pending.native_request_id);
+        session.client.send(&response).await.map_err(failed)?;
+        if pending.method == "confirm" && decision == Some("acceptForSession") {
+            lock(&session.approvals).insert(pending.approval_key);
+        }
+        Ok(true)
+    }
+
+    pub async fn interrupt(&self, provider_session_id: &str, provider_turn_id: &str) -> bool {
+        let Some(session) = self
+            .by_session
+            .lock()
+            .await
+            .get(provider_session_id)
+            .cloned()
+        else {
+            return false;
+        };
+        if let Some(active) = lock(&session.active).clone()
+            && active.provider_turn_id == provider_turn_id
+        {
+            let _ = active.interrupt.send(());
+        }
+        true
+    }
+
+    /// Server shutdown: every Pi exits; the stopped records come from `Orchestrator::shutdown`.
+    pub async fn shutdown(&self) {
+        let sessions: Vec<Arc<PiSession>> = self
+            .by_session
+            .lock()
+            .await
+            .drain()
+            .map(|(_, session)| session)
+            .collect();
+        futures_util::future::join_all(sessions.iter().map(|session| session.close())).await;
+    }
+
+    /// `provider-session.detach`: a Pi session serves one thread.
+    pub async fn detach(&self, provider_session_id: &str) -> bool {
+        let Some(session) = self.by_session.lock().await.remove(provider_session_id) else {
+            return false;
+        };
+        session.close().await;
+        true
+    }
+}
+
+impl PiSession {
+    async fn close(&self) {
+        self.stop_requested.store(true, Ordering::SeqCst);
+        self.gone.store(true, Ordering::SeqCst);
+        self.client.terminate().await;
+        lock(&self.mcp).take();
+    }
+
+    /// The session record with `patch` applied, as a `provider-session.updated`.
+    fn update(&self, patch: impl FnOnce(&mut Value)) -> Event {
+        let now = now_iso();
+        let payload = {
+            let mut payload = lock(&self.payload);
+            patch(&mut payload);
+            payload["updatedAt"] = json!(now);
+            payload.clone()
+        };
+        let instance = str_field(&payload, "providerInstanceId")
+            .unwrap_or_default()
+            .to_owned();
+        Event::new(
+            &self.thread_id,
+            "provider-session.updated",
+            &now,
+            canonical_session(payload),
+        )
+        .driver(Some(DRIVER))
+        .instance(Some(&instance))
+    }
+
+    fn status_event(&self, status: &str, last_error: Option<&str>) -> Event {
+        self.update(|payload| {
+            payload["status"] = json!(status);
+            payload["lastError"] = json!(last_error);
+            if status == "stopped" {
+                payload["extensionStatuses"] = json!([]);
+            }
+        })
+    }
+
+    async fn request(&self, record: Value, timeout: Duration) -> Result<Value, String> {
+        self.client.request(record, timeout).await
+    }
+
+    /// `discoverModels`.
+    async fn discover(&self, selection: &mut Selection) {
+        if let Ok(data) = self
+            .request(json!({"type": "get_available_models"}), REQUEST_TIMEOUT)
+            .await
+            && let Some(models) = data["models"].as_array()
+        {
+            for model in models {
+                selection.remember(model);
+            }
+            selection.discovered = Some(models.clone());
+        }
+    }
+
+    /// `applySelection`: Pi's model, thinking level and service tier for this turn. `true` when
+    /// the session's model changed.
+    async fn apply_selection(&self, start: &RunStartContext) -> Result<bool, String> {
+        let model = start.model();
+        let thinking = start.model_option("thinking").and_then(Value::as_str);
+        let mut selection = self.selection.lock().await;
+        let cached = model != INHERIT_MODEL && selection.applied_model.as_deref() == Some(model);
+        let mut drifted = false;
+        if cached || (thinking.is_some() && thinking == selection.applied_thinking.as_deref()) {
+            let state = self
+                .request(json!({"type": "get_state"}), REQUEST_TIMEOUT)
+                .await?;
+            let reported = |key: &str| {
+                str_field(&state["model"], key)
+                    .unwrap_or("undefined")
+                    .to_owned()
+            };
+            let pi_model = format!("{}/{}", reported("provider"), reported("id"));
+            drifted = cached && selection.applied_model.as_deref() != Some(pi_model.as_str());
+            selection.applied_thinking = str_field(&state, "thinkingLevel").map(str::to_owned);
+        }
+        let mut changed = false;
+        if model == INHERIT_MODEL {
+            if selection.applied_model.is_some()
+                && let Some((provider, model_id)) = selection.baseline_model.clone()
+            {
+                let restored = self
+                    .request(
+                        json!({"type": "set_model", "provider": provider, "modelId": model_id}),
+                        SESSION_TIMEOUT,
+                    )
+                    .await?;
+                selection.applied_thinking = None;
+                selection.context_window = selection.remember(&restored);
+                selection.applied_model = None;
+                changed = true;
+            }
+            if thinking.is_none()
+                && let Some(baseline) = selection.baseline_thinking.clone()
+                && selection.applied_thinking.as_deref() != Some(baseline.as_str())
+            {
+                self.request(
+                    json!({"type": "set_thinking_level", "level": baseline}),
+                    REQUEST_TIMEOUT,
+                )
+                .await?;
+                selection.applied_thinking = Some(baseline);
+            }
+        } else if drifted || selection.applied_model.as_deref() != Some(model) {
+            // Extensions and models.json edits can add providers after the first discovery.
+            if selection.find_reported(model).is_none() {
+                self.discover(&mut selection).await;
+            }
+            let (provider, model_id) = selection
+                .resolve(model)
+                .ok_or_else(|| format!("Pi model '{model}' must use provider/model format"))?;
+            let selected = self
+                .request(
+                    json!({"type": "set_model", "provider": provider, "modelId": model_id}),
+                    SESSION_TIMEOUT,
+                )
+                .await?;
+            // Pi resets thinking to the target model's default on set_model.
+            selection.applied_thinking = None;
+            selection.context_window = selection.remember(&selected);
+            selection.applied_model = Some(model.to_owned());
+            changed = true;
+        }
+        if let Some(thinking) = thinking
+            && selection.applied_thinking.as_deref() != Some(thinking)
+            && THINKING_LEVELS.contains(&thinking)
+        {
+            self.request(
+                json!({"type": "set_thinking_level", "level": thinking}),
+                REQUEST_TIMEOUT,
+            )
+            .await?;
+            selection.applied_thinking = Some(thinking.to_owned());
+        }
+        let tier = start
+            .model_option("serviceTier")
+            .and_then(Value::as_str)
+            .filter(|tier| *tier != STANDARD_SERVICE_TIER);
+        if tier.is_some() || selection.service_tier_may_be_set {
+            selection.service_tier_may_be_set = true;
+            let message = format!("/{SERVICE_TIER_COMMAND} {}", tier.unwrap_or_default());
+            let result = self
+                .request(
+                    json!({"type": "prompt", "message": message.trim_end()}),
+                    REQUEST_TIMEOUT,
+                )
+                .await?;
+            if let Some(disposition) = str_field(&result, "disposition")
+                && disposition != "handled"
+            {
+                return Err("T3 Code's Pi extension did not apply the service tier".into());
+            }
+            selection.service_tier_may_be_set = tier.is_some();
+        }
+        Ok(changed)
+    }
+
+    /// `captureTurnTreeRefs`.
+    async fn capture_tree_refs(&self, timeout: Duration) -> Option<TreeRefs> {
+        let (previous, stale) = lock(&self.leaf).clone();
+        let full = stale || previous.is_none();
+        let mut record = json!({"type": "get_entries"});
+        if !full && let Some(since) = &previous {
+            record["since"] = json!(since);
+        }
+        let listing = self.request(record, timeout).await.ok();
+        let refs = listing
+            .as_ref()
+            .and_then(|listing| pi_adapter::tree_refs(listing, previous.as_deref(), stale));
+        match &refs {
+            Some(refs) => *lock(&self.leaf) = (refs.leaf_id.clone(), false),
+            None => lock(&self.leaf).1 = true,
+        }
+        refs
+    }
+
+    /// `adoptLiveSessionFile`: extensions can move Pi to another session file.
+    fn adopt_session_file(&self, state: &Value, cwd: &str) {
+        if let Some(file) = str_field(state, "sessionFile") {
+            *lock(&self.native_thread_id) = resolve(cwd, file);
+        }
+    }
+
+    /// `updateExtensionStatus`: the extension's footer statuses on the session record.
+    fn extension_status(&self, event: &Value) -> Option<Event> {
+        let key = str_field(event, "statusKey")?;
+        if key.trim().is_empty() || key.encode_utf16().count() > MAX_EXTENSION_STATUS_KEY_LENGTH {
+            return None;
+        }
+        let raw = &event["statusText"];
+        if !raw.is_null() && !raw.is_string() {
+            return None;
+        }
+        let text: String = raw
+            .as_str()
+            .map(|text| {
+                let stripped = strip_ansi(
+                    &text
+                        .chars()
+                        .take(MAX_EXTENSION_STATUS_TEXT_LENGTH * 4)
+                        .collect::<String>(),
+                );
+                stripped
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect::<String>()
+                    .trim()
+                    .chars()
+                    .take(MAX_EXTENSION_STATUS_TEXT_LENGTH)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let statuses: Vec<Value> = lock(&self.payload)["extensionStatuses"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let index = statuses.iter().position(|status| status["key"] == key);
+        let unchanged = match index {
+            None => text.is_empty() || statuses.len() >= MAX_EXTENSION_STATUSES,
+            Some(at) => statuses[at]["text"] == text.as_str(),
+        };
+        if unchanged {
+            return None;
+        }
+        let next: Vec<Value> = if text.is_empty() {
+            statuses.into_iter().filter(|s| s["key"] != key).collect()
+        } else if index.is_none() {
+            let mut next = statuses;
+            next.push(json!({"key": key, "text": text}));
+            next
+        } else {
+            statuses
+                .into_iter()
+                .map(|s| {
+                    if s["key"] == key {
+                        json!({"key": key, "text": text})
+                    } else {
+                        s
+                    }
+                })
+                .collect()
+        };
+        Some(self.update(|payload| payload["extensionStatuses"] = Value::Array(next)))
+    }
+}
+
+/// `NodeUtil.stripVTControlCharacters` for the escapes terminals use.
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' || c == '\u{9b}' {
+            if c == '\u{1b}' && chars.peek() == Some(&']') {
+                // OSC: until BEL or ST.
+                for next in chars.by_ref() {
+                    if next == '\u{7}' || next == '\u{9c}' {
+                        break;
+                    }
+                    if next == '\u{1b}' {
+                        chars.next();
+                        break;
+                    }
+                }
+                continue;
+            }
+            if c == '\u{1b}' && chars.peek() == Some(&'[') {
+                chars.next();
+            }
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A relative `sessionFile` (a relative `--session-dir`) is relative to Pi's cwd.
+fn resolve(cwd: &str, file: &str) -> String {
+    let path = Path::new(file);
+    if path.is_absolute() {
+        file.to_owned()
+    } else {
+        Path::new(cwd).join(path).display().to_string()
+    }
+}
+
+/// `sessionHeaderNamesCwd`: a session file from another cwd must not be spawned on directly.
+fn session_header_names_cwd(file: &str, cwd: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return true;
+    };
+    let Some(header) = text.lines().next() else {
+        return true;
+    };
+    let Some(session_cwd) = serde_json::from_str::<Value>(header)
+        .ok()
+        .and_then(|header| str_field(&header, "cwd").map(str::to_owned))
+    else {
+        return true;
+    };
+    session_cwd == cwd
+        || std::fs::canonicalize(cwd).is_ok_and(|real| Path::new(&session_cwd) == real)
+}
+
+/// `parsePiCompactCommand`.
+fn compact_command(text: &str) -> Option<Value> {
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix("/compact")?;
+    if rest.is_empty() {
+        return Some(json!({"type": "compact"}));
+    }
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let instructions = rest.trim();
+    Some(if instructions.is_empty() {
+        json!({"type": "compact"})
+    } else {
+        json!({"type": "compact", "customInstructions": instructions})
+    })
+}
+
+/// Opens Pi for this thread and binds its session file (`openSession` + `registerThread`).
+async fn open_session(
+    providers: &Arc<Providers>,
+    start: &RunStartContext,
+    provider_session_id: &str,
+) -> Result<Arc<PiSession>, ProviderError> {
+    let settings = crate::server_config::read_settings(&providers.engine().config.settings_path());
+    let instance = settings
+        .get("providerInstances")
+        .and_then(|instances| instances.get(start.instance_id()))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let config = &instance["config"];
+    if start.interaction_mode == "plan" {
+        return Err(failed("Pi does not support dedicated Plan mode"));
+    }
+    let binary = str_field(config, "binaryPath")
+        .filter(|path| !path.trim().is_empty())
+        .unwrap_or("pi")
+        .to_owned();
+    let launch_args =
+        pi_launch::resolve_launch_args(str_field(config, "launchArgs").unwrap_or_default())
+            .map_err(failed)?;
+    // The permission hook rides in the extension even without MCP, or Supervised is unrestricted.
+    let extension = pi_launch::materialize_extension(&providers.engine().config.caches_dir())
+        .map_err(|error| failed(format!("Failed to write T3 Code's Pi extension: {error}")))?;
+    let extension = extension.display().to_string();
+    let resume_id = start.provider_thread["nativeThreadRef"]["nativeId"]
+        .as_str()
+        .map(str::to_owned);
+    let initial_session = resume_id
+        .clone()
+        .filter(|file| session_header_names_cwd(file, &start.cwd));
+    let prepared = start.prepare_mcp(providers, false);
+    let lease = prepared
+        .as_ref()
+        .map(|(credential, _)| providers.mcp.hold(credential));
+    let built = RpcLaunch {
+        launch_args: &launch_args,
+        mcp: prepared.as_ref().map(|(credential, _)| credential),
+        extension_path: Some(&extension),
+        session_path: initial_session.as_deref(),
+        runtime_mode: Some(&start.runtime_mode),
+        ..Default::default()
+    }
+    .build();
+    let mut env = super::acp_flavor::instance_env(&instance);
+    env.push(("T3CODE_THREAD_ID".into(), start.thread_id.clone()));
+    env.extend(built.env);
+    let (client, inbound) = PiClient::spawn(
+        &binary,
+        &built.args,
+        &PathBuf::from(&start.cwd),
+        &env,
+        &built.env_remove,
+    )
+    .map_err(|error| failed(format!("Failed to start Pi: {error}")))?;
+    let now = now_iso();
+    let session = Arc::new(PiSession {
+        client,
+        inbound: tokio::sync::Mutex::new(inbound),
+        thread_id: start.thread_id.clone(),
+        payload: Mutex::new(json!({
+            "id": provider_session_id,
+            "driver": DRIVER,
+            "providerInstanceId": start.instance_id(),
+            "status": "ready",
+            "cwd": start.cwd,
+            "model": start.model(),
+            "capabilities": capabilities(),
+            "extensionStatuses": [],
+            "createdAt": now,
+            "updatedAt": now,
+            "lastError": null,
+        })),
+        selection: tokio::sync::Mutex::new(Selection::default()),
+        native_thread_id: Mutex::new(String::new()),
+        leaf: Mutex::new((None, false)),
+        active: Mutex::new(None),
+        turns: AtomicU64::new(0),
+        next_prompt: AtomicU64::new(0),
+        approvals: Mutex::new(HashSet::new()),
+        mcp: Mutex::new(lease),
+        stop_requested: AtomicBool::new(false),
+        gone: AtomicBool::new(false),
+    });
+    match register_thread(
+        providers,
+        &session,
+        start,
+        resume_id,
+        initial_session.is_some(),
+    )
+    .await
+    {
+        Ok(()) => Ok(session),
+        Err(error) => {
+            session.close().await;
+            Err(failed(error))
+        }
+    }
+}
+
+/// `registerThread` for a fresh process: bind (or switch to) the thread's session file, read
+/// Pi's defaults and models, and take the branch's leaf as the first turn boundary.
+async fn register_thread(
+    providers: &Providers,
+    session: &PiSession,
+    start: &RunStartContext,
+    resume_id: Option<String>,
+    spawned_on_resume: bool,
+) -> Result<(), String> {
+    let mut state = if resume_id.is_some() {
+        Some(
+            session
+                .request(json!({"type": "get_state"}), SESSION_TIMEOUT)
+                .await?,
+        )
+    } else {
+        None
+    };
+    if let Some(resume) = &resume_id {
+        let live = state
+            .as_ref()
+            .and_then(|state| str_field(state, "sessionFile"))
+            .map(|file| resolve(&start.cwd, file));
+        if !(spawned_on_resume && live.as_deref() == Some(resolve(&start.cwd, resume).as_str())) {
+            let engine = providers.engine();
+            let phase = |phase: Option<&str>| {
+                session.update(|payload| match phase {
+                    Some(phase) => payload["startupPhase"] = json!(phase),
+                    None => {
+                        if let Some(fields) = payload.as_object_mut() {
+                            fields.remove("startupPhase");
+                        }
+                    }
+                })
+            };
+            let _ = engine.write(vec![phase(Some("resume"))], Vec::new()).await;
+            let switched = session
+                .request(
+                    json!({"type": "switch_session", "sessionPath": resume}),
+                    SESSION_TIMEOUT,
+                )
+                .await;
+            let _ = engine.write(vec![phase(None)], Vec::new()).await;
+            if switched?["cancelled"] == true {
+                return Err("A Pi extension cancelled the session switch".into());
+            }
+            state = None;
+        }
+    }
+    let state = match state {
+        Some(state) => state,
+        None => {
+            session
+                .request(json!({"type": "get_state"}), REQUEST_TIMEOUT)
+                .await?
+        }
+    };
+    {
+        let mut selection = session.selection.lock().await;
+        session.discover(&mut selection).await;
+        selection.context_window = selection.remember(&state["model"]);
+        if let (Some(provider), Some(model)) = (
+            str_field(&state["model"], "provider"),
+            str_field(&state["model"], "id"),
+        ) {
+            selection.baseline_model = Some((provider.to_owned(), model.to_owned()));
+        }
+        selection.baseline_thinking = str_field(&state, "thinkingLevel").map(str::to_owned);
+        selection.applied_thinking = selection.baseline_thinking.clone();
+    }
+    let file = str_field(&state, "sessionFile")
+        .ok_or_else(|| "get_state returned no persisted sessionFile".to_owned())?;
+    *lock(&session.native_thread_id) = resolve(&start.cwd, file);
+    let baseline = session
+        .request(json!({"type": "get_entries"}), REQUEST_TIMEOUT)
+        .await
+        .ok();
+    *lock(&session.leaf) = (
+        baseline
+            .as_ref()
+            .and_then(|entries| str_field(entries, "leafId").map(str::to_owned)),
+        baseline.is_none(),
+    );
+    Ok(())
+}
+
+/// The `provider-turn.start` effect for a Pi run.
+pub(crate) async fn start_turn(
+    providers: &Arc<Providers>,
+    start: RunStartContext,
+    run_id: &str,
+) -> Result<(), ProviderError> {
+    if start.interaction_mode == "plan" {
+        return Err(failed("Pi does not support dedicated Plan mode"));
+    }
+    let instance_id = start.instance_id().to_owned();
+    let provider_session_id = str_field(&start.provider_thread, "providerSessionId")
+        .map(str::to_owned)
+        .unwrap_or_else(|| ids::provider_session(&instance_id, &start.thread_id));
+    let live = providers
+        .pi
+        .by_session
+        .lock()
+        .await
+        .get(&provider_session_id)
+        .cloned()
+        .filter(|session| !session.gone.load(Ordering::SeqCst));
+    let attached = live.is_none();
+    let session = match live {
+        Some(session) => session,
+        None => {
+            let session = open_session(providers, &start, &provider_session_id).await?;
+            providers
+                .pi
+                .by_session
+                .lock()
+                .await
+                .insert(provider_session_id.clone(), session.clone());
+            session
+        }
+    };
+    let generation = session.turns.fetch_add(1, Ordering::SeqCst) + 1;
+    let native_id = lock(&session.native_thread_id).clone();
+    let handoffs = providers
+        .prepare_handoffs(&start, &native_id, true, false)
+        .await?;
+    let mut events = if attached {
+        let payload = canonical_session(lock(&session.payload).clone());
+        session_events(&start.thread_id, DRIVER, &instance_id, &payload, true)
+    } else {
+        Vec::new()
+    };
+    let (started, begun) = begin_run(
+        &start,
+        run_id,
+        DRIVER,
+        &provider_session_id,
+        &native_id,
+        |thread| {
+            for (key, empty) in [
+                ("goal", Value::Null),
+                ("nativeMetadata", Value::Null),
+                ("pendingBackgroundTasks", json!([])),
+            ] {
+                if thread.get(key).is_none() {
+                    thread[key] = empty;
+                }
+            }
+            handoffs.shape_running_thread(&start, thread, false);
+        },
+    );
+    events.extend(begun);
+    providers
+        .engine()
+        .write(events, Vec::new())
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+    providers
+        .engine()
+        .write(handoffs.marked(&start, run_id, "pending"), Vec::new())
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+    let model_changed = session.apply_selection(&start).await.map_err(failed)?;
+    let mut opening = Vec::new();
+    if model_changed {
+        let model = {
+            let selection = session.selection.lock().await;
+            selection
+                .applied_model
+                .clone()
+                .unwrap_or_else(|| INHERIT_MODEL.to_owned())
+        };
+        opening.push(session.update(|payload| payload["model"] = json!(model)));
+    }
+    {
+        let mut selection = session.selection.lock().await;
+        if selection.applied_session_name.as_deref() != Some(start.thread_title.as_str())
+            && session
+                .request(
+                    json!({"type": "set_session_name", "name": start.thread_title}),
+                    REQUEST_TIMEOUT,
+                )
+                .await
+                .is_ok()
+        {
+            selection.applied_session_name = Some(start.thread_title.clone());
+        }
+    }
+    // Stop arrived while Pi opened and already settled the run: the prompt is dropped.
+    if run_settled(providers.engine(), run_id).await {
+        if !opening.is_empty() {
+            let _ = providers.engine().write(opening, Vec::new()).await;
+        }
+        schedule_idle_stop(providers.clone(), session, provider_session_id, generation);
+        return Ok(());
+    }
+    providers
+        .engine()
+        .write(handoffs.marked(&start, run_id, "inline"), Vec::new())
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+    let prompt = handoffs.prompt(&start.text);
+    let compact = compact_command(&start.text);
+    let attempt_id = str_field(&started.attempt, "id")
+        .unwrap_or_default()
+        .to_owned();
+    let synthetic = format!("{}:attempt:{attempt_id}", started.provider_thread_id);
+    let provider_turn = json!({
+        "id": ids::provider_turn(DRIVER, &synthetic),
+        "providerThreadId": started.provider_thread_id,
+        "nodeId": started.root_node_id,
+        "runAttemptId": attempt_id,
+        "nativeTurnRef": native_ref(&synthetic, "weak"),
+        "nativeThreadRef": native_ref(&native_id, "strong"),
+        "ordinal": start.provider_turn_ordinal,
+        "status": "running",
+        "startedAt": now_iso(),
+        "completedAt": null,
+    });
+    let ctx = PiContext {
+        thread_id: start.thread_id.clone(),
+        run_id: run_id.to_owned(),
+        root_node_id: started.root_node_id.clone(),
+        provider_thread_id: started.provider_thread_id.clone(),
+        provider_session_id: provider_session_id.clone(),
+        instance_id: instance_id.clone(),
+        provider_turn_ordinal: start.provider_turn_ordinal,
+    };
+    let context_window = session.selection.lock().await.context_window;
+    let mut turn = PiTurn::new(ctx, provider_turn.clone(), context_window);
+    turn.command_only = compact.is_some() || prompt.trim_start().starts_with('/');
+    let (interrupt_tx, interrupt_rx) = mpsc::unbounded_channel();
+    let active = Arc::new(ActiveTurn {
+        provider_turn_id: turn.provider_turn_id().to_owned(),
+        interrupt: interrupt_tx,
+        pending: Mutex::new(HashMap::new()),
+    });
+    *lock(&session.active) = Some(active.clone());
+    // Records Pi sent while no turn ran belong to no run.
+    {
+        let mut inbound = session.inbound.lock().await;
+        while inbound.try_recv().is_ok() {}
+    }
+    let sent = match &compact {
+        Some(record) => session.client.send(record).await,
+        None => {
+            let id = format!(
+                "t3-prompt-{}",
+                session.next_prompt.fetch_add(1, Ordering::SeqCst)
+            );
+            session
+                .client
+                .send(&json!({"type": "prompt", "message": prompt,
+                    "streamingBehavior": "steer", "id": id}))
+                .await
+        }
+    };
+    if let Err(error) = sent {
+        *lock(&session.active) = None;
+        return Err(failed(error));
+    }
+    let mut thread = started.provider_thread.clone();
+    thread["status"] = json!("active");
+    thread["updatedAt"] = json!(now_iso());
+    opening.push(session.status_event("running", None));
+    opening.push(
+        started
+            .tag(Event::new(
+                &start.thread_id,
+                "provider-turn.updated",
+                &now_iso(),
+                provider_turn,
+            ))
+            .driver(Some(DRIVER)),
+    );
+    opening.push(
+        started
+            .tag(Event::new(
+                &start.thread_id,
+                "provider-thread.updated",
+                &now_iso(),
+                thread,
+            ))
+            .driver(Some(DRIVER)),
+    );
+    providers
+        .engine()
+        .write(opening, Vec::new())
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+    tokio::spawn(run_turn(
+        providers.clone(),
+        session,
+        active,
+        interrupt_rx,
+        turn,
+        started,
+        start.cwd.clone(),
+        provider_session_id,
+        generation,
+    ));
+    Ok(())
+}
+
+fn schedule_idle_stop(
+    providers: Arc<Providers>,
+    session: Arc<PiSession>,
+    provider_session_id: String,
+    generation: u64,
+) {
+    tokio::spawn(async move {
+        tokio::time::sleep(IDLE_TIMEOUT).await;
+        if session.turns.load(Ordering::SeqCst) != generation || lock(&session.active).is_some() {
+            return;
+        }
+        {
+            let mut sessions = providers.pi.by_session.lock().await;
+            if !sessions
+                .get(&provider_session_id)
+                .is_some_and(|live| Arc::ptr_eq(live, &session))
+            {
+                return;
+            }
+            sessions.remove(&provider_session_id);
+        }
+        session.close().await;
+        let event = session.status_event("stopped", None);
+        if let Err(error) = providers.engine().write(vec![event], Vec::new()).await {
+            eprintln!("pi: failed to record the idle stop: {error}");
+        }
+    });
+}
+
+/// What one Pi record means for the turn loop.
+enum Flow {
+    Continue,
+    /// Pi is idle: the turn ends.
+    Settle,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_turn(
+    providers: Arc<Providers>,
+    session: Arc<PiSession>,
+    active: Arc<ActiveTurn>,
+    mut interrupts: mpsc::UnboundedReceiver<()>,
+    mut turn: PiTurn,
+    mut started: Started,
+    cwd: String,
+    provider_session_id: String,
+    generation: u64,
+) {
+    let engine = providers.engine().clone();
+    let writer = Writer::new(engine.clone(), started.streaming);
+    let mut inbound = session.inbound.lock().await;
+    let stopped = super::settled_by_command(&engine, &started.run_id);
+    tokio::pin!(stopped);
+    let mut stop_seen = false;
+    // Refs captured before Stop terminated Pi (`stopTreeRefs`).
+    let mut stop_refs: Option<Option<TreeRefs>> = None;
+    let exited = loop {
+        let flush_at = turn.next_flush();
+        let expire_at = lock(&active.pending)
+            .values()
+            .filter_map(|pending| pending.expires_at)
+            .min();
+        let wait = |at: Option<tokio::time::Instant>| async move {
+            match at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            record = inbound.recv() => {
+                let Some(record) = record else { break true };
+                let flow = handle(&session, &active, &mut turn, &writer, &record, &cwd).await;
+                if matches!(flow, Flow::Settle) {
+                    break false;
+                }
+            }
+            Some(()) = interrupts.recv() => {
+                if let Some(refs) = interrupt(&session, &mut turn, &writer, &cwd).await {
+                    stop_refs = Some(refs);
+                }
+            }
+            () = &mut stopped, if !stop_seen => {
+                stop_seen = true;
+                let _ = active.interrupt.send(());
+            }
+            () = wait(flush_at) => writer.emit(turn.flush_due()),
+            () = wait(expire_at) => {
+                let now = tokio::time::Instant::now();
+                let expired: Vec<PendingPrompt> = {
+                    let mut pending = lock(&active.pending);
+                    let ids: Vec<String> = pending
+                        .iter()
+                        .filter(|(_, p)| p.expires_at.is_some_and(|at| at <= now))
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    ids.iter().filter_map(|id| pending.remove(id)).collect()
+                };
+                for prompt in expired {
+                    let _ = session.client.send(&json!({"type": "extension_ui_response",
+                        "id": prompt.native_request_id, "cancelled": true})).await;
+                    writer.emit(turn.cancel_prompt(&prompt));
+                }
+            }
+        }
+    };
+    drop(inbound);
+    *lock(&session.active) = None;
+    let mut terminal = Vec::new();
+    let open: Vec<PendingPrompt> = lock(&active.pending).drain().map(|(_, p)| p).collect();
+    for pending in open {
+        let _ = session
+            .client
+            .send(&json!({"type": "extension_ui_response",
+                "id": pending.native_request_id, "cancelled": true}))
+            .await;
+        terminal.extend(turn.cancel_prompt(&pending));
+    }
+    let stop_requested = session.stop_requested.load(Ordering::SeqCst);
+    let (tree, usage) = if exited {
+        if !turn.interrupted {
+            turn.failure = Some(pi_adapter::failure(
+                "Pi process exited unexpectedly.",
+                "transport_error",
+                None,
+            ));
+        }
+        (stop_refs.flatten(), None)
+    } else {
+        let tree = match stop_refs {
+            Some(refs) => refs,
+            None => session.capture_tree_refs(REQUEST_TIMEOUT).await,
+        };
+        let usage = session
+            .request(json!({"type": "get_session_stats"}), SHORT_TIMEOUT)
+            .await
+            .ok()
+            .and_then(|stats| turn.usage_from_stats(&stats));
+        (tree, usage)
+    };
+    let native_id = lock(&session.native_thread_id).clone();
+    let (status, finished) = turn.finish(tree.as_ref(), usage, &native_ref(&native_id, "strong"));
+    let at = finished
+        .iter()
+        .position(|event| event.kind == "provider-turn.updated")
+        .unwrap_or(finished.len());
+    let mut finished = finished;
+    let session_event = if exited {
+        session.gone.store(true, Ordering::SeqCst);
+        if stop_requested {
+            session.status_event("stopped", None)
+        } else {
+            let message = if turn.interrupted {
+                "Pi process was stopped."
+            } else {
+                "Pi process exited unexpectedly."
+            };
+            session.update(|payload| {
+                payload["status"] = json!("error");
+                payload["lastError"] = json!(message);
+                payload["extensionStatuses"] = json!([]);
+            })
+        }
+    } else {
+        let failure = (status == "failed").then(|| turn.failure.clone()).flatten();
+        match failure {
+            Some(failure) => session.status_event("error", failure["message"].as_str()),
+            None => session.status_event("ready", None),
+        }
+    };
+    finished.insert(at, session_event);
+    terminal.extend(finished);
+    started.provider_thread["providerSessionId"] = json!(provider_session_id);
+    started.provider_thread["nativeThreadRef"] = native_ref(&native_id, "strong");
+    if let Some(tree) = &tree {
+        started.provider_thread["nativeConversationHeadRef"] = tree
+            .leaf_id
+            .as_ref()
+            .map_or(Value::Null, |leaf| native_ref(leaf, "strong"));
+    }
+    let mut idle = started.provider_thread.clone();
+    idle["status"] = json!("idle");
+    idle["updatedAt"] = json!(now_iso());
+    terminal.push(
+        started
+            .tag(Event::new(
+                &started.thread_id,
+                "provider-thread.updated",
+                &now_iso(),
+                idle,
+            ))
+            .driver(Some(DRIVER)),
+    );
+    if stop_seen || run_settled(&engine, &started.run_id).await {
+        writer.finish(terminal, Vec::new()).await;
+    } else {
+        let settled = finalize(&engine, &started, status, terminal).await;
+        writer.finish(settled, checkpoint_effects(&started)).await;
+    }
+    if exited {
+        lock(&session.mcp).take();
+        let mut sessions = providers.pi.by_session.lock().await;
+        if sessions
+            .get(&provider_session_id)
+            .is_some_and(|live| Arc::ptr_eq(live, &session))
+        {
+            sessions.remove(&provider_session_id);
+        }
+    } else {
+        schedule_idle_stop(providers.clone(), session, provider_session_id, generation);
+    }
+}
+
+/// Stop (`interruptTurn`): Pi aborts the run, or exits when it is compacting or settling.
+/// Returns the refs captured before Pi was terminated.
+async fn interrupt(
+    session: &PiSession,
+    turn: &mut PiTurn,
+    writer: &Writer,
+    cwd: &str,
+) -> Option<Option<TreeRefs>> {
+    if turn.interrupted {
+        return None;
+    }
+    turn.interrupted = true;
+    if turn.settle_when_idle || turn.compacting() {
+        session.stop_requested.store(true, Ordering::SeqCst);
+        if let Ok(state) = session
+            .request(json!({"type": "get_state"}), SHORT_TIMEOUT)
+            .await
+        {
+            session.adopt_session_file(&state, cwd);
+        }
+        let refs = session.capture_tree_refs(SHORT_TIMEOUT).await;
+        session.client.terminate().await;
+        return Some(refs);
+    }
+    // Abort leaves queued steers for the next prompt, so Stop clears them first.
+    if let Ok(data) = session
+        .request(json!({"type": "clear_queue"}), SHORT_TIMEOUT)
+        .await
+    {
+        let cleared: Vec<String> = ["steering", "followUp"]
+            .iter()
+            .flat_map(|key| {
+                data[*key]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        if !cleared.is_empty() {
+            let count = cleared.len();
+            let mut parts = vec![format!(
+                "Stop cleared {count} queued {} Pi had not read:",
+                if count == 1 { "message" } else { "messages" }
+            )];
+            parts.extend(cleared.into_iter().filter(|text| !text.is_empty()));
+            let message: String = parts.join("\n\n").chars().take(2000).collect();
+            writer.emit(turn.notice("queue-cleared", &message, None));
+        }
+    }
+    if session
+        .request(json!({"type": "abort"}), REQUEST_TIMEOUT)
+        .await
+        .is_err()
+    {
+        turn.interrupted = false;
+    }
+    None
+}
+
+/// `scheduleSettleProbe` answered inline: Pi is idle when it is neither streaming, compacting
+/// nor holding queued messages. A failed probe after activity is retried, then Pi is stopped.
+async fn settled(session: &PiSession, after_activity: bool, cwd: &str) -> bool {
+    for attempt in 1..=SETTLE_PROBE_MAX_ATTEMPTS {
+        match session
+            .request(json!({"type": "get_state"}), SHORT_TIMEOUT)
+            .await
+        {
+            Ok(state) => {
+                let idle = state["isStreaming"] != true
+                    && state["isCompacting"] != true
+                    && state["pendingMessageCount"].as_f64().unwrap_or(0.0) == 0.0;
+                if idle {
+                    session.adopt_session_file(&state, cwd);
+                }
+                return idle;
+            }
+            Err(_) if !after_activity => return true,
+            Err(_) if attempt < SETTLE_PROBE_MAX_ATTEMPTS => {
+                tokio::time::sleep(SETTLE_PROBE_RETRY_DELAY).await;
+            }
+            Err(_) => {}
+        }
+    }
+    session.stop_requested.store(true, Ordering::SeqCst);
+    session.client.terminate().await;
+    false
+}
+
+/// `handleSessionEvent` for a record that arrived during the turn.
+async fn handle(
+    session: &PiSession,
+    active: &ActiveTurn,
+    turn: &mut PiTurn,
+    writer: &Writer,
+    record: &Value,
+    cwd: &str,
+) -> Flow {
+    match record["type"].as_str().unwrap_or_default() {
+        "agent_start" => {
+            turn.saw_activity = true;
+            turn.native_aborted = false;
+        }
+        "message_start" => turn.message_started(str_field(&record["message"], "role")),
+        "message_update" => {
+            turn.saw_activity = true;
+            // Pi sends auto_retry_end only after the message ends; streamed output is recovery.
+            writer.emit(turn.recover_retry());
+            writer.emit(turn.live_usage(&record["usage"]));
+            writer.emit(turn.on_message_update(&record["assistantMessageEvent"]));
+        }
+        "message_end" => {
+            let message = &record["message"];
+            match str_field(message, "role") {
+                Some("custom") if message["display"] == true => {
+                    let text = pi_adapter::content_text(&message["content"]);
+                    if !text.is_empty() {
+                        writer.emit(turn.notice("custom", &text, Some("info")));
+                    }
+                }
+                Some("assistant") => writer.emit(turn.on_assistant_end(message)),
+                _ => {}
+            }
+        }
+        "tool_execution_start" => {
+            turn.saw_activity = true;
+            writer.emit(turn.on_tool(record, "start"));
+        }
+        "tool_execution_update" => writer.emit(turn.on_tool(record, "update")),
+        "tool_execution_end" => writer.emit(turn.on_tool(record, "end")),
+        "compaction_start" => writer.emit(turn.on_compaction_start()),
+        "compaction_end" => {
+            writer.emit(turn.on_compaction_end(record));
+            if (turn.settle_when_idle || !turn.saw_activity)
+                && settled(session, turn.settle_when_idle, cwd).await
+            {
+                return Flow::Settle;
+            }
+        }
+        "auto_retry_start" => writer.emit(turn.on_retry_start(record)),
+        "auto_retry_end" => writer.emit(turn.on_retry_end(record)),
+        "extension_error" => writer.emit(turn.extension_error(record)),
+        "extension_ui_request" => {
+            let method = str_field(record, "method").unwrap_or_default();
+            match method {
+                "notify" => {
+                    let message = str_field(record, "message").unwrap_or_default();
+                    if !message.is_empty() {
+                        let level = match str_field(record, "notifyType") {
+                            Some(level @ ("warning" | "error")) => level,
+                            _ => "info",
+                        };
+                        writer.emit(turn.notice("notify", message, Some(level)));
+                    }
+                }
+                "setStatus" => {
+                    if let Some(event) = session.extension_status(record) {
+                        writer.emit(vec![event]);
+                    }
+                }
+                "select" | "confirm" | "input" | "editor" => {
+                    let Some(native_id) = str_field(record, "id") else {
+                        return Flow::Continue;
+                    };
+                    let title = str_field(record, "title").unwrap_or_default();
+                    let key = format!(
+                        "{}:{title}{}",
+                        title.encode_utf16().count(),
+                        str_field(record, "message").unwrap_or_default()
+                    );
+                    if method == "confirm" && lock(&session.approvals).contains(&key) {
+                        let _ = session
+                            .client
+                            .send(&json!({"type": "extension_ui_response",
+                                "id": native_id, "confirmed": true}))
+                            .await;
+                        return Flow::Continue;
+                    }
+                    let (pending, events) = turn.begin_prompt(record);
+                    let request_id = str_field(&pending.request, "id")
+                        .unwrap_or_default()
+                        .to_owned();
+                    lock(&active.pending).insert(request_id, pending);
+                    writer.emit(events);
+                }
+                _ => {}
+            }
+        }
+        "agent_settled" => {
+            if turn.interrupted {
+                if let Ok(state) = session
+                    .request(json!({"type": "get_state"}), SHORT_TIMEOUT)
+                    .await
+                {
+                    session.adopt_session_file(&state, cwd);
+                }
+                return Flow::Settle;
+            }
+            turn.native_aborted = record["aborted"] == true;
+            turn.settle_when_idle = true;
+            if settled(session, true, cwd).await {
+                return Flow::Settle;
+            }
+        }
+        "response" => {
+            let command = str_field(record, "command").unwrap_or_default();
+            if record["success"] == false {
+                if command == "compact" && turn.compacting() {
+                    return Flow::Continue;
+                }
+                turn.failure = Some(pi_adapter::failure(
+                    str_field(record, "error").unwrap_or(if command == "compact" {
+                        "Pi compact failed."
+                    } else {
+                        "Pi rejected the prompt."
+                    }),
+                    "provider_error",
+                    None,
+                ));
+                return Flow::Settle;
+            }
+            if record["success"] != true {
+                return Flow::Continue;
+            }
+            if command == "prompt" && str_field(&record["data"], "disposition") == Some("handled") {
+                turn.command_only = true;
+            }
+            // Consumed input may emit no agent_settled; probe idle behind earlier events.
+            if (turn.settle_when_idle || (turn.command_only && !turn.saw_activity))
+                && settled(session, turn.settle_when_idle, cwd).await
+            {
+                return Flow::Settle;
+            }
+        }
+        _ => {}
+    }
+    Flow::Continue
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_commands_carry_their_instructions() {
+        assert_eq!(
+            compact_command("/compact"),
+            Some(json!({"type": "compact"}))
+        );
+        assert_eq!(
+            compact_command(" /compact keep the plan "),
+            Some(json!({"type": "compact", "customInstructions": "keep the plan"}))
+        );
+        assert_eq!(compact_command("/compacting"), None);
+    }
+
+    #[test]
+    fn statuses_lose_terminal_escapes() {
+        assert_eq!(strip_ansi("\u{1b}[31mred\u{1b}[0m ok"), "red ok");
+    }
+}

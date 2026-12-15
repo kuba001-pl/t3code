@@ -402,7 +402,7 @@ fn mcp_http_url(value: &Value) -> Option<String> {
 }
 
 /// `mcpToolPresentation` for a Claude tool: `mcp__<server>__<tool>`, with `tool_use_meta`.
-fn mcp_tool_presentation(tool_name: Option<&str>, meta: &Value) -> Value {
+pub(crate) fn mcp_tool_presentation(tool_name: Option<&str>, meta: &Value) -> Value {
     let qualified = tool_name.and_then(|name| {
         let rest = name
             .get(..5)
