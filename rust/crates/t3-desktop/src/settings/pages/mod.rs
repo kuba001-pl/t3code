@@ -8,6 +8,7 @@ mod keybindings;
 mod maintenance;
 mod more;
 mod providers;
+mod source_control;
 mod worktrees;
 mod diffs;
 mod general;
@@ -63,6 +64,15 @@ pub fn opened(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
             cx,
         ),
         Page::Licenses => load_licenses(view, cx),
+        Page::SourceControl => {
+            view.load(
+                "source-control",
+                "server.discoverSourceControl",
+                serde_json::json!({}),
+                cx,
+            );
+            view.load("issue-trackers", "issueTrackers.list", serde_json::json!({}), cx);
+        }
         _ => {}
     }
 }
@@ -125,6 +135,7 @@ pub fn render(
         Page::Keybindings => keybindings::render(view, theme, window, cx),
         Page::Providers => providers::render(view, theme, window, cx),
         Page::Appearance => appearance::render(view, theme, window, cx),
+        Page::SourceControl => source_control::render(view, theme, window, cx),
         Page::About => more::about(view, theme, window, cx),
         Page::Archived => more::archived(view, theme, window, cx),
         Page::Licenses => more::licenses(view, theme, window, cx),

@@ -28,7 +28,7 @@ pub fn render(
             |this, text, cx| this.update(vec![("worktreesDirectory", Value::from(text))], cx),
         );
         creation.push(
-            Row::new(title("worktrees-directory"))
+            Row::new(title("storage-worktrees-location"))
                 .description(
                     "Folder where new worktrees are created, on any drive, such as D:\\worktrees or ~/worktrees. Existing worktrees stay where they are. Leave empty to use the T3 home folder.",
                 )

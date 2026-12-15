@@ -361,7 +361,7 @@ pub fn render(
             cx,
         ),
         view.switch_row(
-            "persist-composer-context",
+            "composer-context",
             "Keep branch and worktree controls below the composer after a thread starts.",
             "persistComposerContextStrip",
             theme,
