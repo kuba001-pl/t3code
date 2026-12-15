@@ -9,12 +9,13 @@ use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, BoxShadow, Context, Entity,
     EventEmitter, FontWeight, HighlightStyle, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    StyledText, Subscription, Window, div, point, px, relative,
+    StyledText, Subscription, Task, Window, div, point, px, relative,
 };
 use serde_json::Value;
 use t3_client::t3_protocol::common::{ProjectId, ThreadId};
 use t3_client::t3_protocol::shell::{ThreadShell, ThreadStatus};
 
+use crate::add_project::{self, Entry};
 use crate::project_icon::project_icon;
 use crate::session::{Selection, Session};
 use crate::theme::{AppearanceMode, RADIUS, RADIUS_2XL, Theme};
@@ -41,6 +42,10 @@ enum View {
     Snooze,
     AutoSettle,
     Copy,
+    /// Add project: its sources, the new-project name, and folder browsing.
+    AddProject,
+    NewProject,
+    Browse,
 }
 
 #[derive(Clone)]
@@ -52,6 +57,12 @@ enum Act {
     Appearance(AppearanceMode),
     /// An action on the open thread (`useCommandPaletteThreadActions`).
     OnThread(ThreadId, ThreadAct),
+    /// Local folder: browse from `addProjectBaseDirectory`.
+    BrowseLocal,
+    BrowseUp,
+    BrowseInto(String),
+    /// "Add existing project" from the new-project view.
+    ExistingProject,
 }
 
 #[derive(Clone)]
@@ -137,12 +148,25 @@ pub enum PaletteEvent {
     ConfirmDelete { thread_id: ThreadId, title: String },
 }
 
+/// The folder listing for the typed directory (`filesystem.browse`).
+#[derive(Default)]
+struct BrowseState {
+    /// The directory query listed, its absolute path, and its folders.
+    listing: Option<(String, String, Vec<Entry>)>,
+    pending: Option<String>,
+    error: Option<String>,
+    _task: Option<Task<()>>,
+}
+
 pub struct Palette {
     session: Entity<Session>,
     input: Entity<InputState>,
     view: View,
-    /// The root query, given back when a submenu is left (the view stack keeps it).
-    root_query: String,
+    /// The views under this one and their queries, given back on Back.
+    stack: Vec<(View, String)>,
+    browse: BrowseState,
+    /// A new project is being created; Enter waits for it.
+    creating: bool,
     highlight: Option<String>,
     /// Typing or opening a submenu drops the row highlight until an arrow key brings it back
     /// (`clearTypedHighlight`); Enter still runs the first row.
@@ -165,19 +189,29 @@ impl Palette {
             InputState::new(window, cx).placeholder("Search commands, projects, and threads...")
         });
         input.update(cx, |input, cx| input.focus(window, cx));
-        let subscriptions = vec![cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.highlight = None;
-                this.highlight_cleared = true;
-                this.scroll.set_offset(point(px(0.), px(0.)));
-                cx.notify();
-            }
-        })];
+        let subscriptions =
+            vec![
+                cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.highlight = None;
+                        this.highlight_cleared = true;
+                        this.scroll.set_offset(point(px(0.), px(0.)));
+                        // A browse view leaves when its path is cleared.
+                        if this.view == View::Browse && this.query(cx).is_empty() {
+                            this.back(window, cx);
+                        }
+                        this.ensure_listing(cx);
+                        cx.notify();
+                    }
+                }),
+            ];
         Self {
             session,
             input,
             view: View::Root,
-            root_query: String::new(),
+            stack: Vec::new(),
+            browse: BrowseState::default(),
+            creating: false,
             highlight: None,
             highlight_cleared: false,
             scroll: ScrollHandle::new(),
@@ -195,29 +229,217 @@ impl Palette {
         self.input.read(cx).value().to_string()
     }
 
+    /// Opens `view` over this one (`pushPaletteView`).
     fn set_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
-        let query = if view == View::Root {
-            std::mem::take(&mut self.root_query)
-        } else {
-            if self.view == View::Root {
-                self.root_query = self.query(cx);
-            }
-            String::new()
-        };
+        self.push_view(view, String::new(), window, cx);
+    }
+
+    fn push_view(
+        &mut self,
+        view: View,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.stack.push((self.view, self.query(cx)));
+        self.show(view, query, window, cx);
+    }
+
+    /// Back to the view under this one (`popView`).
+    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (view, query) = self.stack.pop().unwrap_or((View::Root, String::new()));
+        self.show(view, query, window, cx);
+    }
+
+    fn show(&mut self, view: View, query: String, window: &mut Window, cx: &mut Context<Self>) {
         self.view = view;
         self.highlight = None;
         self.highlight_cleared = view != View::Root;
         self.scroll.set_offset(point(px(0.), px(0.)));
-        let placeholder = if view == View::Root {
-            "Search commands, projects, and threads..."
-        } else {
-            "Search..."
+        let placeholder = match view {
+            View::Root => "Search commands, projects, and threads...",
+            View::NewProject => "Project name",
+            View::Browse => "Enter path (e.g. ~/projects/my-app)",
+            _ => "Search...",
         };
         self.input.update(cx, |input, cx| {
             input.set_value(query, window, cx);
             input.set_placeholder(placeholder, window, cx);
         });
+        self.ensure_listing(cx);
         cx.notify();
+    }
+
+    /// Folder browsing: the Local folder view, or a path typed at the root (`root-browse`).
+    fn browsing(&self, cx: &App) -> bool {
+        self.view == View::Browse
+            || (self.view == View::Root && add_project::is_browse_query(&self.query(cx)))
+    }
+
+    /// Lists the typed directory unless it is listed or loading.
+    fn ensure_listing(&mut self, cx: &mut Context<Self>) {
+        if !self.browsing(cx) {
+            return;
+        }
+        let query = self.query(cx);
+        let directory = add_project::directory_path(&query).to_owned();
+        if directory.is_empty()
+            || self.browse.pending.as_ref() == Some(&directory)
+            || (self.browse.pending.is_none()
+                && self
+                    .browse
+                    .listing
+                    .as_ref()
+                    .is_some_and(|(listed, _, _)| *listed == directory))
+        {
+            return;
+        }
+        let Some(client) = self.session.read(cx).client().cloned() else {
+            return;
+        };
+        self.browse.pending = Some(directory.clone());
+        let input = serde_json::json!({ "partialPath": directory });
+        let request =
+            crate::bridge::spawn(
+                async move { client.call::<Value>("filesystem.browse", input).await },
+            );
+        self.browse._task = Some(cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |this, cx| {
+                this.browse.pending = None;
+                match result {
+                    Some(Ok(value)) => {
+                        let entries = value["entries"]
+                            .as_array()
+                            .map(|entries| {
+                                entries
+                                    .iter()
+                                    .filter_map(|entry| {
+                                        Some(Entry {
+                                            name: entry["name"].as_str()?.to_owned(),
+                                            full_path: entry["fullPath"].as_str()?.to_owned(),
+                                        })
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let parent = value["parentPath"].as_str().unwrap_or_default().to_owned();
+                        this.browse.listing = Some((directory, parent, entries));
+                        this.browse.error = None;
+                    }
+                    Some(Err(error)) => {
+                        this.browse.listing = None;
+                        this.browse.error = Some(error.to_string());
+                    }
+                    None => {}
+                }
+                // The query may have moved on while this loaded.
+                this.ensure_listing(cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// The listed folders matching the typed leaf, whether one is named exactly as typed, and
+    /// whether the typed directory is listed.
+    fn browse_entries(&self, cx: &App) -> (Vec<Entry>, bool, bool) {
+        let query = self.query(cx);
+        let directory = add_project::directory_path(&query);
+        let Some((_, _, entries)) = self
+            .browse
+            .listing
+            .as_ref()
+            .filter(|(listed, _, _)| listed == directory)
+        else {
+            return (Vec::new(), false, false);
+        };
+        let (visible, exact) = add_project::filter(entries, add_project::leaf(&query));
+        (
+            visible.into_iter().cloned().collect(),
+            exact.is_some(),
+            true,
+        )
+    }
+
+    /// `willCreateProjectPath`: Enter would make the folder before adding it.
+    fn will_create(&self, items: &[Item], cx: &App) -> bool {
+        let query = self.query(cx);
+        if query.trim().is_empty() || self.browse_item_highlighted(items) {
+            return false;
+        }
+        let (_, exact, listed) = self.browse_entries(cx);
+        if query.ends_with('/') {
+            !listed && self.browse.pending.is_none()
+        } else {
+            listed && !exact
+        }
+    }
+
+    fn browse_item_highlighted(&self, items: &[Item]) -> bool {
+        self.highlighted_index(items)
+            .is_some_and(|at| items[at].key.starts_with("browse:"))
+    }
+
+    /// `submitBrowseFolder`: adds the typed folder (absolute, via the listing).
+    fn submit_browse(&mut self, cx: &mut Context<Self>) {
+        let query = self.query(cx);
+        if query.trim().is_empty() {
+            return;
+        }
+        let listed = self
+            .browse
+            .listing
+            .as_ref()
+            .map(|(directory, absolute, _)| (directory.as_str(), absolute.as_str()));
+        let path = add_project::resolve(&query, listed);
+        self.session
+            .update(cx, |session, cx| session.add_project(path, cx));
+        cx.emit(PaletteEvent::Close {
+            focus_composer: true,
+        });
+    }
+
+    /// `submitNewProject`.
+    fn submit_new_project(&mut self, cx: &mut Context<Self>) {
+        let name = self.query(cx).trim().to_owned();
+        if name.is_empty() || self.creating {
+            return;
+        }
+        self.creating = true;
+        cx.notify();
+        let palette = cx.entity().downgrade();
+        self.session.update(cx, |session, cx| {
+            session.create_new_project(name, cx, move |_, created, cx| {
+                let _ = palette.update(cx, |palette, cx| {
+                    palette.creating = false;
+                    if created {
+                        cx.emit(PaletteEvent::Close {
+                            focus_composer: true,
+                        });
+                    }
+                    cx.notify();
+                });
+            });
+        });
+    }
+
+    fn browse_to(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.input
+            .update(cx, |input, cx| input.set_value(query, window, cx));
+        self.highlight = None;
+        self.highlight_cleared = true;
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        self.ensure_listing(cx);
+        cx.notify();
+    }
+
+    /// Opens on the Add project sources (the empty states' Add project buttons).
+    pub fn open_add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view != View::AddProject {
+            self.stack.clear();
+            self.show(View::Root, String::new(), window, cx);
+            self.set_view(View::AddProject, window, cx);
+        }
     }
 
     /// Automation: types into the search field.
@@ -227,7 +449,64 @@ impl Palette {
             .update(cx, |input, cx| input.set_value(query, window, cx));
         self.highlight = None;
         self.highlight_cleared = true;
+        self.ensure_listing(cx);
         cx.notify();
+    }
+
+    /// The Add project sources (`buildAddProjectSourceGroups`). Git URL and the source-control
+    /// hosts need `sourceControl.cloneRepository`, which the Rust server doesn't have.
+    fn source_items(session: &Session) -> Vec<Item> {
+        let mut items = Vec::new();
+        if session.new_projects_root.is_some() {
+            items.push(plain_item(
+                "add-project:new",
+                "folder-git-2",
+                "New project",
+                &["new project", "create", "empty", "repository", "git init"],
+                Some("Start a new Git repository from a name"),
+                Act::Open(View::NewProject),
+            ));
+        }
+        items.push(plain_item(
+            "add-project:local",
+            "folder-plus",
+            "Local folder",
+            &["local", "folder", "directory", "browse"],
+            Some("Browse a folder on disk"),
+            Act::BrowseLocal,
+        ));
+        items
+    }
+
+    /// The listed folders as rows (`buildBrowseGroups`), `..` first.
+    fn browse_items(&self, cx: &App) -> Vec<Item> {
+        let query = self.query(cx);
+        let directory = add_project::directory_path(&query);
+        let mut items = Vec::new();
+        if query.ends_with('/') && add_project::parent_path(directory).is_some() {
+            items.push(plain_item(
+                "browse:up",
+                "corner-left-up",
+                "..",
+                &[],
+                None,
+                Act::BrowseUp,
+            ));
+        }
+        for entry in self.browse_entries(cx).0 {
+            let key = format!("browse:{}", entry.full_path);
+            let mut item = plain_item(
+                &key,
+                "folder",
+                &entry.name,
+                &[],
+                None,
+                Act::BrowseInto(entry.name.clone()),
+            );
+            item.terms = vec![entry.name];
+            items.push(item);
+        }
+        items
     }
 
     fn project_items(
@@ -356,6 +635,43 @@ impl Palette {
             });
         }
         items.extend(self.thread_action_items(session, cx));
+        if session.new_projects_root.is_some() {
+            items.push(plain_item(
+                "action:new-project",
+                "folder-git-2",
+                "New project",
+                &[
+                    "new project",
+                    "create project",
+                    "empty",
+                    "repository",
+                    "repo",
+                    "git init",
+                ],
+                None,
+                Act::Open(View::NewProject),
+            ));
+        }
+        items.push(plain_item(
+            "action:add-project",
+            "folder-plus",
+            "Add project",
+            &[
+                "add project",
+                "folder",
+                "directory",
+                "browse",
+                "clone",
+                "remote",
+                "repository",
+                "repo",
+                "git",
+                "url",
+                "environment",
+            ],
+            None,
+            Act::Open(View::AddProject),
+        ));
         items.push(Item {
             key: "action:change-appearance".into(),
             icon: ItemIcon::Lucide("monitor"),
@@ -742,6 +1058,49 @@ impl Palette {
             .unwrap_or(&query)
             .trim()
             .to_lowercase();
+        if self.browsing(cx) {
+            let items = self.browse_items(cx);
+            let groups = if items.is_empty() {
+                Vec::new()
+            } else {
+                vec![Group {
+                    label: "Directories",
+                    items,
+                }]
+            };
+            return (groups, false);
+        }
+        match self.view {
+            View::NewProject => {
+                return (
+                    vec![Group {
+                        label: "",
+                        items: vec![Item {
+                            submenu: true,
+                            ..plain_item(
+                                "new-project:existing",
+                                "folder-plus",
+                                "Add existing project",
+                                &[],
+                                Some("Open a folder or clone a repository"),
+                                Act::ExistingProject,
+                            )
+                        }],
+                    }],
+                    false,
+                );
+            }
+            View::AddProject if query.is_empty() => {
+                return (
+                    vec![Group {
+                        label: "Sources",
+                        items: Self::source_items(session),
+                    }],
+                    false,
+                );
+            }
+            _ => {}
+        }
         let current_project = session.current_project(cx);
         let now = crate::time::now();
         let actions = self.action_items(session, current_project.as_ref(), cx);
@@ -789,6 +1148,11 @@ impl Palette {
                 label: "Copy",
                 items: self.thread_submenu_items(View::Copy, session, cx),
             }],
+            View::AddProject => vec![Group {
+                label: "Sources",
+                items: Self::source_items(session),
+            }],
+            View::NewProject | View::Browse => Vec::new(),
         };
         if query.is_empty() {
             return (view_groups, actions_only);
@@ -906,6 +1270,37 @@ impl Palette {
                 self.set_view(view, window, cx);
                 return;
             }
+            Act::BrowseLocal => {
+                let base = self.session.read(cx).add_project_base_directory.clone();
+                self.push_view(
+                    View::Browse,
+                    add_project::initial_query(base.as_deref()),
+                    window,
+                    cx,
+                );
+                return;
+            }
+            Act::BrowseUp => {
+                let query = self.query(cx);
+                if let Some(parent) = add_project::parent_path(add_project::directory_path(&query))
+                {
+                    self.browse_to(parent, window, cx);
+                }
+                return;
+            }
+            Act::BrowseInto(name) => {
+                let query = self.query(cx);
+                let directory = add_project::directory_path(&query).to_owned();
+                self.browse_to(format!("{directory}{name}/"), window, cx);
+                return;
+            }
+            Act::ExistingProject => {
+                self.back(window, cx);
+                if self.view != View::AddProject {
+                    self.set_view(View::AddProject, window, cx);
+                }
+                return;
+            }
             Act::NewThread(project) => {
                 self.session
                     .update(cx, |session, cx| session.start_draft(project, cx));
@@ -917,24 +1312,8 @@ impl Palette {
                 true
             }
             Act::Project(project) => {
-                let latest = {
-                    let session = self.session.read(cx);
-                    session
-                        .shell
-                        .threads
-                        .values()
-                        .filter(|thread| {
-                            thread.project_id == project
-                                && searchable(thread)
-                                && thread.settled_override.as_deref() != Some("settled")
-                        })
-                        .max_by_key(|thread| recent_use(thread))
-                        .map(|thread| thread.id.clone())
-                };
-                self.session.update(cx, |session, cx| match latest {
-                    Some(thread) => session.select_thread(thread, cx),
-                    None => session.start_draft(project, cx),
-                });
+                self.session
+                    .update(cx, |session, cx| session.open_project(project, cx));
                 true
             }
             Act::Appearance(mode) => {
@@ -1074,6 +1453,41 @@ impl Palette {
                 self.scroll_to(next, cx);
                 cx.notify();
             }
+            "enter"
+                if self.view == View::NewProject && self.highlighted_index(&items).is_none() =>
+            {
+                self.submit_new_project(cx);
+            }
+            "enter" if self.browsing(cx) && !self.browse_item_highlighted(&items) => {
+                self.submit_browse(cx);
+            }
+            "tab" if self.browsing(cx) => {
+                let query = self.query(cx);
+                let directory = add_project::directory_path(&query).to_owned();
+                let highlighted = self
+                    .highlighted_index(&items)
+                    .map(|at| items[at].act.clone());
+                match highlighted {
+                    Some(Act::BrowseUp | Act::BrowseInto(_)) => {
+                        let item =
+                            items[self.highlighted_index(&items).unwrap_or_default()].clone();
+                        self.run(item, window, cx);
+                    }
+                    _ => {
+                        let (visible, _, _) = self.browse_entries(cx);
+                        let visible: Vec<&Entry> = visible.iter().collect();
+                        match add_project::tab_completion(&visible, add_project::leaf(&query)) {
+                            Some((name, true)) => {
+                                self.browse_to(format!("{directory}{name}/"), window, cx);
+                            }
+                            Some((name, false)) => {
+                                self.browse_to(format!("{directory}{name}"), window, cx);
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            }
             "enter" => {
                 if let Some(at) = self
                     .highlighted_index(&items)
@@ -1086,7 +1500,7 @@ impl Palette {
                 focus_composer: false,
             }),
             "backspace" if self.view != View::Root && self.query(cx).is_empty() => {
-                self.set_view(View::Root, window, cx);
+                self.back(window, cx);
             }
             _ => return false,
         }
@@ -1114,6 +1528,21 @@ impl Palette {
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = event.keystroke.modifiers;
+        // mod+Enter submits the typed path or name even with a row highlighted.
+        if event.keystroke.key == "enter"
+            && modifiers.secondary(cx)
+            && !modifiers.alt
+            && !modifiers.shift
+        {
+            if self.view == View::NewProject {
+                self.submit_new_project(cx);
+                cx.stop_propagation();
+            } else if self.browsing(cx) {
+                self.submit_browse(cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         if modifiers.control || modifiers.alt || modifiers.platform || modifiers.shift {
             return;
         }
@@ -1123,8 +1552,35 @@ impl Palette {
     }
 }
 
+/// A row with an icon, title, search terms and an optional inline description.
+fn plain_item(
+    key: &str,
+    icon_name: &'static str,
+    title: &str,
+    terms: &[&str],
+    description: Option<&str>,
+    act: Act,
+) -> Item {
+    let mut all_terms = vec![title.to_owned()];
+    all_terms.extend(terms.iter().map(|term| (*term).to_owned()));
+    Item {
+        key: key.to_owned(),
+        icon: ItemIcon::Lucide(icon_name),
+        title: title.to_owned().into(),
+        bold: None,
+        terms: all_terms,
+        detail: description.map_or(Detail::None, |text| Detail::Inline(text.to_owned())),
+        timestamp: None,
+        shortcut: None,
+        submenu: false,
+        secondary: false,
+        disabled: false,
+        act,
+    }
+}
+
 /// `filterSearchableThreads`.
-fn searchable(thread: &ThreadShell) -> bool {
+pub(crate) fn searchable(thread: &ThreadShell) -> bool {
     let extra = |name: &str| thread.extra.get(name).filter(|value| !value.is_null());
     thread.archived_at.is_none()
         && thread.deleted_at.is_none()
@@ -1137,7 +1593,7 @@ fn searchable(thread: &ThreadShell) -> bool {
 }
 
 /// `threadRecentUse`: the later of the user's last message and the last open.
-fn recent_use(thread: &ThreadShell) -> i64 {
+pub(crate) fn recent_use(thread: &ThreadShell) -> i64 {
     let field = |name: &str| thread.extra.get(name).and_then(Value::as_str);
     let activity = field("latestUserAuthoredMessageAt")
         .or_else(|| field("latestUserMessageAt"))
@@ -1542,7 +1998,7 @@ impl Palette {
             .into_any_element()
     }
 
-    fn footer(&self, theme: &Theme) -> impl IntoElement + use<> {
+    fn footer(&self, action: Option<&'static str>, theme: &Theme) -> impl IntoElement + use<> {
         let key_bg = theme.foreground.opacity(0.08);
         let hint = |keys: Vec<AnyElement>, label: &'static str| {
             div()
@@ -1587,7 +2043,9 @@ impl Palette {
                         vec![arrow("arrow-up"), arrow("arrow-down")],
                         "Navigate",
                     ))
-                    .child(hint(vec![text_key("Enter")], "Select"))
+                    .when_some(action, |row, action| {
+                        row.child(hint(vec![text_key("Enter")], action))
+                    })
                     .when(self.view != View::Root, |row| {
                         row.child(hint(vec![text_key("Backspace")], "Back"))
                     })
@@ -1648,6 +2106,13 @@ impl Render for Palette {
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut index = 0;
         for (group_index, group) in groups.iter().enumerate() {
+            if group.label.is_empty() {
+                for item in &group.items {
+                    rows.push(self.row(item, index, active == Some(index), &theme, cx));
+                    index += 1;
+                }
+                continue;
+            }
             rows.push(
                 div()
                     .flex_none()
@@ -1670,20 +2135,166 @@ impl Render for Palette {
                 index += 1;
             }
         }
-        let empty = if actions_only {
+        let browsing = self.browsing(cx);
+        let will_create = browsing && self.will_create(&items, cx);
+        let browse_highlighted = browsing && self.browse_item_highlighted(&items);
+        let empty = if will_create {
+            "Press Enter to create this folder and add it as a project."
+        } else if actions_only {
             "No matching actions."
         } else {
             "No matching commands, projects, or threads."
         };
-        let search_icon = if self.view == View::Root {
-            icon("search", px(16.), theme.icon_muted).into_any_element()
+        // Above the list: why a folder can't be listed, or that it is loading.
+        let browse_status = if !browsing {
+            None
+        } else if let Some(error) = self.browse.error.clone() {
+            Some(error)
+        } else if self.browse.pending.is_some() && self.browse.listing.is_none() {
+            Some("Loading folders...".to_owned())
         } else {
+            None
+        };
+        let show_empty = rows.is_empty() && !(browsing && browse_status.is_some());
+        let search_icon = if self.view != View::Root {
             div()
                 .id("palette-back")
                 .cursor_pointer()
-                .on_click(cx.listener(|this, _, window, cx| this.set_view(View::Root, window, cx)))
+                .on_click(cx.listener(|this, _, window, cx| this.back(window, cx)))
                 .child(icon("arrow-left", px(16.), theme.icon_muted))
                 .into_any_element()
+        } else if browsing {
+            icon("folder-plus", px(16.), theme.icon_muted).into_any_element()
+        } else {
+            icon("search", px(16.), theme.icon_muted).into_any_element()
+        };
+        let modifier = if cfg!(target_os = "macos") {
+            "\u{2318}"
+        } else {
+            "Ctrl"
+        };
+        // `CommandPaletteSubmitButton`: Create / Add / Create & Add with its shortcut.
+        let accessory = if self.view == View::NewProject {
+            let highlighted = active.is_some();
+            let label = if self.creating { "Creating" } else { "Create" };
+            let enabled = !self.creating && !self.query(cx).trim().is_empty();
+            Some((label, highlighted, enabled))
+        } else if browsing {
+            let label = if will_create { "Create & Add" } else { "Add" };
+            Some((label, browse_highlighted, true))
+        } else {
+            None
+        };
+        let accessory = accessory.map(|(label, highlighted, enabled)| {
+            let shortcut = if highlighted {
+                format!("{modifier} Enter")
+            } else {
+                "Enter".to_owned()
+            };
+            let hover = if theme.is_dark() {
+                theme.input.opacity(0.64)
+            } else {
+                theme.accent.opacity(0.5)
+            };
+            div()
+                .id("palette-submit")
+                .absolute()
+                .right(px(10.))
+                .top(px(5.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(24.))
+                .px(px(7.))
+                .rounded(RADIUS)
+                .border_1()
+                .border_color(theme.input)
+                .bg(if theme.is_dark() {
+                    theme.input.opacity(0.32)
+                } else {
+                    theme.popover
+                })
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.foreground)
+                .when(!enabled, |button| button.opacity(0.64))
+                .when(enabled, |button| {
+                    button
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hover))
+                        .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, _| {
+                            window.prevent_default();
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.view == View::NewProject {
+                                this.submit_new_project(cx);
+                            } else {
+                                this.submit_browse(cx);
+                            }
+                        }))
+                })
+                .child(label)
+                .child(
+                    div()
+                        .flex()
+                        .mr(px(-2.))
+                        .gap_1()
+                        .children(shortcut.split(' ').map(|key| {
+                            kbd(
+                                key.to_owned(),
+                                theme.foreground.opacity(0.07),
+                                theme.muted_foreground,
+                            )
+                        })),
+                )
+        });
+        // `NewProjectSummary`.
+        let summary = (self.view == View::NewProject).then(|| {
+            let session = self.session.read(cx);
+            let root = session.new_projects_root.clone().unwrap_or_default();
+            let name = self.query(cx).trim().to_owned();
+            let (title, description) = if name.is_empty() {
+                ("New project".to_owned(), format!("Goes in {root}"))
+            } else {
+                let path = format!(
+                    "{}/{}",
+                    root.trim_end_matches('/'),
+                    add_project::folder_name(&name)
+                );
+                (name, format!("Creates {path}"))
+            };
+            div().flex_none().p_2().pb_0().child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_h(px(32.))
+                    .px_2()
+                    .py(px(6.))
+                    .child(icon("folder-git-2", px(16.), theme.muted_foreground))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(div().truncate().text_sm().line_height(px(20.)).child(title))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .line_height(px(16.))
+                                    .text_color(theme.muted_foreground.opacity(0.85))
+                                    .child(description),
+                            ),
+                    ),
+            )
+        });
+        let footer_action = if self.view == View::NewProject {
+            Some(if active.is_none() { "Create" } else { "Select" })
+        } else if browsing && !browse_highlighted {
+            None
+        } else {
+            Some("Select")
         };
 
         div()
@@ -1738,6 +2349,13 @@ impl Render for Palette {
                                 .relative()
                                 .h(px(34.))
                                 .pl(px(32.))
+                                .when(accessory.is_some(), |row| {
+                                    row.pr(px(if will_create || browse_highlighted {
+                                        152.
+                                    } else {
+                                        128.
+                                    }))
+                                })
                                 .child(
                                     div()
                                         .absolute()
@@ -1751,10 +2369,24 @@ impl Render for Palette {
                                         .px_0()
                                         .h(px(34.))
                                         .text_sm(),
-                                ),
+                                )
+                                .children(accessory),
                         ),
                     )
-                    .child(if rows.is_empty() {
+                    .children(summary)
+                    .children(browse_status.map(|status| {
+                        div()
+                            .flex_none()
+                            .px_4()
+                            .py_3()
+                            .text_sm()
+                            .line_height(px(20.))
+                            .text_color(theme.muted_foreground)
+                            .child(status)
+                    }))
+                    .child(if rows.is_empty() && !show_empty {
+                        div().into_any_element()
+                    } else if rows.is_empty() {
                         div()
                             .flex_none()
                             .py_10()
@@ -1780,7 +2412,7 @@ impl Render for Palette {
                             .children(rows)
                             .into_any_element()
                     })
-                    .child(self.footer(&theme)),
+                    .child(self.footer(footer_action, &theme)),
             )
             .with_animation(
                 if self.leaving {

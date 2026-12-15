@@ -206,7 +206,9 @@ impl Sidebar {
                 div()
                     .flex()
                     .flex_none()
-                    .child(icon_button("projects", "folder"))
+                    .when(!self.session.read(cx).shell.projects.is_empty(), |row| {
+                        row.child(icon_button("projects", "folder"))
+                    })
                     .child(
                         icon_button("new-thread", "square-pen").on_click(cx.listener(
                             |this, _, _, cx| {
@@ -870,11 +872,45 @@ impl Render for Sidebar {
                     .px_2()
                     .py_6()
                     .text_xs()
+                    .line_height(px(16.))
                     .text_color(theme.muted_foreground.opacity(0.6))
                     .child(if session.shell.projects.is_empty() {
                         "No projects yet"
                     } else {
                         "No threads yet"
+                    })
+                    .when(session.shell.projects.is_empty(), |empty| {
+                        let hover = theme.sidebar_row_hover;
+                        let lit = theme.sidebar_foreground;
+                        empty.child(
+                            div()
+                                .id("sidebar-add-project")
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .px(px(10.))
+                                .py_1()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(theme.sidebar_border)
+                                .text_size(px(11.))
+                                .line_height(px(16.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.sidebar_muted_foreground)
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(hover).text_color(lit))
+                                .child(div().mx(px(-2.)).child(icon(
+                                    "plus",
+                                    px(12.),
+                                    theme.sidebar_muted_foreground,
+                                )))
+                                .child("Add project")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.session.update(cx, |_, cx| {
+                                        cx.emit(crate::session::OpenAddProject);
+                                    });
+                                })),
+                        )
                     }),
             );
         }

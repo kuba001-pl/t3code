@@ -99,6 +99,10 @@ pub struct Session {
     pub favorites: Vec<(String, String)>,
     /// `settings.snoozePresets`, when the server sent them (else the defaults apply).
     pub snooze_presets: Option<Value>,
+    /// `config.newProjectsRoot` (where "New project" creates folders) and
+    /// `settings.addProjectBaseDirectory` (where "Local folder" starts browsing).
+    pub new_projects_root: Option<String>,
+    pub add_project_base_directory: Option<String>,
     /// The sidebar footer's undo notice (`useThreadUndoNotice`).
     pub undo: Option<UndoNotice>,
     /// mod+z undoes the notice even from a text field until another key is pressed.
@@ -138,7 +142,11 @@ pub struct Session {
     connection_tasks: Vec<Task<()>>,
 }
 
+/// An empty state's Add project button: the workspace opens the palette's Add project view.
+pub struct OpenAddProject;
+
 impl EventEmitter<SelectionChanged> for Session {}
+impl EventEmitter<OpenAddProject> for Session {}
 impl EventEmitter<DraftRestored> for Session {}
 
 impl Session {
@@ -159,6 +167,8 @@ impl Session {
             keybindings: None,
             favorites: Vec::new(),
             snooze_presets: None,
+            new_projects_root: None,
+            add_project_base_directory: None,
             undo: None,
             undo_claims_shortcut: false,
             draft_seed: None,
@@ -452,7 +462,16 @@ impl Session {
                         if let Some(settings) = &config.settings {
                             self.favorites = parse_favorites(settings);
                             self.snooze_presets = settings.get("snoozePresets").cloned();
+                            self.add_project_base_directory = settings
+                                .get("addProjectBaseDirectory")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
                         }
+                        self.new_projects_root = config
+                            .extra
+                            .get("newProjectsRoot")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
                         self.providers = config.providers;
                         changed = true;
                     }
@@ -467,6 +486,9 @@ impl Session {
                         self.favorites = parse_favorites(&payload["settings"]);
                         if let Some(presets) = payload["settings"].get("snoozePresets") {
                             self.snooze_presets = Some(presets.clone());
+                        }
+                        if let Some(base) = payload["settings"].get("addProjectBaseDirectory") {
+                            self.add_project_base_directory = base.as_str().map(str::to_owned);
                         }
                         changed = true;
                     }
@@ -1193,6 +1215,145 @@ impl Session {
             });
         })
         .detach();
+    }
+
+    /// A unary call whose answer comes back on the session.
+    pub fn rpc(
+        &mut self,
+        method: &'static str,
+        payload: Value,
+        cx: &mut Context<Self>,
+        on_done: impl FnOnce(&mut Self, Result<Value, String>, &mut Context<Self>) + 'static,
+    ) {
+        let Some(client) = self.client.clone() else {
+            on_done(self, Err("Not connected.".into()), cx);
+            return;
+        };
+        let request = bridge::spawn(async move { client.call::<Value>(method, payload).await });
+        cx.spawn(async move |this, cx| {
+            let result = match request.await {
+                Some(Ok(value)) => Ok(value),
+                Some(Err(error)) => Err(error.to_string()),
+                None => Err("The request was cancelled.".into()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                on_done(this, result, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Opens a project the way the palette's project rows do: its latest thread that isn't
+    /// settled, else a new draft in it.
+    pub fn open_project(&mut self, project: ProjectId, cx: &mut Context<Self>) {
+        let latest = self
+            .shell
+            .threads
+            .values()
+            .filter(|thread| {
+                thread.project_id == project
+                    && crate::palette::searchable(thread)
+                    && thread.settled_override.as_deref() != Some("settled")
+            })
+            .max_by_key(|thread| crate::palette::recent_use(thread))
+            .map(|thread| thread.id.clone());
+        match latest {
+            Some(thread) => self.select_thread(thread, cx),
+            None => self.start_draft(project, cx),
+        }
+    }
+
+    /// `addProjectForEnvironment`: a folder that is already a project opens it; else
+    /// `project.create` (making the folder when it is missing) and a new thread in it.
+    pub fn add_project(&mut self, path: String, cx: &mut Context<Self>) {
+        let existing = self
+            .shell
+            .projects
+            .iter()
+            .find(|project| project.workspace_root.trim_end_matches('/') == path)
+            .map(|project| project.id.clone());
+        if let Some(project) = existing {
+            self.open_project(project, cx);
+            return;
+        }
+        let project_id = new_id();
+        let payload = json!({
+            "type": "project.create",
+            "commandId": new_id(),
+            "projectId": project_id,
+            "title": crate::add_project::title_from_path(&path),
+            "workspaceRoot": path,
+            "createWorkspaceRootIfMissing": true,
+            "defaultModelSelection": null,
+        });
+        self.rpc(
+            "projects.mutate",
+            payload,
+            cx,
+            move |this, result, cx| match result {
+                Ok(_) => this.start_draft(ProjectId::from(project_id), cx),
+                Err(error) => crate::toast::show(
+                    crate::toast::Toast::new(crate::toast::Kind::Error, "Failed to add project")
+                        .description(error),
+                    cx,
+                ),
+            },
+        );
+    }
+
+    /// `useNewProject`: `projects.createNew` makes the folder, its repository and first
+    /// commit; then a new thread opens in it.
+    pub fn create_new_project(
+        &mut self,
+        name: String,
+        cx: &mut Context<Self>,
+        on_done: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
+    ) {
+        let payload = json!({ "name": name });
+        self.rpc(
+            "projects.createNew",
+            payload,
+            cx,
+            move |this, result, cx| {
+                let value = match result {
+                    Ok(value) => value,
+                    Err(error) => {
+                        crate::toast::show(
+                            crate::toast::Toast::new(
+                                crate::toast::Kind::Error,
+                                "Could not create the project",
+                            )
+                            .description(error),
+                            cx,
+                        );
+                        on_done(this, false, cx);
+                        return;
+                    }
+                };
+                let root = value["workspaceRoot"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let toast = match value["commitError"].as_str() {
+                    None => crate::toast::Toast::new(
+                        crate::toast::Kind::Success,
+                        format!("Created {name}"),
+                    )
+                    .description(root),
+                    Some(error) => crate::toast::Toast::new(
+                        crate::toast::Kind::Warning,
+                        format!("Created {name} without a first commit"),
+                    )
+                    .description(format!("{error} The project is in {root}.")),
+                };
+                crate::toast::show(toast, cx);
+                if let Some(project) = value["projectId"].as_str() {
+                    this.start_draft(ProjectId::from(project.to_owned()), cx);
+                }
+                on_done(this, true, cx);
+            },
+        );
     }
 
     pub fn is_favorite(&self, provider: &str, model: &str) -> bool {

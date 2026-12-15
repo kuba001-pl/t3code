@@ -109,6 +109,20 @@ impl Workspace {
         })
         .detach();
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, _, _: &crate::session::OpenAddProject, window, cx| {
+                // `openCommandPalette({ open: "add-project" })`.
+                if this.palette.is_none() {
+                    this.toggle_palette(window, cx);
+                }
+                if let Some(palette) = this.palette.clone() {
+                    palette.update(cx, |palette, cx| palette.open_add_project(window, cx));
+                }
+            },
+        )
+        .detach();
         let activity = cx.new(|cx| crate::activity::Activity::new(session.clone(), window, cx));
         let toasts = crate::toast::stack(cx);
         Self {

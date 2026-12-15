@@ -326,6 +326,74 @@ impl ThreadView {
     }
 }
 
+/// `NoProjectsHero`: "What should we work on?" with an Add project button that opens the
+/// palette's Add project view. "Start without a project" needs `scratchWorkspaceRoot`, which the
+/// Rust server doesn't advertise, so it isn't offered.
+fn no_projects_hero(session: &Entity<Session>, theme: &Theme) -> AnyElement {
+    let session = session.clone();
+    let hover = theme.primary_hover;
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .p(px(48.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .w_full()
+                .max_w(px(512.))
+                .px_8()
+                .py_12()
+                .text_center()
+                .child(
+                    div()
+                        .text_3xl()
+                        .line_height(px(36.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child("What should we work on?"),
+                )
+                .child(
+                    div()
+                        .mt_1()
+                        .text_sm()
+                        .line_height(px(20.))
+                        .text_color(theme.muted_foreground)
+                        .child("Add a project to start your first thread."),
+                )
+                .child(
+                    div().mt_6().flex().justify_center().child(
+                        div()
+                            .id("hero-add-project")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .h(px(28.))
+                            .px(px(9.))
+                            .rounded(RADIUS)
+                            .border_1()
+                            .border_color(theme.primary)
+                            .bg(theme.primary)
+                            .text_color(theme.primary_foreground)
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .child(icon("plus", px(16.), theme.primary_foreground))
+                            .child("Add project")
+                            .on_click(move |_, _, cx| {
+                                session.update(cx, |_, cx| cx.emit(crate::session::OpenAddProject));
+                            }),
+                    ),
+                ),
+        )
+        .into_any_element()
+}
+
 impl Render for ThreadView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
@@ -346,6 +414,11 @@ impl Render for ThreadView {
             .bg(theme.background)
             .text_color(theme.foreground);
         match (&session.selection, &model.detail) {
+            (Selection::None, _)
+                if session.shell.projects.is_empty() && session.shell.synchronized =>
+            {
+                root.child(no_projects_hero(&self.session, &theme))
+            }
             (Selection::None, _) => root
                 .child(self.header("No active thread".into(), None, cx))
                 .child(self.no_messages(cx)),
