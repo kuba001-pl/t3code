@@ -1,5 +1,6 @@
 //! The settings pages and the row builders they share.
 
+mod appearance;
 mod chat;
 mod desktop_only;
 mod devices;
@@ -123,6 +124,7 @@ pub fn render(
         Page::Labs => more::labs(view, theme, window, cx),
         Page::Keybindings => keybindings::render(view, theme, window, cx),
         Page::Providers => providers::render(view, theme, window, cx),
+        Page::Appearance => appearance::render(view, theme, window, cx),
         Page::About => more::about(view, theme, window, cx),
         Page::Archived => more::archived(view, theme, window, cx),
         Page::Licenses => more::licenses(view, theme, window, cx),

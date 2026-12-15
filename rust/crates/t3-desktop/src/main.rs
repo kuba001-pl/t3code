@@ -193,7 +193,12 @@ fn main() {
                 match std::env::var("T3_DESKTOP_THEME").as_deref() {
                     Ok("light") => AppearanceMode::Light,
                     Ok("dark") => AppearanceMode::Dark,
-                    _ => AppearanceMode::System,
+                    // The Appearance page's choice, saved with this device's settings.
+                    _ => match settings::store::client_value("theme", cx).as_str() {
+                        Some("light") => AppearanceMode::Light,
+                        Some("dark") => AppearanceMode::Dark,
+                        _ => AppearanceMode::System,
+                    },
                 },
                 cx,
             );

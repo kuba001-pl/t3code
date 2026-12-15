@@ -434,6 +434,8 @@ pub struct SettingsView {
     pub recording: Option<(String, String, String)>,
     /// The provider instance the Providers page shows.
     pub selected_provider: Option<String>,
+    /// Slider states by id (Appearance).
+    pub sliders: HashMap<String, Entity<gpui_kit::component::slider::SliderState>>,
     /// Blur/Enter subscriptions of the text fields in `inputs`.
     pub field_subscriptions: Vec<Subscription>,
     pub leaving: bool,
@@ -480,6 +482,7 @@ impl SettingsView {
             scope_machine: false,
             recording: None,
             selected_provider: None,
+            sliders: HashMap::new(),
             field_subscriptions: Vec::new(),
             leaving: false,
             focus,
@@ -536,6 +539,7 @@ impl SettingsView {
             self.open_menu = None;
             self.recording = None;
             self.inputs.clear();
+            self.sliders.clear();
             self.field_subscriptions.clear();
             self.scroll.set_offset(point(px(0.), px(0.)));
             self.page_opened(cx);
