@@ -1,5 +1,6 @@
 //! The settings pages and the row builders they share.
 
+mod agents;
 mod appearance;
 mod chat;
 mod desktop_only;
@@ -64,6 +65,17 @@ pub fn opened(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
             cx,
         ),
         Page::Licenses => load_licenses(view, cx),
+        // `scheduledTasks.subscribe`'s first snapshot; a server without it answers with an error.
+        Page::ScheduledTasks => view.load(
+            "scheduled-tasks",
+            "scheduledTasks.subscribe",
+            serde_json::json!({}),
+            cx,
+        ),
+        Page::Tools => {
+            view.load("mcp-gateway", "mcpGateway.servers", serde_json::json!({}), cx);
+            view.load("agent-mcp", "tools.agentMcpServers", serde_json::json!({}), cx);
+        }
         Page::SourceControl => {
             view.load(
                 "source-control",
@@ -136,6 +148,9 @@ pub fn render(
         Page::Providers => providers::render(view, theme, window, cx),
         Page::Appearance => appearance::render(view, theme, window, cx),
         Page::SourceControl => source_control::render(view, theme, window, cx),
+        Page::Projects => agents::projects(view, theme, window, cx),
+        Page::ScheduledTasks => agents::scheduled_tasks(view, theme, window, cx),
+        Page::Tools => agents::tools(view, theme, window, cx),
         Page::About => more::about(view, theme, window, cx),
         Page::Archived => more::archived(view, theme, window, cx),
         Page::Licenses => more::licenses(view, theme, window, cx),
