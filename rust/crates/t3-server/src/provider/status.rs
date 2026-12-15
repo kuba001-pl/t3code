@@ -233,7 +233,7 @@ fn runnable(driver: &str, config: &Value) -> bool {
     match driver {
         "codex" | "claudeAgent" => true,
         "acpRegistry" => str_field(config, "commandPath").is_some(),
-        "fx" | "kiro" | "pi" => true,
+        "fx" | "kiro" | "pi" | "muse" => true,
         _ => false,
     }
 }
@@ -326,6 +326,7 @@ async fn probe_instance(placeholder: Value, instance: &Value, cwd: &Path) -> Val
             "fx" => super::status_flavors::probe_fx(instance, cwd).await,
             "kiro" => super::status_flavors::probe_kiro(instance, cwd).await,
             "pi" => super::status_pi::probe_pi(instance, cwd).await,
+            "muse" => super::status_muse::probe_muse(instance, cwd).await,
             _ => probe_binary_only(&driver, config, cwd).await,
         }
     })
