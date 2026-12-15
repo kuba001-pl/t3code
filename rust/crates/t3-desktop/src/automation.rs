@@ -441,6 +441,26 @@ fn run(
                 .update(cx, |toolbar, cx| toolbar.pick(index, cx));
         }
         "palette" => workspace.toggle_palette(window, cx),
+        // `settings [/settings/path]`: opens settings there; `settings-close` closes them.
+        "settings" => {
+            let path = if rest.is_empty() { "/settings/general" } else { rest };
+            workspace.open_settings(path, window, cx);
+        }
+        "settings-close" => workspace.close_settings(window, cx),
+        "settings-search" => {
+            let settings = workspace.settings.clone().ok_or("settings closed")?;
+            settings.update(cx, |settings, cx| settings.set_search(rest, window, cx));
+        }
+        "settings-scroll" => {
+            let settings = workspace.settings.clone().ok_or("settings closed")?;
+            let y: f32 = rest.parse().map_err(|_| "settings-scroll <px>")?;
+            settings.update(cx, |settings, cx| {
+                settings
+                    .scroll
+                    .set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-y)));
+                cx.notify();
+            });
+        }
         "palette-search" => {
             let palette = workspace.palette.clone().ok_or("palette closed")?;
             palette.update(cx, |palette, cx| palette.set_query(rest, window, cx));

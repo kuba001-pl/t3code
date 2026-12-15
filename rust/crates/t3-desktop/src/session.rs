@@ -149,6 +149,11 @@ pub struct Session {
 /// An empty state's Add project button: the workspace opens the palette's Add project view.
 pub struct OpenAddProject;
 
+/// Opens settings on a page path (`/settings/...`), from the sidebar footer and the palette.
+pub struct OpenSettings(pub &'static str);
+
+impl EventEmitter<OpenSettings> for Session {}
+
 impl EventEmitter<SelectionChanged> for Session {}
 impl EventEmitter<OpenAddProject> for Session {}
 impl EventEmitter<DraftRestored> for Session {}

@@ -12,8 +12,18 @@ static DEFAULTS: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../assets/settings/defaults.json")).unwrap_or_default()
 });
 
+/// Device preferences the web keeps in their own local-storage keys rather than in
+/// `ClientSettings` (`useHiddenNavigationEntries`, `useResizeImageAttachments`, ...).
+static LOCAL: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::json!({
+        "hiddenNavigationEntries": [],
+        "resizeImageAttachments": true,
+        "lastEnabledProjectGroupingMode": "repository",
+    })
+});
+
 pub fn client_default(key: &str) -> Option<&'static Value> {
-    DEFAULTS["client"].get(key)
+    DEFAULTS["client"].get(key).or_else(|| LOCAL.get(key))
 }
 
 pub fn server_default(key: &str) -> Option<&'static Value> {
@@ -22,7 +32,7 @@ pub fn server_default(key: &str) -> Option<&'static Value> {
 
 /// Whether a key belongs to this device (`ClientSettings`) rather than the server.
 pub fn is_client_key(key: &str) -> bool {
-    DEFAULTS["client"].get(key).is_some() && key != "favorites" && key != "providerModelPreferences"
+    client_default(key).is_some() && key != "favorites" && key != "providerModelPreferences"
 }
 
 /// `DEFAULT_UNIFIED_SETTINGS[key]`.
@@ -48,6 +58,9 @@ fn path() -> Option<std::path::PathBuf> {
 impl ClientSettings {
     fn load() -> Self {
         let mut values = DEFAULTS["client"].as_object().cloned().unwrap_or_default();
+        if let Some(local) = LOCAL.as_object() {
+            values.extend(local.clone());
+        }
         if let Some(saved) = path()
             .and_then(|path| std::fs::read_to_string(path).ok())
             .and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok())

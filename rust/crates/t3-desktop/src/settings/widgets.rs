@@ -4,7 +4,7 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, BoxShadow, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, div, point, px,
+    ParentElement, SharedString, Stateful, Styled, div, point, px,
 };
 
 use crate::theme::{RADIUS, RADIUS_XL, Theme};
@@ -15,6 +15,20 @@ pub fn fade(color: Hsla, factor: f32) -> Hsla {
     let mut color = color;
     color.a *= factor;
     color
+}
+
+/// `top` composited over an opaque `bottom`. GPUI paints a box shadow under a translucent fill,
+/// so a shadowed surface takes its blended colour as an opaque fill instead.
+pub fn over(top: Hsla, bottom: Hsla) -> Hsla {
+    let (t, b) = (top.to_rgb(), bottom.to_rgb());
+    let mix = |a: f32, b: f32| a * top.a + b * (1. - top.a);
+    gpui_kit::Rgba {
+        r: mix(t.r, b.r),
+        g: mix(t.g, b.g),
+        b: mix(t.b, b.b),
+        a: 1.,
+    }
+    .into()
 }
 
 /// `bg-sidebar` behind the settings navigation.
@@ -106,7 +120,11 @@ pub fn group(rows: Vec<AnyElement>, theme: &Theme) -> Div {
         .rounded(RADIUS_XL)
         .border_1()
         .border_color(fade(theme.border, 0.6))
-        .bg(fade(theme.card, 0.4))
+        .bg(if theme.is_dark() {
+            fade(theme.card, 0.4)
+        } else {
+            over(fade(theme.card, 0.4), theme.background)
+        })
         .shadow(shadow_xs(theme))
         .children(rows.into_iter().enumerate().map(move |(index, row)| {
             div()
@@ -300,9 +318,9 @@ pub fn field_bg(theme: &Theme) -> Hsla {
 /// `SelectTrigger size="sm"`: 28px, `px-2.5`, text-sm, a 14px chevron at 70% on the right.
 pub fn select_trigger(
     id: impl Into<ElementId>,
+    lead: Option<AnyElement>,
     label: impl Into<SharedString>,
     width: f32,
-    open: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
     let hover = if theme.is_dark() {
@@ -323,7 +341,7 @@ pub fn select_trigger(
         .pr(px(10.))
         .rounded(RADIUS)
         .border_1()
-        .border_color(if open { theme.ring() } else { theme.input })
+        .border_color(theme.input)
         .bg(field_bg(theme))
         .shadow(shadow_xs(theme))
         .text_sm()
@@ -333,14 +351,23 @@ pub fn select_trigger(
         .hover(move |style| style.bg(hover))
         .child(
             div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
                 .flex_1()
                 .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(label.into()),
+                .children(lead)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(label.into()),
+                ),
         )
-        .child(icon("chevron-down", px(14.), theme.foreground).opacity(0.7))
+        .child(icon("chevron-down", px(14.), fade(theme.foreground, 0.7)).flex_none())
 }
 
 /// `Button variant="outline"` at a given size: `xs` 24px/12px text, `sm` 28px/14px.
@@ -542,6 +569,7 @@ pub fn kbd(label: impl Into<SharedString>, theme: &Theme) -> Div {
 /// A menu row inside a select or dropdown popup (`SelectItem`, `MenuItem`): 32px, text-sm.
 pub fn menu_item(
     id: impl Into<ElementId>,
+    lead: Option<AnyElement>,
     label: impl Into<SharedString>,
     selected: bool,
     check: bool,
@@ -571,5 +599,6 @@ pub fn menu_item(
                     .children(selected.then(|| icon("check", px(16.), theme.foreground))),
             )
         })
+        .children(lead)
         .child(div().flex_1().min_w_0().whitespace_nowrap().child(label.into()))
 }

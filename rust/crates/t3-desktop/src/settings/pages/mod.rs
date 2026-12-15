@@ -1,5 +1,7 @@
 //! The settings pages and the row builders they share.
 
+mod chat;
+mod diffs;
 mod general;
 
 use gpui_kit::prelude::FluentBuilder as _;
@@ -27,6 +29,8 @@ pub fn render(
 ) -> Vec<AnyElement> {
     match view.page {
         Page::General => general::render(view, theme, window, cx),
+        Page::Chat => chat::render(view, theme, window, cx),
+        Page::Diffs => diffs::render(view, theme, window, cx),
         page => vec![unported(page, theme)],
     }
 }
@@ -40,14 +44,44 @@ fn unported(page: Page, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-/// One option of a select: the stored value and its label.
-pub type Choice = (Value, &'static str);
+/// One option of a select.
+#[derive(Clone)]
+pub struct Choice {
+    pub value: Value,
+    pub label: SharedString,
+    /// What the trigger shows when this option is picked, if not the label.
+    pub selected_label: Option<SharedString>,
+    /// Colour dots before the label (the diff colour schemes).
+    pub swatches: Vec<gpui_kit::Hsla>,
+    pub disabled: bool,
+}
+
+impl Choice {
+    pub fn new(value: impl Into<Value>, label: impl Into<SharedString>) -> Self {
+        Self {
+            value: value.into(),
+            label: label.into(),
+            selected_label: None,
+            swatches: Vec::new(),
+            disabled: false,
+        }
+    }
+}
 
 pub fn choices(pairs: &[(&'static str, &'static str)]) -> Vec<Choice> {
     pairs
         .iter()
-        .map(|(value, label)| (Value::from(*value), *label))
+        .map(|(value, label)| Choice::new(*value, *label))
         .collect()
+}
+
+fn swatch_row(swatches: &[gpui_kit::Hsla]) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_1()
+        .children(swatches.iter().map(|color| div().size(px(8.)).rounded_full().bg(*color)))
 }
 
 /// `(label, changed)` for every device setting `useSettingsRestore` resets that this client keeps.
@@ -137,6 +171,61 @@ pub fn apply_restore_defaults(cx: &mut App) {
 }
 
 impl SettingsView {
+    /// `AdvancedSettings`: a folded "Advanced" row closing a group; its rows show when open.
+    pub fn advanced(
+        &self,
+        id: &str,
+        rows: Vec<AnyElement>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let open = self.unfolded.contains(id);
+        let muted = theme.muted_foreground;
+        let foreground = theme.foreground;
+        let fold_id = id.to_owned();
+        let divider = widgets::fade(theme.border, 0.5);
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id}-advanced")))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_h(px(40.))
+                    .px_4()
+                    .text_xs()
+                    .line_height(px(16.))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(muted)
+                    .cursor_pointer()
+                    .hover(move |style| style.text_color(foreground))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(&fold_id, cx)))
+                    .child(crate::ui::icon(
+                        if open { "chevron-down" } else { "chevron-right" },
+                        px(14.),
+                        muted,
+                    ))
+                    .child("Advanced"),
+            )
+            .when(open, |fold| {
+                fold.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .border_t_1()
+                        .border_color(divider)
+                        .children(rows.into_iter().enumerate().map(move |(index, row)| {
+                            div()
+                                .when(index > 0, |row| row.border_t_1().border_color(divider))
+                                .child(row)
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
     /// The reset button a row shows while its value differs from the default.
     pub fn reset_for(
         &self,
@@ -227,40 +316,46 @@ impl SettingsView {
     ) -> AnyElement {
         let menu_id = SharedString::from(format!("{id}-select"));
         let open = self.open_menu.as_ref() == Some(&menu_id);
-        let label = options
-            .iter()
-            .find(|(value, _)| value == current)
-            .map_or_else(
-                || current.as_str().unwrap_or_default().to_owned(),
-                |(_, label)| (*label).to_owned(),
-            );
-        let trigger = widgets::select_trigger(menu_id.clone(), label, width, open, theme).on_click(
-            cx.listener({
-                let menu_id = menu_id.clone();
-                move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
-            }),
+        let picked = options.iter().find(|choice| &choice.value == current);
+        let label: SharedString = picked.map_or_else(
+            || SharedString::from(current.as_str().unwrap_or_default().to_owned()),
+            |choice| choice.selected_label.clone().unwrap_or(choice.label.clone()),
         );
+        let swatches = picked.map(|choice| choice.swatches.clone()).unwrap_or_default();
+        let lead = (!swatches.is_empty()).then(|| swatch_row(&swatches).into_any_element());
+        let trigger = widgets::select_trigger(menu_id.clone(), lead, label, width, theme).on_click(cx.listener({
+            let menu_id = menu_id.clone();
+            move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
+        }));
         let popup = open.then(|| {
             let rows: Vec<AnyElement> = options
                 .into_iter()
                 .enumerate()
-                .map(|(index, (value, label))| {
-                    let selected = &value == current;
+                .map(|(index, choice)| {
+                    let selected = &choice.value == current;
                     let on_pick = on_pick.clone();
-                    widgets::menu_item(
+                    let value = choice.value.clone();
+                    let lead = (!choice.swatches.is_empty())
+                        .then(|| swatch_row(&choice.swatches).into_any_element());
+                    let row = widgets::menu_item(
                         SharedString::from(format!("{id}-option-{index}")),
-                        label,
+                        lead,
+                        choice.label.clone(),
                         selected,
                         false,
                         theme,
                     )
-                    .when(selected, |row| row.bg(theme.accent))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_menu = None;
-                        on_pick(this, value.clone(), cx);
-                        cx.notify();
-                    }))
-                    .into_any_element()
+                    .when(selected, |row| row.bg(theme.accent));
+                    if choice.disabled {
+                        row.opacity(0.64).into_any_element()
+                    } else {
+                        row.on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_menu = None;
+                            on_pick(this, value.clone(), cx);
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                    }
                 })
                 .collect();
             deferred(

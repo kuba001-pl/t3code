@@ -336,6 +336,30 @@ fn search(query: &str, available: impl Fn(&SearchItem) -> bool) -> Vec<&'static 
     hits.into_iter().map(|(item, _, _)| item).collect()
 }
 
+/// Whether this client lists a search item: the web app in a browser shows no desktop-only,
+/// release-channel, macOS or Windows rows, and gates others on server features.
+pub fn available(item: &SearchItem, settings: &Value) -> bool {
+    let flag = |name: &str| item.flags.get(name).and_then(Value::as_bool) == Some(true);
+    let secret_providers = secret_providers_enabled(settings);
+    let mcp_gateway = settings["mcpGatewayEnabled"].as_bool() == Some(true);
+    !(flag("desktopOnly")
+        || flag("releaseChannelOnly")
+        || flag("macOnly")
+        || flag("windowsOnly")
+        || flag("cloudOnly")
+        || flag("wslAvailableOnly")
+        || flag("managedTunnelOnly")
+        || flag("peerLinksOnly")
+        || flag("localBackendManagementOnly")
+        || (flag("secretProvidersOnly") && !secret_providers)
+        || (flag("mcpGatewayOnly") && !mcp_gateway))
+}
+
+/// Every search item this client lists, in the web's order.
+pub fn search_items(settings: &Value) -> Vec<&'static SearchItem> {
+    SEARCH.iter().filter(|item| available(item, settings)).collect()
+}
+
 /// A page's server data.
 #[derive(Clone)]
 pub enum Load {
@@ -346,6 +370,24 @@ pub enum Load {
 
 pub enum SettingsEvent {
     Close,
+    /// A destructive step the workspace's confirm dialog asks about first.
+    Confirm {
+        title: SharedString,
+        description: SharedString,
+        action: ConfirmAction,
+    },
+}
+
+/// What a confirmed `SettingsEvent::Confirm` runs.
+#[derive(Clone)]
+pub enum ConfirmAction {
+    RestoreDefaults,
+    /// A server call, then a reload of the page data under `reload`.
+    Rpc {
+        method: &'static str,
+        payload: Value,
+        reload: Option<String>,
+    },
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -412,6 +454,42 @@ impl SettingsView {
         };
         view.page_opened(cx);
         view
+    }
+
+    /// Runs what a confirmed `SettingsEvent::Confirm` asked about.
+    pub fn run_confirmed(&mut self, action: ConfirmAction, cx: &mut Context<Self>) {
+        match action {
+            ConfirmAction::RestoreDefaults => {
+                pages::apply_restore_defaults(cx);
+                self.inputs.clear();
+                cx.notify();
+            }
+            ConfirmAction::Rpc {
+                method,
+                payload,
+                reload,
+            } => {
+                let view = cx.entity().downgrade();
+                self.session.update(cx, |session, cx| {
+                    session.rpc(method, payload, cx, move |_, result, cx| {
+                        if let Err(error) = &result {
+                            crate::toast::show(
+                                crate::toast::Toast::new(crate::toast::Kind::Error, "Action failed")
+                                    .description(error.clone()),
+                                cx,
+                            );
+                        }
+                        if let Some(key) = reload {
+                            let _ = view.update(cx, |view, cx| {
+                                view.data.remove(&key);
+                                pages::opened(view, cx);
+                                cx.notify();
+                            });
+                        }
+                    });
+                });
+            }
+        }
     }
 
     pub fn leave(&mut self, cx: &mut Context<Self>) {
@@ -597,23 +675,7 @@ impl SettingsView {
     }
 
     fn available(&self, item: &SearchItem, cx: &gpui_kit::App) -> bool {
-        let session = self.session.read(cx);
-        let flag = |name: &str| item.flags.get(name).and_then(Value::as_bool) == Some(true);
-        let settings = &session.server_settings;
-        let secret_providers = secret_providers_enabled(settings);
-        let mcp_gateway = settings["mcpGatewayEnabled"].as_bool() == Some(true);
-        // The web app in a browser: no desktop-only, release-channel, Windows or macOS rows.
-        !(flag("desktopOnly")
-            || flag("releaseChannelOnly")
-            || flag("macOnly")
-            || flag("windowsOnly")
-            || flag("cloudOnly")
-            || flag("wslAvailableOnly")
-            || flag("managedTunnelOnly")
-            || flag("peerLinksOnly")
-            || flag("localBackendManagementOnly")
-            || (flag("secretProvidersOnly") && !secret_providers)
-            || (flag("mcpGatewayOnly") && !mcp_gateway))
+        available(item, &self.session.read(cx).server_settings)
     }
 
     fn nav_pages(&self, cx: &gpui_kit::App) -> Vec<(&'static str, bool, Vec<Page>)> {
@@ -715,10 +777,20 @@ impl SettingsView {
         }
     }
 
+    /// Types a query into the navigation search (automation).
+    #[cfg_attr(not(automation), allow(dead_code))]
+    pub fn set_search(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = text.to_owned();
+        self.search
+            .update(cx, |search, cx| search.set_value(text, window, cx));
+        self.search_index = 0;
+        cx.notify();
+    }
+
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |search, cx| {
             search.focus(window, cx);
-            search.select_all(&gpui_kit::component::input::SelectAll, window, cx);
+            search.select_all(window, cx);
         });
     }
 
@@ -1023,8 +1095,7 @@ fn secret_providers_enabled(settings: &Value) -> bool {
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
-        let dark = theme.is_dark();
-        let backdrop = theme.background.opacity(if dark { 0.64 } else { 0.6 });
+        let backdrop = crate::ui::backdrop(&theme);
         let viewport = window.viewport_size();
         // `sm:p-6 lg:p-10`; the popup stops at 80rem x 60rem.
         let inset = if viewport.width >= px(1024.) {
@@ -1038,7 +1109,8 @@ impl Render for SettingsView {
         let header = self.header(&theme, cx);
         let content = pages::render(self, &theme, window, cx);
         let shadow = BoxShadow {
-            color: gpui_kit::black().opacity(0.4 * 0.25),
+            // `shadow-2xl/40`.
+            color: gpui_kit::black().opacity(0.4),
             offset: point(px(0.), px(25.)),
             blur_radius: px(50.),
             spread_radius: px(-12.),

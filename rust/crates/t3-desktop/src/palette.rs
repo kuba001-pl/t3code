@@ -55,6 +55,8 @@ enum Act {
     Thread(ThreadId),
     Project(ProjectId),
     Appearance(AppearanceMode),
+    /// Opens settings on a page path.
+    Settings(&'static str),
     /// An action on the open thread (`useCommandPaletteThreadActions`).
     OnThread(ThreadId, ThreadAct),
     /// Local folder: browse from `addProjectBaseDirectory`.
@@ -147,6 +149,8 @@ pub enum PaletteEvent {
     Close { focus_composer: bool },
     /// Delete asks first (`confirmThreadDelete` defaults on).
     ConfirmDelete { thread_id: ThreadId, title: String },
+    /// Close, then open settings on this path.
+    OpenSettings(&'static str),
 }
 
 /// The folder listing for the typed directory (`filesystem.browse`).
@@ -672,6 +676,14 @@ impl Palette {
             ],
             None,
             Act::Open(View::AddProject),
+        ));
+        items.push(plain_item(
+            "action:settings",
+            "settings",
+            "Open settings",
+            &["settings", "preferences", "configuration", "keybindings"],
+            None,
+            Act::Settings("/settings"),
         ));
         items.push(Item {
             key: "action:change-appearance".into(),
@@ -1247,6 +1259,33 @@ impl Palette {
                 label: "Projects",
                 items: self.project_items(session, "project", None),
             });
+            // `useCommandPaletteSettingsItems`: every setting, under "Settings".
+            searchable.push(Group {
+                label: "Settings",
+                items: crate::settings::search_items(&session.server_settings)
+                    .into_iter()
+                    .map(|setting| {
+                        let page = crate::settings::Page::from_path(&setting.to)
+                            .unwrap_or(crate::settings::Page::General);
+                        let mut terms = vec![setting.title.clone(), page.label().to_owned()];
+                        terms.extend(setting.search_terms.iter().cloned());
+                        Item {
+                            key: format!("setting:{}", setting.id),
+                            icon: ItemIcon::Lucide("settings"),
+                            title: setting.title.clone().into(),
+                            bold: None,
+                            terms,
+                            detail: Detail::Inline(page.label().to_owned()),
+                            timestamp: None,
+                            shortcut: None,
+                            submenu: false,
+                            secondary: setting.secondary,
+                            disabled: false,
+                            act: Act::Settings(page.path()),
+                        }
+                    })
+                    .collect(),
+            });
         }
         let threads_match = searchable
             .iter()
@@ -1344,6 +1383,10 @@ impl Palette {
             Act::Appearance(mode) => {
                 crate::set_appearance_mode(mode, cx);
                 false
+            }
+            Act::Settings(path) => {
+                cx.emit(PaletteEvent::OpenSettings(path));
+                return;
             }
         };
         cx.emit(PaletteEvent::Close { focus_composer });
@@ -2100,7 +2143,7 @@ impl Render for Palette {
             .max(viewport * 0.1)
             .max(px(16.));
         let dark = theme.is_dark();
-        let backdrop = theme.background.opacity(if dark { 0.64 } else { 0.6 });
+        let backdrop = crate::ui::backdrop(&theme);
         let border = if dark {
             gpui_kit::white().opacity(0.08)
         } else {

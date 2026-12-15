@@ -258,3 +258,12 @@ pub fn scrollbar(
                 }),
         )
 }
+
+/// `dialog-backdrop`: `background` at 64% (dark) or 60% (light) over a 4px blur. GPUI can't blur,
+/// and the blur darkens the dark page further (bright text spreads into the black around it), so
+/// dark dims to 69%, which matches the web's measured backdrop luminance; light measures equal.
+pub fn backdrop(theme: &Theme) -> Hsla {
+    theme
+        .background
+        .opacity(if theme.is_dark() { 0.69 } else { 0.6 })
+}
