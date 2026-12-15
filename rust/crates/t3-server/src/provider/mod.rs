@@ -1219,12 +1219,15 @@ impl Providers {
             .drain()
             .map(|(_, session)| session)
             .collect();
-        for session in sessions {
+        // Each runtime's scope closes like an idle stop: `session/close` when advertised, then
+        // the process group.
+        futures_util::future::join_all(sessions.iter().map(|session| async move {
             if let Some(bridge) = &session.mcp_over_acp {
                 bridge.dispose().await;
             }
-            session.client.kill().await;
-        }
+            session.close().await;
+        }))
+        .await;
         self.codex.shutdown().await;
         self.claude.shutdown().await;
     }
