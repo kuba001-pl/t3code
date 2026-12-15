@@ -188,7 +188,7 @@ fn subagent_context(browser: bool, device: bool) -> Option<String> {
 }
 
 /// The Agent SDK version T3 runs Claude through (`CLAUDE_AGENT_SDK_VERSION`, set by the SDK).
-const AGENT_SDK_VERSION: &str = "0.3.321";
+pub(crate) const AGENT_SDK_VERSION: &str = "0.3.321";
 
 /// `request_secret` can wait an hour; exceed Claude's default 60 s MCP timeout.
 const T3_MCP_TOOL_TIMEOUT_MS: u64 = 65 * 60 * 1000;

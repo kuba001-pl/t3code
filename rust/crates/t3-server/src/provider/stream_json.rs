@@ -38,6 +38,21 @@ pub struct StreamJsonClient {
     waiters: Waiters,
 }
 
+const CLAUDE_HOST_SESSION_VARIABLES: &[&str] = &[
+    "CLAUDECODE",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_HOST_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_DESKTOP_APP_VERSION",
+    "CLAUDE_EFFORT",
+    "CLAUDE_PID",
+    "CLAUDE_AGENT_SDK_VERSION",
+];
+
 fn request_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..11].to_owned()
 }
@@ -50,14 +65,17 @@ impl StreamJsonClient {
         env: &[(String, String)],
     ) -> Result<(Arc<Self>, Inbound), StreamError> {
         let mut command = Command::new(binary);
+        command.args(args).current_dir(cwd);
+        // `mergeClaudeProcessEnvironment`: a claude spawned with a launching Claude Code
+        // session's variables would act as part of that session.
+        for name in CLAUDE_HOST_SESSION_VARIABLES {
+            command.env_remove(name);
+        }
         command
-            .args(args)
-            .current_dir(cwd)
+            .env_remove("ELECTRON_RUN_AS_NODE")
+            .env_remove("FORCE_CODE_TERMINAL")
+            .env("CLAUDE_CODE_ENTRYPOINT", "t3-code")
             .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-            // The SDK marks its child as an SDK session; a nested Claude Code would otherwise
-            // inherit an outer session's identity.
-            .env("CLAUDE_CODE_ENTRYPOINT", "sdk-ts")
-            .env_remove("CLAUDECODE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

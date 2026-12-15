@@ -22,6 +22,8 @@ pub mod instructions;
 pub mod mcp;
 pub mod mcp_bridge;
 pub mod status;
+mod status_flavors;
+mod status_merge;
 pub mod stream_json;
 pub mod streaming;
 pub mod text_generation;
@@ -621,10 +623,15 @@ impl Providers {
         {
             let mut current = session.model.lock().await;
             if *current != model {
+                let cwd = lock(&session.payload)["cwd"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
                 acp_flavor::Configurer {
                     client: &session.client,
                     session_id: &session.native_id(),
                     state: &session.config,
+                    cwd: &cwd,
                 }
                 .switch_model(&session.flavor, &model)
                 .await?;
@@ -935,6 +942,7 @@ impl Providers {
             client: &client,
             session_id: &native_id,
             state: &config,
+            cwd: &start.cwd,
         }
         .configure(
             &flavor,
@@ -958,7 +966,7 @@ impl Providers {
             "status": "ready",
             "cwd": start.cwd,
             "model": model,
-            "capabilities": acp_capabilities(),
+            "capabilities": flavor.capabilities(&initialize, &setup),
             "createdAt": now,
             "updatedAt": now,
             "lastError": null,

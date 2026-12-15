@@ -187,7 +187,8 @@ impl AcpClient {
             Arc::new(Self {
                 stdin: Mutex::new(Some(stdin)),
                 jsonrpc_member: spec.jsonrpc_member,
-                next_id: AtomicI64::new(1),
+                // effect's RPC client numbers ACP requests from 2^30, as T3's agents see them.
+                next_id: AtomicI64::new(if spec.jsonrpc_member { 1 << 30 } else { 1 }),
                 pending,
                 child: Mutex::new(child),
             }),

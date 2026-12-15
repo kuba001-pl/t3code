@@ -85,6 +85,10 @@ pub struct ClaudeTurn {
     /// `(message id, block index)` → segment key, from the stream's content blocks.
     blocks: HashMap<(String, i64), String>,
     counters: HashMap<(String, &'static str), usize>,
+    /// Text blocks each message's snapshots carried so far (`assistant.snapshotBlockIndex`).
+    snapshot_text_index: HashMap<String, usize>,
+    /// Assistant snapshot uuids already handled (`reasoning.snapshots`).
+    snapshots: std::collections::HashSet<String>,
     current_message: Option<String>,
     tools: HashMap<String, Tool>,
     turn_started_at: String,
@@ -394,6 +398,8 @@ impl ClaudeTurn {
             segments: Vec::new(),
             blocks: HashMap::new(),
             counters: HashMap::new(),
+            snapshot_text_index: HashMap::new(),
+            snapshots: std::collections::HashSet::new(),
             current_message: None,
             tools: HashMap::new(),
             turn_started_at: now_iso(),
@@ -493,7 +499,7 @@ impl ClaudeTurn {
                 self.on_stream_event(&message["event"])
             }
             Some("assistant") if message["parent_tool_use_id"].is_null() => {
-                self.on_assistant(&message["message"])
+                self.on_assistant(&message["message"], message["uuid"].as_str())
             }
             Some("user") if message["parent_tool_use_id"].is_null() => {
                 self.on_user(&message["message"])
@@ -630,7 +636,7 @@ impl ClaudeTurn {
         vec![self.turn_event(self.provider_turn())]
     }
 
-    fn on_assistant(&mut self, message: &Value) -> Vec<Event> {
+    fn on_assistant(&mut self, message: &Value, uuid: Option<&str>) -> Vec<Event> {
         let message_id = message["id"].as_str().unwrap_or_default().to_owned();
         let mut events = Vec::new();
         // Token usage and model ride on every assistant message, reported before its content.
@@ -669,14 +675,34 @@ impl ClaudeTurn {
                 }
             }
         }
+        // A repeated snapshot frame must not re-emit its text.
+        let fresh = uuid.is_none_or(|uuid| self.snapshots.insert(uuid.to_owned()));
+        // Snapshot text the stream did not deliver; all of it when none streamed, under the
+        // snapshot's uuid (`unstreamedSnapshotText`, `assistantTextFromSdkMessage`).
+        let mut unstreamed = Vec::new();
+        let mut streamed_any = false;
         for block in message["content"].as_array().into_iter().flatten() {
             match block["type"].as_str() {
-                Some("text" | "thinking") => {
-                    let kind = if block["type"] == "text" {
-                        TextKind::Text
-                    } else {
-                        TextKind::Thinking
-                    };
+                Some("text") if fresh => {
+                    let index = self
+                        .snapshot_text_index
+                        .entry(message_id.clone())
+                        .or_insert(0);
+                    let key = format!("{message_id}:text:{index}");
+                    *index += 1;
+                    let text = block["text"].as_str().unwrap_or_default().to_owned();
+                    if !self.segments.iter().any(|s| s.key == key) {
+                        unstreamed.push(text);
+                        continue;
+                    }
+                    streamed_any = true;
+                    if text.is_empty() {
+                        continue;
+                    }
+                    events.extend(self.write_segment(&key, true, Some(text)));
+                }
+                Some("thinking") => {
+                    let kind = TextKind::Thinking;
                     let text = block["text"]
                         .as_str()
                         .or_else(|| block["thinking"].as_str())
@@ -688,9 +714,6 @@ impl ClaudeTurn {
                         .find(|s| s.message_id == message_id && s.kind == kind && !s.completed)
                         .map(|s| s.key.clone())
                         .unwrap_or_else(|| self.open_segment(&message_id, kind));
-                    if text.is_empty() && kind == TextKind::Text {
-                        continue;
-                    }
                     events.extend(self.write_segment(&key, true, Some(text)));
                 }
                 Some("tool_use") => {
@@ -708,6 +731,33 @@ impl ClaudeTurn {
                 }
                 _ => {}
             }
+        }
+        let text = if streamed_any {
+            unstreamed.concat()
+        } else {
+            message["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|block| block["type"] == "text")
+                .filter_map(|block| block["text"].as_str())
+                .collect::<String>()
+        };
+        if let Some(uuid) = uuid
+            && fresh
+            && !text.is_empty()
+            && (streamed_any || !unstreamed.is_empty())
+        {
+            self.segments.push(Segment {
+                key: uuid.to_owned(),
+                kind: TextKind::Text,
+                message_id: message_id.clone(),
+                started_at: now_iso(),
+                text: String::new(),
+                dirty: false,
+                completed: false,
+            });
+            events.extend(self.write_segment(uuid, true, Some(text)));
         }
         events
     }

@@ -63,7 +63,7 @@ fn binary(config: &Value, default: &str) -> String {
 }
 
 /// The instance's `environment` variables (`mergeProviderInstanceEnvironment`).
-fn instance_env(instance: &Value) -> Vec<(String, String)> {
+pub(crate) fn instance_env(instance: &Value) -> Vec<(String, String)> {
     let mut env = Vec::new();
     match &instance["environment"] {
         Value::Object(map) => {
@@ -144,7 +144,7 @@ impl Flavor {
     }
 
     /// The `clientCapabilities` T3 advertises (`makeRuntimeInput` + `initializeClientCapabilities`).
-    fn client_capabilities(&self) -> Value {
+    pub(crate) fn client_capabilities(&self) -> Value {
         let mut elicitation = json!({"form": {}});
         if self.url_elicitation {
             elicitation["url"] = json!({});
@@ -168,6 +168,32 @@ impl Flavor {
             self.client_capabilities(),
             json!({"name": "t3-code", "version": "0.0.0"}),
         )
+    }
+
+    /// `negotiatedCapabilities` over the flavor's declared capabilities. Steering in place,
+    /// subagents and forks stay off: this server does not run them for ACP agents yet, so it
+    /// declares them unsupported and orchestration restarts or hands off instead.
+    pub fn capabilities(&self, initialize: &Value, setup: &Value) -> Value {
+        let mut capabilities = super::acp_capabilities();
+        match self.kind {
+            FlavorKind::Fx => {
+                capabilities["turns"]["activeSteeringAcceptsAttachments"] = json!(false);
+            }
+            FlavorKind::Kiro => {
+                capabilities["turns"]["activeSteeringInterruptsTools"] = json!(false);
+                capabilities["turns"]["activeSteeringAcceptsAttachments"] = json!(false);
+            }
+            FlavorKind::Generic => {}
+        }
+        let agent = &initialize["agentCapabilities"];
+        let can_load = agent["loadSession"] == true;
+        let can_switch = self.kind == FlavorKind::Kiro
+            || ConfigState::from_setup(setup).model_option().is_some()
+            || !setup["models"].is_null();
+        capabilities["sessions"]["supportsModelSwitchInSession"] = json!(can_switch);
+        capabilities["threads"]["canReadThreadSnapshot"] = json!(can_load);
+        capabilities["checkpointing"]["providerCanReadConversationSnapshot"] = json!(can_load);
+        capabilities
     }
 
     /// `sessionSetupFields` + `mcpServers` for `session/new`, `session/load` and `session/resume`.
@@ -435,6 +461,8 @@ pub struct Configurer<'a> {
     pub client: &'a AcpClient,
     pub session_id: &'a str,
     pub state: &'a std::sync::Mutex<ConfigState>,
+    /// The session's folder (`fx status` reads that folder's settings).
+    pub cwd: &'a str,
 }
 
 impl Configurer<'_> {
@@ -546,7 +574,7 @@ impl Configurer<'_> {
     /// A model change on a live session.
     pub async fn switch_model(&self, flavor: &Flavor, model: &str) -> Result<(), AcpError> {
         match flavor.kind {
-            FlavorKind::Fx => self.apply_fx_model(model).await,
+            FlavorKind::Fx => self.apply_fx_model(flavor, model).await,
             FlavorKind::Kiro => {
                 self.apply_kiro(&Selection {
                     model,
@@ -576,7 +604,7 @@ impl Configurer<'_> {
         let mut owned: &[&str] = &[];
         match flavor.kind {
             FlavorKind::Fx => {
-                self.apply_fx_model(model).await?;
+                self.apply_fx_model(flavor, model).await?;
                 if selection.string_option("effort").is_none() {
                     let state = self.snapshot();
                     if state.option("effort").is_some_and(|o| {
@@ -688,40 +716,91 @@ impl Configurer<'_> {
         self.set_option("mode", json!(target), true).await
     }
 
-    /// `applyFxModelSelection` for an explicit `backend:model` or model slug ("Default" keeps the
-    /// session's model; `fx status` resolution is not ported).
-    async fn apply_fx_model(&self, requested: &str) -> Result<(), AcpError> {
-        if requested.is_empty() || requested == "default" {
-            return Ok(());
-        }
-        let state = self.snapshot();
-        let backends = state
-            .option("provider")
+    /// `applyFxModelSelection`: "Default" runs what `fx status` names for the session's folder;
+    /// a failed write restores the backend and model the session had.
+    async fn apply_fx_model(&self, flavor: &Flavor, requested: &str) -> Result<(), AcpError> {
+        let original = self.snapshot();
+        let backend_option = original.option("provider").cloned();
+        let original_backend = backend_option
+            .as_ref()
+            .and_then(|o| o["currentValue"].as_str())
+            .map(str::to_owned);
+        let original_model = original
+            .option("model")
+            .and_then(|o| o["currentValue"].as_str())
+            .map(str::to_owned);
+        let backends = backend_option
+            .as_ref()
             .map(select_values)
             .unwrap_or_default();
-        let (backend, model) = match requested.split_once(':') {
-            Some((backend, model))
-                if !backend.is_empty() && backends.iter().any(|b| b == backend) =>
-            {
-                (Some(backend), model)
-            }
-            _ => (None, requested),
+        let is_default = requested.is_empty() || requested == "default";
+        let target: Option<(Option<String>, String)> = if is_default {
+            fx_default_choice(flavor, self.cwd)
+                .await
+                .map(|(backend, model)| (Some(backend), model))
+        } else {
+            Some(match requested.split_once(':') {
+                Some((backend, model))
+                    if !backend.is_empty() && backends.iter().any(|b| b == backend) =>
+                {
+                    (Some(backend.to_owned()), model.to_owned())
+                }
+                _ => (None, requested.to_owned()),
+            })
         };
-        if let Some(backend) = backend
-            && state
-                .option("provider")
-                .is_some_and(|o| o["currentValue"] != backend)
+        let target_backend = target.as_ref().and_then(|(backend, _)| backend.clone());
+        let can_select_backend = match &target_backend {
+            None => true,
+            Some(backend) => {
+                backend_option.is_some()
+                    && (original_backend.as_deref() == Some(backend.as_str())
+                        || backends.iter().any(|b| b == backend))
+            }
+        };
+        let changing_backend = target_backend.is_some()
+            && backend_option.is_some()
+            && can_select_backend
+            && target_backend != original_backend;
+        let result = async {
+            if changing_backend && let Some(backend) = &target_backend {
+                self.set_option("provider", json!(backend), true).await?;
+            }
+            let state = self.snapshot();
+            let model_option = state.option("model");
+            let current = model_option.and_then(|o| o["currentValue"].as_str());
+            let Some((_, model)) = &target else {
+                return Ok(());
+            };
+            if Some(model.as_str()) == current || (is_default && !can_select_backend) {
+                return Ok(());
+            }
+            if is_default && !model_option.is_some_and(|o| select_values(o).contains(model)) {
+                return Err(AcpError::Rpc {
+                    code: -32602,
+                    message: "The default fx model is unavailable on its configured backend."
+                        .to_owned(),
+                });
+            }
+            self.set_option("model", json!(model), true).await
+        }
+        .await;
+        if result.is_err()
+            && changing_backend
+            && let Some(backend) = original_backend
         {
-            self.set_option("provider", json!(backend), false).await?;
+            let _ = self.set_option("provider", json!(backend), true).await;
+            let restored = self
+                .snapshot()
+                .option("model")
+                .and_then(|o| o["currentValue"].as_str())
+                .map(str::to_owned);
+            if let Some(model) = original_model
+                && restored.as_deref() != Some(model.as_str())
+            {
+                let _ = self.set_option("model", json!(model), true).await;
+            }
         }
-        let current = self
-            .snapshot()
-            .option("model")
-            .map(|o| o["currentValue"].clone());
-        if current.as_ref().and_then(Value::as_str) != Some(model) {
-            self.set_option("model", json!(model), false).await?;
-        }
-        Ok(())
+        result
     }
 
     /// `applyKiroModelSelection`: agent, then model (Kiro's "auto" for its default), then effort.
@@ -875,4 +954,43 @@ mod tests {
             json!([])
         );
     }
+}
+
+/// `readFxDefaultChoice`: the backend and model `fx status --json` names for `cwd`.
+async fn fx_default_choice(flavor: &Flavor, cwd: &str) -> Option<(String, String)> {
+    let output = tokio::process::Command::new(&flavor.command)
+        .args(["status", "--json"])
+        .current_dir(cwd)
+        .envs(flavor.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), output)
+        .await
+        .ok()?
+        .ok()
+        .filter(|output| output.status.success())?;
+    let status: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let model = status["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())?;
+    let backend = match status["model_source"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => "gateway".to_owned(),
+        Some(source) => [
+            ("gateway", "Vercel AI Gateway"),
+            ("google", "Google"),
+            ("codex", "Codex subscription"),
+            ("grok", "Grok subscription"),
+        ]
+        .iter()
+        .find(|(_, name)| *name == source)
+        .map_or(source, |(id, _)| id)
+        .to_owned(),
+    };
+    Some((backend, model.to_owned()))
 }

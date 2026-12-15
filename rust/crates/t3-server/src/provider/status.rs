@@ -58,7 +58,7 @@ pub fn apply_presentation(provider: &mut Value, instance_id: &str, driver: &str)
         "antigravity" => {
             json!({"showInteractionModeToggle": false, "supportsConversationRollback": true,
             "supportsTextGeneration": false,
-            "supportedRuntimeModes": modes(&["approval-required", "auto-accept-edits", "auto", "full-access"])})
+            "supportedRuntimeModes": modes(&["approval-required", "auto-accept-edits", "full-access"])})
         }
         "acpRegistry" => json!({}),
         _ => json!({"showInteractionModeToggle": false}),
@@ -144,6 +144,63 @@ pub fn apply_presentation(provider: &mut Value, instance_id: &str, driver: &str)
     }
 }
 
+/// What a driver's initial snapshot carries before any probe (`makePending*Provider`,
+/// `buildInitial*ProviderSnapshot`), beyond the presentation.
+pub fn apply_placeholder(provider: &mut Value, driver: &str, instance: Option<&Value>) {
+    let config = instance.map_or(&Value::Null, |instance| &instance["config"]);
+    let home_setting = str_field(config, "homePath")
+        .map(str::trim)
+        .filter(|path| !path.is_empty());
+    stamp_setup(provider, driver, config);
+    match driver {
+        "codex" => {
+            let home = codex::expand_home(home_setting.unwrap_or("~/.codex"));
+            provider["continuation"] = json!({"groupKey": format!("codex:home:{home}")});
+        }
+        "claudeAgent" => {
+            let home = match home_setting {
+                Some(path) => codex::expand_home(path),
+                None => std::env::var("CLAUDE_CONFIG_DIR")
+                    .ok()
+                    .map(|dir| dir.trim().to_owned())
+                    .filter(|dir| !dir.is_empty())
+                    .unwrap_or_else(|| codex::expand_home("~/.claude")),
+            };
+            // Two instances reaching one home through a symlink share sessions.
+            let home = std::fs::canonicalize(&home).map_or(home, |path| path.display().to_string());
+            provider["continuation"] = json!({"groupKey": format!("claude:home:{home}")});
+            if provider["models"].as_array().is_some_and(Vec::is_empty) {
+                let mut models = claude_catalog_models(None);
+                mark_legacy(driver, &mut models);
+                provider["models"] = Value::Array(models);
+            }
+        }
+        "antigravity" => {
+            provider["auth"]["type"] = json!("oauth-personal");
+            provider["workspaceSnapshots"] = json!([]);
+        }
+        "fx" | "kiro" => {
+            provider["versionAdvisory"] = json!({"status": "unknown", "currentVersion": null,
+                "latestVersion": null, "updateCommand": null, "canUpdate": false,
+                "canInstallVersion": false, "checkedAt": provider["checkedAt"], "message": null});
+        }
+        _ => {}
+    }
+}
+
+/// The `setup` every snapshot of a driver with in-app install carries (`stampIdentity`): the
+/// vendor installer fills only the default binary path.
+fn stamp_setup(provider: &mut Value, driver: &str, config: &Value) {
+    let binary = str_field(config, "binaryPath").unwrap_or_default().trim();
+    let can_install = match driver {
+        "codex" => binary.is_empty() || binary == "codex",
+        "claudeAgent" => binary.is_empty() || binary == "claude",
+        "antigravity" => binary.is_empty(),
+        _ => return,
+    };
+    provider["setup"] = json!({"canAuthenticate": true, "canInstall": can_install});
+}
+
 /// Manifest models a provider marks legacy.
 fn mark_legacy(driver: &str, models: &mut [Value]) {
     let legacy: Vec<&str> = manifest()["providers"][driver]["models"]
@@ -176,6 +233,7 @@ fn runnable(driver: &str, config: &Value) -> bool {
     match driver {
         "codex" | "claudeAgent" => true,
         "acpRegistry" => str_field(config, "commandPath").is_some(),
+        "fx" | "kiro" => true,
         _ => false,
     }
 }
@@ -216,14 +274,23 @@ impl Status {
             let instance_id = str_field(&placeholder, "instanceId")
                 .unwrap_or_default()
                 .to_owned();
-            let config = configured
-                .get(&instance_id)
-                .and_then(|instance| instance.get("config"))
-                .cloned()
-                .unwrap_or(Value::Null);
-            let cwd = self.config.cwd.clone();
+            let instance = configured.get(&instance_id).cloned().unwrap_or(Value::Null);
+            // Claude's machine probe runs in the state dir (`checkClaudeProviderStatus(stateDir)`).
+            let cwd = if placeholder["driver"] == "claudeAgent" {
+                self.config.state_dir.clone()
+            } else {
+                self.config.cwd.clone()
+            };
+            // The snapshot this probe updates: the last one written, else the pending one.
+            let previous = cached_snapshot(&caches, &instance_id)
+                .filter(|cached| {
+                    cached["driver"] == placeholder["driver"]
+                        && cached["enabled"] == placeholder["enabled"]
+                })
+                .unwrap_or_else(|| placeholder.clone());
             async move {
-                let snapshot = probe_instance(placeholder, &config, &cwd).await;
+                let snapshot = probe_instance(placeholder, &instance, &cwd).await;
+                let snapshot = super::status_merge::merge(Some(&previous), snapshot);
                 (instance_id, snapshot)
             }
         });
@@ -237,7 +304,8 @@ impl Status {
     }
 }
 
-async fn probe_instance(placeholder: Value, config: &Value, cwd: &Path) -> Value {
+async fn probe_instance(placeholder: Value, instance: &Value, cwd: &Path) -> Value {
+    let config = &instance["config"];
     let driver = str_field(&placeholder, "driver")
         .unwrap_or_default()
         .to_owned();
@@ -253,6 +321,8 @@ async fn probe_instance(placeholder: Value, config: &Value, cwd: &Path) -> Value
             "codex" => probe_codex(config, cwd).await,
             "claudeAgent" => probe_claude(config, cwd).await,
             "acpRegistry" if runnable(&driver, config) => probe_acp(config, cwd).await,
+            "fx" => super::status_flavors::probe_fx(instance, cwd).await,
+            "kiro" => super::status_flavors::probe_kiro(instance, cwd).await,
             _ => probe_binary_only(&driver, config, cwd).await,
         }
     })
@@ -276,11 +346,13 @@ async fn probe_instance(placeholder: Value, config: &Value, cwd: &Path) -> Value
     if let Some(models) = snapshot["models"].as_array_mut() {
         mark_legacy(&driver, models);
     }
+    stamp_setup(&mut snapshot, &driver, config);
+    apply_compatibility(&mut snapshot, &driver);
     snapshot
 }
 
 /// `parseCliVersionResult`: the first `x.y.z` in a version banner.
-fn parse_version(text: &str) -> Option<String> {
+pub(super) fn parse_version(text: &str) -> Option<String> {
     text.split(|c: char| c.is_whitespace() || c == '(' || c == ')')
         .map(|token| token.trim_start_matches('v'))
         .find(|token| {
@@ -293,12 +365,21 @@ fn parse_version(text: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-async fn run_version(binary: &str, cwd: &Path) -> Result<(bool, Option<String>), std::io::Error> {
+/// `providerProbeEnvironment`: a mise shim for a missing tool must not download it on every probe.
+pub(super) const PROBE_ENV: (&str, &str) = ("MISE_OFFLINE", "1");
+
+pub(super) async fn run_version(
+    binary: &str,
+    cwd: &Path,
+    env: &[(String, String)],
+) -> Result<(bool, Option<String>), std::io::Error> {
     let output = tokio::time::timeout(
         Duration::from_secs(20),
         Command::new(binary)
             .arg("--version")
             .current_dir(cwd)
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .env(PROBE_ENV.0, PROBE_ENV.1)
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
             .output(),
@@ -309,57 +390,184 @@ async fn run_version(binary: &str, cwd: &Path) -> Result<(bool, Option<String>),
     Ok((output.status.success(), parse_version(&text)))
 }
 
-fn semver(text: &str) -> Option<(u64, u64, u64)> {
-    let core = text.split(['-', '+']).next()?;
-    let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
-    Some((parts.next()??, parts.next()??, parts.next()??))
+/// `parseSemverPrefix`: `major[.minor[.patch]]` with missing parts as zero.
+fn version_triple(text: &str) -> Option<((u64, u64, u64), bool, bool)> {
+    let mut parts = text.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().map(str::parse).transpose().ok()?;
+    let patch = parts.next().map(str::parse).transpose().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((
+        (major, minor.unwrap_or(0), patch.unwrap_or(0)),
+        minor.is_some(),
+        patch.is_some(),
+    ))
 }
 
-/// Whether `version` satisfies a manifest range such as `>=0.156.0 <0.160.0`.
+/// `satisfiesSemverRange`: `||` groups of space-separated comparators.
 fn in_range(version: &str, range: &str) -> bool {
-    let Some(version) = semver(version) else {
+    static VERSION: OnceLock<regex::Regex> = OnceLock::new();
+    let pattern = VERSION.get_or_init(|| {
+        regex::Regex::new(
+            r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$",
+        )
+        .expect("version pattern")
+    });
+    let normalized = version.trim().trim_start_matches('v');
+    let Some(captures) = pattern.captures(normalized) else {
         return false;
     };
-    range.split_whitespace().all(|clause| {
-        let (op, bound) = [">=", "<=", ">", "<", "="]
-            .iter()
-            .find_map(|op| clause.strip_prefix(op).map(|rest| (*op, rest)))
-            .unwrap_or(("=", clause));
-        let Some(bound) = semver(bound) else {
-            return true;
-        };
-        match op {
-            ">=" => version >= bound,
-            "<=" => version <= bound,
-            ">" => version > bound,
-            "<" => version < bound,
-            _ => version == bound,
+    let number = |index: usize| {
+        captures
+            .get(index)
+            .and_then(|m| m.as_str().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let version = (number(1), number(2), number(3));
+    range.split("||").any(|group| {
+        let mut comparators: Vec<String> = Vec::new();
+        let mut pending_op: Option<String> = None;
+        for token in group.split_whitespace() {
+            if ["^", ">=", ">", "<=", "<", "="].contains(&token) {
+                pending_op = Some(token.to_owned());
+                continue;
+            }
+            comparators.push(format!("{}{token}", pending_op.take().unwrap_or_default()));
         }
+        if let Some(op) = pending_op {
+            comparators.push(op);
+        }
+        !comparators.is_empty()
+            && comparators.iter().all(|comparator| {
+                let (op, rest) = ["^", ">=", "<=", ">", "<", "="]
+                    .iter()
+                    .find_map(|op| comparator.strip_prefix(op).map(|rest| (*op, rest)))
+                    .unwrap_or(("=", comparator.as_str()));
+                let Some((target, has_minor, has_patch)) =
+                    version_triple(rest.trim().trim_start_matches('v'))
+                else {
+                    return false;
+                };
+                match op {
+                    "^" => {
+                        if version < target {
+                            false
+                        } else if target.0 > 0 || !has_minor {
+                            version.0 == target.0
+                        } else if target.1 > 0 || !has_patch {
+                            version.0 == 0 && version.1 == target.1
+                        } else {
+                            version.0 == 0 && version.1 == 0 && version.2 == target.2
+                        }
+                    }
+                    ">=" => version >= target,
+                    ">" => version > target,
+                    "<=" => version <= target,
+                    "<" => version < target,
+                    _ => version == target,
+                }
+            })
     })
 }
 
-/// `compatibilityAdvisory` from the manifest's compatibility policy.
-fn compatibility_advisory(driver: &str, version: Option<&str>) -> Option<Value> {
-    let entry = manifest()["compatibility"]
+/// `resolveProviderCompatibility` against the bundled manifest's policies for this release.
+pub(super) fn compatibility_advisory(driver: &str, version: Option<&str>) -> Option<Value> {
+    let policy = manifest()["compatibility"]
         .as_array()?
         .iter()
-        .find(|entry| entry["driver"] == driver)?;
-    let status = version
-        .and_then(|version| {
-            entry["ranges"]
+        .find(|entry| {
+            entry["driver"] == driver
+                && in_range(
+                    codex::CLIENT_VERSION,
+                    entry["t3CodeRange"].as_str().unwrap_or_default(),
+                )
+        })?;
+    let unprefixed = version.map(|version| version.strip_prefix('v').unwrap_or(version));
+    let stable = match (policy["versionPattern"].as_str(), unprefixed) {
+        (Some(pattern), Some(text)) => regex::Regex::new(pattern)
+            .ok()
+            .and_then(|re| re.captures(text))
+            .and_then(|captures| captures.get(1))
+            .map(|m| m.as_str())
+            .filter(|matched| !matched.is_empty())
+            .or(Some(text)),
+        (_, text) => text,
+    };
+    let plain = |text: &str| {
+        let parts: Vec<&str> = text.split('.').collect();
+        parts.len() == 3
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+    };
+    let status = stable
+        .filter(|stable| plain(stable))
+        .and_then(|stable| {
+            policy["ranges"]
                 .as_array()?
                 .iter()
-                .find(|range| in_range(version, range["range"].as_str().unwrap_or_default()))
+                .find(|range| in_range(stable, range["range"].as_str().unwrap_or_default()))
                 .and_then(|range| range["status"].as_str())
         })
         .unwrap_or("unknown");
+    let message = match status {
+        "broken" => {
+            Some("This provider version is known to be incompatible with this T3 Code release.")
+        }
+        "unsupported" => {
+            Some("This provider version is outside the supported range for this T3 Code release.")
+        }
+        "graceful" => {
+            Some("This provider version has limited compatibility with this T3 Code release.")
+        }
+        _ => None,
+    };
+    let recommended_version = policy
+        .get("recommendedVersion")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let recommended_range = policy
+        .get("recommendedRange")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let recommendation = recommended_version.as_str().or(recommended_range.as_str());
+    let message = match (message, recommendation) {
+        (Some(message), Some(recommendation)) => json!(format!("{message} Use {recommendation}.")),
+        (message, _) => json!(message),
+    };
     Some(json!({
         "status": status,
-        "message": null,
-        "recommendedVersion": entry.get("recommendedVersion").cloned().unwrap_or(Value::Null),
-        "recommendedRange": entry["recommendedRange"],
-        "latestVersionStatus": "supported",
+        "message": message,
+        "recommendedVersion": recommended_version,
+        "recommendedRange": recommended_range,
     }))
+}
+
+/// `applyProviderCompatibility`: enabled, installed snapshots carry the advisory for their
+/// version, and for the latest version when one is known.
+fn apply_compatibility(snapshot: &mut Value, driver: &str) {
+    let Value::Object(object) = snapshot else {
+        return;
+    };
+    object.remove("compatibilityAdvisory");
+    if object.get("enabled") != Some(&json!(true)) || object.get("installed") != Some(&json!(true))
+    {
+        return;
+    }
+    let version = object.get("version").and_then(Value::as_str);
+    let Some(mut advisory) = compatibility_advisory(driver, version) else {
+        return;
+    };
+    let latest = object
+        .get("versionAdvisory")
+        .and_then(|advisory| advisory["latestVersion"].as_str())
+        .filter(|latest| !latest.is_empty());
+    if let Some(latest) = latest.and_then(|latest| compatibility_advisory(driver, Some(latest))) {
+        advisory["latestVersionStatus"] = latest["status"].clone();
+    }
+    object.insert("compatibilityAdvisory".into(), advisory);
 }
 
 /// Manifest models that need a newer CLI than the installed one.
@@ -551,7 +759,10 @@ fn codex_usage_window(id: &str, window: &Value) -> Option<Value> {
 }
 
 async fn probe_codex(config: &Value, cwd: &Path) -> Value {
-    let launch = codex::launch(config);
+    let mut launch = codex::launch(config);
+    launch
+        .env
+        .push((PROBE_ENV.0.to_owned(), PROBE_ENV.1.to_owned()));
     let spawned = AcpClient::spawn_with(&Spawn {
         command: &launch.binary,
         args: &launch.args,
@@ -1023,7 +1234,7 @@ fn claude_reported_models(catalog: &[Value], reported: &[Value]) -> Vec<Value> {
 
 async fn probe_claude(config: &Value, cwd: &Path) -> Value {
     let launch = claude::launch_base(config);
-    let version = match run_version(&launch.binary, cwd).await {
+    let version = match run_version(&launch.binary, cwd, &launch.env).await {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return json!({"installed": false, "version": null, "status": "error",
                 "auth": {"status": "unknown"},
@@ -1063,8 +1274,11 @@ async fn probe_claude(config: &Value, cwd: &Path) -> Value {
     if let Some(compat) = compatibility_advisory("claudeAgent", version.as_deref()) {
         fields.insert("compatibilityAdvisory".into(), compat);
     }
-    let compact = json!({"name": "compact", "description": "Summarize the conversation and reduce context usage",
-        "input": {"hint": "<optional custom summarization instructions>"}});
+    let compact = json!({"name": "compact", "description": "Summarize the conversation and reduce context usage"});
+    let required = claude_update_required_models(version.as_deref());
+    if !required.is_empty() {
+        fields.insert("updateRequiredModels".into(), Value::Array(required));
+    }
     // The capabilities probe: a stream-json process that only answers control requests.
     let mut args = claude::stream_json_args();
     args.extend([
@@ -1074,8 +1288,25 @@ async fn probe_claude(config: &Value, cwd: &Path) -> Value {
         "--settings".to_owned(),
         r#"{"disableAllHooks":true}"#.to_owned(),
     ]);
+    let mut probe_env = launch.env.clone();
+    probe_env.push((PROBE_ENV.0.to_owned(), PROBE_ENV.1.to_owned()));
+    // claude.ai MCP servers are discovered outside filesystem config.
+    probe_env.push(("ENABLE_CLAUDEAI_MCP_SERVERS".to_owned(), "false".to_owned()));
+    probe_env.push(("CLAUDE_CODE_AUTO_CONNECT_IDE".to_owned(), "0".to_owned()));
+    probe_env.push((
+        "CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL".to_owned(),
+        "1".to_owned(),
+    ));
+    probe_env.push((
+        "CLAUDE_AGENT_SDK_VERSION".to_owned(),
+        claude::AGENT_SDK_VERSION.to_owned(),
+    ));
+    probe_env.push((
+        "CLAUDE_CODE_SDK_READS_SESSION_STATE".to_owned(),
+        "1".to_owned(),
+    ));
     let probe = async {
-        let (client, _inbound) = StreamJsonClient::spawn(&launch.binary, &args, cwd, &launch.env)?;
+        let (client, _inbound) = StreamJsonClient::spawn(&launch.binary, &args, cwd, &probe_env)?;
         let initialize = client
             .control(json!({"subtype": "initialize", "systemPrompt": [""]}))
             .await;
@@ -1100,19 +1331,41 @@ async fn probe_claude(config: &Value, cwd: &Path) -> Value {
     let reported = initialize["models"].as_array().cloned().unwrap_or_default();
     let mut models = catalog.clone();
     models.extend(claude_reported_models(&catalog, &reported));
+    // `parseClaudeInitializationCommands` + `dedupeSlashCommands`: names match case-blind, and
+    // a later duplicate fills a description or hint the first lacked.
     let mut commands = vec![compact];
     for command in initialize["commands"].as_array().into_iter().flatten() {
-        let Some(name) = command["name"].as_str() else {
+        let trimmed = |key: &str| {
+            command[key]
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        };
+        let Some(name) = trimmed("name") else {
             continue;
         };
-        if commands.iter().any(|c| c["name"] == name) {
-            continue;
+        let mut entry = json!({"name": name});
+        if let Some(description) = trimmed("description") {
+            entry["description"] = json!(description);
         }
-        let mut entry = json!({"name": name, "description": command["description"]});
-        if let Some(hint) = command["argumentHint"].as_str().filter(|h| !h.is_empty()) {
+        if let Some(hint) = trimmed("argumentHint") {
             entry["input"] = json!({"hint": hint});
         }
-        commands.push(entry);
+        let key = name.to_lowercase();
+        match commands
+            .iter_mut()
+            .find(|c| c["name"].as_str().is_some_and(|n| n.to_lowercase() == key))
+        {
+            Some(existing) => {
+                if existing["description"].is_null() && !entry["description"].is_null() {
+                    existing["description"] = entry["description"].clone();
+                }
+                if existing["input"]["hint"].is_null() && !entry["input"].is_null() {
+                    existing["input"] = entry["input"].clone();
+                }
+            }
+            None => commands.push(entry),
+        }
     }
     let account = &initialize["account"];
     let base_url = settings
@@ -1180,10 +1433,65 @@ async fn probe_claude(config: &Value, cwd: &Path) -> Value {
     };
     fields.insert("status".into(), json!("ready"));
     fields.insert("auth".into(), auth);
+    if let Some(message) = claude_upgrade_message(version.as_deref()) {
+        fields.insert("message".into(), json!(message));
+    }
+    // Claude Code lists gateway models only while its gateway cache holds this base URL.
+    if models.len() == catalog.len() {
+        fields.insert("modelsIncomplete".into(), json!(true));
+    }
     fields.insert("models".into(), Value::Array(models));
     fields.insert("slashCommands".into(), Value::Array(commands));
     fields.insert("usageLimits".into(), usage_limits);
     Value::Object(fields)
+}
+
+/// `resolveClaudeUpdateRequiredModels`: current models the installed CLI is too old for.
+fn claude_update_required_models(version: Option<&str>) -> Vec<Value> {
+    let Some(version) = version else {
+        return Vec::new();
+    };
+    manifest()["providers"]["claudeAgent"]["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|model| model["status"] != "legacy")
+        .filter_map(|model| {
+            let min = model["adapter"]["claudeCode"]["minVersion"].as_str()?;
+            if in_range(version, &format!(">={min}")) {
+                return None;
+            }
+            let mut entry = json!({"slug": model["slug"], "name": model["name"]});
+            if let Some(badge) = model.get("badge") {
+                entry["badge"] = badge.clone();
+            }
+            entry["minVersion"] = json!(min);
+            Some(entry)
+        })
+        .collect()
+}
+
+/// `formatClaudeVersionUpgradeMessage` without an install channel: the model with the lowest
+/// minimum version the CLI is too old for.
+fn claude_upgrade_message(version: Option<&str>) -> Option<String> {
+    let parse = |text: &str| -> Option<(u64, u64, u64)> {
+        let mut parts = text.split('.').map(|p| p.parse::<u64>().ok());
+        Some((parts.next()??, parts.next()??, parts.next()??))
+    };
+    let (model, min) = manifest()["providers"]["claudeAgent"]["models"]
+        .as_array()?
+        .iter()
+        .filter_map(|model| {
+            let min = model["adapter"]["claudeCode"]["minVersion"].as_str()?;
+            let too_old = version.is_none_or(|version| !in_range(version, &format!(">={min}")));
+            too_old.then_some((model, min))
+        })
+        .min_by_key(|(_, min)| parse(min))?;
+    let label = version.map_or("the installed version".to_owned(), |v| format!("v{v}"));
+    Some(format!(
+        "Claude Code {label} is too old for {}. Upgrade to v{min} or newer to access it.",
+        model["name"].as_str().unwrap_or_default()
+    ))
 }
 
 fn title_case(value: &str) -> String {
@@ -1263,7 +1571,15 @@ async fn probe_acp(config: &Value, cwd: &Path) -> Value {
         .request("initialize", acp_probe_initialize("t3-code-provider-auth"))
         .await;
     auth_client.kill().await;
-    let Ok((client, _inbound)) = AcpClient::spawn(command, &args, cwd) else {
+    let Ok((client, _inbound)) = AcpClient::spawn_with(&Spawn {
+        command,
+        args: &args,
+        cwd,
+        env: vec![(PROBE_ENV.0.to_owned(), PROBE_ENV.1.to_owned())],
+        env_remove: Vec::new(),
+        jsonrpc_member: true,
+        log_label: "acp agent",
+    }) else {
         return json!({"installed": false, "version": null, "status": "error",
             "auth": {"status": "unknown", "canLogout": false},
             "setup": {"canInstall": false, "canAuthenticate": false},
@@ -1361,7 +1677,7 @@ async fn probe_binary_only(driver: &str, config: &Value, cwd: &Path) -> Value {
         return json!({"installed": false, "version": null, "status": "warning",
             "auth": {"status": "unknown"}, "message": unsupported});
     };
-    match run_version(&binary, cwd).await {
+    match run_version(&binary, cwd, &[]).await {
         Ok((_, version)) => json!({"installed": true, "version": version, "status": "warning",
             "auth": {"status": "unknown"}, "message": unsupported}),
         Err(_) => json!({"installed": false, "version": null, "status": "warning",
