@@ -782,6 +782,17 @@ async fn probe_codex(config: &Value, cwd: &Path) -> Value {
     result
 }
 
+/// `CODEX_SLASH_COMMANDS`.
+fn codex_slash_commands() -> Value {
+    json!([
+        {"name": "compact", "description": "Summarize the conversation and reduce context usage"},
+        {"name": "goal", "description": "Set a goal Codex keeps working toward until it is done",
+            "input": {"hint": "Objective, or pause, resume, clear"}},
+        {"name": "feedback", "description": "Send this thread and Codex logs to OpenAI",
+            "input": {"hint": "Describe the issue (optional)"}},
+    ])
+}
+
 async fn probe_codex_client(client: &AcpClient, cwd: &Path) -> Value {
     let initialize = match client
         .request("initialize", codex::initialize_params(false))
@@ -800,10 +811,25 @@ async fn probe_codex_client(client: &AcpClient, cwd: &Path) -> Value {
         .and_then(|agent| agent.split_once('/'))
         .and_then(|(_, rest)| rest.split_whitespace().next())
         .map(str::to_owned);
-    let account = client
-        .request("account/read", json!({}))
-        .await
-        .unwrap_or(Value::Null);
+    let account = match client.request("account/read", json!({})).await {
+        Ok(account) => account,
+        // `checkCodexProviderStatus`: a failed probe reports why, with the built-in commands.
+        Err(error) => {
+            let detail = match &error {
+                super::acp::AcpError::Rpc { message, .. } => message.clone(),
+                other => other.to_string(),
+            };
+            let mut fields = json!({"installed": true, "version": version, "status": "error",
+                "auth": {"status": "unknown"},
+                "message": format!("Codex app-server provider probe failed: {detail}."),
+                "models": [], "skills": [], "slashCommands": codex_slash_commands()});
+            let required = update_required_models("codex", "codex", version.as_deref());
+            if !required.is_empty() {
+                fields["updateRequiredModels"] = Value::Array(required);
+            }
+            return fields;
+        }
+    };
     let cwd_text = cwd.display().to_string();
     let (skills, models, config) = tokio::join!(
         client.request("skills/list", json!({"cwds": [cwd_text]})),
@@ -965,16 +991,7 @@ async fn probe_codex_client(client: &AcpClient, cwd: &Path) -> Value {
         json!({"canAuthenticate": true, "canInstall": false}),
     );
     fields.insert("models".into(), Value::Array(model_list));
-    fields.insert(
-        "slashCommands".into(),
-        json!([
-            {"name": "compact", "description": "Summarize the conversation and reduce context usage"},
-            {"name": "goal", "description": "Set a goal Codex keeps working toward until it is done",
-                "input": {"hint": "Objective, or pause, resume, clear"}},
-            {"name": "feedback", "description": "Send this thread and Codex logs to OpenAI",
-                "input": {"hint": "Describe the issue (optional)"}},
-        ]),
-    );
+    fields.insert("slashCommands".into(), codex_slash_commands());
     fields.insert("skills".into(), json!(skill_entries.unwrap_or_default()));
     if let Some(limits) = rate_limits {
         let snapshot = &limits["rateLimits"];

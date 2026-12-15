@@ -26,6 +26,7 @@ mod status_flavors;
 mod status_merge;
 pub mod stream_json;
 pub mod streaming;
+pub mod suggestions;
 pub mod text_generation;
 
 use std::collections::HashMap;
@@ -189,6 +190,8 @@ pub struct Providers {
     pub status: Arc<status::Status>,
     /// Thread-bound credentials for T3's own MCP server.
     pub mcp: Arc<mcp::McpSessions>,
+    /// The latest predicted next message per thread.
+    pub suggestions: Arc<suggestions::PromptSuggestions>,
 }
 
 /// Everything a run start reads, in one snapshot.
@@ -522,6 +525,7 @@ impl Providers {
             claude: claude::Sessions::default(),
             status,
             mcp: Arc::default(),
+            suggestions: Arc::default(),
         }
     }
 
@@ -1215,7 +1219,7 @@ impl Providers {
             // `ProviderSessionManager` stops every session it holds and records it.
             self.record_stopped(&session).await;
         }
-        self.codex.shutdown().await;
+        self.codex.shutdown(&self.engine).await;
         self.claude.shutdown(&self.engine).await;
     }
 }

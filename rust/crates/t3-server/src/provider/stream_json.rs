@@ -53,8 +53,21 @@ const CLAUDE_HOST_SESSION_VARIABLES: &[&str] = &[
     "CLAUDE_AGENT_SDK_VERSION",
 ];
 
+/// The SDK's `Math.random().toString(36).substring(2, 15)`: up to 13 base-36 digits.
 fn request_id() -> String {
-    uuid::Uuid::new_v4().simple().to_string()[..11].to_owned()
+    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut bits = uuid::Uuid::new_v4().as_u128();
+    let mut id = String::with_capacity(13);
+    for _ in 0..13 {
+        id.push(DIGITS[(bits % 36) as usize] as char);
+        bits /= 36;
+    }
+    let trimmed = id.trim_end_matches('0');
+    if trimmed.is_empty() {
+        "0".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 impl StreamJsonClient {

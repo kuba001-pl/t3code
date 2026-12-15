@@ -320,8 +320,10 @@ async fn probe_kiro_agents(
         client
             .request(
                 "initialize",
+                // `makeKiroAcpRuntime` without elicitation or Kiro's hook `_meta`.
                 acp_flavor::initialize_params(
-                    flavor.client_capabilities(),
+                    json!({"fs": {"readTextFile": false, "writeTextFile": false},
+                        "terminal": false, "session": {"notices": {}, "compaction": {}}}),
                     json!({"name": "t3-code-provider-probe", "version": "0.0.0"}),
                 ),
             )

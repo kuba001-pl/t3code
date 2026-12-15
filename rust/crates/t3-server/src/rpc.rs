@@ -63,7 +63,9 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
         | "orchestration.getArchivedShellSnapshot"
         | "orchestration.getTurnDiff"
         | "orchestration.getFullThreadDiff" => (READ, Kind::Unary),
-        "orchestration.subscribeShell" | "orchestration.subscribeThread" => (READ, Kind::Stream),
+        "orchestration.subscribeShell"
+        | "orchestration.subscribeThread"
+        | "orchestration.subscribePromptSuggestion" => (READ, Kind::Stream),
         "orchestration.dispatchCommand" | "orchestration.launchThread" | "projects.mutate" => {
             ("orchestration:operate", Kind::Unary)
         }
@@ -212,6 +214,21 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             }
         }
         "orchestration.subscribeThread" => subscribe_thread(state, payload).await,
+        "orchestration.subscribePromptSuggestion" => {
+            let Some(thread_id) = payload
+                .get("threadId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+            else {
+                return Reply::Exit(die("Expected { readonly threadId: ThreadId }"));
+            };
+            let providers = &state.orchestrator.providers;
+            let (first, changes) = providers
+                .suggestions
+                .subscribe(providers.engine().clone(), thread_id.to_owned())
+                .await;
+            Reply::Live(vec![first], changes)
+        }
         "orchestration.getTurnDiff" | "orchestration.getFullThreadDiff" => {
             turn_diff(state, tag, &payload).await
         }
