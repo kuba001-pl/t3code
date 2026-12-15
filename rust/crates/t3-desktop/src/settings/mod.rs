@@ -407,6 +407,8 @@ pub struct SettingsView {
     pub unfolded: HashSet<String>,
     /// Server data per request key.
     pub data: HashMap<String, Load>,
+    /// Blur/Enter subscriptions of the text fields in `inputs`.
+    pub field_subscriptions: Vec<Subscription>,
     pub leaving: bool,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -448,6 +450,7 @@ impl SettingsView {
             inputs: HashMap::new(),
             unfolded: HashSet::new(),
             data: HashMap::new(),
+            field_subscriptions: Vec::new(),
             leaving: false,
             focus,
             _subscriptions: subscriptions,
@@ -501,6 +504,8 @@ impl SettingsView {
         if self.page != page {
             self.page = page;
             self.open_menu = None;
+            self.inputs.clear();
+            self.field_subscriptions.clear();
             self.scroll.set_offset(point(px(0.), px(0.)));
             self.page_opened(cx);
         }

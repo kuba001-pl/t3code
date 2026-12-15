@@ -602,3 +602,21 @@ pub fn menu_item(
         .children(lead)
         .child(div().flex_1().min_w_0().whitespace_nowrap().child(label.into()))
 }
+
+/// The bordered box of `Input size="sm"`: 28px, `px-2.5`, text-sm.
+pub fn field(theme: &Theme, width: Option<f32>) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .when_some(width, |field, width| field.w(px(width)))
+        .h(px(28.))
+        .px(px(10.))
+        .rounded(RADIUS)
+        .border_1()
+        .border_color(theme.input)
+        .bg(field_bg(theme))
+        .shadow(shadow_xs(theme))
+        .text_sm()
+        .text_color(theme.foreground)
+}

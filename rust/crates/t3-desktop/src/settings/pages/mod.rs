@@ -1,19 +1,53 @@
 //! The settings pages and the row builders they share.
 
 mod chat;
+mod desktop_only;
+mod devices;
+mod maintenance;
+mod worktrees;
 mod diffs;
 mod general;
+mod threads;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, deferred, div, px,
 };
+use gpui_kit::Focusable as _;
 use serde_json::Value;
 
 use super::widgets::{self, Row};
 use super::{Page, SettingsView, store};
 use crate::theme::Theme;
+
+/// `SettingsUnavailableGroup`: an info line, then the rows dimmed.
+pub fn unavailable(message: &str, rows: Vec<AnyElement>, theme: &Theme) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .py(px(6.))
+        .bg(widgets::fade(theme.muted, 0.2))
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap_2()
+                .px_4()
+                .py_2()
+                .text_xs()
+                .line_height(px(19.5))
+                .text_color(theme.muted_foreground)
+                .child(div().mt(px(2.)).child(crate::ui::icon("info", px(14.), theme.warning)))
+                .child(message.to_owned()),
+        )
+        .children(rows)
+        .into_any_element()
+}
+
+fn theme_of(cx: &App) -> &Theme {
+    crate::ui::theme(cx)
+}
 
 /// Loads what a page reads from the server when it opens.
 pub fn opened(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
@@ -31,6 +65,12 @@ pub fn render(
         Page::General => general::render(view, theme, window, cx),
         Page::Chat => chat::render(view, theme, window, cx),
         Page::Diffs => diffs::render(view, theme, window, cx),
+        Page::Threads => threads::render(view, theme, window, cx),
+        Page::SnapShot => desktop_only::snap_shot(view, theme, window, cx),
+        Page::Browser => desktop_only::browser(view, theme, window, cx),
+        Page::Devices => devices::render(view, theme, window, cx),
+        Page::Worktrees => worktrees::render(view, theme, window, cx),
+        Page::Maintenance => maintenance::render(view, theme, window, cx),
         page => vec![unported(page, theme)],
     }
 }
@@ -53,6 +93,10 @@ pub struct Choice {
     pub selected_label: Option<SharedString>,
     /// Colour dots before the label (the diff colour schemes).
     pub swatches: Vec<gpui_kit::Hsla>,
+    /// A 14px muted icon before the label, in the list and the trigger.
+    pub icon: Option<&'static str>,
+    /// A second line under the label in the list.
+    pub description: Option<SharedString>,
     pub disabled: bool,
 }
 
@@ -63,6 +107,8 @@ impl Choice {
             label: label.into(),
             selected_label: None,
             swatches: Vec::new(),
+            icon: None,
+            description: None,
             disabled: false,
         }
     }
@@ -171,6 +217,66 @@ pub fn apply_restore_defaults(cx: &mut App) {
 }
 
 impl SettingsView {
+    /// `serverConfig.environment.capabilities[name] === true`.
+    pub fn capability(&self, name: &str, cx: &App) -> bool {
+        self.session
+            .read(cx)
+            .server_config
+            .get("environment")
+            .and_then(|environment| environment.get("capabilities"))
+            .and_then(|capabilities| capabilities.get(name))
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
+
+    /// `DraftInput`: a text field that commits on blur or Enter, showing `value` while unfocused.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_field(
+        &mut self,
+        id: &str,
+        value: &str,
+        placeholder: &str,
+        width: Option<f32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        commit: impl Fn(&mut Self, String, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let fresh = !self.inputs.contains_key(id);
+        let input = self.input(id, placeholder, value, window, cx);
+        if fresh {
+            let commit = std::rc::Rc::new(commit);
+            let last = std::rc::Rc::new(std::cell::RefCell::new(value.to_owned()));
+            self.field_subscriptions.push(cx.subscribe_in(
+                &input,
+                window,
+                move |this, input, event: &gpui_kit::component::input::InputEvent, _, cx| {
+                    use gpui_kit::component::input::InputEvent;
+                    if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                        let text = input.read(cx).value().to_string();
+                        if *last.borrow() != text {
+                            *last.borrow_mut() = text.clone();
+                            commit(this, text, cx);
+                        }
+                    }
+                },
+            ));
+        } else if !input.read(cx).focus_handle(cx).is_focused(window)
+            && input.read(cx).value().as_ref() != value
+        {
+            let value = value.to_owned();
+            input.update(cx, |input, cx| input.set_value(value, window, cx));
+        }
+        widgets::field(theme_of(cx), width)
+            .child(
+                gpui_kit::component::input::Input::new(&input)
+                    .appearance(false)
+                    .px_0()
+                    .h(px(26.))
+                    .text_sm(),
+            )
+            .into_any_element()
+    }
+
     /// `AdvancedSettings`: a folded "Advanced" row closing a group; its rows show when open.
     pub fn advanced(
         &self,
@@ -322,7 +428,14 @@ impl SettingsView {
             |choice| choice.selected_label.clone().unwrap_or(choice.label.clone()),
         );
         let swatches = picked.map(|choice| choice.swatches.clone()).unwrap_or_default();
-        let lead = (!swatches.is_empty()).then(|| swatch_row(&swatches).into_any_element());
+        let picked_icon = picked.and_then(|choice| choice.icon);
+        let lead = if !swatches.is_empty() {
+            Some(swatch_row(&swatches).into_any_element())
+        } else {
+            picked_icon.map(|name| {
+                crate::ui::icon(name, px(14.), theme.muted_foreground).into_any_element()
+            })
+        };
         let trigger = widgets::select_trigger(menu_id.clone(), lead, label, width, theme).on_click(cx.listener({
             let menu_id = menu_id.clone();
             move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
@@ -337,14 +450,55 @@ impl SettingsView {
                     let value = choice.value.clone();
                     let lead = (!choice.swatches.is_empty())
                         .then(|| swatch_row(&choice.swatches).into_any_element());
-                    let row = widgets::menu_item(
-                        SharedString::from(format!("{id}-option-{index}")),
-                        lead,
-                        choice.label.clone(),
-                        selected,
-                        false,
-                        theme,
-                    )
+                    let row = if let Some(description) = choice.description.clone() {
+                        let hover = theme.accent;
+                        div()
+                            .id(SharedString::from(format!("{id}-option-{index}")))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .min_w(px(256.))
+                            .px_2()
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_sm()
+                                    .line_height(px(20.))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .children(choice.icon.map(|name| {
+                                        crate::ui::icon(name, px(14.), theme.muted_foreground)
+                                    }))
+                                    .child(choice.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .line_height(px(16.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(description),
+                            )
+                    } else {
+                        widgets::menu_item(
+                            SharedString::from(format!("{id}-option-{index}")),
+                            lead.or_else(|| {
+                                choice.icon.map(|name| {
+                                    crate::ui::icon(name, px(14.), theme.muted_foreground)
+                                        .into_any_element()
+                                })
+                            }),
+                            choice.label.clone(),
+                            selected,
+                            false,
+                            theme,
+                        )
+                    }
                     .when(selected, |row| row.bg(theme.accent));
                     if choice.disabled {
                         row.opacity(0.64).into_any_element()
