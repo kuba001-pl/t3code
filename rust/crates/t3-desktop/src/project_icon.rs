@@ -81,6 +81,24 @@ pub fn project_icon(
     size: Pixels,
     theme: &Theme,
 ) -> AnyElement {
+    project_icon_with(project, title, size, theme, false)
+}
+
+/// `project_icon`, optionally `opacity-40 grayscale` (settled rows at rest).
+pub fn project_icon_with(
+    project: Option<&ProjectShell>,
+    title: &str,
+    size: Pixels,
+    theme: &Theme,
+    dimmed: bool,
+) -> AnyElement {
+    let tone = |color: Hsla| {
+        if dimmed {
+            Hsla { s: 0., ..color }.opacity(0.4)
+        } else {
+            color
+        }
+    };
     let chosen = project.and_then(|project| project.extra.get("projectIcon"));
     if let Some(Value::Object(chosen)) = chosen
         && chosen.get("kind").and_then(Value::as_str) == Some("lucide")
@@ -93,9 +111,14 @@ pub fn project_icon(
                 .unwrap_or("gray"),
             theme,
         );
-        return icon(name, size, color).into_any_element();
+        return icon(name, size, tone(color)).into_any_element();
     }
     let color = palette(COLORS[color_index(title)].0, theme);
+    let (tile, color) = if dimmed {
+        (tone(color.opacity(0.14)), tone(color))
+    } else {
+        (color.opacity(0.14), color)
+    };
     let text = monogram(title);
     div()
         .flex()
@@ -104,7 +127,7 @@ pub fn project_icon(
         .justify_center()
         .size(size)
         .rounded(size * 0.25)
-        .bg(color.opacity(0.14))
+        .bg(tile)
         .text_color(color)
         .font_family(MONO_FONT)
         .font_weight(FontWeight::BOLD)

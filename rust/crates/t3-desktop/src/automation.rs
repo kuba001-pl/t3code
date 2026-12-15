@@ -218,16 +218,67 @@ fn run(
                 window.dispatch_keystroke(keystroke, cx);
             });
         }
+        // `mouse <x> <y>` moves the pointer; `click <x> <y>` also presses and releases the left
+        // button there (window coordinates), for hover states and menus.
+        "mouse" | "click" => {
+            let mut parts = rest.split_whitespace().map(str::parse::<f32>);
+            let (Some(Ok(x)), Some(Ok(y))) = (parts.next(), parts.next()) else {
+                return Err("expected <x> <y>".into());
+            };
+            let position = gpui_kit::point(gpui_kit::px(x), gpui_kit::px(y));
+            let click = command == "click";
+            window.defer(cx, move |window, cx| {
+                use gpui_kit::{
+                    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+                    PlatformInput,
+                };
+                window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position,
+                        pressed_button: None,
+                        modifiers: Modifiers::default(),
+                    }),
+                    cx,
+                );
+                if click {
+                    window.dispatch_event(
+                        PlatformInput::MouseDown(MouseDownEvent {
+                            button: MouseButton::Left,
+                            position,
+                            modifiers: Modifiers::default(),
+                            click_count: 1,
+                            first_mouse: false,
+                        }),
+                        cx,
+                    );
+                    window.dispatch_event(
+                        PlatformInput::MouseUp(MouseUpEvent {
+                            button: MouseButton::Left,
+                            position,
+                            modifiers: Modifiers::default(),
+                            click_count: 1,
+                        }),
+                        cx,
+                    );
+                }
+                window.refresh();
+            });
+        }
         "activate" => window.activate_window(),
         "scroll-top" => {
-            let list = session.read(cx).thread.read(cx).list.clone();
-            list.scroll_to(gpui_kit::ListOffset::default());
-            cx.notify();
+            let thread = session.read(cx).thread.clone();
+            thread
+                .read(cx)
+                .list
+                .scroll_to(gpui_kit::ListOffset::default());
+            // The timeline view is cached: only its model's notify lays the list out again.
+            thread.update(cx, |_, cx| cx.notify());
         }
         "scroll-bottom" => {
-            let list = session.read(cx).thread.read(cx).list.clone();
-            list.scroll_to_end();
-            cx.notify();
+            let thread = session.read(cx).thread.clone();
+            thread.read(cx).list.scroll_to_end();
+            // The timeline view is cached: only its model's notify lays the list out again.
+            thread.update(cx, |_, cx| cx.notify());
         }
         // `scroll-run <steps> <px>`: scrolls the timeline by <px> every 8 ms, flipping direction
         // at either end; `type-run <text>`: types one character every 30 ms. Both pair with
@@ -329,11 +380,23 @@ fn run(
                     .iter()
                     .map(|run| format!("{}:{:?}", run.ordinal, run.status))
                     .collect();
+                let model = session.thread.read(cx);
+                let top = model.list.logical_scroll_top();
                 eprintln!(
-                    "[automation] runs [{}] responding={} rows={}",
+                    "[automation] runs [{}] responding={} rows={} list_items={} top={}+{:?}",
                     runs.join(" "),
                     session.responding.len(),
-                    session.thread.read(cx).rows().len()
+                    model.rows().len(),
+                    model.list.item_count(),
+                    top.item_ix,
+                    top.offset_in_item,
+                );
+                eprintln!(
+                    "[automation] list viewport={:?} item0={:?} follow={} max={:?}",
+                    model.list.viewport_bounds(),
+                    model.list.bounds_for_item(0),
+                    model.list.is_following_tail(),
+                    model.list.max_offset_for_scrollbar(),
                 );
             }
         }

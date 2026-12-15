@@ -1,24 +1,26 @@
 //! The thread sidebar, matching the web app's default card list (`sidebar/SidebarChrome.tsx`,
-//! `SidebarThreadHeader.tsx`, `SidebarThreadRow.tsx`): active threads by return time, then a
-//! Working shelf, then the collapsed Settled shelf.
+//! `SidebarThreadHeader.tsx`, `SidebarThreadRow.tsx`): pinned and active threads, then the
+//! Working, Snoozed and Settled shelves (`thread_list.rs`). Hovering a card swaps its time for
+//! the Snooze and Settle controls.
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
-    div, px, svg,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
+    Window, deferred, div, px, svg,
 };
 use serde_json::Value;
-use t3_client::store::{ShellState, ThreadIndicator};
+use t3_client::store::ThreadIndicator;
 use t3_client::t3_protocol::common::ThreadId;
-use t3_client::t3_protocol::shell::{ThreadShell, ThreadStatus};
+use t3_client::t3_protocol::shell::ThreadShell;
 
-use crate::project_icon::{ICON_SIZE, project_icon};
+use crate::project_icon::{ICON_SIZE, project_icon, project_icon_with};
 use crate::session::{Selection, Session};
 use crate::theme::{SIDEBAR_WIDTH, TOPBAR_HEIGHT, Theme};
-use crate::ui::{icon, indicator_style, provider_icon, theme};
-use crate::{ToggleSidebar, time};
+use crate::thread_list::Shelves;
+use crate::ui::{icon, indicator_style, popup, provider_icon, theme, tip};
+use crate::{ToggleSidebar, snooze, time};
 
 /// `rounded-md`.
 const ROW_RADIUS: gpui_kit::Pixels = px(6.);
@@ -28,46 +30,21 @@ pub struct Sidebar {
     search: Entity<InputState>,
     settled_open: bool,
     working_open: bool,
-    /// The listed threads by shelf, sorted; rebuilt only when the shell or the search changes.
+    snoozed_open: bool,
+    /// The listed threads by shelf, sorted; rebuilt when the shell or the search changes, or a
+    /// snooze wakes.
     shelves: Shelves,
     shelves_for: Option<(u64, String)>,
+    /// Rebuilds the shelves at the next snooze wake.
+    wake_timer: Option<(i64, Task<()>)>,
+    /// The thread whose snooze menu is open.
+    snooze_menu: Option<ThreadId>,
+    /// The card under the pointer: its status slot shows the row controls. Held as state, not a
+    /// hover style, because the swap changes layout.
+    hovered: Option<ThreadId>,
     /// The session state cards show (shell, providers, selection); other changes don't redraw.
     seen: (u64, u64, Selection),
     _subscriptions: Vec<Subscription>,
-}
-
-/// Thread ids, most recently returned first.
-#[derive(Default)]
-struct Shelves {
-    active: Vec<ThreadId>,
-    working: Vec<ThreadId>,
-    settled: Vec<ThreadId>,
-}
-
-impl Shelves {
-    fn of(shell: &ShellState, query: &str) -> Self {
-        let mut visible: Vec<&ThreadShell> = shell
-            .threads
-            .values()
-            .filter(|thread| {
-                thread.is_listed() && thread.archived_at.is_none() && thread.deleted_at.is_none()
-            })
-            .filter(|thread| query.is_empty() || thread.title.to_lowercase().contains(query))
-            .collect();
-        visible.sort_by_cached_key(|thread| std::cmp::Reverse(returned_at(thread)));
-        let mut shelves = Self::default();
-        for thread in visible {
-            let shelf = if is_settled(thread) {
-                &mut shelves.settled
-            } else if is_working(thread) {
-                &mut shelves.working
-            } else {
-                &mut shelves.active
-            };
-            shelf.push(thread.id.clone());
-        }
-        shelves
-    }
 }
 
 fn session_key(session: &Session) -> (u64, u64, Selection) {
@@ -100,10 +77,14 @@ impl Sidebar {
             session,
             search,
             settled_open: false,
-            // `WORKING_SHELF_EXPANDED_KEY` defaults to collapsed on the web.
+            // `WORKING_SHELF_EXPANDED_KEY` defaults to collapsed on the web, as Snoozed does.
             working_open: false,
+            snoozed_open: false,
             shelves: Shelves::default(),
             shelves_for: None,
+            wake_timer: None,
+            snooze_menu: None,
+            hovered: None,
             seen,
             _subscriptions: subscriptions,
         }
@@ -244,6 +225,7 @@ impl Sidebar {
         &self,
         session: &Session,
         thread: &ThreadShell,
+        section: Section,
         now: i64,
         theme: &Theme,
         cx: &Context<Self>,
@@ -272,31 +254,63 @@ impl Sidebar {
         } else {
             thread.title.clone()
         };
-        let trailing = match status {
-            Some((label, icon_name, color)) => div()
+        let label = match (section, status) {
+            (Section::Snoozed, _) => {
+                let until = snooze::snoozed_until(thread).unwrap_or_default();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_color(theme.info_foreground)
+                    .child(icon("alarm-clock", px(12.), theme.info_foreground))
+                    .child(snooze::wake_label(until, time::now_ms()))
+                    .into_any_element()
+            }
+            (_, Some((label, icon_name, color))) => div()
                 .flex()
-                .flex_none()
                 .items_center()
                 .gap_1()
-                .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(color)
                 .child(icon(icon_name, px(14.), color))
                 .child(label)
                 .into_any_element(),
-            None => div()
-                .flex_none()
-                .text_xs()
+            (_, None) => div()
                 .text_color(theme.secondary_label)
                 .child(time::relative(
-                    t3_client::store::activity_timestamp(thread),
+                    if section == Section::Settled {
+                        thread
+                            .settled_at
+                            .as_deref()
+                            .unwrap_or_else(|| t3_client::store::activity_timestamp(thread))
+                    } else {
+                        t3_client::store::activity_timestamp(thread)
+                    },
                     now,
                 ))
                 .into_any_element(),
         };
+        let menu_open = self.snooze_menu.as_ref() == Some(&thread.id);
+        let show_controls = menu_open || self.hovered.as_ref() == Some(&thread.id);
+        let controls =
+            show_controls.then(|| self.row_controls(thread, section, menu_open, theme, cx));
+        let trailing = div()
+            .relative()
+            .flex()
+            .flex_none()
+            .h(px(20.))
+            .items_stretch()
+            .justify_end()
+            .text_xs()
+            .when(!show_controls, |slot| {
+                slot.child(div().flex().items_center().child(label))
+            })
+            .children(controls);
         let id = thread.id.clone();
+        let hover_id = thread.id.clone();
         let hover = theme.sidebar_row_hover;
-        let title_color = if recede {
+        // A receded title comes forward under the pointer (`group-hover:text-foreground`).
+        let title_color = if recede && self.hovered.as_ref() != Some(&thread.id) {
             theme.sidebar_foreground.opacity(0.75)
         } else {
             theme.sidebar_foreground
@@ -323,7 +337,10 @@ impl Sidebar {
                                         .border_color(theme.sidebar_border.opacity(0.7))
                                 })
                         },
-                        |row| row.hover(move |style| style.bg(hover)),
+                        |row| {
+                            row.when(menu_open, |row| row.bg(hover))
+                                .hover(move |style| style.bg(hover))
+                        },
                     )
                     .child(
                         div()
@@ -332,6 +349,13 @@ impl Sidebar {
                             .gap(px(6.))
                             .h(px(20.))
                             .child(project_icon(project, project_title, ICON_SIZE, theme))
+                            .when(section == Section::Pinned, |line| {
+                                line.child(icon(
+                                    "pin",
+                                    px(12.),
+                                    theme.muted_foreground.opacity(0.65),
+                                ))
+                            })
                             .child(
                                 div()
                                     .flex_1()
@@ -383,11 +407,273 @@ impl Sidebar {
                             ))),
                     ),
             )
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                let next = hovered.then(|| hover_id.clone());
+                if *hovered || this.hovered.as_ref() == Some(&hover_id) {
+                    this.hovered = next;
+                    cx.notify();
+                }
+            }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.session
                     .update(cx, |session, cx| session.select_thread(id.clone(), cx));
             }))
             .into_any_element()
+    }
+
+    /// A Settled shelf row (the web's one-line folder variant): the dimmed project mark, the
+    /// title and the settle time, which hover swaps for Un-settle.
+    fn settled_row(
+        &self,
+        session: &Session,
+        thread: &ThreadShell,
+        now: i64,
+        theme: &Theme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let active = session.selection == Selection::Thread(thread.id.clone());
+        let hovered = self.hovered.as_ref() == Some(&thread.id);
+        let lit = active || hovered;
+        let project = session
+            .shell
+            .projects
+            .iter()
+            .find(|project| project.id == thread.project_id);
+        let project_title = project.map_or("", |project| project.title.as_str());
+        let title = if thread.title.trim().is_empty() {
+            "New thread".to_owned()
+        } else {
+            thread.title.clone()
+        };
+        let settled_at = thread
+            .settled_at
+            .as_deref()
+            .unwrap_or_else(|| t3_client::store::activity_timestamp(thread));
+        let trailing = if hovered {
+            self.row_controls(thread, Section::Settled, false, theme, cx)
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .text_xs()
+                .text_color(theme.secondary_label)
+                .child(time::relative(settled_at, now))
+                .into_any_element()
+        };
+        let id = thread.id.clone();
+        let hover_id = thread.id.clone();
+        let hover = theme.sidebar_row_hover;
+        div()
+            .id(SharedString::from(format!("thread-{}", thread.id)))
+            .mb(px(1.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(36.))
+                    .px(px(10.))
+                    .rounded(ROW_RADIUS)
+                    .cursor_pointer()
+                    .when(active, |row| row.bg(theme.sidebar_row_active))
+                    .when(!active, |row| row.hover(move |style| style.bg(hover)))
+                    .child(project_icon_with(
+                        project,
+                        project_title,
+                        ICON_SIZE,
+                        theme,
+                        !lit,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .line_height(px(20.))
+                            .text_color(if lit {
+                                theme.sidebar_foreground
+                            } else {
+                                theme.secondary_label
+                            })
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .h(px(24.))
+                            .min_w(px(32.))
+                            .justify_end()
+                            .child(trailing),
+                    ),
+            )
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered || this.hovered.as_ref() == Some(&hover_id) {
+                    this.hovered = hovered.then(|| hover_id.clone());
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.session
+                    .update(cx, |session, cx| session.select_thread(id.clone(), cx));
+            }))
+            .into_any_element()
+    }
+
+    /// The status slot's hover controls (`SidebarThreadRow.tsx`): Snooze and Settle on listed
+    /// rows, Wake on snoozed rows, Un-settle on settled rows.
+    fn row_controls(
+        &self,
+        thread: &ThreadShell,
+        section: Section,
+        menu_open: bool,
+        theme: &Theme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let muted = theme.muted_foreground;
+        let foreground = theme.foreground;
+        let control = |id: &'static str, glyph: &'static str, size: f32| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap_1()
+                .px(px(6.))
+                .rounded(ROW_RADIUS)
+                .cursor_pointer()
+                .text_xs()
+                .text_color(muted)
+                .hover(move |style| style.text_color(foreground))
+                .child(icon(glyph, px(size), muted))
+        };
+        let thread_id = thread.id.clone();
+        let session = self.session.clone();
+        let buttons: Vec<AnyElement> = match section {
+            Section::Snoozed => vec![
+                control("wake", "alarm-clock-off", 12.)
+                    .tooltip(tip("Wake thread now"))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        session.update(cx, |session, cx| session.unsnooze(thread_id.clone(), cx));
+                    })
+                    .into_any_element(),
+            ],
+            Section::Settled => vec![
+                control("unsettle", "undo-2", 14.)
+                    .tooltip(tip("Un-settle thread"))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        session.update(cx, |session, cx| session.unsettle(thread_id.clone(), cx));
+                    })
+                    .into_any_element(),
+            ],
+            _ => {
+                let mut buttons = Vec::new();
+                if snooze::can_snooze(thread) {
+                    let menu_id = thread.id.clone();
+                    buttons.push(
+                        div()
+                            .relative()
+                            .flex()
+                            .child(
+                                control("snooze", "clock", 12.)
+                                    .when(!menu_open, |button| button.tooltip(tip("Snooze thread")))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.snooze_menu =
+                                            if this.snooze_menu.as_ref() == Some(&menu_id) {
+                                                None
+                                            } else {
+                                                Some(menu_id.clone())
+                                            };
+                                        cx.notify();
+                                    })),
+                            )
+                            .children(menu_open.then(|| self.snooze_menu(thread, theme, cx)))
+                            .into_any_element(),
+                    );
+                }
+                buttons.push(
+                    control("settle", "check", 14.)
+                        .mr(px(-4.))
+                        .child("Settle")
+                        .tooltip(tip("Settle thread"))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            session.update(cx, |session, cx| session.settle(thread_id.clone(), cx));
+                        })
+                        .into_any_element(),
+                );
+                buttons
+            }
+        };
+        div()
+            .flex()
+            .items_stretch()
+            .children(buttons)
+            .into_any_element()
+    }
+
+    /// `SnoozeMenuButton`'s popup: the presets with their wake times. The web's "Custom…" row
+    /// opens a date dialog this client doesn't have yet, so it is left out.
+    fn snooze_menu(&self, thread: &ThreadShell, theme: &Theme, cx: &Context<Self>) -> AnyElement {
+        let presets = {
+            let session = self.session.read(cx);
+            snooze::presets(session.snooze_presets.as_ref(), time::now_ms())
+        };
+        let hover = theme.accent;
+        let rows = presets.into_iter().enumerate().map(|(index, preset)| {
+            let thread_id = thread.id.clone();
+            div()
+                .id(("snooze-preset", index))
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_h(px(28.))
+                .px_2()
+                .py_1()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .text_sm()
+                .line_height(px(20.))
+                .text_color(theme.foreground)
+                .hover(move |style| style.bg(hover))
+                .child(preset.label)
+                .child(
+                    div()
+                        .ml_auto()
+                        .pl_4()
+                        .flex_none()
+                        .text_color(theme.secondary_label)
+                        .child(preset.when),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.snooze_menu = None;
+                    let until = preset.until.clone();
+                    this.session.update(cx, |session, cx| {
+                        session.snooze(thread_id.clone(), until, cx);
+                    });
+                }))
+        });
+        // `side="bottom" align="end"`; the sidebar's left edge leaves no room for that, so the
+        // web's collision avoidance opens it from the trigger's left edge instead.
+        deferred(
+            div().absolute().top(px(24.)).left_0().child(
+                popup(theme)
+                    .id("snooze-menu")
+                    .min_w(px(160.))
+                    .p_1()
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.snooze_menu = None;
+                        cx.notify();
+                    }))
+                    .children(rows),
+            ),
+        )
+        .with_priority(1)
+        .into_any_element()
     }
 
     fn shelf_header(
@@ -426,71 +712,120 @@ impl Sidebar {
             ))
     }
 
-    fn footer(&self, issues: bool, theme: &Theme) -> impl IntoElement {
-        let item = |name: &'static str| {
+    fn footer(&self, issues: bool, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {
+        let hover = theme.sidebar_row_hover;
+        let item = |name: &'static str, label: &'static str| {
             div()
+                .id(label)
                 .flex()
+                .flex_none()
                 .items_center()
                 .justify_center()
                 .size(px(32.))
+                .rounded(ROW_RADIUS)
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .tooltip(tip(label))
                 .child(icon(name, px(16.), theme.sidebar_icon))
         };
+        let session = self.session.read(cx);
+        let undo = session.undo.as_ref().map(|notice| {
+            let label = match crate::keybindings::shortcut("thread.undo", "mod+z", cx) {
+                Some(spec) => format!("{} to undo", crate::keybindings::label(&spec)),
+                None => "Undo".to_owned(),
+            };
+            let foreground = theme.foreground;
+            let session = self.session.clone();
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .justify_end()
+                .gap_1()
+                .h(px(24.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(px(10.))
+                .line_height(px(24.))
+                .text_color(theme.sidebar_muted_foreground)
+                .child(notice.summary())
+                .child(
+                    div()
+                        .id("undo-thread-action")
+                        .flex_none()
+                        .cursor_pointer()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(foreground)
+                        .hover(Styled::underline)
+                        .child(label)
+                        .on_click(move |_, _, cx| {
+                            session.update(cx, |session, cx| {
+                                session.undo_thread_action(cx);
+                            });
+                        }),
+                )
+        });
         div()
             .flex()
             .flex_none()
+            .items_center()
             .gap_1()
             .px(px(8.))
             .pb(px(8.))
             .pt_1()
-            .child(item("settings"))
-            .child(item("git-pull-request-arrow"))
+            .child(item("settings", "Settings"))
+            .child(item("git-pull-request-arrow", "Pull requests"))
             // Issues only when the server advertises them (`useIssuesSupported`).
-            .when(issues, |row| row.child(item("circle-dot")))
-            .child(item("chart-no-axes-column"))
+            .when(issues, |row| row.child(item("circle-dot", "Issues")))
+            .child(item("chart-no-axes-column", "Usage"))
+            .children(undo)
+    }
+
+    /// The shelves for this frame, rebuilt when the shell, the search or a snooze wake changes.
+    fn refresh_shelves(&mut self, query: String, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let key = (session.shell_version, query);
+        if self.shelves_for.as_ref() == Some(&key) {
+            return;
+        }
+        self.shelves = Shelves::of(&session.shell, &key.1, time::now_ms());
+        self.shelves_for = Some(key);
+        let Some(wake) = self.shelves.next_wake_ms else {
+            self.wake_timer = None;
+            return;
+        };
+        if self.wake_timer.as_ref().is_some_and(|(at, _)| *at == wake) {
+            return;
+        }
+        let delay = (wake - time::now_ms()).max(0) as u64;
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(delay + 50))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.shelves_for = None;
+                this.wake_timer = None;
+                cx.notify();
+            });
+        });
+        self.wake_timer = Some((wake, task));
     }
 }
 
-/// When a thread last came back to the user (`threadInbox.ts` `inboxThreadSortKey`).
-fn returned_at(thread: &ThreadShell) -> String {
-    let field = |name: &str| {
-        thread
-            .extra
-            .get(name)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned()
-    };
-    [
-        thread.created_at.clone(),
-        field("unsettledAt"),
-        field("latestRunRequestedAt"),
-        field("latestRunCompletedAt"),
-    ]
-    .into_iter()
-    .max()
-    .unwrap_or_default()
-}
-
-fn is_settled(thread: &ThreadShell) -> bool {
-    thread.settled_override.as_deref() == Some("settled")
-}
-
-fn is_working(thread: &ThreadShell) -> bool {
-    thread.pending_runtime_request.is_none()
-        && matches!(
-            thread.status,
-            ThreadStatus::Preparing
-                | ThreadStatus::Queued
-                | ThreadStatus::Starting
-                | ThreadStatus::Running
-                | ThreadStatus::Waiting
-        )
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Pinned,
+    Active,
+    Working,
+    Snoozed,
+    Settled,
 }
 
 impl Render for Sidebar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
         let query = self.search.read(cx).value().trim().to_lowercase();
+        self.refresh_shelves(query.clone(), cx);
         let session = self.session.read(cx);
         let issues = session
             .capabilities
@@ -500,22 +835,22 @@ impl Render for Sidebar {
             == Some(true);
         let now = time::now();
         let searching = !query.is_empty();
-        let key = (session.shell_version, query);
-        if self.shelves_for.as_ref() != Some(&key) {
-            self.shelves = Shelves::of(&session.shell, &key.1);
-            self.shelves_for = Some(key);
-        }
         let threads = |ids: &[ThreadId]| -> Vec<&ThreadShell> {
             ids.iter()
                 .filter_map(|id| session.shell.threads.get(id))
                 .collect()
         };
-        let (active, working, settled) = (
-            threads(&self.shelves.active),
-            threads(&self.shelves.working),
-            threads(&self.shelves.settled),
+        let shelves = &self.shelves;
+        let (pinned, active, working, snoozed, settled) = (
+            threads(&shelves.pinned),
+            threads(&shelves.active),
+            threads(&shelves.working),
+            threads(&shelves.snoozed),
+            threads(&shelves.settled),
         );
+        let listed = pinned.len() + active.len() + working.len() + snoozed.len() + settled.len();
 
+        // `SidebarGroup`: no top inset, 8px under the last row.
         let mut list = div()
             .id("sidebar-threads")
             .flex()
@@ -524,8 +859,8 @@ impl Render for Sidebar {
             .min_h_0()
             .overflow_y_scroll()
             .px(px(8.))
-            .pt(px(2.));
-        if active.is_empty() && working.is_empty() && settled.is_empty() && !searching {
+            .pb(px(8.));
+        if listed == 0 && !searching {
             list = list.child(
                 div()
                     .flex()
@@ -543,8 +878,11 @@ impl Render for Sidebar {
                     }),
             );
         }
+        for thread in &pinned {
+            list = list.child(self.card(session, thread, Section::Pinned, now, &theme, cx));
+        }
         for thread in &active {
-            list = list.child(self.card(session, thread, now, &theme, cx));
+            list = list.child(self.card(session, thread, Section::Active, now, &theme, cx));
         }
         list = list.child(div().flex_1().min_h(px(8.)));
         if !working.is_empty() {
@@ -563,12 +901,34 @@ impl Render for Sidebar {
             );
             if self.working_open {
                 for thread in &working {
-                    list = list.child(self.card(session, thread, now, &theme, cx));
+                    list =
+                        list.child(self.card(session, thread, Section::Working, now, &theme, cx));
+                }
+            }
+        }
+        if !snoozed.is_empty() {
+            list = list.child(
+                self.shelf_header(
+                    "snoozed-shelf",
+                    "Snoozed",
+                    snoozed.len(),
+                    self.snoozed_open,
+                    &theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.snoozed_open = !this.snoozed_open;
+                    cx.notify();
+                })),
+            );
+            if self.snoozed_open {
+                for thread in &snoozed {
+                    list =
+                        list.child(self.card(session, thread, Section::Snoozed, now, &theme, cx));
                 }
             }
         }
         // The Settled shelf header shows even when empty (`settled-header` is always listed).
-        if !(active.is_empty() && working.is_empty() && settled.is_empty()) {
+        if listed > 0 {
             list = list.child(
                 self.shelf_header(
                     "settled-shelf",
@@ -584,7 +944,7 @@ impl Render for Sidebar {
             );
             if self.settled_open {
                 for thread in &settled {
-                    list = list.child(self.card(session, thread, now, &theme, cx));
+                    list = list.child(self.settled_row(session, thread, now, &theme, cx));
                 }
             }
         }
@@ -601,6 +961,6 @@ impl Render for Sidebar {
             .child(self.search_row(&theme, cx))
             .child(div().h(px(8.)).flex_none())
             .child(list)
-            .child(self.footer(issues, &theme))
+            .child(self.footer(issues, &theme, cx))
     }
 }

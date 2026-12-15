@@ -24,8 +24,11 @@ mod palette;
 mod project_icon;
 mod session;
 mod sidebar;
+mod snooze;
+mod table_copy;
 mod terminal;
 mod theme;
+mod thread_list;
 mod thread_view;
 mod time;
 mod timeline;
@@ -47,7 +50,10 @@ actions!(
         ToggleSidebar,
         ToggleRightPanel,
         TogglePalette,
-        NewLocalThread
+        NewLocalThread,
+        SettleThread,
+        PinThread,
+        UndoThreadAction
     ]
 );
 
@@ -124,6 +130,21 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
             terminal,
         ),
         (pick("cmd-shift-]", "ctrl-alt-]"), "terminal.next", terminal),
+        (
+            pick("cmd-shift-s", "ctrl-shift-s"),
+            "thread.settle",
+            not_terminal,
+        ),
+        (
+            pick("cmd-shift-p", "ctrl-shift-p"),
+            "thread.pin",
+            not_terminal,
+        ),
+        (
+            pick("cmd-z", "ctrl-z"),
+            "thread.undo",
+            Some("!Terminal && !Input"),
+        ),
     ]
 }
 

@@ -97,6 +97,12 @@ pub struct Session {
     pub keybindings: Option<Vec<Value>>,
     /// `settings.favorites` as `(provider instance, model slug)`, in the order they were added.
     pub favorites: Vec<(String, String)>,
+    /// `settings.snoozePresets`, when the server sent them (else the defaults apply).
+    pub snooze_presets: Option<Value>,
+    /// The sidebar footer's undo notice (`useThreadUndoNotice`).
+    pub undo: Option<UndoNotice>,
+    /// mod+z undoes the notice even from a text field until another key is pressed.
+    pub undo_claims_shortcut: bool,
     pub shell: ShellState,
     /// Bumped whenever `shell` changes, so views can skip unrelated notifications.
     pub shell_version: u64,
@@ -150,6 +156,9 @@ impl Session {
             capabilities: None,
             keybindings: None,
             favorites: Vec::new(),
+            snooze_presets: None,
+            undo: None,
+            undo_claims_shortcut: false,
             shell: ShellState::default(),
             shell_version: 0,
             config_version: 0,
@@ -439,6 +448,7 @@ impl Session {
                         self.keybindings = Some(config.keybindings);
                         if let Some(settings) = &config.settings {
                             self.favorites = parse_favorites(settings);
+                            self.snooze_presets = settings.get("snoozePresets").cloned();
                         }
                         self.providers = config.providers;
                         changed = true;
@@ -452,6 +462,9 @@ impl Session {
                     }
                     ServerConfigEvent::SettingsUpdated { payload } => {
                         self.favorites = parse_favorites(&payload["settings"]);
+                        if let Some(presets) = payload["settings"].get("snoozePresets") {
+                            self.snooze_presets = Some(presets.clone());
+                        }
                         changed = true;
                     }
                     ServerConfigEvent::ProviderStatuses { payload } => {
@@ -919,6 +932,223 @@ impl Session {
         .detach();
     }
 
+    /// A command the user can take back from the sidebar footer (`showThreadUndoNotice`).
+    fn thread_action(
+        &mut self,
+        kind: &'static str,
+        thread_id: ThreadId,
+        fields: Value,
+        failure: &'static str,
+        undo: Option<UndoAction>,
+        cx: &mut Context<Self>,
+    ) {
+        self.thread_command(kind, &thread_id, fields, cx, move |this, error, cx| {
+            if let Some(error) = error {
+                crate::toast::show(
+                    crate::toast::Toast::new(crate::toast::Kind::Error, failure).description(error),
+                    cx,
+                );
+                return;
+            }
+            if let Some(action) = undo {
+                this.show_undo(action, cx);
+            }
+        });
+    }
+
+    fn show_undo(&mut self, action: UndoAction, cx: &mut Context<Self>) {
+        // Same action in a row groups ("Settled 2,"); another action starts over.
+        let mut actions = match self.undo.take() {
+            Some(notice)
+                if notice.actions.first().map(UndoAction::label) == Some(action.label()) =>
+            {
+                notice.actions
+            }
+            _ => Vec::new(),
+        };
+        actions.push(action);
+        let expiry = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(UNDO_FOR).await;
+            let _ = this.update(cx, |this, cx| {
+                this.undo = None;
+                cx.notify();
+            });
+        });
+        self.undo = Some(UndoNotice {
+            actions,
+            _expiry: expiry,
+        });
+        self.undo_claims_shortcut = true;
+        cx.notify();
+    }
+
+    /// `undoLatestThreadAction`.
+    pub fn undo_thread_action(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(notice) = self.undo.take() else {
+            return false;
+        };
+        for action in notice.actions {
+            let (kind, thread_id, fields, failure) = match action {
+                UndoAction::Settled {
+                    thread_id,
+                    unsettled_at,
+                } => (
+                    "thread.unsettle",
+                    thread_id,
+                    json!({"reason": "user", "restoreUnsettledAt": unsettled_at}),
+                    "Failed to un-settle thread",
+                ),
+                UndoAction::Snoozed { thread_id } => (
+                    "thread.unsnooze",
+                    thread_id,
+                    json!({"reason": "user"}),
+                    "Failed to wake thread",
+                ),
+            };
+            self.thread_action(kind, thread_id, fields, failure, None, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Moves the open thread off a thread that is leaving the list (`planForwardNavigation`).
+    fn leave_if_open(&mut self, thread_id: &ThreadId, cx: &mut Context<Self>) {
+        if self.selection != Selection::Thread(thread_id.clone()) {
+            return;
+        }
+        let shelves = crate::thread_list::Shelves::of(&self.shell, "", crate::time::now_ms());
+        match shelves.neighbour(thread_id) {
+            Some(next) => self.select_thread(next, cx),
+            None => {
+                if let Some(project) = self
+                    .shell
+                    .threads
+                    .get(thread_id)
+                    .map(|t| t.project_id.clone())
+                {
+                    self.start_draft(project, cx);
+                }
+            }
+        }
+    }
+
+    pub fn settle(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        let Some(thread) = self.shell.threads.get(&thread_id) else {
+            return;
+        };
+        if crate::thread_list::is_settled(thread) {
+            return;
+        }
+        let unsettled_at = thread
+            .extra
+            .get("unsettledAt")
+            .cloned()
+            .unwrap_or(Value::Null);
+        self.leave_if_open(&thread_id, cx);
+        let undo = UndoAction::Settled {
+            thread_id: thread_id.clone(),
+            unsettled_at,
+        };
+        self.thread_action(
+            "thread.settle",
+            thread_id,
+            json!({}),
+            "Failed to settle thread",
+            Some(undo),
+            cx,
+        );
+    }
+
+    pub fn unsettle(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        self.thread_action(
+            "thread.unsettle",
+            thread_id,
+            json!({"reason": "user"}),
+            "Failed to un-settle thread",
+            None,
+            cx,
+        );
+    }
+
+    pub fn snooze(&mut self, thread_id: ThreadId, until: String, cx: &mut Context<Self>) {
+        self.leave_if_open(&thread_id, cx);
+        let undo = UndoAction::Snoozed {
+            thread_id: thread_id.clone(),
+        };
+        self.thread_action(
+            "thread.snooze",
+            thread_id,
+            json!({"snoozedUntil": until}),
+            "Failed to snooze thread",
+            Some(undo),
+            cx,
+        );
+    }
+
+    pub fn unsnooze(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        self.thread_action(
+            "thread.unsnooze",
+            thread_id,
+            json!({"reason": "user"}),
+            "Failed to wake thread",
+            None,
+            cx,
+        );
+    }
+
+    pub fn set_pinned(&mut self, thread_id: ThreadId, pinned: bool, cx: &mut Context<Self>) {
+        let (kind, failure) = if pinned {
+            ("thread.pin", "Failed to pin thread")
+        } else {
+            ("thread.unpin", "Failed to unpin thread")
+        };
+        self.thread_action(kind, thread_id, json!({}), failure, None, cx);
+    }
+
+    /// A thread command the typed protocol doesn't carry (`thread.settle`, `thread.snooze`, …),
+    /// dispatched as the web's JSON payload. `on_done` gets the failure message, if any.
+    pub fn thread_command(
+        &mut self,
+        kind: &str,
+        thread_id: &ThreadId,
+        fields: Value,
+        cx: &mut Context<Self>,
+        on_done: impl FnOnce(&mut Self, Option<String>, &mut Context<Self>) + 'static,
+    ) {
+        let Some(client) = self.client.clone() else {
+            on_done(self, Some("Not connected.".into()), cx);
+            return;
+        };
+        let mut payload = json!({
+            "type": kind,
+            "commandId": new_id(),
+            "threadId": thread_id,
+        });
+        if let (Some(payload), Value::Object(fields)) = (payload.as_object_mut(), fields) {
+            payload.extend(fields);
+        }
+        let epoch = self.epoch.subscribe();
+        let request = bridge::spawn(resend_after_socket_loss(client, epoch, move |client| {
+            let payload = payload.clone();
+            async move {
+                client
+                    .call::<Value>(t3_client::t3_protocol::methods::DISPATCH_COMMAND, payload)
+                    .await
+            }
+        }));
+        cx.spawn(async move |this, cx| {
+            let error = match request.await {
+                Some(Err(error)) => Some(error.to_string()),
+                _ => None,
+            };
+            let _ = this.update(cx, |this, cx| {
+                on_done(this, error, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn is_favorite(&self, provider: &str, model: &str) -> bool {
         self.favorites
             .iter()
@@ -1276,6 +1506,45 @@ fn new_list_state(count: usize) -> ListState {
     let state = ListState::new(count, ListAlignment::Top, px(800.));
     state.set_follow_mode(FollowMode::Tail);
     state
+}
+
+/// `showThreadUndoNotice`'s 5 s window.
+const UNDO_FOR: Duration = Duration::from_secs(5);
+
+pub enum UndoAction {
+    Settled {
+        thread_id: ThreadId,
+        /// The Active anchor the settle cleared, restored by the undo.
+        unsettled_at: Value,
+    },
+    Snoozed {
+        thread_id: ThreadId,
+    },
+}
+
+impl UndoAction {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Settled { .. } => "Settled",
+            Self::Snoozed { .. } => "Snoozed",
+        }
+    }
+}
+
+pub struct UndoNotice {
+    pub actions: Vec<UndoAction>,
+    _expiry: Task<()>,
+}
+
+impl UndoNotice {
+    /// `SHORT_SUMMARY`: "Settled," or "Settled 2,".
+    pub fn summary(&self) -> String {
+        let label = self.actions.first().map_or("", UndoAction::label);
+        match self.actions.len() {
+            1 => format!("{label},"),
+            count => format!("{label} {count},"),
+        }
+    }
 }
 
 fn parse_favorites(settings: &Value) -> Vec<(String, String)> {

@@ -697,7 +697,9 @@ fn chat_markdown_style(theme: &Theme) -> TextViewStyle {
         .ml(px(-12.))
         .mr(px(-12.));
     table.border_widths.top = Some(px(0.).into());
-    table.border_widths.bottom = Some(px(0.).into());
+    // Every body row has a rule, the last one included (`tbody td { border-bottom }`).
+    table.border_widths.bottom = Some(px(1.).into());
+    table.border_color = Some(table_rule(theme));
     table.border_widths.left = Some(px(0.).into());
     table.border_widths.right = Some(px(0.).into());
     // Header cells pad 8.8px vertically, body cells 7.2px.
@@ -731,6 +733,12 @@ fn chat_markdown_style(theme: &Theme) -> TextViewStyle {
         .table_cell(table_cell)
 }
 
+/// `color-mix(in srgb, var(--contrast-border) 60%, transparent)`; the text view draws its row
+/// rules in the component theme's `border`, which `theme.rs` sets to this.
+pub fn table_rule(theme: &Theme) -> gpui_kit::Hsla {
+    theme.border.opacity(0.6)
+}
+
 fn inline_code_style(theme: &Theme) -> StyleRefinement {
     StyleRefinement::default()
         .bg(theme.foreground.opacity(0.1))
@@ -755,7 +763,12 @@ fn assistant_message(item: &TurnItem, terminal: bool, theme: &Theme) -> AnyEleme
             TextView::markdown(ElementId::Name(item.base.id.clone().into()), text.clone())
                 .style(chat_markdown_style(theme))
                 .inline_code_style(inline_code_style(theme))
-                .markdown_extensions(crate::code_block::extensions()),
+                // `border-inline-start: 2px solid color-mix(currentcolor 35%)`.
+                .blockquote_style(
+                    StyleRefinement::default().border_color(theme.foreground.opacity(0.9 * 0.35)),
+                )
+                .markdown_extensions(crate::code_block::extensions())
+                .table_actions(crate::table_copy::actions),
         )
         // The footer (copy, fork, reply, time) shows on hover; its row keeps its space.
         .when(terminal, |message| {

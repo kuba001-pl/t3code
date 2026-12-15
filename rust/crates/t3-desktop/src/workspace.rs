@@ -12,13 +12,16 @@ use crate::assets::UI_FONT;
 use crate::composer::Composer;
 use crate::device_panel::DevicePanel;
 use crate::palette::{Palette, PaletteEvent};
-use crate::session::{Connection, Session};
+use crate::session::{Connection, Selection, Session};
 use crate::sidebar::Sidebar;
 use crate::terminal::drawer::{ConfirmClose, TerminalDrawer, ToggleTerminal};
 use crate::theme::{RADIUS, RADIUS_2XL, RADIUS_XL, SIDEBAR_WIDTH};
 use crate::thread_view::ThreadView;
 use crate::ui::{ButtonKind, button, icon, theme};
-use crate::{NewLocalThread, TogglePalette, ToggleRightPanel, ToggleSidebar};
+use crate::{
+    NewLocalThread, PinThread, SettleThread, TogglePalette, ToggleRightPanel, ToggleSidebar,
+    UndoThreadAction,
+};
 
 pub struct Workspace {
     pub session: Entity<Session>,
@@ -443,7 +446,27 @@ impl Render for Workspace {
             .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.record_interaction(cx)))
             .on_mouse_move(cx.listener(|this, _, _, cx| this.record_interaction(cx)))
             .on_scroll(cx.listener(|this, _, _, cx| this.record_interaction(cx)))
-            .capture_key_down(cx.listener(|this, _, _, cx| this.record_interaction(cx)))
+            .capture_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
+                this.record_interaction(cx);
+                // A fresh undo notice owns mod+z even in a text field, until another key
+                // (`threadUndoClaimsShortcut`).
+                let keys = &event.keystroke;
+                let is_undo = keys.key == "z"
+                    && keys.modifiers.secondary(cx)
+                    && !keys.modifiers.shift
+                    && !keys.modifiers.alt;
+                let undone = this.session.update(cx, |session, cx| {
+                    if is_undo && session.undo_claims_shortcut {
+                        session.undo_thread_action(cx)
+                    } else {
+                        session.undo_claims_shortcut = false;
+                        false
+                    }
+                });
+                if undone {
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.sidebar_open = !this.sidebar_open;
                 let open = this.sidebar_open;
@@ -464,6 +487,30 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &NewLocalThread, window, cx| {
                 this.new_local_thread(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SettleThread, _, cx| {
+                this.session.update(cx, |session, cx| {
+                    if let Selection::Thread(id) = session.selection.clone() {
+                        session.settle(id, cx);
+                    }
+                });
+            }))
+            .on_action(cx.listener(|this, _: &PinThread, _, cx| {
+                this.session.update(cx, |session, cx| {
+                    if let Selection::Thread(id) = session.selection.clone() {
+                        let pinned = session
+                            .shell
+                            .threads
+                            .get(&id)
+                            .is_some_and(crate::thread_list::is_pinned);
+                        session.set_pinned(id, !pinned, cx);
+                    }
+                });
+            }))
+            .on_action(cx.listener(|this, _: &UndoThreadAction, _, cx| {
+                this.session.update(cx, |session, cx| {
+                    session.undo_thread_action(cx);
+                });
             }));
         match connection {
             Connection::Pairing { error, busy } => root.child(self.pairing_screen(error, busy, cx)),
