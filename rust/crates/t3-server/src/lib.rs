@@ -59,6 +59,7 @@ pub struct AppState {
     pub devices: device::DeviceService,
     pub orchestrator: Arc<orchestration::runtime::Orchestrator>,
     pub host: host::HostState,
+    pub mcp: mcp::McpState,
 }
 
 pub type SharedState = Arc<AppState>;

@@ -307,6 +307,11 @@ impl Auth {
             .is_some_and(|claims| claims.get("plk").is_some_and(|plk| !plk.is_null()))
     }
 
+    /// A signed token's claims (`rtc`, `plk`...), if its signature holds.
+    pub fn token_claims(&self, token: &str) -> Option<Value> {
+        self.decode_token(token)
+    }
+
     pub fn trusted_origins(&self) -> &[String] {
         &self.trusted_origins
     }
@@ -348,10 +353,23 @@ impl Auth {
         method: SessionMethod,
         client: &ClientMetadata,
     ) -> rusqlite::Result<IssuedSession> {
+        self.issue_session_with_ceiling(connection, subject, scopes, method, client, None)
+    }
+
+    /// [`Auth::issue_session`] with a runtime-mode ceiling (`rtc`), as an approved MCP client's.
+    pub fn issue_session_with_ceiling(
+        &self,
+        connection: &Connection,
+        subject: &str,
+        scopes: &[String],
+        method: SessionMethod,
+        client: &ClientMetadata,
+        runtime_mode_ceiling: Option<&str>,
+    ) -> rusqlite::Result<IssuedSession> {
         let session_id = uuid::Uuid::new_v4().to_string();
         let issued_at = time::now_ms();
         let expires_at = issued_at + SESSION_TTL_MS;
-        let claims = json!({
+        let mut claims = json!({
             "v": 1,
             "kind": "session",
             "sid": session_id,
@@ -361,6 +379,9 @@ impl Auth {
             "iat": issued_at,
             "exp": expires_at,
         });
+        if let Some(ceiling) = runtime_mode_ceiling {
+            claims["rtc"] = json!(ceiling);
+        }
         connection.execute(
             "INSERT INTO auth_sessions (session_id, subject, scopes, method, client_label,
                client_ip_address, client_user_agent, client_device_type, client_os, client_browser,

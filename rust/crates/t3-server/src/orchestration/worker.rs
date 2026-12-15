@@ -24,7 +24,8 @@ const PROCESS_BOUND: &[&str] = &[
     "runtime-request.respond",
 ];
 
-const LEASE_MS: i64 = 60_000;
+/// `EffectWorker.layerWithOptions`: a failed effect runs at most this many times.
+const MAX_ATTEMPTS: i64 = 5;
 
 struct Claimed {
     effect_id: String,
@@ -32,27 +33,47 @@ struct Claimed {
     thread_id: String,
     effect_type: String,
     payload: Value,
+    /// This run's attempt, counting it (`attempt_count` after the claim).
+    attempt_count: i64,
 }
+
+/// `claimableCandidatePredicate`: a pending row whose thread runs nothing and has no older
+/// pending row ahead of it. Title generation keeps its own lane; a conversation-only rewind
+/// passes a running capture, and an interrupt passes a running steer.
+const CLAIMABLE: &str = "candidate.status = 'pending'
+    AND NOT EXISTS (
+      SELECT 1 FROM orchestration_v2_effect_outbox AS active
+      WHERE active.thread_id = candidate.thread_id
+        AND (active.status = 'running'
+          OR (active.status = 'pending' AND active.rowid < candidate.rowid))
+        AND ((candidate.effect_type = 'thread-title.generate'
+              AND active.effect_type = 'thread-title.generate')
+          OR (candidate.effect_type != 'thread-title.generate'
+              AND active.effect_type != 'thread-title.generate'))
+        AND NOT (candidate.effect_type = 'provider-thread.rollback'
+          AND COALESCE(json_extract(candidate.payload_json, '$.restoreFiles'), 1) = 0
+          AND active.effect_type = 'checkpoint.capture')
+        AND NOT (candidate.effect_type = 'provider-turn.interrupt'
+          AND active.effect_type = 'provider-turn.steer'))";
 
 /// Claims the next runnable effect. A thread's effects run one at a time, oldest first.
 fn claim(connection: &Connection, owner: &str) -> rusqlite::Result<Option<Claimed>> {
     let now = now_iso();
-    let lease = crate::time::format_iso(crate::time::now_ms() + LEASE_MS);
     connection
         .query_row(
-            "UPDATE orchestration_v2_effect_outbox
-             SET status = 'running', attempt_count = attempt_count + 1, lease_owner = ?1,
-               lease_expires_at = ?2, updated_at = ?3
-             WHERE effect_id = (
-               SELECT e.effect_id FROM orchestration_v2_effect_outbox e
-               WHERE e.status = 'pending' AND e.available_at <= ?3
-                 AND NOT EXISTS (
-                   SELECT 1 FROM orchestration_v2_effect_outbox o
-                   WHERE o.thread_id = e.thread_id
-                     AND (o.status = 'running' OR (o.status = 'pending' AND o.rowid < e.rowid)))
-               ORDER BY e.available_at, e.created_at, e.effect_id LIMIT 1)
-             RETURNING effect_id, command_id, thread_id, effect_type, payload_json",
-            params![owner, lease, now],
+            &format!(
+                "UPDATE orchestration_v2_effect_outbox
+                 SET status = 'running', attempt_count = attempt_count + 1, lease_owner = ?1,
+                   updated_at = ?2, last_error = NULL
+                 WHERE effect_id = (
+                   SELECT candidate.effect_id FROM orchestration_v2_effect_outbox AS candidate
+                   WHERE candidate.available_at <= ?2 AND {CLAIMABLE}
+                   ORDER BY candidate.available_at, candidate.created_at, candidate.effect_id
+                   LIMIT 1)
+                 RETURNING effect_id, command_id, thread_id, effect_type, payload_json,
+                   attempt_count"
+            ),
+            params![owner, now],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -60,40 +81,107 @@ fn claim(connection: &Connection, owner: &str) -> rusqlite::Result<Option<Claime
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
                 ))
             },
         )
         .optional()?
-        .map(|(effect_id, command_id, thread_id, effect_type, payload)| {
-            Ok(Claimed {
-                effect_id,
-                command_id,
-                thread_id,
-                effect_type,
-                payload: parse_payload(&payload)?,
-            })
-        })
+        .map(
+            |(effect_id, command_id, thread_id, effect_type, payload, attempt_count)| {
+                Ok(Claimed {
+                    effect_id,
+                    command_id,
+                    thread_id,
+                    effect_type,
+                    payload: parse_payload(&payload)?,
+                    attempt_count,
+                })
+            },
+        )
         .transpose()
 }
 
-fn settle(connection: &Connection, effect_id: &str, error: Option<&str>) -> rusqlite::Result<()> {
+/// `EffectOutbox.nextClaimableAt`: when the earliest claimable row comes due.
+fn next_claimable_at(connection: &Connection) -> rusqlite::Result<Option<String>> {
+    connection.query_row(
+        &format!(
+            "SELECT MIN(candidate.available_at) FROM orchestration_v2_effect_outbox AS candidate
+             WHERE {CLAIMABLE}"
+        ),
+        [],
+        |row| row.get(0),
+    )
+}
+
+/// How a finished execution settles its row.
+#[derive(Debug, PartialEq, Eq)]
+enum Settlement {
+    Succeeded,
+    Failed(String),
+    /// Back to pending, claimable again after the delay (`EffectOutbox.retry`).
+    Retry {
+        error: String,
+        delay_ms: i64,
+    },
+}
+
+/// `isNonRetryableProviderTurnControlFailure`: an interrupt of a turn that already ended.
+fn non_retryable(effect_type: &str, error: &str) -> bool {
+    if effect_type != "provider-turn.interrupt" {
+        return false;
+    }
+    let error = error.to_lowercase();
+    [
+        "is not active",
+        "hard teardown is already in progress",
+        "treating as already interrupted",
+        "treating as already stopped",
+    ]
+    .iter()
+    .any(|needle| error.contains(needle))
+}
+
+/// `EffectWorker.runOnce`'s outcome policy: up to [`MAX_ATTEMPTS`] runs, 100 ms doubling to at
+/// most 30 s between them.
+fn settlement(effect_type: &str, attempt_count: i64, result: Result<(), String>) -> Settlement {
+    match result {
+        Ok(()) => Settlement::Succeeded,
+        Err(error) if non_retryable(effect_type, &error) => Settlement::Succeeded,
+        Err(error) if attempt_count >= MAX_ATTEMPTS => Settlement::Failed(error),
+        Err(error) => Settlement::Retry {
+            error,
+            delay_ms: (100_i64 << (attempt_count - 1).clamp(0, 20)).min(30_000),
+        },
+    }
+}
+
+fn settle(connection: &Connection, effect_id: &str, outcome: &Settlement) -> rusqlite::Result<()> {
     let now = now_iso();
-    connection.execute(
-        "UPDATE orchestration_v2_effect_outbox
-         SET status = ?2, updated_at = ?3, completed_at = ?3, lease_owner = NULL,
-           lease_expires_at = NULL, last_error = ?4
-         WHERE effect_id = ?1",
-        params![
-            effect_id,
-            if error.is_some() {
-                "failed"
-            } else {
-                "succeeded"
-            },
-            now,
-            error
-        ],
-    )?;
+    match outcome {
+        Settlement::Retry { error, delay_ms } => {
+            let available_at = crate::time::format_iso(crate::time::now_ms() + delay_ms);
+            connection.execute(
+                "UPDATE orchestration_v2_effect_outbox
+                 SET status = 'pending', available_at = ?2, lease_owner = NULL, updated_at = ?3,
+                   last_error = ?4
+                 WHERE effect_id = ?1 AND status = 'running'",
+                params![effect_id, available_at, now, error],
+            )?;
+        }
+        Settlement::Succeeded | Settlement::Failed(_) => {
+            let (status, error) = match outcome {
+                Settlement::Failed(error) => ("failed", Some(error.as_str())),
+                _ => ("succeeded", None),
+            };
+            connection.execute(
+                "UPDATE orchestration_v2_effect_outbox
+                 SET status = ?2, updated_at = ?3, completed_at = ?3, lease_owner = NULL,
+                   last_error = ?4
+                 WHERE effect_id = ?1 AND status = 'running'",
+                params![effect_id, status, now, error],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -124,175 +212,406 @@ pub fn recover(connection: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// `ProviderRuntimeRecoveryService` at startup, reduced to what this server starts: runs the
-/// previous process left mid-flight are cancelled with their open work, their pending requests
-/// expire, live sessions are recorded as stopped, and each run says why it ended.
-pub fn orphaned_run_events(connection: &Connection) -> rusqlite::Result<Vec<Event>> {
+/// Why `ProviderRuntimeRecoveryService.reconcile` runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trigger {
+    Startup,
+    Shutdown,
+}
+
+impl Trigger {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Startup => "startup",
+            Self::Shutdown => "shutdown",
+        }
+    }
+
+    /// "The server {verb} before ...".
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Startup => "restarted",
+            Self::Shutdown => "shut down",
+        }
+    }
+}
+
+/// One thread's reconcile, committed as the `provider-runtime.reconcile` command.
+pub struct Reconcile {
+    pub thread_id: String,
+    pub command_id: String,
+    pub events: Vec<Event>,
+}
+
+/// `ProviderRuntimeRecoveryService.reconcileProjection`, reduced to what this server starts: runs
+/// left mid-flight are cancelled with their open work, their pending requests end, active
+/// provider threads go idle, live sessions are recorded as stopped, and each run says why it
+/// ended. At startup the previous process left them; at shutdown this one is leaving them.
+pub fn reconcile(connection: &Connection, trigger: Trigger) -> rusqlite::Result<Vec<Reconcile>> {
     let now = now_iso();
     let payloads = |sql: &str, key: &str| -> rusqlite::Result<Vec<Value>> {
         let mut statement = connection.prepare(sql)?;
         let rows = statement.query_map([key], |row| row.get::<_, String>(0))?;
         rows.map(|text| parse_payload(&text?)).collect()
     };
-    let mut events = Vec::new();
-    let runs = payloads(
-        "SELECT payload_json FROM orchestration_v2_projection_runs
-         WHERE status IN ('preparing', 'starting', 'running', 'waiting') AND ?1 = ?1",
-        "",
-    )?;
+    let mut threads: Vec<String> = Vec::new();
+    {
+        let mut statement = connection.prepare(
+            "SELECT thread_id FROM orchestration_v2_projection_runs
+               WHERE status IN ('preparing', 'starting', 'running', 'waiting')
+             UNION SELECT thread_id FROM orchestration_v2_projection_provider_threads
+               WHERE status = 'active' AND thread_id IS NOT NULL
+             UNION SELECT thread_id FROM orchestration_v2_projection_provider_sessions
+               WHERE status IN ('starting', 'ready', 'running') AND thread_id IS NOT NULL
+             ORDER BY 1",
+        )?;
+        for thread in statement.query_map([], |row| row.get::<_, String>(0))? {
+            threads.push(thread?);
+        }
+    }
     let cancelled = |mut value: Value| {
         value["status"] = json!("cancelled");
         value["completedAt"] = json!(now);
         value
     };
-    for run in runs {
-        let thread_id = str_field(&run, "threadId").unwrap_or_default().to_owned();
-        let run_id = str_field(&run, "id").unwrap_or_default().to_owned();
-        let instance = str_field(&run, "providerInstanceId").map(str::to_owned);
-        let tag = |event: Event, node: Option<&str>| {
-            event
-                .run(Some(&run_id))
-                .node(node)
-                .instance(instance.as_deref())
-        };
-        for request in payloads(
-            "SELECT r.payload_json FROM orchestration_v2_projection_runtime_requests r
-             JOIN orchestration_v2_projection_nodes n ON n.node_id = r.node_id
-             WHERE n.run_id = ?1 AND r.status = 'pending'",
-            &run_id,
-        )? {
-            let node = str_field(&request, "nodeId").map(str::to_owned);
-            let mut request = request;
-            request["status"] = json!("expired");
-            request["responseCapability"] = json!({"type": "not_resumable",
-                "reason": "The server restarted before this runtime request was resolved."});
-            request["resolvedAt"] = json!(now);
-            events.push(
-                Event::new(&thread_id, "runtime-request.updated", &now, request)
-                    .node(node.as_deref()),
-            );
+    let mut out = Vec::new();
+    for thread_id in threads {
+        let mut events = Vec::new();
+        let runs = payloads(
+            "SELECT payload_json FROM orchestration_v2_projection_runs
+             WHERE thread_id = ?1 AND status IN ('preparing', 'starting', 'running', 'waiting')
+             ORDER BY json_extract(payload_json, '$.ordinal')",
+            &thread_id,
+        )?;
+        for run in &runs {
+            for request in payloads(
+                "SELECT r.payload_json FROM orchestration_v2_projection_runtime_requests r
+                 JOIN orchestration_v2_projection_nodes n ON n.node_id = r.node_id
+                 WHERE n.run_id = ?1 AND r.status = 'pending'",
+                str_field(run, "id").unwrap_or_default(),
+            )? {
+                let node = str_field(&request, "nodeId").map(str::to_owned);
+                let mut request = request;
+                request["status"] = json!(match trigger {
+                    Trigger::Startup => "expired",
+                    Trigger::Shutdown => "cancelled",
+                });
+                request["responseCapability"] = json!({"type": "not_resumable",
+                    "reason": format!("The server {} before this runtime request was resolved.", trigger.verb())});
+                request["resolvedAt"] = json!(now);
+                events.push(
+                    Event::new(&thread_id, "runtime-request.updated", &now, request)
+                        .node(node.as_deref()),
+                );
+            }
         }
-        let mut stopped_run = cancelled(run.clone());
-        stopped_run["queuePosition"] = Value::Null;
-        events.push(tag(
-            Event::new(&thread_id, "run.updated", &now, stopped_run),
-            None,
-        ));
-        for attempt in payloads(
-            "SELECT payload_json FROM orchestration_v2_projection_run_attempts
-             WHERE run_id = ?1 AND status IN ('pending', 'running')",
-            &run_id,
-        )? {
-            let root = str_field(&attempt, "rootNodeId").map(str::to_owned);
+        for run in runs {
+            let run_id = str_field(&run, "id").unwrap_or_default().to_owned();
+            let instance = str_field(&run, "providerInstanceId").map(str::to_owned);
+            let tag = |event: Event, node: Option<&str>| {
+                event
+                    .run(Some(&run_id))
+                    .node(node)
+                    .instance(instance.as_deref())
+            };
+            let mut stopped_run = cancelled(run.clone());
+            stopped_run["queuePosition"] = Value::Null;
             events.push(tag(
-                Event::new(&thread_id, "run-attempt.updated", &now, cancelled(attempt)),
+                Event::new(&thread_id, "run.updated", &now, stopped_run),
+                None,
+            ));
+            for attempt in payloads(
+                "SELECT payload_json FROM orchestration_v2_projection_run_attempts
+                 WHERE run_id = ?1 AND status IN ('pending', 'running')",
+                &run_id,
+            )? {
+                let root = str_field(&attempt, "rootNodeId").map(str::to_owned);
+                events.push(tag(
+                    Event::new(&thread_id, "run-attempt.updated", &now, cancelled(attempt)),
+                    root.as_deref(),
+                ));
+            }
+            for node in payloads(
+                "SELECT payload_json FROM orchestration_v2_projection_nodes
+                 WHERE run_id = ?1 AND status IN ('pending', 'running', 'waiting')",
+                &run_id,
+            )? {
+                let id = str_field(&node, "id").map(str::to_owned);
+                events.push(tag(
+                    Event::new(&thread_id, "node.updated", &now, cancelled(node)),
+                    id.as_deref(),
+                ));
+            }
+            for turn in payloads(
+                "SELECT t.payload_json FROM orchestration_v2_projection_provider_turns t
+                 JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id = t.run_attempt_id
+                 WHERE a.run_id = ?1 AND t.status IN ('pending', 'running')",
+                &run_id,
+            )? {
+                let node = str_field(&turn, "nodeId").map(str::to_owned);
+                events.push(tag(
+                    Event::new(&thread_id, "provider-turn.updated", &now, cancelled(turn)),
+                    node.as_deref(),
+                ));
+            }
+            for mut message in payloads(
+                "SELECT payload_json FROM orchestration_v2_projection_messages
+                 WHERE run_id = ?1 AND streaming = 1",
+                &run_id,
+            )? {
+                let node = str_field(&message, "nodeId").map(str::to_owned);
+                message["streaming"] = json!(false);
+                message["updatedAt"] = json!(now);
+                events.push(tag(
+                    Event::new(&thread_id, "message.updated", &now, message),
+                    node.as_deref(),
+                ));
+            }
+            for item in payloads(
+                "SELECT payload_json FROM orchestration_v2_projection_turn_items
+                 WHERE run_id = ?1 AND status IN ('pending', 'running', 'waiting')",
+                &run_id,
+            )? {
+                let node = str_field(&item, "nodeId").map(str::to_owned);
+                let mut item = cancelled(item);
+                item["updatedAt"] = json!(now);
+                if item.get("streaming").is_some() {
+                    item["streaming"] = json!(false);
+                }
+                events.push(tag(
+                    Event::new(&thread_id, "turn-item.updated", &now, item),
+                    node.as_deref(),
+                ));
+            }
+            let root = str_field(&run, "rootNodeId").map(str::to_owned);
+            let title = match trigger {
+                Trigger::Startup => "Server restarted",
+                Trigger::Shutdown => "Server shut down",
+            };
+            events.push(tag(
+                Event::new(
+                    &thread_id,
+                    "turn-item.updated",
+                    &now,
+                    json!({
+                        "id": ids::run_signal_item(&run_id, "server-recovery"),
+                        "threadId": thread_id,
+                        "runId": run_id,
+                        "nodeId": root,
+                        "providerThreadId": run["providerThreadId"],
+                        "providerTurnId": null,
+                        "nativeItemRef": null,
+                        "parentItemId": null,
+                        "ordinal": 0,
+                        "status": "completed",
+                        "title": title,
+                        "startedAt": now,
+                        "completedAt": now,
+                        "updatedAt": now,
+                        "type": "system_notice",
+                        "message": format!(
+                            "Cancelled because the server {} before the provider work completed.",
+                            trigger.verb()
+                        ),
+                    }),
+                ),
                 root.as_deref(),
             ));
         }
-        for node in payloads(
-            "SELECT payload_json FROM orchestration_v2_projection_nodes
-             WHERE run_id = ?1 AND status IN ('pending', 'running', 'waiting')",
-            &run_id,
+        for mut provider_thread in payloads(
+            "SELECT payload_json FROM orchestration_v2_projection_provider_threads
+             WHERE thread_id = ?1 AND (status = 'active'
+               OR json_array_length(payload_json, '$.pendingBackgroundTasks') > 0)
+             ORDER BY rowid",
+            &thread_id,
         )? {
-            let id = str_field(&node, "id").map(str::to_owned);
-            events.push(tag(
-                Event::new(&thread_id, "node.updated", &now, cancelled(node)),
-                id.as_deref(),
-            ));
-        }
-        for turn in payloads(
-            "SELECT t.payload_json FROM orchestration_v2_projection_provider_turns t
-             JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id = t.run_attempt_id
-             WHERE a.run_id = ?1 AND t.status IN ('pending', 'running')",
-            &run_id,
-        )? {
-            let node = str_field(&turn, "nodeId").map(str::to_owned);
-            events.push(tag(
-                Event::new(&thread_id, "provider-turn.updated", &now, cancelled(turn)),
-                node.as_deref(),
-            ));
-        }
-        for mut message in payloads(
-            "SELECT payload_json FROM orchestration_v2_projection_messages
-             WHERE run_id = ?1 AND streaming = 1",
-            &run_id,
-        )? {
-            let node = str_field(&message, "nodeId").map(str::to_owned);
-            message["streaming"] = json!(false);
-            message["updatedAt"] = json!(now);
-            events.push(tag(
-                Event::new(&thread_id, "message.updated", &now, message),
-                node.as_deref(),
-            ));
-        }
-        for item in payloads(
-            "SELECT payload_json FROM orchestration_v2_projection_turn_items
-             WHERE run_id = ?1 AND status IN ('pending', 'running', 'waiting')",
-            &run_id,
-        )? {
-            let node = str_field(&item, "nodeId").map(str::to_owned);
-            let mut item = cancelled(item);
-            item["updatedAt"] = json!(now);
-            if item.get("streaming").is_some() {
-                item["streaming"] = json!(false);
+            let driver = str_field(&provider_thread, "driver").map(str::to_owned);
+            let instance = str_field(&provider_thread, "providerInstanceId").map(str::to_owned);
+            if str_field(&provider_thread, "status") == Some("active") {
+                provider_thread["status"] = json!("idle");
             }
-            events.push(tag(
-                Event::new(&thread_id, "turn-item.updated", &now, item),
-                node.as_deref(),
-            ));
+            provider_thread["pendingBackgroundTasks"] = json!([]);
+            provider_thread["updatedAt"] = json!(now);
+            events.push(
+                Event::new(&thread_id, "provider-thread.updated", &now, provider_thread)
+                    .driver(driver.as_deref())
+                    .instance(instance.as_deref())
+                    .cleanup(),
+            );
         }
-        let root = str_field(&run, "rootNodeId").map(str::to_owned);
-        events.push(tag(
-            Event::new(
-                &thread_id,
-                "turn-item.updated",
-                &now,
-                json!({
-                    "id": ids::run_signal_item(&run_id, "server-recovery"),
-                    "threadId": thread_id,
-                    "runId": run_id,
-                    "nodeId": root,
-                    "providerThreadId": run["providerThreadId"],
-                    "providerTurnId": null,
-                    "nativeItemRef": null,
-                    "parentItemId": null,
-                    "ordinal": 0,
-                    "status": "completed",
-                    "title": "Server restarted",
-                    "startedAt": now,
-                    "completedAt": now,
-                    "updatedAt": now,
-                    "type": "system_notice",
-                    "message": "Cancelled because the server restarted before the provider work completed.",
-                }),
-            ),
-            root.as_deref(),
-        ));
+        for mut session in payloads(
+            "SELECT payload_json FROM orchestration_v2_projection_provider_sessions
+             WHERE thread_id = ?1 AND status IN ('starting', 'ready', 'running')",
+            &thread_id,
+        )? {
+            let driver = str_field(&session, "driver").map(str::to_owned);
+            let instance = str_field(&session, "providerInstanceId").map(str::to_owned);
+            session["status"] = json!("stopped");
+            if session.get("extensionStatuses").is_some() {
+                session["extensionStatuses"] = json!([]);
+            }
+            session["updatedAt"] = json!(now);
+            session["lastError"] = Value::Null;
+            events.push(
+                Event::new(&thread_id, "provider-session.updated", &now, session)
+                    .driver(driver.as_deref())
+                    .instance(instance.as_deref())
+                    .cleanup(),
+            );
+        }
+        if !events.is_empty() {
+            out.push(Reconcile {
+                command_id: format!(
+                    "command:runtime-reconcile:{}:{thread_id}:{now}",
+                    trigger.name()
+                ),
+                thread_id,
+                events,
+            });
+        }
     }
-    for mut session in payloads(
-        "SELECT payload_json FROM orchestration_v2_projection_provider_sessions
-         WHERE status IN ('ready', 'running') AND ?1 = ?1",
-        "",
-    )? {
-        let thread: Option<String> = connection
+    Ok(out)
+}
+
+/// `ProviderSessionManager.shutdown`: each live session's release records it stopped for every
+/// thread attached to it (`writeReleasedSessionEvents`, reason `server_shutdown`), from the
+/// session as the process held it (its last recorded state), then cancels the approvals it was
+/// waiting on (`writeReleasedRuntimeRequestEvents`; questions stay for the reconcile).
+pub fn shutdown_session_events(connection: &Connection) -> rusqlite::Result<Vec<Event>> {
+    let now = now_iso();
+    let mut statement = connection.prepare(
+        "SELECT s.provider_session_id, s.payload_json, COALESCE(b.thread_id, s.thread_id)
+         FROM orchestration_v2_projection_provider_sessions s
+         LEFT JOIN orchestration_v2_projection_provider_session_bindings b
+           ON b.provider_session_id = s.provider_session_id
+         WHERE s.status IN ('starting', 'ready', 'running')
+         ORDER BY s.provider_session_id, b.rowid",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    let mut events = Vec::new();
+    for row in rows {
+        let (session_id, projected, thread) = row?;
+        let Some(thread) = thread else { continue };
+        let recorded: Option<String> = connection
             .query_row(
-                "SELECT thread_id FROM orchestration_v2_projection_provider_sessions
-                 WHERE provider_session_id = ?1",
-                [str_field(&session, "id").unwrap_or_default()],
+                "SELECT payload_json FROM orchestration_events
+                 WHERE aggregate_kind = 'thread' AND stream_id = ?1
+                   AND event_type IN ('provider-session.attached', 'provider-session.updated')
+                   AND json_extract(payload_json, '$.id') = ?2
+                 ORDER BY sequence DESC LIMIT 1",
+                params![thread, session_id],
                 |row| row.get(0),
             )
-            .optional()?
-            .flatten();
-        let Some(thread) = thread else { continue };
+            .optional()?;
+        let mut session = parse_payload(recorded.as_deref().unwrap_or(&projected))?;
+        session["status"] = json!("stopped");
+        if session.get("extensionStatuses").is_some() {
+            session["extensionStatuses"] = json!([]);
+        }
+        session["updatedAt"] = json!(now);
+        session["lastError"] = Value::Null;
+        if let Some(fields) = session.as_object_mut() {
+            fields.remove("startupPhase");
+            fields.remove("startupPhaseThreadId");
+        }
         let driver = str_field(&session, "driver").map(str::to_owned);
         let instance = str_field(&session, "providerInstanceId").map(str::to_owned);
-        session["status"] = json!("stopped");
-        session["updatedAt"] = json!(now);
         events.push(
             Event::new(&thread, "provider-session.updated", &now, session)
                 .driver(driver.as_deref())
                 .instance(instance.as_deref()),
         );
+        events.extend(released_request_events(
+            connection,
+            &thread,
+            &session_id,
+            driver.as_deref(),
+            &now,
+        )?);
+    }
+    Ok(events)
+}
+
+/// `writeReleasedRuntimeRequestEvents` for `server_shutdown`: the session's pending live
+/// approvals are cancelled with their nodes and cards.
+fn released_request_events(
+    connection: &Connection,
+    thread: &str,
+    session_id: &str,
+    driver: Option<&str>,
+    now: &str,
+) -> rusqlite::Result<Vec<Event>> {
+    const REASON: &str = "Provider session was closed before this runtime request was resolved.";
+    let mut statement = connection.prepare(
+        "SELECT payload_json FROM orchestration_v2_projection_runtime_requests
+         WHERE thread_id = ?1 AND status = 'pending' AND kind != 'user_input'
+           AND json_extract(payload_json, '$.responseCapability.type') = 'live'
+           AND json_extract(payload_json, '$.responseCapability.providerSessionId') = ?2
+         ORDER BY created_at, rowid",
+    )?;
+    let requests: Vec<String> = statement
+        .query_map(params![thread, session_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut events = Vec::new();
+    for request in requests {
+        let mut request = parse_payload(&request)?;
+        let request_id = str_field(&request, "id").unwrap_or_default().to_owned();
+        let node_id = str_field(&request, "nodeId").unwrap_or_default().to_owned();
+        request["status"] = json!("cancelled");
+        request["responseCapability"] = json!({"type": "not_resumable", "reason": REASON});
+        request["resolvedAt"] = json!(now);
+        events.push(
+            Event::new(thread, "runtime-request.updated", now, request)
+                .node(Some(&node_id))
+                .driver(driver),
+        );
+        let node = super::sink::read_payload(
+            connection,
+            "orchestration_v2_projection_nodes",
+            "node_id",
+            &node_id,
+        )?;
+        if let Some(mut node) = node {
+            let run = str_field(&node, "runId").map(str::to_owned);
+            node["status"] = json!("cancelled");
+            node["completedAt"] = json!(now);
+            events.push(
+                Event::new(thread, "node.updated", now, node)
+                    .run(run.as_deref())
+                    .node(Some(&node_id))
+                    .driver(driver),
+            );
+        }
+        let item: Option<String> = connection
+            .query_row(
+                "SELECT payload_json FROM orchestration_v2_projection_turn_items
+                 WHERE thread_id = ?1 AND type IN ('approval_request', 'user_input_request')
+                   AND json_extract(payload_json, '$.requestId') = ?2
+                 LIMIT 1",
+                params![thread, request_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(item) = item {
+            let mut item = parse_payload(&item)?;
+            let run = str_field(&item, "runId").map(str::to_owned);
+            let node = str_field(&item, "nodeId").map(str::to_owned);
+            item["status"] = json!("cancelled");
+            item["completedAt"] = json!(now);
+            item["updatedAt"] = json!(now);
+            events.push(
+                Event::new(thread, "turn-item.updated", now, item)
+                    .run(run.as_deref())
+                    .node(node.as_deref())
+                    .driver(driver),
+            );
+        }
     }
     Ok(events)
 }
@@ -318,26 +637,74 @@ pub async fn run(orchestrator: Arc<Orchestrator>) {
                 }
             }
         }
-        let _ =
-            tokio::time::timeout(Duration::from_secs(1), orchestrator.engine.work.notified()).await;
+        // A retry's backoff is persisted as `available_at`: wake when the next row comes due.
+        let next = orchestrator
+            .engine
+            .read(next_claimable_at)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|at| crate::time::parse_iso(&at));
+        let wait_ms = next.map_or(1_000, |at| (at - crate::time::now_ms()).clamp(25, 1_000));
+        let _ = tokio::time::timeout(
+            Duration::from_millis(wait_ms.unsigned_abs()),
+            orchestrator.engine.work.notified(),
+        )
+        .await;
     }
+}
+
+/// `ProviderTurnStartService.start` with `willRetry`: a start that failed before anything
+/// reached the provider is left starting for the next attempt; any other failure, and the last
+/// attempt's, settles the run as failed and the effect as done.
+async fn start_run(
+    orchestrator: &Arc<Orchestrator>,
+    thread_id: &str,
+    run_id: &str,
+    will_retry: bool,
+) -> Result<(), String> {
+    let lock = orchestrator.engine.thread_lock(thread_id);
+    let _guard = lock.lock().await;
+    let Err(error) = orchestrator.providers.start_turn(run_id).await else {
+        return Ok(());
+    };
+    let message = error.to_string();
+    let owned_run = run_id.to_owned();
+    let untouched = orchestrator
+        .engine
+        .read(move |connection| start_untouched(connection, &owned_run))
+        .await
+        .unwrap_or(false);
+    if will_retry && untouched {
+        return Err(message);
+    }
+    eprintln!("provider turn start failed for run {run_id}: {message}");
+    fail_run(orchestrator, thread_id, run_id, &message).await;
+    Ok(())
+}
+
+/// The run is still starting and no provider turn exists for its attempt: the outcome is known.
+fn start_untouched(connection: &Connection, run_id: &str) -> rusqlite::Result<bool> {
+    connection
+        .query_row(
+            "SELECT r.status = 'starting' AND NOT EXISTS (
+               SELECT 1 FROM orchestration_v2_projection_provider_turns t
+               WHERE t.run_attempt_id = json_extract(r.payload_json, '$.activeAttemptId'))
+             FROM orchestration_v2_projection_runs r WHERE r.run_id = ?1",
+            [run_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map(|found| found.unwrap_or(false))
 }
 
 async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
     let payload = &effect.payload;
+    let will_retry = effect.attempt_count < MAX_ATTEMPTS;
     let result: Result<(), String> = match effect.effect_type.as_str() {
         "provider-turn.start" => {
-            let run_id = str_field(payload, "runId").unwrap_or_default().to_owned();
-            let lock = orchestrator.engine.thread_lock(&effect.thread_id);
-            let _guard = lock.lock().await;
-            match orchestrator.providers.start_turn(&run_id).await {
-                Ok(()) => Ok(()),
-                Err(error) => {
-                    let message = error.to_string();
-                    fail_run(&orchestrator, &effect.thread_id, &run_id, &message).await;
-                    Err(message)
-                }
-            }
+            let run_id = str_field(payload, "runId").unwrap_or_default();
+            start_run(&orchestrator, &effect.thread_id, run_id, will_retry).await
         }
         // `providerTurnControl.interruptAndAwaitTerminal`, then the run's new attempt starts.
         "provider-turn.restart" => {
@@ -348,17 +715,8 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
                     str_field(payload, "providerTurnId").unwrap_or_default(),
                 )
                 .await;
-            let run_id = str_field(payload, "runId").unwrap_or_default().to_owned();
-            let lock = orchestrator.engine.thread_lock(&effect.thread_id);
-            let _guard = lock.lock().await;
-            match orchestrator.providers.start_turn(&run_id).await {
-                Ok(()) => Ok(()),
-                Err(error) => {
-                    let message = error.to_string();
-                    fail_run(&orchestrator, &effect.thread_id, &run_id, &message).await;
-                    Err(message)
-                }
-            }
+            let run_id = str_field(payload, "runId").unwrap_or_default();
+            start_run(&orchestrator, &effect.thread_id, run_id, will_retry).await
         }
         "runtime-request.respond" => orchestrator
             .providers
@@ -501,17 +859,17 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
         other => Err(format!("{other} effects are not supported by this server")),
     };
     let effect_id = effect.effect_id.clone();
-    let error = result.err();
-    let succeeded = error.is_none();
-    if let Some(error) = &error {
+    if let Err(error) = &result {
         eprintln!(
-            "effect {} ({}) failed: {error}",
-            effect.effect_id, effect.effect_type
+            "effect {} ({}) attempt {} failed: {error}",
+            effect.effect_id, effect.effect_type, effect.attempt_count
         );
     }
+    let succeeded = result.is_ok();
+    let outcome = settlement(&effect.effect_type, effect.attempt_count, result);
     let _ = orchestrator
         .engine
-        .write_raw(move |connection| Ok((settle(connection, &effect_id, error.as_deref())?, None)))
+        .write_raw(move |connection| Ok((settle(connection, &effect_id, &outcome)?, None)))
         .await;
     if matches!(
         effect.effect_type.as_str(),
@@ -808,4 +1166,54 @@ async fn fail_run(orchestrator: &Orchestrator, thread_id: &str, run_id: &str, _r
         events.push(tag(Event::new(&thread, "node.updated", &now, fail(root))));
     }
     let _ = orchestrator.engine.write(events, Vec::new()).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_effects_retry_four_times_with_doubling_backoff() {
+        let outcomes: Vec<Settlement> = (1..=5)
+            .map(|attempt| settlement("checkpoint.capture", attempt, Err("boom".into())))
+            .collect();
+        let retry = |delay_ms| Settlement::Retry {
+            error: "boom".into(),
+            delay_ms,
+        };
+        assert_eq!(
+            outcomes,
+            [
+                retry(100),
+                retry(200),
+                retry(400),
+                retry(800),
+                Settlement::Failed("boom".into())
+            ]
+        );
+        assert_eq!(
+            settlement("checkpoint.capture", 1, Ok(())),
+            Settlement::Succeeded
+        );
+    }
+
+    #[test]
+    fn an_interrupt_of_an_ended_turn_is_done() {
+        assert_eq!(
+            settlement(
+                "provider-turn.interrupt",
+                1,
+                Err("Turn t1 is not active".into())
+            ),
+            Settlement::Succeeded
+        );
+        assert!(matches!(
+            settlement(
+                "provider-turn.steer",
+                1,
+                Err("Turn t1 is not active".into())
+            ),
+            Settlement::Retry { .. }
+        ));
+    }
 }

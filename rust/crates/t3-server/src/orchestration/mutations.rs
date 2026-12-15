@@ -912,7 +912,7 @@ pub fn decide_thread_mutation(
         }
     }
     if cmd.kind == "thread.metadata.update" {
-        for unsupported in ["limitRecovery", "continuation", "linkedPullRequest"] {
+        for unsupported in ["limitRecovery", "linkedPullRequest"] {
             if cmd.get(unsupported).is_some() {
                 return refuse(format!(
                     "thread.metadata.update with {unsupported} is not supported by this server yet."

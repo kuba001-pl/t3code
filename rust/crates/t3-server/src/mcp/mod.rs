@@ -1,9 +1,15 @@
-//! `/mcp`: T3's MCP server (`apps/server/src/mcp/McpHttpServer.ts`), the part agents need to
-//! reach toolkits: MCP over streamable HTTP with JSON responses (`initialize`, `ping`,
-//! `tools/list`, `tools/call`). Two credentials reach it: a launched agent's thread credential
-//! ([`sessions`], bound to one thread and its capabilities), and an outside MCP client's session
-//! (OAuth or `t3 mcp-token`), which acts on no thread. Peer links are refused. Add a toolkit by
-//! appending it to [`TOOLKITS`].
+//! `/mcp`: T3's MCP server (`apps/server/src/mcp/McpHttpServer.ts`): MCP over streamable HTTP
+//! with JSON responses (`initialize`, `ping`, `tools/list`, `tools/call`). Two credentials reach
+//! it: a launched agent's thread credential ([`sessions`], bound to one thread and its
+//! capabilities), and an outside MCP client's session (OAuth or `t3 mcp-token`), which acts on
+//! no thread. Peer links are refused.
+//!
+//! Every tool the TS server registers is listed from [`catalog`], byte for byte, to the same
+//! callers ([`catalog::EnabledWhen`]); [`tools`] runs them.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::State;
@@ -14,9 +20,12 @@ use base64::Engine as _;
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
+pub mod catalog;
 pub mod registry;
+pub mod schema;
 pub mod sessions;
 pub mod token;
+pub mod tools;
 
 use crate::SharedState;
 use crate::auth::{
@@ -25,36 +34,142 @@ use crate::auth::{
 use registry::ThreadCredential;
 
 pub const MCP_PATH: &str = "/mcp";
-const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-const DEFAULT_PROTOCOL: &str = "2025-06-18";
+/// `mcpProtocols`: the first is the fallback for a client offering an unknown version.
+const PROTOCOL_VERSIONS: [&str; 2] = ["2025-06-18", "2026-07-28"];
+/// The sessionless protocol, whose requests carry no `MCP-Session-Id`.
+const STATELESS_PROTOCOL: &str = "2026-07-28";
+/// The TS server reports its package version here.
+const SERVER_INFO_VERSION: &str = "0.1.15";
 /// Effect's `TOOL_ERROR_META_KEY`.
 const TOOL_ERROR_META: &str = "website.effect/toolError";
+/// `MCP_TOOL_EXPOSURE_HEADER` / `MCP_DIRECT_TOOLS_HEADER`.
+const TOOL_EXPOSURE_HEADER: &str = "t3-tool-exposure";
+const DIRECT_TOOLS_HEADER: &str = "t3-direct-tools";
+/// `CODEX_DIRECT_ONLY_T3_TOOLS`.
+const CODEX_DIRECT_ONLY: [&str; 2] = ["t3_thread_wait", "delegate_task"];
+/// `FORGE_LOOKUP_WAIT` and the per-thread cache's time to live.
+const FORGE_LOOKUP_WAIT: Duration = Duration::from_secs(1);
+const FORGE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// `T3CODE_HOSTED_APP_URL`'s origin, else app.t3.codes.
+fn hosted_app_origin() -> String {
+    std::env::var("T3CODE_HOSTED_APP_URL")
+        .ok()
+        .and_then(|value| {
+            let url = url::Url::parse(value.trim()).ok()?;
+            matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
+        })
+        .unwrap_or_else(|| "https://app.t3.codes".to_owned())
+}
+
+/// The calling thread (`McpThreadCaller`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadCaller {
+    pub thread_id: String,
+    pub provider_session_id: String,
+    pub provider_instance_id: String,
+    /// A delegated child task.
+    pub subagent: bool,
+}
+
+/// An outside MCP client (`McpClientCaller`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientCaller {
+    pub session_id: String,
+    pub label: String,
+    /// `read-only`, or the broadest runtime mode it was approved for.
+    pub access: String,
+    /// Another environment's peer link.
+    pub linked: bool,
+    /// Where this client's thread links open (`hostedAppUrlConfig`); none for a peer link.
+    pub hosted_app_url: Option<String>,
+}
+
+/// What `/mcp` reads per request (`McpInvocationScope` flags).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Flags {
+    /// Settings > Agent feedback mode; `off` hides `t3_feedback`.
+    pub agent_feedback: String,
+    pub workflows: bool,
+    pub thread_groups: bool,
+    /// `Some(false)` when the calling thread's project is on no forge T3 reads.
+    pub forge: Option<bool>,
+    /// False while a managed policy turns links off here.
+    pub linked_environments: bool,
+}
+
+impl Default for Flags {
+    fn default() -> Self {
+        Self {
+            agent_feedback: "off".into(),
+            workflows: false,
+            thread_groups: false,
+            forge: None,
+            linked_environments: true,
+        }
+    }
+}
 
 /// Who is calling (`McpInvocationScope`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Caller {
     /// The thread a launched agent's credential is bound to; `None` for an outside client.
     pub thread_id: Option<String>,
-    /// `McpCapability` names the thread credential carries; an outside client has none.
+    /// `McpCapability` names the credential carries.
     pub capabilities: Vec<String>,
-    scopes: Vec<String>,
+    pub thread: Option<ThreadCaller>,
+    pub client: Option<ClientCaller>,
+    pub flags: Flags,
+    /// `t3-tool-exposure`: `deferred` or `deferred-proxy`.
+    pub exposure: Option<String>,
+    /// `t3-direct-tools: 1` (Codex's direct-only registration).
+    pub direct_tools: bool,
+    /// The origin this request reached.
+    pub origin: Option<String>,
 }
 
 impl Caller {
     fn thread(credential: ThreadCredential) -> Self {
         Self {
-            thread_id: Some(credential.thread_id),
+            thread_id: Some(credential.thread_id.clone()),
             capabilities: credential.capabilities,
-            // A launched agent acts in its own thread.
-            scopes: vec!["orchestration:read".into(), "orchestration:operate".into()],
+            thread: Some(ThreadCaller {
+                thread_id: credential.thread_id,
+                provider_session_id: credential.provider_session_id,
+                provider_instance_id: credential.provider_instance_id,
+                subagent: credential.subagent,
+            }),
+            client: None,
+            flags: Flags::default(),
+            exposure: None,
+            direct_tools: false,
+            origin: None,
         }
     }
 
-    fn client(session: Session) -> Self {
+    fn client(session: Session, runtime_mode_ceiling: Option<String>, peer_link: bool) -> Self {
+        let access = if session.has_scope("orchestration:operate") {
+            runtime_mode_ceiling.unwrap_or_else(|| "approval-required".into())
+        } else {
+            "read-only".into()
+        };
         Self {
             thread_id: None,
-            capabilities: Vec::new(),
-            scopes: session.scopes,
+            capabilities: ["orchestration", "worktree", "pull-requests"]
+                .map(str::to_owned)
+                .to_vec(),
+            thread: None,
+            client: Some(ClientCaller {
+                session_id: session.session_id,
+                label: "MCP client".into(),
+                access,
+                linked: peer_link,
+                hosted_app_url: (!peer_link).then(hosted_app_origin),
+            }),
+            flags: Flags::default(),
+            exposure: None,
+            direct_tools: false,
+            origin: None,
         }
     }
 
@@ -62,11 +177,20 @@ impl Caller {
     pub fn thread_with(&self, capability: &str) -> Option<&str> {
         self.thread_id
             .as_deref()
-            .filter(|_| self.capabilities.iter().any(|c| c == capability))
+            .filter(|_| self.has_capability(capability))
     }
 
-    fn has_scope(&self, scope: &str) -> bool {
-        self.scopes.iter().any(|held| held == scope)
+    pub fn has_capability(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|c| c == capability)
+    }
+
+    /// `pendingUploadOwner` / `requestNamespace`.
+    pub fn request_namespace(&self) -> String {
+        match (&self.thread, &self.client) {
+            (Some(thread), _) => thread.provider_session_id.clone(),
+            (None, Some(client)) => format!("client:{}", client.session_id),
+            (None, None) => String::new(),
+        }
     }
 }
 
@@ -95,7 +219,7 @@ pub type ToolResult = Result<ToolOutput, Value>;
 
 pub struct Toolkit {
     pub tools: fn() -> Vec<ToolDef>,
-    /// `McpSchema.EnabledWhen`: whether this caller sees (and may call) the toolkit's tools.
+    /// `McpSchema.EnabledWhen`: whether this caller may call the toolkit's tools.
     pub enabled: fn(&Caller) -> bool,
     /// `None` when the toolkit has no tool of that name.
     pub call: for<'a> fn(
@@ -106,7 +230,56 @@ pub struct Toolkit {
     ) -> BoxFuture<'a, Option<ToolResult>>,
 }
 
-const TOOLKITS: &[Toolkit] = &[crate::device::tools::TOOLKIT];
+const TOOLKITS: &[Toolkit] = &[crate::device::tools::TOOLKIT, tools::TOOLKIT];
+
+/// `/mcp`'s per-server state: open sessions, the forge lookups `hiddenWithoutForge` reads, and
+/// the tools each deferring provider session has loaded through `tool_search`.
+#[derive(Default)]
+pub struct McpState {
+    sessions: Mutex<HashSet<String>>,
+    forge: Mutex<HashMap<String, (Instant, bool)>>,
+    loaded: Mutex<HashMap<String, HashSet<String>>>,
+    /// Work this server's toolkits keep between calls (delegated tasks, scheduled tasks...).
+    pub tools: tools::ToolState,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl McpState {
+    /// `McpToolExposure.isListed`.
+    fn is_listed(&self, provider_session_id: &str, tool: &str, mode: &str) -> bool {
+        let direct = matches!(
+            tool,
+            "orchestrator_capabilities" | "delegate_task" | "task_status" | "tool_search"
+        );
+        if mode == "deferred-proxy" {
+            return direct || tool == "tool_call";
+        }
+        direct
+            || locked(&self.loaded)
+                .get(provider_session_id)
+                .is_some_and(|loaded| loaded.contains(tool))
+    }
+
+    /// Loads `names` for a deferring session (`McpToolExposure.load`); keeps the newest 256.
+    pub fn load_tools(&self, provider_session_id: &str, names: &[String]) {
+        let mut loaded = locked(&self.loaded);
+        if loaded.len() >= 256
+            && !loaded.contains_key(provider_session_id)
+            && let Some(oldest) = loaded.keys().next().cloned()
+        {
+            loaded.remove(&oldest);
+        }
+        loaded
+            .entry(provider_session_id.to_owned())
+            .or_default()
+            .extend(names.iter().cloned());
+    }
+}
 
 pub fn routes() -> Router<SharedState> {
     Router::new().route(MCP_PATH, post(handle).get(no_stream).delete(end_session))
@@ -117,7 +290,10 @@ async fn no_stream() -> Response {
     StatusCode::METHOD_NOT_ALLOWED.into_response()
 }
 
-async fn end_session() -> Response {
+async fn end_session(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    if let Some(id) = read_header(&headers, "mcp-session-id") {
+        locked(&state.mcp.sessions).remove(id.trim());
+    }
     StatusCode::ACCEPTED.into_response()
 }
 
@@ -172,6 +348,7 @@ async fn authenticate(state: &SharedState, headers: &HeaderMap) -> Result<Caller
     if state.auth.is_peer_link_token(&token) {
         return Err(unauthorized(true));
     }
+    let claims = state.auth.token_claims(&token);
     let inner = state.clone();
     let session = state
         .read(move |connection| Ok(inner.auth.verify_session_token(connection, &token)))
@@ -182,45 +359,156 @@ async fn authenticate(state: &SharedState, headers: &HeaderMap) -> Result<Caller
             if session.subject == MCP_CLIENT_SUBJECT
                 && session.method == SessionMethod::Bearer.as_str() =>
         {
-            Ok(Caller::client(session))
+            let ceiling = claims
+                .as_ref()
+                .and_then(|claims| claims.get("rtc"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let label = state
+                .read({
+                    let id = session.session_id.clone();
+                    move |connection| {
+                        connection.query_row(
+                            "SELECT client_label FROM auth_sessions WHERE session_id = ?1",
+                            [id],
+                            |row| row.get::<_, Option<String>>(0),
+                        )
+                    }
+                })
+                .await
+                .ok()
+                .flatten();
+            let mut caller = Caller::client(session, ceiling, false);
+            if let (Some(client), Some(label)) = (caller.client.as_mut(), label) {
+                client.label = label;
+            }
+            Ok(caller)
         }
         _ => Err(unauthorized(true)),
     }
 }
 
-/// A tool as `tools/list` advertises it, keys in the TS server's order (`McpHttpServer.ts`).
-pub(crate) fn listing(tool: &ToolDef) -> Value {
-    json!({
-        "name": tool.name,
-        "description": tool.description,
-        "inputSchema": tool.input_schema,
-        "annotations": {
-            "title": tool.title,
-            "readOnlyHint": tool.read_only,
-            "destructiveHint": tool.destructive,
-            "idempotentHint": tool.idempotent,
-            "openWorldHint": tool.open_world,
-        },
-    })
+/// The per-request flags (`makeMcpAuthMiddleware`): settings, the forge lookup, headers.
+async fn with_request_flags(state: &SharedState, headers: &HeaderMap, caller: &mut Caller) {
+    let settings = crate::server_config::read_settings(&state.config.settings_path());
+    caller.flags.agent_feedback = settings
+        .get("agentFeedback")
+        .and_then(|feedback| feedback.get("mode"))
+        .and_then(Value::as_str)
+        .unwrap_or("off")
+        .to_owned();
+    caller.flags.workflows = settings.get("workflowsEnabled") == Some(&json!(true));
+    caller.flags.thread_groups = settings.get("threadGroupsEnabled") == Some(&json!(true));
+    caller.exposure = read_header(headers, TOOL_EXPOSURE_HEADER)
+        .map(str::trim)
+        .filter(|mode| matches!(*mode, "deferred" | "deferred-proxy"))
+        .map(str::to_owned);
+    caller.direct_tools = read_header(headers, DIRECT_TOOLS_HEADER).map(str::trim) == Some("1");
+    caller.origin = read_header(headers, "host").map(|host| format!("http://{host}"));
+    if let Some(thread) = &caller.thread {
+        caller.flags.forge = forge_of_thread(state, &thread.thread_id).await;
+    }
 }
 
-/// The tools `caller` sees.
-fn tools_for(caller: &Caller) -> impl Iterator<Item = ToolDef> + '_ {
-    TOOLKITS
+/// Whether the thread's project is on a forge T3 reads (`PullRequestService.servesProject`),
+/// cached a minute per thread; unanswered within a second, the request goes on without it.
+async fn forge_of_thread(state: &SharedState, thread_id: &str) -> Option<bool> {
+    if let Some((at, serves)) = locked(&state.mcp.forge).get(thread_id).copied()
+        && at.elapsed() < FORGE_CACHE_TTL
+    {
+        return Some(serves);
+    }
+    let lookup = {
+        let state = state.clone();
+        let thread_id = thread_id.to_owned();
+        tokio::spawn(async move {
+            let id = thread_id.clone();
+            let project: Option<String> = state
+                .read(move |connection| {
+                    connection
+                        .query_row(
+                            "SELECT json_extract(payload_json, '$.projectId')
+                             FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
+                            [id],
+                            |row| row.get(0),
+                        )
+                        .or_else(|error| match error {
+                            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                            other => Err(other),
+                        })
+                })
+                .await
+                .ok()
+                .flatten();
+            let project = project?;
+            let served = !crate::forge::pull_requests::workspace_projects(
+                &state,
+                Some(&project),
+                None,
+                None,
+            )
+            .await
+            .supported
+            .is_empty();
+            locked(&state.mcp.forge).insert(thread_id, (Instant::now(), served));
+            Some(served)
+        })
+    };
+    tokio::time::timeout(FORGE_LOOKUP_WAIT, lookup)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+}
+
+/// The tools `caller` may call, in registration order.
+fn tools_for(caller: &Caller) -> impl Iterator<Item = &'static catalog::CatalogTool> + '_ {
+    catalog::CATALOG
         .iter()
-        .filter(|toolkit| (toolkit.enabled)(caller))
-        .flat_map(|toolkit| (toolkit.tools)())
+        .filter(|tool| tool.enabled_when.admits(caller))
+}
+
+/// `layerDeferredListing`: what `tools/list` shows beyond what the caller may call.
+fn listed(state: &SharedState, caller: &Caller, name: &str) -> bool {
+    let provider_session = caller.thread.as_ref().map(|t| &t.provider_session_id);
+    if provider_session.is_some() && caller.direct_tools && !CODEX_DIRECT_ONLY.contains(&name) {
+        return false;
+    }
+    match (&caller.exposure, provider_session) {
+        (Some(mode), Some(session)) => state.mcp.is_listed(session, name, mode),
+        _ => name != "tool_search" && name != "tool_call",
+    }
+}
+
+/// A JSON-RPC message as the TS server's MCP transport writes it: one JSON line.
+fn rpc_message(message: &Value) -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        format!("{message}\n"),
+    )
+        .into_response()
 }
 
 fn rpc_result(id: &Value, result: Value) -> Response {
-    axum::Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+    rpc_message(&json!({"jsonrpc": "2.0", "id": id, "result": result}))
 }
 
 fn rpc_error(id: &Value, code: i64, message: impl Into<String>) -> Response {
-    axum::Json(json!({
+    rpc_message(&json!({
         "jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message.into()},
     }))
-    .into_response()
+}
+
+fn session_error(id: &Value, status: StatusCode, message: &str, tag: Option<&str>) -> Response {
+    let mut error = json!({"code": -32600, "message": message});
+    if let Some(tag) = tag {
+        error["_tag"] = json!(tag);
+    }
+    (
+        status,
+        axum::Json(json!({"jsonrpc": "2.0", "id": id, "error": error})),
+    )
+        .into_response()
 }
 
 async fn handle(State(state): State<SharedState>, headers: HeaderMap, body: String) -> Response {
@@ -228,7 +516,7 @@ async fn handle(State(state): State<SharedState>, headers: HeaderMap, body: Stri
     if headers.contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let caller = match authenticate(&state, &headers).await {
+    let mut caller = match authenticate(&state, &headers).await {
         Ok(caller) => caller,
         Err(response) => return response,
     };
@@ -243,79 +531,88 @@ async fn handle(State(state): State<SharedState>, headers: HeaderMap, body: Stri
         return StatusCode::ACCEPTED.into_response();
     };
     let params = message.get("params").cloned().unwrap_or(Value::Null);
-    match method {
-        "initialize" => {
-            let asked = params.get("protocolVersion").and_then(Value::as_str);
-            let version = asked
-                .filter(|v| PROTOCOL_VERSIONS.contains(v))
-                .unwrap_or(DEFAULT_PROTOCOL);
-            let mut response = rpc_result(
-                &id,
-                json!({
-                    "protocolVersion": version,
-                    "capabilities": {"tools": {"listChanged": false}},
-                    "serverInfo": {"name": "T3 Code", "version": crate::VERSION},
-                }),
-            );
-            if let Ok(value) = HeaderValue::from_str(&uuid::Uuid::new_v4().to_string()) {
-                response.headers_mut().insert("mcp-session-id", value);
-            }
-            response
+    if method == "initialize" {
+        let asked = params.get("protocolVersion").and_then(Value::as_str);
+        let version = asked
+            .filter(|v| PROTOCOL_VERSIONS.contains(v))
+            .unwrap_or(PROTOCOL_VERSIONS[0]);
+        let mut response = rpc_result(
+            &id,
+            json!({
+                "protocolVersion": version,
+                "capabilities": {"logging": {}, "tools": {"listChanged": true}, "completions": {}},
+                "serverInfo": {"name": "T3 Code", "version": SERVER_INFO_VERSION},
+            }),
+        );
+        let session = uuid::Uuid::new_v4().to_string();
+        locked(&state.mcp.sessions).insert(session.clone());
+        if let Ok(value) = HeaderValue::from_str(&session) {
+            response.headers_mut().insert("mcp-session-id", value);
         }
+        if let Ok(value) = HeaderValue::from_str(version) {
+            response.headers_mut().insert("mcp-protocol-version", value);
+        }
+        return response;
+    }
+    let stateless = read_header(&headers, "mcp-protocol-version") == Some(STATELESS_PROTOCOL);
+    if !stateless {
+        match read_header(&headers, "mcp-session-id").map(str::trim) {
+            None => {
+                return session_error(
+                    &id,
+                    StatusCode::BAD_REQUEST,
+                    "MCP-Session-Id header is required; send initialize to start a session",
+                    Some("InvalidRequest"),
+                );
+            }
+            Some(session) if !locked(&state.mcp.sessions).contains(session) => {
+                return session_error(
+                    &id,
+                    StatusCode::NOT_FOUND,
+                    "Unknown or expired MCP-Session-Id; send initialize without an MCP-Session-Id header to start a new session",
+                    None,
+                );
+            }
+            Some(_) => {}
+        }
+    }
+    with_request_flags(&state, &headers, &mut caller).await;
+    match method {
         "ping" => rpc_result(&id, json!({})),
         "tools/list" => {
-            let tools: Vec<Value> = tools_for(&caller).map(|tool| listing(&tool)).collect();
+            let tools: Vec<Value> = tools_for(&caller)
+                .filter(|tool| listed(&state, &caller, &tool.name))
+                .map(|tool| tool.tool.clone())
+                .collect();
             rpc_result(&id, json!({"tools": tools}))
         }
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
-                return rpc_error(&id, -32602, "tools/call needs a tool name");
+                return rpc_error(&id, -32602, "Invalid method parameters");
             };
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let args = match params.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(args @ Value::Object(_)) => args.clone(),
+                Some(_) => return rpc_error(&id, -32602, "Invalid method parameters"),
+            };
             match call_tool(&state, &caller, name, args).await {
-                Some(result) => rpc_result(&id, result),
-                None => rpc_error(&id, -32602, format!("Unknown tool: {name}")),
+                Ok(result) => rpc_result(&id, result),
+                Err(message) => rpc_error(&id, -32602, message),
             }
         }
         _ => rpc_error(&id, -32601, format!("Method not found: {method}")),
     }
 }
 
-/// Runs a tool and shapes its `CallToolResult` the way Effect's `McpServer` does.
-async fn call_tool(state: &SharedState, caller: &Caller, name: &str, args: Value) -> Option<Value> {
-    let def = tools_for(caller).find(|tool| tool.name == name)?;
-    let scope = if def.read_only {
-        "orchestration:read"
-    } else {
-        "orchestration:operate"
-    };
-    let result = if caller.has_scope(scope) {
-        let mut found = None;
-        for toolkit in TOOLKITS.iter().filter(|toolkit| (toolkit.enabled)(caller)) {
-            if let Some(result) = (toolkit.call)(state, caller, name, args.clone()).await {
-                found = Some(result);
-                break;
-            }
-        }
-        found?
-    } else {
-        Err(json!({
-            "_tag": "EnvironmentAuthorizationError",
-            "message": format!("The MCP credential is missing required scope: {scope}."),
-        }))
-    };
-    Some(match result {
+/// A tool's result as Effect's `McpServer` shapes its `CallToolResult`.
+pub fn tool_result(result: ToolResult) -> Value {
+    match result {
         Ok(ToolOutput::Json(value)) => json!({
-            "isError": false,
-            "structuredContent": value,
             "content": [{"type": "text", "text": value.to_string()}],
+            "structuredContent": value,
+            "isError": false,
         }),
         Ok(ToolOutput::Image { metadata, png }) => json!({
-            "isError": false,
-            "structuredContent": metadata,
             "content": [
                 {"type": "text", "text": metadata.to_string()},
                 {
@@ -324,6 +621,8 @@ async fn call_tool(state: &SharedState, caller: &Caller, name: &str, args: Value
                     "data": base64::engine::general_purpose::STANDARD.encode(png),
                 },
             ],
+            "structuredContent": metadata,
+            "isError": false,
         }),
         Err(failure) => {
             let mut info = json!({"kind": "failure"});
@@ -331,64 +630,163 @@ async fn call_tool(state: &SharedState, caller: &Caller, name: &str, args: Value
                 info["tag"] = json!(tag);
             }
             json!({
-                "isError": true,
-                "content": [{"type": "text", "text": failure.to_string()}],
                 "_meta": {TOOL_ERROR_META: info},
+                "content": [{"type": "text", "text": failure.to_string()}],
+                "isError": true,
             })
         }
-    })
+    }
+}
+
+/// Runs a tool the caller may call; `Err` is the `InvalidParams` message.
+pub(crate) fn call_tool<'a>(
+    state: &'a SharedState,
+    caller: &'a Caller,
+    name: &'a str,
+    args: Value,
+) -> BoxFuture<'a, Result<Value, String>> {
+    Box::pin(run_tool(state, caller, name, args))
+}
+
+async fn run_tool(
+    state: &SharedState,
+    caller: &Caller,
+    name: &str,
+    args: Value,
+) -> Result<Value, String> {
+    let Some(tool) = tools_for(caller).find(|tool| tool.name == name) else {
+        return Err(format!("Tool '{name}' not found"));
+    };
+    if name == "tool_call" {
+        return proxy_call(state, caller, args).await;
+    }
+    let fields = args.as_object().cloned().unwrap_or_default();
+    schema::check(&tool.tool["inputSchema"], &fields)
+        .and_then(|()| refine(name, &fields))
+        .map_err(|message| format!("Invalid parameters for tool '{name}': {message}"))?;
+    // Optional arguments sent as null are absent (`McpClientInput`'s decoding).
+    let args = Value::Object(fields.into_iter().filter(|(_, v)| !v.is_null()).collect());
+    for toolkit in TOOLKITS.iter().filter(|toolkit| (toolkit.enabled)(caller)) {
+        if let Some(result) = (toolkit.call)(state, caller, name, args.clone()).await {
+            return Ok(tool_result(result));
+        }
+    }
+    Ok(tool_result(Err(tools::failure(
+        "orchestration_error",
+        &format!("{name} is not available on this server yet."),
+    ))))
+}
+
+/// The checks the TS input schemas add beyond JSON Schema (`Schema.makeFilter`), for the tools
+/// this server runs.
+fn refine(name: &str, args: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let given = |key: &str| args.get(key).is_some_and(|value| !value.is_null());
+    if name == "t3_thread_update"
+        && (args.get("action") == Some(&json!("rename"))) != given("title")
+    {
+        return Err("rename requires title; regenerate_title does not accept one.".into());
+    }
+    Ok(())
+}
+
+/// `tool_call` (`registerToolCall`): runs a T3 tool by name for ACP harnesses that freeze their
+/// tool list. A call whose arguments do not fit comes back as an error result carrying the
+/// tool's schema, so the agent can retry.
+async fn proxy_call(state: &SharedState, caller: &Caller, args: Value) -> Result<Value, String> {
+    if caller.thread.is_none() {
+        return Err("tool_call requires an active T3 thread session.".into());
+    }
+    let name = args
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    if name.is_empty() {
+        return Err("name is required.".into());
+    }
+    if name == "tool_call" || name == "tool_search" {
+        return Err(format!("Cannot invoke '{name}' via tool_call."));
+    }
+    let arguments = match args.get("arguments") {
+        None => json!({}),
+        Some(value @ Value::Object(_)) => value.clone(),
+        Some(_) => return Err("arguments must be a JSON object.".into()),
+    };
+    match call_tool(state, caller, &name, arguments).await {
+        Ok(result) => Ok(result),
+        Err(message) => match tools_for(caller).find(|tool| tool.name == name) {
+            Some(tool) => Ok(json!({
+                "content": [{
+                    "type": "text",
+                    "text": format!("{message}\nExpected inputSchema: {}", tool.tool["inputSchema"]),
+                }],
+                "isError": true,
+            })),
+            None => Err(message),
+        },
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn names(caller: &Caller) -> Vec<&'static str> {
-        tools_for(caller).map(|tool| tool.name).collect()
-    }
-
-    fn thread_caller(capabilities: &[&str]) -> Caller {
+    fn thread_caller(capabilities: &[&str], subagent: bool) -> Caller {
         Caller::thread(ThreadCredential {
             provider_session_id: "ps".into(),
             thread_id: "thread-1".into(),
             provider_instance_id: "codex".into(),
             capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
-            subagent: false,
+            subagent,
             issued_at_ms: 0,
         })
     }
 
+    fn client_caller() -> Caller {
+        Caller::client(
+            Session {
+                session_id: "s".into(),
+                subject: MCP_CLIENT_SUBJECT.into(),
+                scopes: vec!["orchestration:read".into(), "orchestration:operate".into()],
+                method: SessionMethod::Bearer.as_str().into(),
+                expires_at_ms: i64::MAX,
+                settings_client: Default::default(),
+                rpc_client_id: 0,
+            },
+            None,
+            false,
+        )
+    }
+
+    fn names(caller: &Caller) -> Vec<&'static str> {
+        tools_for(caller).map(|tool| tool.name.as_str()).collect()
+    }
+
     #[test]
     fn outside_clients_never_see_thread_tools() {
-        let client = Caller::client(Session {
-            session_id: "s".into(),
-            subject: MCP_CLIENT_SUBJECT.into(),
-            scopes: vec!["orchestration:read".into(), "orchestration:operate".into()],
-            method: SessionMethod::Bearer.as_str().into(),
-            expires_at_ms: i64::MAX,
-            settings_client: Default::default(),
-            rpc_client_id: 0,
-        });
-        assert!(names(&client).is_empty());
+        let client = client_caller();
+        let names = names(&client);
+        assert!(!names.contains(&"device_list"));
+        assert!(!names.contains(&"delegate_task"));
+        assert!(names.contains(&"t3_thread_force_stop"));
+        assert_eq!(client.client.as_ref().unwrap().access, "approval-required");
         assert_eq!(client.thread_with("device"), None);
     }
 
     #[test]
     fn thread_credentials_see_device_tools_and_need_the_capability() {
-        let agent = thread_caller(&["orchestration", "device"]);
-        assert_eq!(
-            names(&agent),
-            [
-                "device_list",
-                "device_open",
-                "device_screenshot",
-                "device_close"
-            ]
-        );
+        let agent = thread_caller(&["orchestration", "device"], false);
+        let listed = names(&agent);
+        assert!(listed.contains(&"device_list"));
+        assert!(!listed.contains(&"t3_thread_force_stop"));
+        assert!(!listed.contains(&"t3_background_wait"));
         assert_eq!(agent.thread_with("device"), Some("thread-1"));
-        // Listed like the TS tools, which only hide from outside clients; calls then say why.
-        let without = thread_caller(&["orchestration"]);
-        assert_eq!(names(&without).len(), 4);
+        let without = thread_caller(&["orchestration"], false);
         assert_eq!(without.thread_with("device"), None);
+        let waiting = thread_caller(&["orchestration", "background-wait"], true);
+        let listed = names(&waiting);
+        assert!(listed.contains(&"t3_background_wait"));
+        assert!(!listed.contains(&"watch_pull_request"));
     }
 }

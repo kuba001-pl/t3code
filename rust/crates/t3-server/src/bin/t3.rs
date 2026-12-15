@@ -9,7 +9,9 @@ const USAGE: &str = "usage:
   t3 serve [--port <n>] [--host <host>] [--base-dir <dir>] [--dev-url <url>] [--mode web|desktop]
   t3 pair  [--base-dir <dir>] [--label <text>] [--scope <scope>]...
   t3 mcp-token [--base-dir <dir>] [--label <text>]   bearer token for /mcp
+      [--access read-only|approval-required|auto-accept-edits|full-access]
   t3 mcp-token --thread <id> [--base-dir <dir>]      a launched agent's token for that thread
+      [--capabilities a,b] [--provider-instance <id>] [--subagent true]
   t3 --version
 
 Environment: T3CODE_PORT, T3CODE_HOST, T3CODE_HOME, T3CODE_MODE, VITE_DEV_SERVER_URL,
@@ -86,15 +88,28 @@ fn main() {
         }
         Some("mcp-token") => {
             let (mut base_dir, mut label, mut thread) = (None, None, None);
+            let mut options = t3_server::mcp::token::ThreadOptions::default();
             for (name, value) in flag_pairs(&args[1..]) {
                 match name.as_str() {
                     "base-dir" => base_dir = Some(value),
                     "label" => label = Some(value),
                     "thread" => thread = Some(value),
+                    "capabilities" => {
+                        options.capabilities = Some(
+                            value
+                                .split(',')
+                                .filter(|c| !c.is_empty())
+                                .map(str::to_owned)
+                                .collect(),
+                        );
+                    }
+                    "provider-instance" => options.provider_instance = Some(value),
+                    "subagent" => options.subagent = value == "true",
+                    "access" => options.access = Some(value),
                     other => fail(format!("unknown flag --{other}\n{USAGE}"), 2),
                 }
             }
-            match t3_server::mcp::token::run(base_dir, label, thread) {
+            match t3_server::mcp::token::run_with(base_dir, label, thread, options) {
                 Ok(token) => println!("{token}"),
                 Err(error) => fail(error, 1),
             }

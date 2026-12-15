@@ -120,6 +120,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         devices: crate::device::DeviceService::new(config.state_dir.clone()),
         orchestrator: orchestrator.clone(),
         host: crate::host::HostState::new(&config, &descriptor),
+        mcp: Default::default(),
     });
     crate::host::telemetry::start(&state);
     crate::host::storage::start_cleanup(&state);

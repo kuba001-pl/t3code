@@ -44,25 +44,63 @@ impl Orchestrator {
         self.engine
             .write_raw(|connection| Ok((worker::recover(connection)?, None)))
             .await?;
-        let orphaned = self.engine.read(worker::orphaned_run_events).await?;
-        let mut by_thread: Vec<(String, Vec<super::sink::Event>)> = Vec::new();
-        for event in orphaned {
-            match by_thread.iter_mut().find(|(id, _)| *id == event.thread_id) {
-                Some((_, events)) => events.push(event),
-                None => by_thread.push((event.thread_id.clone(), vec![event])),
-            }
-        }
-        for (thread_id, events) in by_thread {
-            if let Err(error) = self.engine.write(events, Vec::new()).await {
-                eprintln!("recovery of thread {thread_id} failed: {error}");
-            }
-        }
+        self.reconcile(worker::Trigger::Startup).await;
         tokio::spawn(worker::run(self.clone()));
         Ok(())
     }
 
+    /// `ProviderSessionManager`'s finalizer, then `ProviderRuntimeRecoveryService.reconcile`
+    /// with the `shutdown` trigger: processes end, their sessions and approvals are released,
+    /// and the runs they left are cancelled.
     pub async fn shutdown(&self) {
         self.providers.shutdown().await;
+        match self.engine.read(worker::shutdown_session_events).await {
+            Ok(events) if !events.is_empty() => {
+                if let Err(error) = self.engine.write(events, Vec::new()).await {
+                    eprintln!("shutdown: failed to record stopped provider sessions: {error}");
+                }
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("shutdown: failed to read provider sessions: {error}"),
+        }
+        self.reconcile(worker::Trigger::Shutdown).await;
+    }
+
+    async fn reconcile(&self, trigger: worker::Trigger) {
+        let pending = match self
+            .engine
+            .read(move |connection| worker::reconcile(connection, trigger))
+            .await
+        {
+            Ok(pending) => pending,
+            Err(error) => {
+                eprintln!("runtime reconcile ({trigger:?}) failed to read: {error}");
+                return;
+            }
+        };
+        for thread in pending {
+            let command = OwnedCommand {
+                command_id: thread.command_id,
+                command_type: "provider-runtime.reconcile".into(),
+                thread_id: thread.thread_id.clone(),
+            };
+            let events = thread.events;
+            if let Err(error) = self
+                .engine
+                .command(command, move |_| {
+                    Ok(Plan {
+                        events,
+                        effects: Vec::new(),
+                    })
+                })
+                .await
+            {
+                eprintln!(
+                    "runtime reconcile ({trigger:?}) of thread {} failed: {error}",
+                    thread.thread_id
+                );
+            }
+        }
     }
 
     fn settings(&self) -> Map<String, Value> {
@@ -190,7 +228,10 @@ impl Orchestrator {
             cascade_guards.push(self.engine.thread_lock(side_chat).lock_owned().await);
         }
         let settings = self.settings();
-        let live = if kind == "queued-message.promote-to-steer" {
+        let continuation = (kind == "thread.metadata.update")
+            .then(|| metadata_update_continuation(&payload))
+            .flatten();
+        let live = if kind == "queued-message.promote-to-steer" || continuation.is_some() {
             self.providers.live_session_ids().await
         } else {
             Vec::new()
@@ -251,6 +292,43 @@ impl Orchestrator {
                         cmd.thread_id,
                         cmd.str("runId").unwrap_or_default(),
                     ),
+                    "thread.metadata.update" if continuation.is_some() => {
+                        // The follow-up is queued in the same commit, so the workspace change
+                        // cannot settle the thread before the message exists.
+                        let mut plan =
+                            mutations::decide_thread_mutation(connection, &cmd, &settings, &now)?;
+                        if let Some(message) = &continuation {
+                            let before = mutations::load_thread(connection, cmd.thread_id)?;
+                            let queued = commands::decide_message_dispatch(
+                                connection, message, &live, &settings,
+                            )?;
+                            // The message's thread changes apply on top of the update's.
+                            let updated = plan
+                                .events
+                                .iter()
+                                .rev()
+                                .find(|event| event.kind == "thread.metadata-updated")
+                                .map(|event| event.payload.clone());
+                            for mut event in queued.events {
+                                if let Some(updated) = &updated
+                                    && event.kind.starts_with("thread.")
+                                    && event.payload["id"] == before["id"]
+                                    && let Some(fields) = event.payload.as_object()
+                                {
+                                    let mut merged = updated.clone();
+                                    for (key, value) in fields {
+                                        if before.get(key) != Some(value) {
+                                            merged[key] = value.clone();
+                                        }
+                                    }
+                                    event.payload = merged;
+                                }
+                                plan.events.push(event);
+                            }
+                            plan.effects.extend(queued.effects);
+                        }
+                        Ok(plan)
+                    }
                     kind if MUTATIONS.contains(&kind) => {
                         mutations::decide_thread_mutation(connection, &cmd, &settings, &now)
                     }
@@ -1054,4 +1132,22 @@ fn read_project(connection: &Connection, project_id: &str) -> rusqlite::Result<O
             "deletedAt": row["deletedAt"],
         })
     }))
+}
+
+/// `metadataUpdateContinuation`: the message a workspace handoff queues behind the active turn,
+/// as the agent's own, from T3's tools.
+fn metadata_update_continuation(payload: &Value) -> Option<t3_protocol::commands::MessageDispatch> {
+    let continuation = payload.get("continuation")?;
+    serde_json::from_value(json!({
+        "type": "message.dispatch",
+        "commandId": payload["commandId"],
+        "threadId": payload["threadId"],
+        "messageId": continuation["messageId"],
+        "text": continuation["text"],
+        "attachments": [],
+        "dispatchMode": {"type": "queue_after_active"},
+        "createdBy": "agent",
+        "creationSource": "mcp",
+    }))
+    .ok()
 }

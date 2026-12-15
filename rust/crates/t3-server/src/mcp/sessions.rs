@@ -84,7 +84,21 @@ pub fn stage(
     endpoint: &str,
     request: &CredentialRequest<'_>,
 ) -> rusqlite::Result<McpProviderSessionConfig> {
-    let scope = scope(request);
+    stage_with(connection, environment_id, endpoint, request, None)
+}
+
+/// [`stage`] with the capabilities given outright.
+pub fn stage_with(
+    connection: &rusqlite::Connection,
+    environment_id: &str,
+    endpoint: &str,
+    request: &CredentialRequest<'_>,
+    capabilities: Option<Vec<String>>,
+) -> rusqlite::Result<McpProviderSessionConfig> {
+    let mut scope = scope(request);
+    if let Some(capabilities) = capabilities {
+        scope.capabilities = capabilities;
+    }
     let token = Registry::stage(connection, &scope)?;
     Ok(config(scope, environment_id, endpoint, &token))
 }

@@ -284,6 +284,7 @@ pub fn decide_switch_dispatch(
         text: &command.text,
         attachments: serde_json::to_value(&command.attachments).map_err(json_error)?,
         creation_source: &creation_source,
+        created_by: super::commands::message_actor(command),
         status: "starting",
         checkpoint_scope_id: Some(&scope_id),
         now: &now,

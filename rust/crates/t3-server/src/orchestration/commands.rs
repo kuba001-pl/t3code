@@ -158,6 +158,8 @@ pub(super) struct RunStart<'a> {
     pub text: &'a str,
     pub attachments: Value,
     pub creation_source: &'a str,
+    /// `user`, or `agent` for a message an agent queued through T3's tools.
+    pub created_by: &'a str,
     pub status: &'a str,
     pub checkpoint_scope_id: Option<&'a str>,
     pub now: &'a str,
@@ -277,7 +279,7 @@ impl RunStart<'_> {
                 "message.updated",
                 at,
                 json!({
-                    "createdBy": "user",
+                    "createdBy": self.created_by,
                     "creationSource": self.creation_source,
                     "id": self.message_id,
                     "threadId": self.thread_id,
@@ -310,7 +312,7 @@ impl RunStart<'_> {
                     "startedAt": at,
                     "completedAt": at,
                     "updatedAt": at,
-                    "createdBy": "user",
+                    "createdBy": self.created_by,
                     "creationSource": self.creation_source,
                     "type": "user_message",
                     "messageId": self.message_id,
@@ -474,6 +476,7 @@ pub fn decide_launch(
         text: &initial.text,
         attachments: serde_json::to_value(&initial.attachments).map_err(json_error)?,
         creation_source: &creation_source,
+        created_by: "user",
         status: "preparing",
         checkpoint_scope_id: None,
         now: &now,
@@ -971,6 +974,15 @@ pub fn decide_prepared_retry(
 }
 
 /// `message.dispatch` that starts a turn on an idle thread.
+/// Who a message is from: clients' sends are the user's (the RPC layer says so); a message an
+/// agent queued through T3's tools is the agent's.
+pub(super) fn message_actor(command: &MessageDispatch) -> &'static str {
+    match command.created_by {
+        t3_protocol::common::Actor::Agent => "agent",
+        _ => "user",
+    }
+}
+
 pub fn decide_message_dispatch(
     connection: &Connection,
     command: &MessageDispatch,
@@ -1051,6 +1063,7 @@ pub fn decide_message_dispatch(
         text: &command.text,
         attachments: serde_json::to_value(&command.attachments).map_err(json_error)?,
         creation_source: &creation_source,
+        created_by: message_actor(command),
         status: "starting",
         checkpoint_scope_id: scope.as_ref().map(|_| scope_id.as_str()),
         now: &now,
@@ -1122,7 +1135,7 @@ fn decide_steer(
         text: &command.text,
         attachments: serde_json::to_value(&command.attachments).map_err(json_error)?,
         context: command.extra.get("context").cloned(),
-        created_by: json!("user"),
+        created_by: json!(message_actor(command)),
         creation_source: json!(enum_text(&command.creation_source).unwrap_or_else(|| "web".into())),
         model_selection,
     };
@@ -1323,7 +1336,8 @@ fn decide_queue_message(
         run[key] = value;
     }
     let creation_source = enum_text(&command.creation_source).unwrap_or_else(|| "web".into());
-    let mut message = json!({"createdBy": "user", "creationSource": creation_source});
+    let mut message =
+        json!({"createdBy": message_actor(command), "creationSource": creation_source});
     if follows_thread {
         message["followsThreadSelection"] = json!(true);
     }
