@@ -280,6 +280,12 @@ pub struct ClaudeSession {
     mcp: Mutex<Option<McpLease>>,
     /// The `SubagentStart` hook's callback id and the context it answers with.
     subagent_hook: Option<(String, String)>,
+    /// Claude predicts the user's next message after each result (`promptSuggestions`).
+    suggests: bool,
+    /// Frames read between turns, for the next turn in order.
+    stash: Mutex<std::collections::VecDeque<Value>>,
+    /// Tells the between-turns reader a turn needs the stream back.
+    turn_wanted: tokio::sync::Notify,
 }
 
 impl ClaudeSession {
@@ -511,7 +517,8 @@ async fn open_session(
         .get("promptSuggestionsEnabled")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    initialize["promptSuggestions"] = json!(suggestions && !start.delegated);
+    let suggests = suggestions && !start.delegated;
+    initialize["promptSuggestions"] = json!(suggests);
     initialize["supportedDialogKinds"] = json!(["resume_return"]);
     let initialized =
         match tokio::time::timeout(Duration::from_secs(60), client.control(initialize)).await {
@@ -581,6 +588,9 @@ async fn open_session(
         ledger: Mutex::new(ledger),
         mcp: Mutex::new(lease),
         subagent_hook,
+        suggests,
+        stash: Mutex::new(std::collections::VecDeque::new()),
+        turn_wanted: tokio::sync::Notify::new(),
     }))
 }
 
@@ -875,7 +885,10 @@ async fn run_turn(
     let engine = providers.engine().clone();
     let writer = Writer::new(engine.clone(), started.streaming);
     let client = session.client.clone();
+    // The turn counter already moved, so a reader that has not started waiting yet stops too.
+    session.turn_wanted.notify_waiters();
     let mut inbound = session.inbound.lock().await;
+    let mut replay = std::mem::take(&mut *lock(&session.stash));
     let mut flush_at: Option<tokio::time::Instant> = None;
     // Stop that found no provider turn settles the run itself; the turn then stops at once.
     let stopped = super::settled_by_command(&engine, &started.run_id);
@@ -889,7 +902,8 @@ async fn run_turn(
             }
         };
         tokio::select! {
-            message = inbound.recv() => match message {
+            // Frames read between turns come first; one is taken only when this branch is polled.
+            message = async { match replay.pop_front() { Some(message) => Some(message), None => inbound.recv().await } } => match message {
                 None => break (if turn.interrupted { "interrupted" } else { "failed" }, None, None),
                 Some(message) => match message["type"].as_str() {
                     Some("result") => {
@@ -1031,8 +1045,65 @@ async fn run_turn(
             .await
             .remove(&provider_session_id);
     } else {
+        if status == "completed" && session.suggests {
+            read_between_turns(
+                providers.clone(),
+                session.clone(),
+                started.thread_id.clone(),
+                started.run_id.clone(),
+                generation,
+            );
+        }
         schedule_idle_stop(providers.clone(), session, provider_session_id, generation);
     }
+}
+
+/// Reads the stream while no turn runs: Claude's `prompt_suggestion` arrives after `result` and
+/// is offered while the completed turn is still the latest; anything else waits for the next turn.
+fn read_between_turns(
+    providers: Arc<Providers>,
+    session: Arc<ClaudeSession>,
+    thread_id: String,
+    run_id: String,
+    generation: u64,
+) {
+    let current =
+        move |session: &ClaudeSession| session.turns.load(Ordering::Relaxed) == generation;
+    tokio::spawn(async move {
+        let wanted = session.turn_wanted.notified();
+        tokio::pin!(wanted);
+        wanted.as_mut().enable();
+        if !current(&session) {
+            return;
+        }
+        let mut inbound = tokio::select! {
+            inbound = session.inbound.lock() => inbound,
+            () = &mut wanted => return,
+        };
+        loop {
+            let wanted = session.turn_wanted.notified();
+            tokio::pin!(wanted);
+            wanted.as_mut().enable();
+            if !current(&session) {
+                break;
+            }
+            let message = tokio::select! {
+                message = inbound.recv() => message,
+                () = &mut wanted => break,
+            };
+            let Some(message) = message else {
+                break;
+            };
+            if message["type"] == "prompt_suggestion" {
+                let text = message["suggestion"].as_str().unwrap_or_default().trim();
+                if !text.is_empty() && lock(&session.active).is_none() {
+                    providers.suggestions.set(&thread_id, &run_id, text);
+                }
+                continue;
+            }
+            lock(&session.stash).push_back(message);
+        }
+    });
 }
 
 #[cfg(test)]

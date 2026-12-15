@@ -1712,6 +1712,11 @@ mod tests {
         assert!(in_range("0.174.0", ">=0.156.0"));
         assert!(!in_range("0.150.0", ">=0.156.0"));
         assert!(in_range("0.150.0", ">=0.149.0 <0.156.0"));
+        // `satisfiesSemverRange`: partial bounds pad with zeros, `||` alternatives, `=` exact.
+        assert!(!in_range("2.0.1", ">=1.5.1 <2"));
+        assert!(in_range("1.4.1", "=1.4.5 || =1.4.1"));
+        assert!(in_range("2026.05.09", ">=2026.05.09"));
+        assert!(!in_range("abc", ">=0.0.0"));
         assert_eq!(
             parse_version("2.1.337 (Claude Code)").as_deref(),
             Some("2.1.337")
