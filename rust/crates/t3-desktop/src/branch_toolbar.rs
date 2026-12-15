@@ -5,10 +5,9 @@
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext, BoxShadow, Context, Entity, FocusHandle, Focusable as _,
-    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, deferred, div,
-    point, px,
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable as _, FontWeight, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, deferred, div, px,
 };
 use serde_json::{Value, json};
 use t3_client::StreamEvent;
@@ -18,7 +17,7 @@ use t3_client::t3_protocol::serde_util::Extra;
 use crate::bridge::{self, Pump};
 use crate::session::{Selection, Session};
 use crate::theme::{RADIUS, Theme};
-use crate::ui::{icon, theme};
+use crate::ui::{icon, popup, theme};
 
 /// `VCS_REF_LIST_LIMIT`.
 const REF_PAGE: u64 = 100;
@@ -201,6 +200,7 @@ impl BranchToolbar {
             _ => None,
         };
         if cwd == self.cwd {
+            self.take_seed(cx);
             return;
         }
         self.cwd = cwd.clone();
@@ -215,6 +215,7 @@ impl BranchToolbar {
         self.refs_task = None;
         self.menu_open = false;
         self.picker_open = false;
+        self.take_seed(cx);
         if let (Some(cwd), Some(client)) = (cwd, self.session.read(cx).client().cloned())
             && let Ok(subscription) =
                 client.stream::<Value>("subscribeVcsBranch", json!({ "cwd": cwd }))
@@ -266,6 +267,21 @@ impl BranchToolbar {
             .find(|entry| entry.is_default)
             .or_else(|| refs.iter().find(|entry| entry.current))
             .map(|entry| entry.name.clone())
+    }
+
+    /// "New thread on {branch}": the draft starts in the thread's worktree on its branch.
+    fn take_seed(&mut self, cx: &mut Context<Self>) {
+        let Some((worktree_path, branch)) = self
+            .session
+            .update(cx, |session, _| session.draft_seed.take())
+        else {
+            return;
+        };
+        self.new_worktree = false;
+        self.chosen = Some(branch);
+        self.worktree_path = worktree_path;
+        self.publish(cx);
+        cx.notify();
     }
 
     /// `resolveBranchToolbarValue` with the optimistic switch.
@@ -889,39 +905,6 @@ fn strip_color(theme: &Theme) -> Hsla {
 }
 
 /// `dropdown-glass rounded-lg` with its shadow (opaque here: GPUI has no backdrop blur).
-fn popup(theme: &Theme) -> gpui_kit::Div {
-    let (border, shadow) = if theme.is_dark() {
-        (
-            gpui_kit::white().opacity(0.1),
-            BoxShadow {
-                color: gpui_kit::black().opacity(0.8),
-                offset: point(px(0.), px(18.)),
-                blur_radius: px(44.),
-                spread_radius: px(-18.),
-                inset: false,
-            },
-        )
-    } else {
-        (
-            theme.foreground.opacity(0.1),
-            BoxShadow {
-                color: gpui_kit::black().opacity(0.55),
-                offset: point(px(0.), px(16.)),
-                blur_radius: px(40.),
-                spread_radius: px(-18.),
-                inset: false,
-            },
-        )
-    };
-    div()
-        .rounded(RADIUS)
-        .border_1()
-        .border_color(border)
-        .bg(theme.popover)
-        .shadow(vec![shadow])
-        .overflow_hidden()
-}
-
 impl Render for BranchToolbar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();

@@ -175,3 +175,37 @@ pub fn tip(
     let text = text.into();
     move |_, cx| gpui_kit::AppContext::new(cx, |_| Tip(text.clone())).into()
 }
+
+/// A menu or picker surface (`dropdown-glass`, `rounded-lg`, the menu shadow).
+pub fn popup(theme: &Theme) -> gpui_kit::Div {
+    let (border, shadow) = if theme.is_dark() {
+        (
+            gpui_kit::white().opacity(0.1),
+            gpui_kit::BoxShadow {
+                color: gpui_kit::black().opacity(0.8),
+                offset: gpui_kit::point(px(0.), px(18.)),
+                blur_radius: px(44.),
+                spread_radius: px(-18.),
+                inset: false,
+            },
+        )
+    } else {
+        (
+            theme.foreground.opacity(0.1),
+            gpui_kit::BoxShadow {
+                color: gpui_kit::black().opacity(0.55),
+                offset: gpui_kit::point(px(0.), px(16.)),
+                blur_radius: px(40.),
+                spread_radius: px(-18.),
+                inset: false,
+            },
+        )
+    };
+    div()
+        .rounded(RADIUS)
+        .border_1()
+        .border_color(border)
+        .bg(theme.popover)
+        .shadow(vec![shadow])
+        .overflow_hidden()
+}

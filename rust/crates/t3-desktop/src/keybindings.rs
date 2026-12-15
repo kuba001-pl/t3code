@@ -14,7 +14,10 @@ use crate::terminal::drawer::{
     CloseTerminal, NewTerminal, NextTerminal, PreviousTerminal, SplitTerminal,
     SplitTerminalVertical, ToggleTerminal,
 };
-use crate::{CycleAppearance, NewLocalThread, TogglePalette, ToggleRightPanel, ToggleSidebar};
+use crate::{
+    CycleAppearance, NewLocalThread, PinThread, SettleThread, TogglePalette, ToggleRightPanel,
+    ToggleSidebar, UndoThreadAction,
+};
 
 /// One bound rule, kept so the next list can unbind it.
 #[derive(Clone, PartialEq)]
@@ -41,6 +44,9 @@ fn action_name(command: &str) -> Option<&'static str> {
         "commandPalette.toggle" => "t3::TogglePalette",
         "chat.newLocal" => "t3::NewLocalThread",
         "appearance.cycle" => "t3::CycleAppearance",
+        "thread.settle" => "t3::SettleThread",
+        "thread.pin" => "t3::PinThread",
+        "thread.undo" => "t3::UndoThreadAction",
         "terminal.toggle" => "terminal::ToggleTerminal",
         "terminal.split" => "terminal::SplitTerminal",
         "terminal.splitVertical" => "terminal::SplitTerminalVertical",
@@ -59,6 +65,9 @@ fn action(command: &str) -> Option<Box<dyn Action>> {
         "commandPalette.toggle" => Box::new(TogglePalette),
         "chat.newLocal" => Box::new(NewLocalThread),
         "appearance.cycle" => Box::new(CycleAppearance),
+        "thread.settle" => Box::new(SettleThread),
+        "thread.pin" => Box::new(PinThread),
+        "thread.undo" => Box::new(UndoThreadAction),
         "terminal.toggle" => Box::new(ToggleTerminal),
         "terminal.split" => Box::new(SplitTerminal),
         "terminal.splitVertical" => Box::new(SplitTerminalVertical),
@@ -156,6 +165,8 @@ fn when(node: &Value) -> Result<When, ()> {
     Ok(match node["type"].as_str() {
         Some("identifier") => match node["name"].as_str() {
             Some("terminalFocus") => When::Context("Terminal".to_owned()),
+            // Text fields (gpui-kit's inputs and the composer) carry the `Input` context.
+            Some("editableFocus") => When::Context("Input".to_owned()),
             Some("isMac") if cfg!(target_os = "macos") => When::Always,
             Some("isMac") => When::Never,
             _ => return Err(()),
@@ -235,6 +246,28 @@ pub fn apply(resolved: &[Value], cx: &mut App) {
     );
     cx.bind_keys(bindings);
     cx.global_mut::<ServerBindings>().bound = bound;
+}
+
+/// A spec as one label (`shortcutLabelForCommand`): "Ctrl+Shift+S", or "⌘⇧S" on macOS.
+pub fn label(spec: &str) -> String {
+    let mac = cfg!(target_os = "macos");
+    let keys: Vec<String> = spec
+        .split('+')
+        .map(|part| {
+            match (part, mac) {
+                ("mod", true) => "⌘",
+                ("mod", false) => "Ctrl",
+                ("shift", true) => "⇧",
+                ("shift", false) => "Shift",
+                ("alt", true) => "⌥",
+                ("alt", false) => "Alt",
+                ("ctrl", _) => "Ctrl",
+                _ => return part.to_uppercase(),
+            }
+            .to_owned()
+        })
+        .collect();
+    keys.join(if mac { "" } else { "+" })
 }
 
 /// The shortcut spec the palette labels a command with; the last rule wins, as in the web's

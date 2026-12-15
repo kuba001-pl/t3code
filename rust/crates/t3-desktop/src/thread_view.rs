@@ -326,6 +326,74 @@ impl ThreadView {
     }
 }
 
+/// `NoProjectsHero`: "What should we work on?" with an Add project button that opens the
+/// palette's Add project view. "Start without a project" needs `scratchWorkspaceRoot`, which the
+/// Rust server doesn't advertise, so it isn't offered.
+fn no_projects_hero(session: &Entity<Session>, theme: &Theme) -> AnyElement {
+    let session = session.clone();
+    let hover = theme.primary_hover;
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .p(px(48.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .w_full()
+                .max_w(px(512.))
+                .px_8()
+                .py_12()
+                .text_center()
+                .child(
+                    div()
+                        .text_3xl()
+                        .line_height(px(36.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child("What should we work on?"),
+                )
+                .child(
+                    div()
+                        .mt_1()
+                        .text_sm()
+                        .line_height(px(20.))
+                        .text_color(theme.muted_foreground)
+                        .child("Add a project to start your first thread."),
+                )
+                .child(
+                    div().mt_6().flex().justify_center().child(
+                        div()
+                            .id("hero-add-project")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .h(px(28.))
+                            .px(px(9.))
+                            .rounded(RADIUS)
+                            .border_1()
+                            .border_color(theme.primary)
+                            .bg(theme.primary)
+                            .text_color(theme.primary_foreground)
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .child(icon("plus", px(16.), theme.primary_foreground))
+                            .child("Add project")
+                            .on_click(move |_, _, cx| {
+                                session.update(cx, |_, cx| cx.emit(crate::session::OpenAddProject));
+                            }),
+                    ),
+                ),
+        )
+        .into_any_element()
+}
+
 impl Render for ThreadView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
@@ -346,6 +414,11 @@ impl Render for ThreadView {
             .bg(theme.background)
             .text_color(theme.foreground);
         match (&session.selection, &model.detail) {
+            (Selection::None, _)
+                if session.shell.projects.is_empty() && session.shell.synchronized =>
+            {
+                root.child(no_projects_hero(&self.session, &theme))
+            }
             (Selection::None, _) => root
                 .child(self.header("No active thread".into(), None, cx))
                 .child(self.no_messages(cx)),
@@ -697,7 +770,9 @@ fn chat_markdown_style(theme: &Theme) -> TextViewStyle {
         .ml(px(-12.))
         .mr(px(-12.));
     table.border_widths.top = Some(px(0.).into());
-    table.border_widths.bottom = Some(px(0.).into());
+    // Every body row has a rule, the last one included (`tbody td { border-bottom }`).
+    table.border_widths.bottom = Some(px(1.).into());
+    table.border_color = Some(table_rule(theme));
     table.border_widths.left = Some(px(0.).into());
     table.border_widths.right = Some(px(0.).into());
     // Header cells pad 8.8px vertically, body cells 7.2px.
@@ -731,6 +806,12 @@ fn chat_markdown_style(theme: &Theme) -> TextViewStyle {
         .table_cell(table_cell)
 }
 
+/// `color-mix(in srgb, var(--contrast-border) 60%, transparent)`; the text view draws its row
+/// rules in the component theme's `border`, which `theme.rs` sets to this.
+pub fn table_rule(theme: &Theme) -> gpui_kit::Hsla {
+    theme.border.opacity(0.6)
+}
+
 fn inline_code_style(theme: &Theme) -> StyleRefinement {
     StyleRefinement::default()
         .bg(theme.foreground.opacity(0.1))
@@ -755,7 +836,12 @@ fn assistant_message(item: &TurnItem, terminal: bool, theme: &Theme) -> AnyEleme
             TextView::markdown(ElementId::Name(item.base.id.clone().into()), text.clone())
                 .style(chat_markdown_style(theme))
                 .inline_code_style(inline_code_style(theme))
-                .markdown_extensions(crate::code_block::extensions()),
+                // `border-inline-start: 2px solid color-mix(currentcolor 35%)`.
+                .blockquote_style(
+                    StyleRefinement::default().border_color(theme.foreground.opacity(0.9 * 0.35)),
+                )
+                .markdown_extensions(crate::code_block::extensions())
+                .table_actions(crate::table_copy::actions),
         )
         // The footer (copy, fork, reply, time) shows on hover; its row keeps its space.
         .when(terminal, |message| {

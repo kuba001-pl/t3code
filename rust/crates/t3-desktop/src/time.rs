@@ -136,13 +136,56 @@ pub fn local_offset() -> i64 {
     })
 }
 
-/// "4:49 PM": the web app's `hour: numeric, minute: 2-digit` in local time.
+/// Whether the system locale writes times on a 12-hour clock. The desktop web app formats times
+/// with the host's locale (`timestampFormat: "locale"`), so `pl_PL` reads "09:00" and `en_US`
+/// "9:00 AM". The list is CLDR's locales whose default hour cycle is `h12`.
+pub fn hour12() -> bool {
+    static HOUR12: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HOUR12.get_or_init(|| {
+        let locale = ["LC_ALL", "LC_TIME", "LANG"]
+            .into_iter()
+            .filter_map(|name| std::env::var(name).ok())
+            .find(|value| !value.is_empty())
+            .unwrap_or_default();
+        locale_uses_12_hour(&locale)
+    })
+}
+
+fn locale_uses_12_hour(locale: &str) -> bool {
+    let tag = locale
+        .split(['.', '@'])
+        .next()
+        .unwrap_or_default()
+        .replace('-', "_");
+    if tag.is_empty() || tag == "C" || tag == "POSIX" {
+        return true;
+    }
+    let language = tag.split('_').next().unwrap_or_default();
+    match language {
+        "en" => !matches!(
+            tag.as_str(),
+            "en_GB" | "en_IE" | "en_DK" | "en_ZA" | "en_SG" | "en_HK" | "en_150"
+        ),
+        "es" => matches!(
+            tag.as_str(),
+            "es_US" | "es_MX" | "es_CO" | "es_PE" | "es_VE"
+        ),
+        "zh" => matches!(tag.as_str(), "zh_TW" | "zh_HK"),
+        "ar" | "hi" | "bn" | "ur" | "ko" | "el" | "fil" | "pa" | "mr" | "ta" | "te" => true,
+        _ => false,
+    }
+}
+
+/// "4:49 PM" or "16:49": the web app's `hour: numeric, minute: 2-digit` in local time.
 pub fn clock(iso: &str) -> String {
     let Some(at) = parse_iso(iso) else {
         return String::new();
     };
     let local = (at + local_offset()).rem_euclid(86_400);
     let (hour, minute) = (local / 3600, (local % 3600) / 60);
+    if !hour12() {
+        return format!("{hour:02}:{minute:02}");
+    }
     let suffix = if hour < 12 { "AM" } else { "PM" };
     let hour12 = match hour % 12 {
         0 => 12,
@@ -189,6 +232,15 @@ pub fn relative_ago(iso: &str, now: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hour_cycle_follows_the_locale() {
+        assert!(locale_uses_12_hour("en_US.UTF-8"));
+        assert!(locale_uses_12_hour("C"));
+        assert!(!locale_uses_12_hour("pl_PL.UTF-8"));
+        assert!(!locale_uses_12_hour("en_GB.UTF-8"));
+        assert!(!locale_uses_12_hour("de_DE@euro"));
+    }
 
     #[test]
     fn parses_server_timestamps() {

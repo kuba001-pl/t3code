@@ -216,7 +216,9 @@ impl Theme {
             theme.cursor_blink = gpui_kit::component::input::CursorBlink::steady();
             theme.background = tokens.background;
             theme.foreground = tokens.foreground;
-            theme.border = tokens.border;
+            // gpui-kit draws only the chat markdown rules (table rows, hr) in this colour; the
+            // app's own borders and inputs use their own tokens.
+            theme.border = crate::thread_view::table_rule(&tokens);
             theme.input = tokens.input;
             theme.muted = tokens.code_background;
             theme.muted_foreground = tokens.muted_foreground;

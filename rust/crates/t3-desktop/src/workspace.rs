@@ -12,13 +12,16 @@ use crate::assets::UI_FONT;
 use crate::composer::Composer;
 use crate::device_panel::DevicePanel;
 use crate::palette::{Palette, PaletteEvent};
-use crate::session::{Connection, Session};
+use crate::session::{Connection, Selection, Session};
 use crate::sidebar::Sidebar;
 use crate::terminal::drawer::{ConfirmClose, TerminalDrawer, ToggleTerminal};
 use crate::theme::{RADIUS, RADIUS_2XL, RADIUS_XL, SIDEBAR_WIDTH};
 use crate::thread_view::ThreadView;
 use crate::ui::{ButtonKind, button, icon, theme};
-use crate::{NewLocalThread, TogglePalette, ToggleRightPanel, ToggleSidebar};
+use crate::{
+    NewLocalThread, PinThread, SettleThread, TogglePalette, ToggleRightPanel, ToggleSidebar,
+    UndoThreadAction,
+};
 
 pub struct Workspace {
     pub session: Entity<Session>,
@@ -106,6 +109,20 @@ impl Workspace {
         })
         .detach();
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, _, _: &crate::session::OpenAddProject, window, cx| {
+                // `openCommandPalette({ open: "add-project" })`.
+                if this.palette.is_none() {
+                    this.toggle_palette(window, cx);
+                }
+                if let Some(palette) = this.palette.clone() {
+                    palette.update(cx, |palette, cx| palette.open_add_project(window, cx));
+                }
+            },
+        )
+        .detach();
         let activity = cx.new(|cx| crate::activity::Activity::new(session.clone(), window, cx));
         let toasts = crate::toast::stack(cx);
         Self {
@@ -153,6 +170,25 @@ impl Workspace {
             |this, _, event: &PaletteEvent, window, cx| match event {
                 PaletteEvent::Close { focus_composer } => {
                     this.close_palette(*focus_composer, window, cx);
+                }
+                PaletteEvent::ConfirmDelete { thread_id, title } => {
+                    this.close_palette(false, window, cx);
+                    let thread_id = thread_id.clone();
+                    this.confirm = Some(PendingConfirm {
+                        dialog: crate::dialog::Confirm {
+                            title: format!("Delete thread \"{title}\"?").into(),
+                            description: Some(
+                                "This permanently clears conversation history for this thread."
+                                    .into(),
+                            ),
+                        },
+                        on_confirm: Box::new(move |this, _, cx| {
+                            let thread_id = thread_id.clone();
+                            this.session
+                                .update(cx, |session, cx| session.delete(thread_id, cx));
+                        }),
+                    });
+                    cx.notify();
                 }
             },
         ));
@@ -443,7 +479,27 @@ impl Render for Workspace {
             .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.record_interaction(cx)))
             .on_mouse_move(cx.listener(|this, _, _, cx| this.record_interaction(cx)))
             .on_scroll(cx.listener(|this, _, _, cx| this.record_interaction(cx)))
-            .capture_key_down(cx.listener(|this, _, _, cx| this.record_interaction(cx)))
+            .capture_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
+                this.record_interaction(cx);
+                // A fresh undo notice owns mod+z even in a text field, until another key
+                // (`threadUndoClaimsShortcut`).
+                let keys = &event.keystroke;
+                let is_undo = keys.key == "z"
+                    && keys.modifiers.secondary(cx)
+                    && !keys.modifiers.shift
+                    && !keys.modifiers.alt;
+                let undone = this.session.update(cx, |session, cx| {
+                    if is_undo && session.undo_claims_shortcut {
+                        session.undo_thread_action(cx)
+                    } else {
+                        session.undo_claims_shortcut = false;
+                        false
+                    }
+                });
+                if undone {
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.sidebar_open = !this.sidebar_open;
                 let open = this.sidebar_open;
@@ -464,6 +520,30 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &NewLocalThread, window, cx| {
                 this.new_local_thread(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SettleThread, _, cx| {
+                this.session.update(cx, |session, cx| {
+                    if let Selection::Thread(id) = session.selection.clone() {
+                        session.settle(id, cx);
+                    }
+                });
+            }))
+            .on_action(cx.listener(|this, _: &PinThread, _, cx| {
+                this.session.update(cx, |session, cx| {
+                    if let Selection::Thread(id) = session.selection.clone() {
+                        let pinned = session
+                            .shell
+                            .threads
+                            .get(&id)
+                            .is_some_and(crate::thread_list::is_pinned);
+                        session.set_pinned(id, !pinned, cx);
+                    }
+                });
+            }))
+            .on_action(cx.listener(|this, _: &UndoThreadAction, _, cx| {
+                this.session.update(cx, |session, cx| {
+                    session.undo_thread_action(cx);
+                });
             }));
         match connection {
             Connection::Pairing { error, busy } => root.child(self.pairing_screen(error, busy, cx)),

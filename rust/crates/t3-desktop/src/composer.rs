@@ -107,6 +107,19 @@ impl Composer {
                         });
                     })
                 },
+                {
+                    // Caret moves change no text; the trigger follows the caret like the web's
+                    // selection-driven `detectComposerTrigger`, closing or reopening the menu.
+                    cx.observe_keystrokes(|this, event, window, cx| {
+                        let key = event.keystroke.key.as_str();
+                        if matches!(key, "left" | "right" | "home" | "end" | "up" | "down")
+                            && this.input.read(cx).focus_handle(cx).is_focused(window)
+                        {
+                            this.follow_mentions(cx);
+                            cx.notify();
+                        }
+                    })
+                },
             ];
         Self {
             session,
