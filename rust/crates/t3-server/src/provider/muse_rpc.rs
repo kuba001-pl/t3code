@@ -43,9 +43,14 @@ pub(crate) fn session_args(runtime_mode: &str) -> Vec<String> {
 
 /// `museServeArgs` for the read-only catalog host.
 pub(crate) fn read_only_args() -> Vec<String> {
-    ["serve", "--disable-shell", "--disable-write", "--no-session-log"]
-        .map(str::to_owned)
-        .to_vec()
+    [
+        "serve",
+        "--disable-shell",
+        "--disable-write",
+        "--no-session-log",
+    ]
+    .map(str::to_owned)
+    .to_vec()
 }
 
 /// `createUuidV7Mint`: Muse session, command and turn ids.

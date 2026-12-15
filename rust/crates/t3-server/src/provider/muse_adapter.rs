@@ -128,7 +128,12 @@ pub fn tool_presentation(item: &Value, status: &str) -> Map<String, Value> {
     };
     let detail = (status == "failed").then(|| {
         non_empty("failureReason").map_or_else(
-            || format!("Muse reported {}.", text_of(item, "status").unwrap_or_default()),
+            || {
+                format!(
+                    "Muse reported {}.",
+                    text_of(item, "status").unwrap_or_default()
+                )
+            },
             str::to_owned,
         )
     });
@@ -183,7 +188,10 @@ pub fn tool_presentation(item: &Value, status: &str) -> Map<String, Value> {
         out.insert("type".into(), json!("file_change"));
         out.insert("fileName".into(), json!(file));
         for (key, names) in [
-            ("oldStr", &["old_string", "old_str", "oldStr", "oldText"][..]),
+            (
+                "oldStr",
+                &["old_string", "old_str", "oldStr", "oldText"][..],
+            ),
             (
                 "newStr",
                 &["new_string", "new_str", "newStr", "newText", "content"][..],
@@ -290,7 +298,11 @@ pub fn approval_choices(approval: &Value) -> Vec<(&'static str, Value)> {
         )
     };
     let mut choices: Vec<(&'static str, Value)> = Vec::new();
-    for choice in approval["availableChoices"].as_array().into_iter().flatten() {
+    for choice in approval["availableChoices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
         let Some(decision) = approval_decision(
             text_of(choice, "decision").unwrap_or_default(),
             text_of(choice, "scope").unwrap_or_default(),
@@ -706,8 +718,8 @@ impl MuseTurn {
         self.items.insert(item_id.clone(), item.clone());
         self.dirty.retain(|id| id != &item_id);
         events.extend(self.publish_item(item, None));
-        let ended = (self.compact && kind == "compaction" && item["status"] != "inProgress")
-            .then(|| {
+        let ended =
+            (self.compact && kind == "compaction" && item["status"] != "inProgress").then(|| {
                 let outcome = text_of(item, "outcome").unwrap_or_default();
                 let status = if item["status"] == "completed"
                     && (outcome.is_empty() || outcome == "compacted")
@@ -1169,7 +1181,11 @@ impl MuseTurn {
             "{}:{id}",
             if question { "question" } else { "approval" }
         ));
-        let Some(index) = self.pending.iter().position(|entry| entry.native_id() == id) else {
+        let Some(index) = self
+            .pending
+            .iter()
+            .position(|entry| entry.native_id() == id)
+        else {
             return Vec::new();
         };
         if self.pending[index].response.is_none()
@@ -1309,9 +1325,7 @@ impl MuseTurn {
         }
         events.push(self.update_thread(patch));
         if status == "failed" {
-            let message = detail
-                .clone()
-                .unwrap_or_else(|| "Muse turn failed.".into());
+            let message = detail.clone().unwrap_or_else(|| "Muse turn failed.".into());
             let usage_limited = !broken && (quota.is_some() || is_usage_limit_failure(&message));
             let class = if broken {
                 "transport_error"

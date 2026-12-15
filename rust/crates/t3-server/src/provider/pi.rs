@@ -1338,10 +1338,9 @@ async fn handle(
                 "notify" => {
                     let message = str_field(record, "message").unwrap_or_default();
                     if !message.is_empty() {
-                        let level = match str_field(record, "notifyType") {
-                            Some(level @ ("warning" | "error")) => level,
-                            _ => "info",
-                        };
+                        let level = str_field(record, "notifyType")
+                            .filter(|level| matches!(*level, "warning" | "error"))
+                            .unwrap_or("info");
                         writer.emit(turn.notice("notify", message, Some(level)));
                     }
                 }

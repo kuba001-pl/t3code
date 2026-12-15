@@ -60,7 +60,9 @@ fn probe_env(instance: &Value) -> Vec<(String, String)> {
 /// `clampPiThinkingLevel`.
 fn clamp_thinking(requested: Option<&str>, levels: &[&'static str]) -> Option<&'static str> {
     let requested = requested?;
-    let index = THINKING_LEVELS.iter().position(|(id, _)| *id == requested)?;
+    let index = THINKING_LEVELS
+        .iter()
+        .position(|(id, _)| *id == requested)?;
     if let Some(exact) = levels.iter().find(|level| **level == requested) {
         return Some(exact);
     }
@@ -450,17 +452,13 @@ pub async fn probe_pi(instance: &Value, probe_cwd: &Path) -> Value {
             }
         }
     };
-    let launch_args = match pi_launch::resolve_launch_args(
-        str_field(config, "launchArgs").unwrap_or_default(),
-    ) {
-        Ok(args) => args,
-        Err(message) => {
-            return with_message(
-                fields(true, Some(&version), "error", unknown()),
-                &message,
-            );
-        }
-    };
+    let launch_args =
+        match pi_launch::resolve_launch_args(str_field(config, "launchArgs").unwrap_or_default()) {
+            Ok(args) => args,
+            Err(message) => {
+                return with_message(fields(true, Some(&version), "error", unknown()), &message);
+            }
+        };
     let _ = std::fs::create_dir_all(probe_cwd);
     let discovery = tokio::time::timeout(DISCOVERY_TIMEOUT, async {
         let text_generation = text_generation_slugs(&binary, &launch_args, &env, probe_cwd);

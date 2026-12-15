@@ -624,7 +624,9 @@ pub(crate) async fn start_turn(
         }
     } else {
         let prompt = handoffs.prompt(&start.text);
-        let mut input = vec![json!({"type": "text", "text": runtime_notes(providers, &session, &lock(&session.payload).clone(), effort.as_deref())})];
+        let mut input = vec![
+            json!({"type": "text", "text": runtime_notes(providers, &session, &lock(&session.payload).clone(), effort.as_deref())}),
+        ];
         if prompt.is_empty() {
             Err("Muse needs text or an image".to_owned())
         } else {
@@ -810,7 +812,10 @@ async fn run_turn(
     }
     drop(inbound);
     *lock(&session.active) = None;
-    let finished = turn.finished.take().expect("the loop ends on a finished turn");
+    let finished = turn
+        .finished
+        .take()
+        .expect("the loop ends on a finished turn");
     let broken = broken || finished.broken;
     let session_event = session.status_event(
         if broken { "error" } else { "ready" },
@@ -863,11 +868,7 @@ async fn interrupt(
             .await;
     }
     if let Err(error) = session
-        .request(
-            "turn/interrupt",
-            json!({"turnId": turn.native_id}),
-            None,
-        )
+        .request("turn/interrupt", json!({"turnId": turn.native_id}), None)
         .await
     {
         eprintln!("muse: {error}");
@@ -911,7 +912,10 @@ async fn respond(
             )
             .await;
         if result.is_err()
-            && let Some(entry) = turn.pending.iter_mut().find(|entry| entry.id() == request_id)
+            && let Some(entry) = turn
+                .pending
+                .iter_mut()
+                .find(|entry| entry.id() == request_id)
         {
             entry.response = None;
         }
@@ -919,7 +923,8 @@ async fn respond(
     }
     let mut out = Vec::new();
     for question in native["questions"].as_array().into_iter().flatten() {
-        let raw = answers.and_then(|answers| question["id"].as_str().and_then(|id| answers.get(id)));
+        let raw =
+            answers.and_then(|answers| question["id"].as_str().and_then(|id| answers.get(id)));
         let values: Vec<String> = match raw {
             Some(Value::String(value)) => vec![value.clone()],
             Some(Value::Array(values)) => {
@@ -949,8 +954,7 @@ async fn respond(
             .cloned()
             .collect::<Vec<_>>()
             .join("\n");
-        if free_text.encode_utf16().count() > 500 || (free_text.is_empty() && selected.is_empty())
-        {
+        if free_text.encode_utf16().count() > 500 || (free_text.is_empty() && selected.is_empty()) {
             return Err("Muse needs a nonempty answer with at most 500 custom characters".into());
         }
         let selection = &question["selection"];
@@ -973,7 +977,11 @@ async fn respond(
             }
         }
         if !free_text.is_empty() {
-            answer[if selected.is_empty() { "freeText" } else { "note" }] = json!(free_text);
+            answer[if selected.is_empty() {
+                "freeText"
+            } else {
+                "note"
+            }] = json!(free_text);
         }
         out.push(answer);
     }
@@ -988,7 +996,10 @@ async fn respond(
         )
         .await;
     if result.is_err()
-        && let Some(entry) = turn.pending.iter_mut().find(|entry| entry.id() == request_id)
+        && let Some(entry) = turn
+            .pending
+            .iter_mut()
+            .find(|entry| entry.id() == request_id)
     {
         entry.response = None;
     }
@@ -1051,10 +1062,9 @@ fn handle(
                 return Ok(());
             }
             if method == "approval/updated"
-                && !turn
-                    .pending
-                    .iter()
-                    .any(|entry| !entry.question && entry.native["approvalId"] == params["approvalId"])
+                && !turn.pending.iter().any(|entry| {
+                    !entry.question && entry.native["approvalId"] == params["approvalId"]
+                })
             {
                 return Ok(());
             }
