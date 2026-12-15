@@ -8,6 +8,11 @@ use serde_json::{Value, json};
 use super::{Caller, ToolOutput, ToolResult, Toolkit};
 use crate::SharedState;
 
+pub mod access;
+pub mod organize;
+pub mod search;
+pub mod threads;
+
 /// State the toolkits keep between calls.
 #[derive(Default)]
 pub struct ToolState {}
@@ -23,7 +28,6 @@ pub fn failure(code: &str, message: &str) -> Value {
     json!({"_tag": "OrchestratorMcpFailure", "code": code, "message": message})
 }
 
-#[allow(dead_code)]
 pub(crate) fn ok(value: Value) -> ToolResult {
     Ok(ToolOutput::Json(value))
 }
@@ -35,8 +39,18 @@ fn call<'a>(
     args: Value,
 ) -> BoxFuture<'a, Option<ToolResult>> {
     async move {
-        let _ = (state, caller, name, &args);
-        None
+        let string = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_owned);
+        Some(match name {
+            "tool_search" => search::search(state, caller, &string("query").unwrap_or_default()),
+            "t3_thread_list" => threads::list(state, caller, &args).await,
+            "t3_pending_request" => threads::pending_request(state, caller, &args).await,
+            "t3_queue" => threads::queue(state, caller, &args).await,
+            "t3_thread_configure" => threads::configure(state, caller, &args).await,
+            "t3_thread_interrupt" => threads::interrupt(state, caller, &args).await,
+            "t3_thread_organize" => organize::organize(state, caller, &args).await,
+            "t3_thread_update" => organize::update(state, caller, &args).await,
+            _ => return None,
+        })
     }
     .boxed()
 }

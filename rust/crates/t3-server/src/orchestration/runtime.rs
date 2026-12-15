@@ -228,7 +228,10 @@ impl Orchestrator {
             cascade_guards.push(self.engine.thread_lock(side_chat).lock_owned().await);
         }
         let settings = self.settings();
-        let live = if kind == "queued-message.promote-to-steer" {
+        let continuation = (kind == "thread.metadata.update")
+            .then(|| metadata_update_continuation(&payload))
+            .flatten();
+        let live = if kind == "queued-message.promote-to-steer" || continuation.is_some() {
             self.providers.live_session_ids().await
         } else {
             Vec::new()
@@ -289,6 +292,43 @@ impl Orchestrator {
                         cmd.thread_id,
                         cmd.str("runId").unwrap_or_default(),
                     ),
+                    "thread.metadata.update" if continuation.is_some() => {
+                        // The follow-up is queued in the same commit, so the workspace change
+                        // cannot settle the thread before the message exists.
+                        let mut plan =
+                            mutations::decide_thread_mutation(connection, &cmd, &settings, &now)?;
+                        if let Some(message) = &continuation {
+                            let before = mutations::load_thread(connection, cmd.thread_id)?;
+                            let queued = commands::decide_message_dispatch(
+                                connection, message, &live, &settings,
+                            )?;
+                            // The message's thread changes apply on top of the update's.
+                            let updated = plan
+                                .events
+                                .iter()
+                                .rev()
+                                .find(|event| event.kind == "thread.metadata-updated")
+                                .map(|event| event.payload.clone());
+                            for mut event in queued.events {
+                                if let Some(updated) = &updated
+                                    && event.kind.starts_with("thread.")
+                                    && event.payload["id"] == before["id"]
+                                    && let Some(fields) = event.payload.as_object()
+                                {
+                                    let mut merged = updated.clone();
+                                    for (key, value) in fields {
+                                        if before.get(key) != Some(value) {
+                                            merged[key] = value.clone();
+                                        }
+                                    }
+                                    event.payload = merged;
+                                }
+                                plan.events.push(event);
+                            }
+                            plan.effects.extend(queued.effects);
+                        }
+                        Ok(plan)
+                    }
                     kind if MUTATIONS.contains(&kind) => {
                         mutations::decide_thread_mutation(connection, &cmd, &settings, &now)
                     }
@@ -1092,4 +1132,22 @@ fn read_project(connection: &Connection, project_id: &str) -> rusqlite::Result<O
             "deletedAt": row["deletedAt"],
         })
     }))
+}
+
+/// `metadataUpdateContinuation`: the message a workspace handoff queues behind the active turn,
+/// as the agent's own, from T3's tools.
+fn metadata_update_continuation(payload: &Value) -> Option<t3_protocol::commands::MessageDispatch> {
+    let continuation = payload.get("continuation")?;
+    serde_json::from_value(json!({
+        "type": "message.dispatch",
+        "commandId": payload["commandId"],
+        "threadId": payload["threadId"],
+        "messageId": continuation["messageId"],
+        "text": continuation["text"],
+        "attachments": [],
+        "dispatchMode": {"type": "queue_after_active"},
+        "createdBy": "agent",
+        "creationSource": "mcp",
+    }))
+    .ok()
 }

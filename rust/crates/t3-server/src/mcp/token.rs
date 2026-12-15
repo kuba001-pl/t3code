@@ -24,6 +24,8 @@ pub struct ThreadOptions {
     pub capabilities: Option<Vec<String>>,
     pub provider_instance: Option<String>,
     pub subagent: bool,
+    /// An outside client's approved runtime mode (`--access`); `read-only` drops operate.
+    pub access: Option<String>,
 }
 
 pub fn run(
@@ -89,13 +91,19 @@ pub fn run_with(
         label: Some(label.unwrap_or_else(|| "t3 mcp-token".into())),
         ..ClientMetadata::default()
     };
-    let scopes = ["orchestration:read", "orchestration:operate"].map(str::to_owned);
-    auth.issue_session(
+    let read_only = options.access.as_deref() == Some("read-only");
+    let scopes: Vec<String> = if read_only {
+        vec!["orchestration:read".into()]
+    } else {
+        vec!["orchestration:read".into(), "orchestration:operate".into()]
+    };
+    auth.issue_session_with_ceiling(
         &connection,
         MCP_CLIENT_SUBJECT,
         &scopes,
         SessionMethod::Bearer,
         &client,
+        options.access.as_deref().filter(|_| !read_only),
     )
     .map(|issued| issued.token)
     .map_err(|e| e.to_string())

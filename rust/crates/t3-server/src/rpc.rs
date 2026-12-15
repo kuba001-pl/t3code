@@ -347,7 +347,11 @@ fn dispatch_error(command: &Value, error: &CommitError) -> Value {
     wire
 }
 
-async fn dispatch_command(state: &SharedState, payload: Value) -> Reply {
+async fn dispatch_command(state: &SharedState, mut payload: Value) -> Reply {
+    // A client's message is the user's, whatever it says.
+    if payload["type"] == "message.dispatch" {
+        payload["createdBy"] = json!("user");
+    }
     match state.orchestrator.dispatch_json(payload.clone()).await {
         Ok(sequence) => {
             if payload["type"] == "prepared-run.retry" {

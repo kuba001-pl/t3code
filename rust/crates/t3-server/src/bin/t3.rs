@@ -9,6 +9,7 @@ const USAGE: &str = "usage:
   t3 serve [--port <n>] [--host <host>] [--base-dir <dir>] [--dev-url <url>] [--mode web|desktop]
   t3 pair  [--base-dir <dir>] [--label <text>] [--scope <scope>]...
   t3 mcp-token [--base-dir <dir>] [--label <text>]   bearer token for /mcp
+      [--access read-only|approval-required|auto-accept-edits|full-access]
   t3 mcp-token --thread <id> [--base-dir <dir>]      a launched agent's token for that thread
       [--capabilities a,b] [--provider-instance <id>] [--subagent true]
   t3 --version
@@ -104,6 +105,7 @@ fn main() {
                     }
                     "provider-instance" => options.provider_instance = Some(value),
                     "subagent" => options.subagent = value == "true",
+                    "access" => options.access = Some(value),
                     other => fail(format!("unknown flag --{other}\n{USAGE}"), 2),
                 }
             }

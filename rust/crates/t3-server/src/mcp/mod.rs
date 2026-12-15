@@ -51,6 +51,17 @@ const CODEX_DIRECT_ONLY: [&str; 2] = ["t3_thread_wait", "delegate_task"];
 const FORGE_LOOKUP_WAIT: Duration = Duration::from_secs(1);
 const FORGE_CACHE_TTL: Duration = Duration::from_secs(60);
 
+/// `T3CODE_HOSTED_APP_URL`'s origin, else app.t3.codes.
+fn hosted_app_origin() -> String {
+    std::env::var("T3CODE_HOSTED_APP_URL")
+        .ok()
+        .and_then(|value| {
+            let url = url::Url::parse(value.trim()).ok()?;
+            matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
+        })
+        .unwrap_or_else(|| "https://app.t3.codes".to_owned())
+}
+
 /// The calling thread (`McpThreadCaller`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadCaller {
@@ -70,6 +81,8 @@ pub struct ClientCaller {
     pub access: String,
     /// Another environment's peer link.
     pub linked: bool,
+    /// Where this client's thread links open (`hostedAppUrlConfig`); none for a peer link.
+    pub hosted_app_url: Option<String>,
 }
 
 /// What `/mcp` reads per request (`McpInvocationScope` flags).
@@ -151,6 +164,7 @@ impl Caller {
                 label: "MCP client".into(),
                 access,
                 linked: peer_link,
+                hosted_app_url: (!peer_link).then(hosted_app_origin),
             }),
             flags: Flags::default(),
             exposure: None,
@@ -625,7 +639,16 @@ pub fn tool_result(result: ToolResult) -> Value {
 }
 
 /// Runs a tool the caller may call; `Err` is the `InvalidParams` message.
-pub(crate) async fn call_tool(
+pub(crate) fn call_tool<'a>(
+    state: &'a SharedState,
+    caller: &'a Caller,
+    name: &'a str,
+    args: Value,
+) -> BoxFuture<'a, Result<Value, String>> {
+    Box::pin(run_tool(state, caller, name, args))
+}
+
+async fn run_tool(
     state: &SharedState,
     caller: &Caller,
     name: &str,
@@ -634,8 +657,12 @@ pub(crate) async fn call_tool(
     let Some(tool) = tools_for(caller).find(|tool| tool.name == name) else {
         return Err(format!("Tool '{name}' not found"));
     };
+    if name == "tool_call" {
+        return proxy_call(state, caller, args).await;
+    }
     let fields = args.as_object().cloned().unwrap_or_default();
     schema::check(&tool.tool["inputSchema"], &fields)
+        .and_then(|()| refine(name, &fields))
         .map_err(|message| format!("Invalid parameters for tool '{name}': {message}"))?;
     // Optional arguments sent as null are absent (`McpClientInput`'s decoding).
     let args = Value::Object(fields.into_iter().filter(|(_, v)| !v.is_null()).collect());
@@ -648,6 +675,57 @@ pub(crate) async fn call_tool(
         "orchestration_error",
         &format!("{name} is not available on this server yet."),
     ))))
+}
+
+/// The checks the TS input schemas add beyond JSON Schema (`Schema.makeFilter`), for the tools
+/// this server runs.
+fn refine(name: &str, args: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let given = |key: &str| args.get(key).is_some_and(|value| !value.is_null());
+    if name == "t3_thread_update"
+        && (args.get("action") == Some(&json!("rename"))) != given("title")
+    {
+        return Err("rename requires title; regenerate_title does not accept one.".into());
+    }
+    Ok(())
+}
+
+/// `tool_call` (`registerToolCall`): runs a T3 tool by name for ACP harnesses that freeze their
+/// tool list. A call whose arguments do not fit comes back as an error result carrying the
+/// tool's schema, so the agent can retry.
+async fn proxy_call(state: &SharedState, caller: &Caller, args: Value) -> Result<Value, String> {
+    if caller.thread.is_none() {
+        return Err("tool_call requires an active T3 thread session.".into());
+    }
+    let name = args
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    if name.is_empty() {
+        return Err("name is required.".into());
+    }
+    if name == "tool_call" || name == "tool_search" {
+        return Err(format!("Cannot invoke '{name}' via tool_call."));
+    }
+    let arguments = match args.get("arguments") {
+        None => json!({}),
+        Some(value @ Value::Object(_)) => value.clone(),
+        Some(_) => return Err("arguments must be a JSON object.".into()),
+    };
+    match call_tool(state, caller, &name, arguments).await {
+        Ok(result) => Ok(result),
+        Err(message) => match tools_for(caller).find(|tool| tool.name == name) {
+            Some(tool) => Ok(json!({
+                "content": [{
+                    "type": "text",
+                    "text": format!("{message}\nExpected inputSchema: {}", tool.tool["inputSchema"]),
+                }],
+                "isError": true,
+            })),
+            None => Err(message),
+        },
+    }
 }
 
 #[cfg(test)]
