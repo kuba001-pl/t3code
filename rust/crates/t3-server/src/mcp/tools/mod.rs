@@ -14,6 +14,7 @@ pub mod capabilities;
 pub mod create;
 pub mod delegate;
 pub mod environment;
+pub mod handoff;
 pub mod launch;
 pub mod modes;
 pub mod organize;
@@ -111,6 +112,7 @@ async fn environment_tools(
         "t3_project_update" => project_write::update(state, caller, args).await,
         "t3_project_delete" => project_write::delete(state, caller, args).await,
         "t3_thread_transfer" => transfer::transfer(state, caller, args).await,
+        "t3_worktree_handoff" => handoff::handoff(state, caller, args).await,
         _ => return None,
     })
 }
