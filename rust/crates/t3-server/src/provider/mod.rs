@@ -174,6 +174,10 @@ struct Session {
     /// Force stop killed the agent: its turn waits for the force stop's settlement instead of
     /// failing the run.
     force_stopped: AtomicBool,
+    /// The agent process exited and its `launch` phase was recorded.
+    gone: AtomicBool,
+    /// Flips once a force stop released the killed session (recorded it stopped).
+    released: tokio::sync::watch::Sender<bool>,
 }
 
 impl Session {
@@ -205,6 +209,8 @@ struct ActiveTurn {
     pending: Mutex<HashMap<String, PendingRequest>>,
     /// Flips once the turn's terminal events are written (`interruptAndAwaitTerminal`).
     ended: tokio::sync::watch::Sender<bool>,
+    /// The turn wrote what it reports before a force stop settles the run.
+    exit_reported: tokio::sync::watch::Sender<bool>,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -658,12 +664,17 @@ impl Providers {
             .unwrap_or_else(|| ids::provider_session(&instance_id, &start.thread_id));
         let model = start.model().to_owned();
         let mut events = Vec::new();
-        let existing = self
-            .sessions
-            .lock()
-            .await
-            .get(&provider_session_id)
-            .cloned();
+        let existing = {
+            let mut sessions = self.sessions.lock().await;
+            // An agent a force stop killed and left unreleased is replaced.
+            if sessions
+                .get(&provider_session_id)
+                .is_some_and(|session| session.force_stopped.load(Ordering::SeqCst))
+            {
+                sessions.remove(&provider_session_id);
+            }
+            sessions.get(&provider_session_id).cloned()
+        };
         let session = match existing {
             Some(session) => {
                 // The live session's own snapshot, not the projection row with its defaults.
@@ -826,6 +837,7 @@ impl Providers {
             interrupt: interrupt_tx,
             pending: Mutex::new(HashMap::new()),
             ended: tokio::sync::watch::channel(false).0,
+            exit_reported: tokio::sync::watch::channel(false).0,
         });
         *lock(&session.active) = Some(active.clone());
         let turn = TurnStart {
@@ -889,9 +901,9 @@ impl Providers {
         if !wrapped.is_empty() {
             blocks.push(json!({"type": "text", "text": wrapped}));
         }
-        blocks.extend(images.into_iter().map(|image| {
-            json!({"type": "image", "data": image.data, "mimeType": image.mime_type})
-        }));
+        blocks.extend(images.into_iter().map(
+            |image| json!({"type": "image", "data": image.data, "mimeType": image.mime_type}),
+        ));
         if blocks.is_empty() {
             return Err("ACP turn requires non-empty text or attachments".into());
         }
@@ -1090,6 +1102,8 @@ impl Providers {
             elicitations: Arc::default(),
             image_prompts: initialize["agentCapabilities"]["promptCapabilities"]["image"] == true,
             force_stopped: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
+            released: tokio::sync::watch::channel(false).0,
             prompt_ids: flavor_kind == acp_flavor::FlavorKind::Kiro
                 && initialize["agentCapabilities"]["sessionCapabilities"]["fork"]["_meta"]["kiro"]
                     ["messageId"]
@@ -1127,17 +1141,16 @@ impl Providers {
                     .filter(|live| Weak::ptr_eq(&Arc::downgrade(live), &routed))
                     .cloned();
                 if let Some(session) = exited {
-                    sessions.remove(&routed_session_id);
+                    // A force stop releases the session itself once it settled the run.
+                    if !session.force_stopped.load(Ordering::SeqCst) {
+                        sessions.remove(&routed_session_id);
+                    }
                     drop(sessions);
                     if let Some(bridge) = &session.mcp_over_acp {
                         bridge.dispose().await;
                     }
-                    // A running turn reports the exit itself, before it ends.
-                    let active = lock(&session.active).clone();
-                    if active.is_none() {
-                        let event = session_update(&session, |payload| {
-                            payload["startupPhase"] = json!("launch");
-                        });
+                    if !session.gone.swap(true, Ordering::SeqCst) {
+                        let event = launch_phase(&session);
                         if let Err(error) = providers.engine.write(vec![event], Vec::new()).await {
                             eprintln!("provider: failed to record the agent's exit: {error}");
                         }
@@ -1319,22 +1332,33 @@ impl Providers {
     }
 
     /// Force stop's `agentScope.kill`: the agent processes serving only `thread_id` among
-    /// `provider_session_ids` are killed at once and their sessions recorded stopped. Codex's
-    /// shared app-server is never killed for one thread. Whether any process was killed.
+    /// `provider_session_ids` are killed at once; an ACP session is recorded stopped when the
+    /// force stop releases it ([`Self::detach`]). Codex's shared app-server is never killed for
+    /// one thread. Whether any process was killed.
     pub async fn kill_thread(&self, thread_id: &str, provider_session_ids: &[String]) -> bool {
         let mut killed = false;
         for id in provider_session_ids {
             let session = {
-                let mut sessions = self.sessions.lock().await;
+                let sessions = self.sessions.lock().await;
                 match sessions.get(id) {
-                    Some(session) if session.thread_id == thread_id => sessions.remove(id),
+                    Some(session) if session.thread_id == thread_id => Some(session.clone()),
                     _ => None,
                 }
             };
+            // The session stays until the force stop releases it, after settling the run.
             if let Some(session) = session {
                 session.force_stopped.store(true, Ordering::SeqCst);
+                let active = lock(&session.active).clone();
                 session.client.kill().await;
-                self.record_stopped(&session).await;
+                // Its turn reports the dead agent before the force stop settles the run.
+                if let Some(active) = active {
+                    let mut reported = active.exit_reported.subscribe();
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        reported.wait_for(|reported| *reported),
+                    )
+                    .await;
+                }
                 killed = true;
             } else if self.claude.detach(id).await
                 || self.pi.detach(id).await
@@ -1403,6 +1427,11 @@ impl Providers {
             let session = self.sessions.lock().await.remove(provider_session_id);
             if let Some(session) = session {
                 session.close().await;
+                // Force stop's release (`releaseEntry`, `manual_shutdown`).
+                if session.force_stopped.load(Ordering::SeqCst) {
+                    self.record_stopped(&session).await;
+                    let _ = session.released.send(true);
+                }
             }
         }
         if revoke_mcp {
@@ -1477,6 +1506,8 @@ fn coalesce(events: Vec<Event>) -> Vec<Event> {
 
 enum Batch {
     Write(Vec<Event>, Vec<Effect>),
+    /// Answered once everything queued before it is committed.
+    Flush(tokio::sync::oneshot::Sender<()>),
     /// A held snapshot's first sighting reserves its item's position, so text that streams
     /// before a tool call stays ahead of it (`reservedHeldTurnItemIds`).
     Reserve {
@@ -1539,6 +1570,13 @@ impl Writer {
         if !events.is_empty() {
             send(&self.gate, self.epoch, &self.wake, events, Vec::new());
         }
+    }
+
+    /// Waits until everything emitted so far is committed.
+    pub async fn flush(&self) {
+        let (done, committed) = tokio::sync::oneshot::channel();
+        let _ = lock(&self.gate).tx.send(Batch::Flush(done));
+        let _ = committed.await;
     }
 
     /// Queues the last batch and waits until everything is committed. Settling the run closes
@@ -1678,6 +1716,10 @@ async fn write_loop(engine: Arc<Engine>, mut rx: mpsc::UnboundedReceiver<Batch>)
                     if let Err(error) = reserved {
                         eprintln!("provider: failed to reserve a turn item position: {error}");
                     }
+                }
+                Batch::Flush(done) => {
+                    commit(&engine, &mut events, &mut effects).await;
+                    let _ = done.send(());
                 }
             }
         }
@@ -1875,6 +1917,11 @@ impl Drop for KillOnDrop {
     }
 }
 
+/// `reportRuntimeGone`: the agent exited, so the next turn launches a new one.
+fn launch_phase(session: &Session) -> Event {
+    session_update(session, |payload| payload["startupPhase"] = json!("launch"))
+}
+
 /// The session record as last committed, changed by `change`, as a `provider-session.updated`.
 fn session_update(session: &Session, change: impl FnOnce(&mut Value)) -> Event {
     let mut payload = lock(&session.payload).clone();
@@ -1884,9 +1931,14 @@ fn session_update(session: &Session, change: impl FnOnce(&mut Value)) -> Event {
     let payload = canonical_session(payload);
     let driver = str_field(&payload, "driver").map(str::to_owned);
     let instance = str_field(&payload, "providerInstanceId").map(str::to_owned);
-    Event::new(&session.thread_id, "provider-session.updated", &now, payload)
-        .driver(driver.as_deref())
-        .instance(instance.as_deref())
+    Event::new(
+        &session.thread_id,
+        "provider-session.updated",
+        &now,
+        payload,
+    )
+    .driver(driver.as_deref())
+    .instance(instance.as_deref())
 }
 
 /// A turn's `session/prompt` content and what it delivers once the agent takes it.
@@ -1990,27 +2042,6 @@ async fn run_turn(
             }
         }
     }
-    if outcome.is_err() && !settled_by_stop && session.force_stopped.load(Ordering::SeqCst) {
-        settled_by_stop = tokio::time::timeout(Duration::from_secs(10), &mut stopped)
-            .await
-            .is_ok();
-    }
-    *lock(&session.active) = None;
-    // Cancelled, refused or failed prompts may have been dropped: their notes go out again.
-    if let Ok(result) = &outcome
-        && !matches!(
-            result["stopReason"].as_str(),
-            Some("cancelled" | "refusal" | "error")
-        )
-    {
-        let mut delivered = lock(&session.delivered);
-        if let Some(state) = prompt_parts.state {
-            delivered.0 = Some(state);
-        }
-        if let Some(notes) = prompt_parts.notes {
-            delivered.1 = Some(notes);
-        }
-    }
     let kind = session.flavor.kind;
     let failure = match &outcome {
         _ if turn.interrupted => None,
@@ -2030,22 +2061,21 @@ async fn run_turn(
     // A turn the shutdown's kill ended reports nothing: the release and the shutdown reconcile
     // settle it (`server_shutdown`).
     if outcome.is_err() && providers.closing.load(Ordering::SeqCst) {
+        *lock(&session.active) = None;
         writer.finish(Vec::new(), Vec::new()).await;
         return;
     }
-    let mut events = Vec::new();
+    let force_stopped = session.force_stopped.load(Ordering::SeqCst);
     // The agent process is gone (crashed or force stopped): its open tools fail and its
     // unanswered questions and approvals are cancelled (`clearTerminatedBackgroundWork`).
-    if matches!(outcome, Err(acp::AcpError::Closed)) && !turn.interrupted {
-        if !session.force_stopped.load(Ordering::SeqCst) {
-            // `reportRuntimeGone`: the next turn launches a new agent.
-            emit(vec![session_update(&session, |payload| {
-                payload["startupPhase"] = json!("launch");
-            })]);
+    let gone = matches!(outcome, Err(acp::AcpError::Closed)) && !turn.interrupted;
+    let mut events = Vec::new();
+    if gone {
+        if !session.gone.swap(true, Ordering::SeqCst) {
+            emit(vec![launch_phase(&session)]);
         }
         events.extend(turn.fail_open_tools());
-        let pending: Vec<PendingRequest> =
-            lock(&active.pending).drain().map(|(_, p)| p).collect();
+        let pending: Vec<PendingRequest> = lock(&active.pending).drain().map(|(_, p)| p).collect();
         for request in pending {
             events.extend(turn.cancel_events(&request));
         }
@@ -2090,6 +2120,47 @@ async fn run_turn(
     if let Some(failure) = failure {
         terminal.push(turn.failure_item(failure));
     }
+    // A force-stopped agent's turn ends before the force stop settles the run; its failure row
+    // follows the settlement.
+    if outcome.is_err() && !settled_by_stop && force_stopped {
+        if gone {
+            let mut failed_turn = terminal[0].clone();
+            failed_turn.id = ids::event();
+            events.push(failed_turn);
+            emit(std::mem::take(&mut events));
+            writer.flush().await;
+            terminal.retain(|event| event.kind != "provider-thread.updated");
+        }
+        let _ = active.exit_reported.send(true);
+        settled_by_stop = tokio::time::timeout(Duration::from_secs(10), &mut stopped)
+            .await
+            .is_ok();
+        // The force stop releases the session right after settling; the failure row follows.
+        if gone && settled_by_stop {
+            let mut released = session.released.subscribe();
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                released.wait_for(|released| *released),
+            )
+            .await;
+        }
+    }
+    *lock(&session.active) = None;
+    // Cancelled, refused or failed prompts may have been dropped: their notes go out again.
+    if let Ok(result) = &outcome
+        && !matches!(
+            result["stopReason"].as_str(),
+            Some("cancelled" | "refusal" | "error")
+        )
+    {
+        let mut delivered = lock(&session.delivered);
+        if let Some(state) = prompt_parts.state {
+            delivered.0 = Some(state);
+        }
+        if let Some(notes) = prompt_parts.notes {
+            delivered.1 = Some(notes);
+        }
+    }
     if superseded(&engine, started).await {
         // The run moved to another attempt (a steering restart): only this turn ends.
         events.extend(terminal.into_iter().take(1));
@@ -2108,6 +2179,7 @@ async fn run_turn(
         events.extend(finalize(&engine, started, status, terminal).await);
         writer.finish(events, checkpoint_effects(started)).await;
     }
+    let _ = active.exit_reported.send(true);
     let _ = active.ended.send(true);
     let generation = session.turns.load(Ordering::Relaxed);
     tokio::spawn(async move {
