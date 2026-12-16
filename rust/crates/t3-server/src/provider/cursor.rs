@@ -243,15 +243,12 @@ impl Sessions {
     pub async fn release_thread(&self, thread_id: &str) -> Option<Event> {
         let session = {
             let mut sessions = self.by_session.lock().await;
-            let Some(id) = sessions
+            let id = sessions
                 .iter()
                 .find(|(_, session)| {
                     session.thread_id == thread_id && lock(&session.active).is_none()
                 })
-                .map(|(id, _)| id.clone())
-            else {
-                return None;
-            };
+                .map(|(id, _)| id.clone())?;
             sessions.remove(&id)
         }?;
         session.close(&self.pool).await;
@@ -437,7 +434,11 @@ pub(crate) fn sdk_model_selection(selection: &Value, models: &[Value], sdk: &[Va
     let descriptors: Vec<Value> = models
         .iter()
         .find(|entry| entry["slug"] == model)
-        .and_then(|entry| entry["capabilities"]["optionDescriptors"].as_array().cloned())
+        .and_then(|entry| {
+            entry["capabilities"]["optionDescriptors"]
+                .as_array()
+                .cloned()
+        })
         .unwrap_or_default();
     // Some Cursor plans reject runs that leave a catalog parameter unset; Fast stays off.
     let defaults = descriptors.iter().filter_map(|descriptor| {
@@ -641,7 +642,11 @@ async fn open_agent(
     store_cwd: Option<String>,
     emitted: &mut Vec<Event>,
 ) -> Result<Arc<LiveAgent>, String> {
-    let operation = if agent_id.is_some() { "resume" } else { "create" };
+    let operation = if agent_id.is_some() {
+        "resume"
+    } else {
+        "create"
+    };
     let existing = session.live();
     let store_cwd = store_cwd
         .or_else(|| {
@@ -693,9 +698,7 @@ async fn open_agent(
             Ok(result) => Ok(Arc::new(LiveAgent {
                 worker,
                 session_id,
-                agent_id: str_field(&result, "agentId")
-                    .unwrap_or_default()
-                    .to_owned(),
+                agent_id: str_field(&result, "agentId").unwrap_or_default().to_owned(),
                 store_cwd: store_cwd.clone(),
                 closed: AtomicBool::new(false),
             })),
@@ -811,7 +814,11 @@ async fn send(
         "resume": false,
         "listenBackgroundShells": true,
     });
-    match live.worker.request_with_id(send_id, frame, "run.start").await {
+    match live
+        .worker
+        .request_with_id(send_id, frame, "run.start")
+        .await
+    {
         Ok(started) => Ok(SentRun {
             send_id,
             run_id: str_field(&started, "runId").unwrap_or_default().to_owned(),
@@ -1445,12 +1452,14 @@ mod tests {
 
     #[test]
     fn model_selection_fills_catalog_defaults() {
-        let models = vec![json!({"slug": "gpt-5.5", "capabilities": {"optionDescriptors": [
-            {"id": "reasoning", "type": "select", "currentValue": "medium",
-                "options": [{"id": "low"}, {"id": "medium", "isDefault": true}]},
-            {"id": "contextWindow", "type": "select", "options": [{"id": "200k"}]},
-            {"id": "fastMode", "type": "boolean", "currentValue": true},
-        ]}})];
+        let models = vec![
+            json!({"slug": "gpt-5.5", "capabilities": {"optionDescriptors": [
+                {"id": "reasoning", "type": "select", "currentValue": "medium",
+                    "options": [{"id": "low"}, {"id": "medium", "isDefault": true}]},
+                {"id": "contextWindow", "type": "select", "options": [{"id": "200k"}]},
+                {"id": "fastMode", "type": "boolean", "currentValue": true},
+            ]}}),
+        ];
         let selection = json!({"instanceId": "cursor", "model": "gpt-5.5",
             "options": [{"id": "contextWindow", "value": "1m"}]});
         assert_eq!(
@@ -1476,7 +1485,9 @@ mod tests {
         };
         let fresh = orchestration_prompt("hi", tools, &Told::forgotten("a"));
         assert!(fresh.starts_with("<t3_code_orchestration_instructions>## T3 Code orchestration"));
-        assert!(fresh.ends_with("</t3_code_orchestration_instructions>\n\n<user_request>\nhi\n</user_request>"));
+        assert!(fresh.ends_with(
+            "</t3_code_orchestration_instructions>\n\n<user_request>\nhi\n</user_request>"
+        ));
         let told = Told {
             orchestration: true,
             background_wait: true,

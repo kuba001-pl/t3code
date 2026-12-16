@@ -112,7 +112,10 @@ fn title_case_words(value: &str) -> String {
         .filter(|part| !part.is_empty())
         .map(|part| {
             let mut chars = part.chars();
-            let first = chars.next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+            let first = chars
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_default();
             format!("{first}{}", chars.as_str().to_lowercase())
         })
         .collect::<Vec<_>>()
@@ -138,7 +141,10 @@ fn option_id(native: &str) -> &str {
 }
 
 fn trimmed_str(value: &Value) -> Option<&str> {
-    value.as_str().map(str::trim).filter(|text| !text.is_empty())
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
 }
 
 /// `buildCursorCapabilitiesFromSdkModel`.
@@ -177,8 +183,8 @@ fn capabilities(model: &Value) -> Value {
             .flatten()
             .filter_map(|entry| {
                 let value = trimmed_str(&entry["value"])?.to_owned();
-                let label = trimmed_str(&entry["displayName"])
-                    .map_or_else(|| value.clone(), str::to_owned);
+                let label =
+                    trimmed_str(&entry["displayName"]).map_or_else(|| value.clone(), str::to_owned);
                 Some((value, label))
             })
             .collect();
@@ -188,8 +194,10 @@ fn capabilities(model: &Value) -> Value {
         let label = trimmed_str(&parameter["displayName"])
             .map_or_else(|| title_case_words(id), str::to_owned);
         let default = default_value(native);
-        let lowered: std::collections::HashSet<String> =
-            values.iter().map(|(value, _)| value.to_lowercase()).collect();
+        let lowered: std::collections::HashSet<String> = values
+            .iter()
+            .map(|(value, _)| value.to_lowercase())
+            .collect();
         if values.len() == 2 && lowered.contains("true") && lowered.contains("false") {
             let mut descriptor = json!({"id": id, "label": label, "type": "boolean"});
             if let Some(current) = default.as_deref().filter(|d| *d == "true" || *d == "false") {
@@ -208,7 +216,8 @@ fn capabilities(model: &Value) -> Value {
                 option
             })
             .collect();
-        let mut descriptor = json!({"id": id, "label": label, "type": "select", "options": options});
+        let mut descriptor =
+            json!({"id": id, "label": label, "type": "select", "options": options});
         if let Some(current) = options
             .iter()
             .find(|option| option["isDefault"] == true)
@@ -322,8 +331,8 @@ fn snapshot(
 
 /// `checkCursorProviderStatus` and the usage limits a signed-in account adds.
 pub async fn probe_cursor(instance_id: &str, instance: &Value) -> Value {
-    let uses_api_key = instance_env_value(instance, "CURSOR_API_KEY")
-        .is_some_and(|key| !key.trim().is_empty());
+    let uses_api_key =
+        instance_env_value(instance, "CURSOR_API_KEY").is_some_and(|key| !key.trim().is_empty());
     let mut fields = probe_fields(instance_id, instance).await;
     if fields["auth"]["status"] == "authenticated" {
         fields["usageLimits"] = usage_limits(instance).await;
@@ -413,7 +422,11 @@ async fn probe_fields(instance_id: &str, instance: &Value) -> Value {
             snapshot(
                 config,
                 Some(SDK_VERSION),
-                if warning.is_some() { "warning" } else { "ready" },
+                if warning.is_some() {
+                    "warning"
+                } else {
+                    "ready"
+                },
                 auth,
                 warning,
                 discovered,
@@ -454,7 +467,11 @@ fn usage_from_response(response: &Value, checked_at: &str) -> Value {
     let mut windows: Vec<Value> = Vec::new();
     if let Some(plan) = response["planUsage"].as_object() {
         for (id, label) in USAGE_WINDOWS {
-            let Some(used) = plan.get(id).and_then(Value::as_f64).filter(|v| v.is_finite()) else {
+            let Some(used) = plan
+                .get(id)
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+            else {
                 continue;
             };
             let mut window = json!({"id": id, "kind": "monthly", "label": label,
@@ -560,9 +577,7 @@ async fn usage_limits(instance: &Value) -> Value {
             .json()
             .await
             .map_err(|_| ())?;
-        let valid_bound = |value: &Value| {
-            value.is_null() || value.is_string() || value.is_number()
-        };
+        let valid_bound = |value: &Value| value.is_null() || value.is_string() || value.is_number();
         if !response.is_object()
             || !valid_bound(&response["billingCycleStart"])
             || !valid_bound(&response["billingCycleEnd"])

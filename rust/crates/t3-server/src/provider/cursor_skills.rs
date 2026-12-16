@@ -14,42 +14,17 @@ const MAX_SCAN_STATS: usize = 100_000;
 const MAX_SCAN_BYTES: u64 = 8_000_000;
 const TRAILING_PUNCTUATION: &str = "*~.,;:!?…)]}\"'’”»";
 
-/// A discovered skill (`ServerProviderSkill`).
+/// A discovered skill: what invoking it by name needs (`ServerProviderSkill`).
 #[derive(Clone, Debug)]
 pub struct Skill {
     pub name: String,
     pub path: PathBuf,
-    pub scope: &'static str,
-    pub display_name: Option<String>,
-    pub description: Option<String>,
     pub user_invocation_only: bool,
     pub user_invocable: bool,
 }
 
-impl Skill {
-    pub fn to_json(&self) -> Value {
-        let mut skill = json!({"name": self.name, "path": self.path.display().to_string(),
-            "scope": self.scope, "enabled": true});
-        if let Some(name) = &self.display_name {
-            skill["displayName"] = json!(name);
-        }
-        if let Some(description) = &self.description {
-            skill["description"] = json!(description);
-        }
-        if self.user_invocation_only {
-            skill["userInvocationOnly"] = json!(true);
-        }
-        if !self.user_invocable {
-            skill["userInvocable"] = json!(false);
-        }
-        skill
-    }
-}
-
 struct Frontmatter {
     cli_visible: bool,
-    description: Option<String>,
-    display_name: Option<String>,
     user_invocation_only: bool,
     user_invocable: bool,
 }
@@ -59,7 +34,10 @@ fn yaml_scalar(text: &str) -> String {
     let unquoted = text
         .strip_prefix('"')
         .and_then(|rest| rest.strip_suffix('"'))
-        .or_else(|| text.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')));
+        .or_else(|| {
+            text.strip_prefix('\'')
+                .and_then(|rest| rest.strip_suffix('\''))
+        });
     unquoted.unwrap_or(text).to_owned()
 }
 
@@ -94,8 +72,6 @@ fn parse_frontmatter(contents: &str) -> Option<Frontmatter> {
     let Some((block, _)) = frontmatter_block(contents) else {
         return Some(Frontmatter {
             cli_visible: true,
-            description: None,
-            display_name: None,
             user_invocation_only: false,
             user_invocable: true,
         });
@@ -140,16 +116,16 @@ fn parse_frontmatter(contents: &str) -> Option<Frontmatter> {
             }
         }
     }
-    let description = top.get("description").map(|d| d.trim().to_owned()).filter(|d| !d.is_empty());
-    let display_name = top.get("name").map(|d| d.trim().to_owned()).filter(|d| !d.is_empty());
     Some(Frontmatter {
         cli_visible: surfaces.is_empty()
-            || surfaces.iter().any(|surface| surface.trim().eq_ignore_ascii_case("cli")),
-        description,
-        display_name,
-        user_invocation_only: frontmatter_bool(top.get("disable-model-invocation").map(String::as_str))
-            == Some(true),
-        user_invocable: frontmatter_bool(top.get("user-invocable").map(String::as_str)) != Some(false),
+            || surfaces
+                .iter()
+                .any(|surface| surface.trim().eq_ignore_ascii_case("cli")),
+        user_invocation_only: frontmatter_bool(
+            top.get("disable-model-invocation").map(String::as_str),
+        ) == Some(true),
+        user_invocable: frontmatter_bool(top.get("user-invocable").map(String::as_str))
+            != Some(false),
     })
 }
 
@@ -164,7 +140,6 @@ fn visit(
     directory: &Path,
     depth: usize,
     root: &Path,
-    scope: &'static str,
     budget: &mut Budget,
     visited: &mut HashSet<PathBuf>,
     skills: &mut Vec<Skill>,
@@ -205,11 +180,8 @@ fn visit(
             && !name.is_empty()
         {
             skills.push(Skill {
-                display_name: frontmatter.display_name.filter(|display| *display != name),
                 name,
                 path: skill_path,
-                scope,
-                description: frontmatter.description,
                 user_invocation_only: frontmatter.user_invocation_only,
                 user_invocable: frontmatter.user_invocable,
             });
@@ -244,7 +216,7 @@ fn visit(
             return;
         }
         budget.entries -= 1;
-        visit(&child, depth + 1, root, scope, budget, visited, skills);
+        visit(&child, depth + 1, root, budget, visited, skills);
     }
 }
 
@@ -253,20 +225,25 @@ pub fn discover(cwd: Option<&str>) -> Vec<Skill> {
     let home = std::env::var("HOME")
         .ok()
         .filter(|home| !home.trim().is_empty())
-        .or_else(|| std::env::var("USERPROFILE").ok().filter(|home| !home.trim().is_empty()))
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .filter(|home| !home.trim().is_empty())
+        })
         .unwrap_or_default();
-    let below = |base: &str, scope: &'static str| {
+    let below = |base: &str| {
         [".cursor", ".agents", ".codex", ".claude"]
             .into_iter()
-            .map(move |dir| (Path::new(base).join(dir).join("skills"), scope))
+            .map(move |dir| Path::new(base).join(dir).join("skills"))
             .collect::<Vec<_>>()
     };
+    // Project skills first, then the user's, then Cursor's built-in ones: the first name wins.
     let mut roots = Vec::new();
     if let Some(cwd) = cwd {
-        roots.extend(below(cwd, "project"));
+        roots.extend(below(cwd));
     }
-    roots.extend(below(&home, "user"));
-    roots.push((Path::new(&home).join(".cursor").join("skills-cursor"), "system"));
+    roots.extend(below(&home));
+    roots.push(Path::new(&home).join(".cursor").join("skills-cursor"));
     let mut budget = Budget {
         entries: MAX_SCAN_ENTRIES,
         stats: MAX_SCAN_STATS,
@@ -275,7 +252,7 @@ pub fn discover(cwd: Option<&str>) -> Vec<Skill> {
     };
     let mut scanned = HashSet::new();
     let mut by_name: BTreeMap<String, Skill> = BTreeMap::new();
-    for (directory, scope) in roots {
+    for directory in roots {
         if budget.exhausted {
             break;
         }
@@ -286,7 +263,14 @@ pub fn discover(cwd: Option<&str>) -> Vec<Skill> {
             continue;
         }
         let mut skills = Vec::new();
-        visit(&root, 0, &root, scope, &mut budget, &mut HashSet::new(), &mut skills);
+        visit(
+            &root,
+            0,
+            &root,
+            &mut budget,
+            &mut HashSet::new(),
+            &mut skills,
+        );
         for skill in skills {
             by_name.entry(skill.name.clone()).or_insert(skill);
         }
@@ -335,7 +319,9 @@ fn skill_name(text: &str, boundary: impl Fn(&str) -> bool) -> Option<&str> {
     ends.push(end);
     while text[end..].starts_with(':') {
         let segment = &text[end + 1..];
-        let length = segment.find(|c: char| !name_char(c)).unwrap_or(segment.len());
+        let length = segment
+            .find(|c: char| !name_char(c))
+            .unwrap_or(segment.len());
         if length == 0 {
             break;
         }
@@ -374,7 +360,9 @@ pub fn slash_skill_names(text: &str) -> Vec<String> {
 /// An amount (`$20k`, `$40mn`, `$50-100k`) where a skill name would start.
 fn is_amount(text: &str) -> bool {
     fn amount(text: &str) -> Option<usize> {
-        let digits = text.find(|c: char| !(c.is_ascii_digit() || c == '_')).unwrap_or(text.len());
+        let digits = text
+            .find(|c: char| !(c.is_ascii_digit() || c == '_'))
+            .unwrap_or(text.len());
         if digits == 0 || !text.starts_with(|c: char| c.is_ascii_digit()) {
             return None;
         }
@@ -386,7 +374,9 @@ fn is_amount(text: &str) -> bool {
         } else if rest.starts_with(['e', 'E'])
             && rest[1..].starts_with(|c: char| c.is_ascii_digit())
         {
-            1 + rest[1..].find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len() - 1)
+            1 + rest[1..]
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len() - 1)
         } else {
             0
         };
@@ -559,11 +549,14 @@ fn needs_workspace_expansion(server: &Value) -> bool {
     static VARIABLE: OnceLock<regex::Regex> = OnceLock::new();
     static PATH: OnceLock<regex::Regex> = OnceLock::new();
     let variable = VARIABLE.get_or_init(|| {
-        regex::Regex::new(r"\$\{(?:workspaceFolder|workspaceFolderBasename|userHome|pathSeparator|/)\}")
-            .expect("pattern")
+        regex::Regex::new(
+            r"\$\{(?:workspaceFolder|workspaceFolderBasename|userHome|pathSeparator|/)\}",
+        )
+        .expect("pattern")
     });
-    let path = PATH
-        .get_or_init(|| regex::Regex::new(r"^\$\{(?:workspaceFolder|userHome)\}[\\/]").expect("pattern"));
+    let path = PATH.get_or_init(|| {
+        regex::Regex::new(r"^\$\{(?:workspaceFolder|userHome)\}[\\/]").expect("pattern")
+    });
     let Some(object) = server.as_object() else {
         return false;
     };
@@ -583,7 +576,10 @@ fn needs_workspace_expansion(server: &Value) -> bool {
         return false;
     };
     let base = command.rsplit(['/', '\\']).next().unwrap_or(command);
-    let base = base.strip_suffix(".exe").or_else(|| base.strip_suffix(".EXE")).unwrap_or(base);
+    let base = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base);
     ["node", "bun", "tsx", "python", "python3"].contains(&base)
         && object
             .get("args")
@@ -651,7 +647,9 @@ pub fn workspace_mcp_servers(cwd: &str, include_project: bool) -> Map<String, Va
     fn expand(value: &Value, resolve: &dyn Fn(&str) -> String) -> Value {
         match value {
             Value::String(text) => json!(resolve(text)),
-            Value::Array(items) => Value::Array(items.iter().map(|item| expand(item, resolve)).collect()),
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|item| expand(item, resolve)).collect())
+            }
             Value::Object(map) => Value::Object(
                 map.iter()
                     .map(|(key, item)| (key.clone(), expand(item, resolve)))
@@ -669,7 +667,9 @@ pub fn workspace_mcp_servers(cwd: &str, include_project: bool) -> Map<String, Va
     let mut disabled: Option<HashSet<String>> = None;
     let mut servers = Map::new();
     for file in files {
-        let Some(contents) = std::fs::read_to_string(&file).ok().and_then(|text| parse_jsonc(&text))
+        let Some(contents) = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|text| parse_jsonc(&text))
         else {
             continue;
         };
@@ -749,7 +749,6 @@ mod tests {
         .unwrap();
         assert!(parsed.user_invocation_only);
         assert!(!parsed.cli_visible);
-        assert_eq!(parsed.description.as_deref(), Some("Check it"));
     }
 
     #[test]

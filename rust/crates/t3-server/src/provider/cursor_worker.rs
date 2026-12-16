@@ -33,17 +33,21 @@ pub struct WorkerFailure {
 // The SDK maps backend details to codes like PRO_USER_USAGE_LIMIT or RATE_LIMITED.
 fn usage_limit_code(code: &str) -> bool {
     let lower = code.to_ascii_lowercase();
-    let word = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let word = |text: &str| {
+        !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
     lower == "resource_exhausted"
         || lower == "rate_limited"
         || lower == "rate_limited_changeable"
         || (lower.ends_with("_usage_limit") && word(&lower[..lower.len() - "_usage_limit".len()]))
         || lower == "_usage_limit"
-        || ["_rate_limit", "_rate_limit_exceeded"].iter().any(|suffix| {
-            lower
-                .strip_suffix(suffix)
-                .is_some_and(|stem| stem.is_empty() || word(stem))
-        })
+        || ["_rate_limit", "_rate_limit_exceeded"]
+            .iter()
+            .any(|suffix| {
+                lower
+                    .strip_suffix(suffix)
+                    .is_some_and(|stem| stem.is_empty() || word(stem))
+            })
 }
 
 impl WorkerFailure {
@@ -254,14 +258,13 @@ impl Worker {
                 let code = {
                     let mut child = reader.child.lock().await;
                     match child.as_mut() {
-                        Some(child) => tokio::time::timeout(
-                            Duration::from_millis(250),
-                            child.inner().wait(),
-                        )
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .and_then(|status| status.code()),
+                        Some(child) => {
+                            tokio::time::timeout(Duration::from_millis(250), child.inner().wait())
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .and_then(|status| status.code())
+                        }
                         None => None,
                     }
                 };
@@ -302,13 +305,18 @@ impl Worker {
                 }
             }
             Some("delta") => {
-                if let Some(run) = message["sendId"].as_u64().and_then(|id| state.runs.get(&id)) {
+                if let Some(run) = message["sendId"]
+                    .as_u64()
+                    .and_then(|id| state.runs.get(&id))
+                {
                     let _ = run.send(RunItem::Delta(message["update"].clone()));
                 }
             }
             Some("startupPhase") => {
                 if let (Some(run), Some(phase)) = (
-                    message["sendId"].as_u64().and_then(|id| state.runs.get(&id)),
+                    message["sendId"]
+                        .as_u64()
+                        .and_then(|id| state.runs.get(&id)),
                     message["phase"].as_str(),
                 ) {
                     let _ = run.send(RunItem::StartupPhase(phase.to_owned()));
@@ -541,7 +549,12 @@ mod tests {
         ] {
             assert!(usage_limit_code(code), "{code}");
         }
-        for code in ["unknown", "rate_limit_x", "usage_limit_reached", "pro-user_usage_limit"] {
+        for code in [
+            "unknown",
+            "rate_limit_x",
+            "usage_limit_reached",
+            "pro-user_usage_limit",
+        ] {
             assert!(!usage_limit_code(code), "{code}");
         }
     }

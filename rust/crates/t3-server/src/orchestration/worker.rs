@@ -905,7 +905,9 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
 /// (`command:steer-follow-up`).
 async fn execute_steer(orchestrator: &Arc<Orchestrator>, effect: &Claimed) -> Result<(), String> {
     let payload = &effect.payload;
-    let message_id = str_field(payload, "messageId").unwrap_or_default().to_owned();
+    let message_id = str_field(payload, "messageId")
+        .unwrap_or_default()
+        .to_owned();
     let provider_turn_id = str_field(payload, "providerTurnId")
         .unwrap_or_default()
         .to_owned();
@@ -1272,9 +1274,15 @@ async fn fail_run(
     let mut events = Vec::new();
     if failure != StartFailure::Other {
         let (signal, title) = if failure == StartFailure::SessionOpen {
-            ("provider-session-open-failure", "Provider session failed to open")
+            (
+                "provider-session-open-failure",
+                "Provider session failed to open",
+            )
         } else {
-            ("provider-thread-load-failure", "Provider turn failed to start")
+            (
+                "provider-thread-load-failure",
+                "Provider turn failed to start",
+            )
         };
         events.push(tag(Event::new(
             &thread,

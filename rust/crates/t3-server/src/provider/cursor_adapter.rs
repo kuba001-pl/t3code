@@ -101,8 +101,7 @@ fn search_tool_label(input: &Value, pattern: Option<&str>) -> Option<String> {
     )
     .and_then(|path| {
         path.split(['/', '\\'])
-            .filter(|part| !part.is_empty() && *part != ".")
-            .next_back()
+            .rfind(|part| !part.is_empty() && *part != ".")
             .map(str::to_owned)
     });
     match (query, glob, target) {
@@ -219,9 +218,10 @@ fn tool_name(tool_call: &Value) -> String {
 /// `cursorToolFileName`.
 fn tool_file_name(tool_call: &Value) -> String {
     match tool_type(tool_call) {
-        "write" | "delete" | "read" | "edit" | "ls" => {
-            tool_call["args"]["path"].as_str().unwrap_or_default().to_owned()
-        }
+        "write" | "delete" | "read" | "edit" | "ls" => tool_call["args"]["path"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
         "generateImage" => tool_call["args"]["filePath"]
             .as_str()
             .unwrap_or("generated-image")
@@ -458,7 +458,9 @@ fn consume_line(disqualified: &mut bool, failure: &mut Option<String>, line: &st
     } else if !text.trim().is_empty()
         && !(failure.is_some() && {
             let lead = text.trim_start();
-            text.len() != lead.len() && lead.starts_with("at") && lead[2..].starts_with(char::is_whitespace)
+            text.len() != lead.len()
+                && lead.starts_with("at")
+                && lead[2..].starts_with(char::is_whitespace)
         })
     {
         *disqualified = true;
@@ -665,7 +667,8 @@ impl CursorTurn {
             return *existing;
         }
         let ordinal = self.provider_turn_ordinal * 100 + self.item_ordinals.len() as i64 + 1;
-        self.item_ordinals.insert(native_item_id.to_owned(), ordinal);
+        self.item_ordinals
+            .insert(native_item_id.to_owned(), ordinal);
         ordinal
     }
 
@@ -683,9 +686,7 @@ impl CursorTurn {
         if let (Value::Object(thread), Value::Object(patch)) = (&mut self.thread, patch) {
             thread.extend(patch);
             thread.insert("updatedAt".into(), json!(now_iso()));
-            thread
-                .entry("goal")
-                .or_insert(Value::Null);
+            thread.entry("goal").or_insert(Value::Null);
             thread.insert("pendingBackgroundTasks".into(), pending_background_tasks);
         }
         self.event(
@@ -695,7 +696,15 @@ impl CursorTurn {
         )
     }
 
-    fn item_node(&self, node_id: &str, kind: &str, native: &Value, status: &str, started_at: &str, completed_at: Option<&str>) -> Value {
+    fn item_node(
+        &self,
+        node_id: &str,
+        kind: &str,
+        native: &Value,
+        status: &str,
+        started_at: &str,
+        completed_at: Option<&str>,
+    ) -> Value {
         json!({
             "id": node_id,
             "threadId": self.ctx.thread_id,
@@ -716,13 +725,26 @@ impl CursorTurn {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn base_item(&self, turn_item_id: &str, node_id: &str, native: &Value, ordinal: i64, status: &str, started_at: &str, completed_at: Option<&str>, now: &str) -> Map<String, Value> {
+    fn base_item(
+        &self,
+        turn_item_id: &str,
+        node_id: &str,
+        native: &Value,
+        ordinal: i64,
+        status: &str,
+        started_at: &str,
+        completed_at: Option<&str>,
+        now: &str,
+    ) -> Map<String, Value> {
         let mut item = Map::new();
         item.insert("id".into(), json!(turn_item_id));
         item.insert("threadId".into(), json!(self.ctx.thread_id));
         item.insert("runId".into(), json!(self.ctx.run_id));
         item.insert("nodeId".into(), json!(node_id));
-        item.insert("providerThreadId".into(), json!(self.ctx.provider_thread_id));
+        item.insert(
+            "providerThreadId".into(),
+            json!(self.ctx.provider_thread_id),
+        );
         item.insert("providerTurnId".into(), json!(self.provider_turn_id()));
         item.insert("nativeItemRef".into(), native.clone());
         item.insert("parentItemId".into(), Value::Null);
@@ -766,7 +788,10 @@ impl CursorTurn {
             Kind::Assistant => &self.assistant,
             Kind::Reasoning => &self.reasoning,
         };
-        let Some(segment) = stream.current.as_ref().filter(|segment| !segment.text.is_empty())
+        let Some(segment) = stream
+            .current
+            .as_ref()
+            .filter(|segment| !segment.text.is_empty())
         else {
             return Vec::new();
         };
@@ -778,13 +803,26 @@ impl CursorTurn {
         let completed_at = completed.then_some(now.as_str());
         let node = self.item_node(
             &node_id,
-            if kind == Kind::Assistant { "assistant_message" } else { "reasoning" },
+            if kind == Kind::Assistant {
+                "assistant_message"
+            } else {
+                "reasoning"
+            },
             &native,
             status,
             &segment.started_at,
             completed_at,
         );
-        let mut item = self.base_item(&item_id, &node_id, &native, segment.ordinal, status, &segment.started_at, completed_at, &now);
+        let mut item = self.base_item(
+            &item_id,
+            &node_id,
+            &native,
+            segment.ordinal,
+            status,
+            &segment.started_at,
+            completed_at,
+            &now,
+        );
         let mut events = vec![self.event("node.updated", &node_id, node)];
         match kind {
             Kind::Assistant => {
@@ -827,7 +865,11 @@ impl CursorTurn {
             Kind::Reasoning => self.reasoning.current.is_none(),
         };
         if needs_segment {
-            let prefix = if kind == Kind::Assistant { "assistant" } else { "reasoning" };
+            let prefix = if kind == Kind::Assistant {
+                "assistant"
+            } else {
+                "reasoning"
+            };
             let stream = match kind {
                 Kind::Assistant => &mut self.assistant,
                 Kind::Reasoning => &mut self.reasoning,
@@ -890,8 +932,24 @@ impl CursorTurn {
         let item_id = ids::provider_turn_item(DRIVER, &active.call_id);
         let native = native_ref(&active.call_id, "strong");
         let completed_at = completed.then_some(now.as_str());
-        let node = self.item_node(&node_id, "tool_call", &native, status, &active.started_at, completed_at);
-        let mut item = self.base_item(&item_id, &node_id, &native, active.ordinal, status, &active.started_at, completed_at, &now);
+        let node = self.item_node(
+            &node_id,
+            "tool_call",
+            &native,
+            status,
+            &active.started_at,
+            completed_at,
+        );
+        let mut item = self.base_item(
+            &item_id,
+            &node_id,
+            &native,
+            active.ordinal,
+            status,
+            &active.started_at,
+            completed_at,
+            &now,
+        );
         let mut output_text = tool_output_text(tool_call);
         if output_text.is_empty() {
             output_text = streamed_tail(&active.streamed_output);
@@ -907,7 +965,10 @@ impl CursorTurn {
                     item.insert("output".into(), json!(output_text));
                 }
                 if success {
-                    item.insert("exitCode".into(), tool_call["result"]["value"]["exitCode"].clone());
+                    item.insert(
+                        "exitCode".into(),
+                        tool_call["result"]["value"]["exitCode"].clone(),
+                    );
                 }
             }
             kind @ ("write" | "delete" | "edit" | "generateImage") => {
@@ -922,7 +983,10 @@ impl CursorTurn {
                         item.insert("deletions".into(), removed.clone());
                     }
                 }
-                if kind == "edit" && success && value.get("diffString").is_some_and(|v| !v.is_null()) {
+                if kind == "edit"
+                    && success
+                    && value.get("diffString").is_some_and(|v| !v.is_null())
+                {
                     item.insert("diffStr".into(), value["diffString"].clone());
                 } else if error && !output_text.trim().is_empty() {
                     item.insert("diffStr".into(), json!(output_text));
@@ -993,7 +1057,10 @@ impl CursorTurn {
                 item.insert(
                     "input".into(),
                     if kind == "mcp" {
-                        args.get("args").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}))
+                        args.get("args")
+                            .filter(|v| !v.is_null())
+                            .cloned()
+                            .unwrap_or_else(|| json!({}))
                     } else {
                         args.clone()
                     },
@@ -1035,7 +1102,13 @@ impl CursorTurn {
     }
 
     /// `emitPlanArtifacts` / `emitTodoArtifacts`.
-    fn plan_events(&mut self, call_id: &str, tool_call: &Value, completed: bool, todo: bool) -> Vec<Event> {
+    fn plan_events(
+        &mut self,
+        call_id: &str,
+        tool_call: &Value,
+        completed: bool,
+        todo: bool,
+    ) -> Vec<Event> {
         let failed = completed && tool_failed(tool_call);
         let native_item_id = format!("{}:{call_id}", if todo { "todos" } else { "plan" });
         let now = now_iso();
@@ -1062,7 +1135,16 @@ impl CursorTurn {
             completed_at,
         );
         let plan_status = if completed { "active" } else { "draft" };
-        let mut item = self.base_item(&item_id, &node_id, &native, ordinal, status, &started_at, completed_at, &now);
+        let mut item = self.base_item(
+            &item_id,
+            &node_id,
+            &native,
+            ordinal,
+            status,
+            &started_at,
+            completed_at,
+            &now,
+        );
         let plan = if todo {
             let steps = todo_steps(tool_call);
             item.insert("type".into(), json!("todo_list"));
@@ -1190,7 +1272,8 @@ impl CursorTurn {
                         .iter()
                         .rposition(|tool| tool_type(&tool.tool_call) == "shell"),
                 };
-                let Some(index) = index.filter(|index| tool_type(&self.tools[*index].tool_call) == "shell")
+                let Some(index) =
+                    index.filter(|index| tool_type(&self.tools[*index].tool_call) == "shell")
                 else {
                     return Vec::new();
                 };
@@ -1199,7 +1282,10 @@ impl CursorTurn {
                 } else {
                     let event = &update["event"];
                     if event["case"] == "stdout" || event["case"] == "stderr" {
-                        event["value"]["data"].as_str().unwrap_or_default().to_owned()
+                        event["value"]["data"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned()
                     } else {
                         String::new()
                     }
@@ -1221,19 +1307,32 @@ impl CursorTurn {
 
     /// `addCursorTurnUsage`.
     fn add_usage(&mut self, usage: &Map<String, Value>) {
-        let field = |map: &Map<String, Value>, key: &str| map.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+        let field = |map: &Map<String, Value>, key: &str| {
+            map.get(key).and_then(Value::as_f64).unwrap_or(0.0)
+        };
         let Some(total) = &self.usage else {
             self.usage = Some(usage.clone());
             return;
         };
         let mut next = Map::new();
-        for key in ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"] {
-            next.insert(key.into(), json!(js_sum(field(total, key), field(usage, key))));
+        for key in [
+            "inputTokens",
+            "outputTokens",
+            "cacheReadTokens",
+            "cacheWriteTokens",
+        ] {
+            next.insert(
+                key.into(),
+                json!(js_sum(field(total, key), field(usage, key))),
+            );
         }
         if total.get("reasoningTokens").is_some() || usage.get("reasoningTokens").is_some() {
             next.insert(
                 "reasoningTokens".into(),
-                json!(js_sum(field(total, "reasoningTokens"), field(usage, "reasoningTokens"))),
+                json!(js_sum(
+                    field(total, "reasoningTokens"),
+                    field(usage, "reasoningTokens")
+                )),
             );
         }
         self.usage = Some(next);
@@ -1297,7 +1396,11 @@ impl CursorTurn {
         }
         self.finalized = true;
         let completed_at = now_iso();
-        let unfinished = if status == "completed" { "interrupted" } else { status };
+        let unfinished = if status == "completed" {
+            "interrupted"
+        } else {
+            status
+        };
         let mut events = Vec::new();
         for index in 0..self.tools.len() {
             events.extend(self.tool_events(index, true, Some(unfinished)));
@@ -1309,7 +1412,8 @@ impl CursorTurn {
         turn["status"] = json!(status);
         turn["completedAt"] = json!(completed_at);
         if let Some((used, max)) = context_usage {
-            turn["tokenUsage"] = json!({"usedTokens": used, "maxTokens": max, "updatedAt": completed_at});
+            turn["tokenUsage"] =
+                json!({"usedTokens": used, "maxTokens": max, "updatedAt": completed_at});
         }
         if prompt_dropped {
             turn["promptDropped"] = json!(true);
@@ -1330,7 +1434,11 @@ impl CursorTurn {
             turn["turnTokenUsage"] = token_usage;
         }
         self.provider_turn = turn.clone();
-        events.push(self.event("provider-turn.updated", &self.ctx.root_node_id.clone(), turn));
+        events.push(self.event(
+            "provider-turn.updated",
+            &self.ctx.root_node_id.clone(),
+            turn,
+        ));
         let first = match &self.thread["firstRunOrdinal"] {
             Value::Null => run_ordinal.clone(),
             first => first.clone(),
@@ -1412,9 +1520,10 @@ fn mcp_presentation(server: Option<&str>, tool: Option<&str>) -> Value {
             &json!({}),
         ),
         (None, tool) => super::claude_adapter::mcp_tool_presentation(tool, &json!({})),
-        (Some(server), None) => {
-            super::claude_adapter::mcp_tool_presentation(None, &json!({"server_display_name": server}))
-        }
+        (Some(server), None) => super::claude_adapter::mcp_tool_presentation(
+            None,
+            &json!({"server_display_name": server}),
+        ),
     }
 }
 
@@ -1426,7 +1535,10 @@ mod tests {
     fn transport_dumps_are_failures_and_prose_is_not() {
         let mut reply = TransportFailure::default();
         reply.push("Error: ConnectError: [unavailable] upstream\n    at foo (bar.js:1)");
-        assert_eq!(reply.failure().as_deref(), Some("Error: ConnectError: [unavailable] upstream"));
+        assert_eq!(
+            reply.failure().as_deref(),
+            Some("Error: ConnectError: [unavailable] upstream")
+        );
         let mut prose = TransportFailure::default();
         prose.push("The run hit Error: ConnectError: [unavailable] earlier.");
         assert_eq!(prose.failure(), None);
@@ -1435,7 +1547,8 @@ mod tests {
     #[test]
     fn search_labels_follow_tool_activity() {
         assert_eq!(
-            search_tool_label(&json!({"pattern": "foo", "path": "/a/src/"}), Some("foo")).as_deref(),
+            search_tool_label(&json!({"pattern": "foo", "path": "/a/src/"}), Some("foo"))
+                .as_deref(),
             Some("Searched foo in src")
         );
         assert_eq!(
