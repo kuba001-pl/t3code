@@ -36,7 +36,7 @@ pub fn router(state: SharedState) -> Router {
         .merge(crate::device::http::routes())
         .merge(crate::mcp::routes())
         .merge(crate::host::assets::routes())
-        .fallback(fallback)
+        .fallback(crate::static_app::handle)
         .layer(middleware::from_fn_with_state(state.clone(), cors))
         .with_state(state)
 }
@@ -417,7 +417,7 @@ async fn websocket_ticket_for_use(
     match audience.as_str() {
         "rpc" => issue_ticket(state, headers, Some("rpc")).await,
         "media" => issue_ticket(state, headers, Some("media")).await,
-        _ => fallback().await,
+        _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -528,15 +528,6 @@ async fn orchestration_shell(
         Ok(snapshot) => json_response(StatusCode::OK, snapshot),
         Err(error) => internal_error("shell_snapshot_failed", error),
     }
-}
-
-async fn fallback() -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        [(header::CONTENT_TYPE, "text/plain")],
-        "No static directory configured and no dev URL set.",
-    )
-        .into_response()
 }
 
 const ALLOWED_HEADERS: &str = "authorization,b3,traceparent,content-type,content-encoding,dpop,if-none-match,if-modified-since,x-t3-orchestration-protocol";

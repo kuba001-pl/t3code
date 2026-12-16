@@ -8,7 +8,9 @@ use t3_protocol::rpc::{CauseReason, Exit};
 use crate::SharedState;
 use crate::auth::{Session, legacy_parent};
 use crate::orchestration::engine::CommitError;
-use crate::orchestration::thread::{ThreadReadError, read_thread_snapshot};
+use crate::orchestration::thread::{
+    ThreadReadError, read_thread_projection_slice, read_thread_snapshot,
+};
 use crate::orchestration::{live, shell};
 use crate::server_config;
 
@@ -62,7 +64,8 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
         | "server.refreshProviders"
         | "orchestration.getArchivedShellSnapshot"
         | "orchestration.getTurnDiff"
-        | "orchestration.getFullThreadDiff" => (READ, Kind::Unary),
+        | "orchestration.getFullThreadDiff"
+        | "orchestration.getThreadProjection" => (READ, Kind::Unary),
         "orchestration.subscribeShell"
         | "orchestration.subscribeThread"
         | "orchestration.subscribePromptSuggestion" => (READ, Kind::Stream),
@@ -214,6 +217,7 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             }
         }
         "orchestration.subscribeThread" => subscribe_thread(state, payload).await,
+        "orchestration.getThreadProjection" => get_thread_projection(state, payload).await,
         "orchestration.subscribePromptSuggestion" => {
             let Some(thread_id) = payload
                 .get("threadId")
@@ -330,6 +334,44 @@ async fn subscribe_thread(state: &SharedState, payload: Value) -> Reply {
             "threadId": thread_id,
             "message": format!("Failed to load orchestration V2 thread {thread_id}"),
             "cause": {"name": "OrchestratorProjectionError", "message": error.to_string()},
+        }))),
+    }
+}
+
+/// `orchestration.getThreadProjection`, failing like T3 for a missing or deleted thread.
+async fn get_thread_projection(state: &SharedState, payload: Value) -> Reply {
+    let Some(thread_id) = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .filter(|id| !id.trim().is_empty())
+    else {
+        return Reply::Exit(die(
+            "Expected { readonly threadId: ThreadId, ... }, got a payload without a threadId",
+        ));
+    };
+    let read_id = thread_id.clone();
+    let result = state
+        .read(move |connection| Ok(read_thread_projection_slice(connection, &payload, &read_id)))
+        .await
+        .map_err(ThreadReadError::from)
+        .and_then(|inner| inner);
+    let cause = match &result {
+        Ok(_) => Value::Null,
+        Err(error @ ThreadReadError::NotFound(_)) => json!({
+            "name": "OrchestratorProjectionError",
+            "message": format!("Failed to load orchestration projection for thread {thread_id}."),
+            "cause": {"name": "ProjectionStoreThreadNotFoundError", "message": error.to_string()},
+        }),
+        Err(error) => json!({"name": "OrchestratorProjectionError", "message": error.to_string()}),
+    };
+    match result {
+        Ok(projection) => success(projection),
+        Err(_) => Reply::Exit(fail(json!({
+            "_tag": "OrchestrationV2GetThreadProjectionError",
+            "threadId": thread_id,
+            "message": format!("Failed to load orchestration V2 thread {thread_id}"),
+            "cause": cause,
         }))),
     }
 }
