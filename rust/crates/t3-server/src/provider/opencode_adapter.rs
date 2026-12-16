@@ -135,10 +135,13 @@ pub fn error_failure(error: &Value, retryable: Option<bool>) -> Value {
     if let Some(retryable) = retryable {
         value["retryable"] = json!(retryable);
     }
-    if class == "usage_limit"
+    // Only a failed execution reports the reset; a retry's failure never carries it.
+    if retryable.is_none()
+        && class == "usage_limit"
         && let Some(Some(reset)) = claude_usage_limit(error["message"].as_str().unwrap_or_default())
+        && let Some(ms) = crate::time::parse_iso(&reset)
     {
-        value["resetAt"] = json!(reset);
+        value["resetAt"] = json!(crate::time::format_iso(ms));
     }
     value
 }

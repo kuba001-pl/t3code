@@ -28,6 +28,14 @@ const INVENTORY_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const MCP_TOOL_RELOAD_SETTLE: Duration = Duration::from_millis(250);
 const BACKGROUND_WAIT_NOTE: &str = "To wait for a background shell you started (tests, a build), call `t3_background_wait` with `taskIds: [\"<shellId>\"]` before you end your turn. If it ends only after the user acts, such as approving a sign-in link you sent, also pass `needsUserAction: true`. Do not mark work you leave running, or PRs.";
+/// Prompt rejections OpenCode answers before it queues anything, so no execution end follows.
+const CLEAR_PROMPT_REJECTIONS: [&str; 5] = [
+    "InvalidRequestError",
+    "ConflictError",
+    "UnauthorizedError",
+    "CommandNotFoundError",
+    "SkillNotFoundError",
+];
 const STREAM_LOST: &str = "The OpenCode event stream was lost and could not reconnect.";
 const SESSION_GONE: &str =
     "The OpenCode session no longer exists. Send the message again to continue in a new session.";
@@ -57,6 +65,9 @@ struct ThreadState {
     stranded_steers: Vec<String>,
     /// A stopped run whose end may still arrive; its end is swallowed.
     unsettled: bool,
+    /// What the session last loaded the thread for (`providerThreadLoadKey`); a turn with the
+    /// same key skips the reload.
+    loaded_key: Option<String>,
 }
 
 #[derive(Clone)]
@@ -618,6 +629,7 @@ impl OcSession {
             active: None,
             stranded_steers: Vec::new(),
             unsettled: false,
+            loaded_key: None,
         }));
         lock(&self.threads).insert(session_id, state.clone());
         state
@@ -823,6 +835,14 @@ impl Sessions {
         let conn = server::borrow(&instance_id, &launch)
             .await
             .map_err(open_error)?;
+        // Node routes 1.x to its v1 adapter, which this server does not have.
+        if !super::status_opencode::is_v2(&conn.version) {
+            server::release(&instance_id, &conn).await;
+            return Err(open_error(format!(
+                "OpenCode {} is not supported; this server runs OpenCode 2.x sessions only.",
+                conn.version
+            )));
+        }
         let events = match conn.subscribe().await {
             Ok(events) => events,
             Err(error) => {
@@ -993,13 +1013,27 @@ async fn load_thread(
     let recorded = start.provider_thread["nativeThreadRef"]["nativeId"]
         .as_str()
         .map(str::to_owned);
+    let key = |native_id: &str| {
+        json!({
+            "providerThread": native_id,
+            "modelSelection": start.run["modelSelection"],
+            "runtimePolicy": [start.runtime_mode, start.interaction_mode, directory],
+        })
+        .to_string()
+    };
+    if let Some(id) = recorded.as_deref()
+        && let Some(state) = session.thread(id)
+        && lock(&state).loaded_key == Some(key(id))
+    {
+        return Ok((state, Value::Null));
+    }
     if let Some(session_id) = recorded {
         session.read_models_once(&directory).await;
         let native = session
             .conn
             .get(&session_path(&session_id, ""), &[])
             .await
-            .map_err(|error| error.message())?;
+            .map_err(|error| error.load_message())?;
         let native = native.get("data").cloned().unwrap_or(native);
         let loaded = session.thread(&session_id).is_some();
         let native_directory = native["location"]["directory"].as_str().map(str::to_owned);
@@ -1010,7 +1044,7 @@ async fn load_thread(
         session
             .write_rules(&state, &start.runtime_mode, &start.interaction_mode)
             .await
-            .map_err(|error| error.message())?;
+            .map_err(|error| error.load_message())?;
         if native_directory
             .as_deref()
             .is_some_and(|native| native != directory)
@@ -1022,8 +1056,9 @@ async fn load_thread(
                     &json!({"directory": directory}),
                 )
                 .await
-                .map_err(|error| error.message())?;
+                .map_err(|error| error.load_message())?;
         }
+        lock(&state).loaded_key = Some(key(&session_id));
         return Ok((state, native["model"].clone()));
     }
     session.read_models_once(&directory).await;
@@ -1031,7 +1066,7 @@ async fn load_thread(
         .listed_model_ref(&start.run["modelSelection"], &directory)
         .ok_or_else(|| {
             format!(
-                "OpenCode model '{}' must use provider/model format",
+                "opencode provider protocol error: OpenCode model '{}' must use provider/model format.",
                 start.model()
             )
         })?;
@@ -1053,7 +1088,7 @@ async fn load_thread(
         .conn
         .post("/api/session", &body)
         .await
-        .map_err(|error| error.message())?;
+        .map_err(|error| error.load_message())?;
     let created = created.get("data").cloned().unwrap_or(created);
     let native = json!({
         "id": created["id"],
@@ -1062,6 +1097,7 @@ async fn load_thread(
         "permissions": permissions,
     });
     let state = session.register(&native, &start.thread_id, &directory);
+    lock(&state).loaded_key = Some(key(created["id"].as_str().unwrap_or_default()));
     Ok((state, created["model"].clone()))
 }
 
@@ -1258,10 +1294,13 @@ pub(crate) async fn start_turn(
             active.provider_turn_id
         )));
     }
+    let handoffs = providers
+        .prepare_handoffs(&start, &session_id, true, false)
+        .await?;
     let payload = lock(&session.payload).clone();
     let mut events = session_events(&start.thread_id, DRIVER, &instance_id, &payload, false);
     let run_ordinal = start.run["ordinal"].clone();
-    let (started, begun) = begin_run(
+    let (mut started, begun) = begin_run(
         &start,
         run_id,
         DRIVER,
@@ -1279,6 +1318,7 @@ pub(crate) async fn start_turn(
             if thread.get("goal").is_none() {
                 thread["goal"] = Value::Null;
             }
+            handoffs.shape_running_thread(&start, thread, false);
         },
     );
     events.extend(begun);
@@ -1286,9 +1326,17 @@ pub(crate) async fn start_turn(
         .write(events, Vec::new())
         .await
         .map_err(|error| failed(error.to_string()))?;
+    engine
+        .write(handoffs.marked(&start, run_id, "pending"), Vec::new())
+        .await
+        .map_err(|error| failed(error.to_string()))?;
     if run_settled(&engine, run_id).await {
         return Ok(());
     }
+    engine
+        .write(handoffs.marked(&start, run_id, "inline"), Vec::new())
+        .await
+        .map_err(|error| failed(error.to_string()))?;
 
     let native_turn_id = format!(
         "{session_id}:attempt:{}",
@@ -1394,6 +1442,8 @@ pub(crate) async fn start_turn(
     });
     let mut opening = session.set_status(&start.thread_id, "running", &engine);
     opening.push(turn.running_event());
+    // The adapter's own record carries no context usage; only the run start's write does.
+    started.provider_thread["contextUsage"] = Value::Null;
     let mut thread = started.provider_thread.clone();
     thread["status"] = json!("active");
     thread["updatedAt"] = json!(now_iso());
@@ -1445,7 +1495,7 @@ pub(crate) async fn start_turn(
         json!({"id": prompt_id})
     } else {
         with_nulls(
-            json!({"id": prompt_id, "text": trim_message_text(&start.text)}),
+            json!({"id": prompt_id, "text": trim_message_text(&handoffs.prompt(&start.text))}),
             &["delivery", "resume"],
         )
     };
@@ -1531,7 +1581,7 @@ impl TurnRunner {
                 let _ = reply.send(result);
             }
             Msg::PromptFailed(error) => {
-                if error.tag() == Some("SessionNotFoundError") || error.status == 404 {
+                if error.tag() == Some("SessionNotFoundError") {
                     let failure =
                         super::cursor_adapter::failure(SESSION_GONE, "provider_error", None);
                     self.finish_with("failed", Some(failure), "broken").await;
@@ -1539,9 +1589,11 @@ impl TurnRunner {
                     lock(&self.session.threads).remove(&session_id);
                     return;
                 }
-                lock(&self.state).unsettled = true;
-                let failure =
-                    super::cursor_adapter::failure(&error.message(), "provider_error", None);
+                if !CLEAR_PROMPT_REJECTIONS.contains(&error.tag().unwrap_or_default()) {
+                    lock(&self.state).unsettled = true;
+                }
+                // `makeProviderFailure({ cause })`: none of the client's errors carry curated text.
+                let failure = super::cursor_adapter::failure("", "provider_error", None);
                 self.finish("failed", Some(failure)).await;
             }
             Msg::StreamLost => {
@@ -2097,11 +2149,18 @@ impl TurnRunner {
         let (closing, terminal) = self.turn.finish(status, failure.as_ref(), prompt_dropped);
         events.extend(closing);
         let engine = self.providers.engine().clone();
-        events.extend(self.session.set_status(
-            &self.turn.ctx.thread_id,
-            self.session.idle_status(),
-            &engine,
-        ));
+        // Node persists the session update as it happens, ahead of the burst still queued for the
+        // run, so it lands before this finish's other events.
+        let mut events: Vec<Event> = self
+            .session
+            .set_status(
+                &self.turn.ctx.thread_id,
+                self.session.idle_status(),
+                &engine,
+            )
+            .into_iter()
+            .chain(events)
+            .collect();
         events.push(terminal);
         let mut thread = self.thread.clone();
         thread["status"] = json!(if disposition == "broken" {

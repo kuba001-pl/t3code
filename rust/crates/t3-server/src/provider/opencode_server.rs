@@ -66,6 +66,17 @@ impl HttpError {
                 str::to_owned,
             )
     }
+
+    /// `startFailureMessage` for a load: a declared error's own message, else the generic one
+    /// (the client's undeclared-response error has no message).
+    pub fn load_message(&self) -> String {
+        self.body["_tag"]
+            .as_str()
+            .and(self.body["message"].as_str())
+            .filter(|message| !message.is_empty())
+            .unwrap_or("Provider turn failed.")
+            .to_owned()
+    }
 }
 
 impl std::fmt::Display for HttpError {
