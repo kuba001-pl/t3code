@@ -212,7 +212,7 @@ impl Sessions {
         &self,
         provider_session_id: &str,
         provider_turn_id: &str,
-        text: &str,
+        text: String,
     ) -> Option<Result<(), String>> {
         let session = self.get(provider_session_id).await?;
         let not_active = || format!("Grok Build provider turn {provider_turn_id} is not active.");
@@ -228,10 +228,7 @@ impl Sessions {
         let (reply, answer) = oneshot::channel();
         if active
             .commands
-            .send(Command::Steer {
-                text: text.to_owned(),
-                reply,
-            })
+            .send(Command::Steer { text, reply })
             .is_err()
         {
             return Some(Err(not_active()));

@@ -88,6 +88,7 @@ enum Msg {
     Steer {
         message_id: String,
         text: String,
+        attachments: Vec<Value>,
         reply: oneshot::Sender<Result<(), String>>,
     },
     PromptFailed(HttpError),
@@ -263,6 +264,31 @@ fn with_reported_model(thread: &Value, model: &Value, instance_id: &str) -> Opti
 }
 
 /// `trimMessageText`.
+/// `promptFiles`: native images as `file://` URLs, only for a server sharing T3's attachments
+/// folder and only for files that still exist (OpenCode rejects the whole prompt otherwise).
+fn prompt_files(
+    conn: &Conn,
+    attachments: &[Value],
+    providers: &Providers,
+) -> Vec<Value> {
+    if conn.external {
+        return Vec::new();
+    }
+    let dir = providers.engine().config.attachments_dir();
+    attachments
+        .iter()
+        .filter(|attachment| super::attachments::is_native_image(attachment))
+        .filter_map(|attachment| {
+            let path = super::attachments::resolve_path(&dir, attachment)?;
+            if !path.exists() {
+                return None;
+            }
+            let uri = url::Url::from_file_path(&path).ok()?;
+            Some(json!({"uri": uri.as_str(), "name": attachment["name"]}))
+        })
+        .collect()
+}
+
 fn trim_message_text(text: &str) -> String {
     let leading = regex::Regex::new(r"^\s*\n").expect("leading blank lines");
     let trimmed = leading.replace(text, "").trim_end().to_owned();
@@ -908,8 +934,7 @@ impl Sessions {
         &self,
         provider_session_id: &str,
         provider_turn_id: &str,
-        message_id: &str,
-        text: &str,
+        message: &super::SteerMessage,
     ) -> Option<Result<(), String>> {
         let session = self.get(provider_session_id).await?;
         let not_active = || format!("OpenCode turn {provider_turn_id} is not active");
@@ -922,8 +947,9 @@ impl Sessions {
         };
         let (reply, answer) = oneshot::channel();
         let steer = Msg::Steer {
-            message_id: message_id.to_owned(),
-            text: text.to_owned(),
+            message_id: message.message_id.clone(),
+            text: message.text.clone(),
+            attachments: message.attachments.clone(),
             reply,
         };
         if active.tx.send(steer).is_err() {
@@ -1484,20 +1510,28 @@ pub(crate) async fn start_turn(
     }
     // `submit`.
     let text = start.text.trim().to_owned();
+    let compact = text == "/compact" && start.attachments.is_empty();
     runner.turn.unsent = false;
     let conn = session.conn.clone();
-    let prompt_path = if text == "/compact" {
+    let prompt_path = if compact {
         session_path(&session_id, "/compact")
     } else {
         session_path(&session_id, "/prompt")
     };
-    let body = if text == "/compact" {
+    let body = if compact {
         json!({"id": prompt_id})
     } else {
-        with_nulls(
-            json!({"id": prompt_id, "text": trim_message_text(&handoffs.prompt(&start.text))}),
-            &["delivery", "resume"],
-        )
+        let mut body = json!({"id": prompt_id});
+        body["text"] = json!(trim_message_text(&super::attachments::text_with_paths(
+            &handoffs.prompt(&start.text),
+            &start.attachments,
+            &providers.engine().config.attachments_dir(),
+        )));
+        let files = prompt_files(&conn, &start.attachments, &providers);
+        if !files.is_empty() {
+            body["files"] = json!(files);
+        }
+        with_nulls(body, &["delivery", "resume"])
     };
     tokio::spawn(async move {
         if let Err(error) = conn.post(&prompt_path, &body).await {
@@ -1575,9 +1609,10 @@ impl TurnRunner {
             Msg::Steer {
                 message_id,
                 text,
+                attachments,
                 reply,
             } => {
-                let result = self.steer(&message_id, &text).await;
+                let result = self.steer(&message_id, &text, &attachments).await;
                 let _ = reply.send(result);
             }
             Msg::PromptFailed(error) => {
@@ -2008,7 +2043,12 @@ impl TurnRunner {
     }
 
     /// `steerTurn`.
-    async fn steer(&mut self, message_id: &str, text: &str) -> Result<(), String> {
+    async fn steer(
+        &mut self,
+        message_id: &str,
+        text: &str,
+        attachments: &[Value],
+    ) -> Result<(), String> {
         let not_active = || {
             format!(
                 "OpenCode turn {} is not active",
@@ -2027,10 +2067,18 @@ impl TurnRunner {
         lock(&self.state)
             .stranded_steers
             .retain(|id| *id != inbox_id);
-        let body = with_nulls(
-            json!({"id": inbox_id, "text": trim_message_text(text), "delivery": "steer"}),
-            &["resume"],
-        );
+        let mut body = json!({"id": inbox_id});
+        body["text"] = json!(trim_message_text(&super::attachments::text_with_paths(
+            text,
+            attachments,
+            &self.providers.engine().config.attachments_dir(),
+        )));
+        let files = prompt_files(&self.session.conn, attachments, &self.providers);
+        if !files.is_empty() {
+            body["files"] = json!(files);
+        }
+        body["delivery"] = json!("steer");
+        let body = with_nulls(body, &["resume"]);
         match self
             .session
             .conn

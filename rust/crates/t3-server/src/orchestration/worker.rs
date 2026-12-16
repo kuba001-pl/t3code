@@ -930,8 +930,12 @@ async fn execute_steer(orchestrator: &Arc<Orchestrator>, effect: &Claimed) -> Re
         .steer(
             str_field(payload, "providerSessionId").unwrap_or_default(),
             &provider_turn_id,
-            &message_id,
-            str_field(&message, "text").unwrap_or_default(),
+            &crate::provider::SteerMessage {
+                message_id: message_id.clone(),
+                text: str_field(&message, "text").unwrap_or_default().to_owned(),
+                attachments: crate::provider::attachments::of_message(&message),
+                model_selection: payload.get("modelSelection").cloned(),
+            },
         )
         .await;
     let Err(detail) = result else {

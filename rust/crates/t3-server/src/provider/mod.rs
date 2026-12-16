@@ -227,6 +227,15 @@ pub struct Providers {
     pub suggestions: Arc<suggestions::PromptSuggestions>,
 }
 
+/// The steering message `providerTurnControl.steer` hands an adapter
+/// (`ProviderAdapterV2SteerInput`): its text, attachments and the model it asks for.
+pub struct SteerMessage {
+    pub message_id: String,
+    pub text: String,
+    pub attachments: Vec<Value>,
+    pub model_selection: Option<Value>,
+}
+
 /// Everything a run start reads, in one snapshot.
 pub(crate) struct RunStartContext {
     pub thread_id: String,
@@ -1227,16 +1236,21 @@ impl Providers {
         &self,
         provider_session_id: &str,
         provider_turn_id: &str,
-        message_id: &str,
-        text: &str,
+        message: &SteerMessage,
     ) -> Result<(), String> {
         if let Some(result) = self
             .opencode
-            .steer(provider_session_id, provider_turn_id, message_id, text)
+            .steer(provider_session_id, provider_turn_id, message)
             .await
         {
             return result;
         }
+        // The live run already has the runtime instructions from startTurn.
+        let text = attachments::text_with_paths(
+            &message.text,
+            &message.attachments,
+            &self.engine.config.attachments_dir(),
+        );
         match self
             .cursor
             .steer(provider_session_id, provider_turn_id, text)
