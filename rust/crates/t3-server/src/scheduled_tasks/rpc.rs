@@ -6,7 +6,7 @@ use super::TaskError;
 use crate::SharedState;
 use crate::auth::Session;
 use crate::rpc::Reply;
-use crate::workspace::wire::{fail, require, str_field, success};
+use crate::workspace::wire::{die, fail, require, str_field, success};
 
 const READ: &str = "orchestration:read";
 const OPERATE: &str = "orchestration:operate";
@@ -16,6 +16,39 @@ fn reply(result: Result<Value, TaskError>) -> Reply {
         Ok(value) => success(value),
         Err(error) => fail(error.to_wire()),
     }
+}
+
+/// `ScheduledTaskUpsertInput`'s decode: ids and text trimmed and refused when blank, and the
+/// interval floor, with the schema's issue wording.
+fn decode_upsert(payload: &Value) -> Result<Value, String> {
+    let mut input = payload.clone();
+    let trimmed = |input: &mut Value, key: &str| -> Result<(), String> {
+        if let Some(Value::String(text)) = input.get_mut(key) {
+            let value = text.trim();
+            if value.is_empty() {
+                return Err(format!("Expected a non-blank string\n  at [\"{key}\"]"));
+            }
+            *text = value.to_owned();
+        }
+        Ok(())
+    };
+    for key in ["id", "commandId", "title", "prompt"] {
+        trimmed(&mut input, key)?;
+    }
+    if input["schedule"]["type"] == "interval"
+        && input["schedule"]["everyMs"]
+            .as_f64()
+            .is_some_and(|ms| ms < super::schedule::MIN_INTERVAL_MS as f64)
+    {
+        return Err(format!(
+            "Expected a value greater than or equal to {}\n  at [\"schedule\"][\"everyMs\"]",
+            super::schedule::MIN_INTERVAL_MS
+        ));
+    }
+    for key in ["projectId", "threadId", "gateScript"] {
+        trimmed(&mut input, key)?;
+    }
+    Ok(input)
 }
 
 /// `withVisibleWebhookUrls`: a session that cannot run tasks does not see their URLs.
@@ -85,11 +118,14 @@ pub async fn dispatch(
     let any_outcome = payload["acceptAnyOutcome"] == true;
     Some(match tag {
         "scheduledTasks.subscribe" => subscribe(state, session),
-        "scheduledTasks.upsert" => reply(
-            super::upsert(state, payload)
-                .await
-                .map(|task| json!({"task": task})),
-        ),
+        "scheduledTasks.upsert" => match decode_upsert(payload) {
+            Err(defect) => die(defect),
+            Ok(input) => reply(
+                super::upsert(state, &input)
+                    .await
+                    .map(|task| json!({"task": task})),
+            ),
+        },
         "scheduledTasks.setEnabled" => match id() {
             Err(reply) => reply,
             Ok(id) => reply(
