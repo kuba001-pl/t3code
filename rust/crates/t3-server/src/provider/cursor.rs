@@ -239,6 +239,28 @@ impl Sessions {
         Some(answer.await.unwrap_or_else(|_| Err(not_active())))
     }
 
+    /// The thread's session, when no turn runs in it, closed and recorded stopped.
+    pub async fn release_thread(&self, thread_id: &str) -> Option<Event> {
+        let session = {
+            let mut sessions = self.by_session.lock().await;
+            let Some(id) = sessions
+                .iter()
+                .find(|(_, session)| {
+                    session.thread_id == thread_id && lock(&session.active).is_none()
+                })
+                .map(|(id, _)| id.clone())
+            else {
+                return None;
+            };
+            sessions.remove(&id)
+        }?;
+        session.close(&self.pool).await;
+        let mut payload = lock(&session.payload).clone();
+        payload["status"] = json!("stopped");
+        payload["updatedAt"] = json!(now_iso());
+        Some(session.session_event(payload))
+    }
+
     pub async fn detach(&self, provider_session_id: &str) -> bool {
         let Some(session) = self.by_session.lock().await.remove(provider_session_id) else {
             return false;
@@ -608,12 +630,16 @@ fn model_rejected(model: &str) -> String {
 }
 
 /// `openAgent`: reuses the live agent when it is the one asked for, else opens it in the worker.
+/// The session events it emits go to `emitted`: they are written only once the thread loads, as
+/// a failed load discards the adapter's queued events. An error is the start failure's message
+/// (`startFailureMessage`).
 async fn open_agent(
     providers: &Arc<Providers>,
     session: &Arc<CursorSession>,
     start: &RunStartContext,
     agent_id: Option<&str>,
     store_cwd: Option<String>,
+    emitted: &mut Vec<Event>,
 ) -> Result<Arc<LiveAgent>, String> {
     let operation = if agent_id.is_some() { "resume" } else { "create" };
     let existing = session.live();
@@ -636,10 +662,7 @@ async fn open_agent(
         close_agent(&providers.cursor.pool, &live).await;
         lock(&session.live).take();
     }
-    let engine = providers.engine();
-    if let Some(event) = session.startup_phase_event(Some("launch")) {
-        let _ = engine.write(vec![event], Vec::new()).await;
-    }
+    emitted.extend(session.startup_phase_event(Some("launch")));
     let opened = async {
         let key = api_key(&instance(providers, start.instance_id()))?;
         let options = agent_options(
@@ -653,7 +676,7 @@ async fn open_agent(
             .pool
             .acquire()
             .await
-            .map_err(|error| error.detailed_message())?;
+            .map_err(|error| error.message())?;
         let session_id = worker.next_id();
         let mut frame = json!({"id": session_id, "type": "open", "operation": operation});
         if let Some(agent_id) = agent_id {
@@ -678,10 +701,11 @@ async fn open_agent(
             })),
             Err(error) => {
                 providers.cursor.pool.release(&worker).await;
+                eprintln!("cursor: {}", error.detailed_message());
                 Err(if error.is_model_rejection() {
                     model_rejected(start.model())
                 } else {
-                    error.detailed_message()
+                    error.message()
                 })
             }
         }
@@ -693,9 +717,7 @@ async fn open_agent(
             Ok(live)
         }
         Err(error) => {
-            if let Some(event) = session.startup_phase_event(None) {
-                let _ = engine.write(vec![event], Vec::new()).await;
-            }
+            emitted.extend(session.startup_phase_event(None));
             Err(error)
         }
     }
@@ -906,23 +928,49 @@ pub(crate) async fn start_turn(
             *held = Some(providers.mcp.hold(credential));
         }
     }
-    let payload = canonical_session(session.reported_payload());
-    engine
-        .write(
-            session_events(&start.thread_id, DRIVER, &instance_id, &payload, attached),
-            Vec::new(),
-        )
-        .await
-        .map_err(|error| failed(error.to_string()))?;
+    // A thread binding to the session announces it at once; a turn on a bound thread
+    // republishes it once the thread has loaded.
+    if attached {
+        let payload = canonical_session(session.reported_payload());
+        engine
+            .write(
+                session_events(&start.thread_id, DRIVER, &instance_id, &payload, true),
+                Vec::new(),
+            )
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+    }
     let native = start.provider_thread["nativeThreadRef"]["nativeId"]
         .as_str()
         .map(str::to_owned);
     let store_cwd = start.provider_thread["nativeMetadata"]["cursorStoreCwd"]
         .as_str()
         .map(str::to_owned);
-    let agent = open_agent(providers, &session, &start, native.as_deref(), store_cwd)
+    let mut emitted = Vec::new();
+    let agent = open_agent(
+        providers,
+        &session,
+        &start,
+        native.as_deref(),
+        store_cwd,
+        &mut emitted,
+    )
+    .await
+    .map_err(ProviderError::ThreadLoad)?;
+    if !attached {
+        let payload = canonical_session(session.reported_payload());
+        emitted.extend(session_events(
+            &start.thread_id,
+            DRIVER,
+            &instance_id,
+            &payload,
+            false,
+        ));
+    }
+    engine
+        .write(emitted, Vec::new())
         .await
-        .map_err(failed)?;
+        .map_err(|error| failed(error.to_string()))?;
     let handoffs = providers
         .prepare_handoffs(&start, &agent.agent_id, true, false)
         .await?;

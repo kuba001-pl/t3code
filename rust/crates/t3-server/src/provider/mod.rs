@@ -78,6 +78,10 @@ pub enum ProviderError {
         driver: String,
         provider_session_id: String,
     },
+    /// `ensureThread` / `resumeThread` failed: the run fails with a "Provider turn failed to
+    /// start" item (`provider-thread-load-failure`).
+    #[error("{0}")]
+    ThreadLoad(String),
 }
 
 fn failed(message: impl Into<String>) -> ProviderError {
@@ -1163,6 +1167,16 @@ impl Providers {
             let _ = active.interrupt.send(());
         }
         Ok(())
+    }
+
+    /// A run's start gave up (`settleStartFailure`): a session whose thread never loaded is
+    /// released, as `ProviderSessionManager` releases it with the failed run.
+    pub async fn release_failed_start(&self, thread_id: &str) {
+        if let Some(event) = self.cursor.release_thread(thread_id).await
+            && let Err(error) = self.engine.write(vec![event], Vec::new()).await
+        {
+            eprintln!("provider: failed to record the released session: {error}");
+        }
     }
 
     /// The `provider-turn.steer` effect: steers the running turn in place.

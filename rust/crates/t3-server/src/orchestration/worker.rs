@@ -669,7 +669,11 @@ async fn start_run(
         return Ok(());
     };
     let message = error.to_string();
-    let opening = matches!(error, crate::provider::ProviderError::SessionOpen { .. });
+    let failure = match error {
+        crate::provider::ProviderError::SessionOpen { .. } => StartFailure::SessionOpen,
+        crate::provider::ProviderError::ThreadLoad(_) => StartFailure::ThreadLoad,
+        _ => StartFailure::Other,
+    };
     let owned_run = run_id.to_owned();
     let untouched = orchestrator
         .engine
@@ -680,7 +684,10 @@ async fn start_run(
         return Err(message);
     }
     eprintln!("provider turn start failed for run {run_id}: {message}");
-    fail_run(orchestrator, thread_id, run_id, &message, opening).await;
+    fail_run(orchestrator, thread_id, run_id, &message, failure).await;
+    if failure == StartFailure::ThreadLoad {
+        orchestrator.providers.release_failed_start(thread_id).await;
+    }
     Ok(())
 }
 
@@ -1194,12 +1201,22 @@ async fn execute_rollback(
 
 /// A run whose provider turn could not start settles failed. A session that failed to open
 /// (`settleStartFailure`) also gets its error item, written ahead of the run's settle.
+/// Which failure item a failed start writes before the run settles.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartFailure {
+    /// `ProviderSessionOpenError`: "Provider session failed to open".
+    SessionOpen,
+    /// `provider-thread-load-failure`: "Provider turn failed to start".
+    ThreadLoad,
+    Other,
+}
+
 async fn fail_run(
     orchestrator: &Orchestrator,
     thread_id: &str,
     run_id: &str,
     reason: &str,
-    session_open: bool,
+    failure: StartFailure,
 ) {
     let run_id = run_id.to_owned();
     let thread = thread_id.to_owned();
@@ -1253,13 +1270,18 @@ async fn fail_run(
             .instance(instance.as_deref())
     };
     let mut events = Vec::new();
-    if session_open {
+    if failure != StartFailure::Other {
+        let (signal, title) = if failure == StartFailure::SessionOpen {
+            ("provider-session-open-failure", "Provider session failed to open")
+        } else {
+            ("provider-thread-load-failure", "Provider turn failed to start")
+        };
         events.push(tag(Event::new(
             &thread,
             "turn-item.updated",
             &now,
             json!({
-                "id": ids::run_signal_item(&run_id, "provider-session-open-failure"),
+                "id": ids::run_signal_item(&run_id, signal),
                 "threadId": thread,
                 "runId": run_id,
                 "nodeId": node_id,
@@ -1273,7 +1295,7 @@ async fn fail_run(
                 "completedAt": now,
                 "updatedAt": now,
                 "type": "error",
-                "title": "Provider session failed to open",
+                "title": title,
                 "failure": {"class": "provider_error", "code": null, "message": reason,
                     "retryable": null},
             }),
