@@ -1118,8 +1118,8 @@ impl Providers {
                     (None, _) => {}
                 }
             }
-            // The agent exited on its own: forget the session so the next turn starts a new one,
-            // and record it stopped (`handleRuntimeTermination`).
+            // The agent exited on its own (`handleRuntimeTermination`): the session stays
+            // recorded, marked for a new agent at the next turn, which starts a new one.
             if let Some(providers) = providers.upgrade() {
                 let mut sessions = providers.sessions.lock().await;
                 let exited = sessions
@@ -1129,13 +1129,19 @@ impl Providers {
                 if let Some(session) = exited {
                     sessions.remove(&routed_session_id);
                     drop(sessions);
-                    // The turn it ran settles first.
-                    let active = lock(&session.active).clone();
-                    if let Some(active) = active {
-                        let mut ended = active.ended.subscribe();
-                        let _ = ended.wait_for(|ended| *ended).await;
+                    if let Some(bridge) = &session.mcp_over_acp {
+                        bridge.dispose().await;
                     }
-                    providers.record_stopped(&session).await;
+                    // A running turn reports the exit itself, before it ends.
+                    let active = lock(&session.active).clone();
+                    if active.is_none() {
+                        let event = session_update(&session, |payload| {
+                            payload["startupPhase"] = json!("launch");
+                        });
+                        if let Err(error) = providers.engine.write(vec![event], Vec::new()).await {
+                            eprintln!("provider: failed to record the agent's exit: {error}");
+                        }
+                    }
                 }
             }
         });
@@ -1373,20 +1379,7 @@ impl Providers {
         if let Some(bridge) = &session.mcp_over_acp {
             bridge.dispose().await;
         }
-        let mut payload = lock(&session.payload).clone();
-        let now = now_iso();
-        payload["status"] = json!("stopped");
-        payload["updatedAt"] = json!(now);
-        let driver = str_field(&payload, "driver").map(str::to_owned);
-        let instance = str_field(&payload, "providerInstanceId").map(str::to_owned);
-        let event = Event::new(
-            &session.thread_id,
-            "provider-session.updated",
-            &now,
-            payload,
-        )
-        .driver(driver.as_deref())
-        .instance(instance.as_deref());
+        let event = session_update(session, |payload| payload["status"] = json!("stopped"));
         if let Err(error) = self.engine.write(vec![event], Vec::new()).await {
             eprintln!("provider: failed to record the idle stop: {error}");
         }
@@ -1882,6 +1875,20 @@ impl Drop for KillOnDrop {
     }
 }
 
+/// The session record as last committed, changed by `change`, as a `provider-session.updated`.
+fn session_update(session: &Session, change: impl FnOnce(&mut Value)) -> Event {
+    let mut payload = lock(&session.payload).clone();
+    let now = now_iso();
+    change(&mut payload);
+    payload["updatedAt"] = json!(now);
+    let payload = canonical_session(payload);
+    let driver = str_field(&payload, "driver").map(str::to_owned);
+    let instance = str_field(&payload, "providerInstanceId").map(str::to_owned);
+    Event::new(&session.thread_id, "provider-session.updated", &now, payload)
+        .driver(driver.as_deref())
+        .instance(instance.as_deref())
+}
+
 /// A turn's `session/prompt` content and what it delivers once the agent takes it.
 struct AcpPrompt {
     blocks: Vec<Value>,
@@ -2004,14 +2011,21 @@ async fn run_turn(
             delivered.1 = Some(notes);
         }
     }
+    let kind = session.flavor.kind;
+    let failure = match &outcome {
+        _ if turn.interrupted => None,
+        Ok(result) => acp_adapter::stop_reason_failure(kind, result),
+        Err(error) => Some(acp_adapter::prompt_failure(
+            kind,
+            error,
+            &client.exit_status(),
+        )),
+    };
     let status = match &outcome {
-        Ok(result) => match result["stopReason"].as_str() {
-            Some("end_turn") | None => "completed",
-            Some("cancelled") if turn.interrupted => "interrupted",
-            Some("cancelled") => "cancelled",
-            Some(_) => "failed",
-        },
-        Err(_) => "failed",
+        _ if turn.interrupted => "interrupted",
+        _ if failure.is_some() => "failed",
+        Ok(result) if result["stopReason"] == "cancelled" => "cancelled",
+        _ => "completed",
     };
     // A turn the shutdown's kill ended reports nothing: the release and the shutdown reconcile
     // settle it (`server_shutdown`).
@@ -2019,7 +2033,24 @@ async fn run_turn(
         writer.finish(Vec::new(), Vec::new()).await;
         return;
     }
-    let mut events = turn.close_all_text();
+    let mut events = Vec::new();
+    // The agent process is gone (crashed or force stopped): its open tools fail and its
+    // unanswered questions and approvals are cancelled (`clearTerminatedBackgroundWork`).
+    if matches!(outcome, Err(acp::AcpError::Closed)) && !turn.interrupted {
+        if !session.force_stopped.load(Ordering::SeqCst) {
+            // `reportRuntimeGone`: the next turn launches a new agent.
+            emit(vec![session_update(&session, |payload| {
+                payload["startupPhase"] = json!("launch");
+            })]);
+        }
+        events.extend(turn.fail_open_tools());
+        let pending: Vec<PendingRequest> =
+            lock(&active.pending).drain().map(|(_, p)| p).collect();
+        for request in pending {
+            events.extend(turn.cancel_events(&request));
+        }
+    }
+    events.extend(turn.close_all_text());
     if status == "interrupted" {
         events.extend(turn.interrupt_open_tools());
     }
@@ -2038,7 +2069,7 @@ async fn run_turn(
     let mut turn_thread = start.turn_thread.clone();
     turn_thread["updatedAt"] = json!(completed_at);
     let started = &start.started;
-    let terminal = vec![
+    let mut terminal = vec![
         started
             .tag(Event::new(
                 &started.thread_id,
@@ -2056,6 +2087,9 @@ async fn run_turn(
             ))
             .driver(Some(&started.driver)),
     ];
+    if let Some(failure) = failure {
+        terminal.push(turn.failure_item(failure));
+    }
     if superseded(&engine, started).await {
         // The run moved to another attempt (a steering restart): only this turn ends.
         events.extend(terminal.into_iter().take(1));

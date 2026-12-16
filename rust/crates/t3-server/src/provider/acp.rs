@@ -73,7 +73,9 @@ pub struct AcpClient {
     jsonrpc_member: bool,
     next_id: AtomicI64,
     pending: Pending,
-    child: Mutex<GroupChild>,
+    child: Arc<Mutex<GroupChild>>,
+    /// How the process ended, once its output closed (`processExitStatus`).
+    exit: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl AcpClient {
@@ -123,6 +125,9 @@ impl AcpClient {
         let pending: Pending = Arc::default();
         let (tx, rx) = mpsc::unbounded_channel();
         let reader_pending = pending.clone();
+        let child = Arc::new(Mutex::new(child));
+        let exit: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+        let (reader_child, reader_exit) = (child.clone(), exit.clone());
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             let mut buffer = Vec::new();
@@ -181,6 +186,10 @@ impl AcpClient {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
+            let status = exit_status(&reader_child).await;
+            *reader_exit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(status);
             let _ = tx.send(Inbound::Exited);
         });
         Ok((
@@ -190,10 +199,21 @@ impl AcpClient {
                 // effect's RPC client numbers ACP requests from 2^30, as T3's agents see them.
                 next_id: AtomicI64::new(if spec.jsonrpc_member { 1 << 30 } else { 1 }),
                 pending,
-                child: Mutex::new(child),
+                child,
+                exit,
             }),
             rx,
         ))
+    }
+
+    /// `processExitStatus` of the exited agent: ` after signal SIGKILL`, ` with code 1`, or empty
+    /// when its status is unknown (or it has not exited).
+    pub fn exit_status(&self) -> String {
+        self.exit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_default()
     }
 
     /// Numbers the next request `first` (the Muse SDK counts from 1).
@@ -274,4 +294,51 @@ impl AcpClient {
         self.stdin.lock().await.take();
         self.child.lock().await.stop(true, grace).await;
     }
+}
+
+/// The exit of an agent whose output closed, waited for briefly (it may close its output and
+/// linger).
+async fn exit_status(child: &Mutex<GroupChild>) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    for _ in 0..200 {
+        let status = child.lock().await.inner().try_wait();
+        match status {
+            Ok(Some(status)) => {
+                if let Some(name) = status.signal().and_then(signal_name) {
+                    return format!(" after signal {name}");
+                }
+                return status
+                    .code()
+                    .map(|code| format!(" with code {code}"))
+                    .unwrap_or_default();
+            }
+            Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            Err(_) => break,
+        }
+    }
+    String::new()
+}
+
+fn signal_name(raw: i32) -> Option<&'static str> {
+    use rustix::process::Signal;
+    [
+        (Signal::HUP, "SIGHUP"),
+        (Signal::INT, "SIGINT"),
+        (Signal::QUIT, "SIGQUIT"),
+        (Signal::ILL, "SIGILL"),
+        (Signal::TRAP, "SIGTRAP"),
+        (Signal::ABORT, "SIGABRT"),
+        (Signal::BUS, "SIGBUS"),
+        (Signal::FPE, "SIGFPE"),
+        (Signal::KILL, "SIGKILL"),
+        (Signal::USR1, "SIGUSR1"),
+        (Signal::SEGV, "SIGSEGV"),
+        (Signal::USR2, "SIGUSR2"),
+        (Signal::PIPE, "SIGPIPE"),
+        (Signal::ALARM, "SIGALRM"),
+        (Signal::TERM, "SIGTERM"),
+    ]
+    .into_iter()
+    .find(|(signal, _)| signal.as_raw() == raw)
+    .map(|(_, name)| name)
 }
