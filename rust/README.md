@@ -35,6 +35,11 @@ instances with `source: "local"`. For a free agent, point `devReplay` at the dev
 replay agent: `commandPath` = `rust/target/debug/t3-dev-replay`, `commandArgs` =
 `["<checkout>/apps/server/scripts"]` (where its recorded transcripts live).
 
+Grok Build (the `cursor` driver) runs through the Cursor Agent SDK, which only exists for
+Node: the server starts T3 Code's own SDK worker as `node <entry> __cursor-sdk-worker`, with
+`<entry>` from `T3CODE_CURSOR_WORKER_ENTRY` (T3 Code's Node server `bin.mjs`, or
+`apps/server/src/bin.ts` in a checkout) and `node` from `T3CODE_CURSOR_NODE`.
+
 Linux needs the usual GPUI system libraries: xkbcommon, wayland, xcb, vulkan,
 fontconfig, freetype.
 

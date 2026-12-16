@@ -123,12 +123,11 @@ pub fn apply_presentation(provider: &mut Value, instance_id: &str, driver: &str)
         );
     }
     if driver == "cursor" {
-        object.insert(
-            "setup".into(),
-            json!({"canAuthenticate": true, "canInstall": false}),
-        );
+        object
+            .entry("setup")
+            .or_insert_with(|| json!({"canAuthenticate": true, "canInstall": false}));
         if let Some(Value::Object(auth)) = object.get_mut("auth") {
-            auth.insert("canLogout".into(), json!(true));
+            auth.entry("canLogout").or_insert(json!(true));
         }
     }
     if driver == "opencode" && !object.contains_key("usageLimits") {
@@ -175,6 +174,7 @@ pub fn apply_placeholder(provider: &mut Value, driver: &str, instance: Option<&V
                 provider["models"] = Value::Array(models);
             }
         }
+        "cursor" => super::status_cursor::initial(provider, instance),
         "antigravity" => {
             provider["auth"]["type"] = json!("oauth-personal");
             provider["workspaceSnapshots"] = json!([]);
@@ -233,7 +233,7 @@ fn runnable(driver: &str, config: &Value) -> bool {
     match driver {
         "codex" | "claudeAgent" => true,
         "acpRegistry" => str_field(config, "commandPath").is_some(),
-        "fx" | "kiro" | "pi" | "muse" => true,
+        "fx" | "kiro" | "pi" | "muse" | "cursor" => true,
         _ => false,
     }
 }
@@ -256,6 +256,35 @@ impl Status {
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.round.subscribe()
+    }
+
+    /// `ManagedServerProvider.refreshUsage` after a turn hit a usage limit: only the instance's
+    /// usage windows are read again (drivers with a usage probe of their own).
+    pub async fn refresh_usage(&self, instance_id: &str) {
+        let _probing = self.probing.lock().await;
+        let caches = self.config.caches_dir();
+        let Some(mut snapshot) = cached_snapshot(&caches, instance_id) else {
+            return;
+        };
+        // `canRefreshUsage`.
+        if snapshot["driver"] != "cursor"
+            || snapshot["enabled"] != true
+            || snapshot["installed"] != true
+            || snapshot["auth"]["status"] == "unauthenticated"
+        {
+            return;
+        }
+        let settings = read_settings(&self.config.settings_path());
+        let instance = settings
+            .get("providerInstances")
+            .and_then(|instances| instances.get(instance_id))
+            .cloned()
+            .unwrap_or(Value::Null);
+        snapshot["usageLimits"] = super::status_cursor::usage_limits(&instance).await;
+        if let Ok(text) = serde_json::to_string_pretty(&snapshot) {
+            let _ = std::fs::write(caches.join(format!("{instance_id}.json")), text);
+        }
+        self.round.send_modify(|round| *round += 1);
     }
 
     /// Probes every instance, writes the caches and returns the provider list.
@@ -327,6 +356,7 @@ async fn probe_instance(placeholder: Value, instance: &Value, cwd: &Path) -> Val
             "kiro" => super::status_flavors::probe_kiro(instance, cwd).await,
             "pi" => super::status_pi::probe_pi(instance, cwd).await,
             "muse" => super::status_muse::probe_muse(instance, cwd).await,
+            "cursor" => super::status_cursor::probe_cursor(&instance_id, instance).await,
             _ => probe_binary_only(&driver, config, cwd).await,
         }
     })
