@@ -690,6 +690,7 @@ async fn run_tool(
     {
         legacy_options_to_array(options);
     }
+    trim_arguments(name, &mut fields);
     for (tool, key, maximum) in CLAMPED_ARGUMENTS {
         if tool == name
             && let Some(value) = fields.get_mut(key)
@@ -711,6 +712,36 @@ async fn run_tool(
         "orchestration_error",
         &format!("{name} is not available on this server yet."),
     ))))
+}
+
+/// `TrimmedNonEmptyString` arguments of the delegation tools decode trimmed.
+fn trim_arguments(name: &str, fields: &mut serde_json::Map<String, Value>) {
+    let trim = |value: &mut Value| {
+        if let Value::String(text) = value {
+            *text = text.trim().to_owned();
+        }
+    };
+    let keys: &[&str] = match name {
+        "delegate_task" => &["task", "title", "clientRequestId"],
+        "task_cancel" | "create_threads" => &["clientRequestId"],
+        _ => &[],
+    };
+    for key in keys {
+        if let Some(value) = fields.get_mut(*key) {
+            trim(value);
+        }
+    }
+    if name == "create_threads"
+        && let Some(Value::Array(threads)) = fields.get_mut("threads")
+    {
+        for thread in threads {
+            for key in ["prompt", "title"] {
+                if let Some(value) = thread.get_mut(key) {
+                    trim(value);
+                }
+            }
+        }
+    }
 }
 
 /// `clampedPositiveInt` arguments: a larger value decodes as the maximum.
