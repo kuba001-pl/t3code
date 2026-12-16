@@ -348,7 +348,7 @@ pub fn render(
         .items_center()
         .justify_center()
         .size(px(20.))
-        .child(icon("triangle-alert", px(14.), theme.muted_foreground))
+        .child(icon("triangle-alert", px(14.), theme.warning))
         .tooltip(crate::ui::tip(
             "The browser may claim some shortcuts first. The desktop app receives them all.",
         ))
@@ -506,8 +506,13 @@ fn keybinding_row(
             }));
         }
     }
+    let row_group = SharedString::from(format!("{id}-row"));
     let actions_trigger = div()
         .relative()
+        // The actions button shows while the row is hovered or its menu is open.
+        .when(!open, |trigger| {
+            trigger.opacity(0.).group_hover(row_group.clone(), |style| style.opacity(1.))
+        })
         .child(
             widgets::ghost_button(menu_id.clone(), None, None, 28., theme)
                 .child(icon("ellipsis", px(14.), theme.muted_foreground))
@@ -569,11 +574,16 @@ fn keybinding_row(
             }))
             .into_any_element()
     };
-    Row::new("")
-        .title_element(title)
-        .description_element(when)
-        .control(div().flex().items_center().gap(px(6.)).child(actions_trigger).child(pill))
-        .render(theme)
+    div()
+        .group(row_group)
+        .child(
+            Row::new("")
+                .title_element(title)
+                .description_element(when)
+                .control(div().flex().items_center().gap(px(6.)).child(actions_trigger).child(pill))
+                .render(theme),
+        )
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]

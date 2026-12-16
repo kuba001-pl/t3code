@@ -88,7 +88,16 @@ pub fn section(
                         .line_height(px(24.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child(title.into()),
+                        .gap_2()
+                        .map(|heading| {
+                            let title: SharedString = title.into();
+                            match title.strip_prefix("icon:").and_then(|rest| rest.split_once('|')) {
+                                Some((name, text)) => heading
+                                    .child(icon(name, px(16.), theme.foreground))
+                                    .child(SharedString::from(text.to_owned())),
+                                None => heading.child(title),
+                            }
+                        }),
                 )
                 .children(header_action.map(|action| {
                     div()

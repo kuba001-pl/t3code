@@ -116,7 +116,9 @@ fn mode_card(
         .border_1()
         .cursor_pointer()
         .when(selected, |card| {
-            card.border_color(gpui_kit::transparent_black())
+            card.border_2()
+                .p(px(8.))
+                .border_color(theme.primary)
                 .bg(theme.foreground.opacity(0.012))
         })
         .when(!selected, |card| {
@@ -138,6 +140,8 @@ fn mode_card(
         )
         .child(
             div()
+                .w_full()
+                .text_center()
                 .text_xs()
                 .line_height(px(16.))
                 .font_weight(FontWeight::MEDIUM)
@@ -163,6 +167,17 @@ fn theme_card(theme: &Theme) -> AnyElement {
                     .border_2()
                     .border_color(theme.background)
                     .bg(hex(color)),
+            )
+            // The theme in use: a primary ring around both halves.
+            .child(
+                div()
+                    .absolute()
+                    .left(px(1.))
+                    .top(px(1.))
+                    .size(px(65.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(theme.primary),
             )
             .child(
                 div()
@@ -305,7 +320,7 @@ pub fn render(
         .flex()
         .flex_col()
         .gap_3()
-        .child(heading("Color scheme").min_h(px(28.)))
+        .child(heading("Color scheme").min_h(px(28.)).px_4())
         .child(modes)
         .child(
             div()

@@ -204,7 +204,7 @@ fn discovery_row(
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(&reveal_id, cx))),
                 ),
         )
-        .child(control)
+        .when(!not_ready, |row| row.child(control))
         .into_any_element()
 }
 

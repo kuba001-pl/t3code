@@ -109,9 +109,9 @@ pub fn render(
     let red: Hsla = rgb(0xfb_41_4a).into();
     let green: Hsla = rgb(0x00_bc_7d).into();
     let badge = if native == "running" || native == "ready" {
-        pill("Native running", green).into_any_element()
+        pill("● NATIVE RUNNING", green).into_any_element()
     } else {
-        pill("Native unavailable", red).into_any_element()
+        pill("● NATIVE UNAVAILABLE", red).into_any_element()
     };
     let refresh = widgets::ghost_button("telemetry-refresh", Some("refresh-cw"), None, 20., theme)
         .on_click(cx.listener(|this, _, _, cx| {
@@ -129,6 +129,10 @@ pub fn render(
                 .line_height(px(24.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(crate::ui::icon("activity", px(16.), theme.foreground))
                 .child("Resource monitor"),
         )
         .child(div().flex().items_center().gap_2().child(badge).child(refresh));
@@ -212,6 +216,83 @@ pub fn render(
                 .into_any_element(),
             ])
             .into_any_element(),
+            div()
+                .flex()
+                .children(
+                    [("backend", "BACKEND + AGENTS", 0x34_d3_99u32), ("electron", "DESKTOP", 0x60_a5_fa), ("monitor", "MONITOR OVERHEAD", 0xf5_9e_0b)]
+                        .into_iter()
+                        .map(|(key, label, accent)| {
+                            let group = &groups[key];
+                            let number = |field: &str| group[field].as_f64().unwrap_or(0.);
+                            let cell = |name: &str, value: String| {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .w(px(108.))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .line_height(px(14.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(widgets::fade(theme.muted_foreground, 0.451))
+                                            .child(name.to_owned()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .line_height(px(16.))
+                                            .font_family(crate::assets::MONO_FONT)
+                                            .text_color(theme.foreground.opacity(0.902))
+                                            .child(value),
+                                    )
+                            };
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .gap_3()
+                                .p_5()
+                                .border_t_2()
+                                .border_color(gpui_kit::Hsla::from(rgb(accent)).opacity(0.6))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(widgets::fade(theme.muted_foreground, 0.749))
+                                                .child(label),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .rounded(px(6.))
+                                                .bg(theme.foreground.opacity(0.016))
+                                                .text_size(px(10.))
+                                                .font_family(crate::assets::MONO_FONT)
+                                                .text_color(widgets::fade(theme.muted_foreground, 0.702))
+                                                .child(format!("{} processes", number("processCount") as i64)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_4()
+                                        .child(cell("CPU", format!("{:.1}%", number("currentCpuPercent"))))
+                                        .child(cell("MEMORY", bytes(number("currentRssBytes")))),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_4()
+                                        .child(cell("READ", format!("{}/s", bytes(number("ioReadBytesPerSecond")))))
+                                        .child(cell("WRITE", format!("{}/s", bytes(number("ioWriteBytesPerSecond"))))),
+                                )
+                        }),
+                )
+                .into_any_element(),
         ],
         theme,
     );
@@ -287,7 +368,7 @@ pub fn render(
             .child(header)
             .child(card)
             .into_any_element(),
-        widgets::section("host-collection", "Host & collection", Some(retry), None, collection, theme)
+        widgets::section("host-collection", "icon:gauge|Host & collection", Some(retry), None, collection, theme)
             .into_any_element(),
     ];
     if failed {

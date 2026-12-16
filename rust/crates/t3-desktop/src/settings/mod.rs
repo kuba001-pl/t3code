@@ -205,7 +205,7 @@ impl Page {
 
     /// Pages scoped to one environment (`singleEnvironment`).
     pub fn single_environment(self) -> bool {
-        matches!(self, Page::Providers | Page::Secrets | Page::Tools | Page::Diagnostics)
+        matches!(self, Page::Providers | Page::Secrets | Page::Tools)
     }
 
     /// `SETTINGS_DETAIL_PAGE_PARENTS`: the nav entry a detail page highlights.

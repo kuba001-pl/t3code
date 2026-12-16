@@ -452,7 +452,7 @@ pub fn access(
     ];
     let environment = widgets::section(
         "connections-environment",
-        label,
+        format!("icon:monitor|{label}"),
         Some(
             widgets::ghost_button("access-more", Some("ellipsis"), None, 24., theme)
                 .opacity(0.64)

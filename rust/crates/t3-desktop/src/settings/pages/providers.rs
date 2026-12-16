@@ -60,7 +60,17 @@ pub fn render(
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
     let session = view.session.read(cx);
-    let providers: Vec<ServerProvider> = session.providers.clone();
+    // `sortProviderInstances`: built-in drivers in the picker's order, then the rest.
+    const ORDER: [&str; 10] = [
+        "codex", "claudeAgent", "grok", "fx", "opencode", "antigravity", "kiro", "muse", "pi", "cursor",
+    ];
+    let mut providers: Vec<ServerProvider> = session.providers.clone();
+    providers.sort_by_key(|provider| {
+        ORDER
+            .iter()
+            .position(|driver| *driver == provider.driver)
+            .unwrap_or(ORDER.len())
+    });
     let instances = session.server_settings["providerInstances"].clone();
     let checked = providers
         .iter()
@@ -86,6 +96,7 @@ pub fn render(
             div()
                 .id(SharedString::from(format!("provider-{id}")))
                 .flex()
+                .flex_none()
                 .items_center()
                 .gap_3()
                 .h(px(72.))
