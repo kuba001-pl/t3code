@@ -318,7 +318,7 @@ fn host_cwd() -> std::path::PathBuf {
 fn semver_at_least(version: &str, minimum: (u64, u64, u64)) -> bool {
     let mut parts = version
         .trim_start_matches('v')
-        .split(|c: char| c == '.' || c == '-' || c == '+')
+        .split(['.', '-', '+'])
         .map(|part| part.parse::<u64>().unwrap_or(0));
     let found = (
         parts.next().unwrap_or(0),
