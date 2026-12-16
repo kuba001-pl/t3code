@@ -111,14 +111,27 @@ impl Orchestrator {
     /// `orchestration.launchThread`: commit the thread with its first run, answer with the
     /// projection, then prepare the workspace and release the run in the background.
     pub async fn launch(self: &Arc<Self>, launch: ThreadLaunch) -> Result<Launched, CommitError> {
-        let thread_id = launch.thread_id.clone().unwrap_or_else(ids::uuid);
+        // `IdAllocator.thread({projectId})` / `.message({threadId, ordinal: 1})`.
+        let thread_id = launch.thread_id.clone().unwrap_or_else(|| {
+            format!(
+                "thread:project:{}:{}",
+                ids::enc(launch.project_id.as_str()),
+                ids::uuid()
+            )
+        });
         let lock = self.engine.thread_lock(&thread_id);
         let guard = lock.clone().lock_owned().await;
         let message_id = launch
             .initial_message
             .as_ref()
             .and_then(|message| message.message_id.clone())
-            .unwrap_or_else(ids::uuid);
+            .unwrap_or_else(|| {
+                format!(
+                    "message:thread:{}:ordinal:1:{}",
+                    ids::enc(&thread_id),
+                    ids::uuid()
+                )
+            });
         let settings = self.settings();
         let decided_thread = thread_id.clone();
         let launch_input = launch.clone();

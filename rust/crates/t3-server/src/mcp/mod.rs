@@ -661,6 +661,13 @@ async fn run_tool(
         return proxy_call(state, caller, args).await;
     }
     let mut fields = args.as_object().cloned().unwrap_or_default();
+    // `schedule_task`'s schedule decodes from JSON text too (`OrchestratorMcpScheduleFromJsonString`).
+    if name == "schedule_task"
+        && let Some(Value::String(text)) = fields.get("schedule")
+        && let Ok(schedule @ Value::Object(_)) = serde_json::from_str::<Value>(text)
+    {
+        fields.insert("schedule".into(), schedule);
+    }
     // `delegate_task` decodes a target sent as JSON text too (`Schema.fromJsonString`).
     if name == "delegate_task"
         && let Some(Value::String(text)) = fields.get("target")
@@ -724,6 +731,7 @@ fn trim_arguments(name: &str, fields: &mut serde_json::Map<String, Value>) {
     let keys: &[&str] = match name {
         "delegate_task" => &["task", "title", "clientRequestId"],
         "task_cancel" | "create_threads" => &["clientRequestId"],
+        "schedule_task" => &["prompt", "title", "clientRequestId"],
         _ => &[],
     };
     for key in keys {

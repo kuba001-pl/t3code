@@ -386,7 +386,7 @@ pub async fn update(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
 }
 
 /// `ManagedProjectFolders.isScratchProject`: the project at the "No project" folder.
-async fn is_scratch_project(state: &SharedState, project_id: &str) -> bool {
+pub(crate) async fn is_scratch_project(state: &SharedState, project_id: &str) -> bool {
     let Ok(Some(row)) = project_row(state, project_id).await else {
         return false;
     };

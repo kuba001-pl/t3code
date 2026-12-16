@@ -20,6 +20,7 @@ pub mod organize;
 pub mod project;
 pub mod project_write;
 pub mod read;
+pub mod scheduled;
 pub mod search;
 pub mod send;
 pub mod theme;
@@ -29,7 +30,9 @@ pub mod writes;
 
 /// State the toolkits keep between calls.
 #[derive(Default)]
-pub struct ToolState {}
+pub struct ToolState {
+    pub scheduled: crate::scheduled_tasks::ScheduledTasks,
+}
 
 pub const TOOLKIT: Toolkit = Toolkit {
     tools: Vec::new,
@@ -79,6 +82,10 @@ fn call<'a>(
             "task_cancel" => delegate::cancel(state, caller, &args).await,
             "create_threads" => create::create(state, caller, &args).await,
             "t3_submit_output" => create::submit_output(state, caller, &args).await,
+            "schedule_task" => scheduled::schedule(state, caller, &args).await,
+            "list_scheduled_tasks" => scheduled::list(state, caller, &args).await,
+            "delete_scheduled_task" => scheduled::delete(state, caller, &args).await,
+            "run_scheduled_task_now" => scheduled::run_now(state, caller, &args).await,
             _ => return environment_tools(state, caller, name, &args).await,
         })
     }

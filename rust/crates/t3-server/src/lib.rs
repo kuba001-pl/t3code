@@ -21,6 +21,7 @@ pub mod persistence;
 pub mod provider;
 pub mod review;
 pub mod rpc;
+pub mod scheduled_tasks;
 pub mod secrets;
 pub mod server;
 pub mod server_config;
