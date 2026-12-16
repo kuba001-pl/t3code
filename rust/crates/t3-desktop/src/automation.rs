@@ -443,7 +443,11 @@ fn run(
         "palette" => workspace.toggle_palette(window, cx),
         // `settings [/settings/path]`: opens settings there; `settings-close` closes them.
         "settings" => {
-            let path = if rest.is_empty() { "/settings/general" } else { rest };
+            let path = if rest.is_empty() {
+                "/settings/general"
+            } else {
+                rest
+            };
             workspace.open_settings(path, window, cx);
         }
         "settings-close" => workspace.close_settings(window, cx),

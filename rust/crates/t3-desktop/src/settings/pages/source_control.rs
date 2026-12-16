@@ -55,7 +55,11 @@ fn status_line(item: &Value, is_vcs: bool, revealed: bool) -> String {
         return match auth["status"].as_str() {
             Some("authenticated") => {
                 let account = option(&auth["account"]).map(|account| {
-                    if revealed { account.to_owned() } else { redact(account) }
+                    if revealed {
+                        account.to_owned()
+                    } else {
+                        redact(account)
+                    }
                 });
                 let base = account.map_or_else(
                     || "Authenticated".to_owned(),
@@ -164,7 +168,8 @@ fn discovery_row(
                                     .h(px(16.))
                                     .px_1()
                                     .rounded(px(4.))
-                                    .bg(gpui_kit::Hsla::from(gpui_kit::rgb(0xff_9b_00)).opacity(0.161))
+                                    .bg(gpui_kit::Hsla::from(gpui_kit::rgb(0xff_9b_00))
+                                        .opacity(0.161))
                                     .text_size(px(10.))
                                     .line_height(px(16.))
                                     .font_weight(FontWeight::MEDIUM)
@@ -201,7 +206,9 @@ fn discovery_row(
                         .line_height(px(18.))
                         .text_color(widgets::fade(theme.muted_foreground, 0.8))
                         .child(status)
-                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(&reveal_id, cx))),
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.toggle_fold(&reveal_id, cx)),
+                        ),
                 ),
         )
         .when(!not_ready, |row| row.child(control))
@@ -269,55 +276,70 @@ pub fn render(
     ];
 
     let offered = view.session.read(cx).server_settings["offeredSourceControlProviders"].clone();
-    let (vcs_rows, provider_rows): (Vec<AnyElement>, Vec<AnyElement>) = match view
-        .loaded("source-control")
-        .cloned()
-    {
-        Some(Load::Ready(result)) => {
-            let vcs = result["versionControlSystems"].as_array().cloned().unwrap_or_default();
-            let providers = result["sourceControlProviders"].as_array().cloned().unwrap_or_default();
-            (
-                vcs.iter()
-                    .map(|item| discovery_row(view, item, true, None, theme, cx))
-                    .collect(),
-                providers
-                    .iter()
-                    .map(|item| discovery_row(view, item, false, Some(&offered), theme, cx))
-                    .collect(),
-            )
-        }
-        Some(Load::Failed(error)) => {
-            let notice = |error: &str| {
-                widgets::empty(
-                    "git-pull-request-arrow",
-                    "Could not scan the server environment",
-                    Some(error.to_owned().into()),
-                    None,
-                    theme,
+    let (vcs_rows, provider_rows): (Vec<AnyElement>, Vec<AnyElement>) =
+        match view.loaded("source-control").cloned() {
+            Some(Load::Ready(result)) => {
+                let vcs = result["versionControlSystems"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let providers = result["sourceControlProviders"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                (
+                    vcs.iter()
+                        .map(|item| discovery_row(view, item, true, None, theme, cx))
+                        .collect(),
+                    providers
+                        .iter()
+                        .map(|item| discovery_row(view, item, false, Some(&offered), theme, cx))
+                        .collect(),
                 )
-                .into_any_element()
-            };
-            (vec![notice(&error)], vec![notice(&error)])
-        }
-        _ => {
-            let loading = || {
-                div()
-                    .px_4()
-                    .py_3()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("Scanning the server environment…")
+            }
+            Some(Load::Failed(error)) => {
+                let notice = |error: &str| {
+                    widgets::empty(
+                        "git-pull-request-arrow",
+                        "Could not scan the server environment",
+                        Some(error.to_owned().into()),
+                        None,
+                        theme,
+                    )
                     .into_any_element()
-            };
-            (vec![loading()], vec![loading()])
-        }
-    };
-    let rescan = widgets::ghost_button("source-control-rescan", Some("refresh-cw"), None, 24., theme)
-        .tooltip(crate::ui::tip("Rescan server environment"))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.reload("source-control", "server.discoverSourceControl", json!({}), cx);
-        }))
-        .into_any_element();
+                };
+                (vec![notice(&error)], vec![notice(&error)])
+            }
+            _ => {
+                let loading = || {
+                    div()
+                        .px_4()
+                        .py_3()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Scanning the server environment…")
+                        .into_any_element()
+                };
+                (vec![loading()], vec![loading()])
+            }
+        };
+    let rescan = widgets::ghost_button(
+        "source-control-rescan",
+        Some("refresh-cw"),
+        None,
+        24.,
+        theme,
+    )
+    .tooltip(crate::ui::tip("Rescan server environment"))
+    .on_click(cx.listener(|this, _, _, cx| {
+        this.reload(
+            "source-control",
+            "server.discoverSourceControl",
+            json!({}),
+            cx,
+        );
+    }))
+    .into_any_element();
 
     let trackers = view
         .loaded("issue-trackers")
@@ -330,12 +352,18 @@ pub fn render(
         let connection = trackers["connections"]
             .as_array()
             .or_else(|| trackers.as_array())
-            .and_then(|list| list.iter().find(|entry| entry["kind"] == kind || entry["tracker"] == kind))
+            .and_then(|list| {
+                list.iter()
+                    .find(|entry| entry["kind"] == kind || entry["tracker"] == kind)
+            })
             .cloned();
         let status = match connection {
-            Some(connection) if connection["connected"].as_bool() == Some(true) => connection["account"]
-                .as_str()
-                .map_or_else(|| "Connected".to_owned(), |account| format!("Connected as {account}")),
+            Some(connection) if connection["connected"].as_bool() == Some(true) => {
+                connection["account"].as_str().map_or_else(
+                    || "Connected".to_owned(),
+                    |account| format!("Connected as {account}"),
+                )
+            }
             _ => missing.to_owned(),
         };
         div()
@@ -369,18 +397,33 @@ pub fn render(
             .into_any_element()
     };
     let issue_trackers = vec![
-        tracker_row("linear", "Linear", "Not connected. Add your personal API key to list its issues."),
-        tracker_row("jira", "Jira", "Not connected. Add your API token to list its issues."),
+        tracker_row(
+            "linear",
+            "Linear",
+            "Not connected. Add your personal API key to list its issues.",
+        ),
+        tracker_row(
+            "jira",
+            "Jira",
+            "Not connected. Add your API token to list its issues.",
+        ),
     ];
 
     let style = view.value("sourceControlWritingStyle", cx);
-    let mode = style["mode"].as_str().unwrap_or("repo_conventions").to_owned();
+    let mode = style["mode"]
+        .as_str()
+        .unwrap_or("repo_conventions")
+        .to_owned();
     let description = match mode.as_str() {
         "conventional_commits" => {
             "Conventional Commit prefixes, with short pull request titles and descriptions."
         }
-        "custom" => "Your instructions shape commit messages and pull request titles and descriptions.",
-        _ => "Commit messages and pull request titles and descriptions match each project's history.",
+        "custom" => {
+            "Your instructions shape commit messages and pull request titles and descriptions."
+        }
+        _ => {
+            "Commit messages and pull request titles and descriptions match each project's history."
+        }
     };
     let writing = vec![
         Row::new(title("source-control-writing-style"))
@@ -429,7 +472,12 @@ pub fn render(
     ];
 
     vec![
-        page_section("source-control-defaults", "Repositories", repositories, theme),
+        page_section(
+            "source-control-defaults",
+            "Repositories",
+            repositories,
+            theme,
+        ),
         widgets::section(
             "version-control",
             "Version Control",
@@ -439,8 +487,18 @@ pub fn render(
             theme,
         )
         .into_any_element(),
-        page_section("source-control-providers", "Source control providers", provider_rows, theme),
+        page_section(
+            "source-control-providers",
+            "Source control providers",
+            provider_rows,
+            theme,
+        ),
         page_section("issue-trackers", "Issue trackers", issue_trackers, theme),
-        page_section("source-control-writing", "Commits & pull requests", writing, theme),
+        page_section(
+            "source-control-writing",
+            "Commits & pull requests",
+            writing,
+            theme,
+        ),
     ]
 }

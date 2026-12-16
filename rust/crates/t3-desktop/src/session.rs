@@ -1205,13 +1205,13 @@ impl Session {
             return;
         };
         let has_runtime = thread.latest_run_id.is_some();
-        let instance_id = thread.provider_instance_id.to_string();
+        let instance_id = thread.provider_instance_id.clone();
         let cwd = thread
             .worktree_path
             .clone()
             .or_else(|| self.project_root(thread.project_id.as_ref()));
         let epoch = self.epoch.subscribe();
-        let id = thread_id.to_string();
+        let id = thread_id.clone();
         let request = bridge::spawn(async move {
             if has_runtime {
                 let projection: Value = client
@@ -1255,7 +1255,9 @@ impl Session {
             Ok::<_, String>(client)
         });
         cx.spawn(async move |this, cx| {
-            let outcome = request.await.unwrap_or(Err("The request was cancelled.".into()));
+            let outcome = request
+                .await
+                .unwrap_or(Err("The request was cancelled.".into()));
             let _ = this.update(cx, |this, cx| match outcome {
                 Err(error) => crate::toast::show(
                     crate::toast::Toast::new(crate::toast::Kind::Error, "Unable to run command")

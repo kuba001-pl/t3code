@@ -7,23 +7,23 @@ mod connections;
 mod desktop_only;
 mod devices;
 mod diagnostics;
+mod diffs;
+mod general;
 mod keybindings;
 mod maintenance;
 mod more;
 mod providers;
 mod source_control;
-mod worktrees;
-mod diffs;
-mod general;
 mod threads;
 mod voice;
+mod worktrees;
 
+use gpui_kit::Focusable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, deferred, div, px,
 };
-use gpui_kit::Focusable as _;
 use serde_json::Value;
 
 use super::widgets::{self, Row};
@@ -47,7 +47,11 @@ pub fn unavailable(message: &str, rows: Vec<AnyElement>, theme: &Theme) -> AnyEl
                 .text_xs()
                 .line_height(px(19.5))
                 .text_color(theme.muted_foreground)
-                .child(div().mt(px(2.)).child(crate::ui::icon("info", px(14.), theme.warning)))
+                .child(
+                    div()
+                        .mt(px(2.))
+                        .child(crate::ui::icon("info", px(14.), theme.warning)),
+                )
                 .child(message.to_owned()),
         )
         .children(rows)
@@ -70,10 +74,20 @@ pub fn opened(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
         Page::Licenses => load_licenses(view, cx),
         // `scheduledTasks.subscribe`'s first snapshot; a server without it answers with an error.
         Page::Diagnostics => {
-            view.load_stream("telemetry", "subscribeResourceTelemetry", serde_json::json!({}), cx);
+            view.load_stream(
+                "telemetry",
+                "subscribeResourceTelemetry",
+                serde_json::json!({}),
+                cx,
+            );
         }
         Page::Access => {
-            view.load_stream("auth-access", "subscribeAuthAccess", serde_json::json!({}), cx);
+            view.load_stream(
+                "auth-access",
+                "subscribeAuthAccess",
+                serde_json::json!({}),
+                cx,
+            );
             load_auth_session(view, cx);
         }
         Page::ScheduledTasks => view.load_stream(
@@ -83,8 +97,18 @@ pub fn opened(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
             cx,
         ),
         Page::Tools => {
-            view.load("mcp-gateway", "mcpGateway.servers", serde_json::json!({}), cx);
-            view.load("agent-mcp", "tools.agentMcpServers", serde_json::json!({}), cx);
+            view.load(
+                "mcp-gateway",
+                "mcpGateway.servers",
+                serde_json::json!({}),
+                cx,
+            );
+            view.load(
+                "agent-mcp",
+                "tools.agentMcpServers",
+                serde_json::json!({}),
+                cx,
+            );
         }
         Page::SourceControl => {
             view.load(
@@ -93,7 +117,12 @@ pub fn opened(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
                 serde_json::json!({}),
                 cx,
             );
-            view.load("issue-trackers", "issueTrackers.list", serde_json::json!({}), cx);
+            view.load(
+                "issue-trackers",
+                "issueTrackers.list",
+                serde_json::json!({}),
+                cx,
+            );
         }
         _ => {}
     }
@@ -107,10 +136,12 @@ fn load_auth_session(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
     let Some((base, token)) = view.session.read(cx).media().cloned() else {
         return;
     };
-    view.data.insert("auth-session".into(), super::Load::Loading);
-    let request = crate::bridge::spawn(async move {
-        t3_client::http::auth_session(&base, &token).await.ok()
-    });
+    view.data
+        .insert("auth-session".into(), super::Load::Loading);
+    let request =
+        crate::bridge::spawn(
+            async move { t3_client::http::auth_session(&base, &token).await.ok() },
+        );
     cx.spawn(async move |this, cx| {
         let state = request.await.flatten();
         let _ = this.update(cx, |this, cx| {
@@ -205,7 +236,10 @@ fn unported(page: Page, theme: &Theme) -> AnyElement {
         .text_sm()
         .line_height(px(20.))
         .text_color(theme.muted_foreground)
-        .child(format!("{} is not available in this client yet.", page.label()))
+        .child(format!(
+            "{} is not available in this client yet.",
+            page.label()
+        ))
         .into_any_element()
 }
 
@@ -247,12 +281,11 @@ pub fn choices(pairs: &[(&'static str, &'static str)]) -> Vec<Choice> {
 }
 
 fn swatch_row(swatches: &[gpui_kit::Hsla]) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap_1()
-        .children(swatches.iter().map(|color| div().size(px(8.)).rounded_full().bg(*color)))
+    div().flex().flex_none().items_center().gap_1().children(
+        swatches
+            .iter()
+            .map(|color| div().size(px(8.)).rounded_full().bg(*color)),
+    )
 }
 
 /// `(label, changed)` for every device setting `useSettingsRestore` resets that this client keeps.
@@ -265,7 +298,10 @@ const RESTORABLE: &[(&str, &str)] = &[
     ("effortDisplay", "Effort display"),
     ("mathRenderingEnabled", "Render math"),
     ("panelAnimationDurationMs", "Panel animations"),
-    ("environmentIdentificationMode", "Environment identification"),
+    (
+        "environmentIdentificationMode",
+        "Environment identification",
+    ),
     ("language", "Language"),
     ("usageLimitsShowUsed", "Show usage consumed"),
     ("timestampFormat", "Time format"),
@@ -453,7 +489,11 @@ impl SettingsView {
                     .hover(move |style| style.text_color(foreground))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(&fold_id, cx)))
                     .child(crate::ui::icon(
-                        if open { "chevron-down" } else { "chevron-right" },
+                        if open {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
                         px(14.),
                         muted,
                     ))
@@ -509,9 +549,15 @@ impl SettingsView {
         Row::new(super::title(id))
             .description(description.to_owned())
             .reset(self.reset_for(id, key, theme, cx))
-            .control(self.switch(id, checked, move |this, cx| {
-                this.update(vec![(key, Value::Bool(!checked))], cx);
-            }, theme, cx))
+            .control(self.switch(
+                id,
+                checked,
+                move |this, cx| {
+                    this.update(vec![(key, Value::Bool(!checked))], cx);
+                },
+                theme,
+                cx,
+            ))
             .render(theme)
     }
 
@@ -523,9 +569,14 @@ impl SettingsView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        widgets::switch(SharedString::from(format!("{id}-switch")), checked, false, theme)
-            .on_click(cx.listener(move |this, _, _, cx| on_toggle(this, cx)))
-            .into_any_element()
+        widgets::switch(
+            SharedString::from(format!("{id}-switch")),
+            checked,
+            false,
+            theme,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| on_toggle(this, cx)))
+        .into_any_element()
     }
 
     /// A row whose control is a select on a string setting.
@@ -541,9 +592,17 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let current = self.value(key, cx);
-        let control = self.select(id, &current, options, width, theme, cx, move |this, value, cx| {
-            this.update(vec![(key, value)], cx);
-        });
+        let control = self.select(
+            id,
+            &current,
+            options,
+            width,
+            theme,
+            cx,
+            move |this, value, cx| {
+                this.update(vec![(key, value)], cx);
+            },
+        );
         Row::new(super::title(id))
             .description(description.to_owned())
             .reset(self.reset_for(id, key, theme, cx))
@@ -569,9 +628,16 @@ impl SettingsView {
         let picked = options.iter().find(|choice| &choice.value == current);
         let label: SharedString = picked.map_or_else(
             || SharedString::from(current.as_str().unwrap_or_default().to_owned()),
-            |choice| choice.selected_label.clone().unwrap_or(choice.label.clone()),
+            |choice| {
+                choice
+                    .selected_label
+                    .clone()
+                    .unwrap_or(choice.label.clone())
+            },
         );
-        let swatches = picked.map(|choice| choice.swatches.clone()).unwrap_or_default();
+        let swatches = picked
+            .map(|choice| choice.swatches.clone())
+            .unwrap_or_default();
         let picked_icon = picked.and_then(|choice| choice.icon);
         let lead = if !swatches.is_empty() {
             Some(swatch_row(&swatches).into_any_element())
@@ -580,10 +646,12 @@ impl SettingsView {
                 crate::ui::icon(name, px(14.), theme.muted_foreground).into_any_element()
             })
         };
-        let trigger = widgets::select_trigger(menu_id.clone(), lead, label, width, theme).on_click(cx.listener({
-            let menu_id = menu_id.clone();
-            move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
-        }));
+        let trigger = widgets::select_trigger(menu_id.clone(), lead, label, width, theme).on_click(
+            cx.listener({
+                let menu_id = menu_id.clone();
+                move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
+            }),
+        );
         let popup = open.then(|| {
             let rows: Vec<AnyElement> = options
                 .into_iter()

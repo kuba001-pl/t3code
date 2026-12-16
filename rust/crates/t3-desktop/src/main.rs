@@ -212,7 +212,11 @@ fn main() {
             // The desktop app menu's "Settings..." (`CmdOrCtrl+,`): not a keybindings.json
             // command, so the server's list never replaces it.
             cx.bind_keys([gpui_kit::KeyBinding::new(
-                if cfg!(target_os = "macos") { "cmd-," } else { "ctrl-," },
+                if cfg!(target_os = "macos") {
+                    "cmd-,"
+                } else {
+                    "ctrl-,"
+                },
                 OpenSettings,
                 None,
             )]);

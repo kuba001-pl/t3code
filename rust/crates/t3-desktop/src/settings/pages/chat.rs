@@ -7,7 +7,11 @@ use crate::settings::{SettingsView, page_section};
 use crate::theme::Theme;
 
 fn modifier() -> &'static str {
-    if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" }
+    if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl"
+    }
 }
 
 pub fn render(
@@ -128,7 +132,12 @@ pub fn render(
     vec![
         page_section("composer", "Composer", composer, theme),
         page_section("follow-ups", "Follow-ups", follow_ups, theme),
-        page_section("side-threads", "Subagents and side chats", side_threads, theme),
+        page_section(
+            "side-threads",
+            "Subagents and side chats",
+            side_threads,
+            theme,
+        ),
         page_section("activity", "Activity", activity, theme),
         page_section("screen-reader", "Screen reader", screen_reader, theme),
     ]

@@ -202,7 +202,9 @@ pub fn apply(resolved: &[Value], cx: &mut App) {
         .iter()
         .filter_map(|rule| {
             let command = rule["command"].as_str()?;
-            when(&rule["whenAst"]).ok().filter(|when| *when != When::Never)?;
+            when(&rule["whenAst"])
+                .ok()
+                .filter(|when| *when != When::Never)?;
             let (_, spec) = keystroke(&rule["shortcut"])?;
             Some((command.to_owned(), spec))
         })

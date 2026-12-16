@@ -70,7 +70,12 @@ pub fn render(
     let new_projects = vec![
         Row::new(title("add-project-starts-in"))
             .description("Leave empty to use \"~/\" when the Add Project browser opens.")
-            .reset(view.reset_for("add-project-starts-in", "addProjectBaseDirectory", theme, cx))
+            .reset(view.reset_for(
+                "add-project-starts-in",
+                "addProjectBaseDirectory",
+                theme,
+                cx,
+            ))
             .control(base_field)
             .render(theme),
         view.switch_row(
@@ -453,12 +458,7 @@ fn snooze_presets(
                 }
             },
         );
-        let mut line = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .h(px(28.))
-            .child(when);
+        let mut line = div().flex().items_center().gap_2().h(px(28.)).child(when);
         match preset {
             Preset::After(minutes) => {
                 let (amount, unit) = split(*minutes);
@@ -503,7 +503,7 @@ fn snooze_presets(
                         .w(px(34.))
                         .h_full()
                         .when(disabled, |button| button.opacity(0.64))
-                        .when(!disabled, |button| button.cursor_pointer())
+                        .when(!disabled, Styled::cursor_pointer)
                         .child(icon(name, px(16.), theme.foreground))
                 };
                 line = line
@@ -540,11 +540,7 @@ fn snooze_presets(
                         if amount == 1 {
                             choices(&[("minutes", "minute"), ("hours", "hour"), ("days", "day")])
                         } else {
-                            choices(&[
-                                ("minutes", "minutes"),
-                                ("hours", "hours"),
-                                ("days", "days"),
-                            ])
+                            choices(&[("minutes", "minutes"), ("hours", "hours"), ("days", "days")])
                         },
                         144.,
                         theme,
@@ -597,18 +593,13 @@ fn snooze_presets(
                             .text_color(theme.muted_foreground)
                             .child("at"),
                     )
-                    .child(
-                        div()
-                            .relative()
-                            .child(time_field)
-                            .child(
-                                div()
-                                    .absolute()
-                                    .right(px(10.))
-                                    .top(px(7.))
-                                    .child(icon("clock", px(14.), theme.foreground)),
-                            ),
-                    );
+                    .child(div().relative().child(time_field).child(
+                        div().absolute().right(px(10.)).top(px(7.)).child(icon(
+                            "clock",
+                            px(14.),
+                            theme.foreground,
+                        )),
+                    ));
             }
         }
         let preview = crate::snooze::presets(Some(&encode(std::slice::from_ref(preset))), now)
@@ -732,7 +723,12 @@ impl SettingsView {
                 entries.push((
                     json!({ "instanceId": provider.instance_id, "model": model.slug }),
                     model.name.clone(),
-                    crate::ui::provider_icon(provider.instance_id.as_ref(), session, px(16.), theme),
+                    crate::ui::provider_icon(
+                        provider.instance_id.as_ref(),
+                        session,
+                        px(16.),
+                        theme,
+                    ),
                 ));
             }
         }
@@ -804,7 +800,8 @@ impl SettingsView {
                 options.push((value, label, Some(mark)));
             }
             for (index, (value, label, mark)) in options.into_iter().enumerate() {
-                let selected = matches(&value, &selection) || (value.is_null() && selection.is_null());
+                let selected =
+                    matches(&value, &selection) || (value.is_null() && selection.is_null());
                 rows.push(
                     widgets::menu_item(
                         SharedString::from(format!("{id}-model-{index}")),

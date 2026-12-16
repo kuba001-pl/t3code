@@ -35,13 +35,15 @@ struct DefaultRule {
 
 /// Command labels, groups, order and `DEFAULT_RESOLVED_KEYBINDINGS`, exported from the web.
 static META: LazyLock<Meta> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../../../assets/settings/keybindings.json")).unwrap_or(Meta {
-        order: Vec::new(),
-        group_of: Default::default(),
-        titles: Vec::new(),
-        labels: Default::default(),
-        defaults: Vec::new(),
-    })
+    serde_json::from_str(include_str!("../../../assets/settings/keybindings.json")).unwrap_or(
+        Meta {
+            order: Vec::new(),
+            group_of: Default::default(),
+            titles: Vec::new(),
+            labels: Default::default(),
+            defaults: Vec::new(),
+        },
+    )
 });
 
 /// `shortcutToKeybindingInput`.
@@ -99,7 +101,7 @@ fn key_caps(input: &str) -> Vec<String> {
         .split('+')
         .map(|part| {
             match (part, mac) {
-                ("mod", true) | ("meta", true) => "⌘",
+                ("mod" | "meta", true) => "⌘",
                 ("mod", false) | ("ctrl", _) => "Ctrl",
                 ("meta", false) => "Super",
                 ("shift", true) => "⇧",
@@ -157,8 +159,10 @@ fn rows(resolved: &[Value]) -> Vec<KbRow> {
             .find(|entry| entry.command == command && entry.key == key)
             .or_else(|| META.defaults.iter().find(|entry| entry.command == command))
             .map(|entry| (entry.key.clone(), entry.when.clone()));
-        let unassigned =
-            when == "false" && default.as_ref().is_some_and(|(default_key, _)| *default_key == key);
+        let unassigned = when == "false"
+            && default
+                .as_ref()
+                .is_some_and(|(default_key, _)| *default_key == key);
         if rows
             .iter()
             .any(|row| row.command == command && row.key == key && row.when == when)
@@ -200,7 +204,10 @@ fn group_of(command: &str) -> &str {
 pub fn recorded_key(event: &KeyDownEvent) -> Option<String> {
     let keys = &event.keystroke;
     let key = keys.key.as_str();
-    if matches!(key, "shift" | "control" | "alt" | "platform" | "function" | "") {
+    if matches!(
+        key,
+        "shift" | "control" | "alt" | "platform" | "function" | ""
+    ) {
         return None;
     }
     let mut parts = Vec::new();
@@ -240,18 +247,24 @@ impl SettingsView {
             "Unable to save keybinding"
         };
         self.session.update(cx, |session, cx| {
-            session.rpc(method, payload, cx, move |session, result, cx| match result {
-                Ok(value) => {
-                    if let Some(resolved) = value["keybindings"].as_array() {
-                        crate::keybindings::apply(resolved, cx);
-                        session.keybindings = Some(resolved.clone());
+            session.rpc(
+                method,
+                payload,
+                cx,
+                move |session, result, cx| match result {
+                    Ok(value) => {
+                        if let Some(resolved) = value["keybindings"].as_array() {
+                            crate::keybindings::apply(resolved, cx);
+                            session.keybindings = Some(resolved.clone());
+                        }
                     }
-                }
-                Err(error) => crate::toast::show(
-                    crate::toast::Toast::new(crate::toast::Kind::Error, failure).description(error),
-                    cx,
-                ),
-            });
+                    Err(error) => crate::toast::show(
+                        crate::toast::Toast::new(crate::toast::Kind::Error, failure)
+                            .description(error),
+                        cx,
+                    ),
+                },
+            );
         });
     }
 
@@ -292,7 +305,12 @@ pub fn render(
     window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
-    let resolved = view.session.read(cx).keybindings.clone().unwrap_or_default();
+    let resolved = view
+        .session
+        .read(cx)
+        .keybindings
+        .clone()
+        .unwrap_or_default();
     let query = view
         .inputs
         .get("keybindings-search")
@@ -322,25 +340,41 @@ pub fn render(
                 .h(px(34.))
                 .pl(px(10.))
                 .gap(px(8.))
-                .child(icon("search", px(14.), widgets::fade(theme.muted_foreground, 0.8)))
+                .child(icon(
+                    "search",
+                    px(14.),
+                    widgets::fade(theme.muted_foreground, 0.8),
+                ))
                 .child(div().flex_1().min_w_0().child(search)),
         )
         .child(
-            widgets::outline_button("keybindings-add", Some("plus"), "Add keybinding", false, theme)
-                .h(px(32.))
-                .opacity(0.64),
+            widgets::outline_button(
+                "keybindings-add",
+                Some("plus"),
+                "Add keybinding",
+                false,
+                theme,
+            )
+            .h(px(32.))
+            .opacity(0.64),
         )
         .child(
-            widgets::outline_button("keybindings-open-file", Some("file-braces"), "", false, theme)
-                .w(px(32.))
-                .h(px(32.))
-                .px_0()
-                .tooltip(crate::ui::tip("Open keybindings.json"))
-                .on_click(move |_, _, cx| {
-                    if let Some(path) = &config_path {
-                        cx.open_with_system(std::path::Path::new(path));
-                    }
-                }),
+            widgets::outline_button(
+                "keybindings-open-file",
+                Some("file-braces"),
+                "",
+                false,
+                theme,
+            )
+            .w(px(32.))
+            .h(px(32.))
+            .px_0()
+            .tooltip(crate::ui::tip("Open keybindings.json"))
+            .on_click(move |_, _, cx| {
+                if let Some(path) = &config_path {
+                    cx.open_with_system(std::path::Path::new(path));
+                }
+            }),
         );
     let warning = div()
         .id("keybindings-browser-warning")
@@ -427,7 +461,11 @@ fn keybinding_row(
                     .line_height(px(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
-                    .child(if row.source == "Project" { "Project" } else { "Custom" }),
+                    .child(if row.source == "Project" {
+                        "Project"
+                    } else {
+                        "Custom"
+                    }),
             )
         });
     let when_label = if row.when.is_empty() {
@@ -464,7 +502,11 @@ fn keybinding_row(
                     theme.foreground
                 })
                 .child(when_label)
-                .child(icon("chevron-down", px(14.), widgets::fade(theme.foreground, 0.6))),
+                .child(icon(
+                    "chevron-down",
+                    px(14.),
+                    widgets::fade(theme.foreground, 0.6),
+                )),
         );
     let menu_id = SharedString::from(format!("{id}-actions"));
     let open = view.open_menu.as_ref() == Some(&menu_id);
@@ -486,24 +528,48 @@ fn keybinding_row(
             if !default_when.is_empty() {
                 payload["when"] = Value::from(default_when);
             }
-            actions.push(menu_action(&id, "reset", "Reset to default", false, theme, cx, move |this, cx| {
-                this.keybinding_rpc("server.upsertKeybinding", payload.clone(), cx);
-            }));
+            actions.push(menu_action(
+                &id,
+                "reset",
+                "Reset to default",
+                false,
+                theme,
+                cx,
+                move |this, cx| {
+                    this.keybinding_rpc("server.upsertKeybinding", payload.clone(), cx);
+                },
+            ));
         }
         if can_unassign {
             // `onUnassign`: the default rule with `when: false`.
             let payload = json!({
                 "command": row.command, "key": row.key, "when": "false", "replace": target.clone(),
             });
-            actions.push(menu_action(&id, "unassign", "Unassign", true, theme, cx, move |this, cx| {
-                this.keybinding_rpc("server.upsertKeybinding", payload.clone(), cx);
-            }));
+            actions.push(menu_action(
+                &id,
+                "unassign",
+                "Unassign",
+                true,
+                theme,
+                cx,
+                move |this, cx| {
+                    this.keybinding_rpc("server.upsertKeybinding", payload.clone(), cx);
+                },
+            ));
         }
         if can_remove {
             let payload = target.clone();
-            actions.push(menu_action(&id, "remove", "Remove", true, theme, cx, move |this, cx| {
-                this.keybinding_rpc("server.removeKeybinding", payload.clone(), cx);
-            }));
+            actions.push(menu_action(
+                &id,
+                "remove",
+                "Remove",
+                true,
+                theme,
+                cx,
+                move |this, cx| {
+                    this.keybinding_rpc("server.removeKeybinding", payload.clone(), cx);
+                },
+            ));
         }
     }
     let row_group = SharedString::from(format!("{id}-row"));
@@ -511,7 +577,9 @@ fn keybinding_row(
         .relative()
         // The actions button shows while the row is hovered or its menu is open.
         .when(!open, |trigger| {
-            trigger.opacity(0.).group_hover(row_group.clone(), |style| style.opacity(1.))
+            trigger
+                .opacity(0.)
+                .group_hover(row_group.clone(), |style| style.opacity(1.))
         })
         .child(
             widgets::ghost_button(menu_id.clone(), None, None, 28., theme)
@@ -562,10 +630,16 @@ fn keybinding_row(
             .cursor_pointer()
             .hover(move |style| style.border_color(hover_border).bg(hover_bg))
             .when(row.unassigned, |pill| {
-                pill.text_sm().text_color(theme.muted_foreground).child("Unassigned")
+                pill.text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("Unassigned")
             })
             .when(!row.unassigned, |pill| {
-                pill.children(key_caps(&row.key).into_iter().map(|cap| widgets::kbd(cap, theme)))
+                pill.children(
+                    key_caps(&row.key)
+                        .into_iter()
+                        .map(|cap| widgets::kbd(cap, theme)),
+                )
             })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.recording = Some((command.clone(), key.clone(), when.clone()));
@@ -580,7 +654,14 @@ fn keybinding_row(
             Row::new("")
                 .title_element(title)
                 .description_element(when)
-                .control(div().flex().items_center().gap(px(6.)).child(actions_trigger).child(pill))
+                .control(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(actions_trigger)
+                        .child(pill),
+                )
                 .render(theme),
         )
         .into_any_element()

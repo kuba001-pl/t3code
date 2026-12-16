@@ -41,7 +41,7 @@ fn preview(dark: bool) -> Div {
             0x4f_46_e5,
         )
     };
-    let text = gpui_kit::Hsla::from(rgb(0x80_80_80)).opacity(0.251);
+    let text = Hsla::from(rgb(0x80_80_80)).opacity(0.251);
     let dot_line = |y: f32, color: u32| {
         [
             block(5., y, 3., 3., hex(color).opacity(0.55), 2.),
@@ -96,7 +96,14 @@ fn mode_card(
                     .left(px(122.))
                     .right_0()
                     .overflow_hidden()
-                    .child(div().absolute().left(px(-122.)).w(px(245.)).h(px(138.)).child(preview(true))),
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(-122.))
+                            .w(px(245.))
+                            .h(px(138.))
+                            .child(preview(true)),
+                    ),
             ),
     };
     let unselected_bg = if theme.is_dark() {
@@ -105,7 +112,10 @@ fn mode_card(
         theme.card.opacity(0.6)
     };
     div()
-        .id(SharedString::from(format!("appearance-mode-{}", mode.label())))
+        .id(SharedString::from(format!(
+            "appearance-mode-{}",
+            mode.label()
+        )))
         .flex()
         .flex_col()
         .flex_1()
@@ -122,7 +132,8 @@ fn mode_card(
                 .bg(theme.foreground.opacity(0.012))
         })
         .when(!selected, |card| {
-            card.border_color(widgets::fade(theme.border, 0.7)).bg(unselected_bg)
+            card.border_color(widgets::fade(theme.border, 0.7))
+                .bg(unselected_bg)
         })
         .on_click(cx.listener(move |_, _, _, cx| {
             crate::set_appearance_mode(mode, cx);
@@ -145,7 +156,11 @@ fn mode_card(
                 .text_xs()
                 .line_height(px(16.))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(if selected { theme.foreground } else { theme.muted_foreground })
+                .text_color(if selected {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                })
                 .child(mode.label()),
         )
         .into_any_element()
@@ -203,7 +218,11 @@ fn theme_card(theme: &Theme) -> AnyElement {
         .rounded(px(12.))
         .border_1()
         .border_color(widgets::fade(theme.border, 0.7))
-        .bg(if theme.is_dark() { hex(0x11_11_11).opacity(0.6) } else { theme.card })
+        .bg(if theme.is_dark() {
+            hex(0x11_11_11).opacity(0.6)
+        } else {
+            theme.card
+        })
         .child(
             div()
                 .flex()
@@ -252,15 +271,19 @@ impl SettingsView {
             Some(state) => state.clone(),
             None => {
                 let state = cx.new(|_| {
-                    SliderState::new().min(min).max(max).step(step).default_value(value)
+                    SliderState::new()
+                        .min(min)
+                        .max(max)
+                        .step(step)
+                        .default_value(value)
                 });
                 self.field_subscriptions.push(cx.subscribe_in(
                     &state,
                     window,
                     move |this, _, event: &SliderEvent, _, cx| {
-                        if let SliderEvent::Release(gpui_kit::component::slider::SliderValue::Single(
-                            value,
-                        )) = event
+                        if let SliderEvent::Release(
+                            gpui_kit::component::slider::SliderValue::Single(value),
+                        ) = event
                         {
                             this.update(vec![(key, Value::from(value.round() as i64))], cx);
                         }
@@ -335,12 +358,24 @@ pub fn render(
                         .flex()
                         .gap_2()
                         .child(
-                            widgets::outline_button("theme-create", Some("paintbrush"), "Create theme", true, theme)
-                                .opacity(0.64),
+                            widgets::outline_button(
+                                "theme-create",
+                                Some("paintbrush"),
+                                "Create theme",
+                                true,
+                                theme,
+                            )
+                            .opacity(0.64),
                         )
                         .child(
-                            widgets::outline_button("theme-add", Some("plus"), "Add theme", true, theme)
-                                .opacity(0.64),
+                            widgets::outline_button(
+                                "theme-add",
+                                Some("plus"),
+                                "Add theme",
+                                true,
+                                theme,
+                            )
+                            .opacity(0.64),
                         ),
                 ),
         )
@@ -348,11 +383,34 @@ pub fn render(
         .into_any_element();
 
     let contrast = view.slider_control(
-        "appearance-contrast", "appearanceContrast", 50., 200., 5., "%", window, cx,
+        "appearance-contrast",
+        "appearanceContrast",
+        50.,
+        200.,
+        5.,
+        "%",
+        window,
+        cx,
     );
-    let glass = view.slider_control("glass-opacity", "glassOpacity", 40., 100., 5., "%", window, cx);
+    let glass = view.slider_control(
+        "glass-opacity",
+        "glassOpacity",
+        40.,
+        100.,
+        5.,
+        "%",
+        window,
+        cx,
+    );
     let panel = view.slider_control(
-        "panel-animations", "panelAnimationDurationMs", 0., 400., 25., "ms", window, cx,
+        "panel-animations",
+        "panelAnimationDurationMs",
+        0.,
+        400.,
+        25.,
+        "ms",
+        window,
+        cx,
     );
     let advanced = vec![
         Row::new(title("panel-animations"))
@@ -488,7 +546,14 @@ pub fn render(
         );
         Row::new(title(id))
             .description(description.to_owned())
-            .control(div().flex().items_center().gap_2().child(field).child(select))
+            .control(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(field)
+                    .child(select),
+            )
             .render(theme)
     };
     let typography = vec![

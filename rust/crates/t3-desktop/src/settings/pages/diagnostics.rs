@@ -3,8 +3,7 @@
 
 use gpui_kit::{
     AnyElement, Context, FontWeight, Hsla, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, Window, div, px,
-    rgb,
+    Styled, Window, div, px, rgb,
 };
 use serde_json::{Value, json};
 
@@ -94,7 +93,10 @@ pub fn render(
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
     let snapshot = match view.loaded("telemetry") {
-        Some(Load::Ready(value)) => value.get("snapshot").cloned().unwrap_or_else(|| value.clone()),
+        Some(Load::Ready(value)) => value
+            .get("snapshot")
+            .cloned()
+            .unwrap_or_else(|| value.clone()),
         _ => Value::Null,
     };
     let failed = matches!(view.loaded("telemetry"), Some(Load::Failed(_)));
@@ -105,7 +107,9 @@ pub fn render(
             .map(|group| groups[group][key].as_f64().unwrap_or(0.))
             .sum()
     };
-    let native = snapshot["health"]["native"]["status"].as_str().unwrap_or("unavailable");
+    let native = snapshot["health"]["native"]["status"]
+        .as_str()
+        .unwrap_or("unavailable");
     let red: Hsla = rgb(0xfb_41_4a).into();
     let green: Hsla = rgb(0x00_bc_7d).into();
     let badge = if native == "running" || native == "ready" {
@@ -135,7 +139,14 @@ pub fn render(
                 .child(crate::ui::icon("activity", px(16.), theme.foreground))
                 .child("Resource monitor"),
         )
-        .child(div().flex().items_center().gap_2().child(badge).child(refresh));
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(badge)
+                .child(refresh),
+        );
     let rows = |tiles: Vec<AnyElement>| div().flex().children(tiles);
     let card = widgets::group(
         vec![
@@ -253,7 +264,7 @@ pub fn render(
                                 .gap_3()
                                 .p_5()
                                 .border_t_2()
-                                .border_color(gpui_kit::Hsla::from(rgb(accent)).opacity(0.6))
+                                .border_color(Hsla::from(rgb(accent)).opacity(0.6))
                                 .child(
                                     div()
                                         .flex()
@@ -368,8 +379,15 @@ pub fn render(
             .child(header)
             .child(card)
             .into_any_element(),
-        widgets::section("host-collection", "icon:gauge|Host & collection", Some(retry), None, collection, theme)
-            .into_any_element(),
+        widgets::section(
+            "host-collection",
+            "icon:gauge|Host & collection",
+            Some(retry),
+            None,
+            collection,
+            theme,
+        )
+        .into_any_element(),
     ];
     if failed {
         out.insert(

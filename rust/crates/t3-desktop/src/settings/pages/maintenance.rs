@@ -2,8 +2,7 @@
 
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window,
-    div, px,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use serde_json::Value;
 
@@ -11,8 +10,7 @@ use crate::settings::widgets::{self, Row};
 use crate::settings::{Page, SettingsView, page_section, title};
 use crate::theme::Theme;
 
-const CLEANUP_UNSUPPORTED: &str =
-    "Update the selected environments to use storage cleanup, or choose a machine that supports it.";
+const CLEANUP_UNSUPPORTED: &str = "Update the selected environments to use storage cleanup, or choose a machine that supports it.";
 
 /// `StorageCleanupUnavailable`: the notice above an empty group.
 pub fn cleanup_unavailable(id: &str, heading: &str, theme: &Theme) -> AnyElement {
@@ -95,7 +93,9 @@ pub fn render(
     ];
     let profile = view.str("backgroundActivityProfile", cx);
     let description = match profile.as_str() {
-        "performance" => "Allows scoped background probes while any subscribed client remains connected.",
+        "performance" => {
+            "Allows scoped background probes while any subscribed client remains connected."
+        }
         "battery-saver" => "Also pauses background probes when the host or client is on battery.",
         _ => "Pauses probes for idle clients, locked hosts, or low power mode.",
     };

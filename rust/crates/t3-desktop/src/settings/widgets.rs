@@ -91,7 +91,10 @@ pub fn section(
                         .gap_2()
                         .map(|heading| {
                             let title: SharedString = title.into();
-                            match title.strip_prefix("icon:").and_then(|rest| rest.split_once('|')) {
+                            match title
+                                .strip_prefix("icon:")
+                                .and_then(|rest| rest.split_once('|'))
+                            {
                                 Some((name, text)) => heading
                                     .child(icon(name, px(16.), theme.foreground))
                                     .child(SharedString::from(text.to_owned())),
@@ -181,11 +184,6 @@ impl Row {
 
     pub fn description_element(mut self, element: impl IntoElement) -> Self {
         self.description = Some(element.into_any_element());
-        self
-    }
-
-    pub fn status(mut self, element: impl IntoElement) -> Self {
-        self.status = Some(element.into_any_element());
         self
     }
 
@@ -298,7 +296,12 @@ impl Row {
 }
 
 /// `Switch`: a 30x18 pill, 2px inset, 14px thumb; `bg-input` off, `bg-primary` on.
-pub fn switch(id: impl Into<ElementId>, checked: bool, disabled: bool, theme: &Theme) -> Stateful<Div> {
+pub fn switch(
+    id: impl Into<ElementId>,
+    checked: bool,
+    disabled: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
     let thumb = if checked || !theme.is_dark() {
         theme.background
     } else {
@@ -314,9 +317,9 @@ pub fn switch(id: impl Into<ElementId>, checked: bool, disabled: bool, theme: &T
         .p(px(2.))
         .rounded_full()
         .bg(if checked { theme.primary } else { theme.input })
-        .when(checked, |track| track.justify_end())
+        .when(checked, Styled::justify_end)
         .when(disabled, |track| track.opacity(0.64))
-        .when(!disabled, |track| track.cursor_pointer())
+        .when(!disabled, Styled::cursor_pointer)
         .child(
             div()
                 .size(px(14.))
@@ -403,7 +406,11 @@ pub fn outline_button(
     } else {
         theme.accent
     };
-    let (height, pad, icon_size) = if small { (24., 8., 14.) } else { (28., 10., 16.) };
+    let (height, pad, icon_size) = if small {
+        (24., 8., 14.)
+    } else {
+        (28., 10., 16.)
+    };
     div()
         .id(id)
         .flex()
@@ -447,7 +454,7 @@ pub fn ghost_button(
         .gap_1()
         .h(px(height))
         .when(square, |button| button.w(px(height)))
-        .when(!square, |button| button.px_2())
+        .when(!square, Styled::px_2)
         .rounded(RADIUS)
         .text_xs()
         .line_height(px(16.))
@@ -495,21 +502,6 @@ pub fn badge(label: impl Into<SharedString>, color: Hsla, bg: Hsla) -> Div {
         .font_weight(FontWeight::MEDIUM)
         .text_color(color)
         .child(label.into())
-}
-
-/// `SettingsUnavailableGroup` / the empty and error states the web draws inside a group.
-pub fn notice(icon_name: &'static str, message: impl Into<SharedString>, tint: Hsla, theme: &Theme) -> Div {
-    div()
-        .flex()
-        .items_start()
-        .gap_2()
-        .px_4()
-        .py_3()
-        .text_xs()
-        .line_height(px(19.5))
-        .text_color(theme.muted_foreground)
-        .child(div().mt(px(2.)).child(icon(icon_name, px(14.), tint)))
-        .child(div().flex_1().child(message.into()))
 }
 
 /// `Empty` (`ui/empty.tsx`): an icon tile, a title and a description, centred.
@@ -620,7 +612,13 @@ pub fn menu_item(
             )
         })
         .children(lead)
-        .child(div().flex_1().min_w_0().whitespace_nowrap().child(label.into()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .whitespace_nowrap()
+                .child(label.into()),
+        )
 }
 
 /// The bordered box of `Input size="sm"`: 28px, `px-2.5`, text-sm.

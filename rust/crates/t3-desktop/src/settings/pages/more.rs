@@ -127,33 +127,30 @@ pub fn about(
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
     let version = env!("CARGO_PKG_VERSION");
-    let version_title = div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .child("Version")
-        .child(
-            div()
-                .id("app-version-copy")
-                .px_1()
-                .rounded(px(4.))
-                .text_size(px(11.))
-                .line_height(px(16.))
-                .font_family(crate::assets::MONO_FONT)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.muted_foreground)
-                .cursor_pointer()
-                .child(version)
-                .tooltip(crate::ui::tip("Copy version"))
-                .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(version.to_owned()));
-                    crate::toast::show(
-                        crate::toast::Toast::new(crate::toast::Kind::Success, "Version copied"),
-                        cx,
-                    );
-                }),
-        );
-    let open_url = |url: &'static str| move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| cx.open_url(url);
+    let version_title = div().flex().items_center().gap_2().child("Version").child(
+        div()
+            .id("app-version-copy")
+            .px_1()
+            .rounded(px(4.))
+            .text_size(px(11.))
+            .line_height(px(16.))
+            .font_family(crate::assets::MONO_FONT)
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.muted_foreground)
+            .cursor_pointer()
+            .child(version)
+            .tooltip(crate::ui::tip("Copy version"))
+            .on_click(move |_, _, cx| {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(version.to_owned()));
+                crate::toast::show(
+                    crate::toast::Toast::new(crate::toast::Kind::Success, "Version copied"),
+                    cx,
+                );
+            }),
+    );
+    let open_url = |url: &'static str| {
+        move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| cx.open_url(url)
+    };
     let app = vec![
         Row::new("")
             .title_element(version_title)
@@ -166,20 +163,36 @@ pub fn about(
                     .flex()
                     .gap_2()
                     .child(
-                        widgets::outline_button("mobile-ios", Some("apple"), "iPhone and iPad", false, theme)
-                            .on_click(open_url("https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824")),
+                        widgets::outline_button(
+                            "mobile-ios",
+                            Some("apple"),
+                            "iPhone and iPad",
+                            false,
+                            theme,
+                        )
+                        .on_click(open_url(
+                            "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824",
+                        )),
                     )
                     .child(
-                        widgets::outline_button("mobile-android", Some("android"), "Android", false, theme)
-                            .on_click(open_url(
-                                "https://play.google.com/store/apps/details?id=com.t3tools.t3code",
-                            )),
+                        widgets::outline_button(
+                            "mobile-android",
+                            Some("android"),
+                            "Android",
+                            false,
+                            theme,
+                        )
+                        .on_click(open_url(
+                            "https://play.google.com/store/apps/details?id=com.t3tools.t3code",
+                        )),
                     ),
             )
             .render(theme),
         Row::new(title("welcome-page"))
             .description("See your agents, import projects, and set up your phone.")
-            .control(widgets::outline_button("welcome-open", None, "Open", false, theme).opacity(0.64))
+            .control(
+                widgets::outline_button("welcome-open", None, "Open", false, theme).opacity(0.64),
+            )
             .render(theme),
     ];
     let legal = vec![
@@ -320,17 +333,21 @@ pub fn archived(
         None | Some(Load::Loading) => vec![page_section(
             "archive",
             "Archive",
-            vec![Row::new("Loading archived threads")
-                .description("Checking connected environments.")
-                .render(theme)],
+            vec![
+                Row::new("Loading archived threads")
+                    .description("Checking connected environments.")
+                    .render(theme),
+            ],
             theme,
         )],
         Some(Load::Failed(error)) => vec![page_section(
             "archive",
             "Archive",
-            vec![Row::new("Could not load archived threads")
-                .description(error)
-                .render(theme)],
+            vec![
+                Row::new("Could not load archived threads")
+                    .description(error)
+                    .render(theme),
+            ],
             theme,
         )],
         Some(Load::Ready(snapshot)) => {
@@ -341,8 +358,18 @@ pub fn archived(
                     "No archived threads",
                     "Threads you archive stay here and can be restored at any time.",
                     vec![
-                        tile("archive", "Archive a thread", "From its menu in the sidebar.", theme),
-                        tile("check-check", "Settled threads", "Cleared from Settled.", theme),
+                        tile(
+                            "archive",
+                            "Archive a thread",
+                            "From its menu in the sidebar.",
+                            theme,
+                        ),
+                        tile(
+                            "check-check",
+                            "Settled threads",
+                            "Cleared from Settled.",
+                            theme,
+                        ),
                     ],
                     theme,
                 )];
@@ -376,7 +403,12 @@ pub fn archived(
     }
 }
 
-fn archived_row(thread: &Value, now: i64, theme: &Theme, cx: &mut Context<SettingsView>) -> AnyElement {
+fn archived_row(
+    thread: &Value,
+    now: i64,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
     let id = thread["id"].as_str().unwrap_or_default().to_owned();
     let title_text = thread["title"].as_str().unwrap_or_default().to_owned();
     let archived_at = thread["archivedAt"]
@@ -389,71 +421,76 @@ fn archived_row(thread: &Value, now: i64, theme: &Theme, cx: &mut Context<Settin
         crate::time::relative_ago(archived_at, now),
         crate::time::relative_ago(created_at, now)
     );
-    let action = |kind: &'static str, icon_name: &'static str, label: &'static str, destructive: bool| {
-        let id = id.clone();
-        let hover = theme.accent;
-        div()
-            .id(SharedString::from(format!("archived-{kind}-{id}")))
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(28.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(if destructive {
-                widgets::fade(theme.destructive, 0.32)
-            } else {
-                theme.input
-            })
-            .bg(widgets::field_bg(theme))
-            .cursor_pointer()
-            .hover(move |style| style.bg(hover))
-            .child(icon(
-                icon_name,
-                px(14.),
-                if destructive { theme.error_foreground } else { theme.foreground },
-            ))
-            .tooltip(crate::ui::tip(label))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                let payload = json!({
-                    "type": kind,
-                    "commandId": uuid::Uuid::new_v4().to_string(),
-                    "threadId": id,
-                });
-                let view = cx.entity().downgrade();
-                this.session.update(cx, |session, cx| {
-                    session.rpc(
-                        t3_client::t3_protocol::methods::DISPATCH_COMMAND,
-                        payload,
-                        cx,
-                        move |_, result, cx| {
-                            if let Err(error) = result {
-                                crate::toast::show(
-                                    crate::toast::Toast::new(
-                                        crate::toast::Kind::Error,
-                                        if kind == "thread.delete" {
-                                            "Failed to delete thread"
-                                        } else {
-                                            "Failed to unarchive thread"
-                                        },
-                                    )
-                                    .description(error),
-                                    cx,
-                                );
-                            }
-                            let _ = view.update(cx, |view, cx| {
-                                view.reload(
-                                    "archived",
-                                    "orchestration.getArchivedShellSnapshot",
-                                    json!({}),
-                                    cx,
-                                );
-                            });
-                        },
-                    );
-                });
-            }))
-    };
+    let action =
+        |kind: &'static str, icon_name: &'static str, label: &'static str, destructive: bool| {
+            let id = id.clone();
+            let hover = theme.accent;
+            div()
+                .id(SharedString::from(format!("archived-{kind}-{id}")))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(28.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(if destructive {
+                    widgets::fade(theme.destructive, 0.32)
+                } else {
+                    theme.input
+                })
+                .bg(widgets::field_bg(theme))
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .child(icon(
+                    icon_name,
+                    px(14.),
+                    if destructive {
+                        theme.error_foreground
+                    } else {
+                        theme.foreground
+                    },
+                ))
+                .tooltip(crate::ui::tip(label))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let payload = json!({
+                        "type": kind,
+                        "commandId": uuid::Uuid::new_v4().to_string(),
+                        "threadId": id,
+                    });
+                    let view = cx.entity().downgrade();
+                    this.session.update(cx, |session, cx| {
+                        session.rpc(
+                            t3_client::t3_protocol::methods::DISPATCH_COMMAND,
+                            payload,
+                            cx,
+                            move |_, result, cx| {
+                                if let Err(error) = result {
+                                    crate::toast::show(
+                                        crate::toast::Toast::new(
+                                            crate::toast::Kind::Error,
+                                            if kind == "thread.delete" {
+                                                "Failed to delete thread"
+                                            } else {
+                                                "Failed to unarchive thread"
+                                            },
+                                        )
+                                        .description(error),
+                                        cx,
+                                    );
+                                }
+                                let _ = view.update(cx, |view, cx| {
+                                    view.reload(
+                                        "archived",
+                                        "orchestration.getArchivedShellSnapshot",
+                                        json!({}),
+                                        cx,
+                                    );
+                                });
+                            },
+                        );
+                    });
+                }))
+        };
     Row::new(title_text)
         .description(description)
         .control(
@@ -523,7 +560,8 @@ pub fn licenses(
                         .flex()
                         .flex_col()
                         .when(index > 0, |row| {
-                            row.border_t_1().border_color(widgets::fade(theme.border, 0.5))
+                            row.border_t_1()
+                                .border_color(widgets::fade(theme.border, 0.5))
                         })
                         .child(
                             div()
@@ -534,9 +572,15 @@ pub fn licenses(
                                 .h(px(36.))
                                 .px_4()
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(&id, cx)))
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.toggle_fold(&id, cx)),
+                                )
                                 .child(icon(
-                                    if open { "chevron-down" } else { "chevron-right" },
+                                    if open {
+                                        "chevron-down"
+                                    } else {
+                                        "chevron-right"
+                                    },
                                     px(14.),
                                     theme.muted_foreground,
                                 ))
@@ -562,7 +606,9 @@ pub fn licenses(
                                     .text_xs()
                                     .font_family(crate::assets::MONO_FONT)
                                     .text_color(theme.muted_foreground)
-                                    .child(entry["noticeText"].as_str().unwrap_or_default().to_owned()),
+                                    .child(
+                                        entry["noticeText"].as_str().unwrap_or_default().to_owned(),
+                                    ),
                             )
                         })
                 }))

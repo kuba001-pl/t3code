@@ -270,8 +270,6 @@ pub struct SearchItem {
     pub title: String,
     pub to: String,
     #[serde(default)]
-    pub target_id: Option<String>,
-    #[serde(default)]
     pub search_terms: Vec<String>,
     #[serde(default)]
     pub secondary: bool,
@@ -378,7 +376,10 @@ pub fn available(item: &SearchItem, settings: &Value) -> bool {
 
 /// Every search item this client lists, in the web's order.
 pub fn search_items(settings: &Value) -> Vec<&'static SearchItem> {
-    SEARCH.iter().filter(|item| available(item, settings)).collect()
+    SEARCH
+        .iter()
+        .filter(|item| available(item, settings))
+        .collect()
 }
 
 /// A page's server data.
@@ -403,12 +404,6 @@ pub enum SettingsEvent {
 #[derive(Clone)]
 pub enum ConfirmAction {
     RestoreDefaults,
-    /// A server call, then a reload of the page data under `reload`.
-    Rpc {
-        method: &'static str,
-        payload: Value,
-        reload: Option<String>,
-    },
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -500,31 +495,6 @@ impl SettingsView {
                 self.inputs.clear();
                 cx.notify();
             }
-            ConfirmAction::Rpc {
-                method,
-                payload,
-                reload,
-            } => {
-                let view = cx.entity().downgrade();
-                self.session.update(cx, |session, cx| {
-                    session.rpc(method, payload, cx, move |_, result, cx| {
-                        if let Err(error) = &result {
-                            crate::toast::show(
-                                crate::toast::Toast::new(crate::toast::Kind::Error, "Action failed")
-                                    .description(error.clone()),
-                                cx,
-                            );
-                        }
-                        if let Some(key) = reload {
-                            let _ = view.update(cx, |view, cx| {
-                                view.data.remove(&key);
-                                pages::opened(view, cx);
-                                cx.notify();
-                            });
-                        }
-                    });
-                });
-            }
         }
     }
 
@@ -580,8 +550,9 @@ impl SettingsView {
     /// `updateSettings(patch)`: client keys save on this device, the rest go to the server
     /// (shown at once, put back with "Setting not saved" if the server refuses).
     pub fn update(&mut self, patch: Vec<(&str, Value)>, cx: &mut Context<Self>) {
-        let (client, server): (Vec<_>, Vec<_>) =
-            patch.into_iter().partition(|(key, _)| store::is_client_key(key));
+        let (client, server): (Vec<_>, Vec<_>) = patch
+            .into_iter()
+            .partition(|(key, _)| store::is_client_key(key));
         if !client.is_empty() {
             store::set_client(
                 client
@@ -647,14 +618,26 @@ impl SettingsView {
     }
 
     /// Calls a read the page shows, once per key until `reload`.
-    pub fn load(&mut self, key: &str, method: &'static str, payload: Value, cx: &mut Context<Self>) {
+    pub fn load(
+        &mut self,
+        key: &str,
+        method: &'static str,
+        payload: Value,
+        cx: &mut Context<Self>,
+    ) {
         if self.data.contains_key(key) {
             return;
         }
         self.reload(key, method, payload, cx);
     }
 
-    pub fn reload(&mut self, key: &str, method: &'static str, payload: Value, cx: &mut Context<Self>) {
+    pub fn reload(
+        &mut self,
+        key: &str,
+        method: &'static str,
+        payload: Value,
+        cx: &mut Context<Self>,
+    ) {
         self.data.entry(key.to_owned()).or_insert(Load::Loading);
         let key = key.to_owned();
         let view = cx.entity().downgrade();
@@ -836,7 +819,10 @@ impl SettingsView {
                 self.focus_search(window, cx);
                 cx.stop_propagation();
             }
-            "/" if !keys.modifiers.secondary(cx) && !keys.modifiers.alt && !text_focused(window, cx, self) => {
+            "/" if !keys.modifiers.secondary(cx)
+                && !keys.modifiers.alt
+                && !text_focused(window, cx, self) =>
+            {
                 self.focus_search(window, cx);
                 cx.stop_propagation();
             }
@@ -899,7 +885,11 @@ impl SettingsView {
             .px_2()
             .rounded(RADIUS)
             .hover(move |style| style.bg(row_hover))
-            .child(icon("search", px(16.), fade(theme.sidebar_muted_foreground, 0.8)))
+            .child(icon(
+                "search",
+                px(16.),
+                fade(theme.sidebar_muted_foreground, 0.8),
+            ))
             .child(
                 div().flex_1().min_w_0().child(
                     Input::new(&self.search)
@@ -1197,7 +1187,11 @@ impl SettingsView {
             let open = this.open_menu.as_ref() == Some(&menu_id);
             let trigger = widgets::outline_button(menu_id.clone(), None, label, false, theme)
                 .gap_1()
-                .child(icon("chevron-down", px(14.), widgets::fade(theme.muted_foreground, 0.7)))
+                .child(icon(
+                    "chevron-down",
+                    px(14.),
+                    fade(theme.muted_foreground, 0.7),
+                ))
                 .on_click(cx.listener({
                     let menu_id = menu_id.clone();
                     move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
@@ -1262,12 +1256,22 @@ impl SettingsView {
             .gap_y_1()
             .px_4()
             .child(word("Applying settings for"))
-            .child(menu(self, "scope-project", "All projects".into(), project_options, cx))
+            .child(menu(
+                self,
+                "scope-project",
+                "All projects".into(),
+                project_options,
+                cx,
+            ))
             .child(word(if on { "on" } else { "across" }))
             .child(menu(
                 self,
                 "scope-environment",
-                if on { environment } else { "All environments".into() },
+                if on {
+                    environment
+                } else {
+                    "All environments".into()
+                },
                 environment_options,
                 cx,
             ))
@@ -1346,7 +1350,10 @@ impl Render for SettingsView {
                     .overflow_hidden()
                     .rounded(if inset > px(0.) { RADIUS_2XL } else { px(0.) })
                     .when(inset > px(0.), |popup| {
-                        popup.border_1().border_color(theme.border).shadow(vec![shadow])
+                        popup
+                            .border_1()
+                            .border_color(theme.border)
+                            .shadow(vec![shadow])
                     })
                     .bg(theme.background)
                     .text_color(theme.foreground)
@@ -1404,7 +1411,11 @@ impl Render for SettingsView {
                     ),
             )
             .with_animation(
-                if leaving { "settings-leave" } else { "settings-enter" },
+                if leaving {
+                    "settings-leave"
+                } else {
+                    "settings-enter"
+                },
                 Animation::new(MOTION).with_easing(crate::toast::cubic_bezier(0., 0., 0.58, 1.)),
                 move |modal, delta| modal.opacity(if leaving { 1. - delta } else { delta }),
             )
@@ -1412,12 +1423,7 @@ impl Render for SettingsView {
 }
 
 /// A page section: the shared row group under a title.
-pub fn page_section(
-    id: &str,
-    title: &str,
-    rows: Vec<AnyElement>,
-    theme: &Theme,
-) -> AnyElement {
+pub fn page_section(id: &str, title: &str, rows: Vec<AnyElement>, theme: &Theme) -> AnyElement {
     widgets::section(
         SharedString::from(id.to_owned()),
         title.to_owned(),
@@ -1428,4 +1434,3 @@ pub fn page_section(
     )
     .into_any_element()
 }
-

@@ -19,8 +19,8 @@ use crate::theme::{RADIUS, RADIUS_2XL, RADIUS_XL, SIDEBAR_WIDTH};
 use crate::thread_view::ThreadView;
 use crate::ui::{ButtonKind, button, icon, theme};
 use crate::{
-    NewLocalThread, OpenSettings, PinThread, SettleThread, TogglePalette, ToggleRightPanel, ToggleSidebar,
-    UndoThreadAction,
+    NewLocalThread, OpenSettings, PinThread, SettleThread, TogglePalette, ToggleRightPanel,
+    ToggleSidebar, UndoThreadAction,
 };
 
 pub struct Workspace {
@@ -292,7 +292,12 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn close_palette(&mut self, focus_composer: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn close_palette(
+        &mut self,
+        focus_composer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self._palette_events = None;
         if let Some(palette) = self.palette.take() {
             palette.update(cx, Palette::leave);

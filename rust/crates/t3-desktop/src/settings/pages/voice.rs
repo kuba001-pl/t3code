@@ -18,7 +18,11 @@ fn inert_select(icon_name: &'static str, label: &str, theme: &Theme) -> AnyEleme
         .opacity(0.64)
         .child(widgets::select_trigger(
             SharedString::from(format!("voice-{label}")),
-            Some(icon(icon_name, px(16.), theme.foreground).opacity(0.8).into_any_element()),
+            Some(
+                icon(icon_name, px(16.), theme.foreground)
+                    .opacity(0.8)
+                    .into_any_element(),
+            ),
             label.to_owned(),
             160.,
             theme,
@@ -35,7 +39,11 @@ pub fn render(
     let words: Vec<String> = view
         .value("speechCustomWords", cx)
         .as_array()
-        .map(|list| list.iter().filter_map(|word| word.as_str().map(str::to_owned)).collect())
+        .map(|list| {
+            list.iter()
+                .filter_map(|word| word.as_str().map(str::to_owned))
+                .collect()
+        })
         .unwrap_or_default();
     let draft = view
         .inputs
@@ -58,44 +66,61 @@ pub fn render(
             };
             let text = input.read(cx).value().to_string();
             let mut next = words.clone();
-            for word in text.split(',').map(str::trim).filter(|word| !word.is_empty()) {
-                if !next.iter().any(|existing| existing.eq_ignore_ascii_case(word)) {
+            for word in text
+                .split(',')
+                .map(str::trim)
+                .filter(|word| !word.is_empty())
+            {
+                if !next
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(word))
+                {
                     next.push(word.to_owned());
                 }
             }
             input.update(cx, |input, cx| input.set_value("", window, cx));
             this.update(
-                vec![("speechCustomWords", Value::Array(next.into_iter().map(Value::from).collect()))],
+                vec![(
+                    "speechCustomWords",
+                    Value::Array(next.into_iter().map(Value::from).collect()),
+                )],
                 cx,
             );
         }
     };
     let can_add = !draft.trim().is_empty();
-    let chips = div().flex().flex_wrap().gap_1().children(words.iter().enumerate().map(|(index, word)| {
-        let remaining: Vec<Value> = words
-            .iter()
-            .enumerate()
-            .filter(|(at, _)| *at != index)
-            .map(|(_, word)| Value::from(word.clone()))
-            .collect();
-        div()
-            .id(SharedString::from(format!("speech-word-{index}")))
-            .flex()
-            .items_center()
-            .gap_1()
-            .h(px(24.))
-            .px_2()
-            .rounded(px(6.))
-            .bg(theme.foreground.opacity(0.04))
-            .text_xs()
-            .text_color(theme.foreground)
-            .child(word.clone())
-            .child(icon("x", px(12.), theme.muted_foreground))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.update(vec![("speechCustomWords", Value::Array(remaining.clone()))], cx);
-            }))
-    }));
+    let chips = div()
+        .flex()
+        .flex_wrap()
+        .gap_1()
+        .children(words.iter().enumerate().map(|(index, word)| {
+            let remaining: Vec<Value> = words
+                .iter()
+                .enumerate()
+                .filter(|(at, _)| *at != index)
+                .map(|(_, word)| Value::from(word.clone()))
+                .collect();
+            div()
+                .id(SharedString::from(format!("speech-word-{index}")))
+                .flex()
+                .items_center()
+                .gap_1()
+                .h(px(24.))
+                .px_2()
+                .rounded(px(6.))
+                .bg(theme.foreground.opacity(0.04))
+                .text_xs()
+                .text_color(theme.foreground)
+                .child(word.clone())
+                .child(icon("x", px(12.), theme.muted_foreground))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.update(
+                        vec![("speechCustomWords", Value::Array(remaining.clone()))],
+                        cx,
+                    );
+                }))
+        }));
     let dictionary = Row::new(title("speech-dictionary"))
         .description("Names and terms to spell your way, saved on this device.")
         .children(
@@ -116,18 +141,24 @@ pub fn render(
                                 .child(div().flex_1().child(input)),
                         )
                         .child(
-                            widgets::outline_button("speech-add-word", Some("plus"), "Add", false, theme)
-                                .h(px(32.))
-                                .w(px(72.))
-                                .when_else(
-                                    can_add,
-                                    |button| {
-                                        button.on_click(cx.listener(move |this, _, window, cx| {
-                                            add_words(this, window, cx);
-                                        }))
-                                    },
-                                    |button| button.opacity(0.64),
-                                ),
+                            widgets::outline_button(
+                                "speech-add-word",
+                                Some("plus"),
+                                "Add",
+                                false,
+                                theme,
+                            )
+                            .h(px(32.))
+                            .w(px(72.))
+                            .when_else(
+                                can_add,
+                                |button| {
+                                    button.on_click(cx.listener(move |this, _, window, cx| {
+                                        add_words(this, window, cx);
+                                    }))
+                                },
+                                |button| button.opacity(0.64),
+                            ),
                         ),
                 )
                 .child(chips),
@@ -162,8 +193,17 @@ pub fn render(
 }
 
 trait WhenElse: Sized {
-    fn when_else(self, condition: bool, then: impl FnOnce(Self) -> Self, otherwise: impl FnOnce(Self) -> Self) -> Self {
-        if condition { then(self) } else { otherwise(self) }
+    fn when_else(
+        self,
+        condition: bool,
+        then: impl FnOnce(Self) -> Self,
+        otherwise: impl FnOnce(Self) -> Self,
+    ) -> Self {
+        if condition {
+            then(self)
+        } else {
+            otherwise(self)
+        }
     }
 }
 

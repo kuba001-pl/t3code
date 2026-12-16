@@ -38,7 +38,7 @@ pub fn render(
     // `bg-diff-deletion` / `bg-diff-addition`, blue-orange drawn addition first.
     let dark = theme.is_dark();
     let red = rgb(if dark { 0xfb_41_4a } else { 0xe7_00_0b }).into();
-    let green = rgb(if dark { 0x00_bc_7d } else { 0x00_bc_7d }).into();
+    let green = rgb(0x00_bc_7d).into();
     let blue = rgb(if dark { 0x60_a5_fa } else { 0x25_63_eb }).into();
     let orange = rgb(if dark { 0xfb_92_3c } else { 0xea_58_0c }).into();
     let colors = Row::new(title("diff-color-scheme"))

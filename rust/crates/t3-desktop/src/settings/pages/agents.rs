@@ -1,7 +1,6 @@
 //! Projects (`ProjectsSettings` with no project chosen), Scheduled tasks
 //! (`ScheduledTasksSettings`) and Tools (`ToolsSettingsPanel`).
 
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
@@ -61,18 +60,30 @@ pub fn projects(
         )
         .child(
             div().mt(px(28.)).child(
-                widgets::outline_button("projects-add", Some("folder-plus"), "Add project", false, theme)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.session.update(cx, |_, cx| cx.emit(crate::session::OpenAddProject));
-                    })),
+                widgets::outline_button(
+                    "projects-add",
+                    Some("folder-plus"),
+                    "Add project",
+                    false,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.session
+                        .update(cx, |_, cx| cx.emit(crate::session::OpenAddProject));
+                })),
             ),
         )
         .into_any_element();
     let import = widgets::group(
-        vec![Row::new("Import projects and their threads")
-            .description(environment)
-            .control(widgets::outline_button("projects-import", None, "Open", false, theme).opacity(0.64))
-            .render(theme)],
+        vec![
+            Row::new("Import projects and their threads")
+                .description(environment)
+                .control(
+                    widgets::outline_button("projects-import", None, "Open", false, theme)
+                        .opacity(0.64),
+                )
+                .render(theme),
+        ],
         theme,
     )
     .into_any_element();
@@ -80,7 +91,7 @@ pub fn projects(
         .into_iter()
         .map(|project| {
             let (id, title, root) = (
-                project.id.to_string(),
+                project.id.clone(),
                 project.title.clone(),
                 project.workspace_root.clone(),
             );
@@ -94,7 +105,12 @@ pub fn projects(
                 .px_4()
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
-                .child(crate::project_icon::project_icon(Some(&project), &title, px(16.), theme))
+                .child(crate::project_icon::project_icon(
+                    Some(&project),
+                    &title,
+                    px(16.),
+                    theme,
+                ))
                 .child(
                     div()
                         .text_sm()
@@ -128,8 +144,19 @@ pub fn projects(
                 .child("No actions configured.")
                 .into_any_element(),
             Row::new("Add action")
-                .description("Runs in each project's checkout or worktree, with an optional shortcut.")
-                .control(widgets::outline_button("projects-add-action", Some("plus"), "Add", false, theme).opacity(0.64))
+                .description(
+                    "Runs in each project's checkout or worktree, with an optional shortcut.",
+                )
+                .control(
+                    widgets::outline_button(
+                        "projects-add-action",
+                        Some("plus"),
+                        "Add",
+                        false,
+                        theme,
+                    )
+                    .opacity(0.64),
+                )
                 .render(theme),
         ],
         theme,
@@ -169,10 +196,16 @@ pub fn scheduled_tasks(
         Some(Load::Ready(_)) => Row::new(format!("No tasks on {environment}")).render(theme),
         _ => Row::new(format!("Loading scheduled tasks on {environment}")).render(theme),
     };
-    let new_task = widgets::ghost_button("scheduled-new", Some("plus"), Some("New task".into()), 24., theme)
-        .text_color(theme.muted_foreground)
-        .opacity(0.64)
-        .into_any_element();
+    let new_task = widgets::ghost_button(
+        "scheduled-new",
+        Some("plus"),
+        Some("New task".into()),
+        24.,
+        theme,
+    )
+    .text_color(theme.muted_foreground)
+    .opacity(0.64)
+    .into_any_element();
     let _ = cx;
     vec![
         widgets::section(
@@ -213,7 +246,8 @@ pub fn tools(
                     .flex()
                     .flex_col()
                     .children(servers.iter().map(|server| {
-                        Row::new(server["name"].as_str().unwrap_or_default().to_owned()).render(theme)
+                        Row::new(server["name"].as_str().unwrap_or_default().to_owned())
+                            .render(theme)
                     }))
                     .into_any_element()
             }
@@ -226,24 +260,27 @@ pub fn tools(
     let found: Vec<AnyElement> = match view.loaded("agent-mcp") {
         Some(Load::Ready(value)) => {
             let servers = value["servers"].as_array().cloned().unwrap_or_default();
-            let mut rows = vec![div()
-                .flex()
-                .items_center()
-                .h(px(33.))
-                .px_4()
-                .text_xs()
-                .text_color(widgets::fade(theme.muted_foreground, 0.75))
-                .child(div().w(px(200.)).child("Server"))
-                .child(div().w(px(352.)).child("Address or command"))
-                .child(div().child("From"))
-                .into_any_element()];
+            let mut rows = vec![
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(33.))
+                    .px_4()
+                    .text_xs()
+                    .text_color(widgets::fade(theme.muted_foreground, 0.75))
+                    .child(div().w(px(200.)).child("Server"))
+                    .child(div().w(px(352.)).child("Address or command"))
+                    .child(div().child("From"))
+                    .into_any_element(),
+            ];
             rows.extend(servers.iter().map(|server| {
                 let transport = &server["transport"];
                 let http = transport["type"] == "http";
                 let summary = if http {
                     transport["url"].as_str().unwrap_or_default().to_owned()
                 } else {
-                    let mut parts = vec![transport["command"].as_str().unwrap_or_default().to_owned()];
+                    let mut parts =
+                        vec![transport["command"].as_str().unwrap_or_default().to_owned()];
                     if let Some(args) = transport["args"].as_array() {
                         parts.extend(args.iter().filter_map(Value::as_str).map(str::to_owned));
                     }
@@ -271,7 +308,11 @@ pub fn tools(
                             .items_center()
                             .gap_2()
                             .w(px(200.))
-                            .child(icon(if http { "globe" } else { "terminal" }, px(16.), theme.foreground))
+                            .child(icon(
+                                if http { "globe" } else { "terminal" },
+                                px(16.),
+                                theme.foreground,
+                            ))
                             .child(
                                 div()
                                     .text_sm()
@@ -299,20 +340,28 @@ pub fn tools(
                             .text_color(theme.muted_foreground)
                             .child(agents.join(", ")),
                     )
-                    .child(widgets::outline_button(
-                        SharedString::from(format!("mcp-add-{}", server["name"].as_str().unwrap_or_default())),
-                        None,
-                        "Add",
-                        false,
-                        theme,
-                    ).opacity(0.64))
+                    .child(
+                        widgets::outline_button(
+                            SharedString::from(format!(
+                                "mcp-add-{}",
+                                server["name"].as_str().unwrap_or_default()
+                            )),
+                            None,
+                            "Add",
+                            false,
+                            theme,
+                        )
+                        .opacity(0.64),
+                    )
                     .into_any_element()
             }));
             rows
         }
-        Some(Load::Failed(error)) => vec![Row::new("Found in your agents")
-            .description(error.clone())
-            .render(theme)],
+        Some(Load::Failed(error)) => vec![
+            Row::new("Found in your agents")
+                .description(error.clone())
+                .render(theme),
+        ],
         _ => vec![div().h(px(66.)).into_any_element()],
     };
     let source = view.select(

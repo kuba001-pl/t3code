@@ -113,8 +113,3 @@ pub fn set_client(entries: Vec<(String, Value)>, cx: &mut App) {
     }
     settings.save();
 }
-
-/// A dot path into a JSON value (`storageCleanup.logsAfterDays`).
-pub fn at<'a>(value: &'a Value, path: &str) -> &'a Value {
-    path.split('.').fold(value, |value, part| &value[part])
-}

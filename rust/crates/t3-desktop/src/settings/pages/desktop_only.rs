@@ -80,8 +80,14 @@ pub fn browser(
             "Profiles separate cookies and logins. Incognito data is cleared when the app closes.",
         )
         .control(
-            widgets::outline_button("browser-add-profile", Some("plus"), "Add profile", false, theme)
-                .opacity(0.64),
+            widgets::outline_button(
+                "browser-add-profile",
+                Some("plus"),
+                "Add profile",
+                false,
+                theme,
+            )
+            .opacity(0.64),
         )
         .children(
             div().pt_3().pb_2().child(
@@ -131,7 +137,10 @@ pub fn browser(
         .disabled(true)
         .render(theme);
     let viewport = view.value("browserDefaultViewport", cx);
-    let zoom = view.value("browserDefaultZoomFactor", cx).as_f64().unwrap_or(1.);
+    let zoom = view
+        .value("browserDefaultZoomFactor", cx)
+        .as_f64()
+        .unwrap_or(1.);
     let appearance = match view.str("browserDefaultAppearance", cx).as_str() {
         "light" => "Light",
         "dark" => "Dark",

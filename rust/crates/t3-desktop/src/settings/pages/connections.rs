@@ -41,7 +41,11 @@ fn base_url(view: &SettingsView, cx: &gpui_kit::App) -> String {
         .clone()
         .map(|url| {
             let url = url.to_string();
-            if url.ends_with('/') { url } else { format!("{url}/") }
+            if url.ends_with('/') {
+                url
+            } else {
+                format!("{url}/")
+            }
         })
         .unwrap_or_default()
 }
@@ -52,7 +56,12 @@ pub fn environments(
     _window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
-    let label = view.session.read(cx).environment_label.clone().unwrap_or_default();
+    let label = view
+        .session
+        .read(cx)
+        .environment_label
+        .clone()
+        .unwrap_or_default();
     let list = view.unfolded.contains("environments-list");
     let toggle = |id: &'static str, text: &'static str, active: bool| {
         div()
@@ -66,7 +75,9 @@ pub fn environments(
             .font_weight(FontWeight::MEDIUM)
             .cursor_pointer()
             .when(active, |toggle| {
-                toggle.bg(theme.foreground.opacity(0.078)).text_color(theme.foreground)
+                toggle
+                    .bg(theme.foreground.opacity(0.078))
+                    .text_color(theme.foreground)
             })
             .when(!active, |toggle| toggle.text_color(theme.muted_foreground))
             .child(text)
@@ -95,12 +106,14 @@ pub fn environments(
                         .p(px(2.))
                         .rounded(px(8.))
                         .bg(theme.foreground.opacity(0.043))
-                        .child(toggle("environments-map", "Map", !list).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.unfolded.remove("environments-list");
-                                cx.notify();
-                            },
-                        )))
+                        .child(
+                            toggle("environments-map", "Map", !list).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.unfolded.remove("environments-list");
+                                    cx.notify();
+                                },
+                            )),
+                        )
                         .child(toggle("environments-list-toggle", "List", list).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.unfolded.insert("environments-list".into());
@@ -202,7 +215,11 @@ pub fn environments(
                     .child(
                         widgets::field(theme, Some(192.))
                             .gap_2()
-                            .child(icon("search", px(16.), widgets::fade(theme.muted_foreground, 0.8)))
+                            .child(icon(
+                                "search",
+                                px(16.),
+                                widgets::fade(theme.muted_foreground, 0.8),
+                            ))
                             .child(
                                 div()
                                     .text_color(theme.muted_foreground)
@@ -256,7 +273,9 @@ pub fn environments(
                             .px(px(16.))
                             .rounded_full()
                             .border_1()
-                            .border_color(gpui_kit::Hsla::from(gpui_kit::rgb(0x00_bc_7c)).opacity(0.7))
+                            .border_color(
+                                gpui_kit::Hsla::from(gpui_kit::rgb(0x00_bc_7c)).opacity(0.7),
+                            )
                             .bg(theme.background)
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
@@ -357,7 +376,11 @@ pub fn access(
         Some(Load::Ready(value)) => value["permissions"]
             .as_array()
             .or_else(|| value["scopes"].as_array())
-            .map(|list| list.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect()),
+            .map(|list| {
+                list.iter()
+                    .filter_map(|s| s.as_str().map(str::to_owned))
+                    .collect()
+            }),
         _ => None,
     };
     let copy = |id: &'static str, label: &'static str, text: String| {
@@ -387,11 +410,11 @@ pub fn access(
                 .text_xs()
                 .line_height(px(16.))
                 .child(div().text_color(theme.foreground).child(*title))
-                .child(
-                    div()
-                        .text_color(theme.muted_foreground)
-                        .child(if allowed { "Allowed" } else { "Not allowed" }),
-                )
+                .child(div().text_color(theme.muted_foreground).child(if allowed {
+                    "Allowed"
+                } else {
+                    "Not allowed"
+                }))
         }));
     let rows = vec![
         Row::new("Version")
@@ -495,11 +518,22 @@ pub fn access(
                 .text_color(theme.foreground)
                 .child("Authorized clients"),
         )
-        .child(div().text_xs().text_color(theme.muted_foreground).child(clients))
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(clients),
+        )
         .child(div().flex_1())
         .child(
-            widgets::outline_button("access-mcp", Some("plug"), "Use in another app (MCP)", true, theme)
-                .opacity(0.64),
+            widgets::outline_button(
+                "access-mcp",
+                Some("plug"),
+                "Use in another app (MCP)",
+                true,
+                theme,
+            )
+            .opacity(0.64),
         )
         .child(
             widgets::outline_button("access-revoke", None, "Revoke others", true, theme)

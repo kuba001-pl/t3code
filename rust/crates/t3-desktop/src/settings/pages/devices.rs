@@ -114,8 +114,15 @@ pub fn render(
                     }))
                     // Adding a host opens `DeviceHostEditor`, which this client doesn't have.
                     .child(
-                        widgets::menu_item("device-add-ssh", None, "Machine over SSH", false, false, theme)
-                            .opacity(0.64),
+                        widgets::menu_item(
+                            "device-add-ssh",
+                            None,
+                            "Machine over SSH",
+                            false,
+                            false,
+                            theme,
+                        )
+                        .opacity(0.64),
                     ),
             ),
         )
@@ -129,7 +136,10 @@ pub fn render(
         .iter()
         .map(|host| {
             source_card(
-                host["label"].as_str().or(host["host"].as_str()).unwrap_or("Machine"),
+                host["label"]
+                    .as_str()
+                    .or(host["host"].as_str())
+                    .unwrap_or("Machine"),
                 host["host"].as_str().unwrap_or_default(),
                 theme,
             )
@@ -144,7 +154,13 @@ pub fn render(
     let sources = widgets::section(
         "device-sources",
         "Device sources",
-        Some(div().relative().child(add).children(popup).into_any_element()),
+        Some(
+            div()
+                .relative()
+                .child(add)
+                .children(popup)
+                .into_any_element(),
+        ),
         None,
         widgets::group(cards, theme),
         theme,

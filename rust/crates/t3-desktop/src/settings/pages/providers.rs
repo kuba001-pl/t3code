@@ -9,8 +9,8 @@ use gpui_kit::{
 use serde_json::{Value, json};
 use t3_client::t3_protocol::config::{ProviderStatus, ServerProvider};
 
-use crate::settings::widgets::{self, Row};
 use crate::settings::SettingsView;
+use crate::settings::widgets::{self, Row};
 use crate::theme::Theme;
 
 /// `PROVIDER_DISPLAY_NAMES` for the drivers the server lists.
@@ -62,7 +62,16 @@ pub fn render(
     let session = view.session.read(cx);
     // `sortProviderInstances`: built-in drivers in the picker's order, then the rest.
     const ORDER: [&str; 10] = [
-        "codex", "claudeAgent", "grok", "fx", "opencode", "antigravity", "kiro", "muse", "pi", "cursor",
+        "codex",
+        "claudeAgent",
+        "grok",
+        "fx",
+        "opencode",
+        "antigravity",
+        "kiro",
+        "muse",
+        "pi",
+        "cursor",
     ];
     let mut providers: Vec<ServerProvider> = session.providers.clone();
     providers.sort_by_key(|provider| {
@@ -74,18 +83,26 @@ pub fn render(
     let instances = session.server_settings["providerInstances"].clone();
     let checked = providers
         .iter()
-        .map(|provider| provider.checked_at.to_string())
+        .map(|provider| provider.checked_at.clone())
         .max();
     let now = crate::time::now();
     let selected_id = view
         .selected_provider
         .clone()
-        .filter(|id| providers.iter().any(|provider| provider.instance_id.to_string() == *id))
-        .or_else(|| providers.first().map(|provider| provider.instance_id.to_string()));
+        .filter(|id| {
+            providers
+                .iter()
+                .any(|provider| *provider.instance_id == *id)
+        })
+        .or_else(|| {
+            providers
+                .first()
+                .map(|provider| provider.instance_id.clone())
+        });
 
     let mut list: Vec<AnyElement> = Vec::new();
     for provider in &providers {
-        let id = provider.instance_id.to_string();
+        let id = provider.instance_id.clone();
         let selected = selected_id.as_deref() == Some(id.as_str());
         let enabled = provider.enabled;
         let instance = instances[&id].clone();
@@ -105,13 +122,23 @@ pub fn render(
                 .border_b_1()
                 .border_color(widgets::fade(theme.border, 0.5))
                 .cursor_pointer()
-                .when(selected, |row| row.bg(widgets::fade(gpui_kit::rgb(0xee_ee_ee).into(), if theme.is_dark() { 0.059 } else { 0.5 })))
+                .when(selected, |row| {
+                    row.bg(widgets::fade(
+                        gpui_kit::rgb(0xee_ee_ee).into(),
+                        if theme.is_dark() { 0.059 } else { 0.5 },
+                    ))
+                })
                 .when(!selected, |row| row.hover(move |style| style.bg(hover)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.selected_provider = Some(select_id.clone());
                     cx.notify();
                 }))
-                .child(crate::ui::provider_icon(&id, view.session.read(cx), px(16.), theme))
+                .child(crate::ui::provider_icon(
+                    &id,
+                    view.session.read(cx),
+                    px(16.),
+                    theme,
+                ))
                 .child(
                     div()
                         .flex()
@@ -131,13 +158,15 @@ pub fn render(
                                         .text_color(theme.foreground)
                                         .child(name(provider)),
                                 )
-                                .children(provider.version.clone().filter(|_| enabled).map(|version| {
-                                    div()
-                                        .text_xs()
-                                        .font_family(crate::assets::MONO_FONT)
-                                        .text_color(theme.muted_foreground)
-                                        .child(format!("v{}", version.trim_start_matches('v')))
-                                })),
+                                .children(provider.version.clone().filter(|_| enabled).map(
+                                    |version| {
+                                        div()
+                                            .text_xs()
+                                            .font_family(crate::assets::MONO_FONT)
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("v{}", version.trim_start_matches('v')))
+                                    },
+                                )),
                         )
                         .child(
                             div()
@@ -206,7 +235,11 @@ pub fn render(
     );
 
     let detail = selected_id
-        .and_then(|id| providers.iter().find(|provider| provider.instance_id.to_string() == *id))
+        .and_then(|id| {
+            providers
+                .iter()
+                .find(|provider| *provider.instance_id == *id)
+        })
         .map(|provider| provider_detail(view, provider, theme, window, cx));
 
     let refresh = widgets::ghost_button(
@@ -314,9 +347,12 @@ fn provider_detail(
     window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
-    let id = provider.instance_id.to_string();
+    let id = provider.instance_id.clone();
     let instance = view.session.read(cx).server_settings["providerInstances"][&id].clone();
-    let display = instance["displayName"].as_str().unwrap_or_default().to_owned();
+    let display = instance["displayName"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
     let field = view.text_field(
         &format!("provider-{id}-display-name"),
         &display,
@@ -328,7 +364,11 @@ fn provider_detail(
             let id = id.clone();
             let instance = instance.clone();
             move |this, text, cx| {
-                let mut next = if instance.is_object() { instance.clone() } else { json!({}) };
+                let mut next = if instance.is_object() {
+                    instance.clone()
+                } else {
+                    json!({})
+                };
                 if text.trim().is_empty() {
                     if let Some(object) = next.as_object_mut() {
                         object.remove("displayName");
@@ -356,7 +396,11 @@ fn provider_detail(
                 &format!("provider-{id}-usage"),
                 usage,
                 move |this, cx| {
-                    let mut next = if instance.is_object() { instance.clone() } else { json!({}) };
+                    let mut next = if instance.is_object() {
+                        instance.clone()
+                    } else {
+                        json!({})
+                    };
                     next["usageAccess"] = Value::Bool(!usage);
                     save_instance(this, &id, next, cx);
                 },
@@ -374,22 +418,16 @@ fn provider_detail(
     let setup = Row::new("Environment")
         .description("Device that runs this provider.")
         .children(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .pt_3()
-                .pb_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(crate::ui::icon("monitor", px(14.), theme.muted_foreground))
-                        .child(environment),
-                ),
+            div().flex().flex_col().gap_2().pt_3().pb_2().child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(crate::ui::icon("monitor", px(14.), theme.muted_foreground))
+                    .child(environment),
+            ),
         )
         .render(theme);
     let flat = |rows: Vec<AnyElement>| {
@@ -399,7 +437,8 @@ fn provider_detail(
             .children(rows.into_iter().enumerate().map(|(index, row)| {
                 div()
                     .when(index > 0, |row| {
-                        row.border_t_1().border_color(widgets::fade(theme.border, 0.5))
+                        row.border_t_1()
+                            .border_color(widgets::fade(theme.border, 0.5))
                     })
                     .child(row)
             }))
@@ -416,7 +455,12 @@ fn provider_detail(
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.foreground)
             .when(with_icon, |heading| {
-                heading.child(crate::ui::provider_icon(&id, view.session.read(cx), px(16.), theme))
+                heading.child(crate::ui::provider_icon(
+                    &id,
+                    view.session.read(cx),
+                    px(16.),
+                    theme,
+                ))
             })
             .child(text)
     };
@@ -446,7 +490,12 @@ fn provider_detail(
 
 /// Writes one instance back into the whole `providerInstances` map, so the page shows the
 /// others while the server confirms.
-fn save_instance(view: &mut SettingsView, id: &str, instance: Value, cx: &mut Context<SettingsView>) {
+fn save_instance(
+    view: &mut SettingsView,
+    id: &str,
+    instance: Value,
+    cx: &mut Context<SettingsView>,
+) {
     let mut instances = view.session.read(cx).server_settings["providerInstances"].clone();
     if !instances.is_object() {
         instances = json!({});
