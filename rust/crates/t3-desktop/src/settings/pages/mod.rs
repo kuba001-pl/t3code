@@ -12,6 +12,7 @@ mod diagnostics;
 mod dialogs;
 mod diffs;
 mod general;
+mod keybinding_when;
 mod keybindings;
 mod maintenance;
 mod more;
@@ -412,7 +413,9 @@ impl SettingsView {
         let input = self.input(id, placeholder, value, window, cx);
         if fresh {
             // A search field re-renders the page as it is typed in.
-            let live = id.ends_with("-search") || id.starts_with("dialog-");
+            let live = id.ends_with("-search")
+                || id.starts_with("dialog-")
+                || id.starts_with("kb-when-expr:");
             let commit = std::rc::Rc::new(commit);
             let last = std::rc::Rc::new(std::cell::RefCell::new(value.to_owned()));
             self.field_subscriptions.push(cx.subscribe_in(
