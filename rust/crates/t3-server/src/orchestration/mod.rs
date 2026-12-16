@@ -26,6 +26,7 @@ pub mod notification;
 pub mod opens;
 pub mod output;
 pub mod rollback;
+pub mod search;
 pub mod runtime;
 pub mod settlement;
 pub mod setup_script;

@@ -427,6 +427,57 @@ pub async fn list(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
 }
 
 /// The shell index's `mayBeLive`: anything that could hold a live status.
+/// `t3_thread_search` (`ThreadSearch.searchThreads`): titles, then message text.
+pub async fn search(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
+    let context = access::read_caller(state, caller).await?;
+    let query = crate::orchestration::search::js::string(crate::orchestration::search::js::trim(
+        &crate::orchestration::search::js::u16s(str_field(args, "query").unwrap_or_default()),
+    ));
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let limit = args["limit"].as_f64().map_or(50, |limit| limit as usize);
+    let project_id = str_field(args, "projectId")
+        .map(str::to_owned)
+        .or_else(|| {
+            context
+                .shell
+                .as_ref()
+                .and_then(|shell| str_field(shell, "projectId").map(str::to_owned))
+        });
+    let matches = state
+        .read(move |connection| {
+            crate::orchestration::search::search_threads(
+                connection,
+                &query,
+                limit,
+                project_id.as_deref(),
+            )
+        })
+        .await
+        .map_err(|_| unavailable())?;
+    let matches: Vec<Value> = matches
+        .into_iter()
+        .map(|found| {
+            let thread_id = str_field(&found, "threadId").unwrap_or_default();
+            let link = access::caller_thread_link(state, caller, thread_id, str_field(&found, "title"));
+            let mut out = Map::new();
+            for key in ["threadId", "projectId", "title"] {
+                out.insert(key.into(), found[key].clone());
+            }
+            out.insert("link".into(), json!(link));
+            for key in ["source", "snippet", "messageCreatedAt"] {
+                if let Some(value) = found.get(key) {
+                    out.insert(key.into(), value.clone());
+                }
+            }
+            Value::Object(out)
+        })
+        .collect();
+    ok(json!({
+        "currentThreadId": caller.thread.as_ref().map(|thread| thread.thread_id.clone()),
+        "matches": matches,
+    }))
+}
+
 fn shell_may_be_live(shell: &Value) -> bool {
     !shell["activeRunId"].is_null()
         || !shell["activityRunStatus"].is_null() && shell.get("activityRunStatus").is_some()

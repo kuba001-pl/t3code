@@ -62,7 +62,8 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
         | "server.refreshProviders"
         | "orchestration.getArchivedShellSnapshot"
         | "orchestration.getTurnDiff"
-        | "orchestration.getFullThreadDiff" => (READ, Kind::Unary),
+        | "orchestration.getFullThreadDiff"
+        | "orchestration.searchThreads" => (READ, Kind::Unary),
         "orchestration.subscribeShell"
         | "orchestration.subscribeThread"
         | "orchestration.subscribePromptSuggestion" => (READ, Kind::Stream),
@@ -238,7 +239,150 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
         "orchestration.getTurnDiff" | "orchestration.getFullThreadDiff" => {
             turn_diff(state, tag, &payload).await
         }
+        "orchestration.searchThreads" => search_threads(state, payload).await,
         _ => Reply::Exit(die(format!("Unknown request tag: {tag}"))),
+    }
+}
+
+/// `OrchestrationV2SearchThreadsInput`: the decoded request, or the schema failure.
+struct SearchRequest {
+    query: String,
+    limit: Option<usize>,
+    older_settled_before: Option<String>,
+    project_ids: Option<Vec<String>>,
+    environment_label: Option<String>,
+    titles_only: bool,
+}
+
+fn decode_search_request(payload: &Value) -> Result<SearchRequest, String> {
+    use crate::orchestration::search::js;
+    let expected = "Expected { readonly query: string; readonly limit?: number; readonly olderSettledBefore?: string; readonly projectIds?: ReadonlyArray<string>; readonly environmentLabel?: string; readonly titlesOnly?: boolean }";
+    let Some(object) = payload.as_object() else {
+        return Err(expected.to_owned());
+    };
+    let Some(query) = object.get("query").and_then(Value::as_str) else {
+        return Err(format!("Missing key\n  at [\"query\"]"));
+    };
+    let query = js::string(js::trim(&js::u16s(query)));
+    let length = query.encode_utf16().count();
+    if length < 2 {
+        return Err(format!(
+            "Expected a value with a length of at least 2, got {}\n  at [\"query\"]",
+            serde_json::to_string(&query).unwrap_or_default()
+        ));
+    }
+    if length > 200 {
+        return Err(format!(
+            "Expected a value with a length of at most 200, got {}\n  at [\"query\"]",
+            serde_json::to_string(&query).unwrap_or_default()
+        ));
+    }
+    let limit = match object.get("limit") {
+        None => None,
+        Some(value) => match value.as_f64() {
+            Some(number) if number.fract() == 0.0 && (1.0..=50.0).contains(&number) => {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                Some(number as usize)
+            }
+            _ => {
+                return Err(format!(
+                    "Expected a value between 1 and 50, got {value}\n  at [\"limit\"]"
+                ));
+            }
+        },
+    };
+    let older_settled_before = match object.get("olderSettledBefore") {
+        None => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => return Err(expected.to_owned()),
+    };
+    let project_ids = match object.get("projectIds") {
+        None => None,
+        Some(Value::Array(ids)) => Some(
+            ids.iter()
+                .map(|id| {
+                    id.as_str()
+                        .map(|id| id.trim().to_owned())
+                        .filter(|id| !id.is_empty())
+                })
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| expected.to_owned())?,
+        ),
+        Some(_) => return Err(expected.to_owned()),
+    };
+    let environment_label = match object.get("environmentLabel") {
+        None => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => return Err(expected.to_owned()),
+    };
+    let titles_only = match object.get("titlesOnly") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(expected.to_owned()),
+    };
+    Ok(SearchRequest {
+        query,
+        limit,
+        older_settled_before,
+        project_ids,
+        environment_label,
+        titles_only,
+    })
+}
+
+/// `orchestration.searchThreads` (`searchThreadsWithOlderSettledRows`).
+async fn search_threads(state: &SharedState, payload: Value) -> Reply {
+    use crate::orchestration::search;
+    let request = match decode_search_request(&payload) {
+        Ok(request) => request,
+        Err(message) => return Reply::Exit(die(message)),
+    };
+    let result = state
+        .read(move |connection| {
+            let matches = if request.titles_only {
+                Vec::new()
+            } else {
+                search::search_rpc_messages(
+                    connection,
+                    &request.query,
+                    request.limit.unwrap_or(50),
+                    request.project_ids.clone(),
+                )?
+            };
+            let mut result = json!({
+                "matches": matches.iter().map(search::MessageHit::to_json).collect::<Vec<_>>(),
+            });
+            if let Some(before) = &request.older_settled_before {
+                let message_ids: Vec<String> =
+                    matches.iter().map(|hit| hit.thread_id.clone()).collect();
+                let ids = search::search_older_settled(
+                    connection,
+                    &request.query,
+                    before,
+                    request.project_ids.as_deref(),
+                    request.environment_label.as_deref(),
+                    &message_ids,
+                )?;
+                let threads = shell::read_active_thread_shells(connection, &ids)?;
+                let mut threads = threads;
+                threads.sort_by_key(|thread| {
+                    ids.iter()
+                        .position(|id| thread["id"].as_str() == Some(id.as_str()))
+                        .unwrap_or(usize::MAX)
+                });
+                result["snapshotSequence"] = json!(shell::latest_application_sequence(connection)?);
+                result["threads"] = json!(threads);
+            }
+            Ok(result)
+        })
+        .await;
+    match result {
+        Ok(value) => success(value),
+        Err(error) => Reply::Exit(fail(json!({
+            "_tag": "OrchestrationSearchThreadsError",
+            "message": "Failed to search threads",
+            "cause": {"_tag": "ThreadSearchError", "operation": "query", "message": "Thread search query failed.", "detail": error.to_string()},
+        }))),
     }
 }
 

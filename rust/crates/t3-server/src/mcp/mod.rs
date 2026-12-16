@@ -805,6 +805,21 @@ fn refine(name: &str, args: &serde_json::Map<String, Value>) -> Result<(), Strin
     {
         return Err("rename requires title; regenerate_title does not accept one.".into());
     }
+    // `OrchestrationSearchThreadsInput.query`: a trimmed string of 2 to 200 characters.
+    if name == "t3_thread_search"
+        && let Some(query) = args.get("query").and_then(Value::as_str)
+    {
+        let trimmed = crate::orchestration::search::js::trim(
+            &crate::orchestration::search::js::u16s(query),
+        )
+        .len();
+        if trimmed < 2 {
+            return Err("Expected a value with a length of at least 2\n  at [\"query\"]".into());
+        }
+        if trimmed > 200 {
+            return Err("Expected a value with a length of at most 200\n  at [\"query\"]".into());
+        }
+    }
     // `SourceControlCloneRepositoryInput`'s trimmed strings, in schema order.
     if name == "t3_project_clone"
         && let Some(key) = ["repository", "remoteUrl", "destinationPath"]
