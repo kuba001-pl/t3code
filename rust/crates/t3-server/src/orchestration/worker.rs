@@ -930,6 +930,7 @@ async fn execute_steer(orchestrator: &Arc<Orchestrator>, effect: &Claimed) -> Re
         .steer(
             str_field(payload, "providerSessionId").unwrap_or_default(),
             &provider_turn_id,
+            &message_id,
             str_field(&message, "text").unwrap_or_default(),
         )
         .await;

@@ -28,6 +28,9 @@ pub mod mcp_bridge;
 pub mod muse;
 pub mod muse_adapter;
 pub(crate) mod muse_rpc;
+pub mod opencode;
+pub mod opencode_adapter;
+pub mod opencode_server;
 pub mod pi;
 pub mod pi_adapter;
 pub mod pi_launch;
@@ -38,6 +41,7 @@ mod status_cursor;
 mod status_flavors;
 mod status_merge;
 mod status_muse;
+mod status_opencode;
 mod status_pi;
 pub mod stream_json;
 pub mod streaming;
@@ -91,7 +95,7 @@ fn failed(message: impl Into<String>) -> ProviderError {
 /// The provider session id a thread binds to: one shared session per instance for providers that
 /// serve many threads from one process (`IdAllocator.derive.providerSession`), else one per thread.
 pub fn session_id_for(driver: &str, instance_id: &str, thread_id: &str) -> String {
-    if driver == "codex" {
+    if driver == "codex" || driver == "opencode" {
         format!("provider-session:provider-instance:{instance_id}:shared")
     } else {
         ids::provider_session(instance_id, thread_id)
@@ -210,6 +214,7 @@ pub struct Providers {
     pi: pi::Sessions,
     muse: muse::Sessions,
     cursor: cursor::Sessions,
+    opencode: opencode::Sessions,
     /// Provider status probes for the config's provider list.
     pub status: Arc<status::Status>,
     /// Thread-bound credentials for T3's own MCP server.
@@ -224,6 +229,8 @@ pub struct Providers {
 pub(crate) struct RunStartContext {
     pub thread_id: String,
     pub thread_title: String,
+    /// The user renamed the thread, or it is a child thread: its title is the provider's too.
+    pub title_pinned: bool,
     pub run: Value,
     pub attempt: Value,
     pub root: Value,
@@ -354,6 +361,8 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
     Ok(RunStartContext {
         thread_id,
         thread_title: str_field(&thread, "title").unwrap_or_default().to_owned(),
+        title_pinned: thread["titleRenamed"] == true
+            || !thread["lineage"]["parentThreadId"].is_null(),
         runtime_mode: str_field(&thread, "runtimeMode")
             .unwrap_or_default()
             .to_owned(),
@@ -560,6 +569,7 @@ impl Providers {
             pi: pi::Sessions::default(),
             muse: muse::Sessions::default(),
             cursor: cursor::Sessions::default(),
+            opencode: opencode::Sessions::default(),
             status,
             mcp: Arc::default(),
             closing: AtomicBool::new(false),
@@ -607,6 +617,7 @@ impl Providers {
             "pi" => pi::start_turn(self, start, run_id).await,
             "muse" => muse::start_turn(self, start, run_id).await,
             "cursor" => cursor::start_turn(self, start, run_id).await,
+            "opencode" => opencode::start_turn(self, start, run_id).await,
             _ => self.start_acp_turn(start, run_id, &driver).await,
         }
     }
@@ -1114,6 +1125,10 @@ impl Providers {
                 .muse
                 .respond(provider_session_id, request_id, decision, answers)
                 .await?
+            || self
+                .opencode
+                .respond(provider_session_id, request_id, decision, answers)
+                .await?
         {
             return Ok(());
         }
@@ -1171,6 +1186,13 @@ impl Providers {
         {
             return Ok(());
         }
+        if let Some(result) = self
+            .opencode
+            .interrupt(provider_session_id, provider_turn_id)
+            .await
+        {
+            return result.map_err(failed);
+        }
         let session = self.sessions.lock().await.get(provider_session_id).cloned();
         if let Some(active) = session.and_then(|session| lock(&session.active).clone())
             && active.provider_turn_id == provider_turn_id
@@ -1195,8 +1217,16 @@ impl Providers {
         &self,
         provider_session_id: &str,
         provider_turn_id: &str,
+        message_id: &str,
         text: &str,
     ) -> Result<(), String> {
+        if let Some(result) = self
+            .opencode
+            .steer(provider_session_id, provider_turn_id, message_id, text)
+            .await
+        {
+            return result;
+        }
         match self
             .cursor
             .steer(provider_session_id, provider_turn_id, text)
@@ -1213,6 +1243,7 @@ impl Providers {
     pub async fn live_session_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.sessions.lock().await.keys().cloned().collect();
         ids.extend(self.cursor.live_ids().await);
+        ids.extend(self.opencode.live_ids().await);
         ids
     }
 
@@ -1290,6 +1321,7 @@ impl Providers {
             && !self.pi.detach(provider_session_id).await
             && !self.muse.detach(provider_session_id).await
             && !self.cursor.detach(provider_session_id).await
+            && !self.opencode.detach(provider_session_id, thread_id).await
         {
             let session = self.sessions.lock().await.remove(provider_session_id);
             if let Some(session) = session {
@@ -1326,6 +1358,7 @@ impl Providers {
         self.pi.shutdown().await;
         self.muse.shutdown().await;
         self.cursor.shutdown().await;
+        self.opencode.shutdown().await;
     }
 }
 
@@ -1365,8 +1398,35 @@ fn coalesce(events: Vec<Event>) -> Vec<Event> {
         .collect()
 }
 
-type Batch = (Vec<Event>, Vec<Effect>);
-type Gate = Arc<Mutex<(streaming::Filter, mpsc::UnboundedSender<Batch>)>>;
+enum Batch {
+    Write(Vec<Event>, Vec<Effect>),
+    /// A held snapshot's first sighting reserves its item's position, so text that streams
+    /// before a tool call stays ahead of it (`reservedHeldTurnItemIds`).
+    Reserve {
+        thread_id: String,
+        item_id: String,
+        run_id: Option<String>,
+    },
+}
+
+struct GateState {
+    filter: streaming::Filter,
+    placed: std::collections::HashSet<String>,
+    tx: mpsc::UnboundedSender<Batch>,
+}
+
+type Gate = Arc<Mutex<GateState>>;
+
+/// A streaming assistant or reasoning item, whose snapshots the filter may hold.
+fn streamed_item(event: &Event) -> Option<&str> {
+    let held = event.kind == "turn-item.updated"
+        && matches!(
+            str_field(&event.payload, "type"),
+            Some("assistant_message" | "reasoning")
+        )
+        && event.payload["streaming"] == true;
+    held.then(|| str_field(&event.payload, "id")).flatten()
+}
 
 /// A turn's commit queue: events pass the run's assistant streaming filter and go out in
 /// order, coalescing what queued while the previous write ran.
@@ -1382,7 +1442,11 @@ pub(crate) struct Writer {
 impl Writer {
     pub fn new(engine: Arc<Engine>, mode: streaming::Mode) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        let gate = Arc::new(Mutex::new((streaming::Filter::new(mode), tx)));
+        let gate = Arc::new(Mutex::new(GateState {
+            filter: streaming::Filter::new(mode),
+            placed: std::collections::HashSet::new(),
+            tx,
+        }));
         let epoch = tokio::time::Instant::now();
         let wake = Arc::new(tokio::sync::Notify::new());
         Self {
@@ -1427,15 +1491,48 @@ fn send(
 ) {
     let now = epoch.elapsed().as_secs_f64() * 1000.0;
     let mut gate = lock(gate);
-    let due = gate.0.next_idle_flush_at();
-    let events: Vec<Event> = events
-        .into_iter()
-        .filter_map(|event| gate.0.filter(event, now))
-        .collect();
-    if !events.is_empty() || !effects.is_empty() {
-        let _ = gate.1.send((events, effects));
+    let gate = &mut *gate;
+    let due = gate.filter.next_idle_flush_at();
+    let mut delivered = Vec::new();
+    for event in events {
+        let item = streamed_item(&event)
+            .filter(|id| !gate.placed.contains(*id))
+            .map(|id| {
+                (
+                    id.to_owned(),
+                    event.thread_id.clone(),
+                    str_field(&event.payload, "runId").map(str::to_owned),
+                )
+            });
+        match gate.filter.filter(event, now) {
+            Some(event) => {
+                if let Some((item_id, ..)) = item {
+                    gate.placed.insert(item_id);
+                }
+                delivered.push(event);
+            }
+            None => {
+                let Some((item_id, thread_id, run_id)) = item else {
+                    continue;
+                };
+                if !delivered.is_empty() {
+                    let _ = gate
+                        .tx
+                        .send(Batch::Write(std::mem::take(&mut delivered), Vec::new()));
+                }
+                gate.placed.insert(item_id.clone());
+                let _ = gate.tx.send(Batch::Reserve {
+                    thread_id,
+                    item_id,
+                    run_id,
+                });
+            }
+        }
     }
-    if gate.0.next_idle_flush_at() != due {
+    if !delivered.is_empty() || !effects.is_empty() {
+        let _ = gate.tx.send(Batch::Write(delivered, effects));
+    }
+    if gate.filter.next_idle_flush_at() != due {
         wake.notify_one();
     }
 }
@@ -1443,7 +1540,7 @@ fn send(
 /// Writes held snapshots whose message idled (`takeIdleFlushes`).
 async fn idle_flushes(gate: Gate, epoch: tokio::time::Instant, wake: Arc<tokio::sync::Notify>) {
     loop {
-        let due = lock(&gate).0.next_idle_flush_at();
+        let due = lock(&gate).filter.next_idle_flush_at();
         let Some(due) = due else {
             wake.notified().await;
             continue;
@@ -1453,9 +1550,9 @@ async fn idle_flushes(gate: Gate, epoch: tokio::time::Instant, wake: Arc<tokio::
             () = tokio::time::sleep_until(at) => {
                 let now = epoch.elapsed().as_secs_f64() * 1000.0;
                 let mut gate = lock(&gate);
-                let events = gate.0.take_idle_flushes(now);
+                let events = gate.filter.take_idle_flushes(now);
                 if !events.is_empty() {
-                    let _ = gate.1.send((events, Vec::new()));
+                    let _ = gate.tx.send(Batch::Write(events, Vec::new()));
                 }
             }
             () = wake.notified() => {}
@@ -1463,18 +1560,51 @@ async fn idle_flushes(gate: Gate, epoch: tokio::time::Instant, wake: Arc<tokio::
     }
 }
 
-async fn write_loop(
-    engine: Arc<Engine>,
-    mut rx: mpsc::UnboundedReceiver<(Vec<Event>, Vec<Effect>)>,
-) {
-    while let Some((mut events, mut effects)) = rx.recv().await {
-        while let Ok((more_events, more_effects)) = rx.try_recv() {
-            events.extend(more_events);
-            effects.extend(more_effects);
-        }
+async fn write_loop(engine: Arc<Engine>, mut rx: mpsc::UnboundedReceiver<Batch>) {
+    async fn commit(engine: &Engine, events: &mut Vec<Event>, effects: &mut Vec<Effect>) {
+        let (events, effects) = (std::mem::take(events), std::mem::take(effects));
         if let Err(error) = engine.write(coalesce(events), effects).await {
             eprintln!("provider: failed to commit turn events: {error}");
         }
+    }
+    while let Some(first) = rx.recv().await {
+        let mut batches = vec![first];
+        while let Ok(more) = rx.try_recv() {
+            batches.push(more);
+        }
+        let (mut events, mut effects) = (Vec::new(), Vec::new());
+        for batch in batches {
+            match batch {
+                Batch::Write(more_events, more_effects) => {
+                    events.extend(more_events);
+                    effects.extend(more_effects);
+                }
+                Batch::Reserve {
+                    thread_id,
+                    item_id,
+                    run_id,
+                } => {
+                    commit(&engine, &mut events, &mut effects).await;
+                    let reserved = engine
+                        .write_raw(move |connection| {
+                            crate::orchestration::sink::allocate_position(
+                                connection,
+                                &thread_id,
+                                &item_id,
+                                run_id.as_deref(),
+                                None,
+                                false,
+                            )
+                            .map(|_| ((), None))
+                        })
+                        .await;
+                    if let Err(error) = reserved {
+                        eprintln!("provider: failed to reserve a turn item position: {error}");
+                    }
+                }
+            }
+        }
+        commit(&engine, &mut events, &mut effects).await;
     }
 }
 

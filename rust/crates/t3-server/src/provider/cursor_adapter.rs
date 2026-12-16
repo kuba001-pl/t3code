@@ -49,7 +49,7 @@ fn trimmed(value: &Value) -> Option<String> {
 }
 
 /// `formatReadToolLabel`.
-fn read_tool_label(path: &str) -> String {
+pub(crate) fn read_tool_label(path: &str) -> String {
     let path = path.trim();
     if path.is_empty() {
         "Read file".to_owned()
@@ -63,7 +63,7 @@ fn first_input_string(record: &Value, keys: &[&str]) -> Option<String> {
 }
 
 /// `formatSearchToolLabel({ input, pattern })`.
-fn search_tool_label(input: &Value, pattern: Option<&str>) -> Option<String> {
+pub(crate) fn search_tool_label(input: &Value, pattern: Option<&str>) -> Option<String> {
     let mut data = json!({"input": input});
     if let Some(pattern) = pattern {
         data["pattern"] = json!(pattern);
@@ -115,7 +115,7 @@ fn search_tool_label(input: &Value, pattern: Option<&str>) -> Option<String> {
 }
 
 /// `stableJson`: `JSON.stringify(value, null, 2)`.
-fn stable_json(value: &Value) -> String {
+pub(crate) fn stable_json(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_default()
 }
 

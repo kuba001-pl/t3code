@@ -56,6 +56,7 @@ impl Providers {
                 let start = RunStartContext {
                     thread_id: target.thread_id.to_owned(),
                     thread_title: String::new(),
+                    title_pinned: false,
                     run: json!({"providerInstanceId": instance_id,
                         "modelSelection": {"instanceId": instance_id, "model": target.model}}),
                     attempt: Value::Null,
