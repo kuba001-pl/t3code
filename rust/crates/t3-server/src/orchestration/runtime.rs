@@ -111,14 +111,27 @@ impl Orchestrator {
     /// `orchestration.launchThread`: commit the thread with its first run, answer with the
     /// projection, then prepare the workspace and release the run in the background.
     pub async fn launch(self: &Arc<Self>, launch: ThreadLaunch) -> Result<Launched, CommitError> {
-        let thread_id = launch.thread_id.clone().unwrap_or_else(ids::uuid);
+        // `IdAllocator.thread({projectId})` / `.message({threadId, ordinal: 1})`.
+        let thread_id = launch.thread_id.clone().unwrap_or_else(|| {
+            format!(
+                "thread:project:{}:{}",
+                ids::enc(launch.project_id.as_str()),
+                ids::uuid()
+            )
+        });
         let lock = self.engine.thread_lock(&thread_id);
         let guard = lock.clone().lock_owned().await;
         let message_id = launch
             .initial_message
             .as_ref()
             .and_then(|message| message.message_id.clone())
-            .unwrap_or_else(ids::uuid);
+            .unwrap_or_else(|| {
+                format!(
+                    "message:thread:{}:ordinal:1:{}",
+                    ids::enc(&thread_id),
+                    ids::uuid()
+                )
+            });
         let settings = self.settings();
         let decided_thread = thread_id.clone();
         let launch_input = launch.clone();
@@ -228,7 +241,7 @@ impl Orchestrator {
             return self.dispatch(command).await;
         }
         validate(&payload)?;
-        let thread_id = if kind == "thread.fork" {
+        let thread_id = if kind == "thread.fork" || kind == "thread.merge_back" {
             str_field(&payload, "targetThreadId")
         } else if kind.starts_with("delegated_task.") || kind == "thread.created.record" {
             str_field(&payload, "parentThreadId")
@@ -288,6 +301,7 @@ impl Orchestrator {
                         mutations::decide_auto_settle(connection, &cmd, &settings, &now)
                     }
                     "thread.fork" => mutations::decide_fork(connection, &cmd, &settings, &now),
+                    "thread.merge_back" => mutations::decide_merge_back(connection, &cmd, &now),
                     "checkpoint.rollback" => mutations::decide_rollback(connection, &cmd, &now),
                     "queued-run.cancel" => mutations::decide_queued_cancel(connection, &cmd, &now),
                     "queued-run.edit" => mutations::decide_queued_edit(connection, &cmd, &now),
@@ -820,9 +834,30 @@ impl Orchestrator {
                 }
             }
         }
-        let decided = mutation.clone();
+        let _ = (kind, command_id);
+        self.commit_project_mutation(&mutation)
+            .await
+            .map_err(|failure| failure.message())?;
         let project = self
             .engine
+            .read(move |connection| read_project(connection, &project_id))
+            .await
+            .map_err(|error| error.to_string())?;
+        project.ok_or_else(|| "The accepted project command did not produce a project row.".into())
+    }
+
+    /// Commits one decided project command (`ProjectService.commit`), its workspace root already
+    /// normalized; the project row is read afterwards.
+    pub async fn commit_project_mutation(&self, mutation: &Value) -> Result<(), ProjectFailure> {
+        let kind = str_field(mutation, "type").unwrap_or_default().to_owned();
+        let (Some(project_id), Some(command_id)) = (
+            str_field(mutation, "projectId").map(str::to_owned),
+            str_field(mutation, "commandId").map(str::to_owned),
+        ) else {
+            return Err(ProjectFailure::Failed);
+        };
+        let decided = mutation.clone();
+        self.engine
             .write_raw(move |connection| {
                 let outcome =
                     commit_project(connection, &kind, &command_id, &project_id, &decided)?;
@@ -833,17 +868,10 @@ impl Orchestrator {
                     }),
                     _ => None,
                 };
-                let project = match outcome {
-                    Ok(_) => read_project(connection, &project_id)?.map(Ok),
-                    Err(message) => Some(Err(message)),
-                };
-                Ok((project, published))
+                Ok((outcome.map(|_| ()), published))
             })
             .await
-            .map_err(|error| error.to_string())?;
-        project.unwrap_or_else(|| {
-            Err("The accepted project command did not produce a project row.".into())
-        })
+            .map_err(|_| ProjectFailure::Failed)?
     }
 }
 
@@ -1043,62 +1071,220 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
 /// project (`ws.ts`).
 const FAILED: &str = "Failed to mutate project.";
 
-/// Plans and commits one project command; `Ok(None)` replays an earlier receipt.
+/// Why a project command was refused (`ProjectServiceError`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectFailure {
+    /// `ProjectInvalidError`: the detail is its message.
+    Invalid(String),
+    NotFound,
+    /// `ProjectConflictError`: another active project owns the workspace root.
+    Conflict,
+    /// `ProjectNotEmptyError`, naming the project.
+    NotEmpty(String),
+    /// `ProjectOperationError`.
+    Failed,
+}
+
+impl ProjectFailure {
+    /// The `ProjectMutationError` message `projects.mutate` reports (`ws.ts`).
+    pub fn message(&self) -> String {
+        match self {
+            Self::Invalid(detail) => detail.clone(),
+            Self::NotEmpty(project_id) => format!("Project {project_id} is not empty."),
+            _ => FAILED.into(),
+        }
+    }
+}
+
+/// `SCRIPT_RUN_COMMAND_PATTERN` for `script.<id>.run`.
+fn is_script_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    (1..=24).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// `invalidScriptId`: a new script id that a run keybinding could not name.
+fn invalid_script_id(scripts: Option<&Value>, existing: &[&str]) -> Option<String> {
+    scripts?.as_array()?.iter().find_map(|script| {
+        let id = str_field(script, "id").unwrap_or_default();
+        (!existing.contains(&id) && !is_script_id(id)).then(|| {
+            format!(
+                "Script IDs must be 1-24 lowercase letters, digits or hyphens, starting with a letter or digit (got {} characters).",
+                id.encode_utf16().count()
+            )
+        })
+    })
+}
+
+/// `ProjectCommandRejection`: what a refused receipt stores, and the failure it reports.
+enum Rejection {
+    Invariant(String),
+    Missing,
+    Conflict { root: String, owner: String },
+}
+
+impl Rejection {
+    fn encode(&self, command_type: &str, project_id: &str) -> String {
+        match self {
+            Self::Invariant(detail) => json!({
+                "_tag": "ProjectCommandInvariantError", "commandType": command_type, "detail": detail,
+            }),
+            Self::Missing => json!({
+                "_tag": "ProjectCommandMissingProjectError", "commandType": command_type,
+                "projectId": project_id,
+            }),
+            Self::Conflict { root, owner } => json!({
+                "_tag": "ProjectWorkspaceConflictError", "workspaceRoot": root,
+                "conflictingProjectId": owner,
+            }),
+        }
+        .to_string()
+    }
+
+    fn failure(&self) -> ProjectFailure {
+        match self {
+            Self::Invariant(detail) => ProjectFailure::Invalid(detail.clone()),
+            Self::Missing => ProjectFailure::NotFound,
+            Self::Conflict { .. } => ProjectFailure::Conflict,
+        }
+    }
+}
+
+/// A stored refusal's failure (`decodeProjectCommandRejection`).
+fn stored_rejection(error: Option<&str>) -> ProjectFailure {
+    let error: Value = error
+        .and_then(|e| serde_json::from_str(e).ok())
+        .unwrap_or(Value::Null);
+    match error["_tag"].as_str() {
+        Some("ProjectWorkspaceConflictError") => ProjectFailure::Conflict,
+        Some("ProjectCommandMissingProjectError") => ProjectFailure::NotFound,
+        Some("ProjectCommandInvariantError") => {
+            ProjectFailure::Invalid(error["detail"].as_str().unwrap_or_default().to_owned())
+        }
+        _ => ProjectFailure::Failed,
+    }
+}
+
+type ProjectCommit = Result<(Option<i64>, ()), ProjectFailure>;
+
+/// Records a refused project command (`commitRejectedProjectCommand`).
+fn reject_project(
+    connection: &Connection,
+    command_id: &str,
+    project_id: &str,
+    command_type: &str,
+    now: &str,
+    rejection: Rejection,
+) -> rusqlite::Result<ProjectCommit> {
+    let sequence = super::shell::latest_application_sequence(connection)?;
+    connection.execute(
+        "INSERT OR IGNORE INTO orchestration_command_receipts (command_id, aggregate_kind,
+           aggregate_id, command_type, accepted_at, result_sequence, status, error)
+         VALUES (?1, 'project', ?2, ?3, ?4, ?5, 'rejected', ?6)",
+        params![
+            command_id,
+            project_id,
+            command_type,
+            now,
+            sequence,
+            rejection.encode(command_type, project_id)
+        ],
+    )?;
+    Ok(Err(rejection.failure()))
+}
+
+/// The other active project at `root`, if any.
+fn workspace_owner(
+    connection: &Connection,
+    project_id: &str,
+    root: &str,
+) -> rusqlite::Result<Option<String>> {
+    let owner: Option<String> = connection
+        .query_row(
+            "SELECT project_id FROM projection_projects
+             WHERE workspace_root = ?1 AND deleted_at IS NULL",
+            [root],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(owner.filter(|owner| owner != project_id))
+}
+
+/// Plans and commits one project command; `Ok(None)` replays an earlier receipt. A refusal is
+/// recorded as a rejected receipt, so a retry reports it again.
 fn commit_project(
     connection: &Connection,
     kind: &str,
     command_id: &str,
     project_id: &str,
     mutation: &Value,
-) -> rusqlite::Result<Result<(Option<i64>, ()), String>> {
+) -> rusqlite::Result<ProjectCommit> {
     let command_type = match kind {
         "project.create" => "project.create",
         "project.update" => "project.meta.update",
         "project.delete" => "project.delete",
-        other => return Ok(Err(format!("Unknown project mutation {other}."))),
+        _ => return Ok(Err(ProjectFailure::Failed)),
     };
-    let existing: Option<(String, String, String)> = connection
+    type Receipt = (String, String, String, String, Option<String>);
+    let existing: Option<Receipt> = connection
         .query_row(
-            "SELECT aggregate_kind, aggregate_id, status FROM orchestration_command_receipts
-             WHERE command_id = ?1",
+            "SELECT aggregate_kind, aggregate_id, command_type, status, error
+             FROM orchestration_command_receipts WHERE command_id = ?1",
             [command_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()?;
-    if let Some((aggregate_kind, aggregate_id, status)) = existing {
-        if aggregate_kind != "project" || aggregate_id != project_id {
-            return Ok(Err(FAILED.into()));
+    if let Some((aggregate_kind, aggregate_id, stored_type, status, error)) = existing {
+        if aggregate_kind != "project" || aggregate_id != project_id || stored_type != command_type
+        {
+            return Ok(Err(ProjectFailure::Failed));
         }
         return Ok(if status == "accepted" {
             Ok((None, ()))
         } else {
-            Err(FAILED.into())
+            Err(stored_rejection(error.as_deref()))
         });
     }
     let row = read_project_row(connection, project_id)?;
     let active = row.as_ref().filter(|row| row["deletedAt"].is_null());
     let now = now_iso();
+    let reject = |rejection| {
+        reject_project(
+            connection,
+            command_id,
+            project_id,
+            command_type,
+            &now,
+            rejection,
+        )
+    };
     let (event_type, payload) = match command_type {
         "project.create" => {
             if row.is_some() {
-                return Ok(Err(format!(
+                return reject(Rejection::Invariant(format!(
                     "Project '{project_id}' already exists and cannot be created twice."
                 )));
+            }
+            if let Some(detail) = invalid_script_id(mutation.get("scripts"), &[]) {
+                return reject(Rejection::Invariant(detail));
             }
             let root = str_field(mutation, "workspaceRoot")
                 .unwrap_or_default()
                 .trim()
                 .to_owned();
-            let owner: Option<String> = connection
-                .query_row(
-                    "SELECT project_id FROM projection_projects
-                     WHERE workspace_root = ?1 AND deleted_at IS NULL",
-                    [&root],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if owner.is_some() {
-                return Ok(Err(FAILED.into()));
+            if let Some(owner) = workspace_owner(connection, project_id, &root)? {
+                return reject(Rejection::Conflict { root, owner });
             }
             let mut payload = json!({
                 "projectId": project_id,
@@ -1121,8 +1307,38 @@ fn commit_project(
         }
         "project.meta.update" => {
             let Some(active) = active else {
-                return Ok(Err(FAILED.into()));
+                return reject(Rejection::Missing);
             };
+            if mutation["projectIcon"]["kind"] == "monogram"
+                && unicode_segmentation::UnicodeSegmentation::graphemes(
+                    mutation["projectIcon"]["text"].as_str().unwrap_or_default(),
+                    true,
+                )
+                .count()
+                    > 2
+            {
+                return reject(Rejection::Invariant(
+                    "Project monograms must contain at most two characters.".into(),
+                ));
+            }
+            let existing_ids: Vec<&str> = active["scripts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|script| str_field(script, "id"))
+                .collect();
+            if let Some(detail) = invalid_script_id(mutation.get("scripts"), &existing_ids) {
+                return reject(Rejection::Invariant(detail));
+            }
+            if let Some(root) =
+                str_field(mutation, "workspaceRoot").filter(|root| *root != active["workspaceRoot"])
+                && let Some(owner) = workspace_owner(connection, project_id, root)?
+            {
+                return reject(Rejection::Conflict {
+                    root: root.to_owned(),
+                    owner,
+                });
+            }
             let mut payload = Map::new();
             payload.insert("projectId".into(), json!(project_id));
             for key in [
@@ -1166,7 +1382,7 @@ fn commit_project(
         }
         _ => {
             if active.is_none() {
-                return Ok(Err(FAILED.into()));
+                return reject(Rejection::Missing);
             }
             let threads: i64 = connection.query_row(
                 "SELECT COUNT(*) FROM orchestration_v2_projection_threads
@@ -1175,9 +1391,8 @@ fn commit_project(
                 |row| row.get(0),
             )?;
             if threads > 0 {
-                // `ProjectNotEmptyError`; deleting a project's threads with it (`force`) is not
-                // ported.
-                return Ok(Err(format!("Project {project_id} is not empty.")));
+                // `ProjectNotEmptyError`; `force` deletes the threads before this command.
+                return Ok(Err(ProjectFailure::NotEmpty(project_id.to_owned())));
             }
             (
                 "project.deleted",

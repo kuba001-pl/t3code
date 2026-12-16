@@ -440,6 +440,18 @@ fn inspect_subprocess(table: &ProcessTable, pid: u32, shell: &str) -> (bool, Opt
 }
 
 impl Manager {
+    /// `hasActiveSubprocess`: a thread's terminal still runs a program (as last polled), which
+    /// keeps the thread from settling.
+    pub fn has_active_subprocess(&self, thread_id: &str) -> bool {
+        lock(&self.sessions)
+            .iter()
+            .filter(|((thread, _), _)| thread == thread_id)
+            .any(|(_, session)| {
+                let state = lock(&session.state);
+                state.status == "running" && state.running_subprocess
+            })
+    }
+
     pub fn set_logs_dir(&self, dir: PathBuf) {
         let mut logs = lock(&self.logs_dir);
         if logs.is_none() {

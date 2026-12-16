@@ -4,8 +4,9 @@
 //! Scopes follow `RpcAuthorization.ts`.
 
 pub(crate) mod claim;
+pub mod claims;
 mod decode;
-mod favicon;
+pub mod favicon;
 mod files;
 mod issue;
 pub(crate) mod mime;
@@ -16,7 +17,7 @@ mod serve;
 mod signer;
 pub(crate) mod store;
 mod tool_images;
-mod upload;
+pub mod upload;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;

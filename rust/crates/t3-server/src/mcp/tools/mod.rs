@@ -9,22 +9,33 @@ use super::{Caller, ToolOutput, ToolResult, Toolkit};
 use crate::SharedState;
 
 pub mod access;
+pub mod attachment;
 pub mod capabilities;
 pub mod create;
 pub mod delegate;
+pub mod environment;
+pub mod handoff;
 pub mod launch;
 pub mod modes;
 pub mod organize;
 pub mod project;
+pub mod project_clone;
+pub mod project_write;
 pub mod read;
+pub mod scheduled;
 pub mod search;
 pub mod send;
+pub mod theme;
 pub mod threads;
+pub mod transfer;
 pub mod worktree;
+pub mod writes;
 
 /// State the toolkits keep between calls.
 #[derive(Default)]
-pub struct ToolState {}
+pub struct ToolState {
+    pub scheduled: crate::scheduled_tasks::ScheduledTasks,
+}
 
 pub const TOOLKIT: Toolkit = Toolkit {
     tools: Vec::new,
@@ -65,6 +76,7 @@ fn call<'a>(
             "t3_queue" => threads::queue(state, caller, &args).await,
             "t3_thread_configure" => threads::configure(state, caller, &args).await,
             "t3_thread_interrupt" => threads::interrupt(state, caller, &args).await,
+            "t3_thread_force_stop" => threads::force_stop(state, caller, &args).await,
             "t3_thread_organize" => organize::organize(state, caller, &args).await,
             "t3_thread_update" => organize::update(state, caller, &args).await,
             "t3_thread_send" => send::send(state, caller, &args).await,
@@ -74,8 +86,44 @@ fn call<'a>(
             "task_cancel" => delegate::cancel(state, caller, &args).await,
             "create_threads" => create::create(state, caller, &args).await,
             "t3_submit_output" => create::submit_output(state, caller, &args).await,
-            _ => return None,
+            "schedule_task" => scheduled::schedule(state, caller, &args).await,
+            "list_scheduled_tasks" => scheduled::list(state, caller, &args).await,
+            "delete_scheduled_task" => scheduled::delete(state, caller, &args).await,
+            "run_scheduled_task_now" => scheduled::run_now(state, caller, &args).await,
+            _ => return environment_tools(state, caller, name, &args).await,
         })
     }
     .boxed()
+}
+
+/// The project, environment, theme and attachment tools.
+async fn environment_tools(
+    state: &SharedState,
+    caller: &Caller,
+    name: &str,
+    args: &Value,
+) -> Option<ToolResult> {
+    Some(match name {
+        "t3_theme_read" => theme::read(state, args).await,
+        "t3_theme_set" => theme::set(state, caller, args).await,
+        "t3_environment_read" => environment::read(state, caller).await,
+        "t3_environment_preferences_update" => {
+            environment::update_preferences(state, caller, args).await
+        }
+        "t3_mcp_servers_read" => environment::read_servers(state, caller, args).await,
+        "t3_mcp_server_update" => environment::update_server(state, caller, args).await,
+        "t3_environment_links" => environment::links(state, caller).await,
+        "t3_environment_link" => environment::link(state, caller, args).await,
+        "t3_environment_unlink" => environment::unlink(state, caller, args).await,
+        "t3_attachment_prepare_upload" => attachment::prepare_upload(state, caller, args).await,
+        "t3_attachment_discard" => attachment::discard(state, caller, args).await,
+        "t3_thread_send_attachments" => attachment::send(state, caller, args).await,
+        "t3_project_create" => project_write::create(state, caller, args).await,
+        "t3_project_update" => project_write::update(state, caller, args).await,
+        "t3_project_delete" => project_write::delete(state, caller, args).await,
+        "t3_project_clone" => project_clone::clone(state, caller, args).await,
+        "t3_thread_transfer" => transfer::transfer(state, caller, args).await,
+        "t3_worktree_handoff" => handoff::handoff(state, caller, args).await,
+        _ => return None,
+    })
 }

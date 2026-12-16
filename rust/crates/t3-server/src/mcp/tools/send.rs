@@ -57,7 +57,10 @@ pub(super) async fn rows(
 }
 
 /// `latestSteerableRun`: the newest running run whose provider turn runs.
-async fn steerable_run(state: &SharedState, thread_id: &str) -> Result<Option<Value>, Value> {
+pub(super) async fn steerable_run(
+    state: &SharedState,
+    thread_id: &str,
+) -> Result<Option<Value>, Value> {
     let runs = rows(
         state,
         "SELECT payload_json FROM orchestration_v2_projection_runs

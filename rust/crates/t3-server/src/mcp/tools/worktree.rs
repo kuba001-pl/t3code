@@ -10,7 +10,7 @@ use crate::mcp::{Caller, ToolResult};
 use crate::orchestration::str_field;
 use crate::server_config;
 
-fn require_worktree_capability(caller: &Caller) -> Result<(), Value> {
+pub(super) fn require_worktree_capability(caller: &Caller) -> Result<(), Value> {
     if caller.has_capability("worktree") {
         Ok(())
     } else {
@@ -22,7 +22,7 @@ fn require_worktree_capability(caller: &Caller) -> Result<(), Value> {
 }
 
 /// `requireThreadScope` (McpInvocationContext): a tool that acts as the calling thread.
-fn require_thread_caller(caller: &Caller, operation: &str) -> Result<String, Value> {
+pub(super) fn require_thread_caller(caller: &Caller, operation: &str) -> Result<String, Value> {
     caller
         .thread
         .as_ref()

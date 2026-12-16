@@ -995,6 +995,36 @@ pub async fn interrupt(state: &SharedState, caller: &Caller, args: &Value) -> To
     ok(json!({"threadId": thread_id, "runId": active["id"], "status": "interrupt_requested"}))
 }
 
+/// `t3_thread_force_stop` (`OrchestratorMcpService.forceStopThread`).
+pub async fn force_stop(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
+    use crate::orchestration::force_stop::{ForceStopError, force_stop};
+    let thread_id = str_field(args, "threadId").unwrap_or_default().to_owned();
+    let context = access::writes_threads(state, caller, &[Some(&thread_id)]).await?;
+    if caller.thread_id.is_some() {
+        return Err(failure(
+            "capability_denied",
+            "Force stop requires an external MCP client.",
+        ));
+    }
+    let Some(target) = access::shell(state, &thread_id).await? else {
+        return Err(thread_not_found(
+            caller,
+            &format!("Thread {thread_id} was not found."),
+        ));
+    };
+    access::assert_target_within_limits(&context.limits, &target)?;
+    match force_stop(&state.orchestrator, &thread_id, str_field(args, "runId")).await {
+        Ok(result) => ok(result),
+        Err(error) => Err(failure(
+            match error {
+                ForceStopError::Superseded => "thread_not_interruptible",
+                ForceStopError::NotFound | ForceStopError::Failed => "orchestration_error",
+            },
+            error.message(),
+        )),
+    }
+}
+
 async fn latest_sequence(state: &SharedState) -> i64 {
     state
         .read(|connection| {
