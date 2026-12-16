@@ -50,6 +50,7 @@ struct ThreadState {
     rules: Option<Value>,
     grants: Vec<Value>,
     instructions: Option<String>,
+    title: Option<String>,
     /// T3's MCP server as registered: name, directory and credential.
     mcp: Option<(String, String, String)>,
     active: Option<Active>,
@@ -561,7 +562,10 @@ impl OcSession {
                     reqwest::Method::PATCH,
                     &session_path(&session_id, ""),
                     &[],
-                    Some(&json!({"permissions": rules})),
+                    Some(&with_nulls(
+                        json!({"permissions": rules}),
+                        &["metadata", "title"],
+                    )),
                 )
                 .await?;
             lock(state).rules = Some(rules);
@@ -586,6 +590,7 @@ impl OcSession {
             .get("permissions")
             .filter(|rules| rules.is_array())
             .cloned();
+        let title = native["title"].as_str().map(str::to_owned);
         if let Some(existing) = self.thread(&session_id) {
             {
                 let mut state = lock(&existing);
@@ -595,6 +600,7 @@ impl OcSession {
                     state.agent = agent;
                 }
                 state.rules = rules;
+                state.title = title;
             }
             return existing;
         }
@@ -607,6 +613,7 @@ impl OcSession {
             rules,
             grants: Vec::new(),
             instructions: None,
+            title,
             mcp: None,
             active: None,
             stranded_steers: Vec::new(),
@@ -1336,6 +1343,26 @@ pub(crate) async fn start_turn(
         session
             .write_rules(&state, &start.runtime_mode, &start.interaction_mode)
             .await?;
+        // A root thread's seed or generated title is left to OpenCode, which titles the session.
+        let title = start.thread_title.trim();
+        if start.title_pinned && !title.is_empty() && lock(&state).title.as_deref() != Some(title) {
+            let written = tokio::time::timeout(
+                REQUEST_REPLY_TIMEOUT,
+                session.conn.call(
+                    reqwest::Method::PATCH,
+                    &session_path(&session_id, ""),
+                    &[],
+                    Some(&with_nulls(
+                        json!({"title": title}),
+                        &["metadata", "permissions"],
+                    )),
+                ),
+            )
+            .await;
+            if matches!(written, Ok(Ok(_))) {
+                lock(&state).title = Some(title.to_owned());
+            }
+        }
         if let Some(model) = session.listed_model_ref(&start.run["modelSelection"], &start.cwd) {
             let current = lock(&state).model.clone();
             if !same_model(&model, current.as_ref()) {

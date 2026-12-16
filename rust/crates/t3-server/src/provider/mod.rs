@@ -229,6 +229,8 @@ pub struct Providers {
 pub(crate) struct RunStartContext {
     pub thread_id: String,
     pub thread_title: String,
+    /// The user renamed the thread, or it is a child thread: its title is the provider's too.
+    pub title_pinned: bool,
     pub run: Value,
     pub attempt: Value,
     pub root: Value,
@@ -359,6 +361,8 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
     Ok(RunStartContext {
         thread_id,
         thread_title: str_field(&thread, "title").unwrap_or_default().to_owned(),
+        title_pinned: thread["titleRenamed"] == true
+            || !thread["lineage"]["parentThreadId"].is_null(),
         runtime_mode: str_field(&thread, "runtimeMode")
             .unwrap_or_default()
             .to_owned(),
