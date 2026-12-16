@@ -169,6 +169,8 @@ struct Session {
     prompt_ids: bool,
     /// `nextElicitationOrdinal`.
     elicitations: Arc<std::sync::atomic::AtomicUsize>,
+    /// `acpSupportsImagePrompts`: the agent negotiated `promptCapabilities.image`.
+    image_prompts: bool,
 }
 
 impl Session {
@@ -746,6 +748,11 @@ impl Providers {
                 .map_err(|error| failed(error.to_string()))?;
         }
 
+        // The prompt resolves before the turn is installed, so a bad attachment cannot strand it.
+        let text = handoffs.prompt(&start.text);
+        let prompt = self
+            .acp_prompt(&session, &start, &model, &text)
+            .map_err(failed)?;
         let native_turn_id = format!(
             "{}:turn:{}",
             session.native_id(),
@@ -826,8 +833,6 @@ impl Providers {
             native_prompt_id: None,
         };
         session.turns.fetch_add(1, Ordering::Relaxed);
-        let text = handoffs.prompt(&start.text);
-        let prompt = self.acp_prompt(&session, &start, &model, &text);
         tokio::spawn(run_turn(
             self.clone(),
             session,
@@ -840,15 +845,25 @@ impl Providers {
         Ok(())
     }
 
-    /// `resolvePromptParts`: the user's text wrapped in T3's instructions while the agent lacks
-    /// them, and the runtime notes appended until the agent has this text of them.
+    /// `resolvePromptParts`: the user's text (with attachment paths) wrapped in T3's instructions
+    /// while the agent lacks them, native images when it takes them, and the runtime notes
+    /// appended until the agent has this text of them.
     fn acp_prompt(
         &self,
         session: &Session,
         start: &RunStartContext,
         model: &str,
-        text: &str,
-    ) -> AcpPrompt {
+        user_text: &str,
+    ) -> Result<AcpPrompt, String> {
+        let dir = self.engine.config.attachments_dir();
+        let text = &attachments::text_with_paths(user_text, &start.attachments, &dir);
+        // Without image prompts the saved path in the text is how the agent reaches the image.
+        let images = if session.image_prompts {
+            attachments::native_images(&dir, &start.attachments)
+                .map_err(|error| error.detail(false))?
+        } else {
+            Vec::new()
+        };
         let mcp = self.mcp.read(&start.thread_id);
         let state = acp_flavor::instruction_state(
             &session.flavor,
@@ -863,7 +878,7 @@ impl Providers {
             .unwrap_or("off");
         let notes = acp_flavor::runtime_notes(&session.flavor, model, mcp.is_some(), feedback);
         let (previous_state, previous_notes) = lock(&session.delivered).clone();
-        let slash = text.trim_start().starts_with('/');
+        let slash = user_text.trim_start().starts_with('/');
         let wrapped =
             instructions::acp_prompt_with_instructions(text, &state, previous_state.as_ref());
         let send_notes = !slash && previous_notes.as_deref() != Some(notes.as_str());
@@ -871,14 +886,20 @@ impl Providers {
         if !wrapped.is_empty() {
             blocks.push(json!({"type": "text", "text": wrapped}));
         }
+        blocks.extend(images.into_iter().map(|image| {
+            json!({"type": "image", "data": image.data, "mimeType": image.mime_type})
+        }));
+        if blocks.is_empty() {
+            return Err("ACP turn requires non-empty text or attachments".into());
+        }
         if send_notes {
             blocks.push(json!({"type": "text", "text": notes}));
         }
-        AcpPrompt {
+        Ok(AcpPrompt {
             blocks,
-            state: (wrapped != text).then_some(state),
+            state: (wrapped != *text).then_some(state),
             notes: send_notes.then_some(notes),
-        }
+        })
     }
 
     async fn open_session(
@@ -1064,6 +1085,7 @@ impl Providers {
             mcp_over_acp,
             can_close: !initialize["agentCapabilities"]["sessionCapabilities"]["close"].is_null(),
             elicitations: Arc::default(),
+            image_prompts: initialize["agentCapabilities"]["promptCapabilities"]["image"] == true,
             prompt_ids: flavor_kind == acp_flavor::FlavorKind::Kiro
                 && initialize["agentCapabilities"]["sessionCapabilities"]["fork"]["_meta"]["kiro"]
                     ["messageId"]
