@@ -522,7 +522,7 @@ mod tests {
         let pending = "pending-0123abcd-0000-4000-8000-000000000000-txt";
         std::fs::write(dir.join(format!("{pending}.txt")), b"hello").unwrap();
         let attachment = json!({"type": "file", "id": pending, "name": "Notes.txt", "mimeType": "Text/Plain", "sizeBytes": 5});
-        let claimed = claim_pending(&dir, "Thread 1", &[attachment.clone()]).unwrap();
+        let claimed = claim_pending(&dir, "Thread 1", std::slice::from_ref(&attachment)).unwrap();
         let id = claimed.attachments[0]["id"].as_str().unwrap();
         assert!(id.starts_with("thread-1-") && id.ends_with("-txt"));
         assert_eq!(claimed.attachments[0]["mimeType"], "text/plain");

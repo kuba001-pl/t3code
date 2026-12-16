@@ -1523,7 +1523,7 @@ pub(crate) async fn start_turn(
             &start.attachments,
             &providers.engine().config.attachments_dir(),
         )));
-        let files = prompt_files(&conn, &start.attachments, &providers);
+        let files = prompt_files(&conn, &start.attachments, providers);
         if !files.is_empty() {
             body["files"] = json!(files);
         }

@@ -1261,47 +1261,6 @@ pub fn with_plan_step_durations(
     plan
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn diff_matches_jsdiff_headers() {
-        let patch = diff_patch(&json!([{"type": "diff", "path": "/w/a.ts",
-            "oldText": "a\nb\nc\n", "newText": "a\nb\nc\n\nd\n"}]))
-        .unwrap();
-        assert_eq!(
-            patch,
-            "--- /w/a.ts\n+++ /w/a.ts\n@@ -1,3 +1,5 @@\n a\n b\n c\n+\n+d\n"
-        );
-    }
-
-    #[test]
-    fn plan_steps_time_their_completion() {
-        let first = with_plan_step_durations(
-            &json!({"steps": [{"id": "s1", "text": "A", "status": "running"},
-                {"id": "s2", "text": "B", "status": "pending"}]}),
-            None,
-            "2026-01-01T00:00:00.000Z",
-        );
-        assert_eq!(
-            first["steps"][0]["durationAnchorAt"],
-            "2026-01-01T00:00:00.000Z"
-        );
-        let second = with_plan_step_durations(
-            &json!({"steps": [{"id": "s1", "text": "A", "status": "completed"},
-                {"id": "s2", "text": "B", "status": "running"}]}),
-            Some(&first),
-            "2026-01-01T00:00:00.739Z",
-        );
-        assert_eq!(second["steps"][0]["durationMs"], 739);
-        assert_eq!(
-            second["steps"][1]["durationAnchorAt"],
-            "2026-01-01T00:00:00.739Z"
-        );
-    }
-}
-
 /// `makeProviderFailure({message, code, class: "provider_error"})`.
 fn provider_failure(message: &str, code: Option<String>) -> Value {
     let message = if message.trim().is_empty() {
@@ -1376,4 +1335,45 @@ pub fn stop_reason_failure(kind: FlavorKind, result: &Value) -> Option<Value> {
         message,
         result["stopReason"].as_str().map(str::to_owned),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_matches_jsdiff_headers() {
+        let patch = diff_patch(&json!([{"type": "diff", "path": "/w/a.ts",
+            "oldText": "a\nb\nc\n", "newText": "a\nb\nc\n\nd\n"}]))
+        .unwrap();
+        assert_eq!(
+            patch,
+            "--- /w/a.ts\n+++ /w/a.ts\n@@ -1,3 +1,5 @@\n a\n b\n c\n+\n+d\n"
+        );
+    }
+
+    #[test]
+    fn plan_steps_time_their_completion() {
+        let first = with_plan_step_durations(
+            &json!({"steps": [{"id": "s1", "text": "A", "status": "running"},
+                {"id": "s2", "text": "B", "status": "pending"}]}),
+            None,
+            "2026-01-01T00:00:00.000Z",
+        );
+        assert_eq!(
+            first["steps"][0]["durationAnchorAt"],
+            "2026-01-01T00:00:00.000Z"
+        );
+        let second = with_plan_step_durations(
+            &json!({"steps": [{"id": "s1", "text": "A", "status": "completed"},
+                {"id": "s2", "text": "B", "status": "running"}]}),
+            Some(&first),
+            "2026-01-01T00:00:00.739Z",
+        );
+        assert_eq!(second["steps"][0]["durationMs"], 739);
+        assert_eq!(
+            second["steps"][1]["durationAnchorAt"],
+            "2026-01-01T00:00:00.739Z"
+        );
+    }
 }
