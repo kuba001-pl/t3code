@@ -863,3 +863,14 @@ impl SettingsView {
             .into_any_element()
     }
 }
+
+/// `formatEnvironmentQueryError`: a typed failure's message, else the generic line.
+pub fn request_error(error: &str) -> String {
+    error
+        .strip_prefix("RPC failed: ")
+        .filter(|message| *message != "typed error")
+        .map_or_else(
+            || "The environment request failed.".to_owned(),
+            str::to_owned,
+        )
+}

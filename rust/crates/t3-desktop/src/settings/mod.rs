@@ -527,6 +527,7 @@ impl SettingsView {
             self.inputs.clear();
             self.sliders.clear();
             self.field_subscriptions.clear();
+            self.nested_scrolls.clear();
             self.scroll.set_offset(point(px(0.), px(0.)));
             self.page_opened(cx);
         }

@@ -24,7 +24,7 @@ static META: LazyLock<Value> = LazyLock::new(|| {
 });
 
 /// `providerClients.definitions`, in registry order.
-const DRIVERS: [&str; 10] = [
+pub const DRIVERS: [&str; 10] = [
     "codex",
     "claudeAgent",
     "cursor",
@@ -752,6 +752,9 @@ fn list_row(
         })
         .when(!selected, |row| row.hover(move |style| style.bg(hover)))
         .on_click(cx.listener(move |this, _, _, cx| {
+            if this.selected_provider.as_ref() != Some(&select_id) {
+                this.nested_scrolls.remove("provider-detail");
+            }
             this.selected_provider = Some(select_id.clone());
             cx.notify();
         }))

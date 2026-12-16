@@ -212,33 +212,15 @@ fn usage_providers(
     .into_any_element()
 }
 
-/// `textGeneratorDisplayName`.
-fn generator_name(config: &Value) -> String {
-    config["label"]
-        .as_str()
-        .map(str::trim)
-        .filter(|label| !label.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            match config["kind"].as_str() {
-                Some("openai") => "OpenAI",
-                Some("anthropic") => "Anthropic",
-                Some("openrouter") => "OpenRouter",
-                Some("ollama") => "Ollama",
-                _ => "Custom endpoint",
-            }
-            .to_owned()
-        })
-}
-
 /// `ProviderInstanceIcon` for a generator: the service's mark, or a custom endpoint's initials
 /// tile with the OpenAI protocol badge.
 fn generator_icon(config: &Value, name: &str, theme: &Theme) -> AnyElement {
-    match config["kind"].as_str() {
-        Some("openai") => crate::ui::driver_icon("openai", px(16.), theme),
-        Some("anthropic" | "openrouter" | "ollama") => {
-            icon("bot", px(16.), theme.foreground).into_any_element()
-        }
+    let brand = super::dialogs::generator_brand(
+        config["kind"].as_str().unwrap_or_default(),
+        config["baseUrl"].as_str().unwrap_or_default(),
+    );
+    match super::dialogs::brand_mark(brand, theme) {
+        Some(mark) => mark,
         _ => div()
             .relative()
             .flex()
@@ -299,7 +281,7 @@ fn text_generators(
         );
     }
     for (id, config) in generators {
-        let name = generator_name(&config);
+        let name = super::dialogs::generator_name(&config);
         let enabled = config["enabled"].as_bool() == Some(true);
         let url = config["baseUrl"]
             .as_str()
