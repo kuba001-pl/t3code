@@ -16,6 +16,7 @@ mod rollback;
 pub use rollback::RollbackTarget;
 pub mod claude;
 pub mod claude_adapter;
+mod claude_attachments;
 pub mod codex;
 pub mod codex_adapter;
 pub mod cursor;
