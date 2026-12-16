@@ -110,6 +110,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
             endpoint: crate::provider::mcp::endpoint(address),
         });
     orchestrator.start().await?;
+    crate::workspace::projects::probe_scratch_root(&config.base_dir).await;
     let state = Arc::new(AppState {
         config: config.clone(),
         port,

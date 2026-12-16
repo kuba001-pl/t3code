@@ -205,13 +205,19 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
         "orchestration.forceStopThread" => force_stop_thread(state, &payload).await,
         "projects.mutate" => {
             let command_id = payload.get("commandId").cloned().unwrap_or(Value::Null);
-            match state.orchestrator.mutate_project(payload).await {
+            match state.orchestrator.mutate_project_with_cause(payload).await {
                 Ok(project) => success(project),
-                Err(message) => Reply::Exit(fail(json!({
-                    "_tag": "ProjectMutationError",
-                    "commandId": command_id,
-                    "message": message,
-                }))),
+                Err((message, cause)) => {
+                    let mut error = json!({
+                        "_tag": "ProjectMutationError",
+                        "commandId": command_id,
+                        "message": message,
+                    });
+                    if let Some(cause) = cause {
+                        error["cause"] = cause;
+                    }
+                    Reply::Exit(fail(error))
+                }
             }
         }
         "orchestration.getArchivedShellSnapshot" => {

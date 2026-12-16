@@ -202,7 +202,7 @@ impl GitHubError {
 
     /// `Schema.Defect` encoding of this error as a cause.
     pub fn defect(&self) -> Value {
-        let mut defect = json!({"message": self.message(), "name": self.tag()});
+        let mut defect = json!({"name": self.tag(), "message": self.message()});
         if let GitHubError::Other {
             cause: Some(cause), ..
         } = self

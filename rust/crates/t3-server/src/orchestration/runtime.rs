@@ -922,40 +922,68 @@ impl Orchestrator {
 
     /// `projects.mutate` (`ProjectService.create/update/delete` → `ProjectCommands`).
     pub async fn mutate_project(&self, mutation: Value) -> Result<Value, String> {
+        self.mutate_project_with_cause(mutation)
+            .await
+            .map_err(|(message, _)| message)
+    }
+
+    /// [`Self::mutate_project`], with the cause the RPC error carries when there is one.
+    pub async fn mutate_project_with_cause(
+        &self,
+        mutation: Value,
+    ) -> Result<Value, (String, Option<Value>)> {
+        let plain = |message: &str| (message.to_owned(), None);
         let kind = str_field(&mutation, "type").unwrap_or_default().to_owned();
         let project_id = str_field(&mutation, "projectId")
-            .ok_or("projectId is required")?
+            .ok_or_else(|| plain("projectId is required"))?
             .to_owned();
         let command_id = str_field(&mutation, "commandId")
-            .ok_or("commandId is required")?
+            .ok_or_else(|| plain("commandId is required"))?
             .to_owned();
+        // `ProjectOperationError` for `normalize-workspace`, around the root's own failure.
+        let root_failure = |error: crate::workspace::paths::RootError| {
+            (
+                "Failed to mutate project.".to_owned(),
+                Some(json!({
+                    "name": "ProjectOperationError",
+                    "message": format!("Project operation 'normalize-workspace' failed for {project_id}."),
+                    "cause": error.defect(),
+                })),
+            )
+        };
+        let mut mutation = mutation;
         if kind == "project.create" {
             let root = str_field(&mutation, "workspaceRoot")
                 .unwrap_or_default()
                 .trim()
                 .to_owned();
             if root.is_empty() {
-                return Err("The workspace root is required.".into());
+                return Err(plain("The workspace root is required."));
             }
-            let path = std::path::Path::new(&root);
-            if !path.is_dir() {
-                if mutation["createWorkspaceRootIfMissing"] == json!(true) {
-                    std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
-                } else {
-                    return Err(format!("The project directory does not exist: {root}"));
-                }
-            }
+            // `WorkspacePaths.normalizeWorkspaceRoot`: `~/` expands to the home folder.
+            let normalized = crate::workspace::paths::normalize_workspace_root(
+                &root,
+                mutation["createWorkspaceRootIfMissing"] == json!(true),
+            )
+            .map_err(root_failure)?;
+            mutation["workspaceRoot"] = json!(normalized);
+        } else if kind == "project.update"
+            && let Some(root) = str_field(&mutation, "workspaceRoot").map(str::to_owned)
+        {
+            let normalized = crate::workspace::paths::normalize_workspace_root(root.trim(), false)
+                .map_err(root_failure)?;
+            mutation["workspaceRoot"] = json!(normalized);
         }
         let _ = (kind, command_id);
         self.commit_project_mutation(&mutation)
             .await
-            .map_err(|failure| failure.message())?;
+            .map_err(|failure| plain(&failure.message()))?;
         let project = self
             .engine
             .read(move |connection| read_project(connection, &project_id))
             .await
-            .map_err(|error| error.to_string())?;
-        project.ok_or_else(|| "The accepted project command did not produce a project row.".into())
+            .map_err(|error| plain(&error.to_string()))?;
+        project.ok_or_else(|| plain("The accepted project command did not produce a project row."))
     }
 
     /// Commits one decided project command (`ProjectService.commit`), its workspace root already

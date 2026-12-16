@@ -75,6 +75,7 @@ impl AppState {
             descriptor: &self.descriptor,
             auth_descriptor: &self.auth.descriptor,
             client,
+            scratch_root: workspace::projects::scratch_root(&self.db),
         }
     }
 
