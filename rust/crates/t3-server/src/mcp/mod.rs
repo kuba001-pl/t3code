@@ -689,7 +689,7 @@ async fn run_tool(
     schema::check_with(
         &tool.tool["inputSchema"],
         &advertised_fields,
-        &string_rules::for_tool(name).non_blank,
+        string_rules::for_tool(name),
     )
     .and_then(|()| refine(name, &fields))
     .map_err(|message| format!("Invalid parameters for tool '{name}': {message}"))?;

@@ -1,6 +1,7 @@
 //! The string arguments each tool's TS parameter schema decodes as `TrimmedString` (trimmed) or
-//! checks with `isNonBlank` ("Expected a non-blank string"). Tool lists leave both out of the
-//! JSON schema, so `string_rules.json` is generated from the TS toolkits' parameter schemas
+//! checks with `isNonBlank` ("Expected a non-blank string"), and the numbers checked with
+//! `isBetween`. Tool lists can't say any of this in JSON schema, so `string_rules.json` is
+//! generated from the TS toolkits' parameter schemas
 //! (`string-rules.ts`, kept with the MCP parity evidence). Paths are `["key"]` segments, with
 //! `[]` for any array item.
 
@@ -13,6 +14,8 @@ use serde_json::Value;
 pub struct StringRules {
     pub non_blank: HashSet<String>,
     pub trim: Vec<String>,
+    /// Numbers checked with `isBetween`, refused as "Expected a value between <min> and <max>".
+    pub between: HashSet<String>,
 }
 
 static RULES: LazyLock<HashMap<String, StringRules>> = LazyLock::new(|| {
@@ -38,6 +41,7 @@ static RULES: LazyLock<HashMap<String, StringRules>> = LazyLock::new(|| {
                 StringRules {
                     non_blank: paths(&rules["nonBlank"]).into_iter().collect(),
                     trim: paths(&rules["trim"]),
+                    between: paths(&rules["between"]).into_iter().collect(),
                 },
             )
         })
