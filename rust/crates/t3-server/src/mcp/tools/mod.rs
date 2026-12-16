@@ -19,6 +19,7 @@ pub mod launch;
 pub mod modes;
 pub mod organize;
 pub mod project;
+pub mod project_clone;
 pub mod project_write;
 pub mod read;
 pub mod search;
@@ -112,6 +113,7 @@ async fn environment_tools(
         "t3_project_create" => project_write::create(state, caller, args).await,
         "t3_project_update" => project_write::update(state, caller, args).await,
         "t3_project_delete" => project_write::delete(state, caller, args).await,
+        "t3_project_clone" => project_clone::clone(state, caller, args).await,
         "t3_thread_transfer" => transfer::transfer(state, caller, args).await,
         "t3_worktree_handoff" => handoff::handoff(state, caller, args).await,
         _ => return None,

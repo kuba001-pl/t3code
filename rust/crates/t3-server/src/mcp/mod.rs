@@ -823,6 +823,14 @@ fn refine(name: &str, args: &serde_json::Map<String, Value>) -> Result<(), Strin
     {
         return Err("rename requires title; regenerate_title does not accept one.".into());
     }
+    // `SourceControlCloneRepositoryInput`'s trimmed strings, in schema order.
+    if name == "t3_project_clone"
+        && let Some(key) = ["repository", "remoteUrl", "destinationPath"]
+            .into_iter()
+            .find(|key| args.get(*key).and_then(Value::as_str).is_some_and(|v| v.trim().is_empty()))
+    {
+        return Err(format!("Expected a non-blank string\n  at [\"{key}\"]"));
+    }
     // `ProjectIconOverride` is a union by `kind`; the advertised schema flattens it.
     if name == "t3_project_update"
         && let Some(icon) = args.get("projectIcon").filter(|icon| icon.is_object())

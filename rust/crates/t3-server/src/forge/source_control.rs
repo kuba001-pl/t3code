@@ -167,8 +167,16 @@ pub async fn dispatch(
     if let Some(denied) = require(session, &[READ]) {
         return Some(denied);
     }
+    Some(match lookup(state, payload).await {
+        Ok(value) => success(value),
+        Err(error) => fail(error),
+    })
+}
+
+/// `SourceControlRepositoryService.lookupRepository`.
+pub async fn lookup(state: &SharedState, payload: &Value) -> Result<Value, Value> {
     let provider = payload["provider"].as_str().unwrap_or("unknown");
-    let result = match provider {
+    match provider {
         "unknown" => Err(repository_error(
             "lookupRepository",
             provider,
@@ -183,9 +191,5 @@ pub async fn dispatch(
             "The source control operation could not be completed.",
             None,
         )),
-    };
-    Some(match result {
-        Ok(value) => success(value),
-        Err(error) => fail(error),
-    })
+    }
 }
