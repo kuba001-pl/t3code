@@ -82,14 +82,7 @@ pub fn opened(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
         ),
         Page::Licenses => load_licenses(view, cx),
         // `scheduledTasks.subscribe`'s first snapshot; a server without it answers with an error.
-        Page::Diagnostics => {
-            view.load_stream(
-                "telemetry",
-                "subscribeResourceTelemetry",
-                serde_json::json!({}),
-                cx,
-            );
-        }
+        Page::Diagnostics => diagnostics::load(view, cx),
         Page::Access => {
             view.load_stream(
                 "auth-access",
