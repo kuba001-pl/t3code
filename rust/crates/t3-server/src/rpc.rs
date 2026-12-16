@@ -535,13 +535,14 @@ fn claim_launch_attachments(
     Ok(claimed)
 }
 
-/// An `AttachmentClaimError` as `ws.ts` maps a dispatch failure without a user-facing message.
+/// An `AttachmentClaimError` as `ws.ts` maps it: its message is the user-facing detail.
 fn claim_dispatch_error(command: &Value, error: &crate::host::assets::claim::ClaimError) -> Value {
     json!({
         "_tag": "OrchestrationV2DispatchCommandError",
         "commandId": command.get("commandId").cloned().unwrap_or(Value::Null),
         "commandType": command.get("type").cloned().unwrap_or(Value::Null),
-        "message": "Failed to dispatch orchestration V2 command",
+        "message": error.0,
+        "detail": error.0,
         "cause": {"message": error.0, "name": "AttachmentClaimError"},
     })
 }

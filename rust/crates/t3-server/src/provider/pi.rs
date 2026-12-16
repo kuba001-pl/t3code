@@ -873,8 +873,19 @@ pub(crate) async fn start_turn(
         .write(handoffs.marked(&start, run_id, "inline"), Vec::new())
         .await
         .map_err(|error| failed(error.to_string()))?;
-    let prompt = handoffs.prompt(&start.text);
     let compact = compact_command(&start.text);
+    // Attachments resolve before the turn is installed, so a failure cannot strand it.
+    let attachments_dir = providers.engine().config.attachments_dir();
+    let prompt = super::attachments::text_with_paths(
+        &handoffs.prompt(&start.text),
+        &start.attachments,
+        &attachments_dir,
+    );
+    let images = if compact.is_none() {
+        super::attachments::pi_images(&attachments_dir, &start.attachments).map_err(failed)?
+    } else {
+        Vec::new()
+    };
     let attempt_id = str_field(&started.attempt, "id")
         .unwrap_or_default()
         .to_owned();
@@ -922,11 +933,13 @@ pub(crate) async fn start_turn(
                 "t3-prompt-{}",
                 session.next_prompt.fetch_add(1, Ordering::SeqCst)
             );
-            session
-                .client
-                .send(&json!({"type": "prompt", "message": prompt,
-                    "streamingBehavior": "steer", "id": id}))
-                .await
+            let mut record = json!({"type": "prompt", "message": prompt,
+                "streamingBehavior": "steer"});
+            if !images.is_empty() {
+                record["images"] = json!(images);
+            }
+            record["id"] = json!(id);
+            session.client.send(&record).await
         }
     };
     if let Err(error) = sent {

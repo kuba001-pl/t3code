@@ -106,6 +106,48 @@ pub fn read_image(dir: &Path, attachment: &Value) -> Result<NativeImage, ImageEr
     })
 }
 
+/// Native images in attachment order (`imageAttachmentBlocks` and its kin): every supported
+/// image, each read in full; a bad id or unreadable file fails the prompt.
+pub fn native_images(dir: &Path, attachments: &[Value]) -> Result<Vec<NativeImage>, ImageError> {
+    attachments
+        .iter()
+        .filter(|attachment| is_native_image(attachment))
+        .map(|attachment| read_image(dir, attachment))
+        .collect()
+}
+
+impl ImageError {
+    /// The adapter's detail, with or without Node's trailing period.
+    pub fn detail(&self, period: bool) -> String {
+        let end = if period { "." } else { "" };
+        match self {
+            ImageError::InvalidId(id) => format!("Invalid attachment id '{id}'{end}"),
+            ImageError::Unreadable(id) => format!("Failed to read attachment '{id}'{end}"),
+        }
+    }
+}
+
+/// Pi's `resolvePromptPayload` images: every `image/*` attachment (files included) whose path
+/// resolves, as `{type: "image", data, mimeType}`.
+pub fn pi_images(dir: &Path, attachments: &[Value]) -> Result<Vec<Value>, String> {
+    let mut images = Vec::new();
+    for attachment in attachments {
+        let Some(path) = resolve_path(dir, attachment) else {
+            continue;
+        };
+        if !field(attachment, "mimeType").starts_with("image/") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+        images.push(json!({
+            "type": "image",
+            "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
+            "mimeType": image_mime_from_bytes(&bytes).unwrap_or(field(attachment, "mimeType")),
+        }));
+    }
+    Ok(images)
+}
+
 fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
