@@ -440,7 +440,7 @@ pub fn decide_request(
             text: prompt,
             driver: &driver,
             instance: &instance,
-            sender: parent_id,
+            sender: Some(parent_id),
         },
         &mut events,
         &mut effects,
@@ -478,18 +478,18 @@ pub fn decide_request(
     Ok(Plan { events, effects })
 }
 
-struct FirstRun<'a> {
-    command_id: &'a str,
-    message_id: &'a str,
-    text: &'a str,
-    driver: &'a str,
-    instance: &'a str,
-    sender: &'a str,
+pub(crate) struct FirstRun<'a> {
+    pub command_id: &'a str,
+    pub message_id: &'a str,
+    pub text: &'a str,
+    pub driver: &'a str,
+    pub instance: &'a str,
+    pub sender: Option<&'a str>,
 }
 
 /// `dispatchMessage` for the child's first message: the visit, a fresh provider thread, and a
 /// run that starts at once (or prepares its worktree first, `defer_start`). Returns the run id.
-fn first_child_run(
+pub(crate) fn first_child_run(
     connection: &Connection,
     child: &Value,
     command: &Value,
@@ -634,11 +634,19 @@ fn first_child_run(
             }),
         )));
     }
+    let without_sender = |mut value: Value| {
+        if first.sender.is_none()
+            && let Value::Object(fields) = &mut value
+        {
+            fields.remove("senderThreadId");
+        }
+        value
+    };
     events.push(tag(Event::new(
         child_id,
         "message.updated",
         &now,
-        json!({
+        without_sender(json!({
             "createdBy": command["createdBy"],
             "creationSource": command["creationSource"],
             "senderThreadId": first.sender,
@@ -652,13 +660,13 @@ fn first_child_run(
             "streaming": false,
             "createdAt": now,
             "updatedAt": now,
-        }),
+        })),
     )));
     events.push(tag(Event::new(
         child_id,
         "turn-item.updated",
         &now,
-        json!({
+        without_sender(json!({
             "id": ids::user_turn_item(first.message_id),
             "threadId": child_id,
             "runId": run_id,
@@ -681,7 +689,7 @@ fn first_child_run(
             "inputIntent": "turn_start",
             "text": first.text,
             "attachments": [],
-        }),
+        })),
     )));
     if scoped {
         effects.push(Effect {

@@ -10,6 +10,7 @@ use crate::SharedState;
 
 pub mod access;
 pub mod capabilities;
+pub mod create;
 pub mod delegate;
 pub mod launch;
 pub mod modes;
@@ -71,6 +72,7 @@ fn call<'a>(
             "delegate_task" => delegate::delegate(state, caller, &args).await,
             "task_status" => delegate::status(state, caller, &args).await,
             "task_cancel" => delegate::cancel(state, caller, &args).await,
+            "create_threads" => create::create(state, caller, &args).await,
             _ => return None,
         })
     }

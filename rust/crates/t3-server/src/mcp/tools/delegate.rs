@@ -69,13 +69,13 @@ fn orchestration_error(message: String) -> Value {
 }
 
 /// `latestActiveRun`.
-fn latest_active_run(runs: &[Value]) -> Option<&Value> {
+pub(super) fn latest_active_run(runs: &[Value]) -> Option<&Value> {
     runs.iter()
         .filter(|run| crate::orchestration::mutations::is_active_run(run))
         .max_by_key(|run| run["ordinal"].as_i64().unwrap_or_default())
 }
 
-async fn read<T: Send + 'static>(
+pub(super) async fn read<T: Send + 'static>(
     state: &SharedState,
     read: impl FnOnce(&Connection) -> Result<T, Value> + Send + 'static,
 ) -> Result<T, Value> {
@@ -567,7 +567,7 @@ async fn read_task(
     Ok(read.result)
 }
 
-async fn read_runs(state: &SharedState, thread_id: &str) -> Result<Vec<Value>, Value> {
+pub(super) async fn read_runs(state: &SharedState, thread_id: &str) -> Result<Vec<Value>, Value> {
     let id = thread_id.to_owned();
     read(state, move |connection| runs(connection, &id).map_err(refusal)).await
 }
@@ -665,9 +665,9 @@ async fn await_task(
 }
 
 /// The target a delegation names, as `resolveTarget` resolves it.
-struct Target {
-    model_selection: Value,
-    supported_runtime_modes: Vec<Value>,
+pub(super) struct Target {
+    pub model_selection: Value,
+    pub supported_runtime_modes: Vec<Value>,
 }
 
 /// `instanceDefaultModel`: the user's top starred model on the instance, else the top visible one.
@@ -721,7 +721,7 @@ fn known_options(options: &Value, descriptors: Option<&Value>) -> Value {
 
 /// `resolveTarget`.
 #[allow(clippy::too_many_lines)]
-fn resolve_target(
+pub(super) fn resolve_target(
     settings: &Map<String, Value>,
     providers: &[Value],
     parent: &Value,

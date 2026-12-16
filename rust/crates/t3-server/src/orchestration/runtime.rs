@@ -209,7 +209,7 @@ impl Orchestrator {
         validate(&payload)?;
         let thread_id = if kind == "thread.fork" {
             str_field(&payload, "targetThreadId")
-        } else if kind.starts_with("delegated_task.") {
+        } else if kind.starts_with("delegated_task.") || kind == "thread.created.record" {
             str_field(&payload, "parentThreadId")
         } else {
             str_field(&payload, "threadId")
@@ -292,6 +292,12 @@ impl Orchestrator {
                     .map(|(events, effects)| Plan { events, effects }),
                     "queued-run.reorder" => {
                         mutations::decide_queued_reorder(connection, &cmd, &now)
+                    }
+                    "thread.create" => {
+                        super::created::decide_thread_create(connection, cmd.value, &settings)
+                    }
+                    "thread.created.record" => {
+                        super::created::decide_created_thread_record(connection, cmd.value)
                     }
                     "delegated_task.request" => {
                         super::delegation::decide_request(connection, cmd.value, &settings)
@@ -927,6 +933,7 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
             &["commandId", "threadId", "runId"]
         }
         "queued-run.edit" => &["commandId", "threadId", "runId", "text"],
+        "thread.create" => &["commandId", "threadId", "projectId", "title"],
         _ => &["commandId", "threadId"],
     };
     for key in strings {
@@ -945,6 +952,7 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
         "thread.pull-request.link" | "thread.pull-request.unlink" => &["number"],
         "thread.fork" => &["sourcePoint"],
         "queued-run.reorder" => &["beforeRunId"],
+        "thread.create" => &["modelSelection"],
         _ => &[],
     };
     for key in present {

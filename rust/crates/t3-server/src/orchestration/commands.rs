@@ -1012,6 +1012,43 @@ pub(super) fn message_actor(command: &MessageDispatch) -> &'static str {
     }
 }
 
+/// The first send to a thread made without a message: a fresh provider thread and a run that
+/// starts at once, as `thread.create` with an `initialMessage` would have made them.
+fn decide_first_dispatch(
+    connection: &Connection,
+    command: &MessageDispatch,
+    thread: &Value,
+    settings: &Map<String, Value>,
+) -> Result<Plan, Refusal> {
+    let mut value = serde_json::to_value(command).map_err(json_error)?;
+    value["createdBy"] = json!(message_actor(command));
+    if value.get("modelSelection").is_none_or(Value::is_null) {
+        value["modelSelection"] = thread["modelSelection"].clone();
+    }
+    let instance = str_field(&value["modelSelection"], "instanceId")
+        .unwrap_or_default()
+        .to_owned();
+    let driver = instance_driver(settings, &instance);
+    let mut events = Vec::new();
+    let mut effects = Vec::new();
+    super::delegation::first_child_run(
+        connection,
+        thread,
+        &value,
+        &super::delegation::FirstRun {
+            command_id: &command.command_id,
+            message_id: &command.message_id,
+            text: &command.text,
+            driver: &driver,
+            instance: &instance,
+            sender: command.extra.get("senderThreadId").and_then(Value::as_str),
+        },
+        &mut events,
+        &mut effects,
+    )?;
+    Ok(Plan { events, effects })
+}
+
 /// A completion wake's `delegatedCompletion` (`MessageDispatch.delegatedCompletion`).
 fn delegated_completion(command: &MessageDispatch) -> Option<&Value> {
     command
@@ -1038,6 +1075,12 @@ pub fn decide_message_dispatch(
                 force_restart,
             } => decide_steer(connection, command, &target, force_restart, live_sessions),
         };
+    }
+    // A thread created without a first message has no provider thread until its first send.
+    if thread["activeProviderThreadId"].is_null()
+        && super::mutations::runs(connection, thread_id)?.is_empty()
+    {
+        return decide_first_dispatch(connection, command, &thread, settings);
     }
     let provider_thread_id = str_field(&thread, "activeProviderThreadId")
         .ok_or_else(|| Refusal("The thread has no provider thread to continue.".into()))?
