@@ -1290,6 +1290,31 @@ impl Providers {
         {
             return result;
         }
+        let attachments_dir = self.engine.config.attachments_dir();
+        if let Some(result) = self
+            .pi
+            .steer(
+                provider_session_id,
+                provider_turn_id,
+                message,
+                &attachments_dir,
+            )
+            .await
+        {
+            return result;
+        }
+        if let Some(result) = self
+            .muse
+            .steer(
+                provider_session_id,
+                provider_turn_id,
+                message,
+                &attachments_dir,
+            )
+            .await
+        {
+            return result;
+        }
         // The live run already has the runtime instructions from startTurn.
         let text = attachments::text_with_paths(
             &message.text,
@@ -1313,6 +1338,8 @@ impl Providers {
         let mut ids: Vec<String> = self.sessions.lock().await.keys().cloned().collect();
         ids.extend(self.cursor.live_ids().await);
         ids.extend(self.opencode.live_ids().await);
+        ids.extend(self.pi.live_ids().await);
+        ids.extend(self.muse.live_ids().await);
         ids
     }
 
@@ -1536,6 +1563,64 @@ fn streamed_item(event: &Event) -> Option<&str> {
     held.then(|| str_field(&event.payload, "id")).flatten()
 }
 
+/// `ProviderEventIngestor`'s `steer.updated`: the steered message's timeline item follows the
+/// provider reading it. One read at prompt start moves after what the turn already wrote.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn steer_item_update(
+    engine: &Engine,
+    thread_id: &str,
+    run_id: &str,
+    message_id: &str,
+    status: &str,
+    at_prompt_start: bool,
+    driver: &str,
+    instance_id: &str,
+) -> Option<Event> {
+    let item_id = ids::user_turn_item(message_id);
+    let mut item = engine
+        .read(move |connection| {
+            read_payload(
+                connection,
+                "orchestration_v2_projection_turn_items",
+                "turn_item_id",
+                &item_id,
+            )
+        })
+        .await
+        .ok()
+        .flatten()?;
+    let kind = str_field(&item, "type").unwrap_or_default().to_owned();
+    let current = str_field(&item, "status").unwrap_or_default();
+    if !matches!(kind.as_str(), "user_message" | "notification")
+        || str_field(&item, "runId") != Some(run_id)
+        || current == status
+        || !matches!(current, "pending" | "completed")
+    {
+        return None;
+    }
+    let now = now_iso();
+    item["status"] = json!(status);
+    item["completedAt"] = if status == "pending" {
+        Value::Null
+    } else {
+        json!(now)
+    };
+    item["updatedAt"] = json!(now);
+    let node_id = str_field(&item, "nodeId").map(str::to_owned);
+    let event = Event::new(thread_id, "turn-item.updated", &now, item)
+        .run(Some(run_id))
+        .node(node_id.as_deref())
+        .driver(Some(driver))
+        .instance(Some(instance_id));
+    Some(
+        if status == "completed" && at_prompt_start && kind == "user_message" {
+            event.move_to_end()
+        } else {
+            event
+        },
+    )
+}
+
 /// A turn's commit queue: events pass the run's assistant streaming filter and go out in
 /// order, coalescing what queued while the previous write ran.
 pub(crate) struct Writer {
@@ -1708,6 +1793,7 @@ async fn write_loop(engine: Arc<Engine>, mut rx: mpsc::UnboundedReceiver<Batch>)
                                 &item_id,
                                 run_id.as_deref(),
                                 None,
+                                false,
                                 false,
                             )
                             .map(|_| ((), None))

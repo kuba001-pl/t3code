@@ -17,8 +17,8 @@ use super::mcp::McpLease;
 use super::muse_adapter::{self, DRIVER, MuseContext, MuseTurn, native_ref};
 use super::muse_rpc::{self, MuseHost};
 use super::{
-    ProviderError, Providers, RunStartContext, Started, Writer, begin_run, canonical_session,
-    checkpoint_effects, failed, finalize, lock, run_settled, session_events,
+    ProviderError, Providers, RunStartContext, Started, SteerMessage, Writer, begin_run,
+    canonical_session, checkpoint_effects, failed, finalize, lock, run_settled, session_events,
 };
 use crate::orchestration::sink::Event;
 use crate::orchestration::{ids, str_field};
@@ -80,6 +80,8 @@ enum Command {
 
 struct ActiveTurn {
     provider_turn_id: String,
+    native_id: String,
+    compact: bool,
     commands: mpsc::UnboundedSender<Command>,
 }
 
@@ -154,6 +156,45 @@ impl Sessions {
             let _ = active.commands.send(Command::Interrupt);
         }
         true
+    }
+
+    /// Sessions whose process is still up (`providerSessions.get`).
+    pub async fn live_ids(&self) -> Vec<String> {
+        self.by_session
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, session)| !session.gone.load(Ordering::SeqCst))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// `steerTurn`: `turn/steer` adds the message to the running Muse turn. `None` when the
+    /// session is not Muse's.
+    pub async fn steer(
+        &self,
+        provider_session_id: &str,
+        provider_turn_id: &str,
+        message: &SteerMessage,
+        attachments_dir: &std::path::Path,
+    ) -> Option<Result<(), String>> {
+        let session = self.get(provider_session_id).await?;
+        let Some(active) = lock(&session.active)
+            .clone()
+            .filter(|active| active.provider_turn_id == provider_turn_id && !active.compact)
+        else {
+            return Some(Err("This Muse turn cannot be steered".to_owned()));
+        };
+        let parts = match prompt_parts(attachments_dir, &message.text, &message.attachments) {
+            Ok(parts) => parts,
+            Err(error) => return Some(Err(error)),
+        };
+        let params = json!({"expectedTurnId": active.native_id, "input": parts});
+        Some(match session.request("turn/steer", params, None).await {
+            Ok(result) if result["turnId"] == active.native_id.as_str() => Ok(()),
+            Ok(_) => Err("Muse steering targeted a different turn".to_owned()),
+            Err(error) => Err(error),
+        })
     }
 
     pub async fn shutdown(&self) {
@@ -591,6 +632,8 @@ pub(crate) async fn start_turn(
     let (commands_tx, commands_rx) = mpsc::unbounded_channel();
     let active = Arc::new(ActiveTurn {
         provider_turn_id: turn.provider_turn_id().to_owned(),
+        native_id: native_id.clone(),
+        compact,
         commands: commands_tx,
     });
     *lock(&session.active) = Some(active.clone());
