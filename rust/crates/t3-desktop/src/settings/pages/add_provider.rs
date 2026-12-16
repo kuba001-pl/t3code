@@ -162,7 +162,7 @@ pub fn render(
     let id_error = instance_id_error(&id, &existing);
     let attempted = get(view, "dialog-attempted").as_bool() == Some(true);
 
-    let on_step: wizard::OnStep = std::rc::Rc::new(|this, target, cx| navigate(this, target, cx));
+    let on_step: wizard::OnStep = std::rc::Rc::new(navigate);
     let steps = wizard::steps("add-provider", &STEPS, step, Some(on_step), theme, cx);
     let header = wizard::header(
         "Add provider",
@@ -450,8 +450,7 @@ fn option_grid(
     let _ = view;
     let mut grid = div().flex().flex_col().gap_3();
     let mut cells = cells.into_iter();
-    loop {
-        let Some(first) = cells.next() else { break };
+    while let Some(first) = cells.next() {
         let second = cells.next();
         grid = grid.child(
             div()

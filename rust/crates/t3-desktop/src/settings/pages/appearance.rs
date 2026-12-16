@@ -358,7 +358,7 @@ fn maintainer_themes() -> Vec<(&'static str, &'static str)> {
 /// `PanelAnimationsPreview`: a sidebar, chat and panel wireframe; a click folds the panels
 /// (instantly here: the web's replay animates their widths for the chosen duration).
 fn panel_preview(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsView>) -> AnyElement {
-    let open = view.scratch.get("panel-preview-closed").is_none();
+    let open = !view.scratch.contains_key("panel-preview-closed");
     let line = theme.muted_foreground;
     let bar = |width: f32, opacity: f32| {
         div()

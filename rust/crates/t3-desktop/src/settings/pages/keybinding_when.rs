@@ -719,7 +719,7 @@ fn node_editor(
             .child(
                 not_toggle(element_id("not"), negated, theme).on_click(cx.listener(
                     move |this, _, _, cx| {
-                        edit(this, &negate_eid, &negate_path, &Edit::Negate(!negated), cx)
+                        edit(this, &negate_eid, &negate_path, &Edit::Negate(!negated), cx);
                     },
                 )),
             )
@@ -759,7 +759,7 @@ fn node_editor(
                     .child(
                         not_toggle(element_id("not"), true, theme).on_click(cx.listener(
                             move |this, _, _, cx| {
-                                edit(this, &unwrap_eid, &unwrap_path, &Edit::Unwrap, cx)
+                                edit(this, &unwrap_eid, &unwrap_path, &Edit::Unwrap, cx);
                             },
                         )),
                     )
@@ -784,7 +784,7 @@ fn node_editor(
         Some(96.),
         move |this, value, cx| {
             let next = if value == "or" { "or" } else { "and" };
-            edit(this, &op_eid, &op_path, &Edit::Operator(next), cx)
+            edit(this, &op_eid, &op_path, &Edit::Operator(next), cx);
         },
         theme,
         cx,
@@ -843,13 +843,13 @@ fn node_editor(
                         theme,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        edit(this, &add_eid, &add_path, &Edit::AddCondition, cx)
+                        edit(this, &add_eid, &add_path, &Edit::AddCondition, cx);
                     })),
                 )
                 .child(
                     compact_button(element_id("add-group"), "Group", false, false, theme).on_click(
                         cx.listener(move |this, _, _, cx| {
-                            edit(this, &group_eid, &group_path, &Edit::AddGroup, cx)
+                            edit(this, &group_eid, &group_path, &Edit::AddGroup, cx);
                         }),
                     ),
                 )
@@ -980,7 +980,7 @@ fn builder(
                     )
                     .when(!parse_error, |button| {
                         button.on_click(cx.listener(move |this, _, _, cx| {
-                            add_root(this, &root_condition_eid, false, cx)
+                            add_root(this, &root_condition_eid, false, cx);
                         }))
                     }),
                 )

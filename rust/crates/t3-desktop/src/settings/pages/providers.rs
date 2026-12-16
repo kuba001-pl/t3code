@@ -1459,7 +1459,7 @@ pub fn field_row(
                 .or_else(|| options.first().map(|choice| choice.value.clone()))
                 .unwrap_or(Value::Null);
             div()
-                .when(stacked, |cell| cell.w_full())
+                .when(stacked, Styled::w_full)
                 .child(view.select(
                     &format!("{prefix}-{key}"),
                     &current,
@@ -1647,8 +1647,8 @@ pub fn popover(
         div()
             .absolute()
             .top(px(top))
-            .when(align_end, |anchor| anchor.right_0())
-            .when(!align_end, |anchor| anchor.left_0())
+            .when(align_end, Styled::right_0)
+            .when(!align_end, Styled::left_0)
             .child(
                 crate::ui::popup(theme)
                     .id(id)

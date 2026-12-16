@@ -19,7 +19,7 @@ fn version_link(id: &'static str, label: &str, theme: &Theme) -> impl IntoElemen
         .cursor_pointer()
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.muted_foreground)
-        .hover(|style| style.underline())
+        .hover(Styled::underline)
         .child(label.to_owned())
 }
 
@@ -188,8 +188,7 @@ pub fn render(
                     move |this: &mut SettingsView, cx: &mut Context<SettingsView>| {
                         test_saved_host(this, test_host.clone(), cx);
                     },
-                )
-                    as std::rc::Rc<dyn Fn(&mut SettingsView, &mut Context<SettingsView>)>,
+                ) as Action,
             )),
             move |this, cx| {
                 save_ssh_hosts(this, &remove_host, true, None, cx);
@@ -575,7 +574,7 @@ pub fn call(
     .detach();
 }
 
-type Action = std::rc::Rc<dyn Fn(&mut SettingsView, &mut Context<SettingsView>)>;
+use crate::settings::Action;
 
 /// `rowActions`: Edit, then a ⋮ menu with an extra item and Remove.
 fn row_actions(

@@ -337,7 +337,7 @@ fn panel(
         .on_mouse_down(MouseButton::Left, {
             let hue_preview = hue_preview.clone();
             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                hue_preview(this, event.position, cx)
+                hue_preview(this, event.position, cx);
             })
         })
         .on_mouse_move({

@@ -410,7 +410,7 @@ pub fn generator_brand(kind: &str, base_url: &str) -> &'static str {
     if host == "api.openai.com" {
         return "openai";
     }
-    if url.as_ref().and_then(|url| url.port()) == Some(11434) || host.contains("ollama") {
+    if url.as_ref().and_then(url::Url::port) == Some(11434) || host.contains("ollama") {
         return "ollama";
     }
     "openaiCompatible"
@@ -804,7 +804,7 @@ fn generator_wizard(
                             }
                             match result {
                                 Err(error) => {
-                                    put(this, "dialog-error", super::request_error(&error))
+                                    put(this, "dialog-error", super::request_error(&error));
                                 }
                                 Ok(value) => {
                                     let latest = &this.session.read(cx).server_settings;

@@ -400,11 +400,14 @@ pub enum SettingsEvent {
     },
 }
 
+/// A deferred settings action, such as a confirmed step or a menu item.
+pub type Action = std::rc::Rc<dyn Fn(&mut SettingsView, &mut Context<SettingsView>)>;
+
 /// What a confirmed `SettingsEvent::Confirm` runs.
 #[derive(Clone)]
 pub enum ConfirmAction {
     RestoreDefaults,
-    Run(std::rc::Rc<dyn Fn(&mut SettingsView, &mut Context<SettingsView>)>),
+    Run(Action),
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -1183,7 +1186,7 @@ impl SettingsView {
             .shell
             .projects
             .iter()
-            .map(|project| (project.id.to_string(), project.title.clone()))
+            .map(|project| (project.id.clone(), project.title.clone()))
             .collect();
         let project_ids: Vec<String> = projects.iter().map(|(id, _)| id.clone()).collect();
         let selected_project = self

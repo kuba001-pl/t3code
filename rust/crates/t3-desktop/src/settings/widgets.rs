@@ -293,7 +293,7 @@ impl Row {
                             .flex_none()
                             .items_center()
                             .gap_2()
-                            .when(stacked, |control| control.w_full())
+                            .when(stacked, Styled::w_full)
                             .when(!stacked, Styled::justify_end)
                             .child(control)
                     })),

@@ -17,7 +17,7 @@ use crate::theme::Theme;
 /// What `useEnvironmentQuery` shows for a failed request.
 const REQUEST_FAILED: &str = "The environment request failed.";
 
-fn setup<'a>(live: Option<&'a ServerProvider>) -> &'a Value {
+fn setup(live: Option<&ServerProvider>) -> &Value {
     live.and_then(|live| live.extra.get("setup"))
         .unwrap_or(&Value::Null)
 }

@@ -129,7 +129,7 @@ fn usage_providers(
         .child(
             widgets::outline_button("usage-add-hub", Some("plus"), "Add hub", true, theme)
                 .on_click(cx.listener(|this, _, _, cx| {
-                    super::wizard::open(this, "usage-source:cliproxy", cx)
+                    super::wizard::open(this, "usage-source:cliproxy", cx);
                 })),
         )
         .child(

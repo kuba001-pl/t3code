@@ -551,7 +551,7 @@ fn table(
             .w(relative(column.width))
             .min_w_0()
             .flex()
-            .when(column.right, |cell| cell.justify_end())
+            .when(column.right, Styled::justify_end)
             .pl(px(if index == 0 { 20. } else { pad_x }))
             .pr(px(if index == last { 20. } else { pad_x }))
     };
@@ -571,12 +571,12 @@ fn table(
         .children(columns.iter().enumerate().map(|(index, column)| {
             cell(index, column)
                 .py(px(if compact { 8. } else { 10. }))
-                .when(column.right, |cell| cell.text_right())
+                .when(column.right, Styled::text_right)
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
-                        .when(column.right, |words| words.justify_end())
+                        .when(column.right, Styled::justify_end)
                         .children(column.header.split(' ').map(|word| {
                             div()
                                 .mr(px(header_size * 0.35))
@@ -836,6 +836,7 @@ fn resource_telemetry(
     let plural = |count: i64, one: &str, other: &str| {
         format!("{count} {}", if count == 1 { one } else { other })
     };
+    #[allow(clippy::type_complexity)]
     let stats: Vec<(&str, &str, String, Option<String>, Option<Hsla>)> = vec![
         (
             "cpu",
@@ -927,8 +928,8 @@ fn resource_telemetry(
             .px_5()
             .py_4()
             // `divide-x divide-y` on a three-column grid.
-            .when(index > 0, |cell| cell.border_l_1())
-            .when(index > 0, |cell| cell.border_t_1())
+            .when(index > 0, Styled::border_l_1)
+            .when(index > 0, Styled::border_t_1)
             .border_color(divider)
             .child(
                 div()
@@ -1989,7 +1990,7 @@ fn signal_actions(
             .font_weight(FontWeight::MEDIUM)
             .text_color(color)
             .cursor_pointer()
-            .hover(|style| style.underline())
+            .hover(Styled::underline)
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.scratch.contains_key(&busy) {
@@ -3263,7 +3264,7 @@ fn telemetry_export(
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.primary_foreground)
         .when(!enabled, |button| button.opacity(0.64))
-        .when(enabled, |button| button.cursor_pointer())
+        .when(enabled, Styled::cursor_pointer)
         .child(if saving { "Saving…" } else { "Save" })
         .on_click(cx.listener(move |this, _, _, cx| {
             if this.scratch.contains_key("otlp-saving") {

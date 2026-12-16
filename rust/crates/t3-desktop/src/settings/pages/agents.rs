@@ -27,7 +27,7 @@ pub fn projects(
             .shell
             .projects
             .iter()
-            .find(|project| project.id.to_string() == *id)
+            .find(|project| project.id.clone() == *id)
             .cloned()
     });
     if let Some(project) = chosen {
@@ -108,7 +108,7 @@ pub fn projects(
                 project.workspace_root.clone(),
             );
             let hover = theme.accent;
-            let select_id = id.to_string();
+            let select_id = id.clone();
             div()
                 .id(SharedString::from(format!("project-row-{id}")))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -215,7 +215,7 @@ fn project_page(
         .iter()
         .filter(|(_, thread)| thread.project_id == project.id)
         .count();
-    let project_id = project.id.to_string();
+    let project_id = project.id.clone();
     let title = project.title.clone();
     let root = project.workspace_root.clone();
     let rename_id = project_id.clone();

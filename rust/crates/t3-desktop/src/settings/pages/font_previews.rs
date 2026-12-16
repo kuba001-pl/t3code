@@ -234,13 +234,8 @@ pub fn code(theme: &Theme, family: &str, size: f32) -> AnyElement {
             .flex()
             .h(line_height)
             .items_center()
-            .when_some(bg, |line, bg| line.bg(bg))
-            .child(
-                div()
-                    .w(px(4.))
-                    .h_full()
-                    .when_some(bar, |line, bar| line.bg(bar)),
-            )
+            .when_some(bg, Styled::bg)
+            .child(div().w(px(4.)).h_full().when_some(bar, Styled::bg))
             .child(
                 div()
                     .w(px(28.))

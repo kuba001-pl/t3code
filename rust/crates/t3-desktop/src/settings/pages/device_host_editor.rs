@@ -433,7 +433,7 @@ pub fn ssh(
                             .truncate()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child(environment.to_string()),
+                            .child(environment.clone()),
                     )
                     .child(
                         div()
