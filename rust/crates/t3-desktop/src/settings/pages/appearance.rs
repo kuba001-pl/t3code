@@ -340,6 +340,95 @@ fn maintainer_themes() -> Vec<(&'static str, &'static str)> {
         .unwrap_or_default()
 }
 
+/// `PanelAnimationsPreview`: a sidebar, chat and panel wireframe; a click folds the panels
+/// (instantly here: the web's replay animates their widths for the chosen duration).
+fn panel_preview(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsView>) -> AnyElement {
+    let open = view.scratch.get("panel-preview-closed").is_none();
+    let line = theme.muted_foreground;
+    let bar = |width: f32, opacity: f32| {
+        div()
+            .h(px(2.))
+            .w(gpui_kit::relative(width))
+            .rounded_full()
+            .bg(line.opacity(opacity))
+    };
+    div()
+        .id("panel-animations-preview")
+        .flex()
+        .w(px(112.))
+        .h(px(40.))
+        .p_1()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.background)
+        .overflow_hidden()
+        .cursor_pointer()
+        .on_click(cx.listener(|this, _, _, cx| {
+            if this.scratch.remove("panel-preview-closed").is_none() {
+                this.scratch
+                    .insert("panel-preview-closed".into(), Value::Bool(true));
+            }
+            cx.notify();
+        }))
+        .child(
+            div()
+                .h_full()
+                .flex_none()
+                .w(px(if open { 16. } else { 0. }))
+                .rounded(px(6.))
+                .bg(theme.sidebar),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .px_1()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .gap_1()
+                        .pt_1()
+                        .child(bar(1., 0.25))
+                        .child(bar(0.8, 0.2))
+                        .child(bar(0.6, 0.15)),
+                )
+                .when(open, |middle| {
+                    middle.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .h(px(8.))
+                            .px_2()
+                            .border_t_1()
+                            .border_color(widgets::fade(theme.border, 0.7))
+                            .bg(theme.foreground.opacity(0.05))
+                            .child(
+                                div()
+                                    .h(px(1.))
+                                    .w(gpui_kit::relative(0.667))
+                                    .rounded_full()
+                                    .bg(line.opacity(0.25)),
+                            ),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .h_full()
+                .flex_none()
+                .w(px(if open { 20. } else { 0. }))
+                .rounded(px(6.))
+                .bg(theme.muted),
+        )
+        .into_any_element()
+}
+
 impl SettingsView {
     /// A 0..n slider with the web's `output` beside it; commits on release.
     #[allow(clippy::too_many_arguments)]
@@ -536,19 +625,39 @@ pub fn render(
         Row::new(title("panel-animations"))
             .description("Set how fast panels open and close.")
             .reset(view.reset_for("panel-animations", "panelAnimationDurationMs", theme, cx))
-            .control(panel)
+            .control(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(panel_preview(view, theme, cx))
+                    .child(panel),
+            )
             .render(theme),
+        // `environmentIdentificationOptions`: debug builds are this client's "Dev" stage
+        // (`sidebar.rs` draws the Dev art), so "artwork" reads as that channel's art.
         view.select_row(
             "environment-identification",
-            "Show Dev or Nightly artwork in the sidebar header.",
+            if cfg!(debug_assertions) {
+                "Choose how Dev and Nightly environments are identified."
+            } else {
+                "Show Dev or Nightly artwork in the sidebar header."
+            },
             "environmentIdentificationMode",
-            choices(&[
-                ("artwork", "Artwork"),
-                ("nightly-artwork", "Nightly artwork"),
-                ("dev-artwork", "Dev artwork"),
-                ("pill", "Version pill"),
-                ("none", "None"),
-            ]),
+            if cfg!(debug_assertions) {
+                choices(&[
+                    ("artwork", "Dev artwork"),
+                    ("nightly-artwork", "Nightly artwork"),
+                    ("pill", "Version pill"),
+                    ("none", "None"),
+                ])
+            } else {
+                choices(&[
+                    ("artwork", "None"),
+                    ("nightly-artwork", "Nightly artwork"),
+                    ("dev-artwork", "Dev artwork"),
+                ])
+            },
             160.,
             theme,
             cx,
