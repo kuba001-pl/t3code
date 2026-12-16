@@ -19,7 +19,10 @@ async fn read_thread(
     let target = access::target_thread(&context, thread_id)?;
     match access::shell(state, &target).await? {
         Some(shell) => Ok(shell),
-        None => Err(access::thread_not_found(caller, "The thread was not found.")),
+        None => Err(access::thread_not_found(
+            caller,
+            "The thread was not found.",
+        )),
     }
 }
 

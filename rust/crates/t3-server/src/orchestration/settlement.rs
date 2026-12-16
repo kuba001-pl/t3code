@@ -251,12 +251,15 @@ fn is_candidate(candidate: &Candidate, now: i64) -> bool {
         return false;
     }
     let holds = candidate.pending_background_tasks.iter().any(|task| {
-        task["awaited"] == true || matches!(str_field(task, "kind"), Some("subagent" | "background_task"))
+        task["awaited"] == true
+            || matches!(
+                str_field(task, "kind"),
+                Some("subagent" | "background_task")
+            )
     });
-    let watches = candidate
-        .pending_background_tasks
-        .iter()
-        .any(|task| str_field(task, "taskId").is_some_and(|id| id.starts_with("pull-request-watch:")));
+    let watches = candidate.pending_background_tasks.iter().any(|task| {
+        str_field(task, "taskId").is_some_and(|id| id.starts_with("pull-request-watch:"))
+    });
     !holds && !watches && !has_queued_turn_start(candidate, now)
 }
 
@@ -372,7 +375,9 @@ fn auto_settlement_at(candidate: &Candidate, now: i64, settings: &SettleSettings
             .iter()
             .copied()
             .reduce(|current, candidate| {
-                if terminal_at(candidate).unwrap_or(i64::MIN) > terminal_at(current).unwrap_or(i64::MIN) {
+                if terminal_at(candidate).unwrap_or(i64::MIN)
+                    > terminal_at(current).unwrap_or(i64::MIN)
+                {
                     candidate
                 } else {
                     current
@@ -400,7 +405,10 @@ fn auto_settlement_at(candidate: &Candidate, now: i64, settings: &SettleSettings
                 } else {
                     "closedAt"
                 };
-                let anchor = latest(&[ms(thread, "createdAt"), candidate.latest_resuming_message_at]);
+                let anchor = latest(&[
+                    ms(thread, "createdAt"),
+                    candidate.latest_resuming_message_at,
+                ]);
                 match (ms(snapshot, key), anchor) {
                     (Some(at), Some(anchor)) => at >= anchor,
                     _ => false,
@@ -415,15 +423,23 @@ fn auto_settlement_at(candidate: &Candidate, now: i64, settings: &SettleSettings
     }
     let has_pull_request = has_open_link
         || pull_request.is_some()
-        || thread.get("linkedPullRequest").is_some_and(|p| !p.is_null())
-        || thread.get("branchPullRequest").is_some_and(|p| !p.is_null());
+        || thread
+            .get("linkedPullRequest")
+            .is_some_and(|p| !p.is_null())
+        || thread
+            .get("branchPullRequest")
+            .is_some_and(|p| !p.is_null());
     if settings.keep_pull_requests && has_pull_request {
         return None;
     }
     let days = settings.after_days?;
     let timer_wake = ms(thread, "snoozedUntil").filter(|until| *until <= now);
-    let inactivity_at =
-        latest(&[Some(activity_at), ms(thread, "lastSnoozeWakeAt"), timer_wake]).unwrap_or(activity_at);
+    let inactivity_at = latest(&[
+        Some(activity_at),
+        ms(thread, "lastSnoozeWakeAt"),
+        timer_wake,
+    ])
+    .unwrap_or(activity_at);
     (inactivity_at < now - days * DAY_MS).then_some(inactivity_at)
 }
 
@@ -449,7 +465,8 @@ async fn dispatch_settle(state: &SharedState, thread: &Value, settled_at: Option
 
 /// `sweep`: settle every candidate (or the one thread) that is done.
 async fn sweep(state: &SharedState, thread_id: Option<String>) {
-    let settings = crate::server_config::read_settings(&state.orchestrator.engine.config.settings_path());
+    let settings =
+        crate::server_config::read_settings(&state.orchestrator.engine.config.settings_path());
     let enabled = auto_settlement_configured(&settings);
     let Ok(mut candidates) = state
         .read(move |connection| candidate_rows(connection, thread_id.as_deref()))
@@ -458,7 +475,9 @@ async fn sweep(state: &SharedState, thread_id: Option<String>) {
         return;
     };
     for candidate in &mut candidates {
-        let id = str_field(&candidate.thread, "id").unwrap_or_default().to_owned();
+        let id = str_field(&candidate.thread, "id")
+            .unwrap_or_default()
+            .to_owned();
         if let Ok(Some(shell)) = crate::mcp::tools::access::shell(state, &id).await {
             candidate.pending_background_tasks = shell["pendingBackgroundTasks"]
                 .as_array()
@@ -496,7 +515,8 @@ async fn sweep(state: &SharedState, thread_id: Option<String>) {
 
 /// `processEvent`: which committed events can let a thread settle.
 fn sweep_for(kind: &str, payload: &Value) -> Option<bool> {
-    let active = |status: &Value| matches!(status.as_str(), Some("pending" | "running" | "waiting"));
+    let active =
+        |status: &Value| matches!(status.as_str(), Some("pending" | "running" | "waiting"));
     match kind {
         "thread.settled" | "thread.archived" | "thread.deleted" => Some(true),
         "thread.pull-request-link-updated"
@@ -506,12 +526,17 @@ fn sweep_for(kind: &str, payload: &Value) -> Option<bool> {
         | "run.background-work-cancelled" => Some(false),
         "subagent.updated" => (!active(&payload["status"])).then_some(false),
         "provider-thread.updated" => {
-            let holds = payload["pendingBackgroundTasks"].as_array().is_some_and(|tasks| {
-                tasks.iter().any(|task| {
-                    task["awaited"] == true
-                        || matches!(str_field(task, "kind"), Some("subagent" | "background_task"))
-                })
-            });
+            let holds = payload["pendingBackgroundTasks"]
+                .as_array()
+                .is_some_and(|tasks| {
+                    tasks.iter().any(|task| {
+                        task["awaited"] == true
+                            || matches!(
+                                str_field(task, "kind"),
+                                Some("subagent" | "background_task")
+                            )
+                    })
+                });
             (!holds).then_some(false)
         }
         "turn-item.updated" => (matches!(
@@ -519,11 +544,9 @@ fn sweep_for(kind: &str, payload: &Value) -> Option<bool> {
             Some("command_execution" | "dynamic_tool" | "subagent")
         ) && !active(&payload["status"]))
         .then_some(false),
-        "provider-session.updated" => (!matches!(
-            str_field(payload, "status"),
-            Some("starting" | "running")
-        ))
-        .then_some(false),
+        "provider-session.updated" => {
+            (!matches!(str_field(payload, "status"), Some("starting" | "running"))).then_some(false)
+        }
         "run.updated" => str_field(payload, "status")
             .is_some_and(|status| TERMINAL_RUN_STATUSES.contains(&status))
             .then_some(false),
@@ -573,7 +596,8 @@ pub fn start(state: &SharedState) {
         loop {
             match published.recv().await {
                 Ok(message) => {
-                    if let super::engine::Published::Thread { thread_id, events } = message.as_ref() {
+                    if let super::engine::Published::Thread { thread_id, events } = message.as_ref()
+                    {
                         let mut full = false;
                         let mut one = false;
                         for stored in events {
@@ -633,11 +657,20 @@ mod tests {
         };
         let now = 8 * DAY_MS;
         let thread = json!({"createdAt": format_iso(0), "pullRequests": []});
-        assert_eq!(auto_settlement_at(&candidate(thread.clone()), now, &settings), Some(1_000));
-        assert_eq!(auto_settlement_at(&candidate(thread.clone()), 3 * DAY_MS, &settings), None);
+        assert_eq!(
+            auto_settlement_at(&candidate(thread.clone()), now, &settings),
+            Some(1_000)
+        );
+        assert_eq!(
+            auto_settlement_at(&candidate(thread.clone()), 3 * DAY_MS, &settings),
+            None
+        );
         let mut snoozed = thread.clone();
         snoozed["snoozedUntil"] = json!(format_iso(9 * DAY_MS));
-        assert_eq!(auto_settlement_at(&candidate(snoozed), now, &settings), None);
+        assert_eq!(
+            auto_settlement_at(&candidate(snoozed), now, &settings),
+            None
+        );
         let mut busy = candidate(thread);
         busy.pending_background_tasks = vec![json!({"taskId": "t", "kind": "subagent"})];
         assert_eq!(auto_settlement_at(&busy, now, &settings), None);
@@ -654,6 +687,9 @@ mod tests {
             "createdAt": format_iso(0),
             "pullRequests": [{"linkedAt": format_iso(10), "snapshot": {"state": "merged", "mergedAt": format_iso(500)}}],
         });
-        assert_eq!(auto_settlement_at(&candidate(thread), 2_000, &settings), Some(1_000));
+        assert_eq!(
+            auto_settlement_at(&candidate(thread), 2_000, &settings),
+            Some(1_000)
+        );
     }
 }

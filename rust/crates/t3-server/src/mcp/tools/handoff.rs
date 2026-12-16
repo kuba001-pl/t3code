@@ -49,7 +49,9 @@ async fn load_thread(state: &SharedState, thread_id: &str) -> Result<Value, Valu
         .map_err(|_| {
             worktree_failure(
                 "operation_failed",
-                &format!("Unable to read thread {thread_id}: The operation could not be completed."),
+                &format!(
+                    "Unable to read thread {thread_id}: The operation could not be completed."
+                ),
             )
         })?
         .ok_or_else(not_found)
@@ -102,7 +104,11 @@ pub async fn handoff(state: &SharedState, caller: &Caller, args: &Value) -> Tool
         .as_ref()
         .map(|t| t.thread_id.clone())
         .unwrap_or_default();
-    if !IN_FLIGHT.lock().expect("handoffs").insert(thread_id.clone()) {
+    if !IN_FLIGHT
+        .lock()
+        .expect("handoffs")
+        .insert(thread_id.clone())
+    {
         return Err(worktree_failure(
             "handoff_in_progress",
             &format!("A worktree handoff is already in progress for thread '{thread_id}'."),
@@ -114,7 +120,12 @@ pub async fn handoff(state: &SharedState, caller: &Caller, args: &Value) -> Tool
 }
 
 #[allow(clippy::too_many_lines)]
-async fn perform(state: &SharedState, caller: &Caller, thread_id: &str, args: &Value) -> ToolResult {
+async fn perform(
+    state: &SharedState,
+    caller: &Caller,
+    thread_id: &str,
+    args: &Value,
+) -> ToolResult {
     let already_in_worktree = |path: &str| {
         worktree_failure(
             "already_in_worktree",
@@ -131,14 +142,18 @@ async fn perform(state: &SharedState, caller: &Caller, thread_id: &str, args: &V
             &format!("Thread '{thread_id}' is archived and cannot be handed off to a worktree."),
         ));
     }
-    let project_id = str_field(&thread, "projectId").unwrap_or_default().to_owned();
+    let project_id = str_field(&thread, "projectId")
+        .unwrap_or_default()
+        .to_owned();
     let project = project_row(state, &project_id).await?.ok_or_else(|| {
         worktree_failure(
             "project_not_found",
             &format!("Project '{project_id}' was not found for thread '{thread_id}'."),
         )
     })?;
-    let project_cwd = str_field(&project, "workspaceRoot").unwrap_or_default().to_owned();
+    let project_cwd = str_field(&project, "workspaceRoot")
+        .unwrap_or_default()
+        .to_owned();
     if plans_task_folder(&project) {
         return Err(worktree_failure(
             "operation_failed",
@@ -174,7 +189,10 @@ async fn perform(state: &SharedState, caller: &Caller, thread_id: &str, args: &V
             })
         });
         let (at, and_worktree) = match &checkout {
-            Some(path) => (format!(" and is checked out at '{path}'"), " and its worktree"),
+            Some(path) => (
+                format!(" and is checked out at '{path}'"),
+                " and its worktree",
+            ),
             None => (String::new(), ""),
         };
         return Err(worktree_failure(
@@ -200,20 +218,20 @@ async fn perform(state: &SharedState, caller: &Caller, thread_id: &str, args: &V
         Some(start) => start,
         None => {
             let settings = state.host.settings.get();
-            resolve_project_settings(&settings, &project_id, &project).new_worktrees_start_from_origin
+            resolve_project_settings(&settings, &project_id, &project)
+                .new_worktrees_start_from_origin
         }
     };
     let mut worktree_base = base_ref.clone();
     let mut base_ref_name = base_ref.clone();
     let mut started_from_origin = false;
     if start_from_origin {
-        let fetch_failed =
-            |e: crate::vcs::driver::GitCommandError| {
-                operation_failed(
-                    &format!("Unable to fetch the remote base of '{base_ref}'"),
-                    &git_message(&e),
-                )
-            };
+        let fetch_failed = |e: crate::vcs::driver::GitCommandError| {
+            operation_failed(
+                &format!("Unable to fetch the remote base of '{base_ref}'"),
+                &git_message(&e),
+            )
+        };
         if let Some(remote) = git::resolve_worktree_base_remote(&project_cwd, &base_ref)
             .await
             .map_err(fetch_failed)?
@@ -251,11 +269,23 @@ async fn perform(state: &SharedState, caller: &Caller, thread_id: &str, args: &V
     )
     .await
     .map_err(|e| operation_failed("Unable to create the worktree", &git_message(&e)))?;
-    let worktree_path = str_field(&created["worktree"], "path").unwrap_or_default().to_owned();
-    let ref_name = str_field(&created["worktree"], "refName").unwrap_or_default().to_owned();
+    let worktree_path = str_field(&created["worktree"], "path")
+        .unwrap_or_default()
+        .to_owned();
+    let ref_name = str_field(&created["worktree"], "refName")
+        .unwrap_or_default()
+        .to_owned();
 
-    let bound = bind(state, thread_id, &command_id, &continuation_message_id, &ref_name, &worktree_path, args)
-        .await;
+    let bound = bind(
+        state,
+        thread_id,
+        &command_id,
+        &continuation_message_id,
+        &ref_name,
+        &worktree_path,
+        args,
+    )
+    .await;
     if let Err(error) = bound {
         let _ = refs::remove_worktree(&project_cwd, &worktree_path, true).await;
         let _ = git::delete_local_branch(&project_cwd, &ref_name, true).await;
@@ -292,7 +322,15 @@ async fn perform(state: &SharedState, caller: &Caller, thread_id: &str, args: &V
         Some(project_commands_now(state, thread_id).await)
     };
     if permission == Some("permitted") {
-        setup_script = run_setup_script(state, thread_id, &project_id, &project, &project_cwd, &worktree_path).await;
+        setup_script = run_setup_script(
+            state,
+            thread_id,
+            &project_id,
+            &project,
+            &project_cwd,
+            &worktree_path,
+        )
+        .await;
     }
     let mut note = if continuation["status"] == "scheduled" {
         "Handoff recorded. Changing the workspace detaches this provider session, so the current turn ends shortly after this call; the queued continuation prompt then starts the next turn inside the worktree with the conversation preserved. The worktree is not removed automatically when the thread is deleted.".to_owned()
@@ -300,7 +338,9 @@ async fn perform(state: &SharedState, caller: &Caller, thread_id: &str, args: &V
         "Handoff recorded. Changing the workspace detaches this provider session, so the current turn ends shortly after this call; the conversation continues inside the worktree when the thread receives its next message. Pass continuationPrompt to resume automatically. The worktree is not removed automatically when the thread is deleted.".to_owned()
     };
     if permission == Some("agent-below-full-access") {
-        note.push_str(" Project setup scripts do not run for a handoff from a thread below Full access.");
+        note.push_str(
+            " Project setup scripts do not run for a handoff from a thread below Full access.",
+        );
     }
     ok(json!({
         "worktreePath": worktree_path,
@@ -382,8 +422,14 @@ async fn run_setup_script(
     let Some(script) = crate::orchestration::setup_script::setup_script(&scripts) else {
         return json!({"status": "no-script"});
     };
-    match crate::orchestration::setup_script::start(thread_id, project_cwd, worktree_path, &script, None)
-        .await
+    match crate::orchestration::setup_script::start(
+        thread_id,
+        project_cwd,
+        worktree_path,
+        &script,
+        None,
+    )
+    .await
     {
         Ok(started) => json!({
             "status": "started",
@@ -391,7 +437,9 @@ async fn run_setup_script(
             "terminalId": started.terminal_id,
         }),
         Err(detail) => {
-            eprintln!("worktree handoff setup script failed for {thread_id} in {worktree_path}: {detail}");
+            eprintln!(
+                "worktree handoff setup script failed for {thread_id} in {worktree_path}: {detail}"
+            );
             json!({"status": "failed", "detail": detail})
         }
     }

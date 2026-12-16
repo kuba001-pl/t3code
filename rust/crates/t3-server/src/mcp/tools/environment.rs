@@ -54,7 +54,10 @@ fn cut_instructions(text: &str, limit: usize) -> (String, bool) {
 /// `preferences`.
 fn preferences(settings: &Map<String, Value>) -> Value {
     let mut out = Map::new();
-    if let Some(mode) = settings.get("defaultThreadEnvMode").filter(|m| !m.is_null()) {
+    if let Some(mode) = settings
+        .get("defaultThreadEnvMode")
+        .filter(|m| !m.is_null())
+    {
         out.insert("defaultThreadEnvMode".into(), mode.clone());
     }
     for key in ["newWorktreesStartFromOrigin", "enableProviderUpdateChecks"] {
@@ -75,8 +78,10 @@ fn preferences(settings: &Map<String, Value>) -> Value {
     let instructions = style
         .shift_remove("customInstructions")
         .unwrap_or_else(|| json!(""));
-    let (text, truncated) =
-        cut_instructions(instructions.as_str().unwrap_or_default(), INSTRUCTIONS_LIMIT);
+    let (text, truncated) = cut_instructions(
+        instructions.as_str().unwrap_or_default(),
+        INSTRUCTIONS_LIMIT,
+    );
     style.insert("customInstructions".into(), json!(text));
     style.insert("truncated".into(), json!(truncated));
     out.insert("sourceControlWritingStyle".into(), Value::Object(style));
@@ -160,8 +165,7 @@ fn pressure(snapshot: &Value) -> Value {
 
 async fn machine(state: &SharedState) -> Value {
     let base = &state.config.base_dir;
-    let snapshot =
-        crate::host::host_resources::read_snapshot(base, &base.join("worktrees")).await;
+    let snapshot = crate::host::host_resources::read_snapshot(base, &base.join("worktrees")).await;
     let pressure = pressure(&snapshot);
     json!({
         "pressure": pressure,
@@ -322,13 +326,17 @@ fn server_config(
     let transport = existing.map(|e| &e["transport"]).filter(|t| !t.is_null());
     let same_transport = transport.is_some_and(|t| command.is_some() == (t["type"] == "stdio"));
     let stored: Vec<&str> = match transport {
-        Some(t) if same_transport => t[if t["type"] == "stdio" { "env" } else { "headers" }]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|v| v["sensitive"] == true && v["value"].as_str().is_some_and(|s| !s.is_empty()))
-            .filter_map(|v| str_field(v, "name"))
-            .collect(),
+        Some(t) if same_transport => t[if t["type"] == "stdio" {
+            "env"
+        } else {
+            "headers"
+        }]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|v| v["sensitive"] == true && v["value"].as_str().is_some_and(|s| !s.is_empty()))
+        .filter_map(|v| str_field(v, "name"))
+        .collect(),
         _ => Vec::new(),
     };
     for (name, value) in &entries {
@@ -397,7 +405,10 @@ fn server_config(
             Some(json!({"value": format!("{prefix}{value}"), "sensitive": true}))
         }
     };
-    let enabled = server.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    let enabled = server
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let transport = match command {
         None => {
             let mut transport = json!({"type": "http", "url": url, "headers": variables});

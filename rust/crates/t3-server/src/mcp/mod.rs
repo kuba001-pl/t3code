@@ -691,8 +691,8 @@ async fn run_tool(
         &advertised_fields,
         &string_rules::for_tool(name).non_blank,
     )
-        .and_then(|()| refine(name, &fields))
-        .map_err(|message| format!("Invalid parameters for tool '{name}': {message}"))?;
+    .and_then(|()| refine(name, &fields))
+    .map_err(|message| format!("Invalid parameters for tool '{name}': {message}"))?;
     // Optional arguments sent as null are absent (`McpClientInput`'s decoding).
     let mut fields: serde_json::Map<String, Value> =
         fields.into_iter().filter(|(_, v)| !v.is_null()).collect();
@@ -809,7 +809,11 @@ fn refine(name: &str, args: &serde_json::Map<String, Value>) -> Result<(), Strin
     if name == "t3_project_clone"
         && let Some(key) = ["repository", "remoteUrl", "destinationPath"]
             .into_iter()
-            .find(|key| args.get(*key).and_then(Value::as_str).is_some_and(|v| v.trim().is_empty()))
+            .find(|key| {
+                args.get(*key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| v.trim().is_empty())
+            })
     {
         return Err(format!("Expected a non-blank string\n  at [\"{key}\"]"));
     }

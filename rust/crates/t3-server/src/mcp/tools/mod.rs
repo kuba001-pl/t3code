@@ -76,6 +76,7 @@ fn call<'a>(
             "t3_queue" => threads::queue(state, caller, &args).await,
             "t3_thread_configure" => threads::configure(state, caller, &args).await,
             "t3_thread_interrupt" => threads::interrupt(state, caller, &args).await,
+            "t3_thread_force_stop" => threads::force_stop(state, caller, &args).await,
             "t3_thread_organize" => organize::organize(state, caller, &args).await,
             "t3_thread_update" => organize::update(state, caller, &args).await,
             "t3_thread_send" => send::send(state, caller, &args).await,

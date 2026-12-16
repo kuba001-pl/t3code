@@ -37,7 +37,10 @@ pub async fn environment_writer(state: &SharedState, caller: &Caller) -> Result<
 }
 
 /// `ThreadCommandExecutor.withLock` around an environment write made by a calling thread.
-pub fn caller_lock(state: &SharedState, caller: &Caller) -> Option<std::sync::Arc<tokio::sync::Mutex<()>>> {
+pub fn caller_lock(
+    state: &SharedState,
+    caller: &Caller,
+) -> Option<std::sync::Arc<tokio::sync::Mutex<()>>> {
     caller
         .thread
         .as_ref()

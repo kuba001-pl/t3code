@@ -207,7 +207,10 @@ async fn read_committed(
 }
 
 /// `ProjectService.create`.
-async fn create_project(state: &SharedState, input: &Map<String, Value>) -> Result<Value, ProjectFailure> {
+async fn create_project(
+    state: &SharedState,
+    input: &Map<String, Value>,
+) -> Result<Value, ProjectFailure> {
     let project_id = str_field(&Value::Object(input.clone()), "projectId")
         .unwrap_or_default()
         .to_owned();
@@ -234,10 +237,7 @@ async fn create_project(state: &SharedState, input: &Map<String, Value>) -> Resu
             command[key] = value.clone();
         }
     }
-    state
-        .orchestrator
-        .commit_project_mutation(&command)
-        .await?;
+    state.orchestrator.commit_project_mutation(&command).await?;
     let mut saved = Map::new();
     for key in ["scripts", "defaultModelSelection"] {
         if let Some(value) = input.get(key) {
@@ -250,7 +250,10 @@ async fn create_project(state: &SharedState, input: &Map<String, Value>) -> Resu
 
 /// The settings `withSavedProjectSettings` reads; a failed read keeps the project as stored.
 fn with_settings(state: &SharedState, project: Value) -> Value {
-    with_saved_settings(&crate::server_config::read_settings(&state.config.settings_path()), project)
+    with_saved_settings(
+        &crate::server_config::read_settings(&state.config.settings_path()),
+        project,
+    )
 }
 
 pub async fn create(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
@@ -260,7 +263,12 @@ pub async fn create(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
         .get("defaultModelSelection")
         .is_some_and(|v| !v.is_null());
     let Some(root) = input.remove("workspaceRoot") else {
-        let listed = |key: &str| input.get(key).and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+        let listed = |key: &str| {
+            input
+                .get(key)
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+        };
         if listed("scripts")
             || listed("trackedFolders")
             || input.contains_key("createWorkspaceRootIfMissing")
@@ -270,7 +278,10 @@ pub async fn create(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
                 "A project started from its title takes only a title; set scripts or defaultModelSelection afterwards with t3_project_update.",
             ));
         }
-        let title = str_field(args, "title").unwrap_or_default().trim().to_owned();
+        let title = str_field(args, "title")
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
         let created = crate::workspace::projects::create_new(state, &title)
             .await
             .map_err(|error| {
@@ -280,7 +291,9 @@ pub async fn create(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
                     .unwrap_or("The project could not be created.");
                 failure("orchestration_error", message)
             })?;
-        let project_id = str_field(&created, "projectId").unwrap_or_default().to_owned();
+        let project_id = str_field(&created, "projectId")
+            .unwrap_or_default()
+            .to_owned();
         if let Some(scripts) = input.get("scripts") {
             let mut saved = Map::new();
             saved.insert("scripts".into(), scripts.clone());
@@ -310,12 +323,17 @@ pub async fn create(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
     if let Some(Value::String(title)) = input.get_mut("title") {
         *title = title.trim().to_owned();
     }
-    let created = create_project(state, &input).await.map_err(project_failure)?;
+    let created = create_project(state, &input)
+        .await
+        .map_err(project_failure)?;
     ok(with_settings(state, created))
 }
 
 /// `ProjectService.update`.
-async fn update_project(state: &SharedState, input: &Map<String, Value>) -> Result<Value, ProjectFailure> {
+async fn update_project(
+    state: &SharedState,
+    input: &Map<String, Value>,
+) -> Result<Value, ProjectFailure> {
     let project_id = input["projectId"].as_str().unwrap_or_default().to_owned();
     let id = project_id.clone();
     let existing = state
@@ -324,7 +342,10 @@ async fn update_project(state: &SharedState, input: &Map<String, Value>) -> Resu
         .map_err(|_| ProjectFailure::Failed)?
         .filter(|row| row["deletedAt"].is_null())
         .ok_or(ProjectFailure::NotFound)?;
-    let previous_root = existing["workspaceRoot"].as_str().unwrap_or_default().to_owned();
+    let previous_root = existing["workspaceRoot"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
     let root = match input.get("workspaceRoot").and_then(Value::as_str) {
         None => previous_root.clone(),
         Some(root) => normalize_root(root, false)?,
@@ -355,13 +376,19 @@ async fn update_project(state: &SharedState, input: &Map<String, Value>) -> Resu
     }
     // Moving the project's folder re-checks the folders it keeps tracking.
     if input.contains_key("trackedFolders") || root != previous_root {
-        let current: Vec<Value> = existing["trackedFolders"].as_array().cloned().unwrap_or_default();
+        let current: Vec<Value> = existing["trackedFolders"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         let listed = input
             .get("trackedFolders")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_else(|| current.clone());
-        let kept: Vec<Value> = listed.into_iter().filter(|f| f["discovered"] != true).collect();
+        let kept: Vec<Value> = listed
+            .into_iter()
+            .filter(|f| f["discovered"] != true)
+            .collect();
         let tracked = normalize_tracked_folders(&root, &kept, &current)?;
         command.insert("trackedFolders".into(), json!(tracked));
     }
@@ -381,7 +408,9 @@ pub async fn update(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
     if let Some(Value::String(title)) = input.get_mut("title") {
         *title = title.trim().to_owned();
     }
-    let updated = update_project(state, &input).await.map_err(project_failure)?;
+    let updated = update_project(state, &input)
+        .await
+        .map_err(project_failure)?;
     ok(with_settings(state, updated))
 }
 

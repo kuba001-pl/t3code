@@ -58,7 +58,9 @@ fn redact_url_credentials(text: &str) -> String {
 /// `redactRemoteUrl`: credentials and query dropped from a URL a client is shown.
 fn redact_remote_url(remote: &str) -> String {
     match url::Url::parse(remote) {
-        Ok(mut url) if !url.username().is_empty() || url.password().is_some() || url.query().is_some() => {
+        Ok(mut url)
+            if !url.username().is_empty() || url.password().is_some() || url.query().is_some() =>
+        {
             let _ = url.set_username("");
             let _ = url.set_password(None);
             url.set_query(None);
@@ -106,14 +108,18 @@ fn access_failure() -> Value {
 
 fn is_progress_line(line: &str) -> bool {
     let trimmed = line.trim();
-    STAGE_PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix))
+    STAGE_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
 }
 
 /// `runClone` without a deadline: git's last non-progress lines are the failure detail.
 async fn run_clone(destination: &str, clone_url: &str) -> Result<(), Value> {
     let url = QUERY_BEFORE_PATH.replace(clone_url, "$1/?").into_owned();
     let path = Path::new(destination);
-    let parent = path.parent().map_or_else(|| "/".into(), |p| p.to_string_lossy().into_owned());
+    let parent = path
+        .parent()
+        .map_or_else(|| "/".into(), |p| p.to_string_lossy().into_owned());
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -157,10 +163,15 @@ async fn run_clone(destination: &str, clone_url: &str) -> Result<(), Value> {
 pub async fn clone(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
     writes::environment_writer(state, caller).await?;
     let home = std::env::var("HOME").unwrap_or_default();
-    let destination = prepare_destination(&home, str_field(args, "destinationPath").unwrap_or_default())?;
+    let destination = prepare_destination(
+        &home,
+        str_field(args, "destinationPath").unwrap_or_default(),
+    )?;
     let mut repository = Value::Null;
     let mut remote_url = str_field(args, "remoteUrl").map(|u| u.trim().to_owned());
-    if let (Some(provider), Some(name)) = (str_field(args, "provider"), str_field(args, "repository")) {
+    if let (Some(provider), Some(name)) =
+        (str_field(args, "provider"), str_field(args, "repository"))
+    {
         let parent = Path::new(&destination)
             .parent()
             .map(|p| p.to_string_lossy().into_owned());

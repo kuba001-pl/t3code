@@ -13,8 +13,7 @@ use crate::mcp::{Caller, ToolResult};
 use crate::orchestration::str_field;
 
 /// The 24-hour sweep starts at upload completion, possibly one upload-URL lifetime after issue.
-const OWNER_TTL_MS: i64 =
-    24 * 60 * 60 * 1000 + crate::host::assets::upload::UPLOAD_URL_TTL_MS;
+const OWNER_TTL_MS: i64 = 24 * 60 * 60 * 1000 + crate::host::assets::upload::UPLOAD_URL_TTL_MS;
 
 /// `PendingUploadOwners`: who prepared each pending upload, by attachment id.
 static OWNERS: LazyLock<Mutex<HashMap<String, (String, i64)>>> =
@@ -40,12 +39,10 @@ pub async fn prepare_upload(state: &SharedState, caller: &Caller, args: &Value) 
     let now = crate::time::now_ms();
     let issued = {
         let state = state.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::host::assets::upload::issue(&state, &input, now)
-        })
-        .await
-        .map_err(|_| super::access::unavailable())?
-        .map_err(|_| super::access::unavailable())?
+        tokio::task::spawn_blocking(move || crate::host::assets::upload::issue(&state, &input, now))
+            .await
+            .map_err(|_| super::access::unavailable())?
+            .map_err(|_| super::access::unavailable())?
     };
     let id = str_field(&issued, "attachmentId")
         .unwrap_or_default()
@@ -154,10 +151,11 @@ pub async fn send(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
         ));
     }
     let requested: Vec<Value> = args["attachments"].as_array().cloned().unwrap_or_default();
-    let stored: Vec<Value> = if requested.iter().all(claims::is_pending_upload) {
-        Vec::new()
-    } else {
-        super::send::rows(
+    let stored: Vec<Value> =
+        if requested.iter().all(claims::is_pending_upload) {
+            Vec::new()
+        } else {
+            super::send::rows(
             state,
             "SELECT payload_json FROM orchestration_v2_projection_messages WHERE thread_id = ?1",
             &thread_id,
@@ -166,7 +164,7 @@ pub async fn send(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
         .iter()
         .flat_map(|message| message["attachments"].as_array().cloned().unwrap_or_default())
         .collect()
-    };
+        };
     let attachments = resolve_references(&requested, &stored)?;
     let command_id = access::new_command_id();
     let message_id = command_id.clone();

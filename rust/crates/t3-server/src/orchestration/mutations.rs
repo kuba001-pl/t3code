@@ -2166,11 +2166,21 @@ pub fn decide_fork(
     let transfer_instance = str_field(&transfer, "sourceProviderInstanceId")
         .map(str::to_owned)
         .or(target_instance);
-    let mut events = vec![thread_event(target_id, "thread.created", &created_at, target)];
+    let mut events = vec![thread_event(
+        target_id,
+        "thread.created",
+        &created_at,
+        target,
+    )];
     if let Some(group) = made_group {
         let mut grouped = source.clone();
         grouped["group"] = group;
-        events.push(thread_event(source_id, "thread.tags-updated", &created_at, grouped));
+        events.push(thread_event(
+            source_id,
+            "thread.tags-updated",
+            &created_at,
+            grouped,
+        ));
     }
     events.push(
         Event::new(target_id, "context-transfer.created", &created_at, transfer)
@@ -2245,7 +2255,11 @@ fn context_transfers(connection: &Connection, thread_id: &str) -> Result<Vec<Val
 
 /// `dispatchThreadMergeBack`: a pending merge-back transfer from a fork into the thread it
 /// forked from, superseding the pair's earlier pending one.
-pub fn decide_merge_back(connection: &Connection, cmd: &Cmd<'_>, now: &str) -> Result<Plan, Refusal> {
+pub fn decide_merge_back(
+    connection: &Connection,
+    cmd: &Cmd<'_>,
+    now: &str,
+) -> Result<Plan, Refusal> {
     let source_id = cmd.str("sourceThreadId").unwrap_or_default();
     let target_id = cmd.str("targetThreadId").unwrap_or_default();
     let source = load_thread(connection, source_id)?;
@@ -2254,9 +2268,7 @@ pub fn decide_merge_back(connection: &Connection, cmd: &Cmd<'_>, now: &str) -> R
     if str_field(lineage, "relationshipToParent") != Some("fork")
         || str_field(lineage, "parentThreadId") != Some(target_id)
     {
-        return refuse(format!(
-            "Thread {source_id} is not a fork of {target_id}."
-        ));
+        return refuse(format!("Thread {source_id} is not a fork of {target_id}."));
     }
     if !is_null(&source, "deletedAt") {
         return refuse(format!("Thread {source_id} was deleted."));
@@ -2336,8 +2348,13 @@ pub fn decide_merge_back(connection: &Connection, cmd: &Cmd<'_>, now: &str) -> R
         superseded["error"] = json!(format!("Superseded by merge-back transfer {transfer_id}."));
         superseded["updatedAt"] = json!(created_at);
         events.push(
-            Event::new(target_id, "context-transfer.updated", &created_at, superseded)
-                .instance(instance.as_deref()),
+            Event::new(
+                target_id,
+                "context-transfer.updated",
+                &created_at,
+                superseded,
+            )
+            .instance(instance.as_deref()),
         );
     }
     let transfer = json!({

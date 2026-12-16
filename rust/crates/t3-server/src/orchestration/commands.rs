@@ -1300,15 +1300,13 @@ pub fn decide_message_dispatch(
     let thread = thread(connection, thread_id)?;
     if let Some(run) = active_or_capturing_run(connection, thread_id)? {
         return match super::steer::route(connection, command, &run)? {
-            super::steer::Route::Queue { steer_when_ready } => {
-                decide_queue_message(
-                    connection,
-                    command,
-                    &run,
-                    steer_when_ready.as_deref(),
-                    settings,
-                )
-            }
+            super::steer::Route::Queue { steer_when_ready } => decide_queue_message(
+                connection,
+                command,
+                &run,
+                steer_when_ready.as_deref(),
+                settings,
+            ),
             super::steer::Route::Steer {
                 target,
                 force_restart,

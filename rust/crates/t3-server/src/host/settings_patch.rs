@@ -112,8 +112,10 @@ fn merge_project_overrides(current: Option<&Value>, patch: &Map<String, Value>) 
     next.retain(|_, entry| entry.as_object().is_some_and(|e| !e.is_empty()));
     // Encoding writes the schema's fields in declaration order, then unknown keys.
     for entry in next.values_mut() {
-        let fields: Vec<(&str, Option<Value>)> =
-            PROJECT_OVERRIDE_KEYS.iter().map(|key| (*key, None)).collect();
+        let fields: Vec<(&str, Option<Value>)> = PROJECT_OVERRIDE_KEYS
+            .iter()
+            .map(|key| (*key, None))
+            .collect();
         decode_struct(entry, &fields);
     }
     Value::Object(next)

@@ -37,8 +37,13 @@ pub fn limit_error(attachments: &[Value]) -> Option<String> {
         .iter()
         .filter(|a| {
             a["type"] == "image"
-                || SUPPORTED_IMAGE_MIME_TYPES
-                    .contains(&a["mimeType"].as_str().unwrap_or_default().to_lowercase().as_str())
+                || SUPPORTED_IMAGE_MIME_TYPES.contains(
+                    &a["mimeType"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_lowercase()
+                        .as_str(),
+                )
         })
         .map(|a| a["sizeBytes"].as_u64().unwrap_or(0))
         .sum();
@@ -54,7 +59,10 @@ fn relative_path(attachment: &Value) -> Option<String> {
     match attachment["type"].as_str()? {
         "image" => Some(format!(
             "{id}{}",
-            mime::infer_image_extension(attachment["mimeType"].as_str().unwrap_or_default(), Some(name))
+            mime::infer_image_extension(
+                attachment["mimeType"].as_str().unwrap_or_default(),
+                Some(name)
+            )
         )),
         "file" => Some(format!("{id}{}", store::attachment_file_extension(name))),
         _ => None,
@@ -106,11 +114,18 @@ pub fn release(paths: &[PathBuf]) {
 }
 
 /// `claimPendingAttachments`.
-pub fn claim_pending(dir: &Path, thread_id: &str, attachments: &[Value]) -> Result<Claimed, String> {
+pub fn claim_pending(
+    dir: &Path,
+    thread_id: &str,
+    attachments: &[Value],
+) -> Result<Claimed, String> {
     if let Some(error) = limit_error(attachments) {
         return Err(error);
     }
-    let mut ids: Vec<&str> = attachments.iter().filter_map(|a| a["id"].as_str()).collect();
+    let mut ids: Vec<&str> = attachments
+        .iter()
+        .filter_map(|a| a["id"].as_str())
+        .collect();
     ids.sort_unstable();
     ids.dedup();
     if ids.len() != attachments.len() {

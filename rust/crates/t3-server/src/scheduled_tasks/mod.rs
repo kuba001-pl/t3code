@@ -33,8 +33,7 @@ const TICK: Duration = Duration::from_secs(5);
 const DUE_HINT_MAX_AGE_MS: i64 = 10 * 60 * 1000;
 /// `RUN_OUTCOME_WAIT_MS`.
 const RUN_OUTCOME_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
-const HELD_OCCURRENCE_ERROR: &str =
-    "A previous occurrence is held in the thread queue. Resume or remove it to run this task again.";
+const HELD_OCCURRENCE_ERROR: &str = "A previous occurrence is held in the thread queue. Resume or remove it to run this task again.";
 const RESTART_INTERRUPTED: &str = "Run was interrupted by a server restart.";
 
 /// `ScheduledTaskError`.
@@ -322,7 +321,10 @@ pub async fn find_settled(state: &SharedState, id: &str) -> TaskResult<Option<Va
     let mut changes = service(state).subscribe();
     loop {
         let task = find(state, id).await?;
-        if task.as_ref().is_none_or(|t| t["lastRunStatus"] != "running") {
+        if task
+            .as_ref()
+            .is_none_or(|t| t["lastRunStatus"] != "running")
+        {
             return Ok(task);
         }
         if changes.recv().await.is_err() {
@@ -488,7 +490,8 @@ pub async fn upsert(state: &SharedState, input: &Value) -> TaskResult<Value> {
     };
     let project_id = str_field(input, "projectId").unwrap_or_default().to_owned();
     let moved_off_thread = existing_task.is_some_and(|task| {
-        task["projectId"] != project_id.as_str() && kept_thread.as_deref() == str_field(task, "threadId")
+        task["projectId"] != project_id.as_str()
+            && kept_thread.as_deref() == str_field(task, "threadId")
     });
     let thread_id = if mode == "new_thread" || moved_off_thread {
         None
@@ -522,8 +525,9 @@ pub async fn upsert(state: &SharedState, input: &Value) -> TaskResult<Value> {
             match requested.get("dedupe").filter(|d| !d.is_null()) {
                 Some(dedupe) => out["dedupe"] = dedupe.clone(),
                 None => {
-                    if let Some(dedupe) =
-                        existing_webhook.and_then(|s| s.get("dedupe")).filter(|d| !d.is_null())
+                    if let Some(dedupe) = existing_webhook
+                        .and_then(|s| s.get("dedupe"))
+                        .filter(|d| !d.is_null())
                     {
                         out["dedupe"] = dedupe.clone();
                     }
@@ -607,7 +611,9 @@ pub async fn upsert(state: &SharedState, input: &Value) -> TaskResult<Value> {
         .or_else(|| str_field(input, "createdBy"))
         .unwrap_or("user")
         .to_owned();
-    let creation_source = str_field(input, "creationSource").unwrap_or("web").to_owned();
+    let creation_source = str_field(input, "creationSource")
+        .unwrap_or("web")
+        .to_owned();
     let created_at = existing_task
         .and_then(|t| str_field(t, "createdAt"))
         .map_or_else(|| format_iso(now), str::to_owned);
@@ -628,7 +634,9 @@ pub async fn upsert(state: &SharedState, input: &Value) -> TaskResult<Value> {
     let last_run_error = existing_task
         .and_then(|t| str_field(t, "lastRunError"))
         .map(str::to_owned);
-    let run_count = existing_task.and_then(|t| t["runCount"].as_i64()).unwrap_or(0);
+    let run_count = existing_task
+        .and_then(|t| t["runCount"].as_i64())
+        .unwrap_or(0);
     let kept_schedule = schedule_unchanged
         .then(|| existing_task.map(|t| t["schedule"].to_string()))
         .flatten();
@@ -665,18 +673,29 @@ pub async fn upsert(state: &SharedState, input: &Value) -> TaskResult<Value> {
         json!(webhook_secret),
     ];
     let task_id = id.clone();
-    let saved = write(state, "Could not save schedule task.", Some(&id), move |c| {
-        let mut values: Vec<rusqlite::types::Value> = row.iter().map(sql_value).collect();
-        values.push(rusqlite::types::Value::Integer(i64::from(!require_existing)));
-        values.push(rusqlite::types::Value::Text(task_id.clone()));
-        values.push(unbound.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text));
-        values.push(rusqlite::types::Value::Integer(i64::from(kept_schedule.is_some())));
-        values.push(kept_schedule.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text));
-        values.push(rusqlite::types::Value::Integer(i64::from(secret_changed)));
-        c.query_row(SAVE_SQL, rusqlite::params_from_iter(values), |_| Ok(()))
-            .optional()
-            .map(|saved| saved.is_some())
-    })
+    let saved = write(
+        state,
+        "Could not save schedule task.",
+        Some(&id),
+        move |c| {
+            let mut values: Vec<rusqlite::types::Value> = row.iter().map(sql_value).collect();
+            values.push(rusqlite::types::Value::Integer(i64::from(
+                !require_existing,
+            )));
+            values.push(rusqlite::types::Value::Text(task_id.clone()));
+            values.push(unbound.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text));
+            values.push(rusqlite::types::Value::Integer(i64::from(
+                kept_schedule.is_some(),
+            )));
+            values.push(
+                kept_schedule.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text),
+            );
+            values.push(rusqlite::types::Value::Integer(i64::from(secret_changed)));
+            c.query_row(SAVE_SQL, rusqlite::params_from_iter(values), |_| Ok(()))
+                .optional()
+                .map(|saved| saved.is_some())
+        },
+    )
     .await?;
     if !saved {
         return Err(TaskError::new("Schedule task not found.", Some(&id)));
@@ -689,9 +708,10 @@ fn sql_value(value: &Value) -> rusqlite::types::Value {
     match value {
         Value::Null => rusqlite::types::Value::Null,
         Value::Bool(flag) => rusqlite::types::Value::Integer(i64::from(*flag)),
-        Value::Number(number) => number
-            .as_i64()
-            .map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Integer),
+        Value::Number(number) => number.as_i64().map_or(
+            rusqlite::types::Value::Null,
+            rusqlite::types::Value::Integer,
+        ),
         Value::String(text) => rusqlite::types::Value::Text(text.clone()),
         other => rusqlite::types::Value::Text(other.to_string()),
     }
@@ -760,15 +780,20 @@ pub async fn set_enabled(state: &SharedState, id: &str, enabled: bool) -> TaskRe
     let (key, next_iso, now_iso) = (id.to_owned(), iso_opt(next), format_iso(now));
     let at = now_iso.clone();
     let next_value = next_iso.clone();
-    let updated = write(state, "Could not update schedule task.", Some(id), move |c| {
-        c.query_row(
-            "UPDATE scheduled_tasks SET enabled = ?1, next_run_at = ?2, updated_at = ?3
+    let updated = write(
+        state,
+        "Could not update schedule task.",
+        Some(id),
+        move |c| {
+            c.query_row(
+                "UPDATE scheduled_tasks SET enabled = ?1, next_run_at = ?2, updated_at = ?3
              WHERE task_id = ?4 RETURNING task_id",
-            params![i64::from(enabled), next_value, at, key],
-            |_| Ok(()),
-        )
-        .optional()
-    })
+                params![i64::from(enabled), next_value, at, key],
+                |_| Ok(()),
+            )
+            .optional()
+        },
+    )
     .await?;
     if updated.is_none() {
         return Err(TaskError::new("Schedule task not found.", Some(id)));
@@ -784,13 +809,18 @@ pub async fn set_enabled(state: &SharedState, id: &str, enabled: bool) -> TaskRe
 /// `delete`: the task and its webhook deliveries.
 pub async fn delete(state: &SharedState, id: &str) -> TaskResult<Value> {
     let key = id.to_owned();
-    write(state, "Could not delete schedule task.", Some(id), move |c| {
-        c.execute(
-            "DELETE FROM scheduled_task_webhook_deliveries WHERE task_id = ?1",
-            [&key],
-        )?;
-        c.execute("DELETE FROM scheduled_tasks WHERE task_id = ?1", [&key])
-    })
+    write(
+        state,
+        "Could not delete schedule task.",
+        Some(id),
+        move |c| {
+            c.execute(
+                "DELETE FROM scheduled_task_webhook_deliveries WHERE task_id = ?1",
+                [&key],
+            )?;
+            c.execute("DELETE FROM scheduled_tasks WHERE task_id = ?1", [&key])
+        },
+    )
     .await?;
     service(state).notify_changed();
     Ok(json!({"id": id}))
@@ -867,15 +897,20 @@ pub async fn rotate_webhook_token(state: &SharedState, id: &str) -> TaskResult<V
         str_field(&task, "createdAt").unwrap_or_default().to_owned(),
         format_iso(now_ms()),
     );
-    let updated = write(state, "Could not rotate webhook token.", Some(id), move |c| {
-        c.query_row(
-            "UPDATE scheduled_tasks SET webhook_token = ?1, updated_at = ?2
+    let updated = write(
+        state,
+        "Could not rotate webhook token.",
+        Some(id),
+        move |c| {
+            c.query_row(
+                "UPDATE scheduled_tasks SET webhook_token = ?1, updated_at = ?2
              WHERE task_id = ?3 AND created_at = ?4 RETURNING task_id",
-            params![token, now, key, created],
-            |_| Ok(()),
-        )
-        .optional()
-    })
+                params![token, now, key, created],
+                |_| Ok(()),
+            )
+            .optional()
+        },
+    )
     .await?;
     if updated.is_none() {
         return Err(TaskError::new(
@@ -973,14 +1008,19 @@ pub async fn get_webhook_delivery(
     any_outcome: bool,
 ) -> TaskResult<Value> {
     let (key, delivery) = (id.to_owned(), delivery_id.to_owned());
-    let row = read(state, "Could not load webhook delivery.", Some(id), move |c| {
-        c.query_row(
-            &format!("{DELIVERY_SELECT} WHERE task_id = ?1 AND delivery_id = ?2"),
-            [key, delivery],
-            delivery_summary,
-        )
-        .optional()
-    })
+    let row = read(
+        state,
+        "Could not load webhook delivery.",
+        Some(id),
+        move |c| {
+            c.query_row(
+                &format!("{DELIVERY_SELECT} WHERE task_id = ?1 AND delivery_id = ?2"),
+                [key, delivery],
+                delivery_summary,
+            )
+            .optional()
+        },
+    )
     .await?;
     let Some((summary, detail)) = row.filter(|(summary, _)| {
         any_outcome || LEGACY_DELIVERY_OUTCOMES.contains(&summary["outcome"].as_str().unwrap_or(""))
@@ -1028,7 +1068,12 @@ pub async fn run_now(state: &SharedState, id: &str) -> TaskResult<RunReport> {
 }
 
 /// `rescheduleMissedRun`.
-async fn reschedule_missed_run(state: &SharedState, task: &Value, now: i64, run_error: Option<String>) {
+async fn reschedule_missed_run(
+    state: &SharedState,
+    task: &Value,
+    now: i64,
+    run_error: Option<String>,
+) {
     let next = iso_opt(next_run_at(task["enabled"] == true, &task["schedule"], now));
     let values = (
         str_field(task, "id").unwrap_or_default().to_owned(),
@@ -1132,7 +1177,11 @@ async fn check_gate(state: &SharedState, task: &Value, script: &str) -> Result<b
 }
 
 /// `unfinishedOccurrence`: a run of this task still queued (or held) in its bound thread.
-async fn unfinished_occurrence(state: &SharedState, task_id: &str, thread_id: &str) -> Option<&'static str> {
+async fn unfinished_occurrence(
+    state: &SharedState,
+    task_id: &str,
+    thread_id: &str,
+) -> Option<&'static str> {
     let (task, thread) = (task_id.to_owned(), thread_id.to_owned());
     state
         .read(move |c| {
@@ -1276,7 +1325,10 @@ async fn bind_thread(state: &SharedState, task: &Value, thread_id: &str) {
             )
         })
         .await;
-    if matches!(crate::mcp::tools::access::shell(state, thread_id).await, Ok(None)) {
+    if matches!(
+        crate::mcp::tools::access::shell(state, thread_id).await,
+        Ok(None)
+    ) {
         let _ = delete_for_thread(state, thread_id).await;
     }
 }
@@ -1379,7 +1431,9 @@ async fn run_reserved(
     }
     let gated = trigger == Trigger::Scheduled && active.get("gateScript").is_some();
     if gated {
-        let script = str_field(&active, "gateScript").unwrap_or_default().to_owned();
+        let script = str_field(&active, "gateScript")
+            .unwrap_or_default()
+            .to_owned();
         let gate = check_gate(state, &active, &script).await;
         if gate != Ok(true) {
             reschedule_missed_run(state, &active, now_ms(), gate.err()).await;
@@ -1387,7 +1441,8 @@ async fn run_reserved(
         }
     }
     if (checks_queued_run || gated)
-        && find(state, &id).await?.map(|t| t["updatedAt"].clone()) != Some(active["updatedAt"].clone())
+        && find(state, &id).await?.map(|t| t["updatedAt"].clone())
+            != Some(active["updatedAt"].clone())
     {
         return unchanged(active);
     }
@@ -1542,7 +1597,11 @@ fn watch_run_outcome(
 }
 
 /// The run a scheduled message started, followed through restarts and steers.
-fn dispatched_run(c: &Connection, thread_id: &str, message_id: &str) -> rusqlite::Result<Option<Value>> {
+fn dispatched_run(
+    c: &Connection,
+    thread_id: &str,
+    message_id: &str,
+) -> rusqlite::Result<Option<Value>> {
     let runs = thread_runs(c, thread_id)?;
     let Some(first) = runs
         .iter()
@@ -1565,8 +1624,9 @@ fn dispatched_run(c: &Connection, thread_id: &str, message_id: &str) -> rusqlite
 }
 
 fn thread_runs(c: &Connection, thread_id: &str) -> rusqlite::Result<Vec<Value>> {
-    let mut statement =
-        c.prepare("SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ?1")?;
+    let mut statement = c.prepare(
+        "SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ?1",
+    )?;
     statement
         .query_map([thread_id], |row| {
             crate::orchestration::parse_payload(&row.get::<_, String>(0)?)
@@ -1864,7 +1924,9 @@ async fn recover(state: &SharedState) {
             str_field(schedule, "runAt").and_then(parse_instant)
         } else {
             match (slot, started, scheduled_next) {
-                (Some(slot), Some(started), Some(scheduled)) if started >= slot && scheduled <= slot => {
+                (Some(slot), Some(started), Some(scheduled))
+                    if started >= slot && scheduled <= slot =>
+                {
                     Some(slot)
                 }
                 _ => None,

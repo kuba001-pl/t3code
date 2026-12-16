@@ -1234,7 +1234,15 @@ fn commit_project(
             "SELECT aggregate_kind, aggregate_id, command_type, status, error
              FROM orchestration_command_receipts WHERE command_id = ?1",
             [command_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()?;
     if let Some((aggregate_kind, aggregate_id, stored_type, status, error)) = existing {

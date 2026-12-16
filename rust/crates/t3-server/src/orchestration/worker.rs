@@ -424,7 +424,10 @@ pub fn reconcile(connection: &Connection, trigger: Trigger) -> rusqlite::Result<
                 &run_id,
             )? {
                 let node = str_field(&item, "nodeId").map(str::to_owned);
-                if node.as_ref().is_some_and(|node| message_nodes.contains(node)) {
+                if node
+                    .as_ref()
+                    .is_some_and(|node| message_nodes.contains(node))
+                {
                     continue;
                 }
                 let mut item = cancelled(item);

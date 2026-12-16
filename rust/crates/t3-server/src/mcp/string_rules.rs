@@ -119,16 +119,24 @@ mod tests {
 
     #[test]
     fn trims_nested_paths_and_spells_issue_paths_like_rules() {
-        assert_eq!(rule_path("[\"threads\"][12][\"title\"]"), "[\"threads\"][][\"title\"]");
-        let mut fields = json!({"threads": [{"title": " a ", "prompt": "b "}], "clientRequestId": " c"})
-            .as_object()
-            .cloned()
-            .unwrap();
+        assert_eq!(
+            rule_path("[\"threads\"][12][\"title\"]"),
+            "[\"threads\"][][\"title\"]"
+        );
+        let mut fields =
+            json!({"threads": [{"title": " a ", "prompt": "b "}], "clientRequestId": " c"})
+                .as_object()
+                .cloned()
+                .unwrap();
         trim("create_threads", &mut fields);
         assert_eq!(
             Value::Object(fields),
             json!({"threads": [{"title": "a", "prompt": "b"}], "clientRequestId": "c"})
         );
-        assert!(for_tool("t3_thread_read").non_blank.contains("[\"threadId\"]"));
+        assert!(
+            for_tool("t3_thread_read")
+                .non_blank
+                .contains("[\"threadId\"]")
+        );
     }
 }

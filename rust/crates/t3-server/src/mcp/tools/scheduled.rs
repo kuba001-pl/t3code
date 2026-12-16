@@ -87,9 +87,15 @@ async fn service_caller(state: &SharedState, caller: &Caller) -> Result<Context,
 }
 
 /// `assertLiveCallerForOtherProject`.
-fn live_for_other_project(caller: &Caller, context: &Context, project_id: &str) -> Result<(), Value> {
+fn live_for_other_project(
+    caller: &Caller,
+    context: &Context,
+    project_id: &str,
+) -> Result<(), Value> {
     match &context.shell {
-        Some(shell) if shell["projectId"] != project_id => access::assert_live_caller(caller, context),
+        Some(shell) if shell["projectId"] != project_id => {
+            access::assert_live_caller(caller, context)
+        }
         _ => Ok(()),
     }
 }
@@ -101,22 +107,34 @@ fn unavailable_list(error: &tasks::TaskError, what: &str) -> Value {
 /// `scheduledTaskRunModes`: the task's own modes, and its bound thread's.
 async fn run_modes(state: &SharedState, task: &Value) -> Result<Vec<(String, String)>, Value> {
     let mut modes = vec![(
-        str_field(task, "runtimeMode").unwrap_or_default().to_owned(),
-        str_field(task, "interactionMode").unwrap_or_default().to_owned(),
+        str_field(task, "runtimeMode")
+            .unwrap_or_default()
+            .to_owned(),
+        str_field(task, "interactionMode")
+            .unwrap_or_default()
+            .to_owned(),
     )];
     if let Some(thread) = str_field(task, "threadId")
         && let Some(shell) = access::shell(state, thread).await?
     {
         modes.push((
-            str_field(&shell, "runtimeMode").unwrap_or_default().to_owned(),
-            str_field(&shell, "interactionMode").unwrap_or_default().to_owned(),
+            str_field(&shell, "runtimeMode")
+                .unwrap_or_default()
+                .to_owned(),
+            str_field(&shell, "interactionMode")
+                .unwrap_or_default()
+                .to_owned(),
         ));
     }
     Ok(modes)
 }
 
 /// `requireScheduledTaskWithinLimits`.
-async fn require_within_limits(state: &SharedState, task: &Value, context: &Context) -> Result<(), Value> {
+async fn require_within_limits(
+    state: &SharedState,
+    task: &Value,
+    context: &Context,
+) -> Result<(), Value> {
     for (runtime, interaction) in run_modes(state, task).await? {
         resolve_runtime_mode(&context.limits.runtime_mode, Some(&runtime), None)?;
         resolve_interaction_mode(&context.limits.interaction_mode, Some(&interaction))?;
@@ -200,14 +218,20 @@ async fn base_ref(cwd: &str) -> String {
 }
 
 /// `scheduledTaskWorkspaceStrategy`: a bound task runs in its thread; others in a fresh worktree.
-async fn workspace_strategy(state: &SharedState, bound: bool, project_id: &str) -> Result<Value, Value> {
+async fn workspace_strategy(
+    state: &SharedState,
+    bound: bool,
+    project_id: &str,
+) -> Result<Value, Value> {
     if bound {
         return Ok(json!({"type": "root"}));
     }
     let project = super::project::project_row(state, project_id)
         .await?
         .ok_or_else(|| invalid(&format!("Project {project_id} was not found.")))?;
-    let root = str_field(&project, "workspaceRoot").unwrap_or_default().to_owned();
+    let root = str_field(&project, "workspaceRoot")
+        .unwrap_or_default()
+        .to_owned();
     Ok(json!({"type": "worktree", "baseRef": base_ref(&root).await, "startFromOrigin": true}))
 }
 
@@ -231,7 +255,9 @@ async fn create(state: &SharedState, caller: &Caller, args: &Value) -> ToolResul
     // `startsThreads`, refused for linked callers (none reach this server).
     access::writing_caller(state, caller).await?;
     let (Some(prompt), Some(schedule)) = (str_field(args, "prompt"), schedule_arg(args)) else {
-        return Err(invalid("A new scheduled task needs `prompt` and `schedule`."));
+        return Err(invalid(
+            "A new scheduled task needs `prompt` and `schedule`.",
+        ));
     };
     let context = service_caller(state, caller).await?;
     let project_id = match (str_field(args, "projectId"), &context.shell) {
@@ -260,7 +286,8 @@ async fn create(state: &SharedState, caller: &Caller, args: &Value) -> ToolResul
         Some(shell) => shell["modelSelection"].clone(),
         None => {
             let settings = crate::server_config::read_settings(&state.config.settings_path());
-            let resolved = super::project::resolve_project_settings(&settings, &project_id, &project);
+            let resolved =
+                super::project::resolve_project_settings(&settings, &project_id, &project);
             if resolved.default_model_selection.is_null() {
                 return Err(invalid(&format!(
                     "Project {project_id} has no default model, so this caller cannot pick one for it."
@@ -347,7 +374,9 @@ async fn update(state: &SharedState, caller: &Caller, id: &str, args: &Value) ->
     let context = access::read_caller(state, caller).await?;
     access::assert_live_caller(caller, &context)?;
     let existing = load_task(state, id, &context).await?;
-    let project_id = str_field(&existing, "projectId").unwrap_or_default().to_owned();
+    let project_id = str_field(&existing, "projectId")
+        .unwrap_or_default()
+        .to_owned();
     live_for_other_project(caller, &context, &project_id)?;
     let in_project = context
         .shell
@@ -391,7 +420,8 @@ async fn update(state: &SharedState, caller: &Caller, id: &str, args: &Value) ->
     input.insert("requireExisting".into(), json!(true));
     input.insert(
         "title".into(),
-        first_line_title(str_field(args, "title")).map_or_else(|| existing["title"].clone(), |t| json!(t)),
+        first_line_title(str_field(args, "title"))
+            .map_or_else(|| existing["title"].clone(), |t| json!(t)),
     );
     input.insert(
         "prompt".into(),
@@ -438,14 +468,12 @@ async fn update(state: &SharedState, caller: &Caller, id: &str, args: &Value) ->
 /// `list_scheduled_tasks`.
 pub async fn list(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
     let context = service_caller(state, caller).await?;
-    let project_id = str_field(args, "projectId")
-        .map(str::to_owned)
-        .or_else(|| {
-            context
-                .shell
-                .as_ref()
-                .and_then(|s| str_field(s, "projectId").map(str::to_owned))
-        });
+    let project_id = str_field(args, "projectId").map(str::to_owned).or_else(|| {
+        context
+            .shell
+            .as_ref()
+            .and_then(|s| str_field(s, "projectId").map(str::to_owned))
+    });
     let id = str_field(args, "scheduledTaskId");
     let list = tasks::list(state)
         .await
@@ -490,7 +518,9 @@ pub async fn delete(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
 pub async fn run_now(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
     super::writes::environment_writer(state, caller).await?;
     let id = str_field(args, "taskId").unwrap_or_default();
-    let list = tasks::list(state).await.map_err(|_| access::unavailable())?;
+    let list = tasks::list(state)
+        .await
+        .map_err(|_| access::unavailable())?;
     if !list["tasks"]
         .as_array()
         .is_some_and(|all| all.iter().any(|t| t["id"] == id))

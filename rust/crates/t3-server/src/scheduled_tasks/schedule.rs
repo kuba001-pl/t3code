@@ -39,7 +39,10 @@ pub fn parse_time_of_day(value: &str) -> Option<(i8, i8)> {
 }
 
 fn hour_text_len(value: &str) -> usize {
-    value.trim().split_once(':').map_or(0, |(hour, _)| hour.len())
+    value
+        .trim()
+        .split_once(':')
+        .map_or(0, |(hour, _)| hour.len())
 }
 
 fn effective_interval_ms(every_ms: i64) -> i64 {
@@ -75,7 +78,20 @@ pub fn is_iso_with_offset(value: &str) -> bool {
     let number = |i: usize| captures[i].parse::<i64>().unwrap_or_default();
     let (year, month, day) = (number(1), number(2), number(3));
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
     usize::try_from(month - 1)
         .ok()
         .and_then(|index| days.get(index))
@@ -101,12 +117,17 @@ pub fn next_scheduled_run_at(schedule: &Value, from: i64) -> Option<i64> {
                 .filter(|days| !days.is_empty())
                 .map(|days| days.iter().filter_map(Value::as_i64).collect());
             let zone = local_zone();
-            let start = jiff::Timestamp::from_millisecond(from).ok()?.to_zoned(zone.clone());
+            let start = jiff::Timestamp::from_millisecond(from)
+                .ok()?
+                .to_zoned(zone.clone());
             let day: Date = start.date();
             for offset in -1..=7 {
                 let target = day.checked_add(jiff::Span::new().days(offset)).ok()?;
                 let weekday = i64::from(target.weekday().to_sunday_zero_offset());
-                if weekdays.as_ref().is_some_and(|days| !days.contains(&weekday)) {
+                if weekdays
+                    .as_ref()
+                    .is_some_and(|days| !days.contains(&weekday))
+                {
                     continue;
                 }
                 let civil = target.at(hour, minute, 0, 0);
@@ -185,7 +206,8 @@ pub fn current_fixed_time_slot(schedule: &Value, now: i64) -> Option<i64> {
     if schedule["type"] != "fixed_time" {
         return None;
     }
-    next_scheduled_run_at(schedule, now - MISSED_FIXED_TIME_GRACE_MS - 1).filter(|slot| *slot <= now)
+    next_scheduled_run_at(schedule, now - MISSED_FIXED_TIME_GRACE_MS - 1)
+        .filter(|slot| *slot <= now)
 }
 
 #[cfg(test)]
