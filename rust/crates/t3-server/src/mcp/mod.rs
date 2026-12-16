@@ -823,6 +823,25 @@ fn refine(name: &str, args: &serde_json::Map<String, Value>) -> Result<(), Strin
     {
         return Err("rename requires title; regenerate_title does not accept one.".into());
     }
+    // `ProjectIconOverride` is a union by `kind`; the advertised schema flattens it.
+    if name == "t3_project_update"
+        && let Some(icon) = args.get("projectIcon").filter(|icon| icon.is_object())
+    {
+        let required: &[&str] = match icon["kind"].as_str() {
+            Some("lucide") => &["name", "color"],
+            Some("emoji") => &["emoji"],
+            Some("monogram") => &["text", "color"],
+            _ => &[],
+        };
+        let missing: Vec<String> = required
+            .iter()
+            .filter(|key| icon.get(**key).is_none_or(Value::is_null))
+            .map(|key| format!("Missing key\n  at [\"projectIcon\"][\"{key}\"]"))
+            .collect();
+        if !missing.is_empty() {
+            return Err(missing.join("\n"));
+        }
+    }
     if matches!(name, "t3_theme_read" | "t3_theme_set")
         && args
             .get("themeId")

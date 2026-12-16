@@ -134,7 +134,7 @@ fn project_scripts(settings: &Map<String, Value>, project_id: &str, scripts: &Va
 }
 
 /// `withSavedProjectSettings`: the default model, scripts and auto-pull the settings hold.
-fn with_saved_settings(settings: &Map<String, Value>, mut project: Value) -> Value {
+pub(super) fn with_saved_settings(settings: &Map<String, Value>, mut project: Value) -> Value {
     let id = str_field(&project, "id").unwrap_or_default().to_owned();
     let resolved = resolve_project_settings(settings, &id, &project);
     project["defaultModelSelection"] = if resolved.model_from_project {
@@ -147,18 +147,25 @@ fn with_saved_settings(settings: &Map<String, Value>, mut project: Value) -> Val
     project
 }
 
-/// `ProjectService.hydrate`, with the repository identity resolved from the checkout.
-async fn hydrate(row: Value) -> Value {
+/// `ProjectService.hydrate`, with the repository identity and favicon resolved from the checkout.
+pub(super) async fn hydrate(row: Value) -> Value {
     let identity = match str_field(&row, "workspaceRoot") {
         Some(root) => crate::forge::identity::resolve(root).await,
         None => None,
+    };
+    let favicon = match (&row["faviconPath"], str_field(&row, "workspaceRoot")) {
+        (Value::Null, Some(root)) => crate::host::assets::favicon::resolve_path(root, None)
+            .ok()
+            .flatten()
+            .map_or(Value::Null, Value::String),
+        (stored, _) => stored.clone(),
     };
     json!({
         "id": row["projectId"],
         "title": row["title"],
         "workspaceRoot": row["workspaceRoot"],
         "repositoryIdentity": identity,
-        "faviconPath": row["faviconPath"],
+        "faviconPath": favicon,
         "projectIcon": row["projectIcon"],
         "defaultModelSelection": row["defaultModelSelection"],
         "defaultThreadEnvMode": row["defaultThreadEnvMode"],

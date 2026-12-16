@@ -4,7 +4,7 @@
 //! Scopes follow `RpcAuthorization.ts`.
 
 mod decode;
-mod favicon;
+pub mod favicon;
 mod files;
 mod issue;
 mod mime;
