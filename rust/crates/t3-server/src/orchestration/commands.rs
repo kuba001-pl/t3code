@@ -1510,6 +1510,19 @@ pub fn decide_message_dispatch(
         command.extra.get("scheduledTaskId"),
         fresh,
     );
+    // A scheduled message that names no model runs on the thread's pick when it starts.
+    if command.model_selection.is_none()
+        && command
+            .extra
+            .get("scheduledTaskId")
+            .is_some_and(Value::is_string)
+        && let Some(event) = message_events
+            .iter_mut()
+            .find(|e| e.kind == "message.updated")
+    {
+        event.payload["followsThreadSelection"] = json!(true);
+        event.payload = super::delegation::canonical_message(event.payload.take());
+    }
     if let Some(completion) = delegated_completion(command) {
         let text = super::delivery::wake_message_text(connection, thread_id, completion)?;
         let tasks = super::delegation::subagents(connection, thread_id)?;
