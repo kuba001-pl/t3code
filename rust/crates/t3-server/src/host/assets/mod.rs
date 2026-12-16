@@ -3,11 +3,11 @@
 //! signed-URL routes that serve assets and accept uploads (`apps/server/src/http.ts`).
 //! Scopes follow `RpcAuthorization.ts`.
 
+pub(crate) mod claim;
 mod decode;
 mod favicon;
 mod files;
 mod issue;
-pub(crate) mod claim;
 pub(crate) mod mime;
 mod mime_db;
 mod persist;

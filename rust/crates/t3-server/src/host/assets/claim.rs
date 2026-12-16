@@ -75,10 +75,7 @@ fn plan(dir: &Path, thread_id: &str, id: &str) -> Result<(String, PathBuf, PathB
         .ok_or("failed to create attachment id")?;
     let final_path = store::resolve_relative(
         dir,
-        &format!(
-            "{final_id}{}",
-            paths::extname(&current.to_string_lossy())
-        ),
+        &format!("{final_id}{}", paths::extname(&current.to_string_lossy())),
     )
     .ok_or("failed to resolve attachment path")?;
     Ok((final_id, current, final_path))
@@ -129,7 +126,9 @@ pub fn claim_pending(
         .iter()
         .all(|attachment| seen.insert(field(attachment, "id")))
     {
-        return Err(ClaimError("Duplicate attachment ids are not allowed.".into()));
+        return Err(ClaimError(
+            "Duplicate attachment ids are not allowed.".into(),
+        ));
     }
     if !attachments.iter().any(is_pending) {
         return Ok(Claimed {
@@ -164,7 +163,8 @@ fn claim_one(
         return Ok(attachment.clone());
     }
     let name = field(attachment, "name");
-    let refused = |reason: &str| ClaimError(format!("Attachment '{name}' cannot be sent: {reason}."));
+    let refused =
+        |reason: &str| ClaimError(format!("Attachment '{name}' cannot be sent: {reason}."));
     let (final_id, current, final_path) =
         plan(dir, thread_id, field(attachment, "id")).map_err(refused)?;
     let size = std::fs::metadata(&current)
@@ -182,9 +182,8 @@ fn claim_one(
     normalized.insert("id".into(), json!(final_id));
     let mime_type = field(attachment, "mimeType");
     let file = field(attachment, "type") == "file";
-    let svg_name = file
-        && mime::is_svg_attachment(name, mime_type)
-        && !name.to_lowercase().ends_with(".svg");
+    let svg_name =
+        file && mime::is_svg_attachment(name, mime_type) && !name.to_lowercase().ends_with(".svg");
     normalized.insert(
         "name".into(),
         json!(if svg_name {
@@ -286,7 +285,9 @@ pub fn append_answer_paths(
                 list.push(json!(text));
                 Value::Array(list)
             }
-            Some(Value::String(answer)) if !answer.is_empty() => json!(format!("{answer}\n\n{text}")),
+            Some(Value::String(answer)) if !answer.is_empty() => {
+                json!(format!("{answer}\n\n{text}"))
+            }
             _ => json!(text),
         };
         answers.insert(question.clone(), next);
@@ -422,7 +423,10 @@ pub async fn prepare_command(
     if command.get("attachments").is_some() || kind == "message.dispatch" {
         command["attachments"] = json!(claimed.attachments);
     }
-    if let Some(context) = command.get_mut("context").filter(|context| context.is_object()) {
+    if let Some(context) = command
+        .get_mut("context")
+        .filter(|context| context.is_object())
+    {
         remap_context(context, &before, &claimed.attachments);
     }
     Ok(claimed.claimed_paths)

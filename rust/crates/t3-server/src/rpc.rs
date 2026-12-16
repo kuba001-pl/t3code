@@ -479,7 +479,9 @@ async fn launch_thread(state: &SharedState, payload: Value) -> Reply {
     let launched = state.orchestrator.launch(launch).await;
     if !claimed.is_empty() {
         let accepted = match (&launched, claimed_message_id) {
-            (Ok(_), Some(message_id)) => json!({"type": "message.dispatch", "messageId": message_id}),
+            (Ok(_), Some(message_id)) => {
+                json!({"type": "message.dispatch", "messageId": message_id})
+            }
             _ => Value::Null,
         };
         if accepted.is_null() {

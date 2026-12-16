@@ -288,7 +288,10 @@ fn compact_node(
         && node_name.is_some_and(|name| !name.is_empty())
         && description.is_some_and(|description| {
             normalized_label(description)
-                == format!("{} the window", normalized_label(node_name.unwrap_or_default()))
+                == format!(
+                    "{} the window",
+                    normalized_label(node_name.unwrap_or_default())
+                )
         });
     let description = if redundant { None } else { description };
     let actions: Option<Vec<Value>> = node.get("actions").and_then(Value::as_array).map(|list| {
@@ -339,8 +342,7 @@ fn compact_node(
     if !is_root && (role == "separator" || role == "tab_group") && !has_metadata && childless {
         return Vec::new();
     }
-    if !is_root && role == "static_text" && node_name == parent_name && !has_metadata && childless
-    {
+    if !is_root && role == "static_text" && node_name == parent_name && !has_metadata && childless {
         return Vec::new();
     }
     vec![Value::Object(compacted)]
@@ -396,7 +398,8 @@ mod tests {
 
     #[test]
     fn paths_extracts_and_window_context_follow_the_text() {
-        let dir = std::env::temp_dir().join(format!("t3-provider-attachments-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("t3-provider-attachments-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let id = "thread-1-0123abcd-0000-4000-8000-000000000000-docx";
         std::fs::write(dir.join(format!("{id}.docx")), b"x").unwrap();
@@ -434,7 +437,10 @@ mod tests {
     #[test]
     fn sniffs_image_types() {
         assert_eq!(image_mime_from_bytes(b"GIF89a.."), Some("image/gif"));
-        assert_eq!(image_mime_from_bytes(b"RIFF\0\0\0\0WEBPVP8"), Some("image/webp"));
+        assert_eq!(
+            image_mime_from_bytes(b"RIFF\0\0\0\0WEBPVP8"),
+            Some("image/webp")
+        );
         assert_eq!(image_mime_from_bytes(b"<svg"), None);
     }
 }

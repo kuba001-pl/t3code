@@ -623,31 +623,35 @@ pub(crate) async fn start_turn(
             Err(error) => Err(error),
         }
     } else {
-        let prompt = handoffs.prompt(&start.text);
         let mut input = vec![
             json!({"type": "text", "text": runtime_notes(providers, &session, &lock(&session.payload).clone(), effort.as_deref())}),
         ];
-        if prompt.is_empty() {
-            Err("Muse needs text or an image".to_owned())
-        } else {
-            input.push(json!({"type": "text", "text": prompt}));
-            let mut params = json!({
-                "input": input,
-                "displayText": if start.text.is_empty() { "Image attachment" } else { start.text.as_str() },
-                // Resumed sessions retain old roots; pin edits to the current checkouts.
-                "workspaceRoots": [session.workspace_root],
-                "ifBusy": "queue",
-            });
-            if let Some(effort) = &effort {
-                params["reasoningEffort"] = json!(effort);
-            }
-            match session
-                .request("turn/start", params, Some(&native_id))
-                .await
-            {
-                Ok(result) if result["turnId"] == native_id.as_str() => Ok(()),
-                Ok(_) => Err("Muse admitted the turn under an unexpected identity".to_owned()),
-                Err(error) => Err(error),
+        match prompt_parts(
+            &providers.engine().config.attachments_dir(),
+            &handoffs.prompt(&start.text),
+            &start.attachments,
+        ) {
+            Err(error) => Err(error),
+            Ok(parts) => {
+                input.extend(parts);
+                let mut params = json!({
+                    "input": input,
+                    "displayText": if start.text.is_empty() { "Image attachment" } else { start.text.as_str() },
+                    // Resumed sessions retain old roots; pin edits to the current checkouts.
+                    "workspaceRoots": [session.workspace_root],
+                    "ifBusy": "queue",
+                });
+                if let Some(effort) = &effort {
+                    params["reasoningEffort"] = json!(effort);
+                }
+                match session
+                    .request("turn/start", params, Some(&native_id))
+                    .await
+                {
+                    Ok(result) if result["turnId"] == native_id.as_str() => Ok(()),
+                    Ok(_) => Err("Muse admitted the turn under an unexpected identity".to_owned()),
+                    Err(error) => Err(error),
+                }
             }
         }
     };
@@ -667,6 +671,35 @@ pub(crate) async fn start_turn(
 }
 
 /// `buildRuntimeInstructions` for Muse, with T3's browser tool notes when the thread has them.
+/// The adapter's `prompt`: the text with attachment paths, then each native image.
+fn prompt_parts(
+    dir: &std::path::Path,
+    text: &str,
+    attachments: &[Value],
+) -> Result<Vec<Value>, String> {
+    use super::attachments as files;
+    let mut parts = Vec::new();
+    let text = files::text_with_paths(text, attachments, dir);
+    if !text.is_empty() {
+        parts.push(json!({"type": "text", "text": text}));
+    }
+    for attachment in attachments.iter().filter(|a| files::is_native_image(a)) {
+        let path = files::resolve_path(dir, attachment)
+            .ok_or_else(|| "Muse image attachment is missing".to_owned())?;
+        let bytes = std::fs::read(path).map_err(|_| "Cannot read Muse image".to_owned())?;
+        parts.push(json!({
+            "type": "image",
+            "base64Data": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes),
+            "mediaType": files::image_mime_from_bytes(&bytes)
+                .unwrap_or(str_field(attachment, "mimeType").unwrap_or_default()),
+        }));
+    }
+    if parts.is_empty() {
+        return Err("Muse needs text or an image".to_owned());
+    }
+    Ok(parts)
+}
+
 fn runtime_notes(
     providers: &Providers,
     session: &MuseSession,

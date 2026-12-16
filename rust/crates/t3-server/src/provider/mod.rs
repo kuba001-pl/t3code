@@ -350,10 +350,14 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
     let text = str_field(&message, "text").unwrap_or_default().to_owned();
     // A turn asked for a result is told its shape and how to hand it back.
     let text = match run.get("outputSchema").filter(|schema| schema.is_object()) {
-        Some(schema) if !crate::orchestration::output::is_provider_command(&text, attachments.len()) => format!(
-            "{text}\n\n{}",
-            crate::orchestration::output::instructions(schema)
-        ),
+        Some(schema)
+            if !crate::orchestration::output::is_provider_command(&text, attachments.len()) =>
+        {
+            format!(
+                "{text}\n\n{}",
+                crate::orchestration::output::instructions(schema)
+            )
+        }
         _ => text,
     };
     let provider_turn_ordinal: i64 = connection.query_row(
