@@ -1709,7 +1709,7 @@ async fn record_run_outcome(
             .await;
         match read {
             Err(_) => return,
-            Ok(Err(())) | Ok(Ok(None)) => return finished(state.clone()).await,
+            Ok(Err(()) | Ok(None)) => return finished(state.clone()).await,
             Ok(Ok(Some(run))) if terminal(run["status"].as_str().unwrap_or("")) => break run,
             Ok(Ok(Some(_))) => {}
         }

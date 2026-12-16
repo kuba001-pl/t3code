@@ -78,7 +78,7 @@ pub async fn discard(state: &SharedState, caller: &Caller, args: &Value) -> Tool
         let state = state.clone();
         let id = id.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            crate::host::assets::upload::delete_pending(&state, &id)
+            crate::host::assets::upload::delete_pending(&state, &id);
         })
         .await;
     }

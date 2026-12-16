@@ -614,15 +614,14 @@ pub async fn force_stop(
                 // `allowAlreadySettled`: a run that settled meanwhile is not an error.
                 let _ = engine
                     .command(owned("run.interrupt"), move |connection| {
-                        let mut plan = match commands::decide_interrupt(
+                        let Ok(mut plan) = commands::decide_interrupt(
                             connection,
                             &cid,
                             &id,
                             Some(&target_run_id),
                             Some(FORCE_STOP_REASON),
-                        ) {
-                            Ok(plan) => plan,
-                            Err(_) => return Ok(Plan::default()),
+                        ) else {
+                            return Ok(Plan::default());
                         };
                         plan.effects
                             .retain(|effect| effect.request["type"] != "delegated-tasks.stop");

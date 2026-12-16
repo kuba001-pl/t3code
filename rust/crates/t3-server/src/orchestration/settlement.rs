@@ -192,11 +192,10 @@ fn candidate_rows(
             pending_background_tasks: Vec::new(),
         })
     };
-    let rows = match thread_id {
+    match thread_id {
         Some(id) => statement.query_map([id], map)?.collect(),
         None => statement.query_map([], map)?.collect(),
-    };
-    rows
+    }
 }
 
 fn ms(value: &Value, key: &str) -> Option<i64> {
