@@ -34,7 +34,7 @@ impl Providers {
     ) -> Result<(Vec<Event>, Value), ProviderError> {
         let provider_thread = target.provider_thread;
         let driver = str_field(provider_thread, "driver").unwrap_or("acpRegistry");
-        if matches!(driver, "codex" | "claudeAgent") {
+        if matches!(driver, "codex" | "claudeAgent" | "cursor") {
             return Err(failed(format!(
                 "Rewinding a {driver} conversation is not supported by this server yet"
             )));
