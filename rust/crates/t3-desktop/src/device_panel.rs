@@ -146,7 +146,7 @@ impl Focusable for DevicePanel {
 }
 
 /// `DeviceError.message` in `packages/contracts/src/device.ts`.
-fn error_message(error: &CallError) -> SharedString {
+pub(crate) fn error_message(error: &CallError) -> SharedString {
     let CallError::Failed(failure) = error else {
         return error.to_string().into();
     };
@@ -194,8 +194,11 @@ fn error_message(error: &CallError) -> SharedString {
             field("reason")
         ),
         "DeviceHostUnavailableError" => format!(
-            "Device host {} is unavailable: {}",
-            field("hostId"),
+            "{} is unavailable: {}",
+            value
+                .get("hostLabel")
+                .and_then(Value::as_str)
+                .map_or_else(|| format!("Device host {}", field("hostId")), str::to_owned),
             field("reason")
         ),
         "DeviceActionUnavailableError" => format!(

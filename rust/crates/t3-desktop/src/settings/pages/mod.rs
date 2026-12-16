@@ -1,21 +1,33 @@
 //! The settings pages and the row builders they share.
 
+mod add_provider;
 mod agents;
 mod appearance;
 mod chat;
+mod color_picker;
 mod connections;
 mod desktop_only;
+mod device_host_editor;
 mod devices;
 mod diagnostics;
+mod dialogs;
 mod diffs;
+mod font_previews;
 mod general;
+mod keybinding_when;
 mod keybindings;
 mod maintenance;
 mod more;
+pub use more::LICENSES_SEARCH_OPEN;
+mod provider_models;
+mod provider_sections;
+mod provider_setup;
 mod providers;
 mod source_control;
+mod store_qr;
 mod threads;
 mod voice;
+pub mod wizard;
 mod worktrees;
 
 use gpui_kit::Focusable as _;
@@ -73,14 +85,13 @@ pub fn opened(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
         ),
         Page::Licenses => load_licenses(view, cx),
         // `scheduledTasks.subscribe`'s first snapshot; a server without it answers with an error.
-        Page::Diagnostics => {
-            view.load_stream(
-                "telemetry",
-                "subscribeResourceTelemetry",
-                serde_json::json!({}),
-                cx,
-            );
-        }
+        Page::Diagnostics => diagnostics::load(view, cx),
+        Page::Devices => view.load_stream(
+            "device-state",
+            "subscribeDeviceState",
+            serde_json::json!({}),
+            cx,
+        ),
         Page::Access => {
             view.load_stream(
                 "auth-access",
@@ -405,7 +416,10 @@ impl SettingsView {
         let input = self.input(id, placeholder, value, window, cx);
         if fresh {
             // A search field re-renders the page as it is typed in.
-            let live = id.ends_with("-search");
+            let live = id.ends_with("-search")
+                || id.starts_with("dialog-")
+                || id.starts_with("kb-when-expr:");
+            let draft = id.starts_with("dialog-");
             let commit = std::rc::Rc::new(commit);
             let last = std::rc::Rc::new(std::cell::RefCell::new(value.to_owned()));
             self.field_subscriptions.push(cx.subscribe_in(
@@ -413,10 +427,20 @@ impl SettingsView {
                 window,
                 move |this, input, event: &gpui_kit::component::input::InputEvent, _, cx| {
                     use gpui_kit::component::input::InputEvent;
-                    if live && matches!(event, InputEvent::Change) {
+                    // Focus and blur too: a dialog field draws its focus ring.
+                    if live
+                        && matches!(
+                            event,
+                            InputEvent::Change | InputEvent::Focus | InputEvent::Blur
+                        )
+                    {
                         cx.notify();
                     }
-                    if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    // A dialog draft keeps every keystroke: an unfocused field shows its draft,
+                    // and focus can leave without a blur (Tab to the next field).
+                    if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. })
+                        || (draft && matches!(event, InputEvent::Change))
+                    {
                         let text = input.read(cx).value().to_string();
                         if *last.borrow() != text {
                             *last.borrow_mut() = text.clone();
@@ -746,4 +770,124 @@ impl SettingsView {
             .children(popup)
             .into_any_element()
     }
+}
+
+impl SettingsView {
+    /// The destructive confirm dialog (`dialogs.confirm`), running `then` on Confirm.
+    pub fn confirm(
+        &mut self,
+        title: impl Into<SharedString>,
+        description: impl Into<SharedString>,
+        then: impl Fn(&mut SettingsView, &mut Context<SettingsView>) + 'static,
+        cx: &mut Context<SettingsView>,
+    ) {
+        cx.emit(super::SettingsEvent::Confirm {
+            title: title.into(),
+            description: description.into(),
+            action: super::ConfirmAction::Run(std::rc::Rc::new(then)),
+        });
+    }
+
+    /// `text_field` stretched to its row (`w-full`), optionally masked (`SecretInput`) or mono.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wide_text_field(
+        &mut self,
+        id: &str,
+        value: &str,
+        placeholder: &str,
+        masked: bool,
+        mono: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        commit: impl Fn(&mut Self, String, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let fresh = !self.inputs.contains_key(id);
+        let input = self.bare_text_field(id, value, placeholder, window, cx, commit);
+        if fresh
+            && masked
+            && let Some(state) = self.inputs.get(id).cloned()
+        {
+            state.update(cx, |state, cx| state.set_masked(true, window, cx));
+        }
+        widgets::field(theme_of(cx), None)
+            .w_full()
+            .flex_1()
+            .min_w_0()
+            .when(mono, |field| field.font_family(crate::assets::MONO_FONT))
+            .child(div().flex_1().min_w_0().child(input))
+            .into_any_element()
+    }
+
+    /// `NumberField size="sm"` (`w-32`): minus, the value, plus; commits on blur, Enter or a step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn number_stepper(
+        &mut self,
+        id: &str,
+        value: i64,
+        min: i64,
+        step: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        commit: impl Fn(&mut Self, i64, &mut Context<Self>) + Clone + 'static,
+    ) -> AnyElement {
+        let theme = theme_of(cx).clone();
+        let field = self.bare_text_field(id, &value.to_string(), "", window, cx, {
+            let commit = commit.clone();
+            move |this, text, cx| match text.trim().parse::<i64>() {
+                Ok(next) => commit(this, next.max(min), cx),
+                Err(_) => cx.notify(),
+            }
+        });
+        let button = |suffix: &str, name: &'static str, next: i64, disabled: bool| {
+            let commit = commit.clone();
+            div()
+                .id(SharedString::from(format!("{id}-{suffix}")))
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(34.))
+                .h_full()
+                .when(disabled, |button| button.opacity(0.64))
+                .when(!disabled, |button| {
+                    button
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| commit(this, next, cx)))
+                })
+                .child(crate::ui::icon(name, px(16.), theme.foreground))
+        };
+        let minus = button("minus", "minus", (value - step).max(min), value <= min);
+        let plus = button("plus", "plus", value + step, false);
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .w(px(128.))
+            .h(px(28.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme.input)
+            .bg(widgets::field_bg(&theme))
+            .child(minus)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .justify_center()
+                    .child(field),
+            )
+            .child(plus)
+            .into_any_element()
+    }
+}
+
+/// `formatEnvironmentQueryError`: a typed failure's message, else the generic line.
+pub fn request_error(error: &str) -> String {
+    error
+        .strip_prefix("RPC failed: ")
+        .filter(|message| *message != "typed error")
+        .map_or_else(
+            || "The environment request failed.".to_owned(),
+            str::to_owned,
+        )
 }

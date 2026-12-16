@@ -60,8 +60,23 @@ actions!(
     ]
 );
 
+/// The built-in theme owning `appearance` (`t3code:theme-halves:v1`), or `None` for T3 Code.
+pub fn theme_half(appearance: Appearance, cx: &mut App) -> Option<String> {
+    let halves = settings::store::client_value("themeHalves", cx);
+    let key = match appearance {
+        Appearance::Dark => "dark",
+        Appearance::Light => "light",
+    };
+    halves
+        .get(key)
+        .and_then(|id| id.as_str())
+        .map(str::to_owned)
+}
+
 pub fn set_appearance(appearance: Appearance, cx: &mut App) {
-    let theme = Theme::new(appearance);
+    let theme = theme_half(appearance, cx)
+        .and_then(|id| Theme::named(&id, appearance))
+        .unwrap_or_else(|| Theme::new(appearance));
     theme.apply_to_components(cx);
     cx.set_global(theme);
     cx.refresh_windows();

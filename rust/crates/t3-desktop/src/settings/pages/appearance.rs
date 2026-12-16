@@ -8,7 +8,7 @@ use gpui_kit::{
 };
 use serde_json::Value;
 
-use super::choices;
+use super::{choices, font_previews};
 use crate::settings::widgets::{self, Row};
 use crate::settings::{SettingsView, page_section, store, title};
 use crate::theme::{AppearanceMode, Theme};
@@ -28,19 +28,52 @@ fn block(x: f32, y: f32, w: f32, h: f32, color: Hsla, radius: f32) -> Div {
         .bg(color)
 }
 
-/// `AppearanceModePreview`: the miniature app the color scheme cards draw.
-fn preview(dark: bool) -> Div {
-    let (bg, sidebar, row1, row2, row3, pill, card, accent) = if dark {
-        (
-            0x0a_0a_0a, 0x0f_0f_10, 0x12_12_12, 0x27_27_2a, 0x27_27_2a, 0x27_27_2a, 0x12_12_12,
-            0x8b_9c_ff,
-        )
+/// A theme half's `ThemeCardPreviewColors`: canvas, sidebar, surface, accent surface, message
+/// surface, message action. `None` is T3 Code's `STANDARD_THEME_PREVIEW_COLORS`.
+fn preview_colors(id: Option<&str>, dark: bool) -> [u32; 6] {
+    let standard = if dark {
+        [
+            0x0a_0a_0a, 0x0f_0f_10, 0x12_12_12, 0x27_27_2a, 0x27_27_2a, 0x8b_9c_ff,
+        ]
     } else {
-        (
-            0xfc_fc_fc, 0xfa_fa_fa, 0xff_ff_ff, 0xf4_f4_f5, 0xe4_e4_e7, 0xe4_e4_e7, 0xff_ff_ff,
-            0x4f_46_e5,
-        )
+        [
+            0xfc_fc_fc, 0xfa_fa_fa, 0xff_ff_ff, 0xf4_f4_f5, 0xe4_e4_e7, 0x4f_46_e5,
+        ]
     };
+    let Some(roles) = id.and_then(|id| {
+        crate::theme::THEMES["themes"]
+            .as_array()?
+            .iter()
+            .find(|theme| theme["id"] == id)?
+            .get("modes")?
+            .get(if dark { "dark" } else { "light" })
+    }) else {
+        return standard;
+    };
+    let mut colors = standard;
+    let keys = [
+        "canvas",
+        "sidebar",
+        "surface",
+        "accentSurface",
+        "messageSurface",
+        "messageAction",
+    ];
+    for (color, key) in colors.iter_mut().zip(keys) {
+        if let Some(value) = roles[key]
+            .as_str()
+            .and_then(|value| u32::from_str_radix(value.trim_start_matches('#'), 16).ok())
+        {
+            *color = value;
+        }
+    }
+    colors
+}
+
+/// `ThemeWireframe`: the miniature app the color scheme cards draw.
+fn preview(colors: [u32; 6]) -> Div {
+    let [bg, sidebar, card, row2, row3, accent] = colors;
+    let (row1, pill) = (card, row3);
     let text = Hsla::from(rgb(0x80_80_80)).opacity(0.251);
     let dot_line = |y: f32, color: u32| {
         [
@@ -80,14 +113,20 @@ fn mode_card(
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
     let selected = mode == current;
+    let halves = [
+        crate::theme_half(crate::theme::Appearance::Light, cx),
+        crate::theme_half(crate::theme::Appearance::Dark, cx),
+    ];
+    let light = || preview(preview_colors(halves[0].as_deref(), false));
+    let dark = || preview(preview_colors(halves[1].as_deref(), true));
     let shot = match mode {
-        AppearanceMode::Light => preview(false),
-        AppearanceMode::Dark => preview(true),
+        AppearanceMode::Light => light(),
+        AppearanceMode::Dark => dark(),
         // System: light on the left, dark on the right.
         AppearanceMode::System => div()
             .relative()
             .size_full()
-            .child(div().absolute().inset_0().child(preview(false)))
+            .child(div().absolute().inset_0().child(light()))
             .child(
                 div()
                     .absolute()
@@ -102,7 +141,7 @@ fn mode_card(
                             .left(px(-122.))
                             .w(px(245.))
                             .h(px(138.))
-                            .child(preview(true)),
+                            .child(dark()),
                     ),
             ),
     };
@@ -128,7 +167,7 @@ fn mode_card(
         .when(selected, |card| {
             card.border_2()
                 .p(px(8.))
-                .border_color(theme.primary)
+                .border_color(theme.ring)
                 .bg(theme.foreground.opacity(0.012))
         })
         .when(!selected, |card| {
@@ -166,12 +205,51 @@ fn mode_card(
         .into_any_element()
 }
 
-/// `ThemeSettings`: this client draws the T3 Code theme only.
-fn theme_card(theme: &Theme) -> AnyElement {
-    let swatch = |color: u32, icon_name: &'static str| {
+/// `setThemeHalf` / `setTheme`: which built-in theme owns each appearance (`None` is T3 Code),
+/// applied to the window at once.
+fn set_halves(light: Option<String>, dark: Option<String>, cx: &mut gpui_kit::App) {
+    let mut halves = serde_json::Map::new();
+    for (key, owner) in [("light", light), ("dark", dark)] {
+        if let Some(id) = owner {
+            halves.insert(key.into(), Value::from(id));
+        }
+    }
+    store::set_client(vec![("themeHalves".into(), Value::Object(halves))], cx);
+    let appearance = crate::ui::theme(cx).appearance;
+    crate::set_appearance(appearance, cx);
+}
+
+/// `ThemeLibraryCard` with `ThemePreviewCircles`: a light and a dark orb, ringed when that
+/// theme owns the appearance. The card uses the theme for both; an orb for one.
+fn theme_card(
+    id: Option<&'static str>,
+    label: &'static str,
+    owners: &[Option<String>; 2],
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let slug = id.unwrap_or("t3-code");
+    let orb = |mode: usize, cx: &mut Context<SettingsView>| {
+        let (key, icon_name) = if mode == 0 {
+            ("light", "sun")
+        } else {
+            ("dark", "moon")
+        };
+        let picked = owners[mode].as_deref() == id;
+        let others = owners.clone();
         div()
+            .id(SharedString::from(format!("theme-orb-{slug}-{key}")))
             .relative()
             .size(px(68.))
+            .flex_none()
+            .cursor_pointer()
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.stop_propagation();
+                let mut next = others.clone();
+                next[mode] = id.map(str::to_owned);
+                let [light, dark] = next;
+                set_halves(light, dark, cx);
+            }))
             .child(
                 div()
                     .absolute()
@@ -181,56 +259,68 @@ fn theme_card(theme: &Theme) -> AnyElement {
                     .rounded_full()
                     .border_2()
                     .border_color(theme.background)
-                    .bg(hex(color)),
+                    .overflow_hidden()
+                    .child(
+                        gpui_kit::img(SharedString::from(format!(
+                            "images/theme-orb-{slug}-{key}.png"
+                        )))
+                        .size_full()
+                        .rounded_full(),
+                    ),
             )
-            // The theme in use: a primary ring around both halves.
-            .child(
-                div()
-                    .absolute()
-                    .left(px(1.))
-                    .top(px(1.))
-                    .size(px(65.))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(theme.primary),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .right(px(2.))
-                    .bottom(px(2.))
-                    .size(px(20.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(widgets::fade(theme.border, 0.7))
-                    .bg(theme.background)
-                    .child(crate::ui::icon(icon_name, px(12.), theme.foreground)),
-            )
+            .when(picked, |orb| {
+                orb.child(
+                    div()
+                        .absolute()
+                        .left(px(1.))
+                        .top(px(1.))
+                        .size(px(65.))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(theme.ring),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(2.))
+                        .bottom(px(2.))
+                        .size(px(20.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(widgets::fade(theme.border, 0.7))
+                        .bg(theme.background)
+                        .child(crate::ui::icon(icon_name, px(12.), theme.foreground)),
+                )
+            })
     };
+    let light = orb(0, cx);
+    let dark = orb(1, cx);
     div()
+        .id(SharedString::from(format!("theme-card-{slug}")))
         .flex()
         .flex_col()
-        .w(px(267.))
+        .flex_1()
+        .min_w_0()
         .h(px(126.))
         .rounded(px(12.))
         .border_1()
         .border_color(widgets::fade(theme.border, 0.7))
-        .bg(if theme.is_dark() {
-            hex(0x11_11_11).opacity(0.6)
-        } else {
-            theme.card
-        })
+        .bg(theme.card.opacity(0.6))
+        .cursor_pointer()
+        .on_click(cx.listener(move |_, _, _, cx| {
+            set_halves(id.map(str::to_owned), id.map(str::to_owned), cx);
+        }))
         .child(
             div()
                 .flex()
                 .justify_center()
                 .gap(px(10.))
                 .pt(px(12.))
-                .child(swatch(0xfd_fd_fd, "sun"))
-                .child(swatch(0x0a_0a_0a, "moon")),
+                .child(light)
+                .child(dark),
         )
         .child(
             div()
@@ -245,9 +335,111 @@ fn theme_card(theme: &Theme) -> AnyElement {
                         .line_height(px(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child("T3 Code"),
+                        .child(label),
                 )
                 .child(crate::ui::icon("copy", px(14.), theme.foreground).opacity(0.64)),
+        )
+        .into_any_element()
+}
+
+/// The built-in themes after T3 Code, from `assets/settings/themes.json`.
+fn maintainer_themes() -> Vec<(&'static str, &'static str)> {
+    crate::theme::THEMES["themes"]
+        .as_array()
+        .map(|themes| {
+            themes
+                .iter()
+                .filter_map(|theme| Some((theme["id"].as_str()?, theme["label"].as_str()?)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `PanelAnimationsPreview`: a sidebar, chat and panel wireframe; a click folds the panels
+/// (instantly here: the web's replay animates their widths for the chosen duration).
+fn panel_preview(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsView>) -> AnyElement {
+    let open = !view.scratch.contains_key("panel-preview-closed");
+    let line = theme.muted_foreground;
+    let bar = |width: f32, opacity: f32| {
+        div()
+            .h(px(2.))
+            .w(gpui_kit::relative(width))
+            .rounded_full()
+            .bg(line.opacity(opacity))
+    };
+    div()
+        .id("panel-animations-preview")
+        .flex()
+        .w(px(112.))
+        .h(px(40.))
+        .p_1()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.background)
+        .overflow_hidden()
+        .cursor_pointer()
+        .on_click(cx.listener(|this, _, _, cx| {
+            if this.scratch.remove("panel-preview-closed").is_none() {
+                this.scratch
+                    .insert("panel-preview-closed".into(), Value::Bool(true));
+            }
+            cx.notify();
+        }))
+        .child(
+            div()
+                .h_full()
+                .flex_none()
+                .w(px(if open { 16. } else { 0. }))
+                .rounded(px(6.))
+                .bg(theme.sidebar),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .px_1()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .gap_1()
+                        .pt_1()
+                        .child(bar(1., 0.25))
+                        .child(bar(0.8, 0.2))
+                        .child(bar(0.6, 0.15)),
+                )
+                .when(open, |middle| {
+                    middle.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .h(px(8.))
+                            .px_2()
+                            .border_t_1()
+                            .border_color(widgets::fade(theme.border, 0.7))
+                            .bg(theme.foreground.opacity(0.05))
+                            .child(
+                                div()
+                                    .h(px(1.))
+                                    .w(gpui_kit::relative(0.667))
+                                    .rounded_full()
+                                    .bg(line.opacity(0.25)),
+                            ),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .h_full()
+                .flex_none()
+                .w(px(if open { 20. } else { 0. }))
+                .rounded(px(6.))
+                .bg(theme.muted),
         )
         .into_any_element()
 }
@@ -294,24 +486,39 @@ impl SettingsView {
             }
         };
         let theme = crate::ui::theme(cx).clone();
+        // `<output>` then the `settings-slider` range, `sm:w-52` (13rem for durations).
+        let (output_width, text) = if unit == "ms" {
+            (64., format!("{} ms", value.round() as i64))
+        } else {
+            (48., format!("{}{unit}", value.round() as i64))
+        };
         div()
             .flex()
             .items_center()
-            .gap_2()
-            .child(div().w(px(192.)).child(Slider::new(&state)))
+            .gap_3()
+            .w(px(208.))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(48.))
-                    .h(px(24.))
+                    .flex_none()
+                    .min_w(px(output_width))
+                    .px_2()
+                    .py_1()
                     .rounded(px(6.))
-                    .bg(theme.foreground.opacity(0.031))
+                    .bg(theme.muted)
+                    .text_center()
+                    .font_family(crate::assets::MONO_FONT)
                     .text_xs()
+                    .line_height(px(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
-                    .child(format!("{} {unit}", value.round() as i64)),
+                    .child(text),
+            )
+            .child(
+                div().flex_1().min_w_0().child(
+                    Slider::new(&state)
+                        .bg(theme.primary)
+                        .text_color(theme.background),
+                ),
             )
             .into_any_element()
     }
@@ -379,7 +586,24 @@ pub fn render(
                         ),
                 ),
         )
-        .child(div().flex().flex_wrap().gap_2().child(theme_card(theme)))
+        .child({
+            let owners = [
+                crate::theme_half(crate::theme::Appearance::Light, cx),
+                crate::theme_half(crate::theme::Appearance::Dark, cx),
+            ];
+            let mut cards = vec![theme_card(None, "T3 Code", &owners, theme, cx)];
+            for (id, label) in maintainer_themes() {
+                cards.push(theme_card(Some(id), label, &owners, theme, cx));
+            }
+            // `repeat(auto-fit, minmax(16rem, 1fr))`: three to a row in the settings pane.
+            let mut rows = div().flex().flex_col().gap_2();
+            let mut cards = cards.into_iter().peekable();
+            while cards.peek().is_some() {
+                let row: Vec<_> = cards.by_ref().take(3).collect();
+                rows = rows.child(div().flex().gap_2().children(row));
+            }
+            rows
+        })
         .into_any_element();
 
     let contrast = view.slider_control(
@@ -416,19 +640,39 @@ pub fn render(
         Row::new(title("panel-animations"))
             .description("Set how fast panels open and close.")
             .reset(view.reset_for("panel-animations", "panelAnimationDurationMs", theme, cx))
-            .control(panel)
+            .control(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(panel_preview(view, theme, cx))
+                    .child(panel),
+            )
             .render(theme),
+        // `environmentIdentificationOptions`: debug builds are this client's "Dev" stage
+        // (`sidebar.rs` draws the Dev art), so "artwork" reads as that channel's art.
         view.select_row(
             "environment-identification",
-            "Show Dev or Nightly artwork in the sidebar header.",
+            if cfg!(debug_assertions) {
+                "Choose how Dev and Nightly environments are identified."
+            } else {
+                "Show Dev or Nightly artwork in the sidebar header."
+            },
             "environmentIdentificationMode",
-            choices(&[
-                ("artwork", "Artwork"),
-                ("nightly-artwork", "Nightly artwork"),
-                ("dev-artwork", "Dev artwork"),
-                ("pill", "Version pill"),
-                ("none", "None"),
-            ]),
+            if cfg!(debug_assertions) {
+                choices(&[
+                    ("artwork", "Dev artwork"),
+                    ("nightly-artwork", "Nightly artwork"),
+                    ("pill", "Version pill"),
+                    ("none", "None"),
+                ])
+            } else {
+                choices(&[
+                    ("artwork", "None"),
+                    ("nightly-artwork", "Nightly artwork"),
+                    ("dev-artwork", "Dev artwork"),
+                ])
+            },
             160.,
             theme,
             cx,
@@ -515,13 +759,16 @@ pub fn render(
             .map(|size| super::Choice::new(*size, format!("{size} px")))
             .collect()
     };
+    #[allow(clippy::too_many_arguments)]
     let font_row = |view: &mut SettingsView,
                     id: &str,
+                    title_text: Option<&'static str>,
                     family_key: &'static str,
                     size_key: &'static str,
                     placeholder: &str,
                     description: &str,
                     size_options: Vec<super::Choice>,
+                    preview: Option<AnyElement>,
                     window: &mut Window,
                     cx: &mut Context<SettingsView>| {
         let family = view.str(family_key, cx);
@@ -544,7 +791,7 @@ pub fn render(
             cx,
             move |this, value, cx| this.update(vec![(size_key, value)], cx),
         );
-        Row::new(title(id))
+        let row = Row::new(title_text.map_or_else(|| title(id), SharedString::from))
             .description(description.to_owned())
             .control(
                 div()
@@ -553,40 +800,149 @@ pub fn render(
                     .gap_2()
                     .child(field)
                     .child(select),
-            )
-            .render(theme)
+            );
+        match preview {
+            Some(preview) => row.children(preview),
+            None => row,
+        }
+        .render(theme)
     };
-    let typography = vec![
-        font_row(
+    let size_of = |view: &SettingsView, key: &str, cx: &mut Context<SettingsView>| {
+        view.value(key, cx).as_f64().unwrap_or(13.) as f32
+    };
+    let sans = view.str("fontFamilySans", cx);
+    let composer = view.str("fontFamilyComposer", cx);
+    let prompt_family = if composer.trim().is_empty() {
+        sans.clone()
+    } else {
+        composer
+    };
+    let code_family = view.str("fontFamilyCode", cx);
+    let prompt_size = size_of(view, "fontSizePrompt", cx);
+    let code_size = size_of(view, "fontSizeCode", cx);
+    let interface_family = if sans.trim().is_empty() {
+        "Inter Variable".to_owned()
+    } else {
+        sans.trim().to_owned()
+    };
+    // `t3code:typography-advanced`: separate prompt, code and terminal fonts.
+    let advanced_fonts = view.bool("typographyAdvanced", cx);
+    let mut typography = Vec::new();
+    if advanced_fonts {
+        typography.push(font_row(
             view,
             "interface-font",
+            None,
             "fontFamilySans",
             "fontSizeInterface",
             "Inter Variable",
             "Everything outside code blocks and the terminal.",
             sizes(&(12..=20).collect::<Vec<_>>()),
+            None,
             window,
             cx,
-        ),
-        font_row(
+        ));
+        let preview = font_previews::prompt(theme, &prompt_family, prompt_size);
+        typography.push(font_row(
+            view,
+            "prompt-font",
+            None,
+            "fontFamilyComposer",
+            "fontSizePrompt",
+            &interface_family,
+            "Only the box you write prompts in. Mono works well here.",
+            sizes(&(12..=20).collect::<Vec<_>>()),
+            Some(preview),
+            window,
+            cx,
+        ));
+        let preview = font_previews::code(theme, &code_family, code_size);
+        typography.push(font_row(
             view,
             "code-font",
+            None,
+            "fontFamilyCode",
+            "fontSizeCode",
+            "Liberation Mono",
+            "Code blocks, diffs, and file previews.",
+            sizes(&(10..=18).collect::<Vec<_>>()),
+            Some(preview),
+            window,
+            cx,
+        ));
+        let preview = font_previews::terminal(theme);
+        typography.push(font_row(
+            view,
+            "terminal-font",
+            None,
+            "fontFamilyTerminal",
+            "fontSizeTerminal",
+            "Liberation Mono",
+            "Terminal output, independent from code blocks and diffs.",
+            sizes(&(8..=20).collect::<Vec<_>>()),
+            Some(preview),
+            window,
+            cx,
+        ));
+    } else {
+        let preview = font_previews::prompt(theme, &prompt_family, prompt_size);
+        typography.push(font_row(
+            view,
+            "interface-font",
+            None,
+            "fontFamilySans",
+            "fontSizeInterface",
+            "Inter Variable",
+            "Everything outside code blocks and the terminal.",
+            sizes(&(12..=20).collect::<Vec<_>>()),
+            Some(preview),
+            window,
+            cx,
+        ));
+        let preview = div()
+            .child(font_previews::code(theme, &code_family, code_size))
+            .child(font_previews::terminal(theme))
+            .into_any_element();
+        typography.push(font_row(
+            view,
+            "code-font",
+            Some("Monospace font"),
             "fontFamilyCode",
             "fontSizeCode",
             "Liberation Mono",
             "Code blocks, diffs, file previews, and the terminal.",
             sizes(&(10..=18).collect::<Vec<_>>()),
+            Some(preview),
             window,
             cx,
-        ),
-        view.switch_row(
-            "word-wrap",
-            "Wrap long lines in code blocks, diffs, and file previews by default.",
-            "wordWrap",
+        ));
+    }
+    typography.push(view.switch_row(
+        "word-wrap",
+        "Wrap long lines in code blocks, diffs, and file previews by default.",
+        "wordWrap",
+        theme,
+        cx,
+    ));
+    // `FontSmoothingRow` is macOS-only.
+    let separate = Row::new(title("separate-fonts"))
+        .description(
+            "Set the prompt, code, and terminal fonts separately instead of one monospace font.",
+        )
+        .control(view.switch(
+            "separate-fonts",
+            advanced_fonts,
+            move |this, cx| {
+                this.update(
+                    vec![("typographyAdvanced", Value::Bool(!advanced_fonts))],
+                    cx,
+                );
+            },
             theme,
             cx,
-        ),
-    ];
+        ))
+        .render(theme);
+    typography.push(view.advanced("typography", vec![separate], theme, cx));
 
     vec![
         appearance,

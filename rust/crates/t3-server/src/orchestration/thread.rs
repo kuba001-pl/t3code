@@ -559,6 +559,106 @@ pub fn read_thread_snapshot(
     })
 }
 
+/// The projection arrays `orchestration.getThreadProjection` can return, in wire order.
+const PROJECTION_FIELDS: [&str; 15] = [
+    "runs",
+    "attempts",
+    "nodes",
+    "subagents",
+    "providerSessions",
+    "providerThreads",
+    "providerTurns",
+    "runtimeRequests",
+    "messages",
+    "plans",
+    "turnItems",
+    "checkpointScopes",
+    "checkpoints",
+    "contextHandoffs",
+    "contextTransfers",
+];
+
+/// `orchestration.getThreadProjection`: the wire projection, sliced to `fields` when given
+/// (the thread itself always, `visibleTurnItems` never) and without checkpoint file lists when
+/// `omitCheckpointFiles` is set. Unlike T3 the unsliced form is not windowed, as with
+/// `subscribeThread`.
+pub fn read_thread_projection_slice(
+    connection: &Connection,
+    input: &Value,
+    thread_id: &str,
+) -> Result<Value, ThreadReadError> {
+    let mut projection = read_thread_snapshot(connection, thread_id)?.projection;
+    if input.get("omitCheckpointFiles") == Some(&json!(true)) {
+        omit_checkpoint_files(&mut projection);
+    }
+    let Some(fields) = input.get("fields").and_then(Value::as_array) else {
+        return Ok(projection);
+    };
+    let requested: HashSet<&str> = fields.iter().filter_map(Value::as_str).collect();
+    let subagent_id = input.get("subagentId").and_then(Value::as_str);
+    let mut sliced = serde_json::Map::new();
+    sliced.insert("thread".into(), projection["thread"].clone());
+    for field in PROJECTION_FIELDS {
+        let mut rows = match projection.get_mut(field).map(Value::take) {
+            Some(Value::Array(rows)) if requested.contains(field) => rows,
+            _ => Vec::new(),
+        };
+        if let (true, Some(id)) = (field == "subagents", subagent_id) {
+            rows.retain(|row| row.get("id").and_then(Value::as_str) == Some(id));
+        }
+        sliced.insert(field.into(), Value::Array(rows));
+    }
+    sliced.insert("visibleTurnItems".into(), json!([]));
+    sliced.insert(
+        "updatedAt".into(),
+        projection["thread"]["updatedAt"].clone(),
+    );
+    Ok(Value::Object(sliced))
+}
+
+/// `omitProjectionCheckpointFilesForWire`: checkpoint records and checkpoint turn items keep
+/// their totals but drop the file list.
+fn omit_checkpoint_files(projection: &mut Value) {
+    let omit = |row: &mut Value, mark: bool| {
+        let Some(files) = row.get("files").and_then(Value::as_array) else {
+            return;
+        };
+        if files.is_empty() {
+            return;
+        }
+        if row.get("filesTotal").is_none_or(Value::is_null) {
+            let sum = |key: &str| -> i64 {
+                files
+                    .iter()
+                    .filter_map(|f| f.get(key).and_then(Value::as_i64))
+                    .sum()
+            };
+            row["filesTotal"] = json!({"count": files.len(), "additions": sum("additions"), "deletions": sum("deletions")});
+        }
+        row["files"] = json!([]);
+        if mark {
+            row["filesOmitted"] = json!(true);
+        }
+    };
+    if let Some(Value::Array(rows)) = projection.get_mut("checkpoints") {
+        rows.iter_mut().for_each(|row| omit(row, false));
+    }
+    let is_checkpoint =
+        |item: &Value| item.get("type").and_then(Value::as_str) == Some("checkpoint");
+    if let Some(Value::Array(rows)) = projection.get_mut("turnItems") {
+        rows.iter_mut()
+            .filter(|row| is_checkpoint(row))
+            .for_each(|row| omit(row, true));
+    }
+    if let Some(Value::Array(rows)) = projection.get_mut("visibleTurnItems") {
+        for row in rows.iter_mut() {
+            if let Some(item) = row.get_mut("item").filter(|item| is_checkpoint(item)) {
+                omit(item, true);
+            }
+        }
+    }
+}
+
 /// One thread's canonical projection with `visibleTurnItems` (domain rows, not wire-projected).
 pub fn read_thread_projection(
     connection: &Connection,

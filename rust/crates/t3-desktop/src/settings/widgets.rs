@@ -4,7 +4,8 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, BoxShadow, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, SharedString, Stateful, Styled, div, point, px,
+    ParentElement, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled,
+    div, point, px,
 };
 
 use crate::theme::{RADIUS, RADIUS_XL, Theme};
@@ -33,11 +34,7 @@ pub fn over(top: Hsla, bottom: Hsla) -> Hsla {
 
 /// `bg-sidebar` behind the settings navigation.
 pub fn nav_bg(theme: &Theme) -> Hsla {
-    if theme.is_dark() {
-        gpui_kit::rgb(0x11_11_11).into()
-    } else {
-        theme.sidebar
-    }
+    theme.settings_nav
 }
 
 /// `shadow-xs/5`.
@@ -156,6 +153,9 @@ pub struct Row {
     pub control: Option<AnyElement>,
     pub children: Option<AnyElement>,
     pub disabled: bool,
+    /// The narrow layout (`@container/settings-row` under 32rem): the control on its own line
+    /// under the title, full width, 12px below.
+    pub stacked: bool,
 }
 
 impl Row {
@@ -169,7 +169,13 @@ impl Row {
             control: None,
             children: None,
             disabled: false,
+            stacked: false,
         }
+    }
+
+    pub fn stacked(mut self) -> Self {
+        self.stacked = true;
+        self
     }
 
     pub fn title_element(mut self, element: impl IntoElement) -> Self {
@@ -211,6 +217,7 @@ impl Row {
     /// left, the control on the right, 32px apart; `py-3`, or `pt-3 pb-1` with children.
     pub fn render(self, theme: &Theme) -> AnyElement {
         let has_children = self.children.is_some();
+        let stacked = self.stacked;
         let muted = theme.muted_foreground;
         div()
             .flex()
@@ -222,8 +229,8 @@ impl Row {
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap_8()
+                    .when(stacked, |line| line.flex_col().gap_3())
+                    .when(!stacked, |line| line.items_center().gap_8())
                     .child(
                         div()
                             .flex()
@@ -285,8 +292,9 @@ impl Row {
                             .flex()
                             .flex_none()
                             .items_center()
-                            .justify_end()
                             .gap_2()
+                            .when(stacked, Styled::w_full)
+                            .when(!stacked, Styled::justify_end)
                             .child(control)
                     })),
             )
@@ -637,4 +645,24 @@ pub fn field(theme: &Theme, width: Option<f32>) -> Div {
         .shadow(shadow_xs(theme))
         .text_sm()
         .text_color(theme.foreground)
+}
+
+/// A scroll area inside the page scroller. GPUI scrolls every hovered scroll
+/// container, so this stops the wheel at the inner area until it reaches its
+/// edge, like the browser's scroll chaining.
+pub fn nested_scroll(element: Stateful<Div>, handle: &ScrollHandle) -> Stateful<Div> {
+    let inner = handle.clone();
+    element
+        .overflow_y_scroll()
+        .track_scroll(handle)
+        .on_scroll(move |event, window, cx| {
+            let delta = event.delta.pixel_delta(window.line_height()).y;
+            let before = inner.offset().y - delta;
+            let max = inner.max_offset().y;
+            let can_scroll =
+                (delta < px(0.) && before > -max) || (delta > px(0.) && before < px(0.));
+            if can_scroll {
+                cx.stop_propagation();
+            }
+        })
 }

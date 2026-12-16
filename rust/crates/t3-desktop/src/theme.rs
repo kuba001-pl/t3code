@@ -41,6 +41,12 @@ pub struct Theme {
     pub sidebar_row_hover: Hsla,
     /// `--sidebar-row-active`: the open thread's card.
     pub sidebar_row_active: Hsla,
+    /// `--sidebar-row-selected`: the settings nav's current page.
+    pub sidebar_row_selected: Hsla,
+    /// The settings nav: `--sidebar` outside the app sidebar's own dark override.
+    pub settings_nav: Hsla,
+    /// `--ring`: focus and picked-option rings.
+    pub ring: Hsla,
     /// `--secondary-label`: card metadata lines.
     pub secondary_label: Hsla,
     /// `--sidebar-icon-color`.
@@ -156,6 +162,9 @@ impl Theme {
             sidebar_muted_foreground: hex(0xa3_a3_a3),
             sidebar_row_hover: alpha(0xf1_f3_f7, 0.08),
             sidebar_row_active: alpha(0xf1_f3_f7, 0.11),
+            sidebar_row_selected: alpha(0xff_ff_ff, 0.031),
+            settings_nav: hex(0x11_11_11),
+            ring: hex(0x34_6b_f1),
             secondary_label: hex(0x8f_8f_8f),
             sidebar_icon: hex(0x8b_8b_8b),
             sidebar_border: alpha(0xff_ff_ff, 0.08),
@@ -194,6 +203,9 @@ impl Theme {
             sidebar_muted_foreground: hex(0x71_71_7a),
             sidebar_row_hover: hex(0xfc_fc_fc),
             sidebar_row_active: hex(0xff_ff_ff),
+            sidebar_row_selected: hex(0xff_ff_ff),
+            settings_nav: hex(0xfa_fa_fa),
+            ring: hex(0x1b_4e_d8),
             secondary_label: hex(0x71_71_7a),
             sidebar_icon: hex(0x7e_7e_86),
             sidebar_border: hex(0xe4_e4_e7),
@@ -275,4 +287,71 @@ fn syntax_theme(dark: bool) -> std::sync::Arc<gpui_kit::component::highlighter::
         )
     });
     if dark { DARK.clone() } else { LIGHT.clone() }
+}
+
+/// The web's built-in `MAINTAINER_THEMES` (`apps/web/src/themes`), their `ThemeColors` roles
+/// per appearance, exported into `assets/settings/themes.json`.
+pub static THEMES: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("../assets/settings/themes.json")).unwrap_or_default()
+});
+
+impl Theme {
+    /// A built-in theme's half for `appearance`: its roles over the standard tokens the roles
+    /// don't cover (status colors, the sidebar icon).
+    pub fn named(id: &str, appearance: Appearance) -> Option<Self> {
+        let mode = match appearance {
+            Appearance::Dark => "dark",
+            Appearance::Light => "light",
+        };
+        let roles = THEMES["themes"]
+            .as_array()?
+            .iter()
+            .find(|theme| theme["id"] == id)?
+            .get("modes")?
+            .get(mode)?
+            .as_object()?;
+        let mut theme = Self::new(appearance);
+        let set = |field: &mut Hsla, role: &str| {
+            if let Some(value) = roles
+                .get(role)
+                .and_then(serde_json::Value::as_str)
+                .and_then(|value| u32::from_str_radix(value.trim_start_matches('#'), 16).ok())
+            {
+                *field = hex(value);
+            }
+        };
+        set(&mut theme.background, "canvas");
+        set(&mut theme.foreground, "text");
+        set(&mut theme.card, "surface");
+        set(&mut theme.popover, "surfaceOverlay");
+        set(&mut theme.muted, "muted");
+        set(&mut theme.muted_foreground, "mutedForeground");
+        set(&mut theme.accent, "accentSurface");
+        set(&mut theme.border, "border");
+        set(&mut theme.input, "input");
+        set(&mut theme.primary, "messageAction");
+        set(&mut theme.primary_hover, "messageActionHover");
+        set(&mut theme.primary_foreground, "messageActionForeground");
+        set(&mut theme.message_surface, "messageSurface");
+        set(&mut theme.icon_muted, "iconMuted");
+        set(&mut theme.destructive, "error");
+        set(&mut theme.error_foreground, "errorForeground");
+        set(&mut theme.warning, "warning");
+        set(&mut theme.warning_foreground, "warningForeground");
+        set(&mut theme.sidebar, "sidebar");
+        set(&mut theme.settings_nav, "sidebar");
+        set(&mut theme.sidebar_foreground, "sidebarForeground");
+        set(
+            &mut theme.sidebar_muted_foreground,
+            "sidebarMutedForeground",
+        );
+        set(&mut theme.sidebar_row_hover, "sidebarRowHover");
+        set(&mut theme.sidebar_row_active, "sidebarRowActive");
+        set(&mut theme.sidebar_row_selected, "sidebarRowSelected");
+        set(&mut theme.ring, "focus");
+        set(&mut theme.sidebar_border, "sidebarBorder");
+        set(&mut theme.secondary_label, "secondaryLabel");
+        set(&mut theme.code_background, "codeBackground");
+        Some(theme)
+    }
 }

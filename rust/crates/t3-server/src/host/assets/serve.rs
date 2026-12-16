@@ -86,7 +86,7 @@ fn normalize_url_path(raw: &str) -> String {
 }
 
 /// `matchesIfNoneMatch`.
-fn matches_if_none_match(if_none_match: Option<&str>, etag: Option<&str>) -> bool {
+pub(crate) fn matches_if_none_match(if_none_match: Option<&str>, etag: Option<&str>) -> bool {
     let (Some(if_none_match), Some(etag)) = (if_none_match, etag) else {
         return false;
     };
@@ -106,12 +106,12 @@ fn matches_if_none_match(if_none_match: Option<&str>, etag: Option<&str>) -> boo
 }
 
 /// `weakFileEtag`.
-fn weak_file_etag(size: u64, mtime_ms: i64) -> String {
+pub(crate) fn weak_file_etag(size: u64, mtime_ms: i64) -> String {
     format!("W/\"{size:x}-{mtime_ms:x}\"")
 }
 
 /// JS `Date.prototype.toUTCString`.
-fn http_date(seconds: i64) -> String {
+pub(crate) fn http_date(seconds: i64) -> String {
     let days = seconds.div_euclid(86_400);
     let secs = seconds.rem_euclid(86_400);
     let (year, month, day) = {

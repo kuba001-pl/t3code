@@ -64,7 +64,11 @@ impl RpcError {
             | Self::OrchestrationV2ThreadLaunchError { message, .. }
             | Self::OrchestrationV2GetShellSnapshotError { message, .. }
             | Self::OrchestrationV2GetThreadProjectionError { message, .. } => Some(message),
-            Self::Other(value) => value.get("message").and_then(Value::as_str),
+            // `TextGeneratorError` and others override `message` with their `detail`.
+            Self::Other(value) => value
+                .get("message")
+                .or_else(|| value.get("detail"))
+                .and_then(Value::as_str),
         }
     }
 }

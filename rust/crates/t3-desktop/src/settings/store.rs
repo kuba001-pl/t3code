@@ -20,6 +20,8 @@ static LOCAL: LazyLock<Value> = LazyLock::new(|| {
         "resizeImageAttachments": true,
         "lastEnabledProjectGroupingMode": "repository",
         "theme": "system",
+        "themeHalves": {},
+        "typographyAdvanced": false,
     })
 });
 

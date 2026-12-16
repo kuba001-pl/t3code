@@ -1,56 +1,439 @@
-//! `ProviderSettingsPanel`: the environment's provider instances (list) and the selected one's
-//! basics (status, display name, usage access, the environment it runs on).
+//! `ProviderSettingsPanel` (`EnvironmentProviderSettings`): the provider instance list beside the
+//! selected instance's editor (`ProviderInstanceCard`), then Usage providers, Text generators and
+//! Advanced. Labels, runtime fields and environment fields are exported from the web's own
+//! provider client registry into `assets/settings/providers.json`.
+
+use std::sync::LazyLock;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, deferred, div, px,
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::config::{ProviderStatus, ServerProvider};
 
-use crate::settings::SettingsView;
 use crate::settings::widgets::{self, Row};
+use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
+use crate::ui::icon;
 
-/// `PROVIDER_DISPLAY_NAMES` for the drivers the server lists.
-fn driver_label(driver: &str) -> &str {
-    match driver {
-        "codex" => "Codex",
-        "claudeAgent" => "Claude",
-        "cursor" => "Cursor",
-        "grok" => "Grok Build",
-        "fx" => "fx",
-        "opencode" => "OpenCode",
-        "antigravity" => "Antigravity",
-        "kiro" => "Kiro",
-        "muse" => "Muse Code",
-        "pi" => "Pi",
-        other => other,
+static META: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../assets/settings/providers.json"))
+        .unwrap_or_default()
+});
+
+/// `providerClients.definitions`, in registry order.
+pub const DRIVERS: [&str; 10] = [
+    "codex",
+    "claudeAgent",
+    "cursor",
+    "fx",
+    "opencode",
+    "antigravity",
+    "kiro",
+    "muse",
+    "pi",
+    "acpRegistry",
+];
+
+/// `PROVIDER_PRESENTATION`: drivers whose usage T3 Code can read.
+const READS_USAGE: [&str; 8] = [
+    "codex",
+    "claudeAgent",
+    "grok",
+    "cursor",
+    "opencode",
+    "antigravity",
+    "pi",
+    "muse",
+];
+
+/// `DEFAULT_DISABLED_PROVIDER_DRIVERS`.
+const DEFAULT_DISABLED: [&str; 7] = [
+    "cursor",
+    "fx",
+    "kiro",
+    "muse",
+    "pi",
+    "opencode",
+    "antigravity",
+];
+
+fn meta(driver: &str) -> Option<&'static Value> {
+    META.get(driver).filter(|value| value.is_object())
+}
+
+pub fn driver_label(driver: &str) -> String {
+    meta(driver)
+        .and_then(|meta| meta["label"].as_str())
+        .unwrap_or(driver)
+        .to_owned()
+}
+
+/// `resolveProviderInstanceEnabled`.
+pub fn instance_enabled(instance: &Value) -> bool {
+    let driver = instance["driver"].as_str().unwrap_or_default();
+    if driver == "grok" {
+        return false;
+    }
+    let config_enabled = instance["config"]["enabled"].as_bool();
+    let enabled = instance["enabled"].as_bool();
+    if enabled == Some(false) || config_enabled == Some(false) {
+        return false;
+    }
+    enabled
+        .or(config_enabled)
+        .unwrap_or(!DEFAULT_DISABLED.contains(&driver))
+}
+
+/// `providerInstanceName`.
+fn instance_name(instance: &Value) -> String {
+    instance["displayName"]
+        .as_str()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| driver_label(instance["driver"].as_str().unwrap_or_default()))
+}
+
+fn config_string(config: &Value, key: &str) -> Option<String> {
+    config[key]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// One row of the list (`InstanceRow`).
+#[derive(Clone)]
+struct InstanceRow {
+    id: String,
+    driver: String,
+    /// The saved instance, or `{driver}` for a default slot never configured.
+    instance: Value,
+    is_default: bool,
+    is_dirty: bool,
+}
+
+/// The rows `EnvironmentProviderSettings` lists: each driver's default slot (Codex and Claude
+/// always; others once configured or enabled), then that driver's extra instances, then
+/// instances of drivers this build doesn't know.
+fn instance_rows(settings: &Value, providers: &[ServerProvider]) -> Vec<InstanceRow> {
+    let instances = settings["providerInstances"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let visible: Vec<&str> = DRIVERS
+        .iter()
+        .copied()
+        .filter(|driver| {
+            *driver != "cursor"
+                || providers
+                    .iter()
+                    .any(|provider| *provider.instance_id == *"cursor")
+        })
+        .collect();
+    let mut rows = Vec::new();
+    for driver in &visible {
+        let has_default_instance = meta(driver)
+            .and_then(|meta| meta["hasDefaultInstance"].as_bool())
+            .unwrap_or(true);
+        let explicit = instances.get(*driver).cloned();
+        let taken = explicit
+            .as_ref()
+            .is_some_and(|instance| instance["driver"].as_str() != Some(driver));
+        let dirty = explicit.is_some();
+        let instance = explicit
+            .clone()
+            .unwrap_or_else(|| json!({ "driver": driver }));
+        if (has_default_instance || dirty)
+            && !taken
+            && (*driver == "codex"
+                || *driver == "claudeAgent"
+                || dirty
+                || instance_enabled(&instance))
+        {
+            rows.push(InstanceRow {
+                id: (*driver).to_owned(),
+                driver: (*driver).to_owned(),
+                instance,
+                is_default: true,
+                is_dirty: dirty,
+            });
+        }
+        for (id, instance) in &instances {
+            if id == driver || instance["driver"].as_str() != Some(driver) {
+                continue;
+            }
+            rows.push(InstanceRow {
+                id: id.clone(),
+                driver: (*driver).to_owned(),
+                instance: instance.clone(),
+                is_default: false,
+                is_dirty: false,
+            });
+        }
+    }
+    for (id, instance) in &instances {
+        let driver = instance["driver"].as_str().unwrap_or_default();
+        if visible.contains(&driver) {
+            continue;
+        }
+        rows.push(InstanceRow {
+            id: id.clone(),
+            driver: driver.to_owned(),
+            instance: instance.clone(),
+            is_default: false,
+            is_dirty: false,
+        });
+    }
+    rows
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum StatusKey {
+    Disabled,
+    Error,
+    Neutral,
+    Ready,
+    Warning,
+}
+
+fn extra<'a>(provider: &'a ServerProvider, key: &str) -> &'a Value {
+    provider.extra.get(key).unwrap_or(&Value::Null)
+}
+
+fn auth_extra<'a>(provider: &'a ServerProvider, key: &str) -> &'a Value {
+    provider.auth.extra.get(key).unwrap_or(&Value::Null)
+}
+
+/// `isAntigravitySignInUnchecked`.
+fn antigravity_sign_in_unchecked(provider: &ServerProvider) -> bool {
+    let auth_type = auth_extra(provider, "type").as_str();
+    provider.driver == "antigravity"
+        && provider.installed
+        && provider.status == ProviderStatus::Warning
+        && provider.auth.status == "unknown"
+        && matches!(auth_type, None | Some("oauth-personal" | "oauth-business"))
+}
+
+/// `getProviderStatusKey`.
+fn status_key(provider: Option<&ServerProvider>, enabled: bool) -> StatusKey {
+    if !enabled {
+        return StatusKey::Disabled;
+    }
+    match provider {
+        None => StatusKey::Warning,
+        Some(provider) if !provider.enabled => StatusKey::Disabled,
+        Some(provider) if antigravity_sign_in_unchecked(provider) => StatusKey::Neutral,
+        Some(provider) => match provider.status {
+            ProviderStatus::Ready => StatusKey::Ready,
+            ProviderStatus::Warning => StatusKey::Warning,
+            ProviderStatus::Error => StatusKey::Error,
+            ProviderStatus::Disabled => StatusKey::Disabled,
+        },
     }
 }
 
-fn name(provider: &ServerProvider) -> String {
-    provider
-        .display_name
-        .clone()
-        .unwrap_or_else(|| driver_label(&provider.driver).to_owned())
+/// `providerAuthLabel`.
+fn auth_label(provider: &ServerProvider) -> Option<String> {
+    let auth_type = auth_extra(provider, "type").as_str();
+    if auth_type == Some("customEndpoint") {
+        return Some("Custom API endpoint".into());
+    }
+    auth_extra(provider, "label")
+        .as_str()
+        .or(auth_type)
+        .map(str::to_owned)
 }
 
-/// `providerStatusLabel`.
-fn status_label(provider: &ServerProvider) -> &'static str {
-    if !provider.enabled {
-        return "Disabled";
+/// `getProviderSummary`: headline and detail.
+fn summary(provider: Option<&ServerProvider>, enabled: bool) -> (String, Option<String>) {
+    if !enabled {
+        return ("Disabled".into(), None);
+    }
+    let Some(provider) = provider else {
+        return (
+            "Checking provider status".into(),
+            Some(
+                "Waiting for the server to report installation and authentication details.".into(),
+            ),
+        );
+    };
+    let message = provider.message.clone();
+    if !provider.enabled || provider.status == ProviderStatus::Disabled {
+        return (
+            "Disabled".into(),
+            Some(message.unwrap_or_else(|| {
+                "This provider is installed but disabled for new sessions in T3 Code.".into()
+            })),
+        );
     }
     if !provider.installed {
-        return "Not installed";
+        return (
+            "Not found".into(),
+            Some(message.unwrap_or_else(|| "CLI not detected on PATH.".into())),
+        );
+    }
+    if provider.auth.status == "unauthenticated" {
+        return (
+            auth_label(provider).map_or_else(
+                || "Not authenticated".into(),
+                |label| format!("Not authenticated · {label}"),
+            ),
+            message,
+        );
+    }
+    if antigravity_sign_in_unchecked(provider) {
+        return ("Installed · Sign-in not checked".into(), message);
     }
     match provider.status {
-        ProviderStatus::Ready => "Available",
-        ProviderStatus::Warning => "Needs attention",
-        ProviderStatus::Error => "Unavailable",
-        ProviderStatus::Disabled => "Disabled",
+        ProviderStatus::Warning => (
+            "Needs attention".into(),
+            Some(message.unwrap_or_else(|| {
+                "The provider is installed, but the server could not fully verify it.".into()
+            })),
+        ),
+        ProviderStatus::Error => (
+            "Unavailable".into(),
+            Some(message.unwrap_or_else(|| "The provider failed its startup checks.".into())),
+        ),
+        _ if provider.auth.status == "authenticated" => (
+            auth_label(provider).map_or_else(
+                || "Authenticated".into(),
+                |label| format!("Authenticated · {label}"),
+            ),
+            message,
+        ),
+        _ => ("Available".into(), message),
     }
+}
+
+/// `getProviderVersionLabel`.
+fn version_label(version: Option<&str>) -> Option<String> {
+    let version = version.filter(|version| !version.is_empty())?;
+    if let Some(rest) = version.strip_prefix("agy_acp_server_") {
+        let date = rest.split('_').next().unwrap_or_default();
+        if date.len() == 8 && date.chars().all(|c| c.is_ascii_digit()) {
+            let candidate = rest.split('_').nth(2);
+            return Some(format!(
+                "{}-{}-{}{}",
+                &date[..4],
+                &date[4..6],
+                &date[6..],
+                candidate.map(|c| format!(" {c}")).unwrap_or_default()
+            ));
+        }
+    }
+    Some(if version.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("v{version}")
+    } else {
+        version.to_owned()
+    })
+}
+
+fn status_dot(key: StatusKey, theme: &Theme) -> Option<AnyElement> {
+    let color = match key {
+        StatusKey::Warning => theme.warning,
+        StatusKey::Error => theme.destructive,
+        _ => return None,
+    };
+    Some(
+        div()
+            .flex_none()
+            .size(px(6.))
+            .rounded_full()
+            .bg(color)
+            .into_any_element(),
+    )
+}
+
+/// Saves one instance (`persistProviderInstance` upsert), shown at once, put back on failure.
+pub fn persist(view: &mut SettingsView, id: &str, instance: Value, cx: &mut Context<SettingsView>) {
+    persist_instance(view, id, instance, cx);
+}
+
+fn persist_instance(
+    view: &mut SettingsView,
+    id: &str,
+    instance: Value,
+    cx: &mut Context<SettingsView>,
+) {
+    mutate_instance(
+        view,
+        json!({ "operation": "upsert", "instanceId": id, "instance": instance }),
+        "Could not update provider instance",
+        cx,
+    );
+}
+
+fn mutate_instance(
+    view: &mut SettingsView,
+    mutation: Value,
+    failure: &'static str,
+    cx: &mut Context<SettingsView>,
+) {
+    let id = mutation["instanceId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    view.session.update(cx, |session, cx| {
+        let previous = session.server_settings.clone();
+        if !session.server_settings["providerInstances"].is_object() {
+            session.server_settings["providerInstances"] = json!({});
+        }
+        match mutation["operation"].as_str() {
+            Some("remove") => {
+                if let Some(map) = session.server_settings["providerInstances"].as_object_mut() {
+                    map.remove(&id);
+                }
+            }
+            _ => session.server_settings["providerInstances"][&id] = mutation["instance"].clone(),
+        }
+        cx.notify();
+        session.rpc(
+            "server.updateSettings",
+            json!({ "patch": {}, "providerInstanceMutation": mutation }),
+            cx,
+            move |session, result, cx| {
+                if let Err(error) = result {
+                    session.server_settings = previous;
+                    crate::toast::show(
+                        crate::toast::Toast::new(crate::toast::Kind::Error, failure)
+                            .description(error),
+                        cx,
+                    );
+                }
+            },
+        );
+    });
+    cx.notify();
+}
+
+fn with_field(instance: &Value, key: &str, value: Option<Value>) -> Value {
+    let mut next = if instance.is_object() {
+        instance.clone()
+    } else {
+        json!({})
+    };
+    if let Some(map) = next.as_object_mut() {
+        match value {
+            Some(value) => {
+                map.insert(key.to_owned(), value);
+            }
+            None => {
+                map.remove(key);
+            }
+        }
+    }
+    next
+}
+
+/// `@min-[48rem]/providers:h-[min(44rem,calc(100dvh-11rem))]`, at least 32rem.
+fn card_height(window: &Window) -> f32 {
+    let viewport: f32 = window.viewport_size().height.into();
+    (viewport - 176.).clamp(512., 704.)
 }
 
 pub fn render(
@@ -60,213 +443,147 @@ pub fn render(
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
     let session = view.session.read(cx);
-    // `sortProviderInstances`: built-in drivers in the picker's order, then the rest.
-    const ORDER: [&str; 10] = [
-        "codex",
-        "claudeAgent",
-        "grok",
-        "fx",
-        "opencode",
-        "antigravity",
-        "kiro",
-        "muse",
-        "pi",
-        "cursor",
-    ];
-    let mut providers: Vec<ServerProvider> = session.providers.clone();
-    providers.sort_by_key(|provider| {
-        ORDER
+    let settings = session.server_settings.clone();
+    let providers = session.providers.clone();
+    let environment = session.environment_label.clone().unwrap_or_default();
+    let rows = instance_rows(&settings, &providers);
+    let selected = view
+        .selected_provider
+        .clone()
+        .and_then(|id| rows.iter().find(|row| row.id == id).cloned())
+        .or_else(|| rows.first().cloned());
+
+    let mut list: Vec<AnyElement> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            list_row(
+                view,
+                row,
+                providers
+                    .iter()
+                    .find(|provider| *provider.instance_id == *row.id),
+                selected
+                    .as_ref()
+                    .is_some_and(|selected| selected.id == row.id),
+                index == 0,
+                theme,
+                cx,
+            )
+        })
+        .collect();
+    let muted = theme.muted_foreground;
+    let foreground = theme.foreground;
+    let hover = widgets::fade(theme.muted, 0.25);
+    list.push(
+        div()
+            .id("providers-add-row")
+            .when(!rows.is_empty(), |row| {
+                row.border_t_1()
+                    .border_color(widgets::fade(theme.border, 0.5))
+            })
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .py_3()
+            .text_sm()
+            .line_height(px(20.))
+            .text_color(muted)
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover).text_color(foreground))
+            .on_click(cx.listener(|this, _, _, cx| super::add_provider::open(this, cx)))
+            .child(icon("plus", px(16.), muted))
+            .child("Add provider")
+            .into_any_element(),
+    );
+    let detail = selected.map(|row| {
+        let live = providers
             .iter()
-            .position(|driver| *driver == provider.driver)
-            .unwrap_or(ORDER.len())
+            .find(|provider| *provider.instance_id == *row.id)
+            .cloned();
+        editor(view, &row, live.as_ref(), &environment, theme, window, cx)
     });
-    let instances = session.server_settings["providerInstances"].clone();
+
     let checked = providers
         .iter()
         .map(|provider| provider.checked_at.clone())
         .max();
-    let now = crate::time::now();
-    let selected_id = view
-        .selected_provider
-        .clone()
-        .filter(|id| {
-            providers
-                .iter()
-                .any(|provider| *provider.instance_id == *id)
-        })
-        .or_else(|| {
-            providers
-                .first()
-                .map(|provider| provider.instance_id.clone())
-        });
-
-    let mut list: Vec<AnyElement> = Vec::new();
-    for provider in &providers {
-        let id = provider.instance_id.clone();
-        let selected = selected_id.as_deref() == Some(id.as_str());
-        let enabled = provider.enabled;
-        let instance = instances[&id].clone();
-        let toggle_id = id.clone();
-        let hover = theme.accent;
-        let select_id = id.clone();
-        list.push(
-            div()
-                .id(SharedString::from(format!("provider-{id}")))
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_3()
-                .h(px(72.))
-                .pl(px(18.))
-                .pr_4()
-                .border_b_1()
-                .border_color(widgets::fade(theme.border, 0.5))
-                .cursor_pointer()
-                .when(selected, |row| {
-                    row.bg(widgets::fade(
-                        gpui_kit::rgb(0xee_ee_ee).into(),
-                        if theme.is_dark() { 0.059 } else { 0.5 },
-                    ))
-                })
-                .when(!selected, |row| row.hover(move |style| style.bg(hover)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected_provider = Some(select_id.clone());
-                    cx.notify();
-                }))
-                .child(crate::ui::provider_icon(
-                    &id,
-                    view.session.read(cx),
-                    px(16.),
-                    theme,
-                ))
-                .child(
-                    div()
+    let refreshing = view.scratch.contains_key("providers-refreshing");
+    let refresh_label: AnyElement = if refreshing {
+        div().child("Refreshing providers").into_any_element()
+    } else {
+        match checked {
+            Some(checked) => {
+                let ago = crate::time::relative_ago(&checked, crate::time::now());
+                match ago.strip_suffix(" ago") {
+                    Some(value) => div()
                         .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
+                        .child("Checked\u{a0}")
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .line_height(px(20.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.foreground)
-                                        .child(name(provider)),
-                                )
-                                .children(provider.version.clone().filter(|_| enabled).map(
-                                    |version| {
-                                        div()
-                                            .text_xs()
-                                            .font_family(crate::assets::MONO_FONT)
-                                            .text_color(theme.muted_foreground)
-                                            .child(format!("v{}", version.trim_start_matches('v')))
-                                    },
-                                )),
+                                .font_family(crate::assets::MONO_FONT)
+                                .child(value.to_owned()),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .line_height(px(18.))
-                                .text_color(widgets::fade(theme.muted_foreground, 0.8))
-                                .child(status_label(provider)),
-                        ),
-                )
-                .child(view.switch(
-                    &format!("provider-enable-{id}"),
-                    enabled,
-                    move |this, cx| {
-                        let mut instance = if instance.is_object() {
-                            instance.clone()
-                        } else {
-                            json!({})
-                        };
-                        instance["enabled"] = Value::Bool(!enabled);
-                        if instance.get("driver").is_none() {
-                            instance["driver"] = Value::from(toggle_id.clone());
-                        }
-                        let payload = json!({
-                            "patch": {},
-                            "providerInstanceMutation": {
-                                "operation": "upsert",
-                                "instanceId": toggle_id,
-                                "instance": instance,
-                            },
-                        });
-                        this.session.update(cx, |session, cx| {
-                            session.rpc("server.updateSettings", payload, cx, |_, result, cx| {
-                                if let Err(error) = result {
-                                    crate::toast::show(
-                                        crate::toast::Toast::new(
-                                            crate::toast::Kind::Error,
-                                            "Setting not saved",
-                                        )
-                                        .description(error),
-                                        cx,
-                                    );
-                                }
-                            });
+                        .child("\u{a0}ago")
+                        .into_any_element(),
+                    None if ago.is_empty() => div().child("Checked unavailable").into_any_element(),
+                    None => div().child(format!("Checked {ago}")).into_any_element(),
+                }
+            }
+            None => div().into_any_element(),
+        }
+    };
+    let refresh = div()
+        .id("providers-refresh")
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_1()
+        .h(px(24.))
+        .px_2()
+        .rounded(crate::theme::RADIUS)
+        .text_xs()
+        .line_height(px(16.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.muted_foreground)
+        .cursor_pointer()
+        .hover({
+            let hover = theme.accent;
+            let foreground = theme.foreground;
+            move |style| style.bg(hover).text_color(foreground)
+        })
+        .tooltip(crate::ui::tip("Refresh provider status"))
+        .child(icon("refresh-cw", px(14.), theme.muted_foreground))
+        .child(refresh_label)
+        .on_click(cx.listener(|this, _, _, cx| {
+            if this.scratch.contains_key("providers-refreshing") {
+                return;
+            }
+            this.scratch
+                .insert("providers-refreshing".into(), Value::Bool(true));
+            let view = cx.entity().downgrade();
+            this.session.update(cx, |session, cx| {
+                session.rpc(
+                    "server.refreshProviders",
+                    json!({ "refreshModels": true, "reloadSecrets": true }),
+                    cx,
+                    move |_, _, cx| {
+                        let _ = view.update(cx, |view, cx| {
+                            view.scratch.remove("providers-refreshing");
+                            cx.notify();
                         });
                     },
-                    theme,
-                    cx,
-                ))
-                .into_any_element(),
-        );
-    }
-    let muted = theme.muted_foreground;
-    list.push(
-        div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .h(px(44.))
-            .px_4()
-            .text_sm()
-            .text_color(muted)
-            .opacity(0.64)
-            .child(crate::ui::icon("plus", px(16.), muted))
-            .child("Add provider")
-            .into_any_element(),
-    );
+                );
+            });
+            cx.notify();
+        }));
 
-    let detail = selected_id
-        .and_then(|id| {
-            providers
-                .iter()
-                .find(|provider| *provider.instance_id == *id)
-        })
-        .map(|provider| provider_detail(view, provider, theme, window, cx));
-
-    let refresh = widgets::ghost_button(
-        "providers-refresh",
-        Some("refresh-cw"),
-        Some(
-            checked
-                .map(|checked| {
-                    let ago = crate::time::relative_ago(&checked, now);
-                    if ago.contains("now") || ago.is_empty() {
-                        "Checked just now".to_owned()
-                    } else {
-                        format!("Checked {ago}")
-                    }
-                })
-                .unwrap_or_else(|| "Checked unavailable".to_owned())
-                .into(),
-        ),
-        24.,
-        theme,
-    )
-    .text_color(theme.muted_foreground)
-    .on_click(cx.listener(|this, _, _, cx| {
-        this.session.update(cx, |session, cx| {
-            session.rpc("server.refreshProviders", json!({}), cx, |_, _, _| {});
-        });
-    }));
+    let add = widgets::ghost_button("providers-add", Some("plus"), None, 24., theme)
+        .text_color(theme.muted_foreground)
+        .tooltip(crate::ui::tip("Add provider"))
+        .on_click(cx.listener(|this, _, _, cx| super::add_provider::open(this, cx)));
     let header = div()
         .flex()
         .items_center()
@@ -286,15 +603,22 @@ pub fn render(
                         .text_color(theme.foreground)
                         .child("Providers"),
                 )
-                .child(
-                    widgets::ghost_button("providers-add", Some("plus"), None, 24., theme)
-                        .opacity(0.64),
-                ),
+                .child(add),
         )
-        .child(refresh);
+        .child(div().mr(px(-8.)).child(refresh));
+    let list_scroll = view
+        .nested_scrolls
+        .entry("providers-list")
+        .or_default()
+        .clone();
+    let detail_scroll = view
+        .nested_scrolls
+        .entry("provider-detail")
+        .or_default()
+        .clone();
     let group = div()
         .flex()
-        .h(px(622.))
+        .h(px(card_height(window)))
         .rounded(px(12.))
         .border_1()
         .border_color(widgets::fade(theme.border, 0.6))
@@ -303,33 +627,49 @@ pub fn render(
         } else {
             widgets::over(widgets::fade(theme.card, 0.4), theme.background)
         })
+        .shadow(widgets::shadow_xs(theme))
         .overflow_hidden()
         .child(
-            div()
-                .id("providers-list")
-                .flex()
-                .flex_col()
-                .w(px(272.))
-                .h_full()
-                .flex_none()
-                .border_r_1()
-                .border_color(widgets::fade(theme.border, 0.5))
-                .overflow_y_scroll()
-                .children(list),
+            widgets::nested_scroll(
+                div()
+                    .id("providers-list")
+                    .flex()
+                    .flex_col()
+                    .w(px(272.))
+                    .h_full()
+                    .flex_none()
+                    .border_r_1()
+                    .border_color(widgets::fade(theme.border, 0.6))
+                    .bg(widgets::fade(theme.muted, 0.1)),
+                &list_scroll,
+            )
+            .children(list),
         )
         .child(
-            div()
-                .id("provider-detail")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .overflow_y_scroll()
-                .pt_4()
-                .children(detail),
+            widgets::nested_scroll(
+                div()
+                    .id("provider-detail")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full(),
+                &detail_scroll,
+            )
+            .child(div().flex().flex_col().flex_none().children(detail.or_else(
+                || {
+                    Some(
+                        div()
+                            .p_6()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("No providers configured.")
+                            .into_any_element(),
+                    )
+                },
+            ))),
         );
-    vec![
+    let mut sections = vec![
         div()
             .flex()
             .flex_col()
@@ -337,169 +677,988 @@ pub fn render(
             .child(header)
             .child(group)
             .into_any_element(),
-    ]
+    ];
+    sections.extend(super::provider_sections::render(
+        view, &settings, theme, window, cx,
+    ));
+    sections
 }
 
-fn provider_detail(
+/// `ProviderInstanceCard mode="list"`.
+fn list_row(
     view: &mut SettingsView,
-    provider: &ServerProvider,
+    row: &InstanceRow,
+    live: Option<&ServerProvider>,
+    selected: bool,
+    first: bool,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let enabled = instance_enabled(&row.instance);
+    let key = status_key(live, enabled);
+    let (headline, detail) = summary(live, enabled);
+    let needs_attention = matches!(key, StatusKey::Warning | StatusKey::Error);
+    let compatibility = live.map(|live| extra(live, "compatibilityAdvisory"));
+    let compat_status = compatibility.and_then(|c| c["status"].as_str());
+    let has_compat_warning = enabled
+        && matches!(compat_status, Some(status) if status != "supported" && status != "unknown");
+    let inline_detail = if has_compat_warning {
+        Some(
+            match compat_status {
+                Some("broken") => "Incompatible",
+                Some("unsupported") => "Unsupported",
+                _ => "Limited support",
+            }
+            .to_owned(),
+        )
+    } else {
+        detail
+    };
+    let name = instance_name(&row.instance);
+    let version = live.and_then(|live| version_label(live.version.as_deref()));
+    let group = SharedString::from(format!("provider-row-{}", row.id));
+    let hover = widgets::fade(theme.muted, 0.25);
+    let id = row.id.clone();
+    let instance = row.instance.clone();
+    let switch = view.switch(
+        &format!("provider-enable-{}", row.id),
+        enabled,
+        move |this, cx| {
+            let next = with_field(&instance, "enabled", Some(Value::Bool(!enabled)));
+            persist_instance(this, &id, next, cx);
+        },
+        theme,
+        cx,
+    );
+    let grok = row.driver == "grok";
+    let select_id = row.id.clone();
+    div()
+        .id(SharedString::from(format!("provider-{}", row.id)))
+        .group(group.clone())
+        .when(!first, |row| {
+            row.border_t_1()
+                .border_color(widgets::fade(theme.border, 0.5))
+        })
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_3()
+        .min_h(px(72.))
+        .px_4()
+        .py_3()
+        .cursor_pointer()
+        .when(selected, |row| {
+            row.bg(widgets::fade(theme.foreground, 0.06))
+        })
+        .when(!selected, |row| row.hover(move |style| style.bg(hover)))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if this.selected_provider.as_ref() != Some(&select_id) {
+                this.nested_scrolls.remove("provider-detail");
+            }
+            this.selected_provider = Some(select_id.clone());
+            cx.notify();
+        }))
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_start()
+                .gap_3()
+                .when(!enabled && !selected, |inner| {
+                    inner
+                        .opacity(0.6)
+                        .group_hover(group.clone(), |style| style.opacity(1.))
+                })
+                .child(instance_icon(&row.driver, &row.instance, 20., 16., theme))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_sm()
+                                        .line_height(px(20.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .child(name),
+                                )
+                                .children(version.map(|version| {
+                                    div()
+                                        .flex_none()
+                                        .max_w(px(96.))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_xs()
+                                        .font_family(crate::assets::MONO_FONT)
+                                        .text_color(theme.muted_foreground)
+                                        .child(version)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .mt(px(2.))
+                                .flex()
+                                .items_start()
+                                .gap(px(6.))
+                                .text_xs()
+                                .line_height(px(18.))
+                                .text_color(widgets::fade(theme.muted_foreground, 0.8))
+                                .children(
+                                    status_dot(key, theme).map(|dot| {
+                                        div().flex().h(px(17.4)).items_center().child(dot)
+                                    }),
+                                )
+                                .child(div().min_w_0().child(match inline_detail {
+                                    Some(detail) if needs_attention => {
+                                        format!("{headline} · {detail}")
+                                    }
+                                    _ => headline,
+                                })),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(px(20.))
+                .when(grok, |cell| cell.opacity(0.64))
+                .child(switch),
+        )
+        .into_any_element()
+}
+
+/// `ProviderInstanceIcon` (`size-5` box): a provider's mark, or its accent badge.
+fn instance_icon(
+    driver: &str,
+    instance: &Value,
+    box_size: f32,
+    size: f32,
+    theme: &Theme,
+) -> AnyElement {
+    let accent = instance["accentColor"].as_str().and_then(parse_hex);
+    let name = instance_name(instance);
+    div()
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(box_size))
+        .child(crate::ui::driver_icon(driver, px(size), theme))
+        .children(accent.map(|accent| {
+            div()
+                .absolute()
+                .right(px(-2.))
+                .bottom(px(-2.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(12.))
+                .min_w(px(12.))
+                .px(px(2.))
+                .rounded_full()
+                .border_1()
+                .border_color(theme.card)
+                .bg(accent)
+                .text_size(px(7.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(accent_foreground(accent))
+                .child(initials(&name))
+        }))
+        .into_any_element()
+}
+
+/// `providerInstanceInitials`: the first letters of the first two words.
+pub fn initials(name: &str) -> String {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    match words.as_slice() {
+        [] => String::new(),
+        [one] => one.chars().take(2).collect::<String>().to_uppercase(),
+        [first, second, ..] => format!(
+            "{}{}",
+            first.chars().next().unwrap_or_default(),
+            second.chars().next().unwrap_or_default()
+        )
+        .to_uppercase(),
+    }
+}
+
+pub fn parse_hex(text: &str) -> Option<Hsla> {
+    let hex = text.trim().strip_prefix('#')?;
+    if hex.len() != 6 {
+        return None;
+    }
+    u32::from_str_radix(hex, 16)
+        .ok()
+        .map(|rgb| gpui_kit::rgb(rgb).into())
+}
+
+/// Black or white text on an accent (`providerAccentForegroundColor`).
+fn accent_foreground(accent: Hsla) -> Hsla {
+    let rgb = accent.to_rgb();
+    let luminance = 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;
+    if luminance > 0.55 {
+        gpui_kit::black()
+    } else {
+        gpui_kit::white()
+    }
+}
+
+/// The flat section the editor stacks (`SettingsSection` inside `[data-provider-detail]`):
+/// a heading, then rows divided edge to edge.
+fn flat_section(heading: AnyElement, rows: Vec<AnyElement>, theme: &Theme) -> AnyElement {
+    let divider = widgets::fade(theme.border, 0.5);
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(heading)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .children(rows.into_iter().enumerate().map(move |(index, row)| {
+                    div()
+                        .when(index > 0, |row| row.border_t_1().border_color(divider))
+                        .child(row)
+                })),
+        )
+        .into_any_element()
+}
+
+fn heading(title: impl Into<SharedString>, theme: &Theme) -> gpui_kit::Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_4()
+        .min_h(px(28.))
+        .child(
+            div()
+                .text_base()
+                .line_height(px(24.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .child(title.into()),
+        )
+}
+
+/// `ProviderInstanceCard mode="editor"`.
+fn editor(
+    view: &mut SettingsView,
+    row: &InstanceRow,
+    live: Option<&ServerProvider>,
+    environment: &str,
     theme: &Theme,
     window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
-    let id = provider.instance_id.clone();
-    let instance = view.session.read(cx).server_settings["providerInstances"][&id].clone();
-    let display = instance["displayName"]
+    let id = row.id.clone();
+    let instance = row.instance.clone();
+    let driver = row.driver.clone();
+    let known = meta(&driver).is_some();
+    let enabled = instance_enabled(&instance);
+    let key = status_key(live, enabled);
+    let (headline, detail) = summary(live, enabled);
+    let needs_attention = matches!(key, StatusKey::Warning | StatusKey::Error);
+    let display = instance_name(&instance);
+    let version = live.and_then(|live| version_label(live.version.as_deref()));
+    let badge = meta(&driver).and_then(|meta| meta["badgeLabel"].as_str());
+
+    // Header: icon, name; badge, version, reset / delete on the right.
+    let mut actions = div().flex().flex_none().items_center().gap(px(6.));
+    if let Some(badge) = badge {
+        actions = actions.child(widgets::badge(
+            badge,
+            theme.warning_foreground,
+            widgets::fade(theme.warning, 0.08),
+        ));
+    }
+    if let Some(version) = version {
+        actions = actions.child(
+            div()
+                .text_xs()
+                .font_family(crate::assets::MONO_FONT)
+                .text_color(theme.muted_foreground)
+                .child(version),
+        );
+    }
+    if row.is_default && row.is_dirty {
+        let driver = driver.clone();
+        let instance = instance.clone();
+        actions = actions.child(
+            widgets::reset_button(SharedString::from(format!("provider-{id}-reset")), theme)
+                .tooltip(crate::ui::tip("Reset to default"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let turns_off =
+                        instance_enabled(&instance) && !instance_enabled(&json!({ "driver": driver }));
+                    let id = driver.clone();
+                    this.confirm(
+                        format!(
+                            "Reset the {} provider to its defaults?",
+                            instance_name(&instance)
+                        ),
+                        format!(
+                            "Its saved settings, including any custom binary path, will be removed.{}",
+                            if turns_off { " It will also be turned off." } else { "" }
+                        ),
+                        move |this, cx| {
+                            mutate_instance(
+                                this,
+                                json!({ "operation": "remove", "instanceId": id }),
+                                "Could not reset provider instance",
+                                cx,
+                            );
+                        },
+                        cx,
+                    );
+                })),
+        );
+    }
+    if !row.is_default {
+        let id = id.clone();
+        let instance = instance.clone();
+        let destructive = theme.destructive;
+        actions = actions.child(
+            div()
+                .id(SharedString::from(format!("provider-{id}-delete")))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(24.))
+                .rounded(crate::theme::RADIUS)
+                .cursor_pointer()
+                .hover(move |style| style.bg(widgets::fade(destructive, 0.1)))
+                .child(icon("trash-2", px(14.), theme.destructive))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let id = id.clone();
+                    let instance = instance.clone();
+                    this.confirm(
+                        format!("Remove the {} provider instance?", instance_name(&instance)),
+                        "Its saved settings, including any custom binary path, will be removed.",
+                        move |this, cx| {
+                            mutate_instance(
+                                this,
+                                json!({ "operation": "remove", "instanceId": id }),
+                                "Could not delete provider instance",
+                                cx,
+                            );
+                            if instance["driver"].as_str() == Some("acpRegistry")
+                                && config_string(&instance["config"], "source").as_deref()
+                                    != Some("local")
+                                && let Some(agent) = config_string(&instance["config"], "agentId")
+                            {
+                                this.session.update(cx, |session, cx| {
+                                    session.rpc(
+                                        "server.uninstallAcpRegistryManagedBinary",
+                                        json!({ "agentId": agent }),
+                                        cx,
+                                        |_, _, _| {},
+                                    );
+                                });
+                            }
+                        },
+                        cx,
+                    );
+                })),
+        );
+    }
+    let title = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_4()
+        .min_h(px(28.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .text_base()
+                .line_height(px(24.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .child(instance_icon(&driver, &instance, 20., 16., theme))
+                .child(display.clone()),
+        )
+        .child(actions)
+        .into_any_element();
+
+    // Status.
+    let email = live
+        .and_then(|live| auth_extra(live, "email").as_str())
+        .map(str::trim)
+        .filter(|email| !email.is_empty())
+        .map(str::to_owned);
+    let authenticated = enabled && live.is_some_and(|live| live.auth.status == "authenticated");
+    let mut status = div().flex().flex_wrap().items_baseline().gap_x(px(6.));
+    if let (true, Some(email)) = (authenticated, email) {
+        if needs_attention {
+            status = status.children(status_dot(key, theme));
+        }
+        status = status.child(format!("Authenticated as {email}"));
+        if let Some(label) = live.and_then(auth_label) {
+            status = status.child(format!("· {label}"));
+        }
+    } else {
+        status = status
+            .children(status_dot(key, theme))
+            .child(headline.clone());
+    }
+    if let Some(detail) = detail.filter(|_| enabled) {
+        status = status.child(div().min_w_0().child(format!("· {detail}")));
+    }
+    let status_row = Row::new("Status")
+        .stacked()
+        .description_element(status)
+        .render(theme);
+
+    // Display name with the accent colour picker.
+    let accent = instance["accentColor"]
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    let field = view.text_field(
-        &format!("provider-{id}-display-name"),
+    let picker = super::color_picker::accent_button(
+        view,
+        &format!("provider-{id}-accent"),
         &display,
-        &name(provider),
-        None,
+        &accent,
+        {
+            let id = id.clone();
+            let instance = instance.clone();
+            move |this, color, cx| {
+                let next = with_field(
+                    &instance,
+                    "accentColor",
+                    (!color.is_empty()).then(|| Value::from(color)),
+                );
+                persist_instance(this, &id, next, cx);
+            }
+        },
+        theme,
+        window,
+        cx,
+    );
+    let name_field = view.wide_text_field(
+        &format!("provider-{id}-display-name"),
+        instance["displayName"].as_str().unwrap_or_default(),
+        &driver_label(&driver),
+        false,
+        false,
         window,
         cx,
         {
             let id = id.clone();
             let instance = instance.clone();
             move |this, text, cx| {
-                let mut next = if instance.is_object() {
-                    instance.clone()
-                } else {
-                    json!({})
-                };
-                if text.trim().is_empty() {
-                    if let Some(object) = next.as_object_mut() {
-                        object.remove("displayName");
-                    }
-                } else {
-                    next["displayName"] = Value::from(text.trim());
-                }
-                save_instance(this, &id, next, cx);
+                let trimmed = text.trim();
+                let next = with_field(
+                    &instance,
+                    "displayName",
+                    (!trimmed.is_empty()).then(|| Value::from(trimmed)),
+                );
+                persist_instance(this, &id, next, cx);
             }
         },
     );
-    let usage = instance["usageAccess"].as_bool() == Some(true);
-    let status = Row::new("Status")
-        .description(status_label(provider))
-        .render(theme);
     let display_row = Row::new("Display name")
-        .children(div().pt_3().pb_2().child(field))
-        .render(theme);
-    let usage_row = Row::new("Usage access")
-        .description("Reads its session history.")
-        .children(div().pt_3().pb_2().child({
-            let id = id.clone();
-            let instance = instance.clone();
-            view.switch(
-                &format!("provider-{id}-usage"),
-                usage,
-                move |this, cx| {
-                    let mut next = if instance.is_object() {
-                        instance.clone()
-                    } else {
-                        json!({})
-                    };
-                    next["usageAccess"] = Value::Bool(!usage);
-                    save_instance(this, &id, next, cx);
-                },
-                theme,
-                cx,
-            )
-        }))
-        .render(theme);
-    let environment = view
-        .session
-        .read(cx)
-        .environment_label
-        .clone()
-        .unwrap_or_default();
-    let setup = Row::new("Environment")
-        .description("Device that runs this provider.")
-        .children(
-            div().flex().flex_col().gap_2().pt_3().pb_2().child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(crate::ui::icon("monitor", px(14.), theme.muted_foreground))
-                    .child(environment),
-            ),
+        .stacked()
+        .control(
+            div()
+                .flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .child(picker)
+                .child(name_field),
         )
         .render(theme);
-    let flat = |rows: Vec<AnyElement>| {
-        div()
-            .flex()
-            .flex_col()
-            .children(rows.into_iter().enumerate().map(|(index, row)| {
-                div()
-                    .when(index > 0, |row| {
-                        row.border_t_1()
-                            .border_color(widgets::fade(theme.border, 0.5))
-                    })
-                    .child(row)
-            }))
-    };
-    let heading = |text: String, with_icon: bool| {
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_4()
-            .min_h(px(28.))
-            .text_base()
-            .line_height(px(24.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.foreground)
-            .when(with_icon, |heading| {
-                heading.child(crate::ui::provider_icon(
-                    &id,
-                    view.session.read(cx),
-                    px(16.),
-                    theme,
-                ))
-            })
-            .child(text)
-    };
+    let mut basics = vec![status_row, display_row];
+    if READS_USAGE.contains(&driver.as_str()) {
+        let allowed = instance["usageAccess"].as_str() == Some("allowed");
+        let description = match driver.as_str() {
+            "claudeAgent" => {
+                "Reads its session history, and its sign-in to match limits to your account and ask Anthropic for your reset credits."
+            }
+            "opencode" => {
+                "Reads its usage database, and its Go key to ask OpenCode for your Go limits."
+            }
+            "antigravity" => {
+                "Reads its conversation history, and its sign-in to ask Google for your limits."
+            }
+            "cursor" => {
+                "Asks Grok Build for your account's usage, using the API key you gave T3 Code."
+            }
+            _ => "Reads its session history.",
+        };
+        let switch = view.switch(
+            &format!("provider-{id}-usage"),
+            allowed,
+            {
+                let id = id.clone();
+                let instance = instance.clone();
+                move |this, cx| {
+                    let next = with_field(
+                        &instance,
+                        "usageAccess",
+                        Some(Value::from(if allowed { "denied" } else { "allowed" })),
+                    );
+                    persist_instance(this, &id, next, cx);
+                }
+            },
+            theme,
+            cx,
+        );
+        basics.push(
+            Row::new("Usage access")
+                .stacked()
+                .description(description)
+                .control(switch)
+                .render(theme),
+        );
+    }
+    let mut sections = vec![flat_section(title, basics, theme)];
+
+    // Setup.
+    let mut setup_rows = super::provider_setup::rows(
+        view,
+        &id,
+        &driver,
+        &instance,
+        live,
+        enabled,
+        environment,
+        theme,
+        window,
+        cx,
+    );
+    if let Some(fields) = meta(&driver).and_then(|meta| meta["environmentFields"].as_array()) {
+        for field in fields {
+            setup_rows.push(environment_field_row(
+                view, &id, &instance, field, theme, window, cx,
+            ));
+        }
+    }
+    if !setup_rows.is_empty() {
+        sections.push(flat_section(
+            heading("Setup", theme).into_any_element(),
+            setup_rows,
+            theme,
+        ));
+    }
+
+    // Runtime.
+    let local_acp = driver == "acpRegistry"
+        && config_string(&instance["config"], "source").as_deref() == Some("local");
+    let fields: Vec<Value> = meta(&driver)
+        .and_then(|meta| {
+            meta[if local_acp { "localFields" } else { "fields" }]
+                .as_array()
+                .cloned()
+        })
+        .unwrap_or_default();
+    if !known {
+        let description = format!(
+            "This instance uses {driver}, which is not available in this build. Its configuration is preserved."
+        );
+        sections.push(flat_section(
+            heading("Runtime", theme).into_any_element(),
+            vec![
+                Row::new("Driver")
+                    .description(
+                        live.filter(|_| driver == "grok")
+                            .and_then(|live| extra(live, "unavailableReason").as_str())
+                            .map(str::to_owned)
+                            .unwrap_or(description),
+                    )
+                    .render(theme),
+            ],
+            theme,
+        ));
+    } else if !fields.is_empty() {
+        let rows = fields
+            .iter()
+            .map(|field| runtime_field_row(view, &id, &instance, field, theme, window, cx))
+            .collect();
+        sections.push(flat_section(
+            heading("Runtime", theme).into_any_element(),
+            rows,
+            theme,
+        ));
+    }
+
+    // Environment variables.
+    let field_names: Vec<String> = meta(&driver)
+        .and_then(|meta| meta["environmentFields"].as_array())
+        .map(|fields| {
+            fields
+                .iter()
+                .filter_map(|field| field["name"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    sections.push(flat_section(
+        heading("Environment", theme).into_any_element(),
+        vec![super::provider_models::environment_row(
+            view,
+            &id,
+            &instance,
+            &field_names,
+            theme,
+            window,
+            cx,
+        )],
+        theme,
+    ));
+
+    // Models.
+    if known {
+        sections.push(flat_section(
+            heading("Models", theme).into_any_element(),
+            vec![super::provider_models::models(
+                view, &id, &driver, &instance, live, theme, window, cx,
+            )],
+            theme,
+        ));
+    }
+
     div()
         .flex()
         .flex_col()
         .gap_6()
-        .pb_6()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(heading(name(provider), true))
-                .child(flat(vec![status, display_row, usage_row])),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(heading("Setup".into(), false))
-                .child(flat(vec![setup])),
-        )
+        .py_4()
+        .children(sections)
         .into_any_element()
 }
 
-/// Writes one instance back into the whole `providerInstances` map, so the page shows the
-/// others while the server confirms.
-fn save_instance(
+/// A driver's runtime fields (`deriveProviderSettingsFields` with no saved value).
+pub fn fields_of(driver: &str) -> Vec<Value> {
+    meta(driver)
+        .and_then(|meta| meta["fields"].as_array().cloned())
+        .unwrap_or_default()
+}
+
+fn runtime_field_row(
     view: &mut SettingsView,
     id: &str,
-    instance: Value,
+    instance: &Value,
+    field: &Value,
+    theme: &Theme,
+    window: &mut Window,
     cx: &mut Context<SettingsView>,
-) {
-    let mut instances = view.session.read(cx).server_settings["providerInstances"].clone();
-    if !instances.is_object() {
-        instances = json!({});
+) -> AnyElement {
+    let save = {
+        let id = id.to_owned();
+        let instance = instance.clone();
+        move |this: &mut SettingsView, config: Value, cx: &mut Context<SettingsView>| {
+            let empty = config.as_object().is_none_or(serde_json::Map::is_empty);
+            let next = with_field(&instance, "config", (!empty).then_some(config));
+            persist_instance(this, &id, next, cx);
+        }
+    };
+    field_row(
+        view,
+        &format!("provider-{id}"),
+        &instance["config"],
+        field,
+        true,
+        save,
+        theme,
+        window,
+        cx,
+    )
+}
+
+/// `ProviderSettingsFieldRow variant="settings"`: one config field; `on_change` gets the whole
+/// next config (`nextProviderConfigWithFieldValue`).
+#[allow(clippy::too_many_arguments)]
+pub fn field_row(
+    view: &mut SettingsView,
+    prefix: &str,
+    config: &Value,
+    field: &Value,
+    stacked: bool,
+    on_change: impl Fn(&mut SettingsView, Value, &mut Context<SettingsView>) + Clone + 'static,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let key = field["key"].as_str().unwrap_or_default().to_owned();
+    let label = field["label"].as_str().unwrap_or_default().to_owned();
+    let config = config.clone();
+    let save = {
+        let config = config.clone();
+        let key = key.clone();
+        let clear_empty = field["clearWhenEmpty"].as_str() != Some("persist");
+        move |this: &mut SettingsView, value: Value, cx: &mut Context<SettingsView>| {
+            let mut next = if config.is_object() {
+                config.clone()
+            } else {
+                json!({})
+            };
+            if let Some(map) = next.as_object_mut() {
+                if clear_empty && value.as_str() == Some("") {
+                    map.remove(&key);
+                } else {
+                    map.insert(key.clone(), value);
+                }
+            }
+            on_change(this, next, cx);
+        }
+    };
+    let control = match field["control"].as_str().unwrap_or("text") {
+        "switch" => {
+            let default = field["defaultBooleanValue"].as_bool().unwrap_or(false);
+            let checked = config[&key].as_bool().unwrap_or(default);
+            view.switch(
+                &format!("{prefix}-{key}"),
+                checked,
+                move |this, cx| save(this, Value::Bool(!checked), cx),
+                theme,
+                cx,
+            )
+        }
+        "select" => {
+            let options: Vec<super::Choice> = field["options"]
+                .as_array()
+                .map(|options| {
+                    options
+                        .iter()
+                        .map(|option| {
+                            super::Choice::new(
+                                option["value"].clone(),
+                                option["label"].as_str().unwrap_or_default().to_owned(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let current = config
+                .get(&key)
+                .cloned()
+                .filter(|value| !value.is_null())
+                .or_else(|| options.first().map(|choice| choice.value.clone()))
+                .unwrap_or(Value::Null);
+            div()
+                .when(stacked, Styled::w_full)
+                .child(view.select(
+                    &format!("{prefix}-{key}"),
+                    &current,
+                    options,
+                    224.,
+                    theme,
+                    cx,
+                    move |this, value, cx| save(this, value, cx),
+                ))
+                .into_any_element()
+        }
+        control => {
+            let secret = field["secret"].as_bool() == Some(true) || control == "password";
+            let value = config[&key].as_str().unwrap_or_default().to_owned();
+            let configured = secret && !value.is_empty();
+            let placeholder = if configured {
+                "Saved".to_owned()
+            } else {
+                field["placeholder"].as_str().unwrap_or_default().to_owned()
+            };
+            let input = view.wide_text_field(
+                &format!("{prefix}-{key}"),
+                if secret { "" } else { &value },
+                &placeholder,
+                secret,
+                false,
+                window,
+                cx,
+                move |this, text, cx| {
+                    if secret && text.is_empty() {
+                        return;
+                    }
+                    save(this, Value::from(text.trim()), cx);
+                },
+            );
+            if stacked {
+                input
+            } else {
+                div().w(px(224.)).child(input).into_any_element()
+            }
+        }
+    };
+    let mut row = Row::new(label).control(control);
+    if stacked {
+        row = row.stacked();
     }
-    instances[id] = instance;
-    view.update_server(json!({ "providerInstances": instances }), cx);
+    if let Some(description) = field["description"].as_str() {
+        row = row.description(description.to_owned());
+    }
+    row.render(theme)
+}
+
+/// `ProviderEnvironmentFieldRow`: a dedicated environment variable (an API key).
+fn environment_field_row(
+    view: &mut SettingsView,
+    id: &str,
+    instance: &Value,
+    field: &Value,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let name = field["name"].as_str().unwrap_or_default().to_owned();
+    let current = instance["environment"]
+        .as_array()
+        .and_then(|variables| {
+            variables
+                .iter()
+                .find(|variable| variable["name"].as_str() == Some(name.as_str()))
+        })
+        .cloned();
+    let sensitive = field["sensitive"].as_bool() == Some(true);
+    let configured = current.is_some();
+    let placeholder = if configured && sensitive {
+        "Saved".to_owned()
+    } else {
+        field["placeholder"].as_str().unwrap_or_default().to_owned()
+    };
+    let save = {
+        let id = id.to_owned();
+        let instance = instance.clone();
+        let name = name.clone();
+        move |this: &mut SettingsView, value: Option<String>, cx: &mut Context<SettingsView>| {
+            let mut variables: Vec<Value> = instance["environment"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|variable| variable["name"].as_str() != Some(name.as_str()))
+                .collect();
+            if let Some(value) = value {
+                variables.push(json!({ "name": name, "value": value, "sensitive": sensitive }));
+            }
+            let next = with_field(
+                &instance,
+                "environment",
+                (!variables.is_empty()).then_some(Value::Array(variables)),
+            );
+            persist_instance(this, &id, next, cx);
+        }
+    };
+    let input = view.wide_text_field(
+        &format!("provider-{id}-env-{name}"),
+        if sensitive {
+            ""
+        } else {
+            current
+                .as_ref()
+                .and_then(|variable| variable["value"].as_str())
+                .unwrap_or_default()
+        },
+        &placeholder,
+        sensitive,
+        false,
+        window,
+        cx,
+        {
+            let save = save.clone();
+            move |this, text, cx| {
+                let text = text.trim().to_owned();
+                if text.is_empty() {
+                    return;
+                }
+                save(this, Some(text), cx);
+            }
+        },
+    );
+    let destructive = theme.destructive;
+    let clear = configured.then(|| {
+        div()
+            .id(SharedString::from(format!(
+                "provider-{id}-env-{name}-clear"
+            )))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(28.))
+            .rounded(crate::theme::RADIUS)
+            .cursor_pointer()
+            .hover(move |style| style.bg(widgets::fade(destructive, 0.1)))
+            .child(icon("x", px(14.), theme.destructive))
+            .on_click(cx.listener(move |this, _, _, cx| save(this, None, cx)))
+    });
+    let mut row = Row::new(field["label"].as_str().unwrap_or_default().to_owned())
+        .stacked()
+        .control(
+            div()
+                .flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .child(input)
+                .children(clear),
+        );
+    if let Some(description) = field["description"].as_str() {
+        row = row.description(description.replace('`', ""));
+    }
+    row.render(theme)
+}
+
+/// The first snapshot of a `provider.*.subscribe` stream, loaded once per instance.
+pub fn subscription<'a>(
+    view: &'a mut SettingsView,
+    method: &'static str,
+    id: &str,
+    cx: &mut Context<SettingsView>,
+) -> Option<&'a Load> {
+    let key = format!("{method}:{id}");
+    view.load_stream(&key, method, json!({ "instanceId": id }), cx);
+    view.loaded(&key)
+}
+
+/// Floating panel under an anchor (`PopoverPopup`), closed by a click outside.
+pub fn popover(
+    id: impl Into<SharedString>,
+    top: f32,
+    align_end: bool,
+    content: impl IntoElement,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let id = id.into();
+    deferred(
+        div()
+            .absolute()
+            .top(px(top))
+            .when(align_end, Styled::right_0)
+            .when(!align_end, Styled::left_0)
+            .child(
+                crate::ui::popup(theme)
+                    .id(id)
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.open_menu = None;
+                        cx.notify();
+                    }))
+                    .child(content),
+            ),
+    )
+    .with_priority(1)
+    .into_any_element()
 }

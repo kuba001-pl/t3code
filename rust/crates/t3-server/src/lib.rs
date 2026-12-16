@@ -26,6 +26,7 @@ pub mod secrets;
 pub mod server;
 pub mod server_config;
 pub mod settings_redaction;
+pub mod static_app;
 pub mod terminal;
 pub mod time;
 pub mod vcs;

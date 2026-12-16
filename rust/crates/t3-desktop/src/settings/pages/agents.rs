@@ -18,9 +18,21 @@ const REQUEST_FAILED: &str = "The environment request failed.";
 pub fn projects(
     view: &mut SettingsView,
     theme: &Theme,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
+    let chosen = view.selected_project.as_ref().and_then(|id| {
+        view.session
+            .read(cx)
+            .shell
+            .projects
+            .iter()
+            .find(|project| project.id.clone() == *id)
+            .cloned()
+    });
+    if let Some(project) = chosen {
+        return project_page(view, &project, theme, window, cx);
+    }
     let session = view.session.read(cx);
     let environment = session.environment_label.clone().unwrap_or_default();
     let projects = session.shell.projects.clone();
@@ -96,8 +108,15 @@ pub fn projects(
                 project.workspace_root.clone(),
             );
             let hover = theme.accent;
+            let select_id = id.clone();
             div()
                 .id(SharedString::from(format!("project-row-{id}")))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.selected_project = Some(select_id.clone());
+                    this.inputs.clear();
+                    this.scratch.clear();
+                    cx.notify();
+                }))
                 .flex()
                 .items_center()
                 .gap_3()
@@ -143,21 +162,11 @@ pub fn projects(
                 .text_color(theme.muted_foreground)
                 .child("No actions configured.")
                 .into_any_element(),
-            Row::new("Add action")
-                .description(
-                    "Runs in each project's checkout or worktree, with an optional shortcut.",
-                )
-                .control(
-                    widgets::outline_button(
-                        "projects-add-action",
-                        Some("plus"),
-                        "Add",
-                        false,
-                        theme,
-                    )
-                    .opacity(0.64),
-                )
-                .render(theme),
+            add_action_row(
+                "projects-add-action",
+                "Runs in each project's checkout or worktree, with an optional shortcut.",
+                theme,
+            ),
         ],
         theme,
     );
@@ -175,6 +184,282 @@ pub fn projects(
         )
         .into_any_element(),
     ]
+}
+
+/// A muted control the web has but this client doesn't wire yet (`opacity-64`).
+fn inert(
+    id: &'static str,
+    icon_name: Option<&'static str>,
+    label: &str,
+    theme: &Theme,
+) -> AnyElement {
+    widgets::outline_button(id, icon_name, label.to_owned(), false, theme)
+        .opacity(0.64)
+        .into_any_element()
+}
+
+/// `ProjectSettingsPanel`: the chosen project's name, icon, new-thread defaults, actions,
+/// repositories, checkouts and removal.
+fn project_page(
+    view: &mut SettingsView,
+    project: &t3_client::t3_protocol::shell::ProjectShell,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) -> Vec<AnyElement> {
+    let session = view.session.read(cx);
+    let environment = session.environment_label.clone().unwrap_or_default();
+    let thread_count = session
+        .shell
+        .threads
+        .iter()
+        .filter(|(_, thread)| thread.project_id == project.id)
+        .count();
+    let project_id = project.id.clone();
+    let title = project.title.clone();
+    let root = project.workspace_root.clone();
+    let rename_id = project_id.clone();
+    let current_title = title.clone();
+    let name = view.text_field(
+        &format!("project-name-{project_id}"),
+        &title,
+        "",
+        Some(256.),
+        window,
+        cx,
+        move |this, text, cx| {
+            let text = text.trim().to_owned();
+            if text.is_empty() {
+                this.inputs
+                    .retain(|key, _| !key.starts_with("project-name-"));
+                crate::toast::show(
+                    crate::toast::Toast::new(
+                        crate::toast::Kind::Warning,
+                        "Project title cannot be empty",
+                    ),
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+            if text == current_title {
+                return;
+            }
+            let payload = json!({
+                "type": "project.update",
+                "commandId": t3_client::t3_protocol::common::new_id(),
+                "projectId": rename_id,
+                "title": text,
+            });
+            this.session.update(cx, |session, cx| {
+                session.rpc("projects.mutate", payload, cx, |_, result, cx| {
+                    if let Err(error) = result {
+                        crate::toast::show(
+                            crate::toast::Toast::new(
+                                crate::toast::Kind::Error,
+                                "Failed to rename project",
+                            )
+                            .description(super::request_error(&error)),
+                            cx,
+                        );
+                    }
+                });
+            });
+        },
+    );
+    let overview = widgets::group(
+        vec![
+            Row::new("Name")
+                .description(
+                    "The shared name for this project group in the sidebar and thread lists.",
+                )
+                .control(name)
+                .render(theme),
+            Row::new("Project icon")
+                .description("Automatic")
+                .control(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(crate::project_icon::project_icon(
+                            Some(project),
+                            &title,
+                            px(24.),
+                            theme,
+                        ))
+                        .child(inert("project-icon-choose", None, "Choose icon", theme))
+                        .child(inert("project-icon-file", None, "Choose file", theme)),
+                )
+                .render(theme),
+        ],
+        theme,
+    )
+    .into_any_element();
+    let defaults: Vec<AnyElement> = vec![
+        Row::new("Model")
+            .description("Model for new threads in this project.")
+            .control(inert("project-model", None, "Default model", theme))
+            .render(theme),
+        Row::new("Workspace")
+            .description("Where new threads in this project start.")
+            .control(
+                widgets::outline_button(
+                    "project-workspace",
+                    None,
+                    "Current checkout",
+                    false,
+                    theme,
+                )
+                .w(px(160.))
+                .justify_between()
+                .child(icon("chevron-down", px(16.), theme.foreground))
+                .opacity(0.64),
+            )
+            .render(theme),
+    ];
+    let actions: Vec<AnyElement> = vec![
+        div()
+            .px_4()
+            .py_2()
+            .text_sm()
+            .line_height(px(20.))
+            .text_color(theme.muted_foreground)
+            .child("No actions configured.")
+            .into_any_element(),
+        add_action_row(
+            "project-add-action",
+            "Runs in this checkout or its worktree, with an optional shortcut.",
+            theme,
+        ),
+    ];
+    let repositories: Vec<AnyElement> = vec![
+            Row::new(environment.clone())
+                .description(root.clone())
+                .control(inert("project-add-folder", Some("plus"), "Add folder", theme))
+                .render(theme),
+            div()
+                .px_4()
+                .py_2()
+                .text_sm()
+                .line_height(px(20.))
+                .text_color(theme.muted_foreground)
+                .child(
+                    "Repositories inside this folder are part of the project as soon as they are there. Add a folder to bring in one from somewhere else.",
+                )
+                .into_any_element(),
+    ];
+    let checkouts: Vec<AnyElement> = vec![
+            div()
+                .px_4()
+                .py_2()
+                .text_xs()
+                .line_height(px(16.))
+                .text_color(theme.muted_foreground)
+                .child(
+                    "Grouping rule decides how each checkout joins project groups in the sidebar. Changing it can move a checkout to a different project.",
+                )
+                .into_any_element(),
+            Row::new(environment.clone())
+                .description(root.clone())
+                .control(
+                    widgets::outline_button(
+                        "project-grouping",
+                        None,
+                        "Default (Group by repository)",
+                        false,
+                        theme,
+                    )
+                    .w(px(288.))
+                    .justify_between()
+                    .child(icon("chevron-down", px(16.), theme.foreground))
+                    .opacity(0.64),
+                )
+                .render(theme),
+    ];
+    let remove_id = project_id.clone();
+    let (remove_title, remove_root, remove_environment) =
+        (title.clone(), root.clone(), environment.clone());
+    let remove = widgets::outline_button(
+        "project-remove",
+        Some("trash-2"),
+        "Remove project",
+        false,
+        theme,
+    )
+    .text_color(theme.error_foreground)
+    .on_click(cx.listener(move |this, _, _, cx| {
+        // `planProjectRemoval` for one project with no other checkouts.
+        let heading = match thread_count {
+            0 => format!("Remove project \"{remove_title}\"?"),
+            1 => format!("Remove project \"{remove_title}\" and delete its 1 thread?"),
+            n => format!("Remove project \"{remove_title}\" and delete its {n} threads?"),
+        };
+        let mut lines = vec![format!("Path: {remove_root}")];
+        if !remove_environment.is_empty() {
+            lines.push(format!("Environment: {remove_environment}"));
+        }
+        lines.push(if thread_count > 0 {
+            "Those threads and any archived threads are deleted from T3 Code. Provider sessions are kept.".into()
+        } else {
+            "Any archived threads are deleted from T3 Code. Provider sessions are kept.".into()
+        });
+        let project_id = remove_id.clone();
+        this.confirm(heading, lines.join("\n"), move |this, cx| {
+            let payload = json!({
+                "type": "project.delete",
+                "commandId": t3_client::t3_protocol::common::new_id(),
+                "projectId": project_id,
+                "force": true,
+            });
+            this.selected_project = None;
+            this.inputs.clear();
+            this.session.update(cx, |session, cx| {
+                session.rpc("projects.mutate", payload, cx, |_, result, cx| {
+                    if let Err(error) = result {
+                        crate::toast::show(
+                            crate::toast::Toast::new(crate::toast::Kind::Error, "Failed to remove project")
+                                .description(super::request_error(&error)),
+                            cx,
+                        );
+                    }
+                });
+            });
+            cx.notify();
+        }, cx);
+    }));
+    let danger: Vec<AnyElement> = vec![
+        Row::new("Remove project")
+            .description(
+                "Deletes the project entry and its threads. Files on disk are not touched.",
+            )
+            .control(remove)
+            .render(theme),
+    ];
+    vec![
+        overview,
+        page_section("project-defaults", "New threads", defaults, theme),
+        page_section("project-actions", "Actions", actions, theme),
+        page_section("project-repositories", "Repositories", repositories, theme),
+        page_section("project-checkouts", "Checkouts", checkouts, theme),
+        page_section("project-danger", "Danger", danger, theme),
+    ]
+}
+
+/// The "+ Add action" row (`ProjectActionsList`'s add row).
+fn add_action_row(id: &'static str, description: &str, theme: &Theme) -> AnyElement {
+    Row::new("Add action")
+        .title_element(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(icon("plus", px(14.), theme.muted_foreground))
+                .child("Add action"),
+        )
+        .description(description.to_owned())
+        .control(inert(id, Some("plus"), "Add", theme))
+        .render(theme)
 }
 
 pub fn scheduled_tasks(
