@@ -111,7 +111,12 @@ pub(super) async fn opencode(binary: &str, version: Option<&str>, installed: boo
     } else {
         None
     };
-    version_advisory(version, latest.as_deref(), None, install.real_text().as_deref())
+    version_advisory(
+        version,
+        latest.as_deref(),
+        None,
+        install.real_text().as_deref(),
+    )
 }
 
 /// The official Muse launcher refreshes its own install when asked to (`MUSE_SYNC_UPDATE`).

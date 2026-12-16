@@ -61,7 +61,11 @@ pub fn capabilities(native_goals: bool) -> Value {
 }
 
 /// `readableProviderErrorMessage`.
-pub fn readable_error(message: Option<&str>, status: Option<i64>, body: Option<&str>) -> Option<String> {
+pub fn readable_error(
+    message: Option<&str>,
+    status: Option<i64>,
+    body: Option<&str>,
+) -> Option<String> {
     let text = message.map(str::trim).unwrap_or_default();
     if !text.is_empty() && text.to_lowercase() != "<none>" {
         return Some(text.to_owned());
@@ -84,8 +88,9 @@ pub fn readable_error(message: Option<&str>, status: Option<i64>, body: Option<&
             "The model provider failed the request (HTTP {status})."
         ));
     }
-    (!text.is_empty())
-        .then(|| "The model provider failed the request and did not include an error message.".to_owned())
+    (!text.is_empty()).then(|| {
+        "The model provider failed the request and did not include an error message.".to_owned()
+    })
 }
 
 /// `claudeUsageLimit`: OpenCode's claude-agent reports a spent Claude plan in Claude's own words.
@@ -95,7 +100,11 @@ fn claude_usage_limit(message: &str) -> Option<Option<String>> {
         return None;
     }
     let reset = regex::Regex::new(r"\bResets at (\d{4}-\d\d-\d\dT[\d:.]+Z)\.?\s*$").ok()?;
-    Some(reset.captures(message).map(|captures| captures[1].to_owned()))
+    Some(
+        reset
+            .captures(message)
+            .map(|captures| captures[1].to_owned()),
+    )
 }
 
 /// `isUsageLimit`.
@@ -187,7 +196,10 @@ pub fn form_questions(form: &Value) -> Result<Vec<Value>, String> {
         if field["hidden"] == true {
             return Err("a hidden field".to_owned());
         }
-        if field["when"].as_array().is_some_and(|when| !when.is_empty()) {
+        if field["when"]
+            .as_array()
+            .is_some_and(|when| !when.is_empty())
+        {
             return Err("a field that depends on another".to_owned());
         }
         let header = text_or(&field["title"], &format!("Question {}", index + 1));
@@ -301,8 +313,7 @@ fn tool_kind(name: &str) -> ToolKind {
     if normalized.contains("bash") || normalized.contains("shell") {
         return ToolKind::Command;
     }
-    if normalized.contains("edit") || normalized.contains("write") || normalized.contains("patch")
-    {
+    if normalized.contains("edit") || normalized.contains("write") || normalized.contains("patch") {
         return ToolKind::FileChange;
     }
     if normalized.contains("web") || normalized == "codesearch" || normalized == "code_search" {
@@ -330,8 +341,9 @@ fn command_failed(name: &str, metadata: &Value) -> bool {
 
 /// `nativeReadOutput`: OpenCode's read envelope stripped.
 fn native_read_output(output: &str) -> String {
-    let header = regex::Regex::new(r"^<path>[^\r\n]+</path>\r?\n<type>(directory|file)</type>\r?\n")
-        .expect("read header");
+    let header =
+        regex::Regex::new(r"^<path>[^\r\n]+</path>\r?\n<type>(directory|file)</type>\r?\n")
+            .expect("read header");
     let Some(captures) = header.captures(output) else {
         return output.to_owned();
     };
@@ -377,7 +389,9 @@ fn tool_item(
             item.insert("type".into(), json!("command_execution"));
             item.insert(
                 "input".into(),
-                json!(record_string(input, &["command", "cmd"]).unwrap_or_else(|| stable_json(input))),
+                json!(
+                    record_string(input, &["command", "cmd"]).unwrap_or_else(|| stable_json(input))
+                ),
             );
             if let Some(output) = output {
                 item.insert("output".into(), json!(output));
@@ -394,8 +408,9 @@ fn tool_item(
                     .filter(|output| status_failed && !output.trim().is_empty())
                     .map(str::to_owned)
             });
-            let files: Vec<Value> = if name == "apply_patch" {
-                metadata["files"]
+            let files: Vec<Value> =
+                if name == "apply_patch" {
+                    metadata["files"]
                     .as_array()
                     .into_iter()
                     .flatten()
@@ -410,9 +425,9 @@ fn tool_item(
                         })
                     })
                     .collect()
-            } else {
-                Vec::new()
-            };
+                } else {
+                    Vec::new()
+                };
             let lone = files.len() == 1
                 && matches!(files[0]["operation"].as_str(), Some("add" | "delete"));
             item.insert("type".into(), json!("file_change"));
@@ -420,7 +435,9 @@ fn tool_item(
                 "fileName".into(),
                 json!(
                     record_string(input, &["filePath", "path", "file"])
-                        .or_else(|| files.first().and_then(|f| f["path"].as_str().map(str::to_owned)))
+                        .or_else(|| files
+                            .first()
+                            .and_then(|f| f["path"].as_str().map(str::to_owned)))
                         .unwrap_or_else(|| name.to_owned())
                 ),
             );
@@ -650,7 +667,14 @@ impl OcTurn {
         )
     }
 
-    fn node(&self, native_id: &str, kind: &str, status: &str, started_at: &str, completed_at: Option<&str>) -> Event {
+    fn node(
+        &self,
+        native_id: &str,
+        kind: &str,
+        status: &str,
+        started_at: &str,
+        completed_at: Option<&str>,
+    ) -> Event {
         let id = ids::provider_node(DRIVER, native_id);
         self.event(
             "node.updated",
@@ -686,11 +710,20 @@ impl OcTurn {
     ) -> Map<String, Value> {
         let ordinal = self.ordinal_of(native_id);
         let mut item = Map::new();
-        item.insert("id".into(), json!(ids::provider_turn_item(DRIVER, native_id)));
+        item.insert(
+            "id".into(),
+            json!(ids::provider_turn_item(DRIVER, native_id)),
+        );
         item.insert("threadId".into(), json!(self.ctx.thread_id));
         item.insert("runId".into(), json!(self.ctx.run_id));
-        item.insert("nodeId".into(), json!(ids::provider_node(DRIVER, native_id)));
-        item.insert("providerThreadId".into(), json!(self.ctx.provider_thread_id));
+        item.insert(
+            "nodeId".into(),
+            json!(ids::provider_node(DRIVER, native_id)),
+        );
+        item.insert(
+            "providerThreadId".into(),
+            json!(self.ctx.provider_thread_id),
+        );
         item.insert("providerTurnId".into(), json!(self.provider_turn_id()));
         item.insert("nativeItemRef".into(), native_ref(native_id, "strong"));
         item.insert("parentItemId".into(), Value::Null);
@@ -704,7 +737,14 @@ impl OcTurn {
     }
 
     /// `emitText`.
-    fn emit_text(&mut self, data: &Value, kind: &'static str, delta: Option<&str>, full: Option<&str>, completed: bool) -> Vec<Event> {
+    fn emit_text(
+        &mut self,
+        data: &Value,
+        kind: &'static str,
+        delta: Option<&str>,
+        full: Option<&str>,
+        completed: bool,
+    ) -> Vec<Event> {
         let native_id = format!(
             "{}:{kind}:{}",
             data["assistantMessageID"].as_str().unwrap_or_default(),
@@ -744,8 +784,20 @@ impl OcTurn {
         } else {
             "reasoning"
         };
-        let mut events = vec![self.node(&native_id, node_kind, status, &started_at, completed_at.as_deref())];
-        let mut item = self.item_base(&native_id, status, &started_at, completed_at.as_deref(), &now);
+        let mut events = vec![self.node(
+            &native_id,
+            node_kind,
+            status,
+            &started_at,
+            completed_at.as_deref(),
+        )];
+        let mut item = self.item_base(
+            &native_id,
+            status,
+            &started_at,
+            completed_at.as_deref(),
+            &now,
+        );
         let node_id = ids::provider_node(DRIVER, &native_id);
         if kind == "reasoning" {
             item.insert("type".into(), json!("reasoning"));
@@ -815,7 +867,13 @@ impl OcTurn {
             .collect();
         let mut item = self.item_base(&native_id, "completed", &started_at, Some(&now), &now);
         let node_id = ids::provider_node(DRIVER, &native_id);
-        let mut events = vec![self.node(&native_id, "todo_list", "completed", &started_at, Some(&now))];
+        let mut events = vec![self.node(
+            &native_id,
+            "todo_list",
+            "completed",
+            &started_at,
+            Some(&now),
+        )];
         let all_done = steps.iter().all(|step| step["status"] == "completed");
         events.push(self.event(
             "plan.updated",
@@ -833,7 +891,13 @@ impl OcTurn {
     }
 
     /// `emitTool`.
-    fn emit_tool(&mut self, id: &str, status: &str, output: Option<&str>, metadata: &Value) -> Vec<Event> {
+    fn emit_tool(
+        &mut self,
+        id: &str,
+        status: &str,
+        output: Option<&str>,
+        metadata: &Value,
+    ) -> Vec<Event> {
         let Some(index) = self.tool_index(id) else {
             return Vec::new();
         };
@@ -854,7 +918,13 @@ impl OcTurn {
         } else {
             status
         };
-        let mut events = vec![self.node(id, "tool_call", settled, &started_at, completed_at.as_deref())];
+        let mut events = vec![self.node(
+            id,
+            "tool_call",
+            settled,
+            &started_at,
+            completed_at.as_deref(),
+        )];
         let input = self.tools[index].1.input.clone();
         let base = self.item_base(id, settled, &started_at, completed_at.as_deref(), &now);
         let completed_metadata = if status == "completed" {
@@ -863,11 +933,7 @@ impl OcTurn {
             &Value::Null
         };
         let item = tool_item(base, &name, &input, output, completed_metadata);
-        events.push(self.event(
-            "turn-item.updated",
-            &ids::provider_node(DRIVER, id),
-            item,
-        ));
+        events.push(self.event("turn-item.updated", &ids::provider_node(DRIVER, id), item));
         events
     }
 
@@ -875,8 +941,11 @@ impl OcTurn {
         let Some(retry) = &self.retry else {
             return Vec::new();
         };
-        let (retry_value, base_failure, started_at) =
-            (retry.retry.clone(), retry.failure.clone(), retry.started_at.clone());
+        let (retry_value, base_failure, started_at) = (
+            retry.retry.clone(),
+            retry.failure.clone(),
+            retry.started_at.clone(),
+        );
         let failure = failure.cloned().unwrap_or(base_failure);
         let native = format!("terminal-failure:{}", self.provider_turn_id());
         let ordinal = self.ordinal_of(&native);
@@ -945,8 +1014,12 @@ impl OcTurn {
             self.retry = None;
         }
         match kind {
-            "session.text.started" | "session.reasoning.started" | "session.text.delta"
-            | "session.reasoning.delta" | "session.text.ended" | "session.reasoning.ended" => {
+            "session.text.started"
+            | "session.reasoning.started"
+            | "session.text.delta"
+            | "session.reasoning.delta"
+            | "session.text.ended"
+            | "session.reasoning.ended" => {
                 let text_kind = if kind.starts_with("session.text.") {
                     "text"
                 } else {
@@ -1039,7 +1112,8 @@ impl OcTurn {
                 }
             }
             "session.retry.scheduled" => {
-                let delay = data["at"].as_f64().unwrap_or(0.0) - event["created"].as_f64().unwrap_or(0.0);
+                let delay =
+                    data["at"].as_f64().unwrap_or(0.0) - event["created"].as_f64().unwrap_or(0.0);
                 let attempt = data["attempt"].as_i64().unwrap_or(1);
                 let started_at = self
                     .retry
@@ -1092,14 +1166,23 @@ impl OcTurn {
 
     /// `finishTurn` before the session and thread settle: open texts and tools close, the retry
     /// row settles, and the provider turn reaches its terminal status.
-    pub fn finish(&mut self, status: &str, failure: Option<&Value>, prompt_dropped: bool) -> (Vec<Event>, Event) {
+    pub fn finish(
+        &mut self,
+        status: &str,
+        failure: Option<&Value>,
+        prompt_dropped: bool,
+    ) -> (Vec<Event>, Event) {
         let mut events = Vec::new();
         let texts: Vec<(String, Text)> = std::mem::take(&mut self.texts);
         for (_, text) in texts {
             let block = text.block.clone();
             let kind = text.kind;
             self.texts.push((String::new(), text));
-            let full = self.texts.pop().map(|(_, text)| text.text).unwrap_or_default();
+            let full = self
+                .texts
+                .pop()
+                .map(|(_, text)| text.text)
+                .unwrap_or_default();
             events.extend(self.emit_text(&block, kind, None, Some(&full), true));
         }
         let tool_status = if status == "completed" {
@@ -1161,7 +1244,8 @@ impl OcTurn {
 
     /// The tool a permission names (`turn.tools.get(source.id)?.name`).
     pub fn tool_name(&self, id: &str) -> Option<String> {
-        self.tool_index(id).map(|index| self.tools[index].1.name.clone())
+        self.tool_index(id)
+            .map(|index| self.tools[index].1.name.clone())
     }
 
     /// `showRequest`: the pending entry and the events that publish it.

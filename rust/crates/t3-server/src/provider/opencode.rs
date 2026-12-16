@@ -276,7 +276,9 @@ fn session_of_event(event: &Value) -> Option<String> {
 fn is_execution_end(kind: &str) -> bool {
     matches!(
         kind,
-        "session.execution.succeeded" | "session.execution.failed" | "session.execution.interrupted"
+        "session.execution.succeeded"
+            | "session.execution.failed"
+            | "session.execution.interrupted"
     )
 }
 
@@ -386,9 +388,11 @@ impl OcSession {
 
     /// `readModels`: the directory's catalog, kept once it lists anything.
     async fn read_models(&self, directory: &str) {
-        let listed =
-            tokio::time::timeout(INVENTORY_TIMEOUT, self.conn.get("/api/model", &location(directory)))
-                .await;
+        let listed = tokio::time::timeout(
+            INVENTORY_TIMEOUT,
+            self.conn.get("/api/model", &location(directory)),
+        )
+        .await;
         let Ok(Ok(listed)) = listed else {
             return;
         };
@@ -439,7 +443,11 @@ impl OcSession {
         let catalogs = lock(&self.catalogs);
         let listed = catalogs
             .get(directory.trim_end_matches('/'))
-            .and_then(|catalog| catalog.variants.get(selection["model"].as_str().unwrap_or_default()));
+            .and_then(|catalog| {
+                catalog
+                    .variants
+                    .get(selection["model"].as_str().unwrap_or_default())
+            });
         model_ref(selection, listed)
     }
 
@@ -469,7 +477,10 @@ impl OcSession {
                     .into_iter()
                     .flatten()
                     .filter_map(|agent| {
-                        Some((agent["id"].as_str()?.to_owned(), agent_paths(&agent["permissions"])))
+                        Some((
+                            agent["id"].as_str()?.to_owned(),
+                            agent_paths(&agent["permissions"]),
+                        ))
                     })
                     .collect();
                 lock(&self.agent_rules).insert(directory.to_owned(), known.clone());
@@ -535,7 +546,14 @@ impl OcSession {
             )
         };
         let rules = self
-            .rules_for(&directory, &agent, &grants, runtime_mode, interaction_mode, &app_thread_id)
+            .rules_for(
+                &directory,
+                &agent,
+                &grants,
+                runtime_mode,
+                interaction_mode,
+                &app_thread_id,
+            )
             .await;
         if !same_rules(current.as_ref(), &rules) {
             self.conn
@@ -552,11 +570,22 @@ impl OcSession {
     }
 
     /// `register`.
-    fn register(&self, native: &Value, app_thread_id: &str, directory: &str) -> Arc<Mutex<ThreadState>> {
+    fn register(
+        &self,
+        native: &Value,
+        app_thread_id: &str,
+        directory: &str,
+    ) -> Arc<Mutex<ThreadState>> {
         let session_id = native["id"].as_str().unwrap_or_default().to_owned();
-        let model = native.get("model").filter(|model| model.is_object()).cloned();
+        let model = native
+            .get("model")
+            .filter(|model| model.is_object())
+            .cloned();
         let agent = native["agent"].as_str().map(str::to_owned);
-        let rules = native.get("permissions").filter(|rules| rules.is_array()).cloned();
+        let rules = native
+            .get("permissions")
+            .filter(|rules| rules.is_array())
+            .cloned();
         if let Some(existing) = self.thread(&session_id) {
             {
                 let mut state = lock(&existing);
@@ -605,7 +634,10 @@ impl OcSession {
                 .conn
                 .get(&session_path(&session_id, "/permission"), &[])
                 .await?;
-            let forms = self.conn.get(&session_path(&session_id, "/form"), &[]).await?;
+            let forms = self
+                .conn
+                .get(&session_path(&session_id, "/form"), &[])
+                .await?;
             Ok::<_, HttpError>((permissions, forms))
         })
         .await;
@@ -642,7 +674,7 @@ impl OcSession {
                 self.conn
                     .post(
                         &session_path(session_id, &format!("/permission/{id}/reply")),
-                        &json!({"decision": "reject"}),
+                        &with_nulls(json!({"decision": "reject"}), &["message"]),
                     )
                     .await
             } else {
@@ -712,9 +744,18 @@ async fn route_events(session: Weak<OcSession>, mut events: mpsc::UnboundedRecei
             }
             None if unsettled && (kind == "permission.asked" || kind == "form.created") => {
                 let (kind, id) = if kind == "permission.asked" {
-                    ("permission", event["data"]["id"].as_str().unwrap_or_default().to_owned())
+                    (
+                        "permission",
+                        event["data"]["id"].as_str().unwrap_or_default().to_owned(),
+                    )
                 } else {
-                    ("form", event["data"]["form"]["id"].as_str().unwrap_or_default().to_owned())
+                    (
+                        "form",
+                        event["data"]["form"]["id"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    )
                 };
                 session.stop_stale(&session_id, kind, &id).await;
             }
@@ -725,7 +766,9 @@ async fn route_events(session: Weak<OcSession>, mut events: mpsc::UnboundedRecei
     let Some(session) = session.upgrade() else {
         return;
     };
-    session.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+    session
+        .gone
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let actives: Vec<Active> = lock(&session.threads)
         .values()
         .filter_map(|state| lock(state).active.clone())
@@ -768,7 +811,8 @@ impl Sessions {
                 provider_session_id: provider_session_id.to_owned(),
             }
         };
-        let launch = super::status_opencode::launch_of(&instance(providers, &instance_id), &host_cwd());
+        let launch =
+            super::status_opencode::launch_of(&instance(providers, &instance_id), &host_cwd());
         let conn = server::borrow(&instance_id, &launch)
             .await
             .map_err(open_error)?;
@@ -888,10 +932,7 @@ impl Sessions {
                 reply,
             })
             .map_err(|_| no_request())?;
-        answer
-            .await
-            .map_err(|_| no_request())?
-            .map_err(failed)?;
+        answer.await.map_err(|_| no_request())?.map_err(failed)?;
         Ok(true)
     }
 
@@ -905,7 +946,11 @@ impl Sessions {
         };
         let (session_id, mcp, idle) = {
             let state = lock(&state);
-            (state.session_id.clone(), state.mcp.clone(), state.active.is_none())
+            (
+                state.session_id.clone(),
+                state.mcp.clone(),
+                state.active.is_none(),
+            )
         };
         if !idle {
             return true;
@@ -920,8 +965,13 @@ impl Sessions {
     }
 
     pub async fn shutdown(&self) {
-        let sessions: Vec<Arc<OcSession>> =
-            self.by_id.lock().await.drain().map(|(_, session)| session).collect();
+        let sessions: Vec<Arc<OcSession>> = self
+            .by_id
+            .lock()
+            .await
+            .drain()
+            .map(|(_, session)| session)
+            .collect();
         futures_util::future::join_all(sessions.iter().map(|session| session.close())).await;
         server::shutdown().await;
     }
@@ -945,9 +995,7 @@ async fn load_thread(
             .map_err(|error| error.message())?;
         let native = native.get("data").cloned().unwrap_or(native);
         let loaded = session.thread(&session_id).is_some();
-        let native_directory = native["location"]["directory"]
-            .as_str()
-            .map(str::to_owned);
+        let native_directory = native["location"]["directory"].as_str().map(str::to_owned);
         let state = session.register(&native, &start.thread_id, &directory);
         if !loaded {
             session.stop_leftover_requests(&state).await;
@@ -956,10 +1004,16 @@ async fn load_thread(
             .write_rules(&state, &start.runtime_mode, &start.interaction_mode)
             .await
             .map_err(|error| error.message())?;
-        if native_directory.as_deref().is_some_and(|native| native != directory) {
+        if native_directory
+            .as_deref()
+            .is_some_and(|native| native != directory)
+        {
             session
                 .conn
-                .post(&session_path(&session_id, "/move"), &json!({"directory": directory}))
+                .post(
+                    &session_path(&session_id, "/move"),
+                    &json!({"directory": directory}),
+                )
                 .await
                 .map_err(|error| error.message())?;
         }
@@ -1017,7 +1071,13 @@ async fn prepare_turn(
     let wanted = mcp_session
         .as_ref()
         .filter(|_| !session.conn.external)
-        .map(|config| (name.clone(), directory.clone(), config.authorization_header.clone()));
+        .map(|config| {
+            (
+                name.clone(),
+                directory.clone(),
+                config.authorization_header.clone(),
+            )
+        });
     let current = lock(state).mcp.clone();
     if let Some((current_name, current_directory, current_credential)) = &current
         && wanted.as_ref().is_none_or(|(_, directory, credential)| {
@@ -1167,9 +1227,14 @@ pub(crate) async fn start_turn(
         engine
             .write(
                 vec![
-                    Event::new(&start.thread_id, "provider-session.attached", &now_iso(), payload)
-                        .driver(Some(DRIVER))
-                        .instance(Some(&instance_id)),
+                    Event::new(
+                        &start.thread_id,
+                        "provider-session.attached",
+                        &now_iso(),
+                        payload,
+                    )
+                    .driver(Some(DRIVER))
+                    .instance(Some(&instance_id)),
                 ],
                 Vec::new(),
             )
@@ -1218,7 +1283,10 @@ pub(crate) async fn start_turn(
         return Ok(());
     }
 
-    let native_turn_id = format!("{session_id}:attempt:{}", started.attempt["id"].as_str().unwrap_or_default());
+    let native_turn_id = format!(
+        "{session_id}:attempt:{}",
+        started.attempt["id"].as_str().unwrap_or_default()
+    );
     let prompt_id = format!(
         "msg_t3_turn_{session_id}:{}",
         started.attempt["id"].as_str().unwrap_or_default()
@@ -1258,7 +1326,10 @@ pub(crate) async fn start_turn(
         if lock(&state).agent != agent {
             session
                 .conn
-                .post(&session_path(&session_id, "/agent"), &json!({"agent": agent}))
+                .post(
+                    &session_path(&session_id, "/agent"),
+                    &json!({"agent": agent}),
+                )
                 .await?;
             lock(&state).agent = agent.to_owned();
         }
@@ -1270,7 +1341,10 @@ pub(crate) async fn start_turn(
             if !same_model(&model, current.as_ref()) {
                 session
                     .conn
-                    .post(&session_path(&session_id, "/model"), &json!({"model": model}))
+                    .post(
+                        &session_path(&session_id, "/model"),
+                        &json!({"model": model}),
+                    )
                     .await?;
                 lock(&state).model = Some(model);
             }
@@ -1297,7 +1371,11 @@ pub(crate) async fn start_turn(
     thread["status"] = json!("active");
     thread["updatedAt"] = json!(now_iso());
     let thread = canonical_provider_thread(thread);
-    opening.push(turn.event("provider-thread.updated", &started.root_node_id, thread.clone()));
+    opening.push(turn.event(
+        "provider-thread.updated",
+        &started.root_node_id,
+        thread.clone(),
+    ));
     let writer = Writer::new(engine.clone(), started.streaming);
     writer.emit(opening);
     let mut runner = TurnRunner {
@@ -1317,7 +1395,10 @@ pub(crate) async fn start_turn(
     };
     if malformed {
         let failure = super::cursor_adapter::failure(
-            &format!("OpenCode model '{}' must use provider/model format", start.model()),
+            &format!(
+                "OpenCode model '{}' must use provider/model format",
+                start.model()
+            ),
             "validation_error",
             None,
         );
@@ -1409,7 +1490,9 @@ impl TurnRunner {
                 answers,
                 reply,
             } => {
-                let result = self.respond(&request_id, decision.as_deref(), answers.as_ref()).await;
+                let result = self
+                    .respond(&request_id, decision.as_deref(), answers.as_ref())
+                    .await;
                 let _ = reply.send(result);
             }
             Msg::Steer {
@@ -1422,7 +1505,8 @@ impl TurnRunner {
             }
             Msg::PromptFailed(error) => {
                 if error.tag() == Some("SessionNotFoundError") || error.status == 404 {
-                    let failure = super::cursor_adapter::failure(SESSION_GONE, "provider_error", None);
+                    let failure =
+                        super::cursor_adapter::failure(SESSION_GONE, "provider_error", None);
                     self.finish_with("failed", Some(failure), "broken").await;
                     let session_id = self.session_id();
                     lock(&self.session.threads).remove(&session_id);
@@ -1466,9 +1550,9 @@ impl TurnRunner {
                 let answered = kind == "form.replied"
                     || (kind == "permission.replied" && data["reply"] != "reject");
                 let entry = self.pending.remove(index);
-                let mut events =
-                    self.turn
-                        .settle_request(&entry, if answered { "resolved" } else { "cancelled" });
+                let mut events = self
+                    .turn
+                    .settle_request(&entry, if answered { "resolved" } else { "cancelled" });
                 events.splice(0..0, self.forget_request(&entry));
                 self.emit(events);
             }
@@ -1551,24 +1635,32 @@ impl TurnRunner {
         Vec::new()
     }
 
-    fn show(&mut self, pending: Pending, mut events: Vec<Event>) {
+    /// Node persists session updates as they happen while the request waits in the run's commit
+    /// queue, so the waiting session lands ahead of the request.
+    fn show(&mut self, pending: Pending, events: Vec<Event>) {
         lock(&self.session.requests).insert(
-            pending.request["id"].as_str().unwrap_or_default().to_owned(),
+            pending.request["id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
             self.session_id(),
         );
         self.pending.push(pending);
-        events.extend(self.session.set_status(
-            &self.turn.ctx.thread_id,
-            "waiting",
-            self.providers.engine(),
-        ));
-        self.emit(events);
+        let mut waiting =
+            self.session
+                .set_status(&self.turn.ctx.thread_id, "waiting", self.providers.engine());
+        waiting.extend(events);
+        self.emit(waiting);
     }
 
     /// `onPermissionAsked`.
     fn on_permission(&mut self, data: &Value) {
         let native_id = data["id"].as_str().unwrap_or_default().to_owned();
-        if self.pending.iter().any(|entry| entry.native_id == native_id) {
+        if self
+            .pending
+            .iter()
+            .any(|entry| entry.native_id == native_id)
+        {
             return;
         }
         let action = data["action"].as_str().unwrap_or_default().to_owned();
@@ -1616,7 +1708,11 @@ impl TurnRunner {
     /// `onFormCreated`.
     async fn on_form(&mut self, form: &Value) {
         let native_id = form["id"].as_str().unwrap_or_default().to_owned();
-        if self.pending.iter().any(|entry| entry.native_id == native_id) {
+        if self
+            .pending
+            .iter()
+            .any(|entry| entry.native_id == native_id)
+        {
             return;
         }
         match adapter::form_questions(form) {
@@ -1672,9 +1768,12 @@ impl TurnRunner {
         let session_id = self.session_id();
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
-            self.session
-                .conn
-                .post(&session_path(&session_id, "/interrupt"), &json!({})),
+            self.session.conn.call(
+                reqwest::Method::POST,
+                &session_path(&session_id, "/interrupt"),
+                &[],
+                None,
+            ),
         )
         .await;
     }
@@ -1707,7 +1806,8 @@ impl TurnRunner {
                 let mut state = lock(&self.state);
                 for resource in &entry.save {
                     let known = state.grants.iter().any(|grant| {
-                        grant["action"] == entry.action.as_str() && grant["resource"] == resource.as_str()
+                        grant["action"] == entry.action.as_str()
+                            && grant["resource"] == resource.as_str()
                     });
                     if !known {
                         state.grants.push(
@@ -1739,14 +1839,16 @@ impl TurnRunner {
                 REQUEST_REPLY_TIMEOUT,
                 self.session.conn.post(
                     &session_path(&session_id, "/synthetic"),
-                    &json!({"text": adapter::declined_note(&entry.action, &entry.resources),
-                        "delivery": "steer", "resume": false}),
+                    &with_nulls(
+                        json!({"text": adapter::declined_note(&entry.action, &entry.resources),
+                            "delivery": "steer", "resume": false}),
+                        &["description", "id"],
+                    ),
                 ),
             )
             .await;
         }
-        let has_form_answer =
-            answers.is_some() && !matches!(decision, Some("decline" | "cancel"));
+        let has_form_answer = answers.is_some() && !matches!(decision, Some("decline" | "cancel"));
         let gone = |error: &HttpError| {
             matches!(
                 error.tag(),
@@ -1760,15 +1862,23 @@ impl TurnRunner {
         };
         let delivery = async {
             if permission {
-                let approves = matches!(decision, Some("accept" | "acceptForSession" | "acceptAlways"));
+                let approves = matches!(
+                    decision,
+                    Some("accept" | "acceptForSession" | "acceptAlways")
+                );
                 let mut body = json!({"decision": if approves { "once" } else { "reject" }});
-                if decision == Some("decline") {
-                    body["message"] = json!(adapter::DECLINED);
-                }
+                body["message"] = if decision == Some("decline") {
+                    json!(adapter::DECLINED)
+                } else {
+                    Value::Null
+                };
                 self.session
                     .conn
                     .post(
-                        &session_path(&session_id, &format!("/permission/{}/reply", entry.native_id)),
+                        &session_path(
+                            &session_id,
+                            &format!("/permission/{}/reply", entry.native_id),
+                        ),
                         &body,
                     )
                     .await
@@ -1835,7 +1945,9 @@ impl TurnRunner {
             return Ok(());
         }
         self.steers.insert(inbox_id.clone());
-        lock(&self.state).stranded_steers.retain(|id| *id != inbox_id);
+        lock(&self.state)
+            .stranded_steers
+            .retain(|id| *id != inbox_id);
         let body = with_nulls(
             json!({"id": inbox_id, "text": trim_message_text(text), "delivery": "steer"}),
             &["resume"],
@@ -1865,9 +1977,12 @@ impl TurnRunner {
         let session_id = self.session_id();
         let reply = tokio::time::timeout(
             INTERRUPT_TIMEOUT,
-            self.session
-                .conn
-                .post(&session_path(&session_id, "/interrupt"), &json!({})),
+            self.session.conn.call(
+                reqwest::Method::POST,
+                &session_path(&session_id, "/interrupt"),
+                &[],
+                None,
+            ),
         )
         .await;
         let reply = match reply {
@@ -1962,7 +2077,11 @@ impl TurnRunner {
         ));
         events.push(terminal);
         let mut thread = self.thread.clone();
-        thread["status"] = json!(if disposition == "broken" { "error" } else { "idle" });
+        thread["status"] = json!(if disposition == "broken" {
+            "error"
+        } else {
+            "idle"
+        });
         thread["updatedAt"] = json!(now_iso());
         let thread = canonical_provider_thread(thread);
         events.push(self.turn.event(

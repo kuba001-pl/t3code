@@ -86,7 +86,8 @@ impl Conn {
             auth: password.filter(|p| !p.is_empty()).map(|password| {
                 format!(
                     "Basic {}",
-                    base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}"))
+                    base64::engine::general_purpose::STANDARD
+                        .encode(format!("opencode:{password}"))
                 )
             }),
             http,
@@ -149,7 +150,8 @@ impl Conn {
     }
 
     pub async fn post(&self, path: &str, body: &Value) -> Result<Value, HttpError> {
-        self.call(reqwest::Method::POST, path, &[], Some(body)).await
+        self.call(reqwest::Method::POST, path, &[], Some(body))
+            .await
     }
 
     /// `GET /api/event`: each server-sent event's JSON, until the stream ends.
@@ -471,7 +473,11 @@ pub async fn shutdown() {
 }
 
 /// A short-lived borrow for one read (status probes).
-pub async fn with_conn<T, F, Fut>(instance_id: &str, launch: &Launch, use_conn: F) -> Result<T, String>
+pub async fn with_conn<T, F, Fut>(
+    instance_id: &str,
+    launch: &Launch,
+    use_conn: F,
+) -> Result<T, String>
 where
     F: FnOnce(Arc<Conn>) -> Fut,
     Fut: Future<Output = T>,

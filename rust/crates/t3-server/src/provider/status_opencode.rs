@@ -69,10 +69,7 @@ pub async fn read_catalog(conn: &Conn, directory: Option<&str>) -> Option<Vec<Ca
 
 /// One `model.list` entry.
 pub fn catalog_model(model: &Value, names: &HashMap<String, String>) -> CatalogModel {
-    let provider_id = model["providerID"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
+    let provider_id = model["providerID"].as_str().unwrap_or_default().to_owned();
     let base_cost = model["cost"]
         .as_array()
         .and_then(|costs| costs.iter().find(|cost| cost.get("tier").is_none()));
@@ -112,8 +109,17 @@ fn fingerprint(models: &[CatalogModel]) -> Option<String> {
         .map(|model| {
             let mut variants = model.variants.clone();
             variants.sort();
-            json!([model.provider_id, model.id, model.name, model.provider_name, variants,
-                model.family, model.released, model.deprecated, model.price])
+            json!([
+                model.provider_id,
+                model.id,
+                model.name,
+                model.provider_name,
+                variants,
+                model.family,
+                model.released,
+                model.deprecated,
+                model.price
+            ])
             .to_string()
         })
         .collect();
@@ -201,8 +207,10 @@ fn variant_descriptors(provider_id: &str, variants: &[String]) -> Vec<Value> {
         }
         option
     }));
-    vec![json!({"id": "variant", "label": "Reasoning", "type": "select",
-        "options": options, "currentValue": DEFAULT_VARIANT})]
+    vec![
+        json!({"id": "variant", "label": "Reasoning", "type": "select",
+        "options": options, "currentValue": DEFAULT_VARIANT}),
+    ]
 }
 
 /// `DEFAULT_OPENCODE_MODEL_CAPABILITIES`, for custom models.
@@ -250,10 +258,11 @@ fn legacy(catalog: &[CatalogModel]) -> Vec<bool> {
         if model.deprecated {
             continue;
         }
-        active
-            .entry(key)
-            .or_default()
-            .push((released, release_line(&model.id), model.price.clone()));
+        active.entry(key).or_default().push((
+            released,
+            release_line(&model.id),
+            model.price.clone(),
+        ));
     }
     catalog
         .iter()
@@ -419,8 +428,12 @@ pub async fn probe_opencode(instance_id: &str, instance: &Value, cwd: &Path) -> 
         }),
     };
     fields["showInteractionModeToggle"] = json!(true);
-    fields["supportedRuntimeModes"] =
-        json!(["approval-required", "auto-accept-edits", "auto", "full-access"]);
+    fields["supportedRuntimeModes"] = json!([
+        "approval-required",
+        "auto-accept-edits",
+        "auto",
+        "full-access"
+    ]);
     fields["versionAdvisory"] = advisory;
     fields
 }
