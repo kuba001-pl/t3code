@@ -556,6 +556,9 @@ pub struct CursorTurn {
     pub summary_completed: bool,
     usage: Option<Map<String, Value>>,
     pub thread: Value,
+    /// Nodes and todo plans as last written (`isNodeStored`, the stored plan for durations).
+    stored_nodes: HashMap<String, Value>,
+    stored_plans: HashMap<String, Value>,
 }
 
 impl CursorTurn {
@@ -607,7 +610,41 @@ impl CursorTurn {
             summary_completed: false,
             usage: None,
             thread,
+            stored_nodes: HashMap::new(),
+            stored_plans: HashMap::new(),
         }
+    }
+
+    /// What the ingestor commits of the adapter's events: a node identical to the stored one is
+    /// dropped (adapters resend unchanged nodes with each delta), and a todo plan's steps gain
+    /// their durations against the stored plan.
+    fn stored(&mut self, events: Vec<Event>) -> Vec<Event> {
+        events
+            .into_iter()
+            .filter_map(|mut event| {
+                match event.kind {
+                    "node.updated" => {
+                        let id = str_id(&event.payload);
+                        if self.stored_nodes.get(&id) == Some(&event.payload) {
+                            return None;
+                        }
+                        self.stored_nodes.insert(id, event.payload.clone());
+                    }
+                    "plan.updated" if event.payload["kind"] == "todo_list" => {
+                        let id = str_id(&event.payload);
+                        let payload = super::acp_adapter::with_plan_step_durations(
+                            &event.payload,
+                            self.stored_plans.get(&id),
+                            &now_iso(),
+                        );
+                        self.stored_plans.insert(id, payload.clone());
+                        event.payload = payload;
+                    }
+                    _ => {}
+                }
+                Some(event)
+            })
+            .collect()
     }
 
     pub fn provider_turn_id(&self) -> &str {
@@ -1075,6 +1112,11 @@ impl CursorTurn {
 
     /// `handleInteractionUpdate`.
     pub fn on_update(&mut self, update: &Value) -> Vec<Event> {
+        let events = self.on_update_raw(update);
+        self.stored(events)
+    }
+
+    fn on_update_raw(&mut self, update: &Value) -> Vec<Event> {
         if self.finalized {
             return Vec::new();
         }
@@ -1230,6 +1272,26 @@ impl CursorTurn {
         run_ordinal: &Value,
         pending_background_tasks: Value,
     ) -> Vec<Event> {
+        let events = self.finish_raw(
+            status,
+            failure,
+            context_usage,
+            prompt_dropped,
+            run_ordinal,
+            pending_background_tasks,
+        );
+        self.stored(events)
+    }
+
+    fn finish_raw(
+        &mut self,
+        status: &str,
+        failure: Option<Value>,
+        context_usage: Option<(i64, i64)>,
+        prompt_dropped: bool,
+        run_ordinal: &Value,
+        pending_background_tasks: Value,
+    ) -> Vec<Event> {
         if self.finalized {
             return Vec::new();
         }
@@ -1313,6 +1375,10 @@ impl CursorTurn {
 
 fn failure_value(message: &str, class: &str) -> Value {
     failure(message, class, None)
+}
+
+fn str_id(payload: &Value) -> String {
+    payload["id"].as_str().unwrap_or_default().to_owned()
 }
 
 /// Integer token counts add as integers.

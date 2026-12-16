@@ -906,16 +906,14 @@ pub(crate) async fn start_turn(
             *held = Some(providers.mcp.hold(credential));
         }
     }
-    if attached {
-        let payload = canonical_session(session.reported_payload());
-        engine
-            .write(
-                session_events(&start.thread_id, DRIVER, &instance_id, &payload, true),
-                Vec::new(),
-            )
-            .await
-            .map_err(|error| failed(error.to_string()))?;
-    }
+    let payload = canonical_session(session.reported_payload());
+    engine
+        .write(
+            session_events(&start.thread_id, DRIVER, &instance_id, &payload, attached),
+            Vec::new(),
+        )
+        .await
+        .map_err(|error| failed(error.to_string()))?;
     let native = start.provider_thread["nativeThreadRef"]["nativeId"]
         .as_str()
         .map(str::to_owned);
@@ -1378,7 +1376,12 @@ async fn run_turn(
     {
         terminal.push(event);
     }
+    // The run settles the thread the adapter last published, without the stream's `goal`.
+    let had_goal = started.provider_thread.get("goal").is_some();
     started.provider_thread = turn.thread.clone();
+    if !had_goal && let Value::Object(thread) = &mut started.provider_thread {
+        thread.remove("goal");
+    }
     if stop_seen || run_settled(&engine, &started.run_id).await {
         writer.finish(terminal, Vec::new()).await;
     } else {
