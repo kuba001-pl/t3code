@@ -21,7 +21,7 @@ fn sql(error: rusqlite::Error) -> Refusal {
 }
 
 /// `modelSelectionsEqual`.
-fn same_selection(left: &Value, right: &Value) -> bool {
+pub(crate) fn same_selection(left: &Value, right: &Value) -> bool {
     left["instanceId"] == right["instanceId"]
         && left["model"] == right["model"]
         && left.get("options").filter(|o| !o.is_null())
