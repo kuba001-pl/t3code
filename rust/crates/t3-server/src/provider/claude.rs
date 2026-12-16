@@ -679,6 +679,20 @@ pub(crate) async fn start_turn(
         .prepare_handoffs(&start, &native_id, true, false)
         .await?;
     let prompt = handoffs.prompt(&start.text);
+    // The prompt's encoded size (and any images or PDFs) counts against Claude's attachment budget.
+    let used = &start.provider_thread["nativeMetadata"]["claudeAttachmentBudget"];
+    let (used_bytes, used_pages) = (
+        used["bytesUsed"].as_i64().unwrap_or(0),
+        used["pagesUsed"].as_i64().unwrap_or(0),
+    );
+    let user_content = super::claude_attachments::user_content(
+        &providers.engine().config.attachments_dir(),
+        &prompt,
+        &start.attachments,
+        used_bytes,
+        used_pages,
+    )
+    .map_err(failed)?;
     let title = start.thread_title.clone();
     let mut events = session_events(
         &start.thread_id,
@@ -780,14 +794,10 @@ pub(crate) async fn start_turn(
         events.push(phase_event(&start.thread_id, &session.payload, None));
     }
     events.push(turn.started_event());
-    // The prompt's encoded size counts against Claude's attachment budget.
     let mut thread = started.provider_thread.clone();
-    let used = &thread["nativeMetadata"]["claudeAttachmentBudget"];
-    let budget = used["bytesUsed"].as_u64().unwrap_or(0) as usize
-        + serde_json::to_string(&prompt).map_or(0, |text| text.len());
-    let pages = used["pagesUsed"].as_u64().unwrap_or(0);
     thread["nativeMetadata"] = json!({"title": start.thread_title,
-        "claudeAttachmentBudget": {"bytesUsed": budget, "pagesUsed": pages}});
+        "claudeAttachmentBudget": {"bytesUsed": used_bytes + user_content.bytes,
+            "pagesUsed": used_pages + user_content.pages}});
     thread["goal"] = Value::Null;
     thread["pendingBackgroundTasks"] = json!([]);
     thread["updatedAt"] = json!(crate::time::now_iso());
@@ -817,7 +827,7 @@ pub(crate) async fn start_turn(
     session
         .client
         .send(
-            &json!({"type": "user", "message": {"role": "user", "content": prompt},
+            &json!({"type": "user", "message": {"role": "user", "content": user_content.content},
             "parent_tool_use_id": null, "uuid": ids::uuid()}),
         )
         .await

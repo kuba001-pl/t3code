@@ -397,7 +397,12 @@ async fn subscribe_thread(state: &SharedState, payload: Value) -> Reply {
             if payload.get("requestCompletionMarker") == Some(&json!(true)) {
                 values.push(json!({"kind": "synchronized"}));
             }
-            Reply::Live(values, live::thread(published, thread_id.clone(), after))
+            let live = live::thread(published, thread_id.clone(), after);
+            if payload.get("acceptTextDeltas") == Some(&json!(true)) {
+                let (values, live) = crate::orchestration::text_deltas::encode_stream(values, live);
+                return Reply::Live(values, live);
+            }
+            Reply::Live(values, live)
         }
         Err(error) => Reply::Exit(fail(json!({
             "_tag": "OrchestrationV2GetThreadProjectionError",
@@ -516,7 +521,17 @@ fn with_creation_provenance(payload: &mut Value) {
 
 async fn dispatch_command(state: &SharedState, mut payload: Value) -> Reply {
     with_creation_provenance(&mut payload);
-    match state.orchestrator.dispatch_json(payload.clone()).await {
+    let claimed = match crate::host::assets::claim::prepare_command(state, &mut payload).await {
+        Ok(claimed) => claimed,
+        Err(error) => return Reply::Exit(fail(claim_dispatch_error(&payload, &error))),
+    };
+    let dispatched = state.orchestrator.dispatch_json(payload.clone()).await;
+    match &dispatched {
+        Ok(_) => crate::host::assets::claim::settle_accepted(state, &payload, claimed).await,
+        Err(CommitError::Refused(_)) => crate::host::assets::claim::release(&claimed),
+        Err(_) => {}
+    }
+    match dispatched {
         Ok(sequence) => {
             if payload["type"] == "prepared-run.retry" {
                 // `retryPreparation` then `prepareRun`: the run prepares again under the retry's id.
@@ -552,7 +567,24 @@ async fn launch_thread(state: &SharedState, payload: Value) -> Reply {
     if let Some(message) = launch.initial_message.as_mut() {
         message.extra.remove("senderThreadId");
     }
+    let claimed = match claim_launch_attachments(state, &mut launch) {
+        Ok(claimed) => claimed,
+        Err(error) => {
+            return Reply::Exit(fail(json!({
+                "_tag": "OrchestrationV2ThreadLaunchError",
+                "commandId": payload.get("commandId").cloned().unwrap_or(Value::Null),
+                "projectId": payload.get("projectId").cloned().unwrap_or(Value::Null),
+                "message": error.0,
+                "cause": {"message": error.0, "name": "AttachmentClaimError"},
+            })));
+        }
+    };
+    let claimed_message_id = launch
+        .initial_message
+        .as_ref()
+        .and_then(|message| message.message_id.clone());
     if let Err(refusal) = state.orchestrator.check_launch(&mut launch).await {
+        crate::host::assets::claim::release(&claimed);
         return Reply::Exit(fail(json!({
             "_tag": "OrchestrationV2ThreadLaunchError",
             "commandId": payload.get("commandId").cloned().unwrap_or(Value::Null),
@@ -561,7 +593,21 @@ async fn launch_thread(state: &SharedState, payload: Value) -> Reply {
             "cause": {"message": refusal.message, "name": refusal.name},
         })));
     }
-    match state.orchestrator.launch(launch).await {
+    let launched = state.orchestrator.launch(launch).await;
+    if !claimed.is_empty() {
+        let accepted = match (&launched, claimed_message_id) {
+            (Ok(_), Some(message_id)) => {
+                json!({"type": "message.dispatch", "messageId": message_id})
+            }
+            _ => Value::Null,
+        };
+        if accepted.is_null() {
+            crate::host::assets::claim::release(&claimed);
+        } else {
+            crate::host::assets::claim::settle_accepted(state, &accepted, claimed).await;
+        }
+    }
+    match launched {
         Ok(launched) => success(json!({
             "threadId": launched.thread_id,
             "projection": launched.projection,
@@ -576,6 +622,48 @@ async fn launch_thread(state: &SharedState, payload: Value) -> Reply {
             "detail": error.to_string(),
         }))),
     }
+}
+
+/// `ThreadMessageIntake.launchThread`: the first message's pending uploads, claimed for the
+/// thread before it is created.
+fn claim_launch_attachments(
+    state: &SharedState,
+    launch: &mut t3_protocol::commands::ThreadLaunch,
+) -> Result<Vec<std::path::PathBuf>, crate::host::assets::claim::ClaimError> {
+    let thread_id = launch.thread_id.clone();
+    let Some(message) = launch.initial_message.as_mut() else {
+        return Ok(Vec::new());
+    };
+    let mut attachments: Vec<Value> = message
+        .attachments
+        .iter()
+        .filter_map(|attachment| serde_json::to_value(attachment).ok())
+        .collect();
+    let claimed = crate::host::assets::claim::prepare_launch(
+        &state.config.attachments_dir(),
+        thread_id.as_deref(),
+        &mut attachments,
+        message.extra.get_mut("context"),
+    )?;
+    if !claimed.is_empty() {
+        message.attachments = attachments
+            .into_iter()
+            .filter_map(|attachment| serde_json::from_value(attachment).ok())
+            .collect();
+    }
+    Ok(claimed)
+}
+
+/// An `AttachmentClaimError` as `ws.ts` maps it: its message is the user-facing detail.
+fn claim_dispatch_error(command: &Value, error: &crate::host::assets::claim::ClaimError) -> Value {
+    json!({
+        "_tag": "OrchestrationV2DispatchCommandError",
+        "commandId": command.get("commandId").cloned().unwrap_or(Value::Null),
+        "commandType": command.get("type").cloned().unwrap_or(Value::Null),
+        "message": error.0,
+        "detail": error.0,
+        "cause": {"message": error.0, "name": "AttachmentClaimError"},
+    })
 }
 
 #[cfg(test)]

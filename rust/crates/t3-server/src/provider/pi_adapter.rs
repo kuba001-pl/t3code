@@ -140,6 +140,8 @@ pub struct PiTurn {
     compaction: Option<Compaction>,
     retry: Option<Retry>,
     pub context_window: Option<i64>,
+    /// Steers Pi queued in send order; it reads them at a step boundary (`unreadSteers`).
+    pub unread_steers: std::collections::VecDeque<String>,
 }
 
 impl PiTurn {
@@ -166,6 +168,7 @@ impl PiTurn {
             compaction: None,
             retry: None,
             context_window,
+            unread_steers: std::collections::VecDeque::new(),
         }
     }
 

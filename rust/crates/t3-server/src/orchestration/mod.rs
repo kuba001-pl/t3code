@@ -33,6 +33,7 @@ pub mod shell;
 pub mod sink;
 pub mod steer;
 pub mod switch;
+pub mod text_deltas;
 pub mod thread;
 pub mod title_prompt;
 pub mod titles;

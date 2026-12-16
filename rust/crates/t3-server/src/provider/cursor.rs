@@ -212,7 +212,7 @@ impl Sessions {
         &self,
         provider_session_id: &str,
         provider_turn_id: &str,
-        text: &str,
+        text: String,
     ) -> Option<Result<(), String>> {
         let session = self.get(provider_session_id).await?;
         let not_active = || format!("Grok Build provider turn {provider_turn_id} is not active.");
@@ -228,10 +228,7 @@ impl Sessions {
         let (reply, answer) = oneshot::channel();
         if active
             .commands
-            .send(Command::Steer {
-                text: text.to_owned(),
-                reply,
-            })
+            .send(Command::Steer { text, reply })
             .is_err()
         {
             return Some(Err(not_active()));
@@ -734,7 +731,7 @@ struct Prepared {
     runtime_instructions: Option<String>,
 }
 
-/// `resolveUserMessage` (attachments are not sent by this server).
+/// `resolveUserMessage`.
 fn resolve_user_message(
     providers: &Providers,
     start: &RunStartContext,
@@ -743,14 +740,19 @@ fn resolve_user_message(
     delivered: &Told,
     interrupted: Option<&str>,
 ) -> Result<Prepared, String> {
-    if raw_text.trim() == "/compress" {
+    if raw_text.trim() == "/compress" && start.attachments.is_empty() {
         return Ok(Prepared {
             message: json!("/compress"),
             prompt: None,
             runtime_instructions: None,
         });
     }
-    let text = super::cursor_skills::resolve_skill_text(raw_text, &start.cwd);
+    let dir = providers.engine().config.attachments_dir();
+    let text = super::attachments::text_with_paths(
+        &super::cursor_skills::resolve_skill_text(raw_text, &start.cwd),
+        &start.attachments,
+        &dir,
+    );
     let new_text = orchestration_prompt(&text, tools, delivered);
     let user_text = match interrupted {
         None => new_text,
@@ -758,7 +760,12 @@ fn resolve_user_message(
             "Your previous turn was interrupted and is missing from your history. Some of its work may already be done. Its request was:\n\n{previous}\n\nThe new message, which may continue or change that request:\n\n{new_text}"
         ),
     };
-    if user_text.is_empty() {
+    let images: Vec<Value> = super::attachments::native_images(&dir, &start.attachments)
+        .map_err(|error| error.detail(true))?
+        .into_iter()
+        .map(|image| json!({"data": image.data, "mimeType": image.mime_type}))
+        .collect();
+    if user_text.is_empty() && images.is_empty() {
         return Err("Grok Build turn requires non-empty text or attachments.".into());
     }
     let feedback = if tools.mcp {
@@ -776,13 +783,17 @@ fn resolve_user_message(
         });
     // Resend only on a new/compacted/rewound conversation or when the instructions change.
     let send_runtime = delivered.runtime.as_deref() != Some(runtime.as_str());
-    let text = if send_runtime {
-        format!("{user_text}\n\n{runtime}")
-    } else {
-        user_text.clone()
+    let text = match (send_runtime, user_text.is_empty()) {
+        (true, true) => runtime.clone(),
+        (true, false) => format!("{user_text}\n\n{runtime}"),
+        (false, _) => user_text.clone(),
     };
     Ok(Prepared {
-        message: json!(text),
+        message: if images.is_empty() {
+            json!(text)
+        } else {
+            json!({"text": text, "images": images})
+        },
         prompt: Some(user_text),
         runtime_instructions: send_runtime.then_some(runtime),
     })

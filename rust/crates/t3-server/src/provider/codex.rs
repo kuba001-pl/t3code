@@ -525,6 +525,96 @@ fn thread_config(
     config
 }
 
+/// `wavBytes`: a dragged WAV's size, or 0 when it is not a complete RIFF/WAVE file.
+fn wav_bytes(path: &std::path::Path) -> u64 {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return 0;
+    };
+    let size = file.metadata().map_or(0, |meta| meta.len());
+    let mut header = [0u8; 12];
+    if size <= 44 || file.read_exact(&mut header).is_err() {
+        return 0;
+    }
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
+        return 0;
+    }
+    // Streaming encoders can leave the RIFF length unknown.
+    let length = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    if length == u32::MAX || u64::from(length) + 8 <= size {
+        size
+    } else {
+        0
+    }
+}
+
+/// `toCodexInput`: the text with attachment paths, each native image as a data URL, and WAV
+/// files as local audio when the model takes audio (all of it only within 50 MiB).
+fn codex_input(
+    providers: &Providers,
+    start: &RunStartContext,
+    model: &str,
+    text: &str,
+) -> Result<Value, String> {
+    use super::attachments as files;
+    let dir = providers.engine().config.attachments_dir();
+    let mut items = Vec::new();
+    let text = files::text_with_paths(text, &start.attachments, &dir);
+    if !text.is_empty() {
+        items.push(json!({"text": text, "type": "text"}));
+    }
+    let mut send_audio: Option<bool> = None;
+    let mut audio_bytes = 0u64;
+    for attachment in &start.attachments {
+        if files::is_native_image(attachment) {
+            let image = files::read_image(&dir, attachment).map_err(|error| error.detail(true))?;
+            items.push(json!({
+                "type": "image",
+                "url": format!("data:{};base64,{}", image.mime_type, image.data),
+            }));
+            continue;
+        }
+        let name = str_field(attachment, "name").unwrap_or_default();
+        if str_field(attachment, "type") != Some("file")
+            || crate::host::assets::store::attachment_file_extension(name) != ".wav"
+        {
+            continue;
+        }
+        let audio = *send_audio.get_or_insert_with(|| {
+            super::status::cached_snapshot(
+                &providers.engine().config.caches_dir(),
+                start.instance_id(),
+            )
+            .and_then(|snapshot| snapshot["models"].as_array().cloned())
+            .is_some_and(|models| {
+                models.iter().any(|candidate| {
+                    candidate["slug"] == model && candidate["supportsAudioInput"] == true
+                })
+            })
+        });
+        if !audio {
+            continue;
+        }
+        let Some(path) = files::resolve_path(&dir, attachment) else {
+            continue;
+        };
+        let size = wav_bytes(&path);
+        if size == 0 {
+            continue;
+        }
+        audio_bytes += size;
+        items.push(json!({"path": path, "type": "localAudio"}));
+    }
+    // Codex limits each local audio file to 50 MiB. Bound each request to that budget.
+    if audio_bytes > 50 * 1024 * 1024 {
+        items.retain(|item| item["type"] != "localAudio");
+    }
+    if items.is_empty() {
+        return Err("Turn requires non-empty text or attachments.".to_owned());
+    }
+    Ok(Value::Array(items))
+}
+
 async fn config_read(client: &AcpClient, cwd: &str) -> Value {
     client
         .request("config/read", json!({"cwd": cwd, "includeLayers": false}))
@@ -723,7 +813,16 @@ pub(crate) async fn start_turn(
         params["effort"] = json!(effort);
         settings["reasoning_effort"] = json!(effort);
     }
-    params["input"] = json!([{"text": prompt, "type": "text"}]);
+    let input = codex_input(providers, &start, &model, &prompt);
+    let input = match input {
+        Ok(input) => input,
+        Err(error) => {
+            let events = finalize(providers.engine(), &started, "failed", Vec::new()).await;
+            let _ = providers.engine().write(events, Vec::new()).await;
+            return Err(failed(error));
+        }
+    };
+    params["input"] = input;
     if let Some(context) = additional_context(providers, mcp.as_ref(), &model, effort.as_deref()) {
         params["additionalContext"] = context;
     }

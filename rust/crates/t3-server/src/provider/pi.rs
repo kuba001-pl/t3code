@@ -4,7 +4,7 @@
 //! settle probe after `agent_settled`. T3's Pi extension carries the MCP server and the runtime
 //! policy's approval dialogs. The CLI is the user's own install and login.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,9 +18,11 @@ use super::pi_adapter::{self, DRIVER, PendingPrompt, PiContext, PiTurn, TreeRefs
 use super::pi_launch::{self, RpcLaunch};
 use super::pi_rpc::PiClient;
 use super::{
-    ProviderError, Providers, RunStartContext, Started, Writer, begin_run, canonical_session,
-    checkpoint_effects, failed, finalize, lock, run_settled, session_events,
+    ProviderError, Providers, RunStartContext, Started, SteerMessage, Writer, begin_run,
+    canonical_session, checkpoint_effects, failed, finalize, lock, run_settled, session_events,
+    steer_item_update,
 };
+use crate::orchestration::engine::Engine;
 use crate::orchestration::sink::Event;
 use crate::orchestration::{ids, str_field};
 use crate::time::now_iso;
@@ -155,6 +157,11 @@ struct ActiveTurn {
     provider_turn_id: String,
     interrupt: mpsc::UnboundedSender<()>,
     pending: Mutex<HashMap<String, PendingPrompt>>,
+    /// Prompts awaiting Pi's response in send order (`pendingPromptResponses`): the request id
+    /// and, for a steer, its message id.
+    prompts: Mutex<VecDeque<(String, Option<String>)>>,
+    /// Compacts awaiting Pi's response, in send order; `true` for a steered `/compact`.
+    compacts: Mutex<VecDeque<bool>>,
 }
 
 #[derive(Default)]
@@ -219,6 +226,71 @@ impl Sessions {
             let _ = active.interrupt.send(());
         }
         true
+    }
+
+    /// Sessions whose process is still up (`providerSessions.get`).
+    pub async fn live_ids(&self) -> Vec<String> {
+        self.by_session
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, session)| !session.gone.load(Ordering::SeqCst))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// `steerTurn`: a `prompt` with `streamingBehavior: "steer"` queues the message into the
+    /// running turn; `/compact` runs Pi's compaction instead. `None` when the session is not Pi's.
+    pub async fn steer(
+        &self,
+        provider_session_id: &str,
+        provider_turn_id: &str,
+        message: &SteerMessage,
+        attachments_dir: &Path,
+    ) -> Option<Result<(), String>> {
+        let session = self
+            .by_session
+            .lock()
+            .await
+            .get(provider_session_id)
+            .cloned()?;
+        let Some(active) = lock(&session.active)
+            .clone()
+            .filter(|active| active.provider_turn_id == provider_turn_id)
+        else {
+            return Some(Err(format!("Pi turn {provider_turn_id} is not active")));
+        };
+        let record = match compact_command(&message.text) {
+            Some(record) => {
+                lock(&active.compacts).push_back(true);
+                record
+            }
+            None => {
+                let images =
+                    match super::attachments::pi_images(attachments_dir, &message.attachments) {
+                        Ok(images) => images,
+                        Err(error) => return Some(Err(error)),
+                    };
+                let text = super::attachments::text_with_paths(
+                    &message.text,
+                    &message.attachments,
+                    attachments_dir,
+                );
+                let id = format!(
+                    "t3-prompt-{}",
+                    session.next_prompt.fetch_add(1, Ordering::SeqCst)
+                );
+                let mut record =
+                    json!({"type": "prompt", "message": text, "streamingBehavior": "steer"});
+                if !images.is_empty() {
+                    record["images"] = json!(images);
+                }
+                record["id"] = json!(id);
+                lock(&active.prompts).push_back((id, Some(message.message_id.clone())));
+                record
+            }
+        };
+        Some(session.client.send(&record).await)
     }
 
     /// Server shutdown: every Pi exits; the stopped records come from `Orchestrator::shutdown`.
@@ -873,8 +945,19 @@ pub(crate) async fn start_turn(
         .write(handoffs.marked(&start, run_id, "inline"), Vec::new())
         .await
         .map_err(|error| failed(error.to_string()))?;
-    let prompt = handoffs.prompt(&start.text);
     let compact = compact_command(&start.text);
+    // Attachments resolve before the turn is installed, so a failure cannot strand it.
+    let attachments_dir = providers.engine().config.attachments_dir();
+    let prompt = super::attachments::text_with_paths(
+        &handoffs.prompt(&start.text),
+        &start.attachments,
+        &attachments_dir,
+    );
+    let images = if compact.is_none() {
+        super::attachments::pi_images(&attachments_dir, &start.attachments).map_err(failed)?
+    } else {
+        Vec::new()
+    };
     let attempt_id = str_field(&started.attempt, "id")
         .unwrap_or_default()
         .to_owned();
@@ -908,6 +991,8 @@ pub(crate) async fn start_turn(
         provider_turn_id: turn.provider_turn_id().to_owned(),
         interrupt: interrupt_tx,
         pending: Mutex::new(HashMap::new()),
+        prompts: Mutex::new(VecDeque::new()),
+        compacts: Mutex::new(VecDeque::from_iter(compact.as_ref().map(|_| false))),
     });
     *lock(&session.active) = Some(active.clone());
     // Records Pi sent while no turn ran belong to no run.
@@ -922,11 +1007,14 @@ pub(crate) async fn start_turn(
                 "t3-prompt-{}",
                 session.next_prompt.fetch_add(1, Ordering::SeqCst)
             );
-            session
-                .client
-                .send(&json!({"type": "prompt", "message": prompt,
-                    "streamingBehavior": "steer", "id": id}))
-                .await
+            let mut record = json!({"type": "prompt", "message": prompt,
+                "streamingBehavior": "steer"});
+            if !images.is_empty() {
+                record["images"] = json!(images);
+            }
+            record["id"] = json!(id);
+            lock(&active.prompts).push_back((id, None));
+            session.client.send(&record).await
         }
     };
     if let Err(error) = sent {
@@ -1047,7 +1135,7 @@ async fn run_turn(
         tokio::select! {
             record = inbound.recv() => {
                 let Some(record) = record else { break true };
-                let flow = handle(&session, &active, &mut turn, &writer, &record, &cwd).await;
+                let flow = handle(&engine, &session, &active, &mut turn, &writer, &record, &cwd).await;
                 if matches!(flow, Flow::Settle) {
                     break false;
                 }
@@ -1092,6 +1180,21 @@ async fn run_turn(
                 "id": pending.native_request_id, "cancelled": true}))
             .await;
         terminal.extend(turn.cancel_prompt(&pending));
+    }
+    // Stop clears Pi's queue, so an unread steer was dropped; otherwise Pi read it before settling.
+    if !turn.unread_steers.is_empty() {
+        writer.emit(std::mem::take(&mut terminal));
+        let status = if turn.interrupted || turn.native_aborted {
+            "cancelled"
+        } else {
+            "completed"
+        };
+        for message_id in std::mem::take(&mut turn.unread_steers) {
+            writer.flush().await;
+            if let Some(event) = steer_status(&engine, &turn, &message_id, status, false).await {
+                writer.emit(vec![event]);
+            }
+        }
     }
     let stop_requested = session.stop_requested.load(Ordering::SeqCst);
     let (tree, usage) = if exited {
@@ -1280,7 +1383,30 @@ async fn settled(session: &PiSession, after_activity: bool, cwd: &str) -> bool {
 }
 
 /// `handleSessionEvent` for a record that arrived during the turn.
+/// `emitSteerStatus`, ingested once what the turn emitted before it is committed.
+async fn steer_status(
+    engine: &Engine,
+    turn: &PiTurn,
+    message_id: &str,
+    status: &str,
+    at_prompt_start: bool,
+) -> Option<Event> {
+    steer_item_update(
+        engine,
+        &turn.ctx.thread_id,
+        &turn.ctx.run_id,
+        message_id,
+        status,
+        at_prompt_start,
+        DRIVER,
+        &turn.ctx.instance_id,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle(
+    engine: &Engine,
     session: &PiSession,
     active: &ActiveTurn,
     turn: &mut PiTurn,
@@ -1293,7 +1419,20 @@ async fn handle(
             turn.saw_activity = true;
             turn.native_aborted = false;
         }
-        "message_start" => turn.message_started(str_field(&record["message"], "role")),
+        "message_start" => {
+            let role = str_field(&record["message"], "role");
+            turn.message_started(role);
+            if role == Some("user")
+                && let Some(message_id) = turn.unread_steers.pop_front()
+            {
+                writer.flush().await;
+                if let Some(event) =
+                    steer_status(engine, turn, &message_id, "completed", true).await
+                {
+                    writer.emit(vec![event]);
+                }
+            }
+        }
         "message_update" => {
             turn.saw_activity = true;
             // Pi sends auto_retry_end only after the message ends; streamed output is recovery.
@@ -1395,6 +1534,49 @@ async fn handle(
         }
         "response" => {
             let command = str_field(record, "command").unwrap_or_default();
+            let steered_compact =
+                command == "compact" && lock(&active.compacts).pop_front() == Some(true);
+            // Pi omits the id on some responses; those answer the oldest prompt.
+            let steer = (command == "prompt")
+                .then(|| {
+                    let mut prompts = lock(&active.prompts);
+                    let at = match str_field(record, "id") {
+                        Some(id) => prompts.iter().position(|(sent, _)| sent == id)?,
+                        None => 0,
+                    };
+                    prompts.remove(at)?.1
+                })
+                .flatten();
+            if steer.is_some() || (steered_compact && record["success"] == false) {
+                if record["success"] == false {
+                    // A rejected steer refuses only that message; its target turn keeps running.
+                    eprintln!(
+                        "provider: Pi rejected a steer{}.",
+                        if steered_compact {
+                            " compact"
+                        } else {
+                            " message"
+                        }
+                    );
+                } else if let Some(message_id) =
+                    steer.filter(|_| str_field(&record["data"], "disposition") == Some("queued"))
+                {
+                    turn.unread_steers.push_back(message_id.clone());
+                    writer.flush().await;
+                    if let Some(event) =
+                        steer_status(engine, turn, &message_id, "pending", false).await
+                    {
+                        writer.emit(vec![event]);
+                    }
+                }
+                if !(steered_compact && turn.compacting())
+                    && (turn.settle_when_idle || (turn.command_only && !turn.saw_activity))
+                    && settled(session, turn.settle_when_idle, cwd).await
+                {
+                    return Flow::Settle;
+                }
+                return Flow::Continue;
+            }
             if record["success"] == false {
                 if command == "compact" && turn.compacting() {
                     return Flow::Continue;

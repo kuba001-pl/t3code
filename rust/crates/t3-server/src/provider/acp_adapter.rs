@@ -12,6 +12,8 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 
+use super::acp::AcpError;
+use super::acp_flavor::FlavorKind;
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
 use crate::time::now_iso;
@@ -276,6 +278,15 @@ impl AcpTurn {
 
     /// Tools an interrupted turn leaves open (`stoppedStatus` in `emitTool`).
     pub fn interrupt_open_tools(&mut self) -> Vec<Event> {
+        self.end_open_tools(|id| json!({"toolCallId": id, "stopped": true}))
+    }
+
+    /// `terminalizeOpenForegroundTools(context, "failed")`: the agent died under its tools.
+    pub fn fail_open_tools(&mut self) -> Vec<Event> {
+        self.end_open_tools(|id| json!({"toolCallId": id, "status": "failed"}))
+    }
+
+    fn end_open_tools(&mut self, end: impl Fn(&str) -> Value) -> Vec<Event> {
         let open: Vec<String> = self
             .tools
             .iter()
@@ -288,8 +299,42 @@ impl AcpTurn {
             .map(|(id, _)| id.clone())
             .collect();
         open.into_iter()
-            .flat_map(|id| self.on_tool(&json!({"toolCallId": id, "stopped": true})))
+            .flat_map(|id| self.on_tool(&end(&id)))
             .collect()
+    }
+
+    /// `makeProviderFailureTurnItem`: the failed turn's error row.
+    pub fn failure_item(&self, failure: Value) -> Event {
+        let ctx = &self.ctx;
+        let now = now_iso();
+        let native_item_id = format!("terminal-failure:{}", ctx.provider_turn_id);
+        let title = if failure["class"] == "usage_limit" {
+            "Usage limit reached"
+        } else {
+            "Provider error"
+        };
+        self.event(
+            "turn-item.updated",
+            Some(&ctx.root_node_id),
+            json!({
+                "id": ids::provider_turn_item(&ctx.driver, &native_item_id),
+                "threadId": ctx.thread_id,
+                "runId": ctx.run_id,
+                "nodeId": ctx.root_node_id,
+                "providerThreadId": ctx.provider_thread_id,
+                "providerTurnId": ctx.provider_turn_id,
+                "nativeItemRef": null,
+                "parentItemId": null,
+                "ordinal": 0,
+                "status": "failed",
+                "title": title,
+                "startedAt": now,
+                "completedAt": now,
+                "updatedAt": now,
+                "type": "error",
+                "failure": failure,
+            }),
+        )
     }
 
     pub fn close_all_text(&mut self) -> Vec<Event> {
@@ -1214,6 +1259,82 @@ pub fn with_plan_step_durations(
     let mut plan = plan.clone();
     plan["steps"] = Value::Array(stamped);
     plan
+}
+
+/// `makeProviderFailure({message, code, class: "provider_error"})`.
+fn provider_failure(message: &str, code: Option<String>) -> Value {
+    let message = if message.trim().is_empty() {
+        "Provider turn failed."
+    } else {
+        message.trim()
+    };
+    json!({
+        "class": "provider_error",
+        "message": message.chars().take(4_096).collect::<String>(),
+        "code": code.map(|code| code.chars().take(128).collect::<String>()).filter(|code| !code.is_empty()),
+        "retryable": null,
+    })
+}
+
+/// A prompt that failed without an answer (`flavor.promptFailure` or `makeProviderFailure` over
+/// its cause): the agent process is gone, or it answered with a JSON-RPC error.
+pub fn prompt_failure(kind: FlavorKind, error: &AcpError, exit_status: &str) -> Value {
+    match error {
+        AcpError::Rpc { code, message } => request_failure(kind, *code, message),
+        AcpError::Closed | AcpError::Spawn(_) => provider_failure(
+            &format!(
+                "The provider process exited{exit_status}. Check the server logs for the provider's output, then retry the turn."
+            ),
+            None,
+        ),
+    }
+}
+
+/// An `AcpRequestError`: Kiro and registry agents show the agent's text; other agents show
+/// T3's own text, the sign-in hint for ACP's reserved `auth_required` (-32000).
+fn request_failure(kind: FlavorKind, code: i64, message: &str) -> Value {
+    match kind {
+        FlavorKind::Kiro | FlavorKind::Generic => provider_failure(message, Some(code.to_string())),
+        FlavorKind::Fx if code == -32000 => provider_failure(
+            "The provider needs you to sign in. Sign in from its provider settings or with its own CLI or app, then retry the turn.",
+            None,
+        ),
+        FlavorKind::Fx => provider_failure("", None),
+    }
+}
+
+/// `stopReasonFailure`: the failure a prompt's answer reports, if it ended the turn unfinished.
+pub fn stop_reason_failure(kind: FlavorKind, result: &Value) -> Option<Value> {
+    let message = match result["stopReason"].as_str() {
+        Some("error") => {
+            let error = &result["error"];
+            let code = error["code"].as_i64();
+            let message = error["message"].as_str();
+            return Some(match kind {
+                FlavorKind::Kiro | FlavorKind::Generic => request_failure(
+                    kind,
+                    code.unwrap_or(-32603),
+                    message.unwrap_or("Provider turn failed."),
+                ),
+                FlavorKind::Fx => provider_failure(
+                    message.unwrap_or_default(),
+                    code.map(|code| code.to_string()),
+                ),
+            });
+        }
+        Some("refusal") => {
+            "The agent refused this request. The agent's next turn won't include this message or its reply."
+        }
+        Some("max_tokens") => "The agent stopped because its reply reached the output token limit.",
+        Some("max_turn_requests") => {
+            "The agent stopped because it reached its request limit for this turn."
+        }
+        _ => return None,
+    };
+    Some(provider_failure(
+        message,
+        result["stopReason"].as_str().map(str::to_owned),
+    ))
 }
 
 #[cfg(test)]

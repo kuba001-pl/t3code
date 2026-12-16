@@ -10,11 +10,13 @@
 pub mod acp;
 pub mod acp_adapter;
 pub mod acp_flavor;
+pub mod attachments;
 pub mod child;
 mod rollback;
 pub use rollback::RollbackTarget;
 pub mod claude;
 pub mod claude_adapter;
+mod claude_attachments;
 pub mod codex;
 pub mod codex_adapter;
 pub mod cursor;
@@ -167,9 +169,15 @@ struct Session {
     prompt_ids: bool,
     /// `nextElicitationOrdinal`.
     elicitations: Arc<std::sync::atomic::AtomicUsize>,
+    /// `acpSupportsImagePrompts`: the agent negotiated `promptCapabilities.image`.
+    image_prompts: bool,
     /// Force stop killed the agent: its turn waits for the force stop's settlement instead of
     /// failing the run.
     force_stopped: AtomicBool,
+    /// The agent process exited and its `launch` phase was recorded.
+    gone: AtomicBool,
+    /// Flips once a force stop released the killed session (recorded it stopped).
+    released: tokio::sync::watch::Sender<bool>,
 }
 
 impl Session {
@@ -201,6 +209,8 @@ struct ActiveTurn {
     pending: Mutex<HashMap<String, PendingRequest>>,
     /// Flips once the turn's terminal events are written (`interruptAndAwaitTerminal`).
     ended: tokio::sync::watch::Sender<bool>,
+    /// The turn wrote what it reports before a force stop settles the run.
+    exit_reported: tokio::sync::watch::Sender<bool>,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -228,6 +238,15 @@ pub struct Providers {
     pub suggestions: Arc<suggestions::PromptSuggestions>,
 }
 
+/// The steering message `providerTurnControl.steer` hands an adapter
+/// (`ProviderAdapterV2SteerInput`): its text, attachments and the model it asks for.
+pub struct SteerMessage {
+    pub message_id: String,
+    pub text: String,
+    pub attachments: Vec<Value>,
+    pub model_selection: Option<Value>,
+}
+
 /// Everything a run start reads, in one snapshot.
 pub(crate) struct RunStartContext {
     pub thread_id: String,
@@ -241,6 +260,8 @@ pub(crate) struct RunStartContext {
     pub session_payload: Option<Value>,
     pub cwd: String,
     pub text: String,
+    /// The user message's attachments (`message.attachments`).
+    pub attachments: Vec<Value>,
     pub runtime_mode: String,
     pub interaction_mode: String,
     pub provider_turn_ordinal: i64,
@@ -337,7 +358,7 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
     )
     .map_err(|refusal| failed(refusal.0))?;
     let cwd = str_field(&thread, "worktreePath").map_or(root_dir, str::to_owned);
-    let text: String = connection
+    let message = connection
         .query_row(
             "SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id = ?1",
             [str_field(&run, "userMessageId").unwrap_or_default()],
@@ -345,14 +366,19 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
         )
         .optional()?
         .and_then(|payload| parse_payload(&payload).ok())
-        .and_then(|message| str_field(&message, "text").map(str::to_owned))
-        .unwrap_or_default();
+        .unwrap_or(Value::Null);
+    let attachments = attachments::of_message(&message);
+    let text = str_field(&message, "text").unwrap_or_default().to_owned();
     // A turn asked for a result is told its shape and how to hand it back.
     let text = match run.get("outputSchema").filter(|schema| schema.is_object()) {
-        Some(schema) if !crate::orchestration::output::is_provider_command(&text, 0) => format!(
-            "{text}\n\n{}",
-            crate::orchestration::output::instructions(schema)
-        ),
+        Some(schema)
+            if !crate::orchestration::output::is_provider_command(&text, attachments.len()) =>
+        {
+            format!(
+                "{text}\n\n{}",
+                crate::orchestration::output::instructions(schema)
+            )
+        }
         _ => text,
     };
     let provider_turn_ordinal: i64 = connection.query_row(
@@ -379,6 +405,7 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
         session_payload,
         cwd,
         text,
+        attachments,
         provider_turn_ordinal,
         project_id: str_field(&thread, "projectId")
             .unwrap_or_default()
@@ -637,12 +664,17 @@ impl Providers {
             .unwrap_or_else(|| ids::provider_session(&instance_id, &start.thread_id));
         let model = start.model().to_owned();
         let mut events = Vec::new();
-        let existing = self
-            .sessions
-            .lock()
-            .await
-            .get(&provider_session_id)
-            .cloned();
+        let existing = {
+            let mut sessions = self.sessions.lock().await;
+            // An agent a force stop killed and left unreleased is replaced.
+            if sessions
+                .get(&provider_session_id)
+                .is_some_and(|session| session.force_stopped.load(Ordering::SeqCst))
+            {
+                sessions.remove(&provider_session_id);
+            }
+            sessions.get(&provider_session_id).cloned()
+        };
         let session = match existing {
             Some(session) => {
                 // The live session's own snapshot, not the projection row with its defaults.
@@ -730,6 +762,11 @@ impl Providers {
                 .map_err(|error| failed(error.to_string()))?;
         }
 
+        // The prompt resolves before the turn is installed, so a bad attachment cannot strand it.
+        let text = handoffs.prompt(&start.text);
+        let prompt = self
+            .acp_prompt(&session, &start, &model, &text)
+            .map_err(failed)?;
         let native_turn_id = format!(
             "{}:turn:{}",
             session.native_id(),
@@ -800,6 +837,7 @@ impl Providers {
             interrupt: interrupt_tx,
             pending: Mutex::new(HashMap::new()),
             ended: tokio::sync::watch::channel(false).0,
+            exit_reported: tokio::sync::watch::channel(false).0,
         });
         *lock(&session.active) = Some(active.clone());
         let turn = TurnStart {
@@ -810,8 +848,6 @@ impl Providers {
             native_prompt_id: None,
         };
         session.turns.fetch_add(1, Ordering::Relaxed);
-        let text = handoffs.prompt(&start.text);
-        let prompt = self.acp_prompt(&session, &start, &model, &text);
         tokio::spawn(run_turn(
             self.clone(),
             session,
@@ -824,15 +860,25 @@ impl Providers {
         Ok(())
     }
 
-    /// `resolvePromptParts`: the user's text wrapped in T3's instructions while the agent lacks
-    /// them, and the runtime notes appended until the agent has this text of them.
+    /// `resolvePromptParts`: the user's text (with attachment paths) wrapped in T3's instructions
+    /// while the agent lacks them, native images when it takes them, and the runtime notes
+    /// appended until the agent has this text of them.
     fn acp_prompt(
         &self,
         session: &Session,
         start: &RunStartContext,
         model: &str,
-        text: &str,
-    ) -> AcpPrompt {
+        user_text: &str,
+    ) -> Result<AcpPrompt, String> {
+        let dir = self.engine.config.attachments_dir();
+        let text = &attachments::text_with_paths(user_text, &start.attachments, &dir);
+        // Without image prompts the saved path in the text is how the agent reaches the image.
+        let images = if session.image_prompts {
+            attachments::native_images(&dir, &start.attachments)
+                .map_err(|error| error.detail(false))?
+        } else {
+            Vec::new()
+        };
         let mcp = self.mcp.read(&start.thread_id);
         let state = acp_flavor::instruction_state(
             &session.flavor,
@@ -847,7 +893,7 @@ impl Providers {
             .unwrap_or("off");
         let notes = acp_flavor::runtime_notes(&session.flavor, model, mcp.is_some(), feedback);
         let (previous_state, previous_notes) = lock(&session.delivered).clone();
-        let slash = text.trim_start().starts_with('/');
+        let slash = user_text.trim_start().starts_with('/');
         let wrapped =
             instructions::acp_prompt_with_instructions(text, &state, previous_state.as_ref());
         let send_notes = !slash && previous_notes.as_deref() != Some(notes.as_str());
@@ -855,14 +901,20 @@ impl Providers {
         if !wrapped.is_empty() {
             blocks.push(json!({"type": "text", "text": wrapped}));
         }
+        blocks.extend(images.into_iter().map(
+            |image| json!({"type": "image", "data": image.data, "mimeType": image.mime_type}),
+        ));
+        if blocks.is_empty() {
+            return Err("ACP turn requires non-empty text or attachments".into());
+        }
         if send_notes {
             blocks.push(json!({"type": "text", "text": notes}));
         }
-        AcpPrompt {
+        Ok(AcpPrompt {
             blocks,
-            state: (wrapped != text).then_some(state),
+            state: (wrapped != *text).then_some(state),
             notes: send_notes.then_some(notes),
-        }
+        })
     }
 
     async fn open_session(
@@ -1048,7 +1100,10 @@ impl Providers {
             mcp_over_acp,
             can_close: !initialize["agentCapabilities"]["sessionCapabilities"]["close"].is_null(),
             elicitations: Arc::default(),
+            image_prompts: initialize["agentCapabilities"]["promptCapabilities"]["image"] == true,
             force_stopped: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
+            released: tokio::sync::watch::channel(false).0,
             prompt_ids: flavor_kind == acp_flavor::FlavorKind::Kiro
                 && initialize["agentCapabilities"]["sessionCapabilities"]["fork"]["_meta"]["kiro"]
                     ["messageId"]
@@ -1077,8 +1132,8 @@ impl Providers {
                     (None, _) => {}
                 }
             }
-            // The agent exited on its own: forget the session so the next turn starts a new one,
-            // and record it stopped (`handleRuntimeTermination`).
+            // The agent exited on its own (`handleRuntimeTermination`): the session stays
+            // recorded, marked for a new agent at the next turn, which starts a new one.
             if let Some(providers) = providers.upgrade() {
                 let mut sessions = providers.sessions.lock().await;
                 let exited = sessions
@@ -1086,15 +1141,20 @@ impl Providers {
                     .filter(|live| Weak::ptr_eq(&Arc::downgrade(live), &routed))
                     .cloned();
                 if let Some(session) = exited {
-                    sessions.remove(&routed_session_id);
-                    drop(sessions);
-                    // The turn it ran settles first.
-                    let active = lock(&session.active).clone();
-                    if let Some(active) = active {
-                        let mut ended = active.ended.subscribe();
-                        let _ = ended.wait_for(|ended| *ended).await;
+                    // A force stop releases the session itself once it settled the run.
+                    if !session.force_stopped.load(Ordering::SeqCst) {
+                        sessions.remove(&routed_session_id);
                     }
-                    providers.record_stopped(&session).await;
+                    drop(sessions);
+                    if let Some(bridge) = &session.mcp_over_acp {
+                        bridge.dispose().await;
+                    }
+                    if !session.gone.swap(true, Ordering::SeqCst) {
+                        let event = launch_phase(&session);
+                        if let Err(error) = providers.engine.write(vec![event], Vec::new()).await {
+                            eprintln!("provider: failed to record the agent's exit: {error}");
+                        }
+                    }
                 }
             }
         });
@@ -1221,16 +1281,46 @@ impl Providers {
         &self,
         provider_session_id: &str,
         provider_turn_id: &str,
-        message_id: &str,
-        text: &str,
+        message: &SteerMessage,
     ) -> Result<(), String> {
         if let Some(result) = self
             .opencode
-            .steer(provider_session_id, provider_turn_id, message_id, text)
+            .steer(provider_session_id, provider_turn_id, message)
             .await
         {
             return result;
         }
+        let attachments_dir = self.engine.config.attachments_dir();
+        if let Some(result) = self
+            .pi
+            .steer(
+                provider_session_id,
+                provider_turn_id,
+                message,
+                &attachments_dir,
+            )
+            .await
+        {
+            return result;
+        }
+        if let Some(result) = self
+            .muse
+            .steer(
+                provider_session_id,
+                provider_turn_id,
+                message,
+                &attachments_dir,
+            )
+            .await
+        {
+            return result;
+        }
+        // The live run already has the runtime instructions from startTurn.
+        let text = attachments::text_with_paths(
+            &message.text,
+            &message.attachments,
+            &self.engine.config.attachments_dir(),
+        );
         match self
             .cursor
             .steer(provider_session_id, provider_turn_id, text)
@@ -1248,6 +1338,8 @@ impl Providers {
         let mut ids: Vec<String> = self.sessions.lock().await.keys().cloned().collect();
         ids.extend(self.cursor.live_ids().await);
         ids.extend(self.opencode.live_ids().await);
+        ids.extend(self.pi.live_ids().await);
+        ids.extend(self.muse.live_ids().await);
         ids
     }
 
@@ -1267,22 +1359,33 @@ impl Providers {
     }
 
     /// Force stop's `agentScope.kill`: the agent processes serving only `thread_id` among
-    /// `provider_session_ids` are killed at once and their sessions recorded stopped. Codex's
-    /// shared app-server is never killed for one thread. Whether any process was killed.
+    /// `provider_session_ids` are killed at once; an ACP session is recorded stopped when the
+    /// force stop releases it ([`Self::detach`]). Codex's shared app-server is never killed for
+    /// one thread. Whether any process was killed.
     pub async fn kill_thread(&self, thread_id: &str, provider_session_ids: &[String]) -> bool {
         let mut killed = false;
         for id in provider_session_ids {
             let session = {
-                let mut sessions = self.sessions.lock().await;
+                let sessions = self.sessions.lock().await;
                 match sessions.get(id) {
-                    Some(session) if session.thread_id == thread_id => sessions.remove(id),
+                    Some(session) if session.thread_id == thread_id => Some(session.clone()),
                     _ => None,
                 }
             };
+            // The session stays until the force stop releases it, after settling the run.
             if let Some(session) = session {
                 session.force_stopped.store(true, Ordering::SeqCst);
+                let active = lock(&session.active).clone();
                 session.client.kill().await;
-                self.record_stopped(&session).await;
+                // Its turn reports the dead agent before the force stop settles the run.
+                if let Some(active) = active {
+                    let mut reported = active.exit_reported.subscribe();
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        reported.wait_for(|reported| *reported),
+                    )
+                    .await;
+                }
                 killed = true;
             } else if self.claude.detach(id).await
                 || self.pi.detach(id).await
@@ -1327,20 +1430,7 @@ impl Providers {
         if let Some(bridge) = &session.mcp_over_acp {
             bridge.dispose().await;
         }
-        let mut payload = lock(&session.payload).clone();
-        let now = now_iso();
-        payload["status"] = json!("stopped");
-        payload["updatedAt"] = json!(now);
-        let driver = str_field(&payload, "driver").map(str::to_owned);
-        let instance = str_field(&payload, "providerInstanceId").map(str::to_owned);
-        let event = Event::new(
-            &session.thread_id,
-            "provider-session.updated",
-            &now,
-            payload,
-        )
-        .driver(driver.as_deref())
-        .instance(instance.as_deref());
+        let event = session_update(session, |payload| payload["status"] = json!("stopped"));
         if let Err(error) = self.engine.write(vec![event], Vec::new()).await {
             eprintln!("provider: failed to record the idle stop: {error}");
         }
@@ -1364,6 +1454,11 @@ impl Providers {
             let session = self.sessions.lock().await.remove(provider_session_id);
             if let Some(session) = session {
                 session.close().await;
+                // Force stop's release (`releaseEntry`, `manual_shutdown`).
+                if session.force_stopped.load(Ordering::SeqCst) {
+                    self.record_stopped(&session).await;
+                    let _ = session.released.send(true);
+                }
             }
         }
         if revoke_mcp {
@@ -1438,6 +1533,8 @@ fn coalesce(events: Vec<Event>) -> Vec<Event> {
 
 enum Batch {
     Write(Vec<Event>, Vec<Effect>),
+    /// Answered once everything queued before it is committed.
+    Flush(tokio::sync::oneshot::Sender<()>),
     /// A held snapshot's first sighting reserves its item's position, so text that streams
     /// before a tool call stays ahead of it (`reservedHeldTurnItemIds`).
     Reserve {
@@ -1464,6 +1561,64 @@ fn streamed_item(event: &Event) -> Option<&str> {
         )
         && event.payload["streaming"] == true;
     held.then(|| str_field(&event.payload, "id")).flatten()
+}
+
+/// `ProviderEventIngestor`'s `steer.updated`: the steered message's timeline item follows the
+/// provider reading it. One read at prompt start moves after what the turn already wrote.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn steer_item_update(
+    engine: &Engine,
+    thread_id: &str,
+    run_id: &str,
+    message_id: &str,
+    status: &str,
+    at_prompt_start: bool,
+    driver: &str,
+    instance_id: &str,
+) -> Option<Event> {
+    let item_id = ids::user_turn_item(message_id);
+    let mut item = engine
+        .read(move |connection| {
+            read_payload(
+                connection,
+                "orchestration_v2_projection_turn_items",
+                "turn_item_id",
+                &item_id,
+            )
+        })
+        .await
+        .ok()
+        .flatten()?;
+    let kind = str_field(&item, "type").unwrap_or_default().to_owned();
+    let current = str_field(&item, "status").unwrap_or_default();
+    if !matches!(kind.as_str(), "user_message" | "notification")
+        || str_field(&item, "runId") != Some(run_id)
+        || current == status
+        || !matches!(current, "pending" | "completed")
+    {
+        return None;
+    }
+    let now = now_iso();
+    item["status"] = json!(status);
+    item["completedAt"] = if status == "pending" {
+        Value::Null
+    } else {
+        json!(now)
+    };
+    item["updatedAt"] = json!(now);
+    let node_id = str_field(&item, "nodeId").map(str::to_owned);
+    let event = Event::new(thread_id, "turn-item.updated", &now, item)
+        .run(Some(run_id))
+        .node(node_id.as_deref())
+        .driver(Some(driver))
+        .instance(Some(instance_id));
+    Some(
+        if status == "completed" && at_prompt_start && kind == "user_message" {
+            event.move_to_end()
+        } else {
+            event
+        },
+    )
 }
 
 /// A turn's commit queue: events pass the run's assistant streaming filter and go out in
@@ -1500,6 +1655,13 @@ impl Writer {
         if !events.is_empty() {
             send(&self.gate, self.epoch, &self.wake, events, Vec::new());
         }
+    }
+
+    /// Waits until everything emitted so far is committed.
+    pub async fn flush(&self) {
+        let (done, committed) = tokio::sync::oneshot::channel();
+        let _ = lock(&self.gate).tx.send(Batch::Flush(done));
+        let _ = committed.await;
     }
 
     /// Queues the last batch and waits until everything is committed. Settling the run closes
@@ -1632,6 +1794,7 @@ async fn write_loop(engine: Arc<Engine>, mut rx: mpsc::UnboundedReceiver<Batch>)
                                 run_id.as_deref(),
                                 None,
                                 false,
+                                false,
                             )
                             .map(|_| ((), None))
                         })
@@ -1639,6 +1802,10 @@ async fn write_loop(engine: Arc<Engine>, mut rx: mpsc::UnboundedReceiver<Batch>)
                     if let Err(error) = reserved {
                         eprintln!("provider: failed to reserve a turn item position: {error}");
                     }
+                }
+                Batch::Flush(done) => {
+                    commit(&engine, &mut events, &mut effects).await;
+                    let _ = done.send(());
                 }
             }
         }
@@ -1836,6 +2003,30 @@ impl Drop for KillOnDrop {
     }
 }
 
+/// `reportRuntimeGone`: the agent exited, so the next turn launches a new one.
+fn launch_phase(session: &Session) -> Event {
+    session_update(session, |payload| payload["startupPhase"] = json!("launch"))
+}
+
+/// The session record as last committed, changed by `change`, as a `provider-session.updated`.
+fn session_update(session: &Session, change: impl FnOnce(&mut Value)) -> Event {
+    let mut payload = lock(&session.payload).clone();
+    let now = now_iso();
+    change(&mut payload);
+    payload["updatedAt"] = json!(now);
+    let payload = canonical_session(payload);
+    let driver = str_field(&payload, "driver").map(str::to_owned);
+    let instance = str_field(&payload, "providerInstanceId").map(str::to_owned);
+    Event::new(
+        &session.thread_id,
+        "provider-session.updated",
+        &now,
+        payload,
+    )
+    .driver(driver.as_deref())
+    .instance(instance.as_deref())
+}
+
 /// A turn's `session/prompt` content and what it delivers once the agent takes it.
 struct AcpPrompt {
     blocks: Vec<Value>,
@@ -1937,43 +2128,45 @@ async fn run_turn(
             }
         }
     }
-    if outcome.is_err() && !settled_by_stop && session.force_stopped.load(Ordering::SeqCst) {
-        settled_by_stop = tokio::time::timeout(Duration::from_secs(10), &mut stopped)
-            .await
-            .is_ok();
-    }
-    *lock(&session.active) = None;
-    // Cancelled, refused or failed prompts may have been dropped: their notes go out again.
-    if let Ok(result) = &outcome
-        && !matches!(
-            result["stopReason"].as_str(),
-            Some("cancelled" | "refusal" | "error")
-        )
-    {
-        let mut delivered = lock(&session.delivered);
-        if let Some(state) = prompt_parts.state {
-            delivered.0 = Some(state);
-        }
-        if let Some(notes) = prompt_parts.notes {
-            delivered.1 = Some(notes);
-        }
-    }
+    let kind = session.flavor.kind;
+    let failure = match &outcome {
+        _ if turn.interrupted => None,
+        Ok(result) => acp_adapter::stop_reason_failure(kind, result),
+        Err(error) => Some(acp_adapter::prompt_failure(
+            kind,
+            error,
+            &client.exit_status(),
+        )),
+    };
     let status = match &outcome {
-        Ok(result) => match result["stopReason"].as_str() {
-            Some("end_turn") | None => "completed",
-            Some("cancelled") if turn.interrupted => "interrupted",
-            Some("cancelled") => "cancelled",
-            Some(_) => "failed",
-        },
-        Err(_) => "failed",
+        _ if turn.interrupted => "interrupted",
+        _ if failure.is_some() => "failed",
+        Ok(result) if result["stopReason"] == "cancelled" => "cancelled",
+        _ => "completed",
     };
     // A turn the shutdown's kill ended reports nothing: the release and the shutdown reconcile
     // settle it (`server_shutdown`).
     if outcome.is_err() && providers.closing.load(Ordering::SeqCst) {
+        *lock(&session.active) = None;
         writer.finish(Vec::new(), Vec::new()).await;
         return;
     }
-    let mut events = turn.close_all_text();
+    let force_stopped = session.force_stopped.load(Ordering::SeqCst);
+    // The agent process is gone (crashed or force stopped): its open tools fail and its
+    // unanswered questions and approvals are cancelled (`clearTerminatedBackgroundWork`).
+    let gone = matches!(outcome, Err(acp::AcpError::Closed)) && !turn.interrupted;
+    let mut events = Vec::new();
+    if gone {
+        if !session.gone.swap(true, Ordering::SeqCst) {
+            emit(vec![launch_phase(&session)]);
+        }
+        events.extend(turn.fail_open_tools());
+        let pending: Vec<PendingRequest> = lock(&active.pending).drain().map(|(_, p)| p).collect();
+        for request in pending {
+            events.extend(turn.cancel_events(&request));
+        }
+    }
+    events.extend(turn.close_all_text());
     if status == "interrupted" {
         events.extend(turn.interrupt_open_tools());
     }
@@ -1992,7 +2185,7 @@ async fn run_turn(
     let mut turn_thread = start.turn_thread.clone();
     turn_thread["updatedAt"] = json!(completed_at);
     let started = &start.started;
-    let terminal = vec![
+    let mut terminal = vec![
         started
             .tag(Event::new(
                 &started.thread_id,
@@ -2010,6 +2203,50 @@ async fn run_turn(
             ))
             .driver(Some(&started.driver)),
     ];
+    if let Some(failure) = failure {
+        terminal.push(turn.failure_item(failure));
+    }
+    // A force-stopped agent's turn ends before the force stop settles the run; its failure row
+    // follows the settlement.
+    if outcome.is_err() && !settled_by_stop && force_stopped {
+        if gone {
+            let mut failed_turn = terminal[0].clone();
+            failed_turn.id = ids::event();
+            events.push(failed_turn);
+            emit(std::mem::take(&mut events));
+            writer.flush().await;
+            terminal.retain(|event| event.kind != "provider-thread.updated");
+        }
+        let _ = active.exit_reported.send(true);
+        settled_by_stop = tokio::time::timeout(Duration::from_secs(10), &mut stopped)
+            .await
+            .is_ok();
+        // The force stop releases the session right after settling; the failure row follows.
+        if gone && settled_by_stop {
+            let mut released = session.released.subscribe();
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                released.wait_for(|released| *released),
+            )
+            .await;
+        }
+    }
+    *lock(&session.active) = None;
+    // Cancelled, refused or failed prompts may have been dropped: their notes go out again.
+    if let Ok(result) = &outcome
+        && !matches!(
+            result["stopReason"].as_str(),
+            Some("cancelled" | "refusal" | "error")
+        )
+    {
+        let mut delivered = lock(&session.delivered);
+        if let Some(state) = prompt_parts.state {
+            delivered.0 = Some(state);
+        }
+        if let Some(notes) = prompt_parts.notes {
+            delivered.1 = Some(notes);
+        }
+    }
     if superseded(&engine, started).await {
         // The run moved to another attempt (a steering restart): only this turn ends.
         events.extend(terminal.into_iter().take(1));
@@ -2028,6 +2265,7 @@ async fn run_turn(
         events.extend(finalize(&engine, started, status, terminal).await);
         writer.finish(events, checkpoint_effects(started)).await;
     }
+    let _ = active.exit_reported.send(true);
     let _ = active.ended.send(true);
     let generation = session.turns.load(Ordering::Relaxed);
     tokio::spawn(async move {

@@ -23,6 +23,8 @@ pub struct Event {
     pub provider_instance_id: Option<String>,
     /// Ends runtime state no work is driving: the records change, the thread's activity does not.
     pub cleanup: bool,
+    /// A steer the provider read at prompt start: its item moves to the end (`moveTurnItemToEnd`).
+    pub move_to_end: bool,
     pub occurred_at: String,
     pub payload: Value,
 }
@@ -43,6 +45,7 @@ impl Event {
             driver: None,
             provider_instance_id: None,
             cleanup: false,
+            move_to_end: false,
             occurred_at: occurred_at.to_owned(),
             payload,
         }
@@ -70,6 +73,11 @@ impl Event {
 
     pub fn cleanup(mut self) -> Self {
         self.cleanup = true;
+        self
+    }
+
+    pub fn move_to_end(mut self) -> Self {
+        self.move_to_end = true;
         self
     }
 
@@ -422,6 +430,7 @@ fn normalize_ordinals(connection: &Connection, events: Vec<Event>) -> rusqlite::
                     run_id.as_deref(),
                     run_ordinal,
                     str_field(&event.payload, "status") == Some("pending"),
+                    event.move_to_end,
                 )?;
                 event.payload["ordinal"] = json!(ordinal);
             }
@@ -437,6 +446,7 @@ pub fn allocate_position(
     run_id: Option<&str>,
     run_ordinal: Option<i64>,
     keep_existing: bool,
+    move_to_end: bool,
 ) -> rusqlite::Result<i64> {
     let existing: Option<i64> = connection
         .query_row(
@@ -461,7 +471,9 @@ pub fn allocate_position(
     let lower = run_ordinal.map_or(0, |ordinal| ordinal * 1_000_000);
     let upper = run_ordinal.map_or(999_999, |_| lower + 999_999);
     if let Some(current) = existing {
-        if keep_existing || run_ordinal.is_none() || (lower..=upper).contains(&current) {
+        if !move_to_end
+            && (keep_existing || run_ordinal.is_none() || (lower..=upper).contains(&current))
+        {
             return Ok(current);
         }
         connection.execute(

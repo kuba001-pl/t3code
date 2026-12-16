@@ -519,16 +519,40 @@ pub fn steer_into_run(
         &provider_session_id,
     )?
     .unwrap_or_default();
-    if input.model_selection != target["modelSelection"] {
+    let selection_changed =
+        !super::switch::same_selection(&target["modelSelection"], &input.model_selection);
+    let instance_changed = target["providerInstanceId"] != input.model_selection["instanceId"];
+    // `planSelectionTransition`: an ACP agent switches models only when its session says it can.
+    if selection_changed
+        && !instance_changed
+        && !matches!(
+            str_field(&session, "driver"),
+            Some("codex" | "claudeAgent" | "pi" | "muse" | "cursor" | "opencode")
+        )
+        && target["modelSelection"]["model"] != input.model_selection["model"]
+        && session["capabilities"]["sessions"]["supportsModelSwitchInSession"] != json!(true)
+    {
         return Err(Refusal(
-            "Changing the model while steering a turn is not supported by this server yet.".into(),
+            "The active ACP session does not expose a model-switch capability.".into(),
         ));
     }
     let turns = &session["capabilities"]["turns"];
     // A provider that cannot take attachments mid-turn restarts the turn for them.
     let attachments_need_restart =
         attachments > 0 && turns["activeSteeringAcceptsAttachments"] == json!(false);
-    if !steering_restarts(turns, force_restart || attachments_need_restart)? {
+    let refuse_switch = || {
+        Refusal(
+            "Changing the model while steering a turn is not supported by this server yet.".into(),
+        )
+    };
+    if selection_changed && instance_changed {
+        return Err(refuse_switch());
+    }
+    let restarts = steering_restarts(turns, force_restart || attachments_need_restart)?;
+    if selection_changed && restarts {
+        return Err(refuse_switch());
+    }
+    if !restarts {
         return steer_in_place(
             connection,
             input,
@@ -720,23 +744,30 @@ fn steer_in_place(
     let provider_turn_id = str_field(provider_turn, "id").unwrap_or_default();
     let now = crate::time::now_iso();
     let ordinal = commands::next_turn_item_ordinal(connection, thread_id)?;
-    let events = steering_message(
-        input,
-        target_id,
-        root_node_id,
-        Some(provider_turn_id),
-        provider_thread_id,
-        &now,
-        ordinal,
-    )
-    .into_iter()
-    .map(|event| {
-        event
-            .run(Some(target_id))
-            .node(Some(root_node_id))
-            .instance(instance.as_deref())
-    })
-    .collect();
+    // The picker's selection reaches the thread now; the provider applies it on its next turn.
+    let thread = mutations::load_thread(connection, thread_id)?;
+    let mut events: Vec<Event> =
+        super::switch::selection_event(&thread, &input.model_selection, &now)
+            .into_iter()
+            .collect();
+    events.extend(
+        steering_message(
+            input,
+            target_id,
+            root_node_id,
+            Some(provider_turn_id),
+            provider_thread_id,
+            &now,
+            ordinal,
+        )
+        .into_iter()
+        .map(|event| {
+            event
+                .run(Some(target_id))
+                .node(Some(root_node_id))
+                .instance(instance.as_deref())
+        }),
+    );
     let latest_run_ordinal: i64 = connection
         .query_row(
             "SELECT COALESCE(MAX(ordinal), 0) FROM orchestration_v2_projection_runs
