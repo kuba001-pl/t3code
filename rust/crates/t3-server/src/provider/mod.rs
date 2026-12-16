@@ -17,6 +17,10 @@ pub mod claude;
 pub mod claude_adapter;
 pub mod codex;
 pub mod codex_adapter;
+pub mod cursor;
+pub mod cursor_adapter;
+mod cursor_skills;
+pub mod cursor_worker;
 mod handoffs;
 pub mod instructions;
 pub mod mcp;
@@ -30,6 +34,7 @@ pub mod pi_launch;
 pub mod pi_rpc;
 pub mod status;
 mod status_advisory;
+mod status_cursor;
 mod status_flavors;
 mod status_merge;
 mod status_muse;
@@ -198,6 +203,7 @@ pub struct Providers {
     claude: claude::Sessions,
     pi: pi::Sessions,
     muse: muse::Sessions,
+    cursor: cursor::Sessions,
     /// Provider status probes for the config's provider list.
     pub status: Arc<status::Status>,
     /// Thread-bound credentials for T3's own MCP server.
@@ -539,6 +545,7 @@ impl Providers {
             claude: claude::Sessions::default(),
             pi: pi::Sessions::default(),
             muse: muse::Sessions::default(),
+            cursor: cursor::Sessions::default(),
             status,
             mcp: Arc::default(),
             closing: AtomicBool::new(false),
@@ -585,6 +592,7 @@ impl Providers {
             "claudeAgent" => claude::start_turn(self, start, run_id).await,
             "pi" => pi::start_turn(self, start, run_id).await,
             "muse" => muse::start_turn(self, start, run_id).await,
+            "cursor" => cursor::start_turn(self, start, run_id).await,
             _ => self.start_acp_turn(start, run_id, &driver).await,
         }
     }
@@ -1141,6 +1149,10 @@ impl Providers {
                 .muse
                 .interrupt(provider_session_id, provider_turn_id)
                 .await
+            || self
+                .cursor
+                .interrupt(provider_session_id, provider_turn_id)
+                .await
         {
             return Ok(());
         }
@@ -1155,7 +1167,9 @@ impl Providers {
 
     /// Live sessions (the ones `providerSessions.get` finds).
     pub async fn live_session_ids(&self) -> Vec<String> {
-        self.sessions.lock().await.keys().cloned().collect()
+        let mut ids: Vec<String> = self.sessions.lock().await.keys().cloned().collect();
+        ids.extend(self.cursor.live_ids().await);
+        ids
     }
 
     /// `providerTurnControl.interruptAndAwaitTerminal`: cancels the turn and returns once its
@@ -1231,6 +1245,7 @@ impl Providers {
             && !self.claude.detach(provider_session_id).await
             && !self.pi.detach(provider_session_id).await
             && !self.muse.detach(provider_session_id).await
+            && !self.cursor.detach(provider_session_id).await
         {
             let session = self.sessions.lock().await.remove(provider_session_id);
             if let Some(session) = session {
@@ -1266,6 +1281,7 @@ impl Providers {
         self.claude.shutdown().await;
         self.pi.shutdown().await;
         self.muse.shutdown().await;
+        self.cursor.shutdown().await;
     }
 }
 

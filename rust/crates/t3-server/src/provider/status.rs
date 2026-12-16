@@ -123,12 +123,11 @@ pub fn apply_presentation(provider: &mut Value, instance_id: &str, driver: &str)
         );
     }
     if driver == "cursor" {
-        object.insert(
-            "setup".into(),
-            json!({"canAuthenticate": true, "canInstall": false}),
-        );
+        object
+            .entry("setup")
+            .or_insert_with(|| json!({"canAuthenticate": true, "canInstall": false}));
         if let Some(Value::Object(auth)) = object.get_mut("auth") {
-            auth.insert("canLogout".into(), json!(true));
+            auth.entry("canLogout").or_insert(json!(true));
         }
     }
     if driver == "opencode" && !object.contains_key("usageLimits") {
@@ -175,6 +174,7 @@ pub fn apply_placeholder(provider: &mut Value, driver: &str, instance: Option<&V
                 provider["models"] = Value::Array(models);
             }
         }
+        "cursor" => super::status_cursor::initial(provider, instance),
         "antigravity" => {
             provider["auth"]["type"] = json!("oauth-personal");
             provider["workspaceSnapshots"] = json!([]);
@@ -233,7 +233,7 @@ fn runnable(driver: &str, config: &Value) -> bool {
     match driver {
         "codex" | "claudeAgent" => true,
         "acpRegistry" => str_field(config, "commandPath").is_some(),
-        "fx" | "kiro" | "pi" | "muse" => true,
+        "fx" | "kiro" | "pi" | "muse" | "cursor" => true,
         _ => false,
     }
 }
@@ -327,6 +327,7 @@ async fn probe_instance(placeholder: Value, instance: &Value, cwd: &Path) -> Val
             "kiro" => super::status_flavors::probe_kiro(instance, cwd).await,
             "pi" => super::status_pi::probe_pi(instance, cwd).await,
             "muse" => super::status_muse::probe_muse(instance, cwd).await,
+            "cursor" => super::status_cursor::probe_cursor(&instance_id, instance).await,
             _ => probe_binary_only(&driver, config, cwd).await,
         }
     })
