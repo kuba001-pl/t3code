@@ -31,6 +31,7 @@ impl Event {
     pub fn new(thread_id: &str, kind: &'static str, occurred_at: &str, payload: Value) -> Self {
         let payload = match kind {
             "run.created" | "run.updated" => super::commands::canonical_run(payload),
+            "subagent.updated" => super::delegation::canonical_subagent(payload),
             _ => payload,
         };
         Self {
@@ -269,12 +270,69 @@ pub fn latest_thread_sequence(connection: &Connection, thread_id: &str) -> rusql
     )
 }
 
+/// `OrchestrationEventStore`'s `promptHints`: the sequence of the last event that stored a task's
+/// full prompt, per thread, event type and task. Process memory, as in Node, so a restart stores
+/// the next prompt in full again.
+type PromptHints = (
+    std::collections::HashMap<String, i64>,
+    std::collections::VecDeque<String>,
+);
+static PROMPT_HINTS: std::sync::LazyLock<std::sync::Mutex<PromptHints>> =
+    std::sync::LazyLock::new(Default::default);
+const PROMPT_HINT_LIMIT: usize = 4096;
+
+/// The task a `subagent.updated` or subagent turn item carries, whose prompt repeats.
+fn prompt_key(event: &Event) -> Option<(String, String)> {
+    let task = match event.kind {
+        "subagent.updated" => &event.payload,
+        "turn-item.updated" if str_field(&event.payload, "type") == Some("subagent") => {
+            &event.payload
+        }
+        _ => return None,
+    };
+    let id = str_field(task, "id")?;
+    let prompt = str_field(task, "prompt")?.to_owned();
+    Some((format!("{}:{}:{id}", event.thread_id, event.kind), prompt))
+}
+
 fn append(
     connection: &Connection,
     event: &Event,
     command_id: Option<&str>,
 ) -> rusqlite::Result<i64> {
-    connection.query_row(
+    let prompt = prompt_key(event);
+    let hint = prompt.as_ref().and_then(|(key, _)| {
+        PROMPT_HINTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
+            .get(key)
+            .copied()
+    });
+    // Repeated progress prompts point at the anchor row that stored the prompt in full.
+    let payload = match (&prompt, hint) {
+        (Some((_, prompt)), Some(hint)) => {
+            let anchored: bool = connection.query_row(
+                "SELECT EXISTS (SELECT 1 FROM orchestration_events
+                   WHERE sequence = ?1 AND aggregate_kind = 'thread' AND stream_id = ?2
+                     AND json_type(payload_json, '$.promptSequence') IS NULL
+                     AND json_extract(payload_json, '$.prompt') = ?3)",
+                params![hint, event.thread_id, prompt],
+                |row| row.get(0),
+            )?;
+            if anchored {
+                let mut compact = event.payload.clone();
+                compact["prompt"] = json!("");
+                compact["promptSequence"] = json!(hint);
+                compact
+            } else {
+                event.payload.clone()
+            }
+        }
+        _ => event.payload.clone(),
+    };
+    let stores_full_prompt = payload.get("promptSequence").is_none();
+    let sequence = connection.query_row(
         "INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version,
            event_type, occurred_at, command_id, causation_event_id, correlation_id, actor_kind,
            payload_json, metadata_json, application_event_version)
@@ -289,11 +347,31 @@ fn append(
             event.kind,
             event.occurred_at,
             command_id,
-            event.payload.to_string(),
+            payload.to_string(),
             event.metadata().to_string(),
         ],
         |row| row.get(0),
-    )
+    )?;
+    if let Some((key, _)) = prompt {
+        let mut hints = PROMPT_HINTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (map, order) = &mut *hints;
+        let anchor = match hint {
+            Some(hint) if !stores_full_prompt => hint,
+            _ => sequence,
+        };
+        if map.insert(key.clone(), anchor).is_some() {
+            order.retain(|k| k != &key);
+        }
+        order.push_back(key);
+        if map.len() > PROMPT_HINT_LIMIT
+            && let Some(oldest) = order.pop_front()
+        {
+            map.remove(&oldest);
+        }
+    }
+    Ok(sequence)
 }
 
 fn enqueue(connection: &Connection, effects: &[Effect]) -> rusqlite::Result<()> {
@@ -456,6 +534,33 @@ fn touches_thread(kind: &str) -> bool {
     !(kind.starts_with("thread.") || kind.starts_with("provider-session."))
 }
 
+/// `keepRecordedRunField` / `keepRecordedRunOutput`: a lifecycle write carries the run as it
+/// was read, so fields other writes own (the completion cohort, cut background work, the
+/// explicit-queue mark, a submitted output) keep their recorded value when it leaves them out.
+static KEEP_RECORDED_RUN_FIELDS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let keep = |payload: String, path: &str| {
+        format!(
+            "CASE WHEN json_type(excluded.payload_json, '{path}') IS NULL
+               AND json_type(orchestration_v2_projection_runs.payload_json, '{path}') IS NOT NULL
+             THEN json_set({payload}, '{path}', orchestration_v2_projection_runs.payload_json -> '{path}')
+             ELSE {payload} END"
+        )
+    };
+    let fields = keep(
+        keep(
+            keep("excluded.payload_json".into(), "$.delegatedCompletion"),
+            "$.restartCancelledBackgroundWork",
+        ),
+        "$.explicitQueue",
+    );
+    format!(
+        "CASE WHEN json_type(orchestration_v2_projection_runs.payload_json, '$.output') IS NOT NULL
+         THEN json_set({fields}, '$.output',
+           json_extract(orchestration_v2_projection_runs.payload_json, '$.output'))
+         ELSE {fields} END"
+    )
+});
+
 /// `ProjectionStore.apply` for the event types this server emits.
 pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
     if event.kind == "thread.visit-recorded" {
@@ -554,7 +659,8 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
         }
         "run.created" | "run.updated" => {
             connection.execute(
-                "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider,
+                &format!(
+                    "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider,
                    provider_instance_id, provider_thread_id, status, requested_at, completed_at,
                    payload_json)
                  VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -563,7 +669,9 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
                    provider_instance_id = excluded.provider_instance_id,
                    provider_thread_id = excluded.provider_thread_id, status = excluded.status,
                    requested_at = excluded.requested_at, completed_at = excluded.completed_at,
-                   payload_json = excluded.payload_json",
+                   payload_json = {}",
+                    *KEEP_RECORDED_RUN_FIELDS
+                ),
                 params![
                     text(p, "id"),
                     text(p, "threadId"),
@@ -628,6 +736,60 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
                     text(p, "providerTurnId"),
                     text(p, "startedAt"),
                     text(p, "completedAt"),
+                    json
+                ],
+            )?;
+        }
+        "run.output-submitted" => {
+            // Only this field changes, so a concurrent lifecycle write is never regressed.
+            connection.execute(
+                "UPDATE orchestration_v2_projection_runs
+                 SET payload_json = json_set(payload_json, '$.output', json(?1))
+                 WHERE run_id = ?2 AND thread_id = ?3",
+                params![p["output"].to_string(), text(p, "runId"), event.thread_id],
+            )?;
+        }
+        "subagent.updated" => {
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_subagents (subagent_id, thread_id, run_id,
+                   parent_node_id, provider, driver, provider_instance_id, provider_thread_id,
+                   child_thread_id, origin, status, started_at, completed_at, updated_at,
+                   completion_delivery_state, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?5, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 ON CONFLICT(subagent_id) DO UPDATE SET thread_id = excluded.thread_id,
+                   run_id = excluded.run_id, parent_node_id = excluded.parent_node_id,
+                   provider = excluded.provider, driver = excluded.driver,
+                   provider_instance_id = excluded.provider_instance_id,
+                   provider_thread_id = excluded.provider_thread_id,
+                   child_thread_id = excluded.child_thread_id, origin = excluded.origin,
+                   status = excluded.status, started_at = excluded.started_at,
+                   completed_at = excluded.completed_at, updated_at = excluded.updated_at,
+                   completion_delivery_state = COALESCE(excluded.completion_delivery_state,
+                     orchestration_v2_projection_subagents.completion_delivery_state),
+                   payload_json = CASE
+                     WHEN json_type(excluded.payload_json, '$.completionDelivery') IS NULL
+                       AND json_type(orchestration_v2_projection_subagents.payload_json,
+                         '$.completionDelivery') IS NOT NULL
+                     THEN json_set(excluded.payload_json, '$.completionDelivery',
+                       json_extract(orchestration_v2_projection_subagents.payload_json,
+                         '$.completionDelivery'))
+                     ELSE excluded.payload_json
+                   END",
+                params![
+                    text(p, "id"),
+                    text(p, "threadId"),
+                    text(p, "runId"),
+                    text(p, "parentNodeId"),
+                    text(p, "providerInstanceId"),
+                    text(p, "driver"),
+                    text(p, "providerThreadId"),
+                    text(p, "childThreadId"),
+                    text(p, "origin"),
+                    text(p, "status"),
+                    text(p, "startedAt"),
+                    text(p, "completedAt"),
+                    text(p, "updatedAt"),
+                    text(&p["completionDelivery"], "state"),
                     json
                 ],
             )?;

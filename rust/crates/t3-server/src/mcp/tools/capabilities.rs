@@ -24,7 +24,7 @@ fn models(provider: &Value) -> Vec<&Value> {
 }
 
 /// `visibleModels`: the models the user has not hidden, in their chosen order.
-fn visible_models<'a>(provider: &'a Value, preferences: &Value) -> Vec<&'a Value> {
+pub(super) fn visible_models<'a>(provider: &'a Value, preferences: &Value) -> Vec<&'a Value> {
     let order: Vec<&str> = preferences["modelOrder"]
         .as_array()
         .into_iter()

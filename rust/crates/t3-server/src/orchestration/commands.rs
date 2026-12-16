@@ -369,11 +369,16 @@ pub fn decide_launch(
     {
         return Err(Refusal(format!("Thread {thread_id} already exists.")));
     }
-    let initial = launch
-        .initial_message
-        .as_ref()
-        .ok_or_else(|| Refusal("This server launches threads with a first message.".into()))?;
     let strategy = serde_json::to_value(&launch.workspace_strategy).map_err(json_error)?;
+    let Some(initial) = launch.initial_message.as_ref() else {
+        if strategy["type"] == "worktree" {
+            return Err(Refusal(
+                "A new-worktree launch without a first message is not available on this server yet."
+                    .into(),
+            ));
+        }
+        return decide_bare_launch(connection, launch, thread_id, &strategy, &root, settings);
+    };
     let instance_id = launch.model_selection.instance_id.clone();
     let driver = instance_driver(settings, &instance_id);
     let creation_source = enum_text(&launch.creation_source).unwrap_or_else(|| "web".into());
@@ -489,7 +494,14 @@ pub fn decide_launch(
         checkpoint_scope_id: None,
         now: &now,
     };
-    events.extend(start.events(Some(&strategy)));
+    let mut run_events = start.events(Some(&strategy));
+    if let Some(schema) = initial.extra.get("outputSchema").filter(|s| s.is_object())
+        && let Some(created) = run_events.iter_mut().find(|e| e.kind == "run.created")
+    {
+        created.payload["outputSchema"] = schema.clone();
+        created.payload = canonical_run(created.payload.take());
+    }
+    events.extend(run_events);
     let mut message_events = start.message_events();
     if let Some(sender) = initial
         .extra
@@ -542,6 +554,83 @@ pub fn decide_launch(
         .instance(Some(&instance_id)),
     );
     Ok(Plan { events, effects })
+}
+
+/// `thread.create` without an `initialMessage`: the thread alone; its workspace step follows.
+fn decide_bare_launch(
+    connection: &Connection,
+    launch: &ThreadLaunch,
+    thread_id: &str,
+    strategy: &Value,
+    root: &str,
+    settings: &Map<String, Value>,
+) -> Result<Plan, Refusal> {
+    let _ = (connection, settings);
+    let instance_id = launch.model_selection.instance_id.clone();
+    let created_by = match launch.extra.get("createdBy").and_then(Value::as_str) {
+        Some("agent") => "agent",
+        _ => "user",
+    };
+    let now = crate::time::now_iso();
+    let mut thread = json!({
+        "createdBy": created_by,
+        "creationSource": enum_text(&launch.creation_source).unwrap_or_else(|| "web".into()),
+        "id": thread_id,
+        "projectId": launch.project_id,
+        "title": launch.title,
+        "providerInstanceId": instance_id,
+        "modelSelection": serde_json::to_value(&launch.model_selection).map_err(json_error)?,
+        "runtimeMode": enum_text(&launch.runtime_mode),
+        "interactionMode": enum_text(&launch.interaction_mode),
+        "branch": launch_branch(strategy, root),
+        "worktreePath": strategy_worktree_path(strategy),
+        "pullRequests": [],
+        "activeProviderThreadId": null,
+        "lineage": {"parentThreadId": null, "relationshipToParent": null, "rootThreadId": thread_id},
+        "forkedFrom": null,
+        "createdAt": now,
+        "updatedAt": now,
+        "archivedAt": null,
+        "settledOverride": null,
+        "settledAt": null,
+        "snoozedUntil": null,
+        "snoozedAt": null,
+        "lastVisitedAt": null,
+    });
+    if launch.extra.get("titleRenamed") == Some(&json!(true)) {
+        thread["titleRenamed"] = json!(true);
+    }
+    if let Some(overrides) = launch.extra.get("toolOverrides").filter(|o| !o.is_null()) {
+        thread["toolOverrides"] = overrides.clone();
+    }
+    thread["deletedAt"] = Value::Null;
+    Ok(Plan {
+        events: vec![
+            Event::new(
+                thread_id,
+                "thread.created",
+                &now,
+                super::mutations::canonical_thread(thread),
+            )
+            .instance(Some(&instance_id)),
+        ],
+        effects: Vec::new(),
+    })
+}
+
+/// A bare launch's `:workspace` step: the thread records its branch and folder.
+pub fn decide_bare_workspace(connection: &Connection, thread_id: &str) -> Result<Plan, Refusal> {
+    let mut thread = thread(connection, thread_id)?;
+    let now = crate::time::now_iso();
+    thread["updatedAt"] = json!(now);
+    let instance = str_field(&thread, "providerInstanceId").map(str::to_owned);
+    Ok(Plan {
+        events: vec![
+            Event::new(thread_id, "thread.metadata-updated", &now, thread)
+                .instance(instance.as_deref()),
+        ],
+        effects: Vec::new(),
+    })
 }
 
 /// The launch's `:workspace` step (`thread.metadata.update` with the prepared branch and
@@ -1012,6 +1101,62 @@ pub(super) fn message_actor(command: &MessageDispatch) -> &'static str {
     }
 }
 
+/// The first send to a thread made without a message: a fresh provider thread and a run that
+/// starts at once, as `thread.create` with an `initialMessage` would have made them.
+fn decide_first_dispatch(
+    connection: &Connection,
+    command: &MessageDispatch,
+    thread: &Value,
+    settings: &Map<String, Value>,
+) -> Result<Plan, Refusal> {
+    let mut value = serde_json::to_value(command).map_err(json_error)?;
+    value["createdBy"] = json!(message_actor(command));
+    if value.get("modelSelection").is_none_or(Value::is_null) {
+        value["modelSelection"] = thread["modelSelection"].clone();
+    }
+    let instance = str_field(&value["modelSelection"], "instanceId")
+        .unwrap_or_default()
+        .to_owned();
+    let driver = instance_driver(settings, &instance);
+    let mut events = Vec::new();
+    let mut effects = Vec::new();
+    super::delegation::first_child_run(
+        connection,
+        thread,
+        &value,
+        &super::delegation::FirstRun {
+            command_id: &command.command_id,
+            message_id: &command.message_id,
+            text: &command.text,
+            driver: &driver,
+            instance: &instance,
+            sender: command.extra.get("senderThreadId").and_then(Value::as_str),
+        },
+        &mut events,
+        &mut effects,
+    )?;
+    Ok(Plan { events, effects })
+}
+
+/// The result schema a send asks for, refused when the message cannot carry it.
+fn output_schema(command: &MessageDispatch) -> Result<Option<Value>, Refusal> {
+    let Some(schema) = command.extra.get("outputSchema").filter(|s| s.is_object()) else {
+        return Ok(None);
+    };
+    match super::output::request_problem(schema, &command.text, command.attachments.len()) {
+        Some(problem) => Err(Refusal(problem)),
+        None => Ok(Some(schema.clone())),
+    }
+}
+
+/// A completion wake's `delegatedCompletion` (`MessageDispatch.delegatedCompletion`).
+fn delegated_completion(command: &MessageDispatch) -> Option<&Value> {
+    command
+        .extra
+        .get("delegatedCompletion")
+        .filter(|completion| completion.is_object())
+}
+
 pub fn decide_message_dispatch(
     connection: &Connection,
     command: &MessageDispatch,
@@ -1030,6 +1175,12 @@ pub fn decide_message_dispatch(
                 force_restart,
             } => decide_steer(connection, command, &target, force_restart, live_sessions),
         };
+    }
+    // A thread created without a first message has no provider thread until its first send.
+    if thread["activeProviderThreadId"].is_null()
+        && super::mutations::runs(connection, thread_id)?.is_empty()
+    {
+        return decide_first_dispatch(connection, command, &thread, settings);
     }
     let provider_thread_id = str_field(&thread, "activeProviderThreadId")
         .ok_or_else(|| Refusal("The thread has no provider thread to continue.".into()))?
@@ -1114,7 +1265,32 @@ pub fn decide_message_dispatch(
         .driver(driver.as_deref())
         .instance(Some(&instance_id)),
     );
-    events.extend(start.events(None));
+    let mut run_events = start.events(None);
+    let trigger = json!({
+        "createdBy": message_actor(command),
+        "creationSource": creation_source,
+        "senderThreadId": command.extra.get("senderThreadId"),
+        "notification": command.extra.get("notification"),
+        "delegatedCompletion": command.extra.get("delegatedCompletion"),
+    });
+    if let Some(started) = super::delivery::wake_work_started_at(
+        connection,
+        thread_id,
+        &trigger,
+        command.extra.contains_key("restartContinuationOfRunId"),
+        "immediate",
+    )? && let Some(created) = run_events.iter_mut().find(|e| e.kind == "run.created")
+    {
+        created.payload["workStartedAt"] = started;
+        created.payload = canonical_run(created.payload.take());
+    }
+    if let Some(schema) = output_schema(command)?
+        && let Some(created) = run_events.iter_mut().find(|e| e.kind == "run.created")
+    {
+        created.payload["outputSchema"] = schema;
+        created.payload = canonical_run(created.payload.take());
+    }
+    events.extend(run_events);
     if let Some(scope) = scope.as_mut() {
         scope["runId"] = json!(run);
         scope["nodeId"] = json!(node);
@@ -1126,7 +1302,57 @@ pub fn decide_message_dispatch(
                 .instance(Some(&instance_id)),
         );
     }
-    events.extend(start.message_events());
+    let mut message_events = start.message_events();
+    // The thread that sent it is on the message and its item (`senderThreadId`).
+    if let Some(sender) = command
+        .extra
+        .get("senderThreadId")
+        .filter(|s| s.is_string())
+    {
+        for event in &mut message_events {
+            if event.kind == "message.updated" {
+                event.payload["senderThreadId"] = sender.clone();
+                event.payload = super::delegation::canonical_message(event.payload.take());
+            } else if let Value::Object(fields) = &mut event.payload {
+                let mut ordered = Map::new();
+                for (key, value) in std::mem::take(fields) {
+                    let after = key == "messageId";
+                    ordered.insert(key, value);
+                    if after {
+                        ordered.insert("senderThreadId".into(), sender.clone());
+                    }
+                }
+                *fields = ordered;
+            }
+        }
+    }
+    if let Some(completion) = delegated_completion(command) {
+        let text = super::delivery::wake_message_text(connection, thread_id, completion)?;
+        let tasks = super::delegation::subagents(connection, thread_id)?;
+        let mut message = Value::Null;
+        for event in &mut message_events {
+            event.payload["text"] = json!(text);
+            if event.kind == "message.updated" {
+                event.payload["delegatedCompletion"] = completion.clone();
+                event.payload = super::delegation::canonical_message(event.payload.take());
+                message = event.payload.clone();
+            } else {
+                event.payload =
+                    super::notification::turn_item(event.payload.take(), &message, &tasks);
+            }
+        }
+    } else if let Some(notification) = command.extra.get("notification").filter(|n| n.is_object()) {
+        let message = json!({"notification": notification});
+        for event in &mut message_events {
+            if event.kind == "message.updated" {
+                event.payload["notification"] = notification.clone();
+                event.payload = super::delegation::canonical_message(event.payload.take());
+            } else {
+                event.payload = super::notification::turn_item(event.payload.take(), &message, &[]);
+            }
+        }
+    }
+    events.extend(message_events);
     effects.push(Effect {
         id: format!("effect:{}:provider-turn.start:{run}", command.command_id),
         command_id: command.command_id.clone(),
@@ -1354,6 +1580,9 @@ fn decide_queue_message(
     if queue_held {
         run["queueHeld"] = json!(true);
     }
+    if let Some(schema) = output_schema(command)? {
+        run["outputSchema"] = schema;
+    }
     for (key, value) in [
         ("queuePosition", json!(queue_position)),
         ("requestedAt", json!(now)),
@@ -1397,6 +1626,16 @@ fn decide_queue_message(
     if let Some(notification) = command.extra.get("notification").filter(|n| n.is_object()) {
         message["notification"] = notification.clone();
     }
+    if let Some(completion) = delegated_completion(command) {
+        message["text"] = json!(super::delivery::wake_message_text(
+            connection, thread_id, completion
+        )?);
+        message["delegatedCompletion"] = completion.clone();
+        if let Value::Object(fields) = &mut message {
+            fields.remove("followsThreadSelection");
+        }
+    }
+    let message = super::delegation::canonical_message(message);
     let tag = |event: Event| {
         event
             .run(Some(&run_id))
@@ -1586,6 +1825,11 @@ pub fn decide_start_next_queued(
     item["startedAt"] = json!(now);
     item["completedAt"] = json!(now);
     item["updatedAt"] = json!(now);
+    let item = super::notification::turn_item(
+        item,
+        &message,
+        &super::delegation::subagents(connection, thread_id)?,
+    );
     let mut run = queued.clone();
     // `queuedRunModelSelection`: a message that named no model runs on the thread's current pick
     // (switching instances needs a provider handoff, which this server does not port).
@@ -1602,6 +1846,21 @@ pub fn decide_start_next_queued(
     run["queuePosition"] = Value::Null;
     run["startedAt"] = Value::Null;
     run["contextHandoffId"] = Value::Null;
+    let delivery = if queued["queueHeld"] == true {
+        "explicit-queue"
+    } else {
+        "automatic-queue"
+    };
+    if let Some(started) = super::delivery::wake_work_started_at(
+        connection,
+        thread_id,
+        &message,
+        queued.get("restartContinuationOfRunId").is_some(),
+        delivery,
+    )? {
+        run["workStartedAt"] = started;
+    }
+    let run = canonical_run(run);
     let tag = |event: Event| {
         event
             .run(Some(&run_id))
@@ -1771,12 +2030,18 @@ pub fn decide_respond(
             .and_then(Value::as_str)
             .unwrap_or("web")
             .to_owned();
+        let created_by = match command.extra.get("createdBy").and_then(Value::as_str) {
+            Some("agent") => "agent",
+            _ => "user",
+        };
         events.push(
             Event::new(
                 thread_id,
                 "message.updated",
                 &now,
                 json!({
+                    "createdBy": created_by,
+                    "creationSource": creation_source,
                     "id": message_id,
                     "threadId": thread_id,
                     "runId": run_id,
@@ -1785,8 +2050,6 @@ pub fn decide_respond(
                     "text": text,
                     "attachments": [],
                     "streaming": false,
-                    "createdBy": "user",
-                    "creationSource": creation_source,
                     "createdAt": now,
                     "updatedAt": now,
                 }),
@@ -1814,13 +2077,13 @@ pub fn decide_respond(
                     "startedAt": now,
                     "completedAt": now,
                     "updatedAt": now,
+                    "createdBy": created_by,
+                    "creationSource": creation_source,
                     "type": "user_message",
                     "messageId": message_id,
                     "inputIntent": "steer",
                     "text": text,
                     "attachments": [],
-                    "createdBy": "user",
-                    "creationSource": creation_source,
                 }),
             )
             .run(run_id.as_deref())

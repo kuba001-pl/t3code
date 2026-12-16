@@ -239,7 +239,7 @@ async fn set_group(
 
 /// `groupSpawnedThread` for a single launch: an ungrouped parent joins a new group first, and
 /// leaves it again when the child cannot join.
-async fn group_spawned_thread(state: &SharedState, parent_id: &str, child_id: &str) {
+pub(super) async fn group_spawned_thread(state: &SharedState, parent_id: &str, child_id: &str) {
     let Ok(Some(parent)) = access::shell(state, parent_id).await else {
         return;
     };

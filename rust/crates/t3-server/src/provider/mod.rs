@@ -152,6 +152,8 @@ struct Session {
     can_close: bool,
     /// Kiro names each prompt (`forkFromTurn.nativeTurnId`).
     prompt_ids: bool,
+    /// `nextElicitationOrdinal`.
+    elicitations: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Session {
@@ -325,6 +327,14 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
         .and_then(|payload| parse_payload(&payload).ok())
         .and_then(|message| str_field(&message, "text").map(str::to_owned))
         .unwrap_or_default();
+    // A turn asked for a result is told its shape and how to hand it back.
+    let text = match run.get("outputSchema").filter(|schema| schema.is_object()) {
+        Some(schema) if !crate::orchestration::output::is_provider_command(&text, 0) => format!(
+            "{text}\n\n{}",
+            crate::orchestration::output::instructions(schema)
+        ),
+        _ => text,
+    };
     let provider_turn_ordinal: i64 = connection.query_row(
         "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM orchestration_v2_projection_provider_turns
          WHERE provider_thread_id = ?1",
@@ -1011,6 +1021,7 @@ impl Providers {
             _mcp_lease: lease,
             mcp_over_acp,
             can_close: !initialize["agentCapabilities"]["sessionCapabilities"]["close"].is_null(),
+            elicitations: Arc::default(),
             prompt_ids: flavor_kind == acp_flavor::FlavorKind::Kiro
                 && initialize["agentCapabilities"]["sessionCapabilities"]["fork"]["_meta"]["kiro"]
                     ["messageId"]
@@ -1627,7 +1638,7 @@ async fn run_turn(
     let engine = providers.engine.clone();
     let writer = Writer::new(engine.clone(), start.started.streaming);
     let emit = |events: Vec<Event>| writer.emit(events);
-    let mut turn = AcpTurn::new(start.ctx.clone());
+    let mut turn = AcpTurn::new(start.ctx.clone()).with_elicitations(session.elicitations.clone());
     let client = session.client.clone();
     let native_id = session.native_id();
     let prompt_params = json!({"sessionId": native_id, "prompt": prompt_parts.blocks});
