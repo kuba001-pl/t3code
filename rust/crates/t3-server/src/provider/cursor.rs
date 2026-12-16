@@ -681,7 +681,8 @@ async fn open_agent(
             .pool
             .acquire()
             .await
-            .map_err(|error| error.message())?;
+            // Only this server starts the worker itself, so its launch failure says what to fix.
+            .map_err(|error| error.detailed_message())?;
         let session_id = worker.next_id();
         let mut frame = json!({"id": session_id, "type": "open", "operation": operation});
         if let Some(agent_id) = agent_id {
