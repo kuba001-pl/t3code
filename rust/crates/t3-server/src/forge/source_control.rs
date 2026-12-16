@@ -166,6 +166,9 @@ pub async fn dispatch(
         "sourceControl.lookupRepository" => (READ, &[]),
         "sourceControl.cloneRepository" => (WRITE, &["destinationPath"]),
         "sourceControl.publishRepository" => (WRITE, &["cwd", "repository"]),
+        "projectClone.start" => (WRITE, &["projectId", "title", "destinationPath"]),
+        "projectClone.cancel" | "projectClone.retry" => (WRITE, &["projectId"]),
+        "subscribeProjectClones" => (READ, &[]),
         _ => return None,
     };
     if let Some(denied) = require(session, &[scope]) {
@@ -176,9 +179,16 @@ pub async fn dispatch(
             return Some(reply);
         }
     }
+    let project_id = payload["projectId"].as_str().unwrap_or_default();
     let result = match tag {
+        "subscribeProjectClones" => return Some(Reply::Feed(super::project_clone::subscribe())),
+        "projectClone.start" => super::project_clone::start(state, payload).await,
+        "projectClone.cancel" => Ok(json!({"applied": super::project_clone::cancel(project_id).await})),
+        "projectClone.retry" => super::project_clone::retry(state, project_id)
+            .await
+            .map(|applied| json!({"applied": applied})),
         "sourceControl.cloneRepository" => {
-            super::repository::clone_repository(state, payload).await
+            super::repository::clone_repository(state, payload, &Default::default()).await
         }
         "sourceControl.publishRepository" => {
             super::repository::publish_repository(state, payload).await

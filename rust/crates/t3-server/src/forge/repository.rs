@@ -271,14 +271,16 @@ fn prepare_destination(destination: &str) -> Result<String, Value> {
     Ok(normalized)
 }
 
-struct Prepared {
-    destination: String,
-    remote_url: String,
-    clone_url: String,
-    repository: Option<Value>,
+pub struct Prepared {
+    pub destination: String,
+    pub remote_url: String,
+    /// What git is given; may carry credentials and never leaves the server.
+    pub clone_url: String,
+    pub repository: Option<Value>,
 }
 
-async fn prepare_clone(state: &SharedState, input: &Value) -> Result<Prepared, Value> {
+/// `prepareClone`: the destination checked and the URL resolved, before any clone runs.
+pub async fn prepare_clone(state: &SharedState, input: &Value) -> Result<Prepared, Value> {
     let destination = prepare_destination(input["destinationPath"].as_str().unwrap_or_default())?;
     let mut repository = None;
     let mut remote_url = input["remoteUrl"].as_str().map(|url| url.trim().to_owned());
@@ -317,21 +319,63 @@ async fn prepare_clone(state: &SharedState, input: &Value) -> Result<Prepared, V
     })
 }
 
-/// `parseGitCloneProgressLine` recognizing a line: progress never joins the failure tail.
-fn is_progress_line(line: &str) -> bool {
+/// One `parseGitCloneProgressLine` result: the stage, its percent and the counter detail.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Progress {
+    pub stage: &'static str,
+    pub percent: Option<i64>,
+    pub detail: Option<String>,
+}
+
+/// `parseGitCloneProgressLine`.
+pub fn parse_progress_line(line: &str) -> Option<Progress> {
+    static PERCENT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?s):\s+(\d+)%\s+\((\d+)/(\d+)\)(.*)$").expect("valid")
+    });
+    const STAGES: [(&str, &str); 8] = [
+        ("remote: Enumerating objects", "counting"),
+        ("remote: Counting objects", "counting"),
+        ("remote: Compressing objects", "counting"),
+        ("Receiving objects", "receiving"),
+        ("Resolving deltas", "resolving"),
+        ("Updating files", "checkout"),
+        ("Checking out files", "checkout"),
+        ("Filtering content", "checkout"),
+    ];
     let trimmed = line.trim();
-    [
-        "remote: Enumerating objects",
-        "remote: Counting objects",
-        "remote: Compressing objects",
-        "Receiving objects",
-        "Resolving deltas",
-        "Updating files",
-        "Checking out files",
-        "Filtering content",
-    ]
-    .iter()
-    .any(|prefix| trimmed.starts_with(prefix))
+    let stage = STAGES
+        .iter()
+        .find(|(prefix, _)| trimmed.starts_with(prefix))?
+        .1;
+    let bare = Progress {
+        stage,
+        percent: None,
+        detail: None,
+    };
+    let Some(found) = PERCENT.captures(trimmed) else {
+        return Some(bare);
+    };
+    let mut tail = found[4].trim_end();
+    if let Some(head) = tail.strip_suffix(", done.") {
+        tail = head.trim_end();
+    }
+    if !tail.is_empty() && !tail.starts_with(',') {
+        return Some(bare);
+    }
+    let raw_detail = tail.get(1..).unwrap_or_default().trim();
+    Some(Progress {
+        stage,
+        percent: found[1].parse::<i64>().ok().map(|p| p.clamp(0, 100)),
+        detail: (!raw_detail.is_empty() && raw_detail != "done.").then(|| raw_detail.to_owned()),
+    })
+}
+
+/// `SourceControlCloneOptions`: progress for tracked clones, and the deadline (none for agents
+/// and tracked clones, which have Cancel).
+#[derive(Clone, Default)]
+pub struct CloneOptions {
+    pub progress: Option<tokio::sync::mpsc::UnboundedSender<Progress>>,
+    pub no_deadline: bool,
 }
 
 /// `runClone`: `git clone` into the destination, failing with Git's last diagnostic lines.
@@ -340,6 +384,7 @@ async fn run_clone(
     destination: &str,
     clone_url: &str,
     ssh_fallback: bool,
+    options: &CloneOptions,
 ) -> Result<(), (Value, Option<&'static str>)> {
     static PATHLESS_QUERY: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?i)^([a-z][a-z0-9+.-]*://[^/?#]+)\?").expect("valid")
@@ -365,36 +410,62 @@ async fn run_clone(
         ..Opts::default()
     };
     let args = ["clone", "--progress", "--", &url, &name];
-    let clone = driver::exec(
-        "SourceControlRepositoryService.cloneRepository",
-        &parent,
-        &args,
-        opts,
-    );
-    let Ok(result) = tokio::time::timeout(CLONE_TIMEOUT, clone).await else {
-        return Err((
-            clone_error(
-                provider,
-                &format!("The clone timed out after {CLONE_TIMEOUT_TEXT}."),
-                None,
-            ),
-            None,
-        ));
-    };
     let mut tail: Vec<String> = Vec::new();
-    while let Ok(line) = lines.try_recv() {
-        if is_progress_line(&line) {
-            continue;
+    let mut on_line = |line: String| {
+        if let Some(progress) = parse_progress_line(&line) {
+            if let Some(sink) = &options.progress {
+                let _ = sink.send(progress);
+            }
+            return;
         }
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with("Cloning into") {
-            continue;
+            return;
         }
+        // Git echoes the remote in some failures; the tail becomes user-facing text.
         tail.push(redact_url_credentials(trimmed));
         if tail.len() > 4 {
             tail.remove(0);
         }
-    }
+    };
+    let watched = async {
+        let clone = driver::exec(
+            "SourceControlRepositoryService.cloneRepository",
+            &parent,
+            &args,
+            opts,
+        );
+        tokio::pin!(clone);
+        loop {
+            tokio::select! {
+                Some(line) = lines.recv() => on_line(line),
+                result = &mut clone => {
+                    while let Ok(line) = lines.try_recv() {
+                        on_line(line);
+                    }
+                    break result;
+                }
+            }
+        }
+    };
+    let result = if options.no_deadline {
+        watched.await
+    } else {
+        // Interrupting the clone drops the git child, which kills it.
+        match tokio::time::timeout(CLONE_TIMEOUT, watched).await {
+            Ok(result) => result,
+            Err(_) => {
+                return Err((
+                    clone_error(
+                        provider,
+                        &format!("The clone timed out after {CLONE_TIMEOUT_TEXT}."),
+                        None,
+                    ),
+                    None,
+                ));
+            }
+        }
+    };
     let failure = match result {
         Ok(output) if output.exit_code == 0 => return Ok(()),
         Ok(_) => GitCommandError::new(
@@ -421,41 +492,55 @@ fn error_detail(error: &Value) -> String {
 }
 
 /// `cloneRepository`: the clone, retried over the other protocol when the first is refused.
-pub async fn clone_repository(state: &SharedState, input: &Value) -> Result<Value, Value> {
+pub async fn clone_repository(
+    state: &SharedState,
+    input: &Value,
+    options: &CloneOptions,
+) -> Result<Value, Value> {
     let prepared = prepare_clone(state, input).await?;
     let provider = input["provider"].as_str().unwrap_or("unknown").to_owned();
     let requested = input["protocol"].as_str();
     let fallback = fallback_clone(requested, &prepared);
     let mut remote_url = prepared.remote_url.clone();
-    match run_clone(&provider, &prepared.destination, &prepared.clone_url, false).await {
-        Ok(()) => {}
-        Err((primary, reason)) => {
-            let Some((protocol, url)) = fallback else {
-                return Err(primary);
-            };
-            let retry = if protocol == "https" {
-                matches!(reason, Some("authentication_failed" | "host_key_unverified"))
-            } else {
-                reason == Some("authentication_failed")
-            };
-            if !retry {
-                return Err(primary);
-            }
-            match run_clone(&provider, &prepared.destination, &url, protocol == "ssh").await {
-                Ok(()) => remote_url = redact_remote_url(&url),
-                Err((second, _)) => {
-                    let detail = fallback_failure_detail(
-                        protocol,
-                        &error_detail(&primary),
-                        &error_detail(&second),
-                    );
-                    let cause = second.get("cause").cloned();
-                    return Err(clone_error(
-                        primary["provider"].as_str().unwrap_or(&provider),
-                        &detail,
-                        cause,
-                    ));
-                }
+    let primary = run_clone(
+        &provider,
+        &prepared.destination,
+        &prepared.clone_url,
+        false,
+        options,
+    )
+    .await;
+    if let Err((primary, reason)) = primary {
+        let Some((protocol, url)) = fallback else {
+            return Err(primary);
+        };
+        let retry = if protocol == "https" {
+            matches!(reason, Some("authentication_failed" | "host_key_unverified"))
+        } else {
+            reason == Some("authentication_failed")
+        };
+        if !retry {
+            return Err(primary);
+        }
+        match run_clone(
+            &provider,
+            &prepared.destination,
+            &url,
+            protocol == "ssh",
+            options,
+        )
+        .await
+        {
+            Ok(()) => remote_url = redact_remote_url(&url),
+            Err((second, _)) => {
+                let detail =
+                    fallback_failure_detail(protocol, &error_detail(&primary), &error_detail(&second));
+                let cause = second.get("cause").cloned();
+                return Err(clone_error(
+                    primary["provider"].as_str().unwrap_or(&provider),
+                    &detail,
+                    cause,
+                ));
             }
         }
     }
@@ -464,6 +549,51 @@ pub async fn clone_repository(state: &SharedState, input: &Value) -> Result<Valu
         "remoteUrl": remote_url,
         "repository": prepared.repository,
     }))
+}
+
+/// `discardClone`: a partial clone's files removed, its (now empty) folder kept.
+pub async fn discard_clone(destination: &str) -> Result<(), Value> {
+    let discard_error = |detail: &str, cause: Option<Value>| {
+        repository_error("discardClone", "unknown", detail, cause)
+    };
+    let normalized = normalize_destination(destination)?;
+    // Only .git-bearing partial clones may be deleted; other files arrived after the empty check.
+    let entries: Vec<String> = match std::fs::read_dir(&normalized) {
+        Ok(entries) => entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => {
+            return Err(discard_error(
+                "The clone destination could not be inspected.",
+                Some(platform_defect(&error, "readDirectory", "scandir", &normalized)),
+            ));
+        }
+    };
+    if !entries.is_empty() && !entries.iter().any(|name| name == ".git") {
+        return Err(discard_error(
+            "Destination path contains files that are not from the clone.",
+            None,
+        ));
+    }
+    // Interrupted git may still be closing files; retry a few times.
+    let mut last = None;
+    for attempt in 0..6 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let removed = match std::fs::remove_dir_all(&normalized) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => std::fs::create_dir_all(&normalized),
+        };
+        match removed {
+            Ok(()) => return Ok(()),
+            Err(error) => last = Some(error),
+        }
+    }
+    let cause = last.map(|error| platform_defect(&error, "remove", "rm", &normalized));
+    Err(discard_error("The partial clone could not be removed.", cause))
 }
 
 /// `fallbackClone`.

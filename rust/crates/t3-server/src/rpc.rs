@@ -205,8 +205,17 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
         "orchestration.forceStopThread" => force_stop_thread(state, &payload).await,
         "projects.mutate" => {
             let command_id = payload.get("commandId").cloned().unwrap_or(Value::Null);
+            let deleted = (payload["type"] == "project.delete")
+                .then(|| payload["projectId"].as_str().map(str::to_owned))
+                .flatten();
             match state.orchestrator.mutate_project_with_cause(payload).await {
-                Ok(project) => success(project),
+                Ok(project) => {
+                    // A deleted project's clone record and unfinished checkout go with it.
+                    if let Some(project_id) = deleted {
+                        crate::forge::project_clone::discard(&project_id).await;
+                    }
+                    success(project)
+                }
                 Err((message, cause)) => {
                     let mut error = json!({
                         "_tag": "ProjectMutationError",
@@ -665,6 +674,24 @@ async fn launch_thread(state: &SharedState, payload: Value) -> Reply {
         message.extra.remove("senderThreadId");
     }
     if let Err(refusal) = state.orchestrator.check_launch(&mut launch).await {
+        // A project still being cloned fails `ThreadLaunchService` at `resolve-project`.
+        if refusal.name == "OrchestrationDispatchCommandError" {
+            let command_id = payload.get("commandId").cloned().unwrap_or(Value::Null);
+            return Reply::Exit(fail(json!({
+                "_tag": "OrchestrationV2ThreadLaunchError",
+                "commandId": command_id,
+                "projectId": payload.get("projectId").cloned().unwrap_or(Value::Null),
+                "message": "Failed to launch thread",
+                "cause": {
+                    "name": "ThreadLaunchError",
+                    "message": format!(
+                        "Thread launch {} failed during resolve-project.",
+                        command_id.as_str().unwrap_or_default()
+                    ),
+                    "cause": {"name": refusal.name, "message": refusal.message},
+                },
+            })));
+        }
         return Reply::Exit(fail(json!({
             "_tag": "OrchestrationV2ThreadLaunchError",
             "commandId": payload.get("commandId").cloned().unwrap_or(Value::Null),

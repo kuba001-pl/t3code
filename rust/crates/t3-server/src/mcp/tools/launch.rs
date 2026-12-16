@@ -646,6 +646,10 @@ pub async fn launch(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
             .map_err(|error| invalid(&format!("The launch could not be read: {error}")))?;
     // Reject unresolved base refs and blocked branch names before accepting a launch.
     if !replaying && let Err(refusal) = state.orchestrator.check_worktree_base(&mut launch).await {
+        // A project still being cloned fails `resolve-project`, which agents see as unavailable.
+        if refusal.name == "OrchestrationDispatchCommandError" {
+            return Err(access::unavailable());
+        }
         return Err(invalid(&format!(
             "{} No thread was created. {}",
             refusal.message,

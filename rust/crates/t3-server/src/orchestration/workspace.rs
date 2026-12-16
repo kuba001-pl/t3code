@@ -1375,6 +1375,14 @@ impl Orchestrator {
         client: bool,
     ) -> Result<(), LaunchRefusal> {
         use t3_protocol::commands::WorkspaceStrategy;
+        // `rejectCommandsDuringClone`: no thread starts on a tree that is still being cloned.
+        let probe = json!({"type": "thread.create", "projectId": launch.project_id.to_string()});
+        if let Some(refusal) = crate::forge::project_clone::reject_during_clone(&probe) {
+            return Err(LaunchRefusal {
+                name: "OrchestrationDispatchCommandError",
+                message: refusal["message"].as_str().unwrap_or_default().to_owned(),
+            });
+        }
         let WorkspaceStrategy::Worktree {
             base_ref,
             branch,
