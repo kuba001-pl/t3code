@@ -12,6 +12,7 @@ mod diagnostics;
 mod dialogs;
 mod diffs;
 mod general;
+mod font_previews;
 mod keybinding_when;
 mod keybindings;
 mod maintenance;

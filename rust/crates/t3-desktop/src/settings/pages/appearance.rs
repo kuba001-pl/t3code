@@ -8,7 +8,7 @@ use gpui_kit::{
 };
 use serde_json::Value;
 
-use super::choices;
+use super::{choices, font_previews};
 use crate::settings::widgets::{self, Row};
 use crate::settings::{SettingsView, page_section, store, title};
 use crate::theme::{AppearanceMode, Theme};
@@ -382,24 +382,39 @@ impl SettingsView {
             }
         };
         let theme = crate::ui::theme(cx).clone();
+        // `<output>` then the `settings-slider` range, `sm:w-52` (13rem for durations).
+        let (output_width, text) = if unit == "ms" {
+            (64., format!("{} ms", value.round() as i64))
+        } else {
+            (48., format!("{}{unit}", value.round() as i64))
+        };
         div()
             .flex()
             .items_center()
-            .gap_2()
-            .child(div().w(px(192.)).child(Slider::new(&state)))
+            .gap_3()
+            .w(px(208.))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(48.))
-                    .h(px(24.))
+                    .flex_none()
+                    .min_w(px(output_width))
+                    .px_2()
+                    .py_1()
                     .rounded(px(6.))
-                    .bg(theme.foreground.opacity(0.031))
+                    .bg(theme.muted)
+                    .text_center()
+                    .font_family(crate::assets::MONO_FONT)
                     .text_xs()
+                    .line_height(px(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
-                    .child(format!("{} {unit}", value.round() as i64)),
+                    .child(text),
+            )
+            .child(
+                div().flex_1().min_w_0().child(
+                    Slider::new(&state)
+                        .bg(theme.primary)
+                        .text_color(theme.background),
+                ),
             )
             .into_any_element()
     }
@@ -620,13 +635,16 @@ pub fn render(
             .map(|size| super::Choice::new(*size, format!("{size} px")))
             .collect()
     };
+    #[allow(clippy::too_many_arguments)]
     let font_row = |view: &mut SettingsView,
                     id: &str,
+                    title_text: Option<&'static str>,
                     family_key: &'static str,
                     size_key: &'static str,
                     placeholder: &str,
                     description: &str,
                     size_options: Vec<super::Choice>,
+                    preview: Option<AnyElement>,
                     window: &mut Window,
                     cx: &mut Context<SettingsView>| {
         let family = view.str(family_key, cx);
@@ -649,7 +667,7 @@ pub fn render(
             cx,
             move |this, value, cx| this.update(vec![(size_key, value)], cx),
         );
-        Row::new(title(id))
+        let row = Row::new(title_text.map_or_else(|| title(id), SharedString::from))
             .description(description.to_owned())
             .control(
                 div()
@@ -658,40 +676,149 @@ pub fn render(
                     .gap_2()
                     .child(field)
                     .child(select),
-            )
-            .render(theme)
+            );
+        match preview {
+            Some(preview) => row.children(preview),
+            None => row,
+        }
+        .render(theme)
     };
-    let typography = vec![
-        font_row(
+    let size_of = |view: &SettingsView, key: &str, cx: &mut Context<SettingsView>| {
+        view.value(key, cx).as_f64().unwrap_or(13.) as f32
+    };
+    let sans = view.str("fontFamilySans", cx);
+    let composer = view.str("fontFamilyComposer", cx);
+    let prompt_family = if composer.trim().is_empty() {
+        sans.clone()
+    } else {
+        composer
+    };
+    let code_family = view.str("fontFamilyCode", cx);
+    let prompt_size = size_of(view, "fontSizePrompt", cx);
+    let code_size = size_of(view, "fontSizeCode", cx);
+    let interface_family = if sans.trim().is_empty() {
+        "Inter Variable".to_owned()
+    } else {
+        sans.trim().to_owned()
+    };
+    // `t3code:typography-advanced`: separate prompt, code and terminal fonts.
+    let advanced_fonts = view.bool("typographyAdvanced", cx);
+    let mut typography = Vec::new();
+    if advanced_fonts {
+        typography.push(font_row(
             view,
             "interface-font",
+            None,
             "fontFamilySans",
             "fontSizeInterface",
             "Inter Variable",
             "Everything outside code blocks and the terminal.",
             sizes(&(12..=20).collect::<Vec<_>>()),
+            None,
             window,
             cx,
-        ),
-        font_row(
+        ));
+        let preview = font_previews::prompt(theme, &prompt_family, prompt_size);
+        typography.push(font_row(
+            view,
+            "prompt-font",
+            None,
+            "fontFamilyComposer",
+            "fontSizePrompt",
+            &interface_family,
+            "Only the box you write prompts in. Mono works well here.",
+            sizes(&(12..=20).collect::<Vec<_>>()),
+            Some(preview),
+            window,
+            cx,
+        ));
+        let preview = font_previews::code(theme, &code_family, code_size);
+        typography.push(font_row(
             view,
             "code-font",
+            None,
+            "fontFamilyCode",
+            "fontSizeCode",
+            "Liberation Mono",
+            "Code blocks, diffs, and file previews.",
+            sizes(&(10..=18).collect::<Vec<_>>()),
+            Some(preview),
+            window,
+            cx,
+        ));
+        let preview = font_previews::terminal(theme);
+        typography.push(font_row(
+            view,
+            "terminal-font",
+            None,
+            "fontFamilyTerminal",
+            "fontSizeTerminal",
+            "Liberation Mono",
+            "Terminal output, independent from code blocks and diffs.",
+            sizes(&(8..=20).collect::<Vec<_>>()),
+            Some(preview),
+            window,
+            cx,
+        ));
+    } else {
+        let preview = font_previews::prompt(theme, &prompt_family, prompt_size);
+        typography.push(font_row(
+            view,
+            "interface-font",
+            None,
+            "fontFamilySans",
+            "fontSizeInterface",
+            "Inter Variable",
+            "Everything outside code blocks and the terminal.",
+            sizes(&(12..=20).collect::<Vec<_>>()),
+            Some(preview),
+            window,
+            cx,
+        ));
+        let preview = div()
+            .child(font_previews::code(theme, &code_family, code_size))
+            .child(font_previews::terminal(theme))
+            .into_any_element();
+        typography.push(font_row(
+            view,
+            "code-font",
+            Some("Monospace font"),
             "fontFamilyCode",
             "fontSizeCode",
             "Liberation Mono",
             "Code blocks, diffs, file previews, and the terminal.",
             sizes(&(10..=18).collect::<Vec<_>>()),
+            Some(preview),
             window,
             cx,
-        ),
-        view.switch_row(
-            "word-wrap",
-            "Wrap long lines in code blocks, diffs, and file previews by default.",
-            "wordWrap",
+        ));
+    }
+    typography.push(view.switch_row(
+        "word-wrap",
+        "Wrap long lines in code blocks, diffs, and file previews by default.",
+        "wordWrap",
+        theme,
+        cx,
+    ));
+    // `FontSmoothingRow` is macOS-only.
+    let separate = Row::new(title("separate-fonts"))
+        .description(
+            "Set the prompt, code, and terminal fonts separately instead of one monospace font.",
+        )
+        .control(view.switch(
+            "separate-fonts",
+            advanced_fonts,
+            move |this, cx| {
+                this.update(
+                    vec![("typographyAdvanced", Value::Bool(!advanced_fonts))],
+                    cx,
+                );
+            },
             theme,
             cx,
-        ),
-    ];
+        ))
+        .render(theme);
+    typography.push(view.advanced("typography", vec![separate], theme, cx));
 
     vec![
         appearance,

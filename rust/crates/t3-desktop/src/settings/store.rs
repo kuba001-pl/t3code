@@ -21,6 +21,7 @@ static LOCAL: LazyLock<Value> = LazyLock::new(|| {
         "lastEnabledProjectGroupingMode": "repository",
         "theme": "system",
         "themeHalves": {},
+        "typographyAdvanced": false,
     })
 });
 
