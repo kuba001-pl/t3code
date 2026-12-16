@@ -430,6 +430,8 @@ pub struct SettingsView {
     pub recording: Option<(String, String, String)>,
     /// The provider instance the Providers page shows.
     pub selected_provider: Option<String>,
+    /// The project the Projects page manages (the scope sentence's project), by id.
+    pub selected_project: Option<String>,
     /// Slider states by id (Appearance).
     pub sliders: HashMap<String, Entity<gpui_kit::component::slider::SliderState>>,
     /// Blur/Enter subscriptions of the text fields in `inputs`.
@@ -482,6 +484,7 @@ impl SettingsView {
             scope_machine: false,
             recording: None,
             selected_provider: None,
+            selected_project: None,
             sliders: HashMap::new(),
             field_subscriptions: Vec::new(),
             scratch: HashMap::new(),
@@ -522,6 +525,8 @@ impl SettingsView {
         };
         if self.page != page {
             self.page = page;
+            // Project scopes elsewhere write project overrides, which this client doesn't edit.
+            self.selected_project = None;
             self.open_menu = None;
             self.recording = None;
             self.inputs.clear();
@@ -1174,12 +1179,18 @@ impl SettingsView {
             .clone()
             .unwrap_or_else(|| "This environment".into());
         let on = self.scope_machine || self.page.single_environment();
-        let projects: Vec<String> = session
+        let projects: Vec<(String, String)> = session
             .shell
             .projects
             .iter()
-            .map(|project| project.title.clone())
+            .map(|project| (project.id.to_string(), project.title.clone()))
             .collect();
+        let project_ids: Vec<String> = projects.iter().map(|(id, _)| id.clone()).collect();
+        let selected_project = self
+            .selected_project
+            .as_ref()
+            .and_then(|selected| projects.iter().find(|(id, _)| id == selected))
+            .map(|(_, title)| title.clone());
         let muted = theme.muted_foreground;
         let word = |text: &'static str| {
             div()
@@ -1221,10 +1232,17 @@ impl SettingsView {
                             theme,
                         );
                         if enabled {
+                            let project_ids = project_ids.clone();
                             row.on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_menu = None;
                                 if id == "scope-environment" {
                                     this.scope_machine = index == 1;
+                                }
+                                if id == "scope-project" {
+                                    this.selected_project =
+                                        index.checked_sub(1).and_then(|at| project_ids.get(at).cloned());
+                                    this.inputs.clear();
+                                    this.scratch.clear();
                                 }
                                 cx.notify();
                             }))
@@ -1251,9 +1269,14 @@ impl SettingsView {
             });
             div().relative().child(trigger).children(popup)
         };
-        // Project scopes write project overrides, which this client doesn't edit yet.
-        let mut project_options = vec![("All projects".to_owned(), true, true)];
-        project_options.extend(projects.into_iter().map(|title| (title, false, false)));
+        // A project scope manages that project on the Projects page; elsewhere it would write
+        // project overrides, which this client doesn't edit yet.
+        let on_projects = self.page == Page::Projects;
+        let mut project_options = vec![("All projects".to_owned(), selected_project.is_none(), true)];
+        project_options.extend(projects.into_iter().map(|(id, title)| {
+            let selected = self.selected_project.as_ref() == Some(&id);
+            (title, selected, on_projects)
+        }));
         let mut environment_options = Vec::new();
         if !self.page.single_environment() {
             environment_options.push(("All environments".to_owned(), !on, true));
@@ -1270,7 +1293,7 @@ impl SettingsView {
             .child(menu(
                 self,
                 "scope-project",
-                "All projects".into(),
+                selected_project.unwrap_or_else(|| "All projects".into()),
                 project_options,
                 cx,
             ))
