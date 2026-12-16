@@ -51,7 +51,11 @@ fn combined(outcomes: &[&str]) -> &'static str {
 
 /// `delegatedCompletionNotification`.
 fn delegated_notification(completion: &Value, tasks: &[Value]) -> Value {
-    let task_ids: Vec<&Value> = completion["taskIds"].as_array().into_iter().flatten().collect();
+    let task_ids: Vec<&Value> = completion["taskIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .collect();
     let reports: Vec<(Option<String>, &'static str, Option<&Value>)> = task_ids
         .iter()
         .map(|id| {
@@ -81,7 +85,10 @@ fn delegated_notification(completion: &Value, tasks: &[Value]) -> Value {
         if let Some(child) = child {
             source["childThreadId"] = (*child).clone();
         }
-        let named = label.as_ref().map(|l| format!(" \"{l}\"")).unwrap_or_default();
+        let named = label
+            .as_ref()
+            .map(|l| format!(" \"{l}\""))
+            .unwrap_or_default();
         return json!({
             "source": source,
             "outcome": outcome,
@@ -99,7 +106,11 @@ fn delegated_notification(completion: &Value, tasks: &[Value]) -> Value {
     } else {
         format!(
             ": {}",
-            labels.iter().map(|l| l.as_str()).collect::<Vec<_>>().join(", ")
+            labels
+                .iter()
+                .map(|l| l.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         )
     };
     json!({
@@ -181,13 +192,18 @@ mod tests {
         assert_eq!(report_label(Some("  a\nb")), Some("a".into()));
         assert_eq!(report_label(Some(" \n")), None);
         let long = "x".repeat(100);
-        assert_eq!(report_label(Some(&long)).unwrap().encode_utf16().count(), 80);
+        assert_eq!(
+            report_label(Some(&long)).unwrap().encode_utf16().count(),
+            80
+        );
     }
 
     #[test]
     fn a_single_task_names_its_child() {
-        let tasks = [json!({"id": "t1", "title": "Child one", "status": "completed",
-            "childThreadId": "c1", "origin": "app_owned", "runId": "r1", "prompt": "p"})];
+        let tasks = [
+            json!({"id": "t1", "title": "Child one", "status": "completed",
+            "childThreadId": "c1", "origin": "app_owned", "runId": "r1", "prompt": "p"}),
+        ];
         let item = turn_item(
             json!({"id": "i", "type": "user_message", "messageId": "m", "text": "x",
                 "attachments": [], "createdBy": "agent", "creationSource": "server"}),

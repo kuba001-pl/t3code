@@ -606,8 +606,13 @@ fn decide_bare_launch(
     thread["deletedAt"] = Value::Null;
     Ok(Plan {
         events: vec![
-            Event::new(thread_id, "thread.created", &now, super::mutations::canonical_thread(thread))
-                .instance(Some(&instance_id)),
+            Event::new(
+                thread_id,
+                "thread.created",
+                &now,
+                super::mutations::canonical_thread(thread),
+            )
+            .instance(Some(&instance_id)),
         ],
         effects: Vec::new(),
     })
@@ -1299,7 +1304,11 @@ pub fn decide_message_dispatch(
     }
     let mut message_events = start.message_events();
     // The thread that sent it is on the message and its item (`senderThreadId`).
-    if let Some(sender) = command.extra.get("senderThreadId").filter(|s| s.is_string()) {
+    if let Some(sender) = command
+        .extra
+        .get("senderThreadId")
+        .filter(|s| s.is_string())
+    {
         for event in &mut message_events {
             if event.kind == "message.updated" {
                 event.payload["senderThreadId"] = sender.clone();
@@ -1328,7 +1337,8 @@ pub fn decide_message_dispatch(
                 event.payload = super::delegation::canonical_message(event.payload.take());
                 message = event.payload.clone();
             } else {
-                event.payload = super::notification::turn_item(event.payload.take(), &message, &tasks);
+                event.payload =
+                    super::notification::turn_item(event.payload.take(), &message, &tasks);
             }
         }
     } else if let Some(notification) = command.extra.get("notification").filter(|n| n.is_object()) {

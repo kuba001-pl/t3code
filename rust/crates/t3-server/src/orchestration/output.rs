@@ -54,7 +54,11 @@ fn expected(schema: &Value) -> String {
     if let Some(options) = schema["enum"].as_array() {
         return format!(
             "Expected {}",
-            options.iter().map(Value::to_string).collect::<Vec<_>>().join(" | ")
+            options
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join(" | ")
         );
     }
     let name = |t: &str| match t {
@@ -120,7 +124,10 @@ fn validate(schema: &Value, value: &Value, path: &str, issues: &mut Vec<String>)
             nested.is_empty()
         });
         if !fits {
-            push(issues, "Expected a value matching one of the alternatives".into());
+            push(
+                issues,
+                "Expected a value matching one of the alternatives".into(),
+            );
         }
         return;
     }
@@ -159,7 +166,9 @@ fn validate(schema: &Value, value: &Value, path: &str, issues: &mut Vec<String>)
                 let at = format!("{path}[\"{key}\"]");
                 if closed {
                     issues.push(format!("Expected no excess property\n  at {at}"));
-                } else if let Some(extra) = schema.get("additionalProperties").filter(|a| a.is_object()) {
+                } else if let Some(extra) =
+                    schema.get("additionalProperties").filter(|a| a.is_object())
+                {
                     validate(extra, item, &at, issues);
                 }
             }
@@ -285,14 +294,26 @@ mod tests {
             "score": {"type": "number"}}, "required": ["answer"], "additionalProperties": false});
         assert!(check(&schema, r#"{"answer": "x"}"#).is_ok());
         assert_eq!(
-            check(&schema, r#"{"answer": 5, "score": "high"}"#).unwrap_err().1.unwrap(),
+            check(&schema, r#"{"answer": 5, "score": "high"}"#)
+                .unwrap_err()
+                .1
+                .unwrap(),
             "Expected string\n  at [\"answer\"]\nExpected number\n  at [\"score\"]"
         );
-        assert_eq!(check(&schema, "[1]").unwrap_err().1.unwrap(), "Expected object");
         assert_eq!(
-            check(&schema, r#"{"answer": "x", "extra": 1}"#).unwrap_err().1.unwrap(),
+            check(&schema, "[1]").unwrap_err().1.unwrap(),
+            "Expected object"
+        );
+        assert_eq!(
+            check(&schema, r#"{"answer": "x", "extra": 1}"#)
+                .unwrap_err()
+                .1
+                .unwrap(),
             "Expected no excess property\n  at [\"extra\"]"
         );
-        assert_eq!(check(&schema, "nope").unwrap_err().0, "`json` is not valid JSON text.");
+        assert_eq!(
+            check(&schema, "nope").unwrap_err().0,
+            "`json` is not valid JSON text."
+        );
     }
 }

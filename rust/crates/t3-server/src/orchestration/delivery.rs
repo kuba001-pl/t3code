@@ -18,7 +18,13 @@ fn sql(error: rusqlite::Error) -> Refusal {
     Refusal(error.to_string())
 }
 
-const TERMINAL_RUN: [&str; 5] = ["completed", "failed", "cancelled", "interrupted", "rolled_back"];
+const TERMINAL_RUN: [&str; 5] = [
+    "completed",
+    "failed",
+    "cancelled",
+    "interrupted",
+    "rolled_back",
+];
 const DELEGATED_RESULT_INLINE_BYTES: usize = 16_000;
 
 fn status(value: &Value) -> &str {
@@ -103,7 +109,10 @@ pub fn background_holds(tasks: &Value) -> bool {
     tasks.as_array().is_some_and(|tasks| {
         tasks.iter().any(|task| {
             task["awaited"] == true
-                || matches!(str_field(task, "kind"), Some("subagent" | "background_task"))
+                || matches!(
+                    str_field(task, "kind"),
+                    Some("subagent" | "background_task")
+                )
         })
     })
 }
@@ -128,7 +137,10 @@ pub fn wake_work_started_at(
                 && subagents(connection, thread_id)?.iter().any(|task| {
                     task["origin"] == "app_owned" && task["childThreadId"].as_str() == sender
                 })));
-    if !present("notification") && !present("delegatedCompletion") && !restart_continuation && !child_message
+    if !present("notification")
+        && !present("delegatedCompletion")
+        && !restart_continuation
+        && !child_message
     {
         return Ok(None);
     }
@@ -242,9 +254,7 @@ pub fn progress(controls: &ChildControls, unsettled: bool) -> Progress {
     let mut finished: Vec<&Value> = work_runs
         .iter()
         .copied()
-        .filter(|run| {
-            terminal(status(run)) && (!run["startedAt"].is_null() || run["ordinal"] == 1)
-        })
+        .filter(|run| terminal(status(run)) && (!run["startedAt"].is_null() || run["ordinal"] == 1))
         .collect();
     finished.sort_by(latest_first);
     let result_run = finished.first().map(|run| (*run).clone());
@@ -438,7 +448,12 @@ fn result_of_run(
     let run_id = str_field(run, "id").unwrap_or_default();
     let (messages, items) = run_records(connection, thread_id, run_id)?;
     let ordinal = |item: &Value| item["ordinal"].as_i64().unwrap_or_default();
-    let has_text = |value: &Value| !str_field(value, "text").unwrap_or_default().trim().is_empty();
+    let has_text = |value: &Value| {
+        !str_field(value, "text")
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+    };
     let turn_item = items
         .iter()
         .filter(|item| item["type"] == "assistant_message" && has_text(item))
@@ -535,8 +550,7 @@ pub fn result_for_run(
     reports: &[Value],
 ) -> Result<RunResult, Refusal> {
     let result = result_of_run(connection, thread_id, run)?;
-    if status(run) != "completed" || result.message_id.is_some() || result.turn_item_id.is_some()
-    {
+    if status(run) != "completed" || result.message_id.is_some() || result.turn_item_id.is_some() {
         return Ok(result);
     }
     for earlier in reports {
@@ -711,7 +725,8 @@ pub fn plan_delivery(
         {
             let message = match message {
                 Some(mut message) => {
-                    let mut tasks = subagents(connection, str_field(parent, "id").unwrap_or_default())?;
+                    let mut tasks =
+                        subagents(connection, str_field(parent, "id").unwrap_or_default())?;
                     for candidate in &mut tasks {
                         if candidate["id"] == updated["id"] {
                             *candidate = updated.clone();
@@ -944,7 +959,14 @@ pub fn finalize(connection: &Connection, child_id: &str) -> Result<Option<Finali
             updated["completionDelivery"] = json!({"state": "disposed", "observedByRunId": null});
         }
         let updated = canonical_subagent(updated);
-        let plan = plan_delivery(connection, &parent, parent_run.as_ref(), task, &updated, &now)?;
+        let plan = plan_delivery(
+            connection,
+            &parent,
+            parent_run.as_ref(),
+            task,
+            &updated,
+            &now,
+        )?;
         let driver = str_field(task, "driver");
         out.events.push(
             Event::new(&parent_id, "subagent.updated", &now, plan.task.clone())
@@ -1182,7 +1204,11 @@ pub fn wake_message_text(
     ))
 }
 
-fn app_owned_task(connection: &Connection, parent_id: &str, task_id: &str) -> Result<Value, Refusal> {
+fn app_owned_task(
+    connection: &Connection,
+    parent_id: &str,
+    task_id: &str,
+) -> Result<Value, Refusal> {
     subagents(connection, parent_id)?
         .into_iter()
         .find(|task| task["id"] == task_id && task["origin"] == "app_owned")
@@ -1285,8 +1311,10 @@ pub fn decide_resolution(
         None => None,
     };
     let remaining: Vec<String> = task_ids.into_iter().filter(|id| id != task_id).collect();
-    let clear =
-        remaining.is_empty() && delivery_run.as_ref().is_none_or(|run| status(run) == "queued");
+    let clear = remaining.is_empty()
+        && delivery_run
+            .as_ref()
+            .is_none_or(|run| status(run) == "queued");
     let mut next_cohort = cohort.clone();
     next_cohort["delivery"] = if clear {
         Value::Null
@@ -1320,10 +1348,15 @@ pub fn decide_resolution(
             });
             message["updatedAt"] = json!(now);
             events.push(
-                Event::new(parent_id, "message.updated", now, canonical_message(message))
-                    .run(str_field(&delivery_run, "id"))
-                    .node(str_field(&delivery_run, "rootNodeId"))
-                    .instance(str_field(&delivery_run, "providerInstanceId")),
+                Event::new(
+                    parent_id,
+                    "message.updated",
+                    now,
+                    canonical_message(message),
+                )
+                .run(str_field(&delivery_run, "id"))
+                .node(str_field(&delivery_run, "rootNodeId"))
+                .instance(str_field(&delivery_run, "providerInstanceId")),
             );
         }
     }
@@ -1357,7 +1390,9 @@ pub fn decide_wake_policy(
         None => None,
     };
     let plan = match &parent_run {
-        Some(run) if wake == "always" && terminal_task_status(status(&task)) && is_live_run(run) => {
+        Some(run)
+            if wake == "always" && terminal_task_status(status(&task)) && is_live_run(run) =>
+        {
             let parent = load_thread(connection, parent_id)?;
             let plan = plan_delivery(connection, &parent, Some(run), &updated, &updated, now)?;
             Some((plan, parent))
@@ -1384,13 +1419,19 @@ pub fn decide_wake_policy(
 }
 
 /// The parent runs whose cohort holds a reserved delivery (`offerDelegatedCompletionDeliveries`).
-pub fn runs_with_delivery(connection: &Connection, thread_id: &str) -> Result<Vec<String>, Refusal> {
+pub fn runs_with_delivery(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<Vec<String>, Refusal> {
     Ok(runs(connection, thread_id)?
         .into_iter()
         .filter(|run| run["delegatedCompletion"]["delivery"].is_object())
         .filter_map(|run| str_field(&run, "id").map(str::to_owned))
         .collect())
 }
+
+/// A settled wake's events, and the parent run whose next wake to offer.
+pub type SettledWake = (Vec<Event>, Option<String>);
 
 /// `finalizeDelegatedCompletionDelivery` once a wake run ends: its tasks were delivered (or go
 /// back to pending when it never ran), and a sibling still pending gets the next wake. Returns
@@ -1400,7 +1441,7 @@ pub fn settle_wake(
     connection: &Connection,
     thread_id: &str,
     run_id: &str,
-) -> Result<Option<(Vec<Event>, Option<String>)>, Refusal> {
+) -> Result<Option<SettledWake>, Refusal> {
     let Some(run) = run_by_id(connection, run_id)? else {
         return Ok(None);
     };

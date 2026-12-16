@@ -114,8 +114,18 @@ pub fn canonical_message(value: Value) -> Value {
 }
 
 /// `subagentThreadTitle`: the task's title or prompt, cut to 72 UTF-16 units.
-pub fn subagent_thread_title(parent_title: &str, title: Option<&str>, prompt: &str, ordinal: i64) -> String {
-    let trimmed = |value: Option<&str>| value.map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned);
+pub fn subagent_thread_title(
+    parent_title: &str,
+    title: Option<&str>,
+    prompt: &str,
+    ordinal: i64,
+) -> String {
+    let trimmed = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    };
     let Some(detail) = trimmed(title).or_else(|| trimmed(Some(prompt))) else {
         return format!("{parent_title} subagent {ordinal}");
     };
@@ -139,7 +149,11 @@ fn is_active_run(run: &Value) -> bool {
     super::mutations::is_active_run(run)
 }
 
-pub(crate) fn payloads(connection: &Connection, query: &str, id: &str) -> Result<Vec<Value>, Refusal> {
+pub(crate) fn payloads(
+    connection: &Connection,
+    query: &str,
+    id: &str,
+) -> Result<Vec<Value>, Refusal> {
     let mut statement = connection.prepare(query).map_err(sql)?;
     let rows = statement
         .query_map([id], |row| row.get::<_, String>(0))
@@ -177,7 +191,11 @@ fn provider_threads(connection: &Connection, thread_id: &str) -> Result<Vec<Valu
 }
 
 /// `providerTurnForRun`: the latest provider turn of the run's attempt, else the one it names.
-pub fn provider_turn_for_run(connection: &Connection, thread_id: &str, run: &Value) -> Result<Option<Value>, Refusal> {
+pub fn provider_turn_for_run(
+    connection: &Connection,
+    thread_id: &str,
+    run: &Value,
+) -> Result<Option<Value>, Refusal> {
     let Some(attempt) = str_field(run, "activeAttemptId") else {
         return Ok(None);
     };
@@ -189,14 +207,27 @@ pub fn provider_turn_for_run(connection: &Connection, thread_id: &str, run: &Val
     {
         return Ok(Some(latest.clone()));
     }
-    let named = read_payload(connection, "orchestration_v2_projection_run_attempts", "attempt_id", attempt)
-        .map_err(sql)?
-        .and_then(|attempt| str_field(&attempt, "providerTurnId").map(str::to_owned));
-    Ok(named.and_then(|id| turns.into_iter().find(|turn| str_field(turn, "id") == Some(id.as_str()))))
+    let named = read_payload(
+        connection,
+        "orchestration_v2_projection_run_attempts",
+        "attempt_id",
+        attempt,
+    )
+    .map_err(sql)?
+    .and_then(|attempt| str_field(&attempt, "providerTurnId").map(str::to_owned));
+    Ok(named.and_then(|id| {
+        turns
+            .into_iter()
+            .find(|turn| str_field(turn, "id") == Some(id.as_str()))
+    }))
 }
 
 /// `contextSourcePointForRun`.
-pub fn source_point(connection: &Connection, thread_id: &str, run: &Value) -> Result<Map<String, Value>, Refusal> {
+pub fn source_point(
+    connection: &Connection,
+    thread_id: &str,
+    run: &Value,
+) -> Result<Map<String, Value>, Refusal> {
     let mut point = Map::new();
     point.insert("threadId".into(), json!(thread_id));
     point.insert("runId".into(), run["id"].clone());
@@ -205,7 +236,9 @@ pub fn source_point(connection: &Connection, thread_id: &str, run: &Value) -> Re
     }
     let provider_thread = provider_threads(connection, thread_id)?
         .into_iter()
-        .find(|candidate| candidate["id"] == run["providerThreadId"] && !run["providerThreadId"].is_null());
+        .find(|candidate| {
+            candidate["id"] == run["providerThreadId"] && !run["providerThreadId"].is_null()
+        });
     if let Some(reference) = provider_thread
         .as_ref()
         .map(|thread| &thread["nativeThreadRef"])
@@ -226,7 +259,14 @@ pub fn source_point(connection: &Connection, thread_id: &str, run: &Value) -> Re
 pub(crate) fn canonical_point(point: Map<String, Value>) -> Value {
     reorder(
         Value::Object(point),
-        &["threadId", "runId", "checkpointId", "turnItemId", "providerThreadRef", "providerTurnRef"],
+        &[
+            "threadId",
+            "runId",
+            "checkpointId",
+            "turnItemId",
+            "providerThreadRef",
+            "providerTurnRef",
+        ],
     )
 }
 
@@ -285,7 +325,10 @@ fn child_thread(
     ] {
         child[key] = value;
     }
-    if command.get("workspaceStrategy").is_some_and(|s| !s.is_null()) {
+    if command
+        .get("workspaceStrategy")
+        .is_some_and(|s| !s.is_null())
+    {
         child["branch"] = Value::Null;
         child["worktreePath"] = Value::Null;
     }
@@ -310,17 +353,26 @@ pub fn decide_request(
         .find(|run| str_field(run, "id") == Some(parent_run_id))
         .filter(is_active_run)
         .ok_or_else(|| Refusal(format!("Parent run {parent_run_id} is not active.")))?;
-    let parent_node = read_payload(connection, "orchestration_v2_projection_nodes", "node_id", parent_node_id)
-        .map_err(sql)?;
+    let parent_node = read_payload(
+        connection,
+        "orchestration_v2_projection_nodes",
+        "node_id",
+        parent_node_id,
+    )
+    .map_err(sql)?;
     let root_node = str_field(&parent_run, "rootNodeId").map(str::to_owned);
-    if parent_node.as_ref().and_then(|n| str_field(n, "runId")) != Some(parent_run_id) || root_node.is_none() {
+    if parent_node.as_ref().and_then(|n| str_field(n, "runId")) != Some(parent_run_id)
+        || root_node.is_none()
+    {
         return Err(Refusal(format!(
             "Parent node {parent_node_id} is not part of active run {parent_run_id}."
         )));
     }
     let root_node = root_node.unwrap_or_default();
     let selection = &command["modelSelection"];
-    let instance = str_field(selection, "instanceId").unwrap_or_default().to_owned();
+    let instance = str_field(selection, "instanceId")
+        .unwrap_or_default()
+        .to_owned();
     let driver = instance_driver(settings, &instance);
     let now = crate::time::now_iso();
     let task_id = task_node_id(command_id);
@@ -503,8 +555,13 @@ pub(crate) fn first_child_run(
     let mut visited = child.clone();
     visited["lastVisitedAt"] = json!(crate::time::format_iso(now_ms - 1));
     events.push(
-        Event::new(child_id, "thread.metadata-updated", &now, canonical_thread(visited))
-            .instance(Some(first.instance)),
+        Event::new(
+            child_id,
+            "thread.metadata-updated",
+            &now,
+            canonical_thread(visited),
+        )
+        .instance(Some(first.instance)),
     );
     let run_id = ids::run(child_id, 1);
     let node_id = ids::root_node(&run_id);
@@ -568,7 +625,12 @@ pub(crate) fn first_child_run(
     if let Some(strategy) = &strategy {
         run["workspacePreparation"] = strategy.clone();
     }
-    events.push(tag(Event::new(child_id, "run.created", &now, canonical_run(run))));
+    events.push(tag(Event::new(
+        child_id,
+        "run.created",
+        &now,
+        canonical_run(run),
+    )));
     events.push(tag(Event::new(
         child_id,
         "run-attempt.created",
@@ -613,7 +675,10 @@ pub(crate) fn first_child_run(
     if scoped {
         let cwd = match str_field(child, "worktreePath") {
             Some(path) => path.to_owned(),
-            None => super::commands::project_root(connection, str_field(child, "projectId").unwrap_or_default())?,
+            None => super::commands::project_root(
+                connection,
+                str_field(child, "projectId").unwrap_or_default(),
+            )?,
         };
         events.push(tag(Event::new(
             child_id,

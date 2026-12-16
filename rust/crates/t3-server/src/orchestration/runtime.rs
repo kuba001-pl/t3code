@@ -271,8 +271,7 @@ impl Orchestrator {
         let selected_run = (kind == "queued-run.start")
             .then(|| str_field(&payload, "runId").map(str::to_owned))
             .flatten();
-        let offers_after_acknowledgement = kind
-            == "delegated_task.completion-delivery.acknowledge"
+        let offers_after_acknowledgement = kind == "delegated_task.completion-delivery.acknowledge"
             && payload["observedByRunId"].is_null();
         let sequence = self
             .engine
@@ -426,8 +425,10 @@ impl Orchestrator {
                 "This turn was not asked for a result. Reply in your message instead.".into(),
             ));
         };
-        let value = super::output::check(&run["outputSchema"], json_text)
-            .map_err(|(problem, cause)| Some(super::output::rejection_text(&problem, cause.as_deref())))?;
+        let value =
+            super::output::check(&run["outputSchema"], json_text).map_err(|(problem, cause)| {
+                Some(super::output::rejection_text(&problem, cause.as_deref()))
+            })?;
         let run_id = str_field(&run, "id").unwrap_or_default().to_owned();
         let lock = self.engine.thread_lock(thread_id);
         let _guard = lock.lock().await;
@@ -497,7 +498,9 @@ impl Orchestrator {
                 {
                     continue;
                 }
-                let run_id = str_field(&event.payload, "id").unwrap_or_default().to_owned();
+                let run_id = str_field(&event.payload, "id")
+                    .unwrap_or_default()
+                    .to_owned();
                 self.settle_wake(thread_id, &run_id).await;
                 self.finalize_child(thread_id).await;
             }
@@ -567,9 +570,13 @@ impl Orchestrator {
             let (id, run) = (child_id.to_owned(), run.clone());
             let releases = self
                 .engine
-                .read(move |connection| Ok(super::delivery::release_sessions(connection, &id, &run)))
+                .read(move |connection| {
+                    Ok(super::delivery::release_sessions(connection, &id, &run))
+                })
                 .await;
-            for (command_id, events, effects) in releases.ok().and_then(Result::ok).unwrap_or_default() {
+            for (command_id, events, effects) in
+                releases.ok().and_then(Result::ok).unwrap_or_default()
+            {
                 let owned = OwnedCommand {
                     command_id,
                     command_type: "provider-session.detach".into(),
@@ -583,7 +590,8 @@ impl Orchestrator {
         }
         drop(guard);
         for parent_run in &finalized.offers {
-            self.offer_wake(&finalized.parent_thread_id, parent_run).await;
+            self.offer_wake(&finalized.parent_thread_id, parent_run)
+                .await;
         }
     }
 

@@ -26,14 +26,21 @@ pub fn decide_thread_create(
 ) -> Result<Plan, Refusal> {
     let command_id = str_field(command, "commandId").unwrap_or_default();
     let thread_id = str_field(command, "threadId").unwrap_or_default();
-    if read_payload(connection, "orchestration_v2_projection_threads", "thread_id", thread_id)
-        .map_err(sql)?
-        .is_some()
+    if read_payload(
+        connection,
+        "orchestration_v2_projection_threads",
+        "thread_id",
+        thread_id,
+    )
+    .map_err(sql)?
+    .is_some()
     {
         return Err(Refusal(format!("Thread {thread_id} already exists.")));
     }
     let selection = &command["modelSelection"];
-    let instance = str_field(selection, "instanceId").unwrap_or_default().to_owned();
+    let instance = str_field(selection, "instanceId")
+        .unwrap_or_default()
+        .to_owned();
     let now = crate::time::now_iso();
     let mut thread = json!({
         "createdBy": command["createdBy"],
@@ -126,12 +133,18 @@ pub fn decide_created_thread_record(
     let parent_run = runs(connection, parent_id)?
         .into_iter()
         .find(|run| run["id"] == parent_run_id);
-    let parent_node =
-        read_payload(connection, "orchestration_v2_projection_nodes", "node_id", parent_node_id)
-            .map_err(sql)?;
+    let parent_node = read_payload(
+        connection,
+        "orchestration_v2_projection_nodes",
+        "node_id",
+        parent_node_id,
+    )
+    .map_err(sql)?;
     let Some(parent_run) = parent_run.filter(|run| {
         run["rootNodeId"] == parent_node_id
-            && parent_node.as_ref().is_some_and(|node| node["runId"] == parent_run_id)
+            && parent_node
+                .as_ref()
+                .is_some_and(|node| node["runId"] == parent_run_id)
     }) else {
         return Err(Refusal(format!(
             "Parent node {parent_node_id} is not the root of run {parent_run_id}."
@@ -144,7 +157,9 @@ pub fn decide_created_thread_record(
     }
     let target_run = command["targetRunId"].clone();
     if let Some(run_id) = target_run.as_str()
-        && !runs(connection, target_id)?.iter().any(|run| run["id"] == run_id)
+        && !runs(connection, target_id)?
+            .iter()
+            .any(|run| run["id"] == run_id)
     {
         return Err(Refusal(format!(
             "Target run {run_id} does not belong to thread {target_id}."

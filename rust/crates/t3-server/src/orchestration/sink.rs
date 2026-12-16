@@ -273,9 +273,12 @@ pub fn latest_thread_sequence(connection: &Connection, thread_id: &str) -> rusql
 /// `OrchestrationEventStore`'s `promptHints`: the sequence of the last event that stored a task's
 /// full prompt, per thread, event type and task. Process memory, as in Node, so a restart stores
 /// the next prompt in full again.
-static PROMPT_HINTS: std::sync::LazyLock<
-    std::sync::Mutex<(std::collections::HashMap<String, i64>, std::collections::VecDeque<String>)>,
-> = std::sync::LazyLock::new(Default::default);
+type PromptHints = (
+    std::collections::HashMap<String, i64>,
+    std::collections::VecDeque<String>,
+);
+static PROMPT_HINTS: std::sync::LazyLock<std::sync::Mutex<PromptHints>> =
+    std::sync::LazyLock::new(Default::default);
 const PROMPT_HINT_LIMIT: usize = 4096;
 
 /// The task a `subagent.updated` or subagent turn item carries, whose prompt repeats.

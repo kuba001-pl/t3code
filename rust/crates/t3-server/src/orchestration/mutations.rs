@@ -2654,7 +2654,12 @@ pub fn queued_cancel_events(
     )
     .map_err(sql)?
     {
-        events.push(tag(Event::new(thread_id, "node.updated", now, cancel(root))));
+        events.push(tag(Event::new(
+            thread_id,
+            "node.updated",
+            now,
+            cancel(root),
+        )));
     }
     Ok(events)
 }

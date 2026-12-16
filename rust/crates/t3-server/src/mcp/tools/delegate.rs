@@ -115,7 +115,11 @@ fn run_terminal(status: &str) -> bool {
 }
 
 /// `delegatedTaskRun`: the task's own run, else the one its spawn transfer started.
-fn delegated_task_run<'a>(runs: &'a [Value], transfers: &[Value], task: &Value) -> Option<&'a Value> {
+fn delegated_task_run<'a>(
+    runs: &'a [Value],
+    transfers: &[Value],
+    task: &Value,
+) -> Option<&'a Value> {
     if let Some(run) = runs.iter().find(|run| run["delegatedTaskId"] == task["id"]) {
         return Some(run);
     }
@@ -132,15 +136,22 @@ fn delegated_task_run<'a>(runs: &'a [Value], transfers: &[Value], task: &Value) 
 }
 
 /// `latestTerminalResultRun`.
-fn latest_terminal_result_run<'a>(controls: &'a ChildControls, delegated: Option<&Value>) -> Option<&'a Value> {
+fn latest_terminal_result_run<'a>(
+    controls: &'a ChildControls,
+    delegated: Option<&Value>,
+) -> Option<&'a Value> {
     let monitor: Vec<&Value> = controls
         .messages
         .iter()
-        .filter(|m| m["notification"]["source"]["kind"] == "monitor" && m["notification"]["outcome"] == "updated")
+        .filter(|m| {
+            m["notification"]["source"]["kind"] == "monitor"
+                && m["notification"]["outcome"] == "updated"
+        })
         .map(|m| &m["runId"])
         .collect();
     let monitor_run = |run: &Value| {
-        matches!(str_field(run, "status"), Some("completed" | "queued")) && monitor.contains(&&run["id"])
+        matches!(str_field(run, "status"), Some("completed" | "queued"))
+            && monitor.contains(&&run["id"])
     };
     let mut superseded: Vec<String> = Vec::new();
     for run in &controls.runs {
@@ -179,17 +190,26 @@ fn latest_terminal_result_run<'a>(controls: &'a ChildControls, delegated: Option
 }
 
 fn can_expose(run: Option<&Value>) -> bool {
-    run.is_some_and(|run| run["status"] != "rolled_back" && terminal(task_status_for_run(Some(run))))
+    run.is_some_and(|run| {
+        run["status"] != "rolled_back" && terminal(task_status_for_run(Some(run)))
+    })
 }
 
 /// `pendingTaskApproval`: the oldest live approval on one of the task's unfinished runs.
-fn pending_approval(connection: &Connection, child_id: &str, runs: &[Value], task_id: &str, original: Option<&Value>) -> Result<Value, Value> {
+fn pending_approval(
+    connection: &Connection,
+    child_id: &str,
+    runs: &[Value],
+    task_id: &str,
+    original: Option<&Value>,
+) -> Result<Value, Value> {
     let task_runs: Vec<&Value> = runs
         .iter()
         .filter(|run| {
             !run_terminal(str_field(run, "status").unwrap_or_default())
                 && (run["delegatedTaskId"] == task_id
-                    || (run.get("delegatedTaskId").is_none() && original.is_some_and(|o| o["id"] == run["id"])))
+                    || (run.get("delegatedTaskId").is_none()
+                        && original.is_some_and(|o| o["id"] == run["id"])))
         })
         .map(|run| &run["id"])
         .collect();
@@ -215,7 +235,11 @@ fn pending_approval(connection: &Connection, child_id: &str, runs: &[Value], tas
             str_field(&request, "nodeId").unwrap_or_default(),
         )
         .map_err(|e| orchestration_error(e.to_string()))?;
-        let Some(run_id) = node.as_ref().map(|n| n["runId"].clone()).filter(|r| !r.is_null()) else {
+        let Some(run_id) = node
+            .as_ref()
+            .map(|n| n["runId"].clone())
+            .filter(|r| !r.is_null())
+        else {
             continue;
         };
         if !task_runs.contains(&&run_id) {
@@ -223,7 +247,10 @@ fn pending_approval(connection: &Connection, child_id: &str, runs: &[Value], tas
         }
         let created = crate::orchestration::date_ms(&request, "createdAt").unwrap_or(i64::MAX);
         if best.as_ref().is_none_or(|(at, _)| created < *at) {
-            best = Some((created, json!({"requestId": request["id"], "kind": kind, "runId": run_id})));
+            best = Some((
+                created,
+                json!({"requestId": request["id"], "kind": kind, "runId": run_id}),
+            ));
         }
     }
     Ok(best.map_or(Value::Null, |(_, approval)| approval))
@@ -259,10 +286,12 @@ fn task_not_found(connection: &Connection, parent_id: &str, task_id: &str) -> Va
     let listed = open
         .iter()
         .take(MAX_LISTED_TASKS)
-        .map(|task| match str_field(task, "title").filter(|t| !t.is_empty()) {
-            Some(title) => format!("{} ({title})", str_field(task, "id").unwrap_or_default()),
-            None => str_field(task, "id").unwrap_or_default().to_owned(),
-        })
+        .map(
+            |task| match str_field(task, "title").filter(|t| !t.is_empty()) {
+                Some(title) => format!("{} ({title})", str_field(task, "id").unwrap_or_default()),
+                None => str_field(task, "id").unwrap_or_default().to_owned(),
+            },
+        )
         .collect::<Vec<_>>()
         .join(", ");
     let more = if open.len() > MAX_LISTED_TASKS {
@@ -296,7 +325,10 @@ fn settled_task(connection: &Connection, task: &Value) -> bool {
             .unwrap_or(false)
     });
     terminal(str_field(task, "status").unwrap_or_default())
-        && matches!(delivery_state(task), Some("acknowledged" | "delivered" | "disposed"))
+        && matches!(
+            delivery_state(task),
+            Some("acknowledged" | "delivered" | "disposed")
+        )
         && !run_active
 }
 
@@ -318,11 +350,15 @@ fn read_task_records(
     let task = delegation::subagents(connection, parent_id)
         .map_err(refusal)?
         .into_iter()
-        .find(|task| task["id"] == task_id && task["origin"] == "app_owned" && task["threadId"] == parent_id);
+        .find(|task| {
+            task["id"] == task_id && task["origin"] == "app_owned" && task["threadId"] == parent_id
+        });
     let Some(task) = task.filter(|task| !task["childThreadId"].is_null()) else {
         return Err(task_not_found(connection, parent_id, task_id));
     };
-    let child_id = str_field(&task, "childThreadId").unwrap_or_default().to_owned();
+    let child_id = str_field(&task, "childThreadId")
+        .unwrap_or_default()
+        .to_owned();
     let controls = child_controls(connection, &child_id).map_err(refusal)?;
     let transfers = delegation::payloads(
         connection,
@@ -351,7 +387,11 @@ fn read_task_records(
         Some(_) => "result_available",
     };
     let terminal_run = latest_terminal_result_run(&controls, child_run.as_ref()).cloned();
-    let work_state = if task["result"].is_null() { task_work_state } else { "result_available" };
+    let work_state = if task["result"].is_null() {
+        task_work_state
+    } else {
+        "result_available"
+    };
     let run_status = task_status_for_run(task_result_run.as_ref().or(child_run.as_ref()));
     let status = if !task["result"].is_null() {
         let task_status = str_field(&task, "status").unwrap_or_default();
@@ -380,16 +420,22 @@ fn read_task_records(
             && summary_run.as_ref().is_none_or(|s| s["id"] != run["id"])
     });
     let reports_for = |run: &Value| {
-        if task["result"].is_null() && task_result_run.as_ref().is_some_and(|r| r["id"] == run["id"]) {
+        if task["result"].is_null()
+            && task_result_run
+                .as_ref()
+                .is_some_and(|r| r["id"] == run["id"])
+        {
             deliveries::report_runs(&controls, run)
         } else {
             Vec::new()
         }
     };
     let result_text = |run: &Value| -> Result<String, Value> {
-        Ok(result_for_run(connection, &child_id, run, &reports_for(run))
-            .map_err(refusal)?
-            .text)
+        Ok(
+            result_for_run(connection, &child_id, run, &reports_for(run))
+                .map_err(refusal)?
+                .text,
+        )
     };
     let derived = match &summary_run {
         None => task["result"].clone(),
@@ -401,7 +447,11 @@ fn read_task_records(
     };
     let result_transfers: Vec<&Value> = transfers
         .iter()
-        .filter(|t| t["type"] == "subagent_result" && t["sourceThreadId"] == child_id.as_str() && t["targetThreadId"] == parent_id)
+        .filter(|t| {
+            t["type"] == "subagent_result"
+                && t["sourceThreadId"] == child_id.as_str()
+                && t["targetThreadId"] == parent_id
+        })
         .collect();
     let transfer_for_run = |run: Option<&Value>| -> Value {
         let Some(run) = run.filter(|run| can_expose(Some(run))) else {
@@ -414,7 +464,11 @@ fn read_task_records(
                 child_run
                     .as_ref()
                     .filter(|c| c["id"] == run["id"])
-                    .and_then(|_| result_transfers.iter().find(|t| t["sourcePoint"].get("runId").is_none()))
+                    .and_then(|_| {
+                        result_transfers
+                            .iter()
+                            .find(|t| t["sourcePoint"].get("runId").is_none())
+                    })
             })
             .map_or(Value::Null, |t| t["id"].clone())
     };
@@ -425,7 +479,8 @@ fn read_task_records(
         .iter()
         .filter(|run| {
             run["delegatedTaskId"] == task["id"]
-                || (original.is_none_or(|o| o.get("delegatedTaskId").is_none()) && run.get("delegatedTaskId").is_none())
+                || (original.is_none_or(|o| o.get("delegatedTaskId").is_none())
+                    && run.get("delegatedTaskId").is_none())
         })
         .map(|run| &run["id"])
         .chain(original.map(|o| &o["id"]))
@@ -433,7 +488,8 @@ fn read_task_records(
     let result_transfer = result_transfers.iter().find(|t| {
         let source_run = &t["sourcePoint"]["runId"];
         (!source_run.is_null() && result_run_ids.contains(&source_run))
-            || (t["sourcePoint"].get("runId").is_none() && original.is_none_or(|o| o.get("delegatedTaskId").is_none()))
+            || (t["sourcePoint"].get("runId").is_none()
+                && original.is_none_or(|o| o.get("delegatedTaskId").is_none()))
     });
     let result_transfer_id = result_transfer.map_or(Value::Null, |t| t["id"].clone());
     let latest_transfer = transfer_for_run(terminal_run.as_ref());
@@ -441,7 +497,12 @@ fn read_task_records(
         task_result_run.clone().or_else(|| child_run.clone())
     } else {
         result_transfer
-            .and_then(|t| controls.runs.iter().find(|run| run["id"] == t["sourcePoint"]["runId"]))
+            .and_then(|t| {
+                controls
+                    .runs
+                    .iter()
+                    .find(|run| run["id"] == t["sourcePoint"]["runId"])
+            })
             .cloned()
             .or_else(|| child_run.clone())
     };
@@ -450,18 +511,24 @@ fn read_task_records(
         .map(|run| run["modelSelection"].clone())
         .filter(|s| !s.is_null())
         .or_else(|| Some(controls.thread["modelSelection"].clone()).filter(|s| !s.is_null()))
-        .unwrap_or_else(|| json!({"instanceId": task["providerInstanceId"], "model": task["model"]}));
+        .unwrap_or_else(
+            || json!({"instanceId": task["providerInstanceId"], "model": task["model"]}),
+        );
     let executed_model = match &execution_run {
         Some(run) => delegation::provider_turn_for_run(connection, &child_id, run)
             .map_err(refusal)?
             .filter(|turn| str_field(turn, "runAttemptId") == str_field(run, "activeAttemptId"))
-            .map_or(Value::Null, |turn| turn.get("model").cloned().unwrap_or(Value::Null)),
+            .map_or(Value::Null, |turn| {
+                turn.get("model").cloned().unwrap_or(Value::Null)
+            }),
         None => Value::Null,
     };
     let pending_runs = controls.runs.iter().any(|run| {
         !run_terminal(str_field(run, "status").unwrap_or_default())
             && !(run["status"] == "queued" && run["queueHeld"] == true)
-            && child_run.as_ref().is_none_or(|c| run["ordinal"].as_i64() > c["ordinal"].as_i64())
+            && child_run
+                .as_ref()
+                .is_none_or(|c| run["ordinal"].as_i64() > c["ordinal"].as_i64())
     });
     let has_question = !terminal(status)
         && delegation::payloads(
@@ -476,40 +543,74 @@ fn read_task_records(
     let approval = if terminal(status) || delivery_state(&task) == Some("disposed") {
         Value::Null
     } else {
-        pending_approval(connection, &child_id, &controls.runs, task_id, child_run.as_ref())?
+        pending_approval(
+            connection,
+            &child_id,
+            &controls.runs,
+            task_id,
+            child_run.as_ref(),
+        )?
     };
-    let latest_status = terminal_run.as_ref().map(|run| task_status_for_run(Some(run)));
+    let latest_status = terminal_run
+        .as_ref()
+        .map(|run| task_status_for_run(Some(run)));
     let mut result = Map::new();
     result.insert("taskId".into(), task["id"].clone());
     result.insert("childThreadId".into(), json!(child_id));
     result.insert(
         "link".into(),
-        json!(thread_link(environment_id, &child_id, str_field(&controls.thread, "title"))),
+        json!(thread_link(
+            environment_id,
+            &child_id,
+            str_field(&controls.thread, "title")
+        )),
     );
-    result.insert("childRunId".into(), child_run.as_ref().map_or(Value::Null, |r| r["id"].clone()));
+    result.insert(
+        "childRunId".into(),
+        child_run.as_ref().map_or(Value::Null, |r| r["id"].clone()),
+    );
     result.insert("childNodeId".into(), task["id"].clone());
     result.insert("status".into(), json!(status));
     result.insert("workState".into(), json!(work_state));
     result.insert("hasPendingChildRuns".into(), json!(pending_runs));
-    result.insert("latestTerminalRunId".into(), terminal_run.as_ref().map_or(Value::Null, |r| r["id"].clone()));
+    result.insert(
+        "latestTerminalRunId".into(),
+        terminal_run
+            .as_ref()
+            .map_or(Value::Null, |r| r["id"].clone()),
+    );
     result.insert(
         "latestTerminalStatus".into(),
-        latest_status.filter(|s| terminal(s)).map_or(Value::Null, |s| json!(s)),
+        latest_status
+            .filter(|s| terminal(s))
+            .map_or(Value::Null, |s| json!(s)),
     );
     result.insert(
         "latestTerminalSummary".into(),
-        if latest_summary == derived { Value::Null } else { latest_summary },
+        if latest_summary == derived {
+            Value::Null
+        } else {
+            latest_summary
+        },
     );
     result.insert(
         "latestTerminalResultContextTransferId".into(),
-        if latest_transfer == result_transfer_id { Value::Null } else { latest_transfer },
+        if latest_transfer == result_transfer_id {
+            Value::Null
+        } else {
+            latest_transfer
+        },
     );
     result.insert("providerInstanceId".into(), selection["instanceId"].clone());
     result.insert("model".into(), selection["model"].clone());
     result.insert("executedModel".into(), executed_model);
     result.insert(
         "options".into(),
-        selection.get("options").filter(|o| o.is_array()).cloned().unwrap_or_else(|| json!([])),
+        selection
+            .get("options")
+            .filter(|o| o.is_array())
+            .cloned()
+            .unwrap_or_else(|| json!([])),
     );
     result.insert("summary".into(), derived);
     result.insert("resultContextTransferId".into(), result_transfer_id);
@@ -520,7 +621,8 @@ fn read_task_records(
     if !(ends_wait || delivery_state(&task) == Some("disposed")) {
         result.insert("next".into(), json!(RUNNING_TASK_NEXT));
     }
-    let acknowledge = terminal(status) && !matches!(delivery_state(&task), Some("acknowledged" | "disposed"));
+    let acknowledge =
+        terminal(status) && !matches!(delivery_state(&task), Some("acknowledged" | "disposed"));
     Ok(TaskRead {
         result: Value::Object(result),
         acknowledge,
@@ -549,7 +651,11 @@ async fn read_task(
     if acknowledge && read.acknowledge {
         let parent = thread.thread_id.clone();
         let instance = thread.provider_instance_id.clone();
-        let observing = read_runs(state, &parent).await?.into_iter().filter(|run| run["providerInstanceId"] == instance.as_str()).collect::<Vec<_>>();
+        let observing = read_runs(state, &parent)
+            .await?
+            .into_iter()
+            .filter(|run| run["providerInstanceId"] == instance.as_str())
+            .collect::<Vec<_>>();
         let observed = latest_active_run(&observing).map_or(Value::Null, |run| run["id"].clone());
         let command = json!({
             "type": "delegated_task.completion-delivery.acknowledge",
@@ -569,7 +675,10 @@ async fn read_task(
 
 pub(super) async fn read_runs(state: &SharedState, thread_id: &str) -> Result<Vec<Value>, Value> {
     let id = thread_id.to_owned();
-    read(state, move |connection| runs(connection, &id).map_err(refusal)).await
+    read(state, move |connection| {
+        runs(connection, &id).map_err(refusal)
+    })
+    .await
 }
 
 fn ends_wait(result: &Value) -> bool {
@@ -592,7 +701,9 @@ async fn wait_for_task(
     if ends_wait(&initial) {
         return Ok(Some(initial));
     }
-    let child = str_field(&initial, "childThreadId").unwrap_or_default().to_owned();
+    let child = str_field(&initial, "childThreadId")
+        .unwrap_or_default()
+        .to_owned();
     let parent = thread.thread_id.clone();
     loop {
         let woke = tokio::time::timeout_at(deadline, async {
@@ -605,7 +716,9 @@ async fn wait_for_task(
                                 (*thread_id == child
                                     && matches!(
                                         event.kind,
-                                        "run.updated" | "runtime-request.updated" | "subagent.updated"
+                                        "run.updated"
+                                            | "runtime-request.updated"
+                                            | "subagent.updated"
                                     ))
                                     || (*thread_id == parent
                                         && event.kind == "subagent.updated"
@@ -644,7 +757,14 @@ async fn await_task(
     let timeout = timeout_ms
         .unwrap_or(DEFAULT_WAIT_TIMEOUT_MS)
         .clamp(1.0, MAX_WAIT_TIMEOUT_MS);
-    let waited = wait_for_task(state, caller, thread, task_id, Duration::from_millis(timeout as u64)).await;
+    let waited = wait_for_task(
+        state,
+        caller,
+        thread,
+        task_id,
+        Duration::from_millis(timeout as u64),
+    )
+    .await;
     let delivered = matches!(&waited, Ok(Some(result)) if terminal(str_field(result, "status").unwrap_or_default()));
     if !delivered {
         let command = json!({
@@ -732,7 +852,9 @@ pub(super) fn resolve_target(
     let inherited_instance = str_field(inherited, "instanceId").unwrap_or_default();
     let project = str_field(parent, "projectId");
     let requested_driver = target.and_then(|t| str_field(t, "driverKind"));
-    let mut instance = target.and_then(|t| str_field(t, "providerInstanceId")).map(str::to_owned);
+    let mut instance = target
+        .and_then(|t| str_field(t, "providerInstanceId"))
+        .map(str::to_owned);
     let enabled = |provider: &Value| provider["enabled"] == true;
     if instance.is_none()
         && let Some(driver) = requested_driver
@@ -756,7 +878,12 @@ pub(super) fn resolve_target(
             .copied()
             .filter(|c| c["instanceId"] == inherited_instance)
             .collect();
-        ordered.extend(healthy.iter().copied().filter(|c| c["instanceId"] != inherited_instance));
+        ordered.extend(
+            healthy
+                .iter()
+                .copied()
+                .filter(|c| c["instanceId"] != inherited_instance),
+        );
         instance = ordered
             .into_iter()
             .map(|c| str_field(c, "instanceId").unwrap_or_default())
@@ -774,7 +901,10 @@ pub(super) fn resolve_target(
         }
     }
     let instance = instance.unwrap_or_else(|| inherited_instance.to_owned());
-    let Some(provider) = providers.iter().find(|p| p["instanceId"] == instance.as_str()) else {
+    let Some(provider) = providers
+        .iter()
+        .find(|p| p["instanceId"] == instance.as_str())
+    else {
         return Err(failure(
             "provider_unavailable",
             &format!("Provider instance {instance} is not registered."),
@@ -818,7 +948,9 @@ pub(super) fn resolve_target(
             &format!("Provider {instance} has no model available for inheritance."),
         ));
     };
-    let requested_options = target.and_then(|t| t.get("options")).filter(|o| !o.is_null());
+    let requested_options = target
+        .and_then(|t| t.get("options"))
+        .filter(|o| !o.is_null());
     let catalog_model = requested_model
         .and_then(|_| model_catalog_switched_by_options(provider, &model, requested_options));
     if requested_model.is_some() && catalog_model.is_none() {
@@ -847,17 +979,25 @@ pub(super) fn resolve_target(
             held,
         )?;
     }
-    let inherited_advertised = advertised_model(provider, str_field(inherited, "model").unwrap_or_default())
-        .and_then(|m| str_field(m, "slug"))
-        .unwrap_or(str_field(inherited, "model").unwrap_or_default());
+    let inherited_advertised =
+        advertised_model(provider, str_field(inherited, "model").unwrap_or_default())
+            .and_then(|m| str_field(m, "slug"))
+            .unwrap_or(str_field(inherited, "model").unwrap_or_default());
     let inherits = instance == inherited_instance
-        && advertised.and_then(|m| str_field(m, "slug")).unwrap_or(&model) == inherited_advertised;
+        && advertised
+            .and_then(|m| str_field(m, "slug"))
+            .unwrap_or(&model)
+            == inherited_advertised;
     let mut options = if inherits {
         known_options(&inherited["options"], descriptors)
     } else {
         Value::Null
     };
-    if let Some(requested) = requested.as_ref().or(requested_options).filter(|o| o.is_array()) {
+    if let Some(requested) = requested
+        .as_ref()
+        .or(requested_options)
+        .filter(|o| o.is_array())
+    {
         let mut selections: Vec<Value> = if requested.as_array().is_some_and(Vec::is_empty) {
             Vec::new()
         } else {
@@ -931,7 +1071,8 @@ pub async fn delegate(state: &SharedState, caller: &Caller, args: &Value) -> Too
     let parent_runs = read_runs(state, &thread.thread_id).await?;
     let parent_run = latest_active_run(&parent_runs).cloned();
     let Some(parent_run) = parent_run.filter(|run| {
-        !run["rootNodeId"].is_null() && run["providerInstanceId"] == thread.provider_instance_id.as_str()
+        !run["rootNodeId"].is_null()
+            && run["providerInstanceId"] == thread.provider_instance_id.as_str()
     }) else {
         return Err(failure(
             "parent_not_active",
@@ -957,7 +1098,9 @@ pub async fn delegate(state: &SharedState, caller: &Caller, args: &Value) -> Too
         .await?
     };
     let resolved = resolve_target(&settings, &providers, &parent, target.as_ref(), replay)?;
-    let instance = str_field(&resolved.model_selection, "instanceId").unwrap_or_default().to_owned();
+    let instance = str_field(&resolved.model_selection, "instanceId")
+        .unwrap_or_default()
+        .to_owned();
     let runtime_mode = resolve_runtime_mode(
         str_field(&parent, "runtimeMode").unwrap_or_default(),
         str_field(args, "runtimeMode"),
@@ -969,12 +1112,11 @@ pub async fn delegate(state: &SharedState, caller: &Caller, args: &Value) -> Too
     )?;
     if str_field(args, "isolation") == Some("worktree") && !replay {
         return Err(orchestration_error(
-            "Isolation \"worktree\" for delegated tasks is not available on this server yet.".into(),
+            "Isolation \"worktree\" for delegated tasks is not available on this server yet."
+                .into(),
         ));
     }
-    if !replay
-        && !project_instance_enabled(&settings, str_field(&parent, "projectId"), &instance)
-    {
+    if !replay && !project_instance_enabled(&settings, str_field(&parent, "projectId"), &instance) {
         return Err(failure(
             "invalid_request",
             &format!(
@@ -1047,14 +1189,20 @@ pub async fn cancel(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
     let thread = acts_as_caller(state, caller).await?;
     let task_id = str_field(args, "taskId").unwrap_or_default().to_owned();
     let current = read_task(state, caller, thread, &task_id, false, false).await?;
-    let child_id = str_field(&current, "childThreadId").unwrap_or_default().to_owned();
+    let child_id = str_field(&current, "childThreadId")
+        .unwrap_or_default()
+        .to_owned();
     let key = str_field(args, "clientRequestId")
         .map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
     let parent = access::shell(state, &thread.thread_id)
         .await?
         .unwrap_or(Value::Null);
-    let limits_runtime = str_field(&parent, "runtimeMode").unwrap_or_default().to_owned();
-    let limits_interaction = str_field(&parent, "interactionMode").unwrap_or_default().to_owned();
+    let limits_runtime = str_field(&parent, "runtimeMode")
+        .unwrap_or_default()
+        .to_owned();
+    let limits_interaction = str_field(&parent, "interactionMode")
+        .unwrap_or_default()
+        .to_owned();
     // Every thread the cancel stops is checked against the caller's modes first.
     let mut pending = vec![child_id.clone()];
     while let Some(id) = pending.pop() {
@@ -1173,7 +1321,8 @@ pub async fn cancel(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
         && latest_active_run(&child_runs).is_none()
         && !child_runs.iter().any(|run| {
             run["status"] == "queued"
-                && (run["delegatedTaskId"] == task_id.as_str() || run["id"] == current["childRunId"])
+                && (run["delegatedTaskId"] == task_id.as_str()
+                    || run["id"] == current["childRunId"])
         })
     {
         return Err(failure(

@@ -378,14 +378,17 @@ async fn wakes_caller(
     let (child, run) = (thread_id.to_owned(), run.clone());
     state
         .read(move |connection| {
-            let Ok(thread) = crate::orchestration::mutations::load_thread(connection, &child) else {
+            let Ok(thread) = crate::orchestration::mutations::load_thread(connection, &child)
+            else {
                 return Ok(false);
             };
-            let task_id = str_field(&run, "delegatedTaskId").map(str::to_owned).or_else(|| {
-                (thread["forkedFrom"]["type"] == "node")
-                    .then(|| str_field(&thread["forkedFrom"], "nodeId").map(str::to_owned))
-                    .flatten()
-            });
+            let task_id = str_field(&run, "delegatedTaskId")
+                .map(str::to_owned)
+                .or_else(|| {
+                    (thread["forkedFrom"]["type"] == "node")
+                        .then(|| str_field(&thread["forkedFrom"], "nodeId").map(str::to_owned))
+                        .flatten()
+                });
             let Some(task_id) = task_id else {
                 return Ok(false);
             };
@@ -434,7 +437,9 @@ fn delegated_work_result(
     if named_run {
         let anchor = all.runs.iter().find(|run| ordinal(run) == anchor_ordinal);
         let mut continued: Vec<String> = Vec::new();
-        let mut ancestor = anchor.and_then(|run| str_field(run, "restartContinuationOfRunId")).map(str::to_owned);
+        let mut ancestor = anchor
+            .and_then(|run| str_field(run, "restartContinuationOfRunId"))
+            .map(str::to_owned);
         while let Some(current) = ancestor.filter(|a| !continued.contains(a)) {
             ancestor = all
                 .runs
@@ -449,7 +454,11 @@ fn delegated_work_result(
                 dropped.push(id(run));
             }
         }
-        let mut later: Vec<&Value> = all.runs.iter().filter(|run| ordinal(run) > anchor_ordinal).collect();
+        let mut later: Vec<&Value> = all
+            .runs
+            .iter()
+            .filter(|run| ordinal(run) > anchor_ordinal)
+            .collect();
         later.sort_by_key(|run| ordinal(run));
         for run in later {
             if let Some(source) = str_field(run, "restartContinuationOfRunId") {
@@ -458,7 +467,11 @@ fn delegated_work_result(
                 }
                 continue;
             }
-            let own: Vec<&Value> = all.messages.iter().filter(|m| m["runId"] == run["id"]).collect();
+            let own: Vec<&Value> = all
+                .messages
+                .iter()
+                .filter(|m| m["runId"] == run["id"])
+                .collect();
             let wakes: Vec<&str> = own
                 .iter()
                 .filter_map(|m| {
@@ -474,25 +487,43 @@ fn delegated_work_result(
             }
         }
     }
-    let kept = |run_id: &Value| run_id.as_str().is_none_or(|r| !dropped.iter().any(|d| d == r));
+    let kept = |run_id: &Value| {
+        run_id
+            .as_str()
+            .is_none_or(|r| !dropped.iter().any(|d| d == r))
+    };
     // `monitorNotificationsOnly`: the progress reads only monitor notices among the messages.
     let records = ChildControls {
         thread: all.thread.clone(),
-        runs: all.runs.iter().filter(|run| kept(&run["id"])).cloned().collect(),
+        runs: all
+            .runs
+            .iter()
+            .filter(|run| kept(&run["id"]))
+            .cloned()
+            .collect(),
         messages: all
             .messages
             .iter()
             .filter(|m| kept(&m["runId"]) && m["notification"]["source"]["kind"] == "monitor")
             .cloned()
             .collect(),
-        subagents: all.subagents.iter().filter(|task| kept(&task["runId"])).cloned().collect(),
+        subagents: all
+            .subagents
+            .iter()
+            .filter(|task| kept(&task["runId"]))
+            .cloned()
+            .collect(),
         provider_threads: all
             .provider_threads
             .iter()
             .map(|thread| {
                 let mut thread = thread.clone();
                 if let Some(tasks) = thread["pendingBackgroundTasks"].as_array() {
-                    let tasks: Vec<Value> = tasks.iter().filter(|t| kept(&t["runId"])).cloned().collect();
+                    let tasks: Vec<Value> = tasks
+                        .iter()
+                        .filter(|t| kept(&t["runId"]))
+                        .cloned()
+                        .collect();
                     thread["pendingBackgroundTasks"] = json!(tasks);
                 }
                 thread
@@ -500,7 +531,12 @@ fn delegated_work_result(
             .collect(),
     };
     let progress = progress(&records, false);
-    if progress.result_run.is_none() && records.runs.iter().all(|run| terminal(str_field(run, "status").unwrap_or_default())) {
+    if progress.result_run.is_none()
+        && records
+            .runs
+            .iter()
+            .all(|run| terminal(str_field(run, "status").unwrap_or_default()))
+    {
         return Ok(records.runs.iter().max_by_key(|run| ordinal(run)).cloned());
     }
     if progress.state != "result_available" {
@@ -668,7 +704,12 @@ pub async fn wait(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
                 let (id, named) = (thread_id.clone(), requested.is_some());
                 result_run = state
                     .read(move |connection| {
-                        Ok(delegated_work_result(connection, &id, anchor_ordinal, named))
+                        Ok(delegated_work_result(
+                            connection,
+                            &id,
+                            anchor_ordinal,
+                            named,
+                        ))
                     })
                     .await
                     .map_err(|_| access::unavailable())?
@@ -684,7 +725,10 @@ pub async fn wait(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
             result.insert("runId".into(), run["id"].clone());
             result.insert("status".into(), status.clone());
             result.insert("timedOut".into(), json!(!settled));
-            if !settled && status != "waiting" && wakes_caller(state, caller, &thread_id, &run).await? {
+            if !settled
+                && status != "waiting"
+                && wakes_caller(state, caller, &thread_id, &run).await?
+            {
                 result.insert("next".into(), json!(RUNNING_TASK_NEXT));
             }
             if let Some(answer) = &result_run {

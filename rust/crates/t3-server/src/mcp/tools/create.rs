@@ -35,15 +35,22 @@ fn stable_id(prefix: &str, caller: &Caller, key: &str, index: usize) -> String {
 }
 
 /// `threadTitle`: the title, else the prompt's first line, cut to 80 UTF-16 units.
-fn thread_title(parent_title: &str, prompt: Option<&str>, title: Option<&str>, index: usize) -> String {
-    let detail = first_line_title(title).filter(|t| !t.is_empty()).or_else(|| {
-        prompt
-            .map(str::trim)
-            .and_then(|p| p.split(['\r', '\n', '\u{2028}', '\u{2029}']).next())
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(str::to_owned)
-    });
+fn thread_title(
+    parent_title: &str,
+    prompt: Option<&str>,
+    title: Option<&str>,
+    index: usize,
+) -> String {
+    let detail = first_line_title(title)
+        .filter(|t| !t.is_empty())
+        .or_else(|| {
+            prompt
+                .map(str::trim)
+                .and_then(|p| p.split(['\r', '\n', '\u{2028}', '\u{2029}']).next())
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned)
+        });
     let Some(detail) = detail else {
         return format!("{parent_title} thread {}", index + 1);
     };
@@ -95,12 +102,16 @@ pub async fn create(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
     let Some(parent) = access::shell(state, &thread.thread_id).await? else {
         return Err(failure(
             "orchestration_error",
-            &format!("Unable to read thread {}: thread not found", thread.thread_id),
+            &format!(
+                "Unable to read thread {}: thread not found",
+                thread.thread_id
+            ),
         ));
     };
     let parent_runs = read_runs(state, &thread.thread_id).await?;
     let Some(parent_run) = latest_active_run(&parent_runs).cloned().filter(|run| {
-        !run["rootNodeId"].is_null() && run["providerInstanceId"] == thread.provider_instance_id.as_str()
+        !run["rootNodeId"].is_null()
+            && run["providerInstanceId"] == thread.provider_instance_id.as_str()
     }) else {
         return Err(failure(
             "parent_not_active",
@@ -111,7 +122,9 @@ pub async fn create(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
     let providers = read_providers(&state.config.caches_dir(), &settings);
     let key = str_field(args, "clientRequestId")
         .map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
-    let project = str_field(&parent, "projectId").unwrap_or_default().to_owned();
+    let project = str_field(&parent, "projectId")
+        .unwrap_or_default()
+        .to_owned();
     let mut created = Vec::new();
     for (index, request) in args["threads"].as_array().into_iter().flatten().enumerate() {
         let create_id = command_id(caller, &key, "create-thread", index);
@@ -197,7 +210,11 @@ pub async fn create(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
         if let Err(error) = state.orchestrator.dispatch_json(command).await {
             return Err(failure(
                 "orchestration_error",
-                &format!("Unable to create thread {}: {}", index + 1, dispatch_error(error)),
+                &format!(
+                    "Unable to create thread {}: {}",
+                    index + 1,
+                    dispatch_error(error)
+                ),
             ));
         }
         let Some(made) = access::shell(state, &thread_id).await? else {
@@ -226,7 +243,11 @@ pub async fn create(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
             if let Err(error) = dispatched {
                 return Err(failure(
                     "orchestration_error",
-                    &format!("Unable to start thread {}: {}", index + 1, dispatch_error(error)),
+                    &format!(
+                        "Unable to start thread {}: {}",
+                        index + 1,
+                        dispatch_error(error)
+                    ),
                 ));
             }
             runs = read_runs(state, &thread_id).await?;
