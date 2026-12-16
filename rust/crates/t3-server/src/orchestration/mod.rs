@@ -21,6 +21,7 @@ pub mod live;
 pub mod mcp_tools;
 pub mod mutations;
 pub mod notification;
+pub mod output;
 pub mod opens;
 pub mod rollback;
 pub mod runtime;

@@ -69,6 +69,25 @@ fn dispatch_error(error: CommitError) -> String {
     }
 }
 
+/// `t3_submit_output`: the calling turn hands back the result it was asked for.
+pub async fn submit_output(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
+    let thread = acts_as_caller(state, caller).await?;
+    access::read_caller(state, caller).await?;
+    match state
+        .orchestrator
+        .submit_output(
+            &thread.thread_id,
+            &access::new_command_id(),
+            str_field(args, "json").unwrap_or_default(),
+        )
+        .await
+    {
+        Ok(run_id) => ok(json!({"runId": run_id})),
+        Err(Some(message)) => Err(failure("invalid_request", &message)),
+        Err(None) => Err(access::unavailable()),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub async fn create(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
     let thread = acts_as_caller(state, caller).await?;

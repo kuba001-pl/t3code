@@ -73,6 +73,7 @@ fn call<'a>(
             "task_status" => delegate::status(state, caller, &args).await,
             "task_cancel" => delegate::cancel(state, caller, &args).await,
             "create_threads" => create::create(state, caller, &args).await,
+            "t3_submit_output" => create::submit_output(state, caller, &args).await,
             _ => return None,
         })
     }

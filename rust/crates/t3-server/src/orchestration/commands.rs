@@ -369,11 +369,16 @@ pub fn decide_launch(
     {
         return Err(Refusal(format!("Thread {thread_id} already exists.")));
     }
-    let initial = launch
-        .initial_message
-        .as_ref()
-        .ok_or_else(|| Refusal("This server launches threads with a first message.".into()))?;
     let strategy = serde_json::to_value(&launch.workspace_strategy).map_err(json_error)?;
+    let Some(initial) = launch.initial_message.as_ref() else {
+        if strategy["type"] == "worktree" {
+            return Err(Refusal(
+                "A new-worktree launch without a first message is not available on this server yet."
+                    .into(),
+            ));
+        }
+        return decide_bare_launch(connection, launch, thread_id, &strategy, &root, settings);
+    };
     let instance_id = launch.model_selection.instance_id.clone();
     let driver = instance_driver(settings, &instance_id);
     let creation_source = enum_text(&launch.creation_source).unwrap_or_else(|| "web".into());
@@ -489,7 +494,14 @@ pub fn decide_launch(
         checkpoint_scope_id: None,
         now: &now,
     };
-    events.extend(start.events(Some(&strategy)));
+    let mut run_events = start.events(Some(&strategy));
+    if let Some(schema) = initial.extra.get("outputSchema").filter(|s| s.is_object())
+        && let Some(created) = run_events.iter_mut().find(|e| e.kind == "run.created")
+    {
+        created.payload["outputSchema"] = schema.clone();
+        created.payload = canonical_run(created.payload.take());
+    }
+    events.extend(run_events);
     let mut message_events = start.message_events();
     if let Some(sender) = initial
         .extra
@@ -542,6 +554,78 @@ pub fn decide_launch(
         .instance(Some(&instance_id)),
     );
     Ok(Plan { events, effects })
+}
+
+/// `thread.create` without an `initialMessage`: the thread alone; its workspace step follows.
+fn decide_bare_launch(
+    connection: &Connection,
+    launch: &ThreadLaunch,
+    thread_id: &str,
+    strategy: &Value,
+    root: &str,
+    settings: &Map<String, Value>,
+) -> Result<Plan, Refusal> {
+    let _ = (connection, settings);
+    let instance_id = launch.model_selection.instance_id.clone();
+    let created_by = match launch.extra.get("createdBy").and_then(Value::as_str) {
+        Some("agent") => "agent",
+        _ => "user",
+    };
+    let now = crate::time::now_iso();
+    let mut thread = json!({
+        "createdBy": created_by,
+        "creationSource": enum_text(&launch.creation_source).unwrap_or_else(|| "web".into()),
+        "id": thread_id,
+        "projectId": launch.project_id,
+        "title": launch.title,
+        "providerInstanceId": instance_id,
+        "modelSelection": serde_json::to_value(&launch.model_selection).map_err(json_error)?,
+        "runtimeMode": enum_text(&launch.runtime_mode),
+        "interactionMode": enum_text(&launch.interaction_mode),
+        "branch": launch_branch(strategy, root),
+        "worktreePath": strategy_worktree_path(strategy),
+        "pullRequests": [],
+        "activeProviderThreadId": null,
+        "lineage": {"parentThreadId": null, "relationshipToParent": null, "rootThreadId": thread_id},
+        "forkedFrom": null,
+        "createdAt": now,
+        "updatedAt": now,
+        "archivedAt": null,
+        "settledOverride": null,
+        "settledAt": null,
+        "snoozedUntil": null,
+        "snoozedAt": null,
+        "lastVisitedAt": null,
+    });
+    if launch.extra.get("titleRenamed") == Some(&json!(true)) {
+        thread["titleRenamed"] = json!(true);
+    }
+    if let Some(overrides) = launch.extra.get("toolOverrides").filter(|o| !o.is_null()) {
+        thread["toolOverrides"] = overrides.clone();
+    }
+    thread["deletedAt"] = Value::Null;
+    Ok(Plan {
+        events: vec![
+            Event::new(thread_id, "thread.created", &now, super::mutations::canonical_thread(thread))
+                .instance(Some(&instance_id)),
+        ],
+        effects: Vec::new(),
+    })
+}
+
+/// A bare launch's `:workspace` step: the thread records its branch and folder.
+pub fn decide_bare_workspace(connection: &Connection, thread_id: &str) -> Result<Plan, Refusal> {
+    let mut thread = thread(connection, thread_id)?;
+    let now = crate::time::now_iso();
+    thread["updatedAt"] = json!(now);
+    let instance = str_field(&thread, "providerInstanceId").map(str::to_owned);
+    Ok(Plan {
+        events: vec![
+            Event::new(thread_id, "thread.metadata-updated", &now, thread)
+                .instance(instance.as_deref()),
+        ],
+        effects: Vec::new(),
+    })
 }
 
 /// The launch's `:workspace` step (`thread.metadata.update` with the prepared branch and
@@ -1049,6 +1133,17 @@ fn decide_first_dispatch(
     Ok(Plan { events, effects })
 }
 
+/// The result schema a send asks for, refused when the message cannot carry it.
+fn output_schema(command: &MessageDispatch) -> Result<Option<Value>, Refusal> {
+    let Some(schema) = command.extra.get("outputSchema").filter(|s| s.is_object()) else {
+        return Ok(None);
+    };
+    match super::output::request_problem(schema, &command.text, command.attachments.len()) {
+        Some(problem) => Err(Refusal(problem)),
+        None => Ok(Some(schema.clone())),
+    }
+}
+
 /// A completion wake's `delegatedCompletion` (`MessageDispatch.delegatedCompletion`).
 fn delegated_completion(command: &MessageDispatch) -> Option<&Value> {
     command
@@ -1182,6 +1277,12 @@ pub fn decide_message_dispatch(
     )? && let Some(created) = run_events.iter_mut().find(|e| e.kind == "run.created")
     {
         created.payload["workStartedAt"] = started;
+        created.payload = canonical_run(created.payload.take());
+    }
+    if let Some(schema) = output_schema(command)?
+        && let Some(created) = run_events.iter_mut().find(|e| e.kind == "run.created")
+    {
+        created.payload["outputSchema"] = schema;
         created.payload = canonical_run(created.payload.take());
     }
     events.extend(run_events);
@@ -1449,6 +1550,9 @@ fn decide_queue_message(
     }
     if queue_held {
         run["queueHeld"] = json!(true);
+    }
+    if let Some(schema) = output_schema(command)? {
+        run["outputSchema"] = schema;
     }
     for (key, value) in [
         ("queuePosition", json!(queue_position)),

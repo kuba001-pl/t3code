@@ -315,6 +315,14 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
         .and_then(|payload| parse_payload(&payload).ok())
         .and_then(|message| str_field(&message, "text").map(str::to_owned))
         .unwrap_or_default();
+    // A turn asked for a result is told its shape and how to hand it back.
+    let text = match run.get("outputSchema").filter(|schema| schema.is_object()) {
+        Some(schema) if !crate::orchestration::output::is_provider_command(&text, 0) => format!(
+            "{text}\n\n{}",
+            crate::orchestration::output::instructions(schema)
+        ),
+        _ => text,
+    };
     let provider_turn_ordinal: i64 = connection.query_row(
         "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM orchestration_v2_projection_provider_turns
          WHERE provider_thread_id = ?1",

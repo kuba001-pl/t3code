@@ -168,6 +168,27 @@ impl Orchestrator {
             .await
             .map_err(CommitError::from)?
             .map_err(|error| CommitError::Storage(error.to_string()))?;
+        if launch.initial_message.is_none() {
+            drop(guard);
+            let id = thread_id.clone();
+            let _ = self
+                .engine
+                .command(
+                    OwnedCommand {
+                        command_id: format!("{}:workspace", launch.command_id),
+                        command_type: "thread.metadata.update".into(),
+                        thread_id: thread_id.clone(),
+                    },
+                    move |connection| commands::decide_bare_workspace(connection, &id),
+                )
+                .await;
+            return Ok(Launched {
+                thread_id,
+                projection,
+                resumed,
+                sequence: created,
+            });
+        }
         let orchestrator = self.clone();
         let release_thread = thread_id.clone();
         let command_id = launch.command_id.clone();
@@ -383,6 +404,46 @@ impl Orchestrator {
             self.offer_wakes(&thread_id).await;
         }
         Ok(sequence)
+    }
+
+    /// `ThreadManagementService.submitRunOutput`: the checked value goes to the run that asked
+    /// for it. `Err` is the agent-facing rejection, `None` an unavailable store.
+    pub async fn submit_output(
+        &self,
+        thread_id: &str,
+        command_id: &str,
+        json_text: &str,
+    ) -> Result<String, Option<String>> {
+        let id = thread_id.to_owned();
+        let run = self
+            .engine
+            .read(move |connection| Ok(super::output::submission_run(connection, &id)))
+            .await
+            .map_err(|_| None)?
+            .map_err(|_| None)?;
+        let Some(run) = run else {
+            return Err(Some(
+                "This turn was not asked for a result. Reply in your message instead.".into(),
+            ));
+        };
+        let value = super::output::check(&run["outputSchema"], json_text)
+            .map_err(|(problem, cause)| Some(super::output::rejection_text(&problem, cause.as_deref())))?;
+        let run_id = str_field(&run, "id").unwrap_or_default().to_owned();
+        let lock = self.engine.thread_lock(thread_id);
+        let _guard = lock.lock().await;
+        let command = json!({"threadId": thread_id, "runId": run_id, "value": value});
+        self.engine
+            .command(
+                OwnedCommand {
+                    command_id: command_id.to_owned(),
+                    command_type: "run.output.submit".into(),
+                    thread_id: thread_id.to_owned(),
+                },
+                move |connection| super::output::decide_submit(connection, &command, &now_iso()),
+            )
+            .await
+            .map_err(|_| None)?;
+        Ok(run_id)
     }
 
     /// `offerDelegatedCompletionDeliveries`: every reserved wake of the thread's runs.

@@ -737,6 +737,15 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
                 ],
             )?;
         }
+        "run.output-submitted" => {
+            // Only this field changes, so a concurrent lifecycle write is never regressed.
+            connection.execute(
+                "UPDATE orchestration_v2_projection_runs
+                 SET payload_json = json_set(payload_json, '$.output', json(?1))
+                 WHERE run_id = ?2 AND thread_id = ?3",
+                params![p["output"].to_string(), text(p, "runId"), event.thread_id],
+            )?;
+        }
         "subagent.updated" => {
             connection.execute(
                 "INSERT INTO orchestration_v2_projection_subagents (subagent_id, thread_id, run_id,
