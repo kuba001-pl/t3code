@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Map, Value, json};
 
 use super::access::{self, thread_link};
@@ -1110,12 +1110,11 @@ pub async fn delegate(state: &SharedState, caller: &Caller, args: &Value) -> Too
         str_field(&parent, "interactionMode").unwrap_or_default(),
         str_field(args, "interactionMode"),
     )?;
-    if str_field(args, "isolation") == Some("worktree") && !replay {
-        return Err(orchestration_error(
-            "Isolation \"worktree\" for delegated tasks is not available on this server yet."
-                .into(),
-        ));
-    }
+    let workspace_strategy = if str_field(args, "isolation") == Some("worktree") && !replay {
+        Some(child_worktree_strategy(state, &parent).await?)
+    } else {
+        None
+    };
     if !replay && !project_instance_enabled(&settings, str_field(&parent, "projectId"), &instance) {
         return Err(failure(
             "invalid_request",
@@ -1142,6 +1141,9 @@ pub async fn delegate(state: &SharedState, caller: &Caller, args: &Value) -> Too
     command["modelSelection"] = resolved.model_selection;
     command["runtimeMode"] = json!(runtime_mode);
     command["interactionMode"] = json!(interaction_mode);
+    if let Some(strategy) = workspace_strategy {
+        command["workspaceStrategy"] = strategy;
+    }
     command["completionWake"] = json!(if wait { "settled_only" } else { "always" });
     if let Err(error) = state.orchestrator.dispatch_json(command).await {
         let message = match error {
@@ -1152,6 +1154,14 @@ pub async fn delegate(state: &SharedState, caller: &Caller, args: &Value) -> Too
             "Unable to create delegated task: {message}"
         )));
     }
+    // `threadLaunch.prepareRun`: a child run waiting for its worktree is prepared here; it
+    // finds nothing to do when the child has none (or a retry already prepared it).
+    let (orchestrator, child, prepared_by) = (
+        state.orchestrator.clone(),
+        delegation::task_thread_id(&command_id),
+        command_id.clone(),
+    );
+    tokio::spawn(async move { orchestrator.prepare_workspace(&child, &prepared_by).await });
     let task_id = task_node_id(&command_id);
     let result = if wait {
         await_task(
@@ -1167,6 +1177,72 @@ pub async fn delegate(state: &SharedState, caller: &Caller, args: &Value) -> Too
         read_task(state, caller, thread, &task_id, false, true).await?
     };
     ok(result)
+}
+
+/// `isolation: "worktree"`: the child's new worktree starts from the parent checkout's commit,
+/// named by the parent's branch when that branch still points there.
+async fn child_worktree_strategy(state: &SharedState, parent: &Value) -> Result<Value, Value> {
+    use crate::vcs::worktree::resolve_commit;
+    let project_id = str_field(parent, "projectId").unwrap_or_default().to_owned();
+    let lookup = project_id.clone();
+    let project: Option<(String, String)> = read(state, move |connection| {
+        connection
+            .query_row(
+                "SELECT workspace_root, title FROM projection_projects
+                 WHERE project_id = ?1 AND deleted_at IS NULL",
+                [&lookup],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| {
+                orchestration_error(format!("Unable to read project {lookup}: {error}"))
+            })
+    })
+    .await?;
+    let non_git = match &project {
+        Some((root, _)) => !crate::vcs::checkpoints::is_git_repository(root)
+            .await
+            .unwrap_or(true),
+        None => false,
+    };
+    if non_git {
+        // `childWorktreeRepositories` plans a task folder, which this server does not lay out.
+        return Err(orchestration_error(
+            "Isolation \"worktree\" in a project folder that is not a Git repository is not available on this server yet."
+                .into(),
+        ));
+    }
+    let Some((root, title)) = project else {
+        return Err(failure(
+            "invalid_request",
+            &format!("Project {project_id} was not found."),
+        ));
+    };
+    let parent_worktree = str_field(parent, "worktreePath");
+    let base = resolve_commit(parent_worktree.unwrap_or(&root), "HEAD")
+        .await
+        .map_err(|_| failure("invalid_request", "Unable to resolve the parent checkout commit."))?;
+    // Preparation creates the worktree from the project root, which must have the commit.
+    if parent_worktree.is_some() && resolve_commit(&root, &base).await.is_err() {
+        return Err(failure(
+            "invalid_request",
+            &format!(
+                "Isolation \"worktree\" creates the child checkout in project \"{title}\" ({root}), which does not contain the parent checkout's commit. Use isolation \"shared\" to work in the parent's checkout."
+            ),
+        ));
+    }
+    let branch = str_field(parent, "branch");
+    let branch_at_base = match branch {
+        Some(branch) => resolve_commit(&root, &format!("refs/heads/{branch}"))
+            .await
+            .is_ok_and(|sha| sha == base),
+        None => false,
+    };
+    Ok(json!({
+        "type": "worktree",
+        "baseRef": if branch_at_base { branch.unwrap_or_default() } else { base.as_str() },
+        "startFromOrigin": false,
+    }))
 }
 
 pub async fn status(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {

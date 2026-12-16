@@ -348,6 +348,36 @@ fn workspace_item_id(driver: &str, run_id: &str) -> String {
     )
 }
 
+/// A `defer_start` run's "Preparing workspace" item, running until the workspace is released.
+pub fn workspace_preparation_item(
+    driver: &str,
+    run_id: &str,
+    thread_id: &str,
+    node_id: &str,
+    provider_thread_id: &str,
+    ordinal: i64,
+    now: &str,
+) -> Value {
+    json!({
+        "id": workspace_item_id(driver, run_id),
+        "threadId": thread_id,
+        "runId": run_id,
+        "nodeId": node_id,
+        "providerThreadId": provider_thread_id,
+        "providerTurnId": null,
+        "nativeItemRef": null,
+        "parentItemId": null,
+        "ordinal": ordinal,
+        "status": "running",
+        "title": WORKSPACE_PREPARATION_INPUT,
+        "startedAt": now,
+        "completedAt": null,
+        "updatedAt": now,
+        "type": "command_execution",
+        "input": WORKSPACE_PREPARATION_INPUT,
+    })
+}
+
 /// `thread.create` with an initial message, as `orchestration.launchThread` commits it first: the
 /// thread, a visit, the reserved provider thread, and a run waiting for its workspace.
 pub fn decide_launch(
@@ -371,12 +401,6 @@ pub fn decide_launch(
     }
     let strategy = serde_json::to_value(&launch.workspace_strategy).map_err(json_error)?;
     let Some(initial) = launch.initial_message.as_ref() else {
-        if strategy["type"] == "worktree" {
-            return Err(Refusal(
-                "A new-worktree launch without a first message is not available on this server yet."
-                    .into(),
-            ));
-        }
         return decide_bare_launch(connection, launch, thread_id, &strategy, &root, settings);
     };
     let instance_id = launch.model_selection.instance_id.clone();
@@ -535,24 +559,15 @@ pub fn decide_launch(
             thread_id,
             "turn-item.updated",
             &now,
-            json!({
-                "id": workspace_item_id(&driver, &run_id),
-                "threadId": thread_id,
-                "runId": run_id,
-                "nodeId": node,
-                "providerThreadId": provider_thread_id,
-                "providerTurnId": null,
-                "nativeItemRef": null,
-                "parentItemId": null,
-                "ordinal": 0,
-                "status": "running",
-                "title": WORKSPACE_PREPARATION_INPUT,
-                "startedAt": now,
-                "completedAt": null,
-                "updatedAt": now,
-                "type": "command_execution",
-                "input": WORKSPACE_PREPARATION_INPUT,
-            }),
+            workspace_preparation_item(
+                &driver,
+                &run_id,
+                thread_id,
+                &node,
+                &provider_thread_id,
+                0,
+                &now,
+            ),
         )
         .run(Some(&run_id))
         .node(Some(&node))

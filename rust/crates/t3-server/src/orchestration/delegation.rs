@@ -756,6 +756,23 @@ pub(crate) fn first_child_run(
             "attachments": [],
         })),
     )));
+    if !scoped {
+        // `defer_start`: the child's first run waits for its worktree.
+        events.push(tag(Event::new(
+            child_id,
+            "turn-item.updated",
+            &now,
+            super::commands::workspace_preparation_item(
+                first.driver,
+                &run_id,
+                child_id,
+                &node_id,
+                &provider_thread_id,
+                1,
+                &now,
+            ),
+        )));
+    }
     if scoped {
         effects.push(Effect {
             id: format!("effect:{}:provider-turn.start:{run_id}", first.command_id),

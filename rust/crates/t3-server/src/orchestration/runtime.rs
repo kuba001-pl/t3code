@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
-use t3_protocol::commands::{Command, ThreadLaunch, WorkspaceStrategy};
+use t3_protocol::commands::{Command, DispatchMode, ThreadLaunch, WorkspaceStrategy};
 
 use super::commands;
 use super::engine::{CommitError, Engine, OwnedCommand, Plan, Published, Refusal};
@@ -133,6 +133,22 @@ impl Orchestrator {
                 )
             });
         let settings = self.settings();
+        let had_receipt = {
+            let command_id = launch.command_id.clone();
+            self.engine
+                .read(move |connection| {
+                    connection
+                        .query_row(
+                            "SELECT 1 FROM orchestration_command_receipts WHERE command_id = ?1",
+                            [command_id],
+                            |_| Ok(()),
+                        )
+                        .optional()
+                        .map(|row| row.is_some())
+                })
+                .await
+                .map_err(CommitError::from)?
+        };
         let decided_thread = thread_id.clone();
         let launch_input = launch.clone();
         let created = self
@@ -181,6 +197,51 @@ impl Orchestrator {
             .await
             .map_err(CommitError::from)?
             .map_err(|error| CommitError::Storage(error.to_string()))?;
+        if launch.initial_message.is_none()
+            && matches!(
+                launch.workspace_strategy,
+                WorkspaceStrategy::Worktree { .. }
+            )
+        {
+            drop(guard);
+            // A retry prepares the worktree again while the thread has none, as an interrupted
+            // or cancelled setup leaves it; its workspace commands need ids of their own.
+            let bound = projection
+                .pointer("/thread/worktreePath")
+                .is_some_and(|path| !path.is_null());
+            if !had_receipt || !bound {
+                let strategy = serde_json::to_value(&launch.workspace_strategy)
+                    .map_err(|error| CommitError::Storage(error.to_string()))?;
+                let command_id = if had_receipt {
+                    format!("{}:resume:{}", launch.command_id, ids::uuid())
+                } else {
+                    launch.command_id.clone()
+                };
+                let hold = crate::workspace::worktree_setup::hold_workspace(&thread_id);
+                let (orchestrator, thread, reservation) = (
+                    self.clone(),
+                    thread_id.clone(),
+                    launch.command_id.clone(),
+                );
+                tokio::spawn(async move {
+                    orchestrator
+                        .prepare_runless_workspace(
+                            &thread,
+                            &command_id,
+                            &reservation,
+                            strategy,
+                            hold,
+                        )
+                        .await;
+                });
+            }
+            return Ok(Launched {
+                thread_id,
+                projection,
+                resumed: resumed || had_receipt,
+                sequence: created,
+            });
+        }
         if launch.initial_message.is_none() {
             drop(guard);
             let id = thread_id.clone();
@@ -707,6 +768,49 @@ impl Orchestrator {
     }
 
     /// `orchestration.dispatchCommand` for the typed turn-flow commands.
+    /// `ensureLaunchWorktree`: a launch without a message prepares its worktree with no run to
+    /// queue behind, so a message waits for it, outside the thread lock the bind needs, rather
+    /// than start in the project's own checkout.
+    async fn ensure_launch_worktree(&self, thread_id: &str) -> Result<(), CommitError> {
+        use crate::workspace::worktree_setup;
+        let worktree_path = |thread_id: String| async move {
+            self.engine
+                .read(move |connection| {
+                    let thread = super::sink::read_payload(
+                        connection,
+                        "orchestration_v2_projection_threads",
+                        "thread_id",
+                        &thread_id,
+                    )?;
+                    let bound = thread
+                        .as_ref()
+                        .and_then(|thread| str_field(thread, "worktreePath"))
+                        .is_some();
+                    let active = mutations::runs(connection, &thread_id)
+                        .map(|runs| runs.iter().any(mutations::is_active_run))
+                        .unwrap_or(false);
+                    Ok((bound, active))
+                })
+                .await
+                .unwrap_or((false, false))
+        };
+        if worktree_setup::workspace_is_held(thread_id) {
+            let (bound, active) = worktree_path(thread_id.to_owned()).await;
+            if !bound && !active {
+                worktree_setup::await_workspace_release(thread_id).await;
+            }
+        }
+        let Some(failure) = worktree_setup::workspace_failure(thread_id) else {
+            return Ok(());
+        };
+        if worktree_path(thread_id.to_owned()).await.0 {
+            return Ok(());
+        }
+        Err(CommitError::Refused(Refusal(format!(
+            "This thread's worktree could not be created, so it will not run in the project's own checkout. Launch a new thread to try again. {failure}"
+        ))))
+    }
+
     pub async fn dispatch(&self, command: Command) -> Result<i64, CommitError> {
         let (thread_id, command_type) = match &command {
             Command::MessageDispatch(c) => (c.thread_id.clone(), "message.dispatch"),
@@ -720,6 +824,14 @@ impl Orchestrator {
             Command::ThreadArchive { thread_id, .. } => (thread_id.clone(), "thread.archive"),
             Command::ThreadVisit { thread_id, .. } => (thread_id.clone(), "thread.visit"),
         };
+        if let Command::MessageDispatch(message) = &command
+            && matches!(
+                message.dispatch_mode,
+                DispatchMode::StartImmediately | DispatchMode::QueueAfterActive
+            )
+        {
+            self.ensure_launch_worktree(&thread_id).await?;
+        }
         let lock = self.engine.thread_lock(&thread_id);
         let _guard = lock.lock().await;
         let owned = OwnedCommand {

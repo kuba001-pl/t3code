@@ -90,7 +90,8 @@ impl Cancel {
 struct Inputs {
     thread_id: String,
     command_id: String,
-    run_id: String,
+    /// None for a launch without a first message, which prepares a worktree for the thread.
+    run_id: Option<String>,
     project_id: String,
     project_title: String,
     root: String,
@@ -98,6 +99,65 @@ struct Inputs {
     message: Option<(String, Vec<Value>)>,
     /// The base ref of a worktree a retry reuses (`reusedWorktree`).
     reused_base: Option<String>,
+    /// `holdWorkspace`, released with the workspace.
+    hold: Mutex<Option<worktree_setup::WorkspaceHold>>,
+}
+
+impl Inputs {
+    fn release_workspace(&self) {
+        self.hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+}
+
+fn project_of(connection: &Connection, project_id: &str) -> Result<(String, String), Refusal> {
+    let project: Option<(String, String)> = connection
+        .query_row(
+            "SELECT workspace_root, title FROM projection_projects
+             WHERE project_id = ?1 AND deleted_at IS NULL",
+            [project_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|error| Refusal(error.to_string()))?;
+    project.ok_or_else(|| Refusal("Project no longer exists.".into()))
+}
+
+/// A launch without a first message: the thread and the strategy it asked for.
+fn read_runless_inputs(
+    connection: &Connection,
+    thread_id: &str,
+    command_id: &str,
+    strategy: Value,
+) -> Result<Option<Inputs>, Refusal> {
+    let Some(thread) = read_payload(
+        connection,
+        "orchestration_v2_projection_threads",
+        "thread_id",
+        thread_id,
+    )
+    .map_err(|error| Refusal(error.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let project_id = str_field(&thread, "projectId")
+        .unwrap_or_default()
+        .to_owned();
+    let (root, project_title) = project_of(connection, &project_id)?;
+    Ok(Some(Inputs {
+        thread_id: thread_id.to_owned(),
+        command_id: command_id.to_owned(),
+        run_id: None,
+        project_id,
+        project_title,
+        root,
+        strategy,
+        message: None,
+        reused_base: None,
+        hold: Mutex::new(None),
+    }))
 }
 
 fn read_inputs(
@@ -134,17 +194,7 @@ fn read_inputs(
     let project_id = str_field(&thread, "projectId")
         .unwrap_or_default()
         .to_owned();
-    let project: Option<(String, String)> = connection
-        .query_row(
-            "SELECT workspace_root, title FROM projection_projects
-             WHERE project_id = ?1 AND deleted_at IS NULL",
-            [&project_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(sql)?;
-    let (root, project_title) =
-        project.ok_or_else(|| Refusal("Project no longer exists.".into()))?;
+    let (root, project_title) = project_of(connection, &project_id)?;
     let message = read_payload(
         connection,
         "orchestration_v2_projection_messages",
@@ -183,13 +233,14 @@ fn read_inputs(
     Ok(Some(Inputs {
         thread_id: thread_id.to_owned(),
         command_id: command_id.to_owned(),
-        run_id: str_field(&run, "id").unwrap_or_default().to_owned(),
+        run_id: Some(str_field(&run, "id").unwrap_or_default().to_owned()),
         project_id,
         project_title,
         root,
         strategy,
         reused_base,
         message,
+        hold: Mutex::new(None),
     }))
 }
 
@@ -344,6 +395,53 @@ impl Orchestrator {
                 return;
             }
         };
+        self.run_preparation(inputs).await;
+    }
+
+    /// A launch without a first message prepares its new worktree with no run to queue behind:
+    /// a message sent meanwhile waits for it (`holdWorkspace`), and a failure stays with the
+    /// thread instead of failing a run.
+    pub async fn prepare_runless_workspace(
+        self: &Arc<Self>,
+        thread_id: &str,
+        command_id: &str,
+        reservation: &str,
+        strategy: Value,
+        hold: worktree_setup::WorkspaceHold,
+    ) {
+        let Some(_reservation) = reserve(reservation) else {
+            return;
+        };
+        let read = {
+            let (thread, command) = (thread_id.to_owned(), command_id.to_owned());
+            self.engine
+                .read(move |connection| {
+                    Ok(read_runless_inputs(connection, &thread, &command, strategy)
+                        .map_err(|refusal| refusal.0))
+                })
+                .await
+        };
+        let inputs = match read {
+            Ok(Ok(Some(inputs))) => inputs,
+            Ok(Ok(None)) => return,
+            Ok(Err(detail)) => {
+                eprintln!("launch {command_id}: {detail}");
+                return;
+            }
+            Err(error) => {
+                eprintln!("launch {command_id}: {error}");
+                return;
+            }
+        };
+        *inputs
+            .hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hold);
+        self.run_preparation(inputs).await;
+    }
+
+    async fn run_preparation(self: &Arc<Self>, inputs: Inputs) {
+        let thread_id = inputs.thread_id.as_str();
         let tracked =
             str_field(&inputs.strategy, "type") == Some("worktree") || inputs.reused_base.is_some();
         let cancel = Arc::new(Cancel::default());
@@ -364,7 +462,11 @@ impl Orchestrator {
                 Box::new(move || hook_cancel.cancel()),
             )
         });
-        let watcher = tracked.then(|| self.watch_run_stop(&inputs, cancel.clone()));
+        let watcher = inputs
+            .run_id
+            .clone()
+            .filter(|_| tracked)
+            .map(|run_id| self.watch_run_stop(run_id, cancel.clone()));
         let mut created = Created::default();
         let outcome = self
             .prepare(&inputs, &cancel, setup.clone(), &mut created)
@@ -373,6 +475,7 @@ impl Orchestrator {
             watcher.abort();
         }
         let Err(failure) = outcome else {
+            inputs.release_workspace();
             return;
         };
         let cancelled = matches!(failure, Failure::Cancelled);
@@ -390,6 +493,18 @@ impl Orchestrator {
             self.remove_abandoned(&inputs, &path, created.branch.as_deref(), created.recorded)
                 .await;
         }
+        if inputs.run_id.is_none() {
+            // No run carries this failure, so the next message must not start in the checkout.
+            if !cancelled {
+                worktree_setup::fail_workspace(thread_id, &detail);
+            }
+            inputs.release_workspace();
+            eprintln!(
+                "launch {}: thread workspace preparation failed: {detail}",
+                inputs.command_id
+            );
+            return;
+        }
         if created.released {
             return;
         }
@@ -400,11 +515,10 @@ impl Orchestrator {
     /// `interrupted`/`cancelled` update).
     fn watch_run_stop(
         self: &Arc<Self>,
-        inputs: &Inputs,
+        run_id: String,
         cancel: Arc<Cancel>,
     ) -> tokio::task::JoinHandle<()> {
         let orchestrator = self.clone();
-        let run_id = inputs.run_id.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(CANCEL_POLL).await;
@@ -479,7 +593,10 @@ impl Orchestrator {
     }
 
     async fn progress(&self, inputs: &Inputs, phase: &'static str) -> Result<(), Failure> {
-        let (thread, run) = (inputs.thread_id.clone(), inputs.run_id.clone());
+        let Some(run) = inputs.run_id.clone() else {
+            return Ok(());
+        };
+        let thread = inputs.thread_id.clone();
         self.thread_command(
             format!("{}:progress:{phase}", inputs.command_id),
             "prepared-run.progress",
@@ -712,6 +829,18 @@ impl Orchestrator {
         // A reused worktree is not rewritten; that could undo the original branch rename.
         if inputs.reused_base.is_some() {
             created.recorded = true;
+        } else if inputs.run_id.is_none() {
+            let update = json!({
+                "type": "thread.metadata.update",
+                "commandId": format!("{}:workspace", inputs.command_id),
+                "threadId": inputs.thread_id,
+                "branch": recorded_branch,
+                "worktreePath": worktree_path,
+            });
+            self.metadata_update(&inputs.thread_id, update)
+                .await
+                .map_err(step("update-thread"))?;
+            created.recorded = true;
         } else {
             let thread = inputs.thread_id.clone();
             let (recorded, path) = (json!(recorded_branch), json!(worktree_path));
@@ -789,22 +918,30 @@ impl Orchestrator {
         if let Some(setup) = setup.as_ref() {
             setup.stage_status("agent", "running", None);
         }
-        let settings_for_release = settings.clone();
-        let (thread, release_id) = (
-            inputs.thread_id.clone(),
-            format!("{}:release", inputs.command_id),
-        );
-        self.thread_command(
-            release_id.clone(),
-            "prepared-run.release",
-            &inputs.thread_id,
-            move |connection| {
-                commands::decide_release(connection, &thread, &release_id, &settings_for_release)
-            },
-        )
-        .await
-        .map_err(step("release-run"))?;
+        if inputs.run_id.is_some() {
+            let settings_for_release = settings.clone();
+            let (thread, release_id) = (
+                inputs.thread_id.clone(),
+                format!("{}:release", inputs.command_id),
+            );
+            self.thread_command(
+                release_id.clone(),
+                "prepared-run.release",
+                &inputs.thread_id,
+                move |connection| {
+                    commands::decide_release(
+                        connection,
+                        &thread,
+                        &release_id,
+                        &settings_for_release,
+                    )
+                },
+            )
+            .await
+            .map_err(step("release-run"))?;
+        }
         created.released = true;
+        inputs.release_workspace();
         if let Some(setup) = setup.as_ref() {
             setup.stage_status("agent", "done", None);
         }
@@ -965,9 +1102,11 @@ impl Orchestrator {
                 Ok(branch) => branch,
                 Err(detail) => {
                     eprintln!("thread {thread_id}: worktree branch rename failed: {detail}");
-                    orchestrator
-                        .record_branch_rename_failure(&thread_id, &run_id, &old_branch, &detail)
-                        .await;
+                    if let Some(run_id) = &run_id {
+                        orchestrator
+                            .record_branch_rename_failure(&thread_id, run_id, &old_branch, &detail)
+                            .await;
+                    }
                     return;
                 }
             };
@@ -1101,7 +1240,8 @@ impl Orchestrator {
             "retryable": false,
         });
         let settings = crate::server_config::read_settings(&self.engine.config.settings_path());
-        let (thread, run) = (inputs.thread_id.clone(), inputs.run_id.clone());
+        let thread = inputs.thread_id.clone();
+        let run = inputs.run_id.clone().unwrap_or_default();
         let failed = self
             .thread_command(
                 format!("{}:fail", inputs.command_id),
