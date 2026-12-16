@@ -3,6 +3,7 @@
 //! signed-URL routes that serve assets and accept uploads (`apps/server/src/http.ts`).
 //! Scopes follow `RpcAuthorization.ts`.
 
+pub mod claims;
 mod decode;
 pub mod favicon;
 mod files;

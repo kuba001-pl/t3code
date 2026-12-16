@@ -241,7 +241,7 @@ impl Orchestrator {
             return self.dispatch(command).await;
         }
         validate(&payload)?;
-        let thread_id = if kind == "thread.fork" {
+        let thread_id = if kind == "thread.fork" || kind == "thread.merge_back" {
             str_field(&payload, "targetThreadId")
         } else if kind.starts_with("delegated_task.") || kind == "thread.created.record" {
             str_field(&payload, "parentThreadId")
@@ -301,6 +301,7 @@ impl Orchestrator {
                         mutations::decide_auto_settle(connection, &cmd, &settings, &now)
                     }
                     "thread.fork" => mutations::decide_fork(connection, &cmd, &settings, &now),
+                    "thread.merge_back" => mutations::decide_merge_back(connection, &cmd, &now),
                     "checkpoint.rollback" => mutations::decide_rollback(connection, &cmd, &now),
                     "queued-run.cancel" => mutations::decide_queued_cancel(connection, &cmd, &now),
                     "queued-run.edit" => mutations::decide_queued_edit(connection, &cmd, &now),

@@ -222,7 +222,7 @@ async fn handle(state: &SharedState, tag: &str, payload: &Value) -> Result<Reply
 
 /// `projectSettingsFor(...).worktreeSubmodules`: the project at `cwd` overrides the environment;
 /// unset in both, the worktree's `t3.json` decides.
-async fn worktree_submodules(state: &SharedState, cwd: &str) -> Option<String> {
+pub(crate) async fn worktree_submodules(state: &SharedState, cwd: &str) -> Option<String> {
     use rusqlite::OptionalExtension;
     let settings = crate::server_config::read_settings(&state.config.settings_path());
     let root = cwd.to_owned();

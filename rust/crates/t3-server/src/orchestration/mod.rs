@@ -14,6 +14,7 @@ pub mod created;
 pub mod delegation;
 pub mod delivery;
 pub mod engine;
+pub mod groups;
 pub mod handoff;
 pub mod handoff_turn;
 pub mod ids;
