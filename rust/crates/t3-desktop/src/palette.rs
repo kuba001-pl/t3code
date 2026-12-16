@@ -2472,6 +2472,7 @@ impl Render for Palette {
                     } else {
                         // `CommandPanel`'s scroll area: the bar starts 8px down (`mt-2`).
                         div()
+                            .group("command-palette-list-area")
                             .relative()
                             .flex()
                             .flex_col()
@@ -2492,7 +2493,14 @@ impl Render for Palette {
                                     .rounded_t(px(12.))
                                     .children(rows),
                             )
-                            .child(crate::ui::scrollbar(&self.scroll, &theme).top(px(12.)))
+                            .child(
+                                crate::ui::scrollbar(
+                                    &self.scroll,
+                                    "command-palette-list-area",
+                                    &theme,
+                                )
+                                .top(px(12.)),
+                            )
                             .into_any_element()
                     })
                     .child(self.footer(footer_action, &theme)),

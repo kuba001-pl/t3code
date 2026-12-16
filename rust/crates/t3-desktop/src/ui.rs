@@ -211,54 +211,59 @@ pub fn popup(theme: &Theme) -> gpui_kit::Div {
 }
 
 /// The web's `ScrollBar` (`scroll-area.tsx`): a 6px rounded thumb, 1px from the right edge and 4px
-/// from the ends, shown while the area is hovered or scrolling. An overlay for a `relative`
-/// parent of the scrolled element; the motion snaps (no animation frames).
+/// from the ends, shown while the scroll area (the `group` its parent names) is hovered. An overlay
+/// for a `relative` parent of the scrolled element. The thumb is painted from the scroll handle at
+/// paint time, so scrolling moves it without a re-render, and nothing animates or keeps a timer
+/// (gpui-base's scrollbar kept the window repainting after each scroll).
 pub fn scrollbar(
-    handle: &(impl gpui_kit::component::scroll::ScrollbarHandle + Clone),
+    handle: &gpui_kit::ScrollHandle,
+    group: &'static str,
     theme: &Theme,
 ) -> gpui_kit::Div {
-    use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
-    let (thumb, thumb_hover): (Hsla, Hsla) = if theme.is_dark() {
-        (
-            gpui_kit::white().opacity(0.36),
-            gpui_kit::white().opacity(0.45),
-        )
+    let thumb: Hsla = if theme.is_dark() {
+        gpui_kit::white().opacity(0.36)
     } else {
-        (
-            gpui_kit::rgb(0xd9_d9_d9).into(),
-            gpui_kit::rgb(0xbf_bf_bf).into(),
-        )
+        gpui_kit::rgb(0xd9_d9_d9).into()
     };
-    let thumb_style = move |bg: Hsla| {
-        move |style: gpui_kit::component::scroll::ScrollbarThumbStyle| {
-            style.bg(bg).width(px(6.)).inset(px(0.)).radius(px(3.))
-        }
-    };
-    let clear = |style: gpui_kit::component::scroll::ScrollbarTrackStyle| {
-        style.bg(gpui_kit::transparent_black()).width(px(6.))
-    };
+    let handle = handle.clone();
     div()
         .absolute()
         .top(px(4.))
         .bottom(px(4.))
         .right(px(1.))
         .w(px(6.))
+        .opacity(0.)
+        .group_hover(group, |style| style.opacity(1.))
         .child(
-            Scrollbar::vertical(handle)
-                .mode(ScrollbarMode::Hover)
-                .viewport_from_layout()
-                .styles(move |styles| {
-                    styles
-                        .track(clear)
-                        .track_hover(clear)
-                        .track_active(clear)
-                        .thumb(thumb_style(thumb))
-                        .thumb_hover(thumb_style(thumb_hover))
-                        .thumb_active(thumb_style(thumb_hover))
-                }),
+            gpui_kit::canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    let viewport = handle.bounds().size.height;
+                    let max = handle.max_offset().y;
+                    if max <= px(0.) || viewport <= px(0.) {
+                        return;
+                    }
+                    let track = bounds.size.height;
+                    let length = (track * (viewport / (viewport + max)))
+                        .max(px(24.))
+                        .min(track);
+                    let scrolled = (-handle.offset().y).clamp(px(0.), max);
+                    let top = (track - length) * (scrolled / max);
+                    window.paint_quad(
+                        gpui_kit::fill(
+                            gpui_kit::Bounds {
+                                origin: gpui_kit::point(bounds.origin.x, bounds.origin.y + top),
+                                size: gpui_kit::size(bounds.size.width, length),
+                            },
+                            thumb,
+                        )
+                        .corner_radii(px(3.)),
+                    );
+                },
+            )
+            .size_full(),
         )
 }
-
 /// `dialog-backdrop`: `background` at 64% (dark) or 60% (light) over a 4px blur. GPUI can't blur,
 /// and the blur darkens the dark page further (bright text spreads into the black around it), so
 /// dark dims to 69%, which matches the web's measured backdrop luminance; light measures equal.

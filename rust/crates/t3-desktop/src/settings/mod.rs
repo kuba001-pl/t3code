@@ -1053,6 +1053,7 @@ impl SettingsView {
         }
         let _ = window;
         div()
+            .group("settings-nav-area")
             .relative()
             .flex()
             .flex_col()
@@ -1074,7 +1075,11 @@ impl SettingsView {
                     .p_2()
                     .child(div().flex().flex_col().gap_2().children(body)),
             )
-            .child(crate::ui::scrollbar(&self.nav_scroll, theme))
+            .child(crate::ui::scrollbar(
+                &self.nav_scroll,
+                "settings-nav-area",
+                theme,
+            ))
             // `SidebarFooter`: the T3 Connect sign-in needs a cloud config this client lacks.
             .child(div().flex_none().h(px(12.)))
             .into_any_element()
@@ -1374,6 +1379,7 @@ impl Render for SettingsView {
                             .child(header)
                             .child(
                                 div()
+                                    .group("settings-content-area")
                                     .relative()
                                     .flex()
                                     .flex_col()
@@ -1406,7 +1412,11 @@ impl Render for SettingsView {
                                                     .children(content),
                                             ),
                                     )
-                                    .child(crate::ui::scrollbar(&self.scroll, &theme)),
+                                    .child(crate::ui::scrollbar(
+                                        &self.scroll,
+                                        "settings-content-area",
+                                        &theme,
+                                    )),
                             ),
                     ),
             )
