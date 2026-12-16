@@ -68,6 +68,23 @@ pub async fn auth_session(base: &Url, token: &str) -> Result<AuthSessionState, H
     decode(response).await
 }
 
+/// An authenticated `POST` to an `/api/auth/...` endpoint (`revokeClient`, `revokeOtherClients`,
+/// `revokePairingLink`, `pairingCredential`), returning its JSON body.
+pub async fn post_json(
+    base: &Url,
+    token: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value, HttpRequestError> {
+    let response = reqwest::Client::new()
+        .post(endpoint(base, path)?)
+        .bearer_auth(token)
+        .json(body)
+        .send()
+        .await?;
+    decode(response).await
+}
+
 async fn decode<T: serde::de::DeserializeOwned>(
     response: reqwest::Response,
 ) -> Result<T, HttpRequestError> {

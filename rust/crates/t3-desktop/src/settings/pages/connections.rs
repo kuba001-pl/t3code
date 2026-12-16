@@ -6,7 +6,7 @@ use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView};
@@ -500,17 +500,26 @@ pub fn access(
         }
         _ => String::new(),
     };
-    let authorized = div()
+    let clients_open = view.unfolded.contains("access-clients");
+    let revoking_others = view
+        .scratch
+        .get("access-busy")
+        .and_then(Value::as_str)
+        == Some("others");
+    let header = div()
+        .id("access-clients-toggle")
         .flex()
         .items_center()
         .gap_2()
-        .h(px(46.))
+        .h(px(44.))
         .px_4()
-        .rounded(px(12.))
-        .border_1()
-        .border_color(widgets::fade(theme.border, 0.6))
-        .bg(widgets::fade(theme.card, 0.4))
-        .child(icon("chevron-right", px(16.), theme.muted_foreground))
+        .cursor_pointer()
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_fold("access-clients", cx)))
+        .child(icon(
+            if clients_open { "chevron-down" } else { "chevron-right" },
+            px(16.),
+            theme.muted_foreground,
+        ))
         .child(
             div()
                 .text_sm()
@@ -536,9 +545,25 @@ pub fn access(
             .opacity(0.64),
         )
         .child(
-            widgets::outline_button("access-revoke", None, "Revoke others", true, theme)
-                .text_color(theme.error_foreground)
-                .opacity(0.64),
+            widgets::outline_button(
+                "access-revoke",
+                None,
+                if revoking_others { "Revoking…" } else { "Revoke others" },
+                true,
+                theme,
+            )
+            .text_color(theme.error_foreground)
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                auth_post(
+                    this,
+                    "/api/auth/clients/revoke-others",
+                    json!({}),
+                    "Could not revoke other clients",
+                    "others".into(),
+                    cx,
+                );
+            })),
         )
         .child(
             div()
@@ -555,9 +580,271 @@ pub fn access(
                 .opacity(0.64)
                 .child(icon("plus", px(12.), theme.primary_foreground))
                 .child("Create link"),
-        )
+        );
+    let rows = if clients_open {
+        access_rows(view, theme, cx)
+    } else {
+        Vec::new()
+    };
+    let authorized = div()
+        .flex()
+        .flex_col()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(widgets::fade(theme.border, 0.6))
+        .bg(widgets::fade(theme.card, 0.4))
+        .overflow_hidden()
+        .child(header)
+        .when(!rows.is_empty(), |card| {
+            card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .border_t_1()
+                    .border_color(widgets::fade(theme.border, 0.6))
+                    .children(rows),
+            )
+        })
         .into_any_element();
     let _ = SharedString::default();
     let _ = Value::Null;
     vec![environment, authorized]
+}
+
+/// `POST /api/auth/...` with this client's credential, then re-reads the access snapshot.
+fn auth_post(
+    view: &mut SettingsView,
+    path: &'static str,
+    body: Value,
+    failure: &'static str,
+    busy: String,
+    cx: &mut Context<SettingsView>,
+) {
+    let Some((base, token)) = view.session.read(cx).media().cloned() else {
+        return;
+    };
+    view.scratch.insert("access-busy".into(), Value::from(busy));
+    cx.notify();
+    let request = crate::bridge::spawn(async move {
+        t3_client::http::post_json(&base, &token, path, &body)
+            .await
+            .map_err(|error| error.to_string())
+    });
+    cx.spawn(async move |this, cx| {
+        let result = request.await;
+        let _ = this.update(cx, |this, cx| {
+            this.scratch.remove("access-busy");
+            if let Some(Err(error)) = result {
+                crate::toast::show(
+                    crate::toast::Toast::new(crate::toast::Kind::Error, failure)
+                        .description(error),
+                    cx,
+                );
+            }
+            // `subscribeAuthAccess` is read once per visit here; resubscribe for the change.
+            this.data.remove("auth-access");
+            super::opened(this, cx);
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+/// `AccessScopeSummary`'s label, counting `permissions ?? scopes` like `ConnectionsSettings.logic`.
+fn scope_count(record: &Value, theme: &Theme) -> gpui_kit::Div {
+    let scopes = if record["permissions"].is_array() {
+        &record["permissions"]
+    } else {
+        &record["scopes"]
+    };
+    let label = match scopes.as_array().map_or(0, Vec::len) {
+        1 => "1 scope".to_owned(),
+        n => format!("{n} scopes"),
+    };
+    div()
+        .underline()
+        .text_decoration_color(theme.border)
+        .child(label)
+}
+
+/// `ConnectionStatusDot` without its ping, which would repaint continuously.
+fn status_dot(color: gpui_kit::Hsla) -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_none()
+        .size(px(12.))
+        .items_center()
+        .justify_center()
+        .child(div().size(px(8.)).rounded_full().bg(color))
+}
+
+fn meta_line(bits: Vec<String>, record: &Value, theme: &Theme) -> gpui_kit::Div {
+    let mut prefix = bits.join(" · ");
+    if !prefix.is_empty() {
+        prefix.push_str(" · ");
+    }
+    div()
+        .flex()
+        .flex_wrap()
+        .child(prefix)
+        .child(scope_count(record, theme))
+}
+
+/// `ConnectedClientListRow` and the pairing link rows under "Authorized clients".
+fn access_rows(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsView>) -> Vec<AnyElement> {
+    let Some(Load::Ready(value)) = view.loaded("auth-access") else {
+        return Vec::new();
+    };
+    let snapshot = if value["payload"].is_object() {
+        &value["payload"]
+    } else {
+        value
+    };
+    let busy = view
+        .scratch
+        .get("access-busy")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let success = theme.success_foreground;
+    let mut rows = Vec::new();
+    let now = crate::time::now_ms();
+    for link in snapshot["pairingLinks"].as_array().into_iter().flatten() {
+        let expires = link["expiresAt"].as_str().and_then(crate::time::parse_iso_ms);
+        if expires.is_some_and(|at| at <= now) {
+            continue;
+        }
+        let id = link["id"].as_str().unwrap_or_default().to_owned();
+        let minutes = expires.map_or(0, |at| ((at - now) as f64 / 60_000.).ceil() as i64);
+        let revoking = busy.as_deref() == Some(id.as_str());
+        let revoke_id = id.clone();
+        let label = link["label"].as_str().unwrap_or("Pairing link").to_owned();
+        rows.push(
+            Row::new(label.clone())
+                .title_element(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(status_dot(theme.warning))
+                        .child(label),
+                )
+                .description_element(meta_line(vec![format!("Expires in {minutes}m")], link, theme))
+                .control(
+                    widgets::outline_button(
+                        SharedString::from(format!("access-link-revoke-{id}")),
+                        None,
+                        if revoking { "Revoking…" } else { "Revoke" },
+                        true,
+                        theme,
+                    )
+                    .text_color(theme.error_foreground)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        auth_post(
+                            this,
+                            "/api/auth/pairing-links/revoke",
+                            json!({ "id": revoke_id }),
+                            "Could not revoke the pairing link",
+                            revoke_id.clone(),
+                            cx,
+                        );
+                    })),
+                )
+                .render(theme),
+        );
+    }
+    for client in snapshot["clientSessions"].as_array().into_iter().flatten() {
+        let session_id = client["sessionId"].as_str().unwrap_or_default().to_owned();
+        let current = client["current"].as_bool().unwrap_or(false);
+        let live = current || client["connected"].as_bool().unwrap_or(false);
+        let meta = &client["client"];
+        let text = |key: &str| meta[key].as_str().filter(|value| !value.is_empty());
+        let device = match text("deviceType") {
+            Some("desktop") => Some("Desktop"),
+            Some("mobile") => Some("Mobile"),
+            Some("tablet") => Some("Tablet"),
+            Some("bot") => Some("Bot"),
+            _ => None,
+        };
+        let bits: Vec<String> = [device, text("os"), text("browser"), text("ipAddress")]
+            .into_iter()
+            .flatten()
+            .map(str::to_owned)
+            .collect();
+        let label = text("label").map(str::to_owned).unwrap_or_else(|| {
+            let joined = [text("os"), text("browser")]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if joined.is_empty() {
+                client["subject"].as_str().unwrap_or_default().to_owned()
+            } else {
+                joined
+            }
+        });
+        let title = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(status_dot(if live {
+                success
+            } else {
+                theme.muted_foreground.opacity(0.3)
+            }))
+            .child(label.clone())
+            .when(current, |title| {
+                title.child(
+                    div()
+                        .px_1()
+                        .py(px(2.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(widgets::fade(theme.border, 0.5))
+                        .bg(theme.muted.opacity(0.5))
+                        .text_size(px(10.))
+                        .line_height(px(12.))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(theme.muted_foreground.opacity(0.8))
+                        .child("This device"),
+                )
+            });
+        let mut row = Row::new(label).title_element(title).description_element(meta_line(bits, client, theme));
+        if !current {
+            let revoking = busy.as_deref() == Some(session_id.as_str());
+            let revoke_id = session_id.clone();
+            row = row.control(
+                widgets::outline_button(
+                    SharedString::from(format!("access-client-revoke-{session_id}")),
+                    None,
+                    if revoking { "Revoking…" } else { "Revoke" },
+                    true,
+                    theme,
+                )
+                .text_color(theme.error_foreground)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    auth_post(
+                        this,
+                        "/api/auth/clients/revoke",
+                        json!({ "sessionId": revoke_id }),
+                        "Could not revoke the client",
+                        revoke_id.clone(),
+                        cx,
+                    );
+                })),
+            );
+        }
+        rows.push(row.render(theme));
+    }
+    if rows.is_empty() {
+        rows.push(
+            div()
+                .px_4()
+                .py_3()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("No pairing links or client sessions.")
+                .into_any_element(),
+        );
+    }
+    rows
 }
