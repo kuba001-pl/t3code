@@ -1298,6 +1298,25 @@ pub fn decide_message_dispatch(
         );
     }
     let mut message_events = start.message_events();
+    // The thread that sent it is on the message and its item (`senderThreadId`).
+    if let Some(sender) = command.extra.get("senderThreadId").filter(|s| s.is_string()) {
+        for event in &mut message_events {
+            if event.kind == "message.updated" {
+                event.payload["senderThreadId"] = sender.clone();
+                event.payload = super::delegation::canonical_message(event.payload.take());
+            } else if let Value::Object(fields) = &mut event.payload {
+                let mut ordered = Map::new();
+                for (key, value) in std::mem::take(fields) {
+                    let after = key == "messageId";
+                    ordered.insert(key, value);
+                    if after {
+                        ordered.insert("senderThreadId".into(), sender.clone());
+                    }
+                }
+                *fields = ordered;
+            }
+        }
+    }
     if let Some(completion) = delegated_completion(command) {
         let text = super::delivery::wake_message_text(connection, thread_id, completion)?;
         let tasks = super::delegation::subagents(connection, thread_id)?;

@@ -157,6 +157,15 @@ pub async fn send(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
             &format!("Thread {thread_id} is archived and cannot receive messages."),
         ));
     }
+    if let Some(problem) = output_schema.and_then(|schema| {
+        crate::orchestration::output::request_problem(
+            schema,
+            args["message"].as_str().unwrap_or_default(),
+            0,
+        )
+    }) {
+        return Err(failure("invalid_request", &problem));
+    }
     let steerable = if mode == "queue" {
         None
     } else {
