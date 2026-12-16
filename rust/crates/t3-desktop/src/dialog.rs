@@ -50,9 +50,7 @@ pub fn render(
     on_confirm: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let on_cancel = std::rc::Rc::new(on_cancel);
-    let backdrop = theme
-        .background
-        .opacity(if theme.is_dark() { 0.64 } else { 0.6 });
+    let backdrop = crate::ui::backdrop(theme);
     let border = if theme.is_dark() {
         gpui_kit::white().opacity(0.08)
     } else {

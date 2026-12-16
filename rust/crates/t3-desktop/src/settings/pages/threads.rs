@@ -1,0 +1,898 @@
+//! `ThreadsSettingsPanel`: new projects, new threads (`ProjectDefaultsSettings category="general"`),
+//! snooze options, usage limits, auto-settle and text generation.
+
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, deferred, div, px,
+};
+use serde_json::{Value, json};
+
+use super::{Choice, choices};
+use crate::settings::widgets::{self, Row};
+use crate::settings::{SettingsView, page_section, title};
+use crate::theme::Theme;
+use crate::ui::icon;
+
+/// `runtimeModeConfig`.
+pub fn permission_choices() -> Vec<Choice> {
+    [
+        (
+            "approval-required",
+            "Supervised",
+            "Ask before commands and file changes.",
+            "lock",
+        ),
+        (
+            "auto-accept-edits",
+            "Auto-accept edits",
+            "Auto-approve edits, ask before other actions.",
+            "pen-line",
+        ),
+        (
+            "auto",
+            "Auto",
+            "Supported providers approve routine actions; others still ask.",
+            "shield-check",
+        ),
+        (
+            "full-access",
+            "Full access",
+            "Allow commands and edits without prompts.",
+            "shield-off",
+        ),
+    ]
+    .into_iter()
+    .map(|(value, label, description, icon)| Choice {
+        icon: Some(icon),
+        description: Some(description.into()),
+        ..Choice::new(value, label)
+    })
+    .collect()
+}
+
+pub fn render(
+    view: &mut SettingsView,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) -> Vec<AnyElement> {
+    let base = view.str("addProjectBaseDirectory", cx);
+    let base_field = view.text_field(
+        "add-project-starts-in",
+        &base,
+        "~/",
+        Some(288.),
+        window,
+        cx,
+        |this, text, cx| this.update(vec![("addProjectBaseDirectory", Value::from(text))], cx),
+    );
+    let new_projects = vec![
+        Row::new(title("add-project-starts-in"))
+            .description("Leave empty to use \"~/\" when the Add Project browser opens.")
+            .reset(view.reset_for(
+                "add-project-starts-in",
+                "addProjectBaseDirectory",
+                theme,
+                cx,
+            ))
+            .control(base_field)
+            .render(theme),
+        view.switch_row(
+            "ghq-clone-layout",
+            "Clones go to github.com/owner/repo under the folder above, like ghq.",
+            "ghqCloneLayout",
+            theme,
+            cx,
+        ),
+    ];
+
+    let new_threads = vec![
+        Row::new("Model")
+            .description(
+                "Default model for new threads, selected automatically. Projects can override it.",
+            )
+            .reset(view.reset_for("default-model", "defaultModelSelection", theme, cx))
+            .control(view.model_picker("default-model", "defaultModelSelection", false, theme, cx))
+            .render(theme),
+        Row::new(title("fallback-model"))
+            .description("Used for new threads when the default model's provider is out of usage.")
+            .reset(view.reset_for("fallback-model", "fallbackModelSelection", theme, cx))
+            .control(view.model_picker("fallback-model", "fallbackModelSelection", true, theme, cx))
+            .render(theme),
+        view.select_row(
+            "default-permissions",
+            "Default permissions for new threads. Projects can override them.",
+            "defaultRuntimeMode",
+            permission_choices(),
+            160.,
+            theme,
+            cx,
+        ),
+        Row::new("Workspace")
+            .description("Where new threads start. Projects and their t3.json can override it.")
+            .reset(view.reset_for("new-threads", "defaultThreadEnvMode", theme, cx))
+            .control(view.select(
+                "new-threads",
+                &match view.value("defaultThreadEnvMode", cx) {
+                    Value::Null => Value::from("local"),
+                    mode => mode,
+                },
+                choices(&[("local", "Current checkout"), ("worktree", "New worktree")]),
+                160.,
+                theme,
+                cx,
+                |this, value, cx| this.update(vec![("defaultThreadEnvMode", value)], cx),
+            ))
+            .render(theme),
+    ];
+
+    let snooze = vec![snooze_presets(view, theme, window, cx)];
+
+    let usage_limits = vec![
+        view.switch_row(
+            "auto-resume-limited-threads",
+            "Automatically resume threads when their usage limits reset. You can cancel auto-resume in each thread.",
+            "autoResumeLimitedThreads",
+            theme,
+            cx,
+        ),
+        view.switch_row(
+            "snooze-limited-threads",
+            "Snooze threads until their usage limits reset. Enable auto-resume to continue the agent after the reset.",
+            "snoozeLimitedThreads",
+            theme,
+            cx,
+        ),
+    ];
+
+    let days = view.value("sidebarAutoSettleAfterDays", cx);
+    let inactive_on = !days.is_null();
+    let mut auto_settle = vec![
+        view.switch_row(
+            "auto-settle-merged-threads",
+            "Settle a thread when its pull request merges. Closed pull requests still settle automatically.",
+            "sidebarAutoSettleOnMerge",
+            theme,
+            cx,
+        ),
+        Row::new(title("auto-settle-inactive-threads"))
+            .description("Sidebar threads with no activity for this long settle automatically.")
+            .reset(view.reset_for(
+                "auto-settle-inactive-threads",
+                "sidebarAutoSettleAfterDays",
+                theme,
+                cx,
+            ))
+            .control(view.switch(
+                "auto-settle-inactive-threads",
+                inactive_on,
+                move |this, cx| {
+                    let next = if inactive_on { Value::Null } else { Value::from(7) };
+                    this.update(vec![("sidebarAutoSettleAfterDays", next)], cx);
+                },
+                theme,
+                cx,
+            ))
+            .render(theme),
+    ];
+    if let Some(days) = days.as_i64() {
+        let field = view.text_field(
+            "days-before-auto-settle",
+            &days.to_string(),
+            "",
+            Some(96.),
+            window,
+            cx,
+            |this, text, cx| {
+                // `AutoSettleDaysInput`: whole days from 1 to 365; anything else is put back.
+                match text.trim().parse::<i64>() {
+                    Ok(days) if (1..=365).contains(&days) => {
+                        this.update(vec![("sidebarAutoSettleAfterDays", Value::from(days))], cx);
+                    }
+                    _ => cx.notify(),
+                }
+            },
+        );
+        auto_settle.push(
+            Row::new(title("days-before-auto-settle"))
+                .description("Any new activity un-settles a thread automatically.")
+                .control(field)
+                .render(theme),
+        );
+        let scoped = view
+            .session
+            .read(cx)
+            .capabilities
+            .as_ref()
+            .and_then(|capabilities| serde_json::to_value(capabilities).ok())
+            .is_some_and(|value| value["threadAutoSettlementScope"].as_bool() == Some(true));
+        if scoped {
+            auto_settle.push(
+                Row::new("Keep threads with a PR")
+                    .description(
+                        "Inactivity does not settle threads with a pull request. Merge and close still do.",
+                    )
+                    .control({
+                        let keep = view.bool("sidebarAutoSettleKeepPullRequests", cx);
+                        view.switch(
+                            "keep-threads-with-pr",
+                            keep,
+                            move |this, cx| {
+                                this.update(
+                                    vec![("sidebarAutoSettleKeepPullRequests", Value::Bool(!keep))],
+                                    cx,
+                                );
+                            },
+                            theme,
+                            cx,
+                        )
+                    })
+                    .render(theme),
+            );
+        }
+    }
+
+    let instructions = view.str("threadTitleInstructions", cx);
+    let instructions_field = view.text_field(
+        "thread-title-instructions",
+        &instructions,
+        "Keep titles to a few words. Lead with the main subject.",
+        None,
+        window,
+        cx,
+        |this, text, cx| this.update(vec![("threadTitleInstructions", Value::from(text))], cx),
+    );
+    let advanced = vec![
+        Row::new(title("thread-title-instructions"))
+            .description("Appended to the prompt for new and regenerated thread titles.")
+            .reset(view.reset_for(
+                "thread-title-instructions",
+                "threadTitleInstructions",
+                theme,
+                cx,
+            ))
+            .children(div().pt_3().pb_2().child(instructions_field))
+            .render(theme),
+        view.select_row(
+            "response-streaming",
+            "Text appears once the agent finishes its turn, or one paragraph at a time.",
+            "responseStreamingMode",
+            vec![
+                Choice {
+                    description: Some("Text appears once the agent finishes its turn.".into()),
+                    ..Choice::new("turn", "Wait for the full response")
+                },
+                Choice {
+                    description: Some(
+                        "Each paragraph or code block appears as soon as it is complete.".into(),
+                    ),
+                    ..Choice::new("paragraph", "Show finished paragraphs")
+                },
+            ],
+            192.,
+            theme,
+            cx,
+        ),
+    ];
+    let text_generation = vec![
+        Row::new(title("text-generation-model"))
+            .description(
+                "For thread titles and other generated text. Source control has its own setting. Text generators from Providers also appear here.",
+            )
+            .reset(view.reset_for(
+                "text-generation-model",
+                "textGenerationModelSelection",
+                theme,
+                cx,
+            ))
+            .control(view.model_picker(
+                "text-generation-model",
+                "textGenerationModelSelection",
+                false,
+                theme,
+                cx,
+            ))
+            .render(theme),
+        view.switch_row(
+            "prompt-suggestions",
+            "Show a predicted next message in the empty composer after a Claude or Codex turn. Tab uses it. Each is an extra cached request on your plan. Needs Codex 0.165+. Claude threads update on restart.",
+            "promptSuggestionsEnabled",
+            theme,
+            cx,
+        ),
+        view.advanced("text-generation", advanced, theme, cx),
+    ];
+
+    vec![
+        page_section("new-projects", "New projects", new_projects, theme),
+        page_section("project-defaults", "New threads", new_threads, theme),
+        page_section("snooze", "Snooze", snooze, theme),
+        page_section("usage-limits", "Usage limits", usage_limits, theme),
+        page_section("auto-settle", "Auto-settle", auto_settle, theme),
+        page_section("text-generation", "Text generation", text_generation, theme),
+    ]
+}
+
+/// Snooze presets as the editor holds them.
+#[derive(Clone)]
+enum Preset {
+    After(i64),
+    At(String, String),
+}
+
+fn parse(value: &Value) -> Vec<Preset> {
+    value
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|entry| match entry["kind"].as_str()? {
+                    "after" => Some(Preset::After(entry["minutes"].as_i64()?)),
+                    "at" => Some(Preset::At(
+                        entry["day"].as_str()?.to_owned(),
+                        entry["time"].as_str()?.to_owned(),
+                    )),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn encode(presets: &[Preset]) -> Value {
+    Value::Array(
+        presets
+            .iter()
+            .map(|preset| match preset {
+                Preset::After(minutes) => json!({ "kind": "after", "minutes": minutes }),
+                Preset::At(day, time) => json!({ "kind": "at", "day": day, "time": time }),
+            })
+            .collect(),
+    )
+}
+
+fn split(minutes: i64) -> (i64, &'static str) {
+    if minutes % (24 * 60) == 0 {
+        (minutes / (24 * 60), "days")
+    } else if minutes % 60 == 0 {
+        (minutes / 60, "hours")
+    } else {
+        (minutes, "minutes")
+    }
+}
+
+fn unit_minutes(unit: &str) -> i64 {
+    match unit {
+        "days" => 24 * 60,
+        "hours" => 60,
+        _ => 1,
+    }
+}
+
+const WHEN: [(&str, &str); 10] = [
+    ("after", "In"),
+    ("today", "Today"),
+    ("tomorrow", "Tomorrow"),
+    ("monday", "Monday"),
+    ("tuesday", "Tuesday"),
+    ("wednesday", "Wednesday"),
+    ("thursday", "Thursday"),
+    ("friday", "Friday"),
+    ("saturday", "Saturday"),
+    ("sunday", "Sunday"),
+];
+
+/// `ADD_CANDIDATES`: the defaults, then 30 minutes, Saturday 09:00 and a day.
+fn next_candidate(presets: &[Preset]) -> Preset {
+    let id = |preset: &Preset| match preset {
+        Preset::After(minutes) => format!("after:{minutes}"),
+        Preset::At(day, time) => format!("at:{day}:{time}"),
+    };
+    let used: Vec<String> = presets.iter().map(id).collect();
+    [
+        Preset::After(60),
+        Preset::After(180),
+        Preset::At("today".into(), "18:00".into()),
+        Preset::At("tomorrow".into(), "09:00".into()),
+        Preset::At("monday".into(), "09:00".into()),
+        Preset::After(30),
+        Preset::At("saturday".into(), "09:00".into()),
+        Preset::After(24 * 60),
+    ]
+    .into_iter()
+    .find(|candidate| !used.contains(&id(candidate)))
+    .unwrap_or(Preset::After(60))
+}
+
+/// `SnoozePresetsRow`.
+fn snooze_presets(
+    view: &mut SettingsView,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let value = view.value("snoozePresets", cx);
+    let presets = parse(&value);
+    let now = crate::time::now_ms();
+    let save = |presets: Vec<Preset>| {
+        move |this: &mut SettingsView, cx: &mut Context<SettingsView>| {
+            this.update(vec![("snoozePresets", encode(&presets))], cx);
+        }
+    };
+    // Listed soonest first, like the menu (`sortSnoozePresets`).
+    let wake = |preset: &Preset| {
+        crate::snooze::presets(Some(&encode(std::slice::from_ref(preset))), now)
+            .into_iter()
+            .find(|preview| preview.id != "indefinitely")
+            .and_then(|preview| crate::time::parse_iso_ms(&preview.until))
+            .unwrap_or(i64::MAX)
+    };
+    let mut order: Vec<usize> = (0..presets.len()).collect();
+    order.sort_by_key(|index| wake(&presets[*index]));
+    let mut rows: Vec<AnyElement> = Vec::new();
+    for index in order {
+        let preset = &presets[index];
+        let when_value = match preset {
+            Preset::After(_) => "after".to_owned(),
+            Preset::At(day, _) => day.clone(),
+        };
+        let when = view.select(
+            &format!("snooze-when-{index}"),
+            &Value::from(when_value),
+            choices(&WHEN),
+            144.,
+            theme,
+            cx,
+            {
+                let presets = presets.clone();
+                move |this, picked, cx| {
+                    let mut next = presets.clone();
+                    let picked = picked.as_str().unwrap_or("after").to_owned();
+                    next[index] = match (&next[index], picked.as_str()) {
+                        (Preset::After(minutes), "after") => Preset::After(*minutes),
+                        (_, "after") => Preset::After(60),
+                        (Preset::At(_, time), day) => Preset::At(day.to_owned(), time.clone()),
+                        (Preset::After(_), day) => Preset::At(day.to_owned(), "09:00".into()),
+                    };
+                    save(next)(this, cx);
+                }
+            },
+        );
+        let mut line = div().flex().items_center().gap_2().h(px(28.)).child(when);
+        match preset {
+            Preset::After(minutes) => {
+                let (amount, unit) = split(*minutes);
+                let step = |delta: i64| {
+                    let presets = presets.clone();
+                    move |this: &mut SettingsView, cx: &mut Context<SettingsView>| {
+                        let mut next = presets.clone();
+                        let amount = (amount + delta).max(1);
+                        next[index] = Preset::After(amount * unit_minutes(unit));
+                        save(next)(this, cx);
+                    }
+                };
+                let minus = step(-1);
+                let plus = step(1);
+                let amount_field = view.bare_text_field(
+                    &format!("snooze-amount-{index}"),
+                    &amount.to_string(),
+                    "",
+                    window,
+                    cx,
+                    {
+                        let presets = presets.clone();
+                        move |this, text, cx| {
+                            if let Ok(amount) = text.trim().parse::<i64>()
+                                && amount >= 1
+                            {
+                                let mut next = presets.clone();
+                                next[index] = Preset::After(amount * unit_minutes(unit));
+                                save(next)(this, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }
+                    },
+                );
+                let stepper = |id: String, name: &'static str, disabled: bool| {
+                    div()
+                        .id(SharedString::from(id))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(34.))
+                        .h_full()
+                        .when(disabled, |button| button.opacity(0.64))
+                        .when(!disabled, Styled::cursor_pointer)
+                        .child(icon(name, px(16.), theme.foreground))
+                };
+                line = line
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .w(px(128.))
+                            .h(px(28.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(theme.input)
+                            .bg(widgets::field_bg(theme))
+                            .child(
+                                stepper(format!("snooze-minus-{index}"), "minus", amount <= 1)
+                                    .on_click(cx.listener(move |this, _, _, cx| minus(this, cx))),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .justify_center()
+                                    .child(amount_field),
+                            )
+                            .child(
+                                stepper(format!("snooze-plus-{index}"), "plus", false)
+                                    .on_click(cx.listener(move |this, _, _, cx| plus(this, cx))),
+                            ),
+                    )
+                    .child(view.select(
+                        &format!("snooze-unit-{index}"),
+                        &Value::from(unit),
+                        if amount == 1 {
+                            choices(&[("minutes", "minute"), ("hours", "hour"), ("days", "day")])
+                        } else {
+                            choices(&[("minutes", "minutes"), ("hours", "hours"), ("days", "days")])
+                        },
+                        144.,
+                        theme,
+                        cx,
+                        {
+                            let presets = presets.clone();
+                            move |this, picked, cx| {
+                                let mut next = presets.clone();
+                                next[index] = Preset::After(
+                                    amount * unit_minutes(picked.as_str().unwrap_or("hours")),
+                                );
+                                save(next)(this, cx);
+                            }
+                        },
+                    ));
+            }
+            Preset::At(_, time) => {
+                let time_field = view.text_field(
+                    &format!("snooze-time-{index}"),
+                    time,
+                    "09:00",
+                    Some(128.),
+                    window,
+                    cx,
+                    {
+                        let presets = presets.clone();
+                        move |this, text, cx| {
+                            let valid = text.split_once(':').is_some_and(|(h, m)| {
+                                h.parse::<u8>().is_ok_and(|h| h < 24)
+                                    && m.len() == 2
+                                    && m.parse::<u8>().is_ok_and(|m| m < 60)
+                            });
+                            if valid {
+                                let mut next = presets.clone();
+                                if let Preset::At(day, _) = &next[index] {
+                                    next[index] = Preset::At(day.clone(), text.clone());
+                                }
+                                save(next)(this, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }
+                    },
+                );
+                line = line
+                    .child(
+                        div()
+                            .text_xs()
+                            .line_height(px(16.))
+                            .text_color(theme.muted_foreground)
+                            .child("at"),
+                    )
+                    .child(div().relative().child(time_field).child(
+                        div().absolute().right(px(10.)).top(px(7.)).child(icon(
+                            "clock",
+                            px(14.),
+                            theme.foreground,
+                        )),
+                    ));
+            }
+        }
+        let preview = crate::snooze::presets(Some(&encode(std::slice::from_ref(preset))), now)
+            .into_iter()
+            .find(|preview| preview.id != "indefinitely" && !preview.until.is_empty());
+        let remove = {
+            let mut next = presets.clone();
+            next.remove(index);
+            save(next)
+        };
+        line = line
+            .child(div().flex_1())
+            .children(preview.map(|preview| {
+                div()
+                    .flex()
+                    .items_baseline()
+                    .text_xs()
+                    .line_height(px(15.))
+                    .child(div().text_color(theme.foreground).child(preview.label))
+                    .child(
+                        div()
+                            .pl_1()
+                            .text_color(theme.muted_foreground)
+                            .child(preview.when),
+                    )
+            }))
+            .child(
+                widgets::ghost_button(
+                    SharedString::from(format!("snooze-remove-{index}")),
+                    None,
+                    None,
+                    28.,
+                    theme,
+                )
+                .child(icon("x", px(16.), theme.muted_foreground))
+                .tooltip(crate::ui::tip("Remove"))
+                .on_click(cx.listener(move |this, _, _, cx| remove(this, cx))),
+            );
+        rows.push(line.into_any_element());
+    }
+    let menu: Vec<String> = crate::snooze::presets(Some(&value), now)
+        .into_iter()
+        .map(|preset| preset.label)
+        .collect();
+    let add = {
+        let mut next = presets.clone();
+        next.push(next_candidate(&presets));
+        save(next)
+    };
+    let foreground = theme.foreground;
+    let hover = theme.accent;
+    Row::new(title("snooze-options"))
+        .description(
+            "Choices in every snooze menu, listed soonest first. Weekdays mean the next one after today.",
+        )
+        .reset(view.reset_for("snooze-options", "snoozePresets", theme, cx))
+        .children(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .pt_3()
+                .pb_3()
+                .children(rows)
+                .child(
+                    div()
+                        .text_xs()
+                        .line_height(px(16.))
+                        .text_color(theme.muted_foreground)
+                        .child(format!("Menu now: {}", menu.join(" · "))),
+                )
+                .child(
+                    div()
+                        .id("snooze-add")
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .w(px(108.))
+                        .h(px(28.))
+                        .px(px(6.))
+                        .rounded(px(6.))
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.muted_foreground)
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hover).text_color(foreground))
+                        .child(icon("plus", px(16.), theme.muted_foreground))
+                        .child("Add option")
+                        .on_click(cx.listener(move |this, _, _, cx| add(this, cx))),
+                ),
+        )
+        .render(theme)
+}
+
+impl SettingsView {
+    /// The model trigger and its list (`ProviderModelPicker` in settings): the provider's mark
+    /// and the model's name; `none` offers "None" first.
+    pub fn model_picker(
+        &self,
+        id: &str,
+        key: &'static str,
+        none: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selection = self.value(key, cx);
+        let session = self.session.read(cx);
+        let generators = text_generators(&session.server_settings);
+        let mut entries: Vec<(Value, String, AnyElement)> = Vec::new();
+        if key == "textGenerationModelSelection" {
+            for (instance, label, model) in &generators {
+                entries.push((
+                    json!({ "instanceId": instance, "model": model }),
+                    model.clone(),
+                    letter_badge(label, theme).into_any_element(),
+                ));
+            }
+        }
+        for provider in session.usable_providers() {
+            for model in &provider.models {
+                entries.push((
+                    json!({ "instanceId": provider.instance_id, "model": model.slug }),
+                    model.name.clone(),
+                    crate::ui::provider_icon(
+                        provider.instance_id.as_ref(),
+                        session,
+                        px(16.),
+                        theme,
+                    ),
+                ));
+            }
+        }
+        let matches = |entry: &Value, selection: &Value| {
+            entry["instanceId"] == selection["instanceId"] && entry["model"] == selection["model"]
+        };
+        // An unset default resolves to the first usable provider's default model.
+        let shown = if selection.is_null() && !none {
+            session
+                .usable_providers()
+                .next()
+                .and_then(|provider| {
+                    provider
+                        .models
+                        .iter()
+                        .find(|model| model.is_default == Some(true))
+                        .or(provider.models.first())
+                        .map(|model| json!({ "instanceId": provider.instance_id, "model": model.slug }))
+                })
+                .unwrap_or(Value::Null)
+        } else {
+            selection.clone()
+        };
+        let current = entries
+            .iter()
+            .position(|(value, _, _)| matches(value, &shown));
+        let menu_id = SharedString::from(format!("{id}-model"));
+        let open = self.open_menu.as_ref() == Some(&menu_id);
+        let label = match current {
+            Some(at) => entries[at].1.clone(),
+            None if shown.is_null() => "None".to_owned(),
+            None => shown["model"].as_str().unwrap_or("None").to_owned(),
+        };
+        let lead = current.map(|at| {
+            let (value, _, _) = &entries[at];
+            if key == "textGenerationModelSelection"
+                && let Some((_, label, _)) = generators
+                    .iter()
+                    .find(|(instance, _, _)| value["instanceId"] == **instance)
+            {
+                letter_badge(label, theme).into_any_element()
+            } else {
+                crate::ui::provider_icon(
+                    value["instanceId"].as_str().unwrap_or_default(),
+                    session,
+                    px(16.),
+                    theme,
+                )
+            }
+        });
+        let trigger = widgets::field(theme, None)
+            .id(menu_id.clone())
+            .gap(px(6.))
+            .px(px(8.))
+            .cursor_pointer()
+            .children(lead)
+            .child(div().line_height(px(22.)).child(label))
+            .on_click(cx.listener({
+                let menu_id = menu_id.clone();
+                move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
+            }));
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if open {
+            let mut options: Vec<(Value, String, Option<AnyElement>)> = Vec::new();
+            if none {
+                options.push((Value::Null, "None".into(), None));
+            }
+            for (value, label, mark) in entries {
+                options.push((value, label, Some(mark)));
+            }
+            for (index, (value, label, mark)) in options.into_iter().enumerate() {
+                let selected =
+                    matches(&value, &selection) || (value.is_null() && selection.is_null());
+                rows.push(
+                    widgets::menu_item(
+                        SharedString::from(format!("{id}-model-{index}")),
+                        mark,
+                        label,
+                        selected,
+                        false,
+                        theme,
+                    )
+                    .when(selected, |row| row.bg(theme.accent))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_menu = None;
+                        this.update(vec![(key, value.clone())], cx);
+                    }))
+                    .into_any_element(),
+                );
+            }
+        }
+        let popup = open.then(|| {
+            deferred(
+                div().absolute().top(px(32.)).right_0().child(
+                    crate::ui::popup(theme)
+                        .id(SharedString::from(format!("{id}-model-popup")))
+                        .min_w(px(224.))
+                        .max_h(px(320.))
+                        .overflow_y_scroll()
+                        .p_1()
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.open_menu = None;
+                            cx.notify();
+                        }))
+                        .children(rows),
+                ),
+            )
+            .with_priority(1)
+        });
+        div()
+            .relative()
+            .flex_none()
+            .child(trigger)
+            .children(popup)
+            .into_any_element()
+    }
+}
+
+/// `textGenerators` entries that are on: id, label, and the model they answer with.
+fn text_generators(settings: &Value) -> Vec<(String, String, String)> {
+    let selected = &settings["textGenerationModelSelection"];
+    settings["textGenerators"]
+        .as_object()
+        .map(|generators| {
+            generators
+                .iter()
+                .filter(|(_, generator)| generator["enabled"].as_bool() != Some(false))
+                .map(|(id, generator)| {
+                    let model = if selected["instanceId"].as_str() == Some(id) {
+                        selected["model"].as_str().unwrap_or_default().to_owned()
+                    } else {
+                        generator["model"].as_str().unwrap_or_default().to_owned()
+                    };
+                    (
+                        id.clone(),
+                        generator["label"].as_str().unwrap_or(id).to_owned(),
+                        model,
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A text generator's mark: its label's first letter in a 16px tile.
+fn letter_badge(label: &str, theme: &Theme) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(16.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.card)
+        .text_size(px(8.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.foreground)
+        .child(
+            label
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_default(),
+        )
+}

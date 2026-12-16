@@ -84,6 +84,15 @@ impl AppearanceMode {
         }
     }
 
+    /// The stored preference (`theme` in local storage).
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
     pub fn icon(self) -> &'static str {
         match self {
             Self::System => "monitor",

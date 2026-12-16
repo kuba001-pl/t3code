@@ -1,0 +1,316 @@
+//! `GeneralSettingsPanel`: notifications, sidebar, confirmations, display.
+
+use gpui_kit::{
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, deferred, div, px,
+};
+use serde_json::Value;
+
+use super::choices;
+use crate::settings::widgets::{self, Row};
+use crate::settings::{SettingsView, page_section, store, title};
+use crate::theme::Theme;
+use crate::ui::icon;
+
+/// `OPTIONAL_NAVIGATION_ENTRIES` with `NAVIGATION_ENTRY_LABELS` and their icons.
+pub const NAVIGATION_ENTRIES: [(&str, &str, &str); 3] = [
+    ("pullRequests", "Pull requests", "git-pull-request-arrow"),
+    ("issues", "Issues", "circle-dot"),
+    ("usage", "Usage", "chart-no-axes-column"),
+];
+
+/// `SUPPORTED_LOCALES` with their native names (`nativeLanguageName`).
+const LANGUAGES: &[(&str, &str)] = &[
+    ("system", "System default"),
+    ("en", "English"),
+    ("de", "Deutsch"),
+    ("es", "Español"),
+    ("fr", "Français"),
+    ("ja", "日本語"),
+    ("ko", "한국어"),
+    ("pl", "Polski"),
+    ("pt-BR", "Português (Brasil)"),
+    ("ru", "Русский"),
+    ("sv", "Svenska"),
+    ("zh", "中文（简体）"),
+];
+
+pub fn render(
+    view: &mut SettingsView,
+    theme: &Theme,
+    _window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) -> Vec<AnyElement> {
+    let notifications = vec![
+        view.select_row(
+            "thread-notifications",
+            "System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while T3 Code is open.",
+            "notificationMode",
+            choices(&[
+                ("off", "Off"),
+                ("notifications", "Notifications only"),
+                ("sound", "Sound only"),
+                ("notifications-and-sound", "Notifications with sound"),
+            ]),
+            224.,
+            theme,
+            cx,
+        ),
+        view.switch_row(
+            "in-app-notifications",
+            "Show a toast when another thread finishes, fails, or needs input or approval while this app has focus.",
+            "inAppNotificationsEnabled",
+            theme,
+            cx,
+        ),
+    ];
+
+    let grouping = view.str("sidebarProjectGroupingMode", cx);
+    let grouping_on = grouping != "separate";
+    let sidebar = vec![
+        navigation_entries(view, theme, cx),
+        Row::new(title("project-grouping"))
+            .description("Combine matching repositories across environments.")
+            .reset(view.reset_for("project-grouping", "sidebarProjectGroupingMode", theme, cx))
+            .control(view.switch(
+                "project-grouping",
+                grouping_on,
+                move |this, cx| {
+                    // `projectGroupingModeFromToggle`: back to the last enabled mode.
+                    let next = if grouping_on {
+                        store::set_client(
+                            vec![(
+                                "lastEnabledProjectGroupingMode".into(),
+                                Value::from(grouping.clone()),
+                            )],
+                            cx,
+                        );
+                        "separate".to_owned()
+                    } else {
+                        store::client_value("lastEnabledProjectGroupingMode", cx)
+                            .as_str()
+                            .filter(|mode| *mode != "separate")
+                            .unwrap_or("repository")
+                            .to_owned()
+                    };
+                    this.update(vec![("sidebarProjectGroupingMode", Value::from(next))], cx);
+                },
+                theme,
+                cx,
+            ))
+            .render(theme),
+        view.select_row(
+            "project-order",
+            "Order of projects in the sidebar project picker and command palette.",
+            "sidebarProjectSortOrder",
+            choices(&[
+                ("updated_at", "Last user message"),
+                ("created_at", "Created at"),
+                ("manual", "Manual"),
+            ]),
+            176.,
+            theme,
+            cx,
+        ),
+        view.switch_row(
+            "working-shelf",
+            "Fold working and monitoring threads into a Working section. They return to the top of the inbox when they need you. The boring sidebar in Labs has no Working section.",
+            "sidebarWorkingShelfEnabled",
+            theme,
+            cx,
+        ),
+    ];
+
+    let confirmations = vec![
+        view.switch_row(
+            "unpin-confirmation",
+            "Ask before unpinning a thread from the pinned section.",
+            "confirmThreadUnpin",
+            theme,
+            cx,
+        ),
+        view.switch_row(
+            "archive-confirmation",
+            "Require a second click on the inline archive action before a thread is archived.",
+            "confirmThreadArchive",
+            theme,
+            cx,
+        ),
+        view.switch_row(
+            "delete-confirmation",
+            "Ask before deleting a thread and its chat history.",
+            "confirmThreadDelete",
+            theme,
+            cx,
+        ),
+        view.switch_row(
+            "terminal-close-confirmation",
+            "Ask before closing terminals and stopping their running processes.",
+            "confirmTerminalClose",
+            theme,
+            cx,
+        ),
+    ];
+
+    let display = vec![
+        view.switch_row(
+            "usage-limits-show-used",
+            "Fill usage limit bars from 0% to 100% used instead of draining the remaining allowance.",
+            "usageLimitsShowUsed",
+            theme,
+            cx,
+        ),
+        view.select_row(
+            "language",
+            "System default follows your browser or OS language.",
+            "language",
+            choices(LANGUAGES),
+            160.,
+            theme,
+            cx,
+        ),
+        view.select_row(
+            "time-format",
+            "System default follows your browser or OS clock preference.",
+            "timestampFormat",
+            choices(&[
+                ("locale", "System default"),
+                ("12-hour", "12-hour"),
+                ("24-hour", "24-hour"),
+            ]),
+            160.,
+            theme,
+            cx,
+        ),
+    ];
+
+    vec![
+        page_section("notifications", "Notifications", notifications, theme),
+        page_section("sidebar", "Sidebar", sidebar, theme),
+        page_section("confirmations", "Confirmations", confirmations, theme),
+        page_section("display", "Display", display, theme),
+    ]
+}
+
+/// `SidebarNavigationSettings`: a menu of checkable sidebar links, "N of 3 on".
+fn navigation_entries(
+    view: &mut SettingsView,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let hidden: Vec<String> = store::client_value("hiddenNavigationEntries", cx)
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let visible = NAVIGATION_ENTRIES
+        .iter()
+        .filter(|(entry, _, _)| !hidden.iter().any(|hidden| hidden == entry))
+        .count();
+    let menu_id = SharedString::from("navigation-entries-menu");
+    let open = view.open_menu.as_ref() == Some(&menu_id);
+    let trigger = widgets::outline_button(
+        menu_id.clone(),
+        None,
+        format!("{visible} of {} on", NAVIGATION_ENTRIES.len()),
+        false,
+        theme,
+    )
+    .w(px(176.))
+    .justify_between()
+    .child(icon("chevron-down", px(16.), theme.foreground))
+    .on_click(cx.listener({
+        let menu_id = menu_id.clone();
+        move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
+    }));
+    let popup = open.then(|| {
+        let rows: Vec<AnyElement> = NAVIGATION_ENTRIES
+            .iter()
+            .map(|(entry, label, icon_name)| {
+                let checked = !hidden.iter().any(|hidden| hidden == entry);
+                let hover = theme.accent;
+                let hidden = hidden.clone();
+                div()
+                    .id(SharedString::from(format!("navigation-entry-{entry}")))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .h(px(32.))
+                    .px_2()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .text_sm()
+                    .line_height(px(20.))
+                    .text_color(theme.foreground)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(icon(icon_name, px(14.), theme.muted_foreground))
+                            .child(*label),
+                    )
+                    .child(
+                        div()
+                            .size(px(16.))
+                            .children(checked.then(|| icon("check", px(16.), theme.foreground))),
+                    )
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let mut next: Vec<Value> = hidden
+                            .iter()
+                            .filter(|value| value.as_str() != *entry)
+                            .map(|value| Value::from(value.as_str()))
+                            .collect();
+                        if checked {
+                            next.push(Value::from(*entry));
+                        }
+                        store::set_client(
+                            vec![("hiddenNavigationEntries".into(), Value::Array(next))],
+                            cx,
+                        );
+                        cx.refresh_windows();
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        deferred(
+            div().absolute().top(px(32.)).right_0().child(
+                crate::ui::popup(theme)
+                    .id("navigation-entries-popup")
+                    .min_w(px(176.))
+                    .p_1()
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.open_menu = None;
+                        cx.notify();
+                    }))
+                    .children(rows),
+            ),
+        )
+        .with_priority(1)
+    });
+    let reset = (!hidden.is_empty()).then(|| {
+        widgets::reset_button("navigation-entries-reset", theme)
+            .tooltip(crate::ui::tip("Reset to default"))
+            .on_click(cx.listener(|_, _, _, cx| {
+                store::set_client(
+                    vec![("hiddenNavigationEntries".into(), Value::Array(Vec::new()))],
+                    cx,
+                );
+                cx.refresh_windows();
+            }))
+            .into_any_element()
+    });
+    Row::new(title("navigation-entries"))
+        .description(
+            "Choose which links appear in the sidebar. Settings always stays visible. Saved on this device.",
+        )
+        .reset(reset)
+        .control(div().relative().child(trigger).children(popup))
+        .render(theme)
+}

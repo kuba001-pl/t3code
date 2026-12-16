@@ -1,0 +1,640 @@
+//! The settings building blocks, measured from the web app at 1200x800 (`settingsLayout.tsx`,
+//! `SettingsGroup.tsx`, `ui/switch.tsx`, `ui/select.tsx`, `ui/button.tsx`, `ui/badge.tsx`).
+
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, BoxShadow, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement,
+    ParentElement, SharedString, Stateful, Styled, div, point, px,
+};
+
+use crate::theme::{RADIUS, RADIUS_XL, Theme};
+use crate::ui::icon;
+
+/// Scales a colour's alpha (`border/60` on an already translucent token).
+pub fn fade(color: Hsla, factor: f32) -> Hsla {
+    let mut color = color;
+    color.a *= factor;
+    color
+}
+
+/// `top` composited over an opaque `bottom`. GPUI paints a box shadow under a translucent fill,
+/// so a shadowed surface takes its blended colour as an opaque fill instead.
+pub fn over(top: Hsla, bottom: Hsla) -> Hsla {
+    let (t, b) = (top.to_rgb(), bottom.to_rgb());
+    let mix = |a: f32, b: f32| a * top.a + b * (1. - top.a);
+    gpui_kit::Rgba {
+        r: mix(t.r, b.r),
+        g: mix(t.g, b.g),
+        b: mix(t.b, b.b),
+        a: 1.,
+    }
+    .into()
+}
+
+/// `bg-sidebar` behind the settings navigation.
+pub fn nav_bg(theme: &Theme) -> Hsla {
+    if theme.is_dark() {
+        gpui_kit::rgb(0x11_11_11).into()
+    } else {
+        theme.sidebar
+    }
+}
+
+/// `shadow-xs/5`.
+pub fn shadow_xs(theme: &Theme) -> Vec<BoxShadow> {
+    if theme.is_dark() {
+        Vec::new()
+    } else {
+        vec![BoxShadow {
+            color: gpui_kit::black().opacity(0.05),
+            offset: point(px(0.), px(1.)),
+            blur_radius: px(2.),
+            spread_radius: px(0.),
+            inset: false,
+        }]
+    }
+}
+
+/// `SettingsSection`: a 16px semibold title (`px-4`, `min-h-7`), 10px over its group.
+pub fn section(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    header_action: Option<AnyElement>,
+    description: Option<SharedString>,
+    group: impl IntoElement,
+    theme: &Theme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_start()
+                .justify_between()
+                .gap_x_4()
+                .gap_y_1()
+                .min_h(px(28.))
+                .px_4()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .min_h(px(28.))
+                        .text_base()
+                        .line_height(px(24.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .gap_2()
+                        .map(|heading| {
+                            let title: SharedString = title.into();
+                            match title
+                                .strip_prefix("icon:")
+                                .and_then(|rest| rest.split_once('|'))
+                            {
+                                Some((name, text)) => heading
+                                    .child(icon(name, px(16.), theme.foreground))
+                                    .child(SharedString::from(text.to_owned())),
+                                None => heading.child(title),
+                            }
+                        }),
+                )
+                .children(header_action.map(|action| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .min_h(px(28.))
+                        .min_w(px(28.))
+                        .child(action)
+                }))
+                .children(description.map(|description| {
+                    div()
+                        .w_full()
+                        .text_xs()
+                        .line_height(px(16.))
+                        .text_color(theme.muted_foreground)
+                        .child(description)
+                })),
+        )
+        .child(group)
+}
+
+/// `SettingsGroup variant="grouped"`: a 12px-radius card whose rows are divided by hairlines.
+pub fn group(rows: Vec<AnyElement>, theme: &Theme) -> Div {
+    let divider = fade(theme.border, 0.5);
+    div()
+        .flex()
+        .flex_col()
+        .rounded(RADIUS_XL)
+        .border_1()
+        .border_color(fade(theme.border, 0.6))
+        .bg(if theme.is_dark() {
+            fade(theme.card, 0.4)
+        } else {
+            over(fade(theme.card, 0.4), theme.background)
+        })
+        .shadow(shadow_xs(theme))
+        .children(rows.into_iter().enumerate().map(move |(index, row)| {
+            div()
+                .when(index > 0, |row| row.border_t_1().border_color(divider))
+                .child(row)
+        }))
+}
+
+/// What a row shows beside its title.
+pub struct Row {
+    pub title: SharedString,
+    /// A title with inline parts (a version chip), in place of `title`.
+    pub title_element: Option<AnyElement>,
+    pub description: Option<AnyElement>,
+    pub status: Option<AnyElement>,
+    pub reset: Option<AnyElement>,
+    pub control: Option<AnyElement>,
+    pub children: Option<AnyElement>,
+    pub disabled: bool,
+}
+
+impl Row {
+    pub fn new(title: impl Into<SharedString>) -> Self {
+        Self {
+            title: title.into(),
+            title_element: None,
+            description: None,
+            status: None,
+            reset: None,
+            control: None,
+            children: None,
+            disabled: false,
+        }
+    }
+
+    pub fn title_element(mut self, element: impl IntoElement) -> Self {
+        self.title_element = Some(element.into_any_element());
+        self
+    }
+
+    pub fn description(mut self, text: impl Into<SharedString>) -> Self {
+        self.description = Some(text.into().into_any_element());
+        self
+    }
+
+    pub fn description_element(mut self, element: impl IntoElement) -> Self {
+        self.description = Some(element.into_any_element());
+        self
+    }
+
+    pub fn reset(mut self, element: Option<AnyElement>) -> Self {
+        self.reset = element;
+        self
+    }
+
+    pub fn control(mut self, element: impl IntoElement) -> Self {
+        self.control = Some(element.into_any_element());
+        self
+    }
+
+    pub fn children(mut self, element: impl IntoElement) -> Self {
+        self.children = Some(element.into_any_element());
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// `SettingsRow`: title (14px medium) and description (12px/18px muted, at most 672px) on the
+    /// left, the control on the right, 32px apart; `py-3`, or `pt-3 pb-1` with children.
+    pub fn render(self, theme: &Theme) -> AnyElement {
+        let has_children = self.children.is_some();
+        let muted = theme.muted_foreground;
+        div()
+            .flex()
+            .flex_col()
+            .px_4()
+            .pt_3()
+            .pb(if has_children { px(4.) } else { px(12.) })
+            .when(self.disabled, |row| row.opacity(0.64))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_8()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .min_h(px(20.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .line_height(px(20.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if self.disabled {
+                                                muted
+                                            } else {
+                                                theme.foreground
+                                            })
+                                            .child(match self.title_element {
+                                                Some(element) => element,
+                                                None => self.title.into_any_element(),
+                                            }),
+                                    )
+                                    .children(self.reset.map(|reset| {
+                                        div()
+                                            .flex()
+                                            .flex_none()
+                                            .size(px(20.))
+                                            .items_center()
+                                            .justify_center()
+                                            .child(reset)
+                                    })),
+                            )
+                            .children(self.description.map(|description| {
+                                div()
+                                    .max_w(px(672.))
+                                    .text_xs()
+                                    .line_height(px(18.))
+                                    .text_color(muted)
+                                    .child(description)
+                            }))
+                            .children(self.status.map(|status| {
+                                div()
+                                    .pt(px(2.))
+                                    .text_xs()
+                                    .line_height(px(16.))
+                                    .text_color(muted)
+                                    .child(status)
+                            })),
+                    )
+                    .children(self.control.map(|control| {
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(control)
+                    })),
+            )
+            .children(self.children)
+            .into_any_element()
+    }
+}
+
+/// `Switch`: a 30x18 pill, 2px inset, 14px thumb; `bg-input` off, `bg-primary` on.
+pub fn switch(
+    id: impl Into<ElementId>,
+    checked: bool,
+    disabled: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let thumb = if checked || !theme.is_dark() {
+        theme.background
+    } else {
+        theme.muted_foreground
+    };
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .w(px(30.))
+        .h(px(18.))
+        .p(px(2.))
+        .rounded_full()
+        .bg(if checked { theme.primary } else { theme.input })
+        .when(checked, Styled::justify_end)
+        .when(disabled, |track| track.opacity(0.64))
+        .when(!disabled, Styled::cursor_pointer)
+        .child(
+            div()
+                .size(px(14.))
+                .rounded_full()
+                .bg(thumb)
+                .shadow(shadow_xs(theme)),
+        )
+}
+
+/// The bordered field look shared by select triggers, inputs and outline buttons.
+pub fn field_bg(theme: &Theme) -> Hsla {
+    if theme.is_dark() {
+        fade(theme.input, 0.32)
+    } else {
+        theme.background
+    }
+}
+
+/// `SelectTrigger size="sm"`: 28px, `px-2.5`, text-sm, a 14px chevron at 70% on the right.
+pub fn select_trigger(
+    id: impl Into<ElementId>,
+    lead: Option<AnyElement>,
+    label: impl Into<SharedString>,
+    width: f32,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let hover = if theme.is_dark() {
+        fade(theme.input, 0.5)
+    } else {
+        fade(theme.accent, 0.5)
+    };
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .w(px(width))
+        .h(px(28.))
+        .pl(px(10.))
+        .pr(px(10.))
+        .rounded(RADIUS)
+        .border_1()
+        .border_color(theme.input)
+        .bg(field_bg(theme))
+        .shadow(shadow_xs(theme))
+        .text_sm()
+        .line_height(px(20.))
+        .text_color(theme.foreground)
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .flex_1()
+                .min_w_0()
+                .children(lead)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(label.into()),
+                ),
+        )
+        .child(icon("chevron-down", px(14.), fade(theme.foreground, 0.7)).flex_none())
+}
+
+/// `Button variant="outline"` at a given size: `xs` 24px/12px text, `sm` 28px/14px.
+pub fn outline_button(
+    id: impl Into<ElementId>,
+    icon_name: Option<&'static str>,
+    label: impl Into<SharedString>,
+    small: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let hover = if theme.is_dark() {
+        fade(theme.input, 0.64)
+    } else {
+        theme.accent
+    };
+    let (height, pad, icon_size) = if small {
+        (24., 8., 14.)
+    } else {
+        (28., 10., 16.)
+    };
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap(px(if small { 4. } else { 6. }))
+        .h(px(height))
+        .px(px(pad))
+        .rounded(RADIUS)
+        .border_1()
+        .border_color(theme.input)
+        .bg(field_bg(theme))
+        .shadow(shadow_xs(theme))
+        .when(small, |button| button.text_xs().line_height(px(16.)))
+        .when(!small, |button| button.text_sm().line_height(px(20.)))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.foreground)
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .children(icon_name.map(|name| icon(name, px(icon_size), theme.foreground)))
+        .child(label.into())
+}
+
+/// `Button variant="ghost"`: transparent until hovered.
+pub fn ghost_button(
+    id: impl Into<ElementId>,
+    icon_name: Option<&'static str>,
+    label: Option<SharedString>,
+    height: f32,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let hover = theme.accent;
+    let square = label.is_none();
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .h(px(height))
+        .when(square, |button| button.w(px(height)))
+        .when(!square, Styled::px_2)
+        .rounded(RADIUS)
+        .text_xs()
+        .line_height(px(16.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.foreground)
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .children(icon_name.map(|name| {
+            icon(
+                name,
+                px(if square && height >= 28. { 16. } else { 14. }),
+                theme.foreground,
+            )
+        }))
+        .children(label)
+}
+
+/// `Button size="icon-micro" variant="ghost-muted"` with Undo2: a setting's reset.
+pub fn reset_button(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
+    let hover = theme.accent;
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(20.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .child(icon("undo-2", px(12.), theme.muted_foreground))
+}
+
+/// `Badge`: a 20px rounded-sm pill, 12px medium text.
+pub fn badge(label: impl Into<SharedString>, color: Hsla, bg: Hsla) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(20.))
+        .px(px(6.))
+        .rounded(px(4.))
+        .bg(bg)
+        .text_xs()
+        .line_height(px(16.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color)
+        .child(label.into())
+}
+
+/// `Empty` (`ui/empty.tsx`): an icon tile, a title and a description, centred.
+pub fn empty(
+    icon_name: &'static str,
+    title: impl Into<SharedString>,
+    description: Option<SharedString>,
+    action: Option<AnyElement>,
+    theme: &Theme,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_4()
+        .px_6()
+        .py_12()
+        .text_center()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(40.))
+                .rounded(RADIUS)
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.card)
+                .shadow(shadow_xs(theme))
+                .child(icon(icon_name, px(20.), theme.foreground)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1()
+                .max_w(px(384.))
+                .child(
+                    div()
+                        .text_base()
+                        .line_height(px(24.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child(title.into()),
+                )
+                .children(description.map(|description| {
+                    div()
+                        .text_sm()
+                        .line_height(px(20.))
+                        .text_color(theme.muted_foreground)
+                        .child(description)
+                })),
+        )
+        .children(action)
+}
+
+/// `Kbd`: a 20px key cap.
+pub fn kbd(label: impl Into<SharedString>, theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .h(px(20.))
+        .min_w(px(20.))
+        .px_1()
+        .rounded(px(4.))
+        .bg(fade(theme.sidebar_foreground, 0.071))
+        .text_xs()
+        .line_height(px(16.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.muted_foreground)
+        .child(label.into())
+}
+
+/// A menu row inside a select or dropdown popup (`SelectItem`, `MenuItem`): 32px, text-sm.
+pub fn menu_item(
+    id: impl Into<ElementId>,
+    lead: Option<AnyElement>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    check: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let hover = theme.accent;
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_2()
+        .h(px(32.))
+        .px_2()
+        .rounded(px(6.))
+        .text_sm()
+        .line_height(px(20.))
+        .text_color(theme.foreground)
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .when(check, |row| {
+            row.child(
+                div()
+                    .flex()
+                    .size(px(16.))
+                    .items_center()
+                    .justify_center()
+                    .children(selected.then(|| icon("check", px(16.), theme.foreground))),
+            )
+        })
+        .children(lead)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .whitespace_nowrap()
+                .child(label.into()),
+        )
+}
+
+/// The bordered box of `Input size="sm"`: 28px, `px-2.5`, text-sm.
+pub fn field(theme: &Theme, width: Option<f32>) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .when_some(width, |field, width| field.w(px(width)))
+        .h(px(28.))
+        .px(px(10.))
+        .rounded(RADIUS)
+        .border_1()
+        .border_color(theme.input)
+        .bg(field_bg(theme))
+        .shadow(shadow_xs(theme))
+        .text_sm()
+        .text_color(theme.foreground)
+}

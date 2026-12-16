@@ -32,6 +32,8 @@ struct Bound {
 #[derive(Default)]
 struct ServerBindings {
     bound: Vec<Bound>,
+    /// `(command, spec)` for every resolved rule, bound here or not: shortcut labels.
+    labels: Vec<(String, String)>,
 }
 
 impl Global for ServerBindings {}
@@ -196,6 +198,17 @@ fn when(node: &Value) -> Result<When, ()> {
 
 /// Replaces this client's bindings with the server's resolved rules for its commands.
 pub fn apply(resolved: &[Value], cx: &mut App) {
+    cx.default_global::<ServerBindings>().labels = resolved
+        .iter()
+        .filter_map(|rule| {
+            let command = rule["command"].as_str()?;
+            when(&rule["whenAst"])
+                .ok()
+                .filter(|when| *when != When::Never)?;
+            let (_, spec) = keystroke(&rule["shortcut"])?;
+            Some((command.to_owned(), spec))
+        })
+        .collect();
     let bound: Vec<Bound> = resolved
         .iter()
         .filter_map(|rule| {
@@ -274,12 +287,12 @@ pub fn label(spec: &str) -> String {
 /// `shortcutLabelForCommand`. `default` stands until the server's list arrives.
 pub fn shortcut(command: &str, default: &'static str, cx: &App) -> Option<String> {
     match cx.try_global::<ServerBindings>() {
-        Some(state) if !state.bound.is_empty() => state
-            .bound
+        Some(state) if !state.labels.is_empty() => state
+            .labels
             .iter()
             .rev()
-            .find(|rule| rule.command == command)
-            .map(|rule| rule.spec.clone()),
+            .find(|(name, _)| name == command)
+            .map(|(_, spec)| spec.clone()),
         _ => Some(default.to_owned()),
     }
 }

@@ -1,0 +1,1446 @@
+//! Settings (`routes/_chat.settings*.tsx`): the `AppRouteModal` over the app, its section
+//! navigation with search (`SettingsSidebarNav`), the breadcrumb header and the pages.
+
+mod pages;
+pub mod store;
+pub mod widgets;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    Animation, AnimationExt as _, AnyElement, AppContext as _, BoxShadow, Context, Entity,
+    EventEmitter, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Window, div, point, px,
+};
+use serde_json::{Value, json};
+
+use crate::session::Session;
+use crate::theme::{RADIUS, RADIUS_2XL, Theme};
+use crate::ui::{icon, theme};
+use widgets::{fade, nav_bg};
+
+/// `AppRouteModal`'s popup transition (`duration-150`).
+pub const MOTION: std::time::Duration = std::time::Duration::from_millis(150);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Page {
+    General,
+    Appearance,
+    Chat,
+    Diffs,
+    Keybindings,
+    Voice,
+    SnapShot,
+    Providers,
+    Tools,
+    Threads,
+    Browser,
+    Devices,
+    ScheduledTasks,
+    Projects,
+    SourceControl,
+    Worktrees,
+    Connections,
+    Access,
+    Secrets,
+    Maintenance,
+    Labs,
+    About,
+    Archived,
+    Diagnostics,
+    Licenses,
+}
+
+impl Page {
+    pub const ALL: [Page; 25] = [
+        Page::General,
+        Page::Appearance,
+        Page::Chat,
+        Page::Diffs,
+        Page::Keybindings,
+        Page::Voice,
+        Page::SnapShot,
+        Page::Providers,
+        Page::Tools,
+        Page::Threads,
+        Page::Browser,
+        Page::Devices,
+        Page::ScheduledTasks,
+        Page::Projects,
+        Page::SourceControl,
+        Page::Worktrees,
+        Page::Connections,
+        Page::Access,
+        Page::Secrets,
+        Page::Maintenance,
+        Page::Labs,
+        Page::About,
+        Page::Archived,
+        Page::Diagnostics,
+        Page::Licenses,
+    ];
+
+    pub fn path(self) -> &'static str {
+        match self {
+            Page::General => "/settings/general",
+            Page::Appearance => "/settings/appearance",
+            Page::Chat => "/settings/chat",
+            Page::Diffs => "/settings/diffs",
+            Page::Keybindings => "/settings/keybindings",
+            Page::Voice => "/settings/voice",
+            Page::SnapShot => "/settings/snap-shot",
+            Page::Providers => "/settings/providers",
+            Page::Tools => "/settings/tools",
+            Page::Threads => "/settings/threads",
+            Page::Browser => "/settings/browser",
+            Page::Devices => "/settings/devices",
+            Page::ScheduledTasks => "/settings/scheduled-tasks",
+            Page::Projects => "/settings/projects",
+            Page::SourceControl => "/settings/source-control",
+            Page::Worktrees => "/settings/worktrees",
+            Page::Connections => "/settings/connections",
+            Page::Access => "/settings/access",
+            Page::Secrets => "/settings/secrets",
+            Page::Maintenance => "/settings/maintenance",
+            Page::Labs => "/settings/labs",
+            Page::About => "/settings/about",
+            Page::Archived => "/settings/archived",
+            Page::Diagnostics => "/settings/diagnostics",
+            Page::Licenses => "/settings/open-source-licenses",
+        }
+    }
+
+    /// `/settings/...`, including the renamed paths the route redirects (`beta`, `storage`,
+    /// `integrations`).
+    pub fn from_path(path: &str) -> Option<Page> {
+        let path = path.trim_end_matches('/');
+        match path {
+            "/settings" | "/settings/" => Some(Page::General),
+            "/settings/beta" => Some(Page::Labs),
+            "/settings/storage" => Some(Page::Maintenance),
+            "/settings/integrations" => Some(Page::Browser),
+            _ => Page::ALL.into_iter().find(|page| page.path() == path),
+        }
+    }
+
+    /// `SETTINGS_SECTION_LABELS` plus the detail pages' breadcrumb labels.
+    pub fn label(self) -> &'static str {
+        match self {
+            Page::General => "General",
+            Page::Appearance => "Appearance",
+            Page::Chat => "Chat",
+            Page::Diffs => "Diffs & pull requests",
+            Page::Keybindings => "Keybindings",
+            Page::Voice => "Voice",
+            Page::SnapShot => "SnapShots",
+            Page::Providers => "Providers",
+            Page::Tools => "Tools",
+            Page::Threads => "Threads",
+            Page::Browser => "Browser",
+            Page::Devices => "Devices",
+            Page::ScheduledTasks => "Scheduled tasks",
+            Page::Projects => "Projects",
+            Page::SourceControl => "Source control & issues",
+            Page::Worktrees => "Worktrees",
+            Page::Connections => "Environments",
+            Page::Access => "Sharing & access",
+            Page::Secrets => "Secrets",
+            Page::Maintenance => "Maintenance",
+            Page::Labs => "Labs",
+            Page::About => "About",
+            Page::Archived => "Archive",
+            Page::Diagnostics => "Diagnostics",
+            Page::Licenses => "Open source licenses",
+        }
+    }
+
+    /// `SETTINGS_SECTION_ICONS`.
+    pub fn icon(self) -> &'static str {
+        match self {
+            Page::General => "settings-2",
+            Page::Appearance => "palette",
+            Page::Chat => "message-square-text",
+            Page::Diffs => "file-diff",
+            Page::Keybindings => "keyboard",
+            Page::Voice => "mic",
+            Page::SnapShot => "snap-shot",
+            Page::Providers => "bot",
+            Page::Tools => "plug",
+            Page::Threads => "messages-square",
+            Page::Browser => "globe",
+            Page::Devices => "smartphone",
+            Page::ScheduledTasks => "calendar-clock",
+            Page::Projects => "panels-top-left",
+            Page::SourceControl => "git-branch",
+            Page::Worktrees => "folder-tree",
+            Page::Connections => "server",
+            Page::Access => "shield-check",
+            Page::Secrets => "key-round",
+            Page::Maintenance | Page::Diagnostics => "wrench",
+            Page::Labs => "flask-conical",
+            Page::About | Page::Licenses => "info",
+            Page::Archived => "archive",
+        }
+    }
+
+    /// `SETTINGS_DEVICE_ONLY_PATHS`: pages without the scope sentence.
+    pub fn device_only(self) -> bool {
+        matches!(
+            self,
+            Page::General
+                | Page::Appearance
+                | Page::Chat
+                | Page::Diffs
+                | Page::SnapShot
+                | Page::Connections
+                | Page::Access
+                | Page::About
+                | Page::Licenses
+        )
+    }
+
+    /// Pages scoped to one environment (`singleEnvironment`).
+    pub fn single_environment(self) -> bool {
+        matches!(self, Page::Providers | Page::Secrets | Page::Tools)
+    }
+
+    /// `SETTINGS_DETAIL_PAGE_PARENTS`: the nav entry a detail page highlights.
+    fn nav_page(self) -> Page {
+        match self {
+            Page::Diagnostics => Page::Maintenance,
+            Page::Licenses => Page::About,
+            page => page,
+        }
+    }
+}
+
+/// `ALL_SETTINGS_NAV_GROUPS`: heading, whether it's hidden, and the pages.
+const NAV_GROUPS: [(&str, bool, &[Page]); 5] = [
+    (
+        "Preferences",
+        true,
+        &[
+            Page::General,
+            Page::Appearance,
+            Page::Chat,
+            Page::Diffs,
+            Page::Keybindings,
+            Page::Voice,
+            Page::SnapShot,
+        ],
+    ),
+    (
+        "Agents",
+        false,
+        &[
+            Page::Providers,
+            Page::Tools,
+            Page::Threads,
+            Page::Browser,
+            Page::Devices,
+            Page::ScheduledTasks,
+        ],
+    ),
+    (
+        "Code",
+        false,
+        &[Page::Projects, Page::SourceControl, Page::Worktrees],
+    ),
+    (
+        "Connections",
+        false,
+        &[Page::Connections, Page::Access, Page::Secrets],
+    ),
+    (
+        "More",
+        true,
+        &[Page::Maintenance, Page::Labs, Page::About, Page::Archived],
+    ),
+];
+
+/// One `SETTINGS_SEARCH_ITEMS` entry (exported from the web into `assets/settings`).
+#[derive(Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchItem {
+    pub id: String,
+    pub title: String,
+    pub to: String,
+    #[serde(default)]
+    pub search_terms: Vec<String>,
+    #[serde(default)]
+    pub secondary: bool,
+    #[serde(flatten)]
+    pub flags: HashMap<String, Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct SearchData {
+    items: Vec<SearchItem>,
+}
+
+static SEARCH: LazyLock<Vec<SearchItem>> = LazyLock::new(|| {
+    serde_json::from_str::<SearchData>(include_str!("../../assets/settings/search.json"))
+        .map(|data| data.items)
+        .unwrap_or_default()
+});
+
+/// A searchable setting's title by its id (`useSearchableSetting`).
+pub fn title(id: &str) -> SharedString {
+    SEARCH
+        .iter()
+        .find(|item| item.id == id)
+        .map(|item| SharedString::from(item.title.clone()))
+        .unwrap_or_else(|| SharedString::from(id.to_owned()))
+}
+
+/// `normalizeSearchText`: lowercase, accents folded, whitespace collapsed.
+fn normalize(text: &str) -> String {
+    text.to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn title_rank(title: &str, query: &str, tokens: &[&str]) -> u8 {
+    if title == query {
+        5
+    } else if title.starts_with(query) {
+        4
+    } else if title.contains(query) {
+        3
+    } else if tokens.iter().all(|token| title.contains(token)) {
+        2
+    } else {
+        0
+    }
+}
+
+/// `searchSettings` over the items this client shows.
+fn search(query: &str, available: impl Fn(&SearchItem) -> bool) -> Vec<&'static SearchItem> {
+    let query = normalize(query);
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let tokens: Vec<&str> = query.split(' ').collect();
+    let mut hits: Vec<(&SearchItem, usize, u8)> = SEARCH
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| available(item))
+        .filter_map(|(index, item)| {
+            let title = normalize(&item.title);
+            let section = Page::from_path(&item.to).map_or("", Page::label);
+            let mut fields = vec![title.clone(), normalize(section)];
+            fields.extend(item.search_terms.iter().map(|term| normalize(term)));
+            if !tokens
+                .iter()
+                .all(|token| fields.iter().any(|field| field.contains(token)))
+            {
+                return None;
+            }
+            let rank = title_rank(&title, &query, &tokens)
+                .max(u8::from(fields.iter().any(|field| field.contains(&query))));
+            Some((item, index, rank))
+        })
+        .collect();
+    hits.sort_by(|a, b| {
+        a.0.secondary
+            .cmp(&b.0.secondary)
+            .then(b.2.cmp(&a.2))
+            .then(a.1.cmp(&b.1))
+    });
+    hits.into_iter().map(|(item, _, _)| item).collect()
+}
+
+/// Whether this client lists a search item: the web app in a browser shows no desktop-only,
+/// release-channel, macOS or Windows rows, and gates others on server features.
+pub fn available(item: &SearchItem, settings: &Value) -> bool {
+    let flag = |name: &str| item.flags.get(name).and_then(Value::as_bool) == Some(true);
+    let secret_providers = secret_providers_enabled(settings);
+    let mcp_gateway = settings["mcpGatewayEnabled"].as_bool() == Some(true);
+    !(flag("desktopOnly")
+        || flag("releaseChannelOnly")
+        || flag("macOnly")
+        || flag("windowsOnly")
+        || flag("cloudOnly")
+        || flag("wslAvailableOnly")
+        || flag("managedTunnelOnly")
+        || flag("peerLinksOnly")
+        || flag("localBackendManagementOnly")
+        || (flag("secretProvidersOnly") && !secret_providers)
+        || (flag("mcpGatewayOnly") && !mcp_gateway))
+}
+
+/// Every search item this client lists, in the web's order.
+pub fn search_items(settings: &Value) -> Vec<&'static SearchItem> {
+    SEARCH
+        .iter()
+        .filter(|item| available(item, settings))
+        .collect()
+}
+
+/// A page's server data.
+#[derive(Clone)]
+pub enum Load {
+    Loading,
+    Ready(Value),
+    Failed(String),
+}
+
+pub enum SettingsEvent {
+    Close,
+    /// A destructive step the workspace's confirm dialog asks about first.
+    Confirm {
+        title: SharedString,
+        description: SharedString,
+        action: ConfirmAction,
+    },
+}
+
+/// What a confirmed `SettingsEvent::Confirm` runs.
+#[derive(Clone)]
+pub enum ConfirmAction {
+    RestoreDefaults,
+}
+
+impl EventEmitter<SettingsEvent> for SettingsView {}
+
+pub struct SettingsView {
+    pub session: Entity<Session>,
+    pub page: Page,
+    search: Entity<InputState>,
+    search_index: usize,
+    pub scroll: ScrollHandle,
+    nav_scroll: ScrollHandle,
+    /// The open select or menu, by its id.
+    pub open_menu: Option<SharedString>,
+    /// Text fields by id, made on first render.
+    pub inputs: HashMap<String, Entity<InputState>>,
+    /// Open collapsibles ("Advanced", folded cards) by id.
+    pub unfolded: HashSet<String>,
+    /// Server data per request key.
+    pub data: HashMap<String, Load>,
+    /// The scope sentence's environment pick (`?machine=`): "on <env>" instead of "across".
+    pub scope_machine: bool,
+    /// The keybinding row recording a new shortcut: command, key, when.
+    pub recording: Option<(String, String, String)>,
+    /// The provider instance the Providers page shows.
+    pub selected_provider: Option<String>,
+    /// Slider states by id (Appearance).
+    pub sliders: HashMap<String, Entity<gpui_kit::component::slider::SliderState>>,
+    /// Blur/Enter subscriptions of the text fields in `inputs`.
+    pub field_subscriptions: Vec<Subscription>,
+    pub leaving: bool,
+    focus: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Focusable for SettingsView {
+    fn focus_handle(&self, _: &gpui_kit::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl SettingsView {
+    pub fn new(
+        session: Entity<Session>,
+        page: Page,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let subscriptions = vec![
+            cx.subscribe_in(&search, window, |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.search_index = 0;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&session, |_, _, cx| cx.notify()),
+        ];
+        let mut view = Self {
+            session,
+            page,
+            search,
+            search_index: 0,
+            scroll: ScrollHandle::new(),
+            nav_scroll: ScrollHandle::new(),
+            open_menu: None,
+            inputs: HashMap::new(),
+            unfolded: HashSet::new(),
+            data: HashMap::new(),
+            scope_machine: false,
+            recording: None,
+            selected_provider: None,
+            sliders: HashMap::new(),
+            field_subscriptions: Vec::new(),
+            leaving: false,
+            focus,
+            _subscriptions: subscriptions,
+        };
+        view.page_opened(cx);
+        view
+    }
+
+    /// Runs what a confirmed `SettingsEvent::Confirm` asked about.
+    pub fn run_confirmed(&mut self, action: ConfirmAction, cx: &mut Context<Self>) {
+        match action {
+            ConfirmAction::RestoreDefaults => {
+                pages::apply_restore_defaults(cx);
+                self.inputs.clear();
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn leave(&mut self, cx: &mut Context<Self>) {
+        self.leaving = true;
+        cx.notify();
+    }
+
+    pub fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
+        // `SecretsSettingsRoute`: without secret providers the page redirects to General.
+        let page = if page == Page::Secrets
+            && !secret_providers_enabled(&self.session.read(cx).server_settings)
+        {
+            Page::General
+        } else {
+            page
+        };
+        if self.page != page {
+            self.page = page;
+            self.open_menu = None;
+            self.recording = None;
+            self.inputs.clear();
+            self.sliders.clear();
+            self.field_subscriptions.clear();
+            self.scroll.set_offset(point(px(0.), px(0.)));
+            self.page_opened(cx);
+        }
+        cx.notify();
+    }
+
+    /// The setting as the page shows it: this device's value for client keys, the server's
+    /// otherwise, each falling back to its default.
+    pub fn value(&self, key: &str, cx: &mut Context<Self>) -> Value {
+        if store::is_client_key(key) {
+            return store::client_value(key, cx);
+        }
+        let value = &self.session.read(cx).server_settings[key];
+        if value.is_null() {
+            store::default_of(key)
+        } else {
+            value.clone()
+        }
+    }
+
+    pub fn bool(&self, key: &str, cx: &mut Context<Self>) -> bool {
+        self.value(key, cx).as_bool().unwrap_or(false)
+    }
+
+    pub fn str(&self, key: &str, cx: &mut Context<Self>) -> String {
+        self.value(key, cx).as_str().unwrap_or_default().to_owned()
+    }
+
+    /// `updateSettings(patch)`: client keys save on this device, the rest go to the server
+    /// (shown at once, put back with "Setting not saved" if the server refuses).
+    pub fn update(&mut self, patch: Vec<(&str, Value)>, cx: &mut Context<Self>) {
+        let (client, server): (Vec<_>, Vec<_>) = patch
+            .into_iter()
+            .partition(|(key, _)| store::is_client_key(key));
+        if !client.is_empty() {
+            store::set_client(
+                client
+                    .into_iter()
+                    .map(|(key, value)| (key.to_owned(), value))
+                    .collect(),
+                cx,
+            );
+            cx.refresh_windows();
+        }
+        if server.is_empty() {
+            cx.notify();
+            return;
+        }
+        let mut object = serde_json::Map::new();
+        for (key, value) in server {
+            object.insert(key.to_owned(), value);
+        }
+        self.update_server(Value::Object(object), cx);
+    }
+
+    /// `server.updateSettings` with a raw patch (deep-merged by the server).
+    pub fn update_server(&mut self, patch: Value, cx: &mut Context<Self>) {
+        let label = self.session.update(cx, |session, _| {
+            let previous = session.server_settings.clone();
+            if let (Some(settings), Some(patch)) =
+                (session.server_settings.as_object_mut(), patch.as_object())
+            {
+                for (key, value) in patch {
+                    settings.insert(key.clone(), value.clone());
+                }
+            }
+            (
+                previous,
+                session
+                    .environment_label
+                    .clone()
+                    .unwrap_or_else(|| "this environment".into()),
+            )
+        });
+        let (previous, label) = label;
+        self.session.update(cx, |session, cx| {
+            session.rpc(
+                "server.updateSettings",
+                json!({ "patch": patch }),
+                cx,
+                move |session, result, cx| {
+                    if let Err(error) = result {
+                        session.server_settings = previous;
+                        crate::toast::show(
+                            crate::toast::Toast::new(
+                                crate::toast::Kind::Error,
+                                "Setting not saved",
+                            )
+                            .description(format!("Could not save on {label}: {error}")),
+                            cx,
+                        );
+                    }
+                },
+            );
+        });
+        cx.notify();
+    }
+
+    /// Calls a read the page shows, once per key until `reload`.
+    pub fn load(
+        &mut self,
+        key: &str,
+        method: &'static str,
+        payload: Value,
+        cx: &mut Context<Self>,
+    ) {
+        if self.data.contains_key(key) {
+            return;
+        }
+        self.reload(key, method, payload, cx);
+    }
+
+    pub fn reload(
+        &mut self,
+        key: &str,
+        method: &'static str,
+        payload: Value,
+        cx: &mut Context<Self>,
+    ) {
+        self.data.entry(key.to_owned()).or_insert(Load::Loading);
+        let key = key.to_owned();
+        let view = cx.entity().downgrade();
+        self.session.update(cx, |session, cx| {
+            session.rpc(method, payload, cx, move |_, result, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.data.insert(
+                        key,
+                        match result {
+                            Ok(value) => Load::Ready(value),
+                            Err(error) => Load::Failed(error),
+                        },
+                    );
+                    cx.notify();
+                });
+            });
+        });
+    }
+
+    /// `load` for a stream's first item (`subscribe*` snapshots).
+    pub fn load_stream(
+        &mut self,
+        key: &str,
+        method: &'static str,
+        payload: Value,
+        cx: &mut Context<Self>,
+    ) {
+        if self.data.contains_key(key) {
+            return;
+        }
+        self.data.insert(key.to_owned(), Load::Loading);
+        let key = key.to_owned();
+        let view = cx.entity().downgrade();
+        self.session.update(cx, |session, cx| {
+            session.stream_first(method, payload, cx, move |_, result, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.data.insert(
+                        key,
+                        match result {
+                            Ok(value) => Load::Ready(value),
+                            Err(error) => Load::Failed(error),
+                        },
+                    );
+                    cx.notify();
+                });
+            });
+        });
+    }
+
+    pub fn loaded(&self, key: &str) -> Option<&Load> {
+        self.data.get(key)
+    }
+
+    /// A text field kept across renders.
+    pub fn input(
+        &mut self,
+        id: &str,
+        placeholder: &str,
+        initial: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if let Some(input) = self.inputs.get(id) {
+            return input.clone();
+        }
+        let placeholder = placeholder.to_owned();
+        let initial = initial.to_owned();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .default_value(initial)
+        });
+        self.inputs.insert(id.to_owned(), input.clone());
+        input
+    }
+
+    pub fn toggle_menu(&mut self, id: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let id = id.into();
+        self.open_menu = if self.open_menu.as_ref() == Some(&id) {
+            None
+        } else {
+            Some(id)
+        };
+        cx.notify();
+    }
+
+    pub fn toggle_fold(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.unfolded.remove(id) {
+            self.unfolded.insert(id.to_owned());
+        }
+        cx.notify();
+    }
+
+    fn query(&self, cx: &gpui_kit::App) -> String {
+        self.search.read(cx).value().to_string()
+    }
+
+    fn available(&self, item: &SearchItem, cx: &gpui_kit::App) -> bool {
+        available(item, &self.session.read(cx).server_settings)
+    }
+
+    fn nav_pages(&self, cx: &gpui_kit::App) -> Vec<(&'static str, bool, Vec<Page>)> {
+        let settings = &self.session.read(cx).server_settings;
+        let secrets = secret_providers_enabled(settings);
+        let tools = settings["mcpGatewayEnabled"].as_bool() == Some(true);
+        NAV_GROUPS
+            .iter()
+            .map(|(heading, hidden, pages)| {
+                (
+                    *heading,
+                    *hidden,
+                    pages
+                        .iter()
+                        .copied()
+                        .filter(|page| {
+                            (*page != Page::Secrets || secrets) && (*page != Page::Tools || tools)
+                        })
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    fn results(&self, cx: &gpui_kit::App) -> Vec<&'static SearchItem> {
+        search(&self.query(cx), |item| self.available(item, cx))
+    }
+
+    fn open_result(&mut self, item: &SearchItem, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(page) = Page::from_path(&item.to) {
+            self.navigate(page, cx);
+        }
+        self.search
+            .update(cx, |search, cx| search.set_value("", window, cx));
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub fn focus_handle_of(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recording.is_some() && self.record_keybinding(event, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        let keys = &event.keystroke;
+        let searching = !self.query(cx).trim().is_empty();
+        let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
+        match keys.key.as_str() {
+            "escape" => {
+                cx.stop_propagation();
+                if self.open_menu.take().is_some() {
+                    cx.notify();
+                } else if searching {
+                    self.search
+                        .update(cx, |search, cx| search.set_value("", window, cx));
+                } else {
+                    cx.emit(SettingsEvent::Close);
+                }
+            }
+            "down" | "up" if search_focused && searching => {
+                let count = self.results(cx).len().max(1);
+                self.search_index = if keys.key == "down" {
+                    (self.search_index + 1) % count
+                } else {
+                    (self.search_index + count - 1) % count
+                };
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "enter" if search_focused && searching => {
+                if let Some(item) = self.results(cx).get(self.search_index).copied() {
+                    self.open_result(item, window, cx);
+                }
+                cx.stop_propagation();
+            }
+            "f" if keys.modifiers.secondary(cx) && !keys.modifiers.alt && !keys.modifiers.shift => {
+                self.focus_search(window, cx);
+                cx.stop_propagation();
+            }
+            "/" if !keys.modifiers.secondary(cx)
+                && !keys.modifiers.alt
+                && !text_focused(window, cx, self) =>
+            {
+                self.focus_search(window, cx);
+                cx.stop_propagation();
+            }
+            "down" | "up" if !text_focused(window, cx, self) && !searching => {
+                // `handleSettingsSectionKeyDown`: arrows walk the sections.
+                let pages: Vec<Page> = self
+                    .nav_pages(cx)
+                    .into_iter()
+                    .flat_map(|(_, _, pages)| pages)
+                    .collect();
+                let at = pages
+                    .iter()
+                    .position(|page| *page == self.page.nav_page())
+                    .unwrap_or(0);
+                let next = if keys.key == "down" {
+                    (at + 1).min(pages.len() - 1)
+                } else {
+                    at.saturating_sub(1)
+                };
+                self.navigate(pages[next], cx);
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+
+    /// Types a query into the navigation search (automation).
+    #[cfg_attr(not(automation), allow(dead_code))]
+    pub fn set_search(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = text.to_owned();
+        self.search
+            .update(cx, |search, cx| search.set_value(text, window, cx));
+        self.search_index = 0;
+        cx.notify();
+    }
+
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |search, cx| {
+            search.focus(window, cx);
+            search.select_all(window, cx);
+        });
+    }
+
+    /// Loads what the page needs (`useQuery` on mount).
+    fn page_opened(&mut self, cx: &mut Context<Self>) {
+        pages::opened(self, cx);
+    }
+
+    fn nav(&mut self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let query = self.query(cx);
+        let searching = !query.trim().is_empty();
+        let active = self.page.nav_page();
+        let row_hover = theme.sidebar_row_hover;
+        let muted = fade(theme.sidebar_muted_foreground, 0.8);
+        let search_row = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(32.))
+            .px_2()
+            .rounded(RADIUS)
+            .hover(move |style| style.bg(row_hover))
+            .child(icon(
+                "search",
+                px(16.),
+                fade(theme.sidebar_muted_foreground, 0.8),
+            ))
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.search)
+                        .appearance(false)
+                        .px_0()
+                        .h(px(21.))
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM),
+                ),
+            )
+            .child(if searching {
+                div()
+                    .id("settings-search-clear")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(20.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(row_hover))
+                    .child(icon("x", px(12.), theme.sidebar_muted_foreground))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.search
+                            .update(cx, |search, cx| search.set_value("", window, cx));
+                        this.focus_search(window, cx);
+                    }))
+                    .into_any_element()
+            } else {
+                widgets::kbd("/", theme).into_any_element()
+            });
+        let mut body: Vec<AnyElement> = vec![search_row.into_any_element()];
+        if searching {
+            let results = self.results(cx);
+            if results.is_empty() {
+                body.push(
+                    div()
+                        .px_2()
+                        .py_6()
+                        .text_center()
+                        .text_xs()
+                        .line_height(px(16.))
+                        .text_color(theme.sidebar_muted_foreground)
+                        .child("No settings found")
+                        .into_any_element(),
+                );
+            }
+            let selected = self.search_index.min(results.len().saturating_sub(1));
+            body.extend(results.into_iter().enumerate().map(|(index, item)| {
+                let page = Page::from_path(&item.to).unwrap_or(Page::General);
+                let item_ref: &'static SearchItem = item;
+                div()
+                    .id(SharedString::from(format!("settings-result-{}", item.id)))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_h(px(40.))
+                    .px_2()
+                    .py_1()
+                    .rounded(RADIUS)
+                    .when(index == selected, |row| row.bg(theme.sidebar_row_active))
+                    .cursor_pointer()
+                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        if this.search_index != index {
+                            this.search_index = index;
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_result(item_ref, window, cx);
+                    }))
+                    .child(icon(page.icon(), px(16.), theme.sidebar_icon))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .line_height(px(20.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.sidebar_foreground)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(item.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .line_height(px(14.))
+                                    .text_color(fade(theme.sidebar_muted_foreground, 0.75))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(page.label()),
+                            ),
+                    )
+                    .into_any_element()
+            }));
+        } else {
+            let mut groups = div().flex().flex_col().gap_4();
+            for (heading, hidden, pages) in self.nav_pages(cx) {
+                let mut group = div().flex().flex_col().gap_1();
+                if !hidden {
+                    group = group.child(
+                        div()
+                            .px_2()
+                            .text_xs()
+                            .line_height(px(16.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(muted)
+                            .child(heading),
+                    );
+                }
+                let mut menu = div().flex().flex_col().gap_1();
+                for page in pages {
+                    let is_active = page == active;
+                    menu = menu.child(
+                        div()
+                            .id(SharedString::from(format!("settings-nav-{}", page.path())))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .h(px(32.))
+                            .px(px(10.))
+                            .rounded(RADIUS)
+                            .text_sm()
+                            .line_height(px(20.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .when(is_active, |row| {
+                                row.bg(if theme.is_dark() {
+                                    gpui_kit::white().opacity(0.031)
+                                } else {
+                                    theme.sidebar_row_active
+                                })
+                                .text_color(theme.sidebar_foreground)
+                            })
+                            .when(!is_active, |row| {
+                                row.text_color(muted)
+                                    .hover(move |style| style.bg(row_hover))
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                window.focus(&this.focus, cx);
+                                this.navigate(page, cx);
+                            }))
+                            .child(icon(page.icon(), px(16.), theme.sidebar_icon))
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(page.label()),
+                            ),
+                    );
+                }
+                groups = groups.child(group.child(menu));
+            }
+            body.push(groups.into_any_element());
+        }
+        let _ = window;
+        div()
+            .group("settings-nav-area")
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(240.))
+            .h_full()
+            .border_r_1()
+            .border_color(theme.border)
+            .bg(nav_bg(theme))
+            .child(
+                div()
+                    .id("settings-nav-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.nav_scroll)
+                    .p_2()
+                    .child(div().flex().flex_col().gap_2().children(body)),
+            )
+            .child(crate::ui::scrollbar(
+                &self.nav_scroll,
+                "settings-nav-area",
+                theme,
+            ))
+            // `SidebarFooter`: the T3 Connect sign-in needs a cloud config this client lacks.
+            .child(div().flex_none().h(px(12.)))
+            .into_any_element()
+    }
+
+    fn header(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let muted = theme.muted_foreground;
+        let crumb = |text: &'static str, current: bool| {
+            div()
+                .text_sm()
+                .line_height(px(20.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if current { theme.foreground } else { muted })
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(text)
+        };
+        let restore = (self.page == Page::General).then(|| {
+            let changed = pages::changed_device_settings(cx);
+            widgets::ghost_button(
+                "settings-restore-defaults",
+                Some("rotate-ccw"),
+                Some("Restore device defaults".into()),
+                24.,
+                theme,
+            )
+            .when(changed.is_empty(), |button| button.opacity(0.64))
+            .when(!changed.is_empty(), |button| {
+                button.on_click(cx.listener(|this, _, _, cx| {
+                    pages::restore_device_defaults(this, cx);
+                }))
+            })
+        });
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_3()
+            .h(px(48.))
+            .pl_5()
+            .pr_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .min_w_0()
+                    .child(crumb("Settings", false))
+                    .child(
+                        div()
+                            .text_sm()
+                            .line_height(px(20.))
+                            .text_color(muted)
+                            .child("/"),
+                    )
+                    .child(crumb(self.page.label(), true)),
+            )
+            .child(
+                div()
+                    .ml_auto()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .children(restore)
+                    .child(
+                        widgets::ghost_button("settings-close", Some("x"), None, 28., theme)
+                            .tooltip(crate::ui::tip("Close (Esc)"))
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Close))),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+impl SettingsView {
+    /// `SettingsScopeSentence`: "Applying settings for [All projects] across [All environments]",
+    /// or "on [environment]" once one is picked or the page edits one environment.
+    fn scope_sentence(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let session = self.session.read(cx);
+        let environment = session
+            .environment_label
+            .clone()
+            .unwrap_or_else(|| "This environment".into());
+        let on = self.scope_machine || self.page.single_environment();
+        let projects: Vec<String> = session
+            .shell
+            .projects
+            .iter()
+            .map(|project| project.title.clone())
+            .collect();
+        let muted = theme.muted_foreground;
+        let word = |text: &'static str| {
+            div()
+                .flex_none()
+                .text_sm()
+                .line_height(px(20.))
+                .text_color(muted)
+                .child(text)
+        };
+        let menu = |this: &Self,
+                    id: &'static str,
+                    label: String,
+                    options: Vec<(String, bool, bool)>,
+                    cx: &mut Context<Self>| {
+            let menu_id = SharedString::from(id);
+            let open = this.open_menu.as_ref() == Some(&menu_id);
+            let trigger = widgets::outline_button(menu_id.clone(), None, label, false, theme)
+                .gap_1()
+                .child(icon(
+                    "chevron-down",
+                    px(14.),
+                    fade(theme.muted_foreground, 0.7),
+                ))
+                .on_click(cx.listener({
+                    let menu_id = menu_id.clone();
+                    move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
+                }));
+            let popup = open.then(|| {
+                let rows: Vec<AnyElement> = options
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (label, selected, enabled))| {
+                        let row = widgets::menu_item(
+                            SharedString::from(format!("{id}-{index}")),
+                            None,
+                            label,
+                            selected,
+                            true,
+                            theme,
+                        );
+                        if enabled {
+                            row.on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_menu = None;
+                                if id == "scope-environment" {
+                                    this.scope_machine = index == 1;
+                                }
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                        } else {
+                            row.opacity(0.64).into_any_element()
+                        }
+                    })
+                    .collect();
+                gpui_kit::deferred(
+                    div().absolute().top(px(32.)).left_0().child(
+                        crate::ui::popup(theme)
+                            .id(SharedString::from(format!("{id}-popup")))
+                            .w(px(320.))
+                            .p_1()
+                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                this.open_menu = None;
+                                cx.notify();
+                            }))
+                            .children(rows),
+                    ),
+                )
+                .with_priority(1)
+            });
+            div().relative().child(trigger).children(popup)
+        };
+        // Project scopes write project overrides, which this client doesn't edit yet.
+        let mut project_options = vec![("All projects".to_owned(), true, true)];
+        project_options.extend(projects.into_iter().map(|title| (title, false, false)));
+        let mut environment_options = Vec::new();
+        if !self.page.single_environment() {
+            environment_options.push(("All environments".to_owned(), !on, true));
+        }
+        environment_options.push((environment.clone(), on, true));
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(6.))
+            .gap_y_1()
+            .px_4()
+            .child(word("Applying settings for"))
+            .child(menu(
+                self,
+                "scope-project",
+                "All projects".into(),
+                project_options,
+                cx,
+            ))
+            .child(word(if on { "on" } else { "across" }))
+            .child(menu(
+                self,
+                "scope-environment",
+                if on {
+                    environment
+                } else {
+                    "All environments".into()
+                },
+                environment_options,
+                cx,
+            ))
+            .into_any_element()
+    }
+}
+
+/// Whether a text field has focus, where `/` must type.
+fn text_focused(window: &Window, cx: &gpui_kit::App, view: &SettingsView) -> bool {
+    view.inputs
+        .values()
+        .chain(std::iter::once(&view.search))
+        .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
+}
+
+/// `hasSecretProvidersEnvironment`: some secret provider is configured and enabled.
+fn secret_providers_enabled(settings: &Value) -> bool {
+    settings["secretProviders"]
+        .as_object()
+        .is_some_and(|providers| !providers.is_empty())
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = theme(cx).clone();
+        let backdrop = crate::ui::backdrop(&theme);
+        let viewport = window.viewport_size();
+        // `sm:p-6 lg:p-10`; the popup stops at 80rem x 60rem.
+        let inset = if viewport.width >= px(1024.) {
+            px(40.)
+        } else if viewport.width >= px(640.) {
+            px(24.)
+        } else {
+            px(0.)
+        };
+        let nav = self.nav(&theme, window, cx);
+        let header = self.header(&theme, cx);
+        let mut content = pages::render(self, &theme, window, cx);
+        if !self.page.device_only() {
+            content.insert(0, self.scope_sentence(&theme, cx));
+        }
+        let shadow = BoxShadow {
+            // `shadow-2xl/40`.
+            color: gpui_kit::black().opacity(0.4),
+            offset: point(px(0.), px(25.)),
+            blur_radius: px(50.),
+            spread_radius: px(-12.),
+            inset: false,
+        };
+        let leaving = self.leaving;
+        div()
+            .id("settings-modal")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(inset)
+            .bg(backdrop)
+            .when(!leaving, |backdrop| {
+                backdrop.occlude().on_mouse_down(
+                    gpui_kit::MouseButton::Left,
+                    cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Close)),
+                )
+            })
+            .child(
+                div()
+                    .id("settings-popup")
+                    .track_focus(&self.focus)
+                    .key_context("Settings")
+                    .relative()
+                    .flex()
+                    .size_full()
+                    .max_w(px(1280.))
+                    .max_h(px(960.))
+                    .overflow_hidden()
+                    .rounded(if inset > px(0.) { RADIUS_2XL } else { px(0.) })
+                    .when(inset > px(0.), |popup| {
+                        popup
+                            .border_1()
+                            .border_color(theme.border)
+                            .shadow(vec![shadow])
+                    })
+                    .bg(theme.background)
+                    .text_color(theme.foreground)
+                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        this.on_key(event, window, cx);
+                    }))
+                    .child(nav)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(header)
+                            .child(
+                                div()
+                                    .group("settings-content-area")
+                                    .relative()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "settings-page-{}",
+                                                self.page.path()
+                                            )))
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .overflow_y_scroll()
+                                            .track_scroll(&self.scroll)
+                                            // `scrollbar-gutter-both` + `px-6`.
+                                            .px(px(30.))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .w_full()
+                                                    .max_w(px(848.))
+                                                    .mx_auto()
+                                                    .pt_6()
+                                                    .pb_12()
+                                                    .gap_8()
+                                                    .children(content),
+                                            ),
+                                    )
+                                    .child(crate::ui::scrollbar(
+                                        &self.scroll,
+                                        "settings-content-area",
+                                        &theme,
+                                    )),
+                            ),
+                    ),
+            )
+            .with_animation(
+                if leaving {
+                    "settings-leave"
+                } else {
+                    "settings-enter"
+                },
+                Animation::new(MOTION).with_easing(crate::toast::cubic_bezier(0., 0., 0.58, 1.)),
+                move |modal, delta| modal.opacity(if leaving { 1. - delta } else { delta }),
+            )
+    }
+}
+
+/// A page section: the shared row group under a title.
+pub fn page_section(id: &str, title: &str, rows: Vec<AnyElement>, theme: &Theme) -> AnyElement {
+    widgets::section(
+        SharedString::from(id.to_owned()),
+        title.to_owned(),
+        None,
+        None,
+        widgets::group(rows, theme),
+        theme,
+    )
+    .into_any_element()
+}

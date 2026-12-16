@@ -1,0 +1,749 @@
+//! The settings pages and the row builders they share.
+
+mod agents;
+mod appearance;
+mod chat;
+mod connections;
+mod desktop_only;
+mod devices;
+mod diagnostics;
+mod diffs;
+mod general;
+mod keybindings;
+mod maintenance;
+mod more;
+mod providers;
+mod source_control;
+mod threads;
+mod voice;
+mod worktrees;
+
+use gpui_kit::Focusable as _;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, deferred, div, px,
+};
+use serde_json::Value;
+
+use super::widgets::{self, Row};
+use super::{Page, SettingsView, store};
+use crate::theme::Theme;
+
+/// `SettingsUnavailableGroup`: an info line, then the rows dimmed.
+pub fn unavailable(message: &str, rows: Vec<AnyElement>, theme: &Theme) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .py(px(6.))
+        .bg(widgets::fade(theme.muted, 0.2))
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap_2()
+                .px_4()
+                .py_2()
+                .text_xs()
+                .line_height(px(19.5))
+                .text_color(theme.muted_foreground)
+                .child(
+                    div()
+                        .mt(px(2.))
+                        .child(crate::ui::icon("info", px(14.), theme.warning)),
+                )
+                .child(message.to_owned()),
+        )
+        .children(rows)
+        .into_any_element()
+}
+
+fn theme_of(cx: &App) -> &Theme {
+    crate::ui::theme(cx)
+}
+
+/// Loads what a page reads from the server when it opens.
+pub fn opened(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
+    match view.page {
+        Page::Archived => view.load(
+            "archived",
+            "orchestration.getArchivedShellSnapshot",
+            serde_json::json!({}),
+            cx,
+        ),
+        Page::Licenses => load_licenses(view, cx),
+        // `scheduledTasks.subscribe`'s first snapshot; a server without it answers with an error.
+        Page::Diagnostics => {
+            view.load_stream(
+                "telemetry",
+                "subscribeResourceTelemetry",
+                serde_json::json!({}),
+                cx,
+            );
+        }
+        Page::Access => {
+            view.load_stream(
+                "auth-access",
+                "subscribeAuthAccess",
+                serde_json::json!({}),
+                cx,
+            );
+            load_auth_session(view, cx);
+        }
+        Page::ScheduledTasks => view.load_stream(
+            "scheduled-tasks",
+            "scheduledTasks.subscribe",
+            serde_json::json!({}),
+            cx,
+        ),
+        Page::Tools => {
+            view.load(
+                "mcp-gateway",
+                "mcpGateway.servers",
+                serde_json::json!({}),
+                cx,
+            );
+            view.load(
+                "agent-mcp",
+                "tools.agentMcpServers",
+                serde_json::json!({}),
+                cx,
+            );
+        }
+        Page::SourceControl => {
+            view.load(
+                "source-control",
+                "server.discoverSourceControl",
+                serde_json::json!({}),
+                cx,
+            );
+            view.load(
+                "issue-trackers",
+                "issueTrackers.list",
+                serde_json::json!({}),
+                cx,
+            );
+        }
+        _ => {}
+    }
+}
+
+/// `GET /api/auth/session`: which permissions this client's credential holds.
+fn load_auth_session(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
+    if view.data.contains_key("auth-session") {
+        return;
+    }
+    let Some((base, token)) = view.session.read(cx).media().cloned() else {
+        return;
+    };
+    view.data
+        .insert("auth-session".into(), super::Load::Loading);
+    let request =
+        crate::bridge::spawn(
+            async move { t3_client::http::auth_session(&base, &token).await.ok() },
+        );
+    cx.spawn(async move |this, cx| {
+        let state = request.await.flatten();
+        let _ = this.update(cx, |this, cx| {
+            this.data.insert(
+                "auth-session".into(),
+                match state.and_then(|state| serde_json::to_value(state).ok()) {
+                    Some(value) => super::Load::Ready(value),
+                    None => super::Load::Failed("unavailable".into()),
+                },
+            );
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+/// `third-party-licenses.json` from the server's origin, as the web app fetches it from its own.
+fn load_licenses(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
+    if view.data.contains_key("licenses") {
+        return;
+    }
+    view.data.insert("licenses".into(), super::Load::Loading);
+    let Some(base) = view.session.read(cx).server_url.clone() else {
+        view.data.insert(
+            "licenses".into(),
+            super::Load::Failed("The license manifest could not load.".into()),
+        );
+        return;
+    };
+    let url = format!("{}/third-party-licenses.json", base.trim_end_matches('/'));
+    let request = crate::bridge::spawn(async move {
+        let response = reqwest::get(url).await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        response.json::<Value>().await.ok()
+    });
+    cx.spawn(async move |this, cx| {
+        let result = request.await.flatten();
+        let _ = this.update(cx, |this, cx| {
+            this.data.insert(
+                "licenses".into(),
+                match result {
+                    Some(manifest) => super::Load::Ready(manifest),
+                    None => super::Load::Failed("The license manifest could not load.".into()),
+                },
+            );
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+/// The page's sections, top to bottom.
+pub fn render(
+    view: &mut SettingsView,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) -> Vec<AnyElement> {
+    match view.page {
+        Page::General => general::render(view, theme, window, cx),
+        Page::Chat => chat::render(view, theme, window, cx),
+        Page::Diffs => diffs::render(view, theme, window, cx),
+        Page::Threads => threads::render(view, theme, window, cx),
+        Page::SnapShot => desktop_only::snap_shot(view, theme, window, cx),
+        Page::Browser => desktop_only::browser(view, theme, window, cx),
+        Page::Devices => devices::render(view, theme, window, cx),
+        Page::Worktrees => worktrees::render(view, theme, window, cx),
+        Page::Maintenance => maintenance::render(view, theme, window, cx),
+        Page::Labs => more::labs(view, theme, window, cx),
+        Page::Keybindings => keybindings::render(view, theme, window, cx),
+        Page::Providers => providers::render(view, theme, window, cx),
+        Page::Appearance => appearance::render(view, theme, window, cx),
+        Page::SourceControl => source_control::render(view, theme, window, cx),
+        Page::Projects => agents::projects(view, theme, window, cx),
+        Page::ScheduledTasks => agents::scheduled_tasks(view, theme, window, cx),
+        Page::Tools => agents::tools(view, theme, window, cx),
+        Page::Connections => connections::environments(view, theme, window, cx),
+        Page::Access => connections::access(view, theme, window, cx),
+        Page::Diagnostics => diagnostics::render(view, theme, window, cx),
+        Page::Voice => voice::render(view, theme, window, cx),
+        Page::About => more::about(view, theme, window, cx),
+        Page::Archived => more::archived(view, theme, window, cx),
+        Page::Licenses => more::licenses(view, theme, window, cx),
+        page => vec![unported(page, theme)],
+    }
+}
+
+fn unported(page: Page, theme: &Theme) -> AnyElement {
+    div()
+        .text_sm()
+        .line_height(px(20.))
+        .text_color(theme.muted_foreground)
+        .child(format!(
+            "{} is not available in this client yet.",
+            page.label()
+        ))
+        .into_any_element()
+}
+
+/// One option of a select.
+#[derive(Clone)]
+pub struct Choice {
+    pub value: Value,
+    pub label: SharedString,
+    /// What the trigger shows when this option is picked, if not the label.
+    pub selected_label: Option<SharedString>,
+    /// Colour dots before the label (the diff colour schemes).
+    pub swatches: Vec<gpui_kit::Hsla>,
+    /// A 14px muted icon before the label, in the list and the trigger.
+    pub icon: Option<&'static str>,
+    /// A second line under the label in the list.
+    pub description: Option<SharedString>,
+    pub disabled: bool,
+}
+
+impl Choice {
+    pub fn new(value: impl Into<Value>, label: impl Into<SharedString>) -> Self {
+        Self {
+            value: value.into(),
+            label: label.into(),
+            selected_label: None,
+            swatches: Vec::new(),
+            icon: None,
+            description: None,
+            disabled: false,
+        }
+    }
+}
+
+pub fn choices(pairs: &[(&'static str, &'static str)]) -> Vec<Choice> {
+    pairs
+        .iter()
+        .map(|(value, label)| Choice::new(*value, *label))
+        .collect()
+}
+
+fn swatch_row(swatches: &[gpui_kit::Hsla]) -> impl IntoElement {
+    div().flex().flex_none().items_center().gap_1().children(
+        swatches
+            .iter()
+            .map(|color| div().size(px(8.)).rounded_full().bg(*color)),
+    )
+}
+
+/// `(label, changed)` for every device setting `useSettingsRestore` resets that this client keeps.
+const RESTORABLE: &[(&str, &str)] = &[
+    ("appearanceContrast", "Contrast"),
+    ("glassOpacity", "Glass opacity"),
+    ("diffColorScheme", "Diff colors"),
+    ("chatWidth", "Chat width"),
+    ("htmlPreviewWidth", "HTML preview width"),
+    ("effortDisplay", "Effort display"),
+    ("mathRenderingEnabled", "Render math"),
+    ("panelAnimationDurationMs", "Panel animations"),
+    (
+        "environmentIdentificationMode",
+        "Environment identification",
+    ),
+    ("language", "Language"),
+    ("usageLimitsShowUsed", "Show usage consumed"),
+    ("timestampFormat", "Time format"),
+    ("notificationMode", "Thread notifications"),
+    ("inAppNotificationsEnabled", "In-app notifications"),
+    ("sidebarProjectGroupingMode", "Project Grouping"),
+    ("sidebarProjectSortOrder", "Project order"),
+    ("sidebarWorkingShelfEnabled", "Working section"),
+    ("wordWrap", "Word wrap"),
+    ("persistComposerContextStrip", "Composer context"),
+    ("diffFilesCollapsed", "Default diff file state"),
+    ("diffIgnoreWhitespace", "Diff whitespace changes"),
+    ("diffLayout", "Diff layout"),
+    (
+        "proactivePanelsEnabled",
+        "Open subagents, pull requests, and changes panels proactively",
+    ),
+    ("showSkillsInSlashMenu", "Show skills in slash menu"),
+    ("composerRichTextEnabled", "Rich text composer"),
+    ("sendShortcut", "Send shortcut"),
+    ("followUpBehavior", "Follow-up behavior"),
+    ("sideThreadOpenTarget", "Open subagents and side chats in"),
+    ("toolCallVisibility", "Tool calls in chat"),
+    ("screenReaderAnnouncements", "Screen reader announcements"),
+    ("screenReaderWindowTitle", "Screen reader window title"),
+    ("confirmThreadUnpin", "Unpin confirmation"),
+    ("confirmThreadArchive", "Archive confirmation"),
+    ("confirmTerminalClose", "Terminal close confirmation"),
+    ("confirmThreadDelete", "Delete confirmation"),
+];
+
+/// The labels "Restore device defaults" would reset (`changedSettingLabels`).
+pub fn changed_device_settings(cx: &mut App) -> Vec<&'static str> {
+    let mut labels = Vec::new();
+    if !store::client_value("hiddenNavigationEntries", cx)
+        .as_array()
+        .is_none_or(Vec::is_empty)
+    {
+        labels.push("Navigation entries");
+    }
+    if crate::appearance_mode(cx) != crate::theme::AppearanceMode::System {
+        labels.push("Theme");
+    }
+    for (key, label) in RESTORABLE {
+        if store::client_value(key, cx) != store::default_of(key) {
+            labels.push(label);
+        }
+    }
+    labels
+}
+
+/// Asks, then resets them (`restoreDefaults`).
+pub fn restore_device_defaults(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
+    let labels = changed_device_settings(cx);
+    if labels.is_empty() {
+        return;
+    }
+    cx.emit(super::SettingsEvent::Confirm {
+        title: "Restore default settings?".into(),
+        description: format!("This will reset: {}.", labels.join(", ")).into(),
+        action: super::ConfirmAction::RestoreDefaults,
+    });
+    let _ = view;
+}
+
+pub fn apply_restore_defaults(cx: &mut App) {
+    let mut entries: Vec<(String, Value)> = RESTORABLE
+        .iter()
+        .map(|(key, _)| ((*key).to_owned(), store::default_of(key)))
+        .collect();
+    entries.push(("hiddenNavigationEntries".into(), Value::Array(Vec::new())));
+    store::set_client(entries, cx);
+    crate::set_appearance_mode(crate::theme::AppearanceMode::System, cx);
+}
+
+impl SettingsView {
+    /// `serverConfig.environment.capabilities[name] === true`.
+    pub fn capability(&self, name: &str, cx: &App) -> bool {
+        self.session
+            .read(cx)
+            .server_config
+            .get("environment")
+            .and_then(|environment| environment.get("capabilities"))
+            .and_then(|capabilities| capabilities.get(name))
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
+
+    /// The input behind `text_field`, without its frame (a number field's middle).
+    #[allow(clippy::too_many_arguments)]
+    pub fn bare_text_field(
+        &mut self,
+        id: &str,
+        value: &str,
+        placeholder: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        commit: impl Fn(&mut Self, String, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let fresh = !self.inputs.contains_key(id);
+        let input = self.input(id, placeholder, value, window, cx);
+        if fresh {
+            // A search field re-renders the page as it is typed in.
+            let live = id.ends_with("-search");
+            let commit = std::rc::Rc::new(commit);
+            let last = std::rc::Rc::new(std::cell::RefCell::new(value.to_owned()));
+            self.field_subscriptions.push(cx.subscribe_in(
+                &input,
+                window,
+                move |this, input, event: &gpui_kit::component::input::InputEvent, _, cx| {
+                    use gpui_kit::component::input::InputEvent;
+                    if live && matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                    if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                        let text = input.read(cx).value().to_string();
+                        if *last.borrow() != text {
+                            *last.borrow_mut() = text.clone();
+                            commit(this, text, cx);
+                        }
+                    }
+                },
+            ));
+        } else if !input.read(cx).focus_handle(cx).is_focused(window)
+            && input.read(cx).value().as_ref() != value
+        {
+            let value = value.to_owned();
+            input.update(cx, |input, cx| input.set_value(value, window, cx));
+        }
+        gpui_kit::component::input::Input::new(&input)
+            .appearance(false)
+            .px_0()
+            .h(px(26.))
+            .text_sm()
+            .into_any_element()
+    }
+
+    /// `DraftInput`: a text field that commits on blur or Enter, showing `value` while unfocused.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_field(
+        &mut self,
+        id: &str,
+        value: &str,
+        placeholder: &str,
+        width: Option<f32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        commit: impl Fn(&mut Self, String, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let input = self.bare_text_field(id, value, placeholder, window, cx, commit);
+        widgets::field(theme_of(cx), width)
+            .child(div().flex_1().min_w_0().child(input))
+            .into_any_element()
+    }
+
+    /// `AdvancedSettings`: a folded "Advanced" row closing a group; its rows show when open.
+    pub fn advanced(
+        &self,
+        id: &str,
+        rows: Vec<AnyElement>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let open = self.unfolded.contains(id);
+        let muted = theme.muted_foreground;
+        let foreground = theme.foreground;
+        let fold_id = id.to_owned();
+        let divider = widgets::fade(theme.border, 0.5);
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id}-advanced")))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_h(px(40.))
+                    .px_4()
+                    .text_xs()
+                    .line_height(px(16.))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(muted)
+                    .cursor_pointer()
+                    .hover(move |style| style.text_color(foreground))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(&fold_id, cx)))
+                    .child(crate::ui::icon(
+                        if open {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        px(14.),
+                        muted,
+                    ))
+                    .child("Advanced"),
+            )
+            .when(open, |fold| {
+                fold.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .border_t_1()
+                        .border_color(divider)
+                        .children(rows.into_iter().enumerate().map(move |(index, row)| {
+                            div()
+                                .when(index > 0, |row| row.border_t_1().border_color(divider))
+                                .child(row)
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The reset button a row shows while its value differs from the default.
+    pub fn reset_for(
+        &self,
+        id: &str,
+        key: &'static str,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let default = store::default_of(key);
+        (self.value(key, cx) != default).then(|| {
+            widgets::reset_button(SharedString::from(format!("{id}-reset")), theme)
+                .tooltip(crate::ui::tip("Reset to default"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.update(vec![(key, default.clone())], cx);
+                }))
+                .into_any_element()
+        })
+    }
+
+    /// A row whose control is a switch on a boolean setting.
+    pub fn switch_row(
+        &self,
+        id: &str,
+        description: &str,
+        key: &'static str,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let checked = self.bool(key, cx);
+        Row::new(super::title(id))
+            .description(description.to_owned())
+            .reset(self.reset_for(id, key, theme, cx))
+            .control(self.switch(
+                id,
+                checked,
+                move |this, cx| {
+                    this.update(vec![(key, Value::Bool(!checked))], cx);
+                },
+                theme,
+                cx,
+            ))
+            .render(theme)
+    }
+
+    pub fn switch(
+        &self,
+        id: &str,
+        checked: bool,
+        on_toggle: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        widgets::switch(
+            SharedString::from(format!("{id}-switch")),
+            checked,
+            false,
+            theme,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| on_toggle(this, cx)))
+        .into_any_element()
+    }
+
+    /// A row whose control is a select on a string setting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_row(
+        &self,
+        id: &str,
+        description: &str,
+        key: &'static str,
+        options: Vec<Choice>,
+        width: f32,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let current = self.value(key, cx);
+        let control = self.select(
+            id,
+            &current,
+            options,
+            width,
+            theme,
+            cx,
+            move |this, value, cx| {
+                this.update(vec![(key, value)], cx);
+            },
+        );
+        Row::new(super::title(id))
+            .description(description.to_owned())
+            .reset(self.reset_for(id, key, theme, cx))
+            .control(control)
+            .render(theme)
+    }
+
+    /// `Select` with `SelectPopup align="end" alignItemWithTrigger={false}`: the list opens
+    /// under the trigger, right-aligned, at least as wide as it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select(
+        &self,
+        id: &str,
+        current: &Value,
+        options: Vec<Choice>,
+        width: f32,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+        on_pick: impl Fn(&mut Self, Value, &mut Context<Self>) + Clone + 'static,
+    ) -> AnyElement {
+        let menu_id = SharedString::from(format!("{id}-select"));
+        let open = self.open_menu.as_ref() == Some(&menu_id);
+        let picked = options.iter().find(|choice| &choice.value == current);
+        let label: SharedString = picked.map_or_else(
+            || SharedString::from(current.as_str().unwrap_or_default().to_owned()),
+            |choice| {
+                choice
+                    .selected_label
+                    .clone()
+                    .unwrap_or(choice.label.clone())
+            },
+        );
+        let swatches = picked
+            .map(|choice| choice.swatches.clone())
+            .unwrap_or_default();
+        let picked_icon = picked.and_then(|choice| choice.icon);
+        let lead = if !swatches.is_empty() {
+            Some(swatch_row(&swatches).into_any_element())
+        } else {
+            picked_icon.map(|name| {
+                crate::ui::icon(name, px(14.), theme.muted_foreground).into_any_element()
+            })
+        };
+        let trigger = widgets::select_trigger(menu_id.clone(), lead, label, width, theme).on_click(
+            cx.listener({
+                let menu_id = menu_id.clone();
+                move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
+            }),
+        );
+        let popup = open.then(|| {
+            let rows: Vec<AnyElement> = options
+                .into_iter()
+                .enumerate()
+                .map(|(index, choice)| {
+                    let selected = &choice.value == current;
+                    let on_pick = on_pick.clone();
+                    let value = choice.value.clone();
+                    let lead = (!choice.swatches.is_empty())
+                        .then(|| swatch_row(&choice.swatches).into_any_element());
+                    let row = if let Some(description) = choice.description.clone() {
+                        let hover = theme.accent;
+                        div()
+                            .id(SharedString::from(format!("{id}-option-{index}")))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .min_w(px(256.))
+                            .px_2()
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_sm()
+                                    .line_height(px(20.))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .children(choice.icon.map(|name| {
+                                        crate::ui::icon(name, px(14.), theme.muted_foreground)
+                                    }))
+                                    .child(choice.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .line_height(px(16.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(description),
+                            )
+                    } else {
+                        widgets::menu_item(
+                            SharedString::from(format!("{id}-option-{index}")),
+                            lead.or_else(|| {
+                                choice.icon.map(|name| {
+                                    crate::ui::icon(name, px(14.), theme.muted_foreground)
+                                        .into_any_element()
+                                })
+                            }),
+                            choice.label.clone(),
+                            selected,
+                            false,
+                            theme,
+                        )
+                    }
+                    .when(selected, |row| row.bg(theme.accent));
+                    if choice.disabled {
+                        row.opacity(0.64).into_any_element()
+                    } else {
+                        row.on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_menu = None;
+                            on_pick(this, value.clone(), cx);
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                    }
+                })
+                .collect();
+            deferred(
+                div().absolute().top(px(32.)).right_0().child(
+                    crate::ui::popup(theme)
+                        .id(SharedString::from(format!("{id}-popup")))
+                        .min_w(px(width))
+                        .p_1()
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.open_menu = None;
+                            cx.notify();
+                        }))
+                        .children(rows),
+                ),
+            )
+            .with_priority(1)
+        });
+        div()
+            .relative()
+            .flex_none()
+            .child(trigger)
+            .children(popup)
+            .into_any_element()
+    }
+}

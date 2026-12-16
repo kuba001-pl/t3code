@@ -209,3 +209,66 @@ pub fn popup(theme: &Theme) -> gpui_kit::Div {
         .shadow(vec![shadow])
         .overflow_hidden()
 }
+
+/// The web's `ScrollBar` (`scroll-area.tsx`): a 6px rounded thumb, 1px from the right edge and 4px
+/// from the ends, shown while the scroll area (the `group` its parent names) is hovered. An overlay
+/// for a `relative` parent of the scrolled element. The thumb is painted from the scroll handle at
+/// paint time, so scrolling moves it without a re-render, and nothing animates or keeps a timer
+/// (gpui-base's scrollbar kept the window repainting after each scroll).
+pub fn scrollbar(
+    handle: &gpui_kit::ScrollHandle,
+    group: &'static str,
+    theme: &Theme,
+) -> gpui_kit::Div {
+    let thumb: Hsla = if theme.is_dark() {
+        gpui_kit::white().opacity(0.36)
+    } else {
+        gpui_kit::rgb(0xd9_d9_d9).into()
+    };
+    let handle = handle.clone();
+    div()
+        .absolute()
+        .top(px(4.))
+        .bottom(px(4.))
+        .right(px(1.))
+        .w(px(6.))
+        .opacity(0.)
+        .group_hover(group, |style| style.opacity(1.))
+        .child(
+            gpui_kit::canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    let viewport = handle.bounds().size.height;
+                    let max = handle.max_offset().y;
+                    if max <= px(0.) || viewport <= px(0.) {
+                        return;
+                    }
+                    let track = bounds.size.height;
+                    let length = (track * (viewport / (viewport + max)))
+                        .max(px(24.))
+                        .min(track);
+                    let scrolled = (-handle.offset().y).clamp(px(0.), max);
+                    let top = (track - length) * (scrolled / max);
+                    window.paint_quad(
+                        gpui_kit::fill(
+                            gpui_kit::Bounds {
+                                origin: gpui_kit::point(bounds.origin.x, bounds.origin.y + top),
+                                size: gpui_kit::size(bounds.size.width, length),
+                            },
+                            thumb,
+                        )
+                        .corner_radii(px(3.)),
+                    );
+                },
+            )
+            .size_full(),
+        )
+}
+/// `dialog-backdrop`: `background` at 64% (dark) or 60% (light) over a 4px blur. GPUI can't blur,
+/// and the blur darkens the dark page further (bright text spreads into the black around it), so
+/// dark dims to 69%, which matches the web's measured backdrop luminance; light measures equal.
+pub fn backdrop(theme: &Theme) -> Hsla {
+    theme
+        .background
+        .opacity(if theme.is_dark() { 0.69 } else { 0.6 })
+}

@@ -775,7 +775,14 @@ impl Sidebar {
             .px(px(8.))
             .pb(px(8.))
             .pt_1()
-            .child(item("settings", "Settings"))
+            .child(item("settings", "Settings").on_click({
+                let session = self.session.clone();
+                move |_, _, cx| {
+                    session.update(cx, |_, cx| {
+                        cx.emit(crate::session::OpenSettings("/settings/general"));
+                    });
+                }
+            }))
             .child(item("git-pull-request-arrow", "Pull requests"))
             // Issues only when the server advertises them (`useIssuesSupported`).
             .when(issues, |row| row.child(item("circle-dot", "Issues")))

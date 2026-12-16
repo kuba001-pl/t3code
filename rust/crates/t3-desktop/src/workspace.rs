@@ -19,8 +19,8 @@ use crate::theme::{RADIUS, RADIUS_2XL, RADIUS_XL, SIDEBAR_WIDTH};
 use crate::thread_view::ThreadView;
 use crate::ui::{ButtonKind, button, icon, theme};
 use crate::{
-    NewLocalThread, PinThread, SettleThread, TogglePalette, ToggleRightPanel, ToggleSidebar,
-    UndoThreadAction,
+    NewLocalThread, OpenSettings, PinThread, SettleThread, TogglePalette, ToggleRightPanel,
+    ToggleSidebar, UndoThreadAction,
 };
 
 pub struct Workspace {
@@ -50,6 +50,11 @@ pub struct Workspace {
     _palette_events: Option<gpui_kit::Subscription>,
     pub activity: Entity<crate::activity::Activity>,
     pub toasts: Entity<crate::toast::Toasts>,
+    /// The settings modal (`/settings/...`), and the one playing its close transition.
+    pub settings: Option<Entity<crate::settings::SettingsView>>,
+    settings_leaving: Option<Entity<crate::settings::SettingsView>>,
+    settings_return: Option<gpui_kit::FocusHandle>,
+    _settings_events: Option<gpui_kit::Subscription>,
 }
 
 type ConfirmAction = dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
@@ -123,6 +128,14 @@ impl Workspace {
             },
         )
         .detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, _, event: &crate::session::OpenSettings, window, cx| {
+                this.open_settings(event.0, window, cx);
+            },
+        )
+        .detach();
         let activity = cx.new(|cx| crate::activity::Activity::new(session.clone(), window, cx));
         let toasts = crate::toast::stack(cx);
         Self {
@@ -145,7 +158,86 @@ impl Workspace {
             _palette_events: None,
             activity,
             toasts,
+            settings: None,
+            settings_leaving: None,
+            settings_return: None,
+            _settings_events: None,
         }
+    }
+
+    /// Opens settings on `path` (or moves the open modal there).
+    pub fn open_settings(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::settings::{Page, SettingsEvent, SettingsView};
+        if self.session.read(cx).client().is_none() {
+            return;
+        }
+        let page = Page::from_path(path).unwrap_or(Page::General);
+        if let Some(settings) = self.settings.clone() {
+            settings.update(cx, |settings, cx| settings.navigate(page, cx));
+            return;
+        }
+        if self.palette.is_some() {
+            self.close_palette(false, window, cx);
+        }
+        self.settings_return = window.focused(cx);
+        let settings = cx.new(|cx| SettingsView::new(self.session.clone(), page, window, cx));
+        self._settings_events = Some(cx.subscribe_in(
+            &settings,
+            window,
+            |this, _, event: &SettingsEvent, window, cx| match event {
+                SettingsEvent::Close => this.close_settings(window, cx),
+                SettingsEvent::Confirm {
+                    title,
+                    description,
+                    action,
+                } => {
+                    let action = action.clone();
+                    this.confirm = Some(PendingConfirm {
+                        dialog: crate::dialog::Confirm {
+                            title: title.clone(),
+                            description: Some(description.clone()),
+                        },
+                        on_confirm: Box::new(move |this, _, cx| {
+                            if let Some(settings) = this.settings.clone() {
+                                settings.update(cx, |settings, cx| {
+                                    settings.run_confirmed(action.clone(), cx);
+                                });
+                            }
+                        }),
+                    });
+                    cx.notify();
+                }
+            },
+        ));
+        self.settings = Some(settings);
+        cx.notify();
+    }
+
+    pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._settings_events = None;
+        if let Some(settings) = self.settings.take() {
+            settings.update(cx, crate::settings::SettingsView::leave);
+            self.settings_leaving = Some(settings.clone());
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(crate::settings::MOTION)
+                    .await;
+                this.update(cx, |this, cx| {
+                    if this.settings_leaving.as_ref() == Some(&settings) {
+                        this.settings_leaving = None;
+                        cx.notify();
+                    }
+                })
+            })
+            .detach();
+        }
+        match self.settings_return.take() {
+            Some(handle) => window.focus(&handle, cx),
+            None => self
+                .composer
+                .update(cx, |composer, cx| composer.focus(window, cx)),
+        }
+        cx.notify();
     }
 
     fn record_interaction(&mut self, cx: &mut Context<Self>) {
@@ -170,6 +262,10 @@ impl Workspace {
             |this, _, event: &PaletteEvent, window, cx| match event {
                 PaletteEvent::Close { focus_composer } => {
                     this.close_palette(*focus_composer, window, cx);
+                }
+                PaletteEvent::OpenSettings(path) => {
+                    this.close_palette(false, window, cx);
+                    this.open_settings(path, window, cx);
                 }
                 PaletteEvent::ConfirmDelete { thread_id, title } => {
                     this.close_palette(false, window, cx);
@@ -196,7 +292,12 @@ impl Workspace {
         cx.notify();
     }
 
-    fn close_palette(&mut self, focus_composer: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn close_palette(
+        &mut self,
+        focus_composer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self._palette_events = None;
         if let Some(palette) = self.palette.take() {
             palette.update(cx, Palette::leave);
@@ -518,6 +619,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
                 this.toggle_palette(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.open_settings("/settings/general", window, cx);
+            }))
             .on_action(cx.listener(|this, _: &NewLocalThread, window, cx| {
                 this.new_local_thread(window, cx);
             }))
@@ -604,6 +708,8 @@ impl Render for Workspace {
                     }),
             ),
         }
+        .children(self.settings_leaving.clone())
+        .children(self.settings.clone())
         .children(self.palette_leaving.clone())
         .children(self.palette.clone())
         .children(self.confirm_dialog(cx))
