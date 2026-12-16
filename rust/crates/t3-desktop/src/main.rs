@@ -18,6 +18,7 @@ mod dialog;
 mod file_icons;
 mod file_link;
 mod frames;
+mod highlight;
 mod keybindings;
 mod mentions;
 mod model_name;

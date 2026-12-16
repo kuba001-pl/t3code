@@ -265,6 +265,7 @@ impl Theme {
             theme.table_row_border = tokens.foreground.opacity(0.048);
             theme.highlight_theme = syntax_theme(tokens.is_dark());
         });
+        crate::highlight::install(cx);
     }
 }
 
