@@ -266,11 +266,7 @@ fn with_reported_model(thread: &Value, model: &Value, instance_id: &str) -> Opti
 /// `trimMessageText`.
 /// `promptFiles`: native images as `file://` URLs, only for a server sharing T3's attachments
 /// folder and only for files that still exist (OpenCode rejects the whole prompt otherwise).
-fn prompt_files(
-    conn: &Conn,
-    attachments: &[Value],
-    providers: &Providers,
-) -> Vec<Value> {
+fn prompt_files(conn: &Conn, attachments: &[Value], providers: &Providers) -> Vec<Value> {
     if conn.external {
         return Vec::new();
     }
