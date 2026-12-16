@@ -810,6 +810,13 @@ impl SettingsView {
                 cx.stop_propagation();
                 if self.open_menu.take().is_some() {
                     cx.notify();
+                } else if self.scratch.remove(pages::LICENSES_SEARCH_OPEN).is_some() {
+                    // The licenses search closes and clears; Settings stays open.
+                    if let Some(input) = self.inputs.get("licenses-search").cloned() {
+                        input.update(cx, |input, cx| input.set_value("", window, cx));
+                    }
+                    window.focus(&self.focus, cx);
+                    cx.notify();
                 } else if searching {
                     self.search
                         .update(cx, |search, cx| search.set_value("", window, cx));

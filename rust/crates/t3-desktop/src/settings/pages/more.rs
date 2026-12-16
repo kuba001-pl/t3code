@@ -501,38 +501,281 @@ fn archived_row(
         .render(theme)
 }
 
+/// `formatLicenseBundles`.
+fn license_bundles(entry: &Value) -> String {
+    let label = |bundle: &str| match bundle {
+        "android" => "Android".to_owned(),
+        "assets" => "Assets".to_owned(),
+        "desktop" => "Desktop".to_owned(),
+        "device-tools" => "Device tools".to_owned(),
+        "ios" => "iOS".to_owned(),
+        "mobile" => "Mobile".to_owned(),
+        "server" => "Server".to_owned(),
+        "web" => "Web".to_owned(),
+        other => other.to_owned(),
+    };
+    entry["bundles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(label)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `filterThirdPartyLicenseEntries`: every whitespace-separated term in name, version, license or
+/// bundles.
+fn license_matches(entry: &Value, terms: &[String]) -> bool {
+    let mut searchable = vec![
+        entry["name"].as_str().unwrap_or_default().to_owned(),
+        entry["version"].as_str().unwrap_or_default().to_owned(),
+        entry["license"].as_str().unwrap_or_default().to_owned(),
+    ];
+    searchable.extend(
+        entry["bundles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned),
+    );
+    searchable.push(license_bundles(entry));
+    let searchable = searchable.join(" ").to_lowercase();
+    terms.iter().all(|term| searchable.contains(term.as_str()))
+}
+
+/// `Button size="icon-micro" variant="ghost-muted"` around a 12px icon.
+fn micro_icon_button(
+    id: impl Into<SharedString>,
+    name: &'static str,
+    theme: &Theme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let accent = theme.accent;
+    div()
+        .id(id.into())
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(20.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .hover(move |style| style.bg(accent))
+        .child(icon(name, px(12.), theme.muted_foreground))
+}
+
+const LICENSES_SEARCH: &str = "licenses-search";
+pub const LICENSES_SEARCH_OPEN: &str = "licenses-search-open";
+const LICENSES_OPEN_ENTRY: &str = "licenses-open-entry";
+
+/// `LicenseNoticeRow`: one notice, opened one at a time.
+fn license_row(
+    index: usize,
+    entry: &Value,
+    open: bool,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let name = entry["name"].as_str().unwrap_or_default().to_owned();
+    let version = entry["version"].as_str().map(str::to_owned);
+    let summary = format!(
+        "{} · {}",
+        entry["license"].as_str().unwrap_or_default(),
+        license_bundles(entry)
+    );
+    let source = entry["sourceUrl"].as_str().map(str::to_owned);
+    let key = json!([entry["kind"], entry["name"], entry["version"]]);
+    let hover = widgets::fade(theme.muted, 0.35);
+    let muted = theme.muted_foreground;
+    let foreground = theme.foreground;
+    div()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .min_h(px(36.))
+                .hover(move |style| style.bg(hover))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("license-{index}")))
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(10.))
+                        .min_h(px(36.))
+                        .px_4()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.scratch.get(LICENSES_OPEN_ENTRY) == Some(&key) {
+                                this.scratch.remove(LICENSES_OPEN_ENTRY);
+                            } else {
+                                this.scratch.insert(LICENSES_OPEN_ENTRY.into(), key.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .child(icon(
+                            if open {
+                                "chevron-down"
+                            } else {
+                                "chevron-right"
+                            },
+                            px(14.),
+                            muted,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_baseline()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(foreground)
+                                        .child(name),
+                                )
+                                .children(version.map(|version| {
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .font_family(crate::assets::MONO_FONT)
+                                        .text_color(muted)
+                                        .child(version)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .max_w(gpui_kit::relative(0.42))
+                                .truncate()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(summary),
+                        ),
+                )
+                .children(source.map(|url| {
+                    micro_icon_button(format!("license-source-{index}"), "external-link", theme)
+                        .mr_4()
+                        .on_click(move |_, _, cx| cx.open_url(&url))
+                })),
+        )
+        .when(open, |row| {
+            row.child(
+                div().px(px(40.)).pt_1().pb_4().child(
+                    div()
+                        .max_w(px(76. * 7.2))
+                        .text_xs()
+                        .line_height(px(20.))
+                        .font_family(crate::assets::MONO_FONT)
+                        .text_color(widgets::fade(foreground, 0.8))
+                        .child(entry["noticeText"].as_str().unwrap_or_default().to_owned()),
+                ),
+            )
+        })
+        .into_any_element()
+}
+
 pub fn licenses(
     view: &mut SettingsView,
     theme: &Theme,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
+    let searching = view.scratch.contains_key(LICENSES_SEARCH_OPEN);
+    let search = searching.then(|| {
+        view.bare_text_field(
+            LICENSES_SEARCH,
+            "",
+            "Search licenses",
+            window,
+            cx,
+            |_, _, cx| cx.notify(),
+        )
+    });
+    let query = view
+        .inputs
+        .get(LICENSES_SEARCH)
+        .map(|input| input.read(cx).value().to_string())
+        .unwrap_or_default();
+    if searching {
+        // `onBlur`: an empty search closes once focus leaves it.
+        let focused = view.inputs.get(LICENSES_SEARCH).is_some_and(|input| {
+            gpui_kit::Focusable::focus_handle(input.read(cx), cx).is_focused(window)
+        });
+        if !focused && view.scratch.get(LICENSES_SEARCH_OPEN) == Some(&json!(false)) {
+            // `autoFocus`: the field exists from this render on.
+            if let Some(input) = view.inputs.get(LICENSES_SEARCH).cloned() {
+                input.update(cx, |input, cx| input.focus(window, cx));
+            }
+        } else if focused {
+            view.scratch
+                .insert(LICENSES_SEARCH_OPEN.into(), json!(true));
+        } else if query.is_empty() && view.scratch.get(LICENSES_SEARCH_OPEN) == Some(&json!(true)) {
+            view.scratch.remove(LICENSES_SEARCH_OPEN);
+        }
+    }
+    let terms: Vec<String> = query
+        .to_lowercase()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    let (total, shown) = match view.loaded("licenses") {
+        Some(Load::Ready(manifest)) => {
+            let entries = manifest["entries"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            (
+                entries.len(),
+                entries
+                    .iter()
+                    .filter(|entry| license_matches(entry, &terms))
+                    .count(),
+            )
+        }
+        _ => (0, 0),
+    };
     let body: AnyElement = match view.loaded("licenses").cloned() {
         None | Some(Load::Loading) => div()
             .px_4()
-            .py_3()
+            .py_5()
             .text_sm()
+            .line_height(px(24.))
             .text_color(theme.muted_foreground)
             .child("Loading open-source notices…")
             .into_any_element(),
         Some(Load::Failed(error)) => div()
             .flex()
             .flex_col()
-            .gap_2()
+            .items_start()
+            .gap_3()
             .px_4()
-            .py_3()
+            .py_5()
             .child(
                 div()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.foreground)
-                    .child("Open-source notices are unavailable"),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(error),
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child("Open-source notices are unavailable"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(widgets::fade(theme.muted_foreground, 0.8))
+                            .child(error),
+                    ),
             )
             .child(
                 widgets::outline_button("licenses-retry", None, "Try again", false, theme)
@@ -545,89 +788,97 @@ pub fn licenses(
             )
             .into_any_element(),
         Some(Load::Ready(manifest)) => {
-            let entries = manifest["entries"].as_array().cloned().unwrap_or_default();
-            div()
-                .flex()
-                .flex_col()
-                .children(entries.iter().take(500).enumerate().map(|(index, entry)| {
-                    let id = format!("license-{index}");
-                    let open = view.unfolded.contains(&id);
-                    let name = entry["name"].as_str().unwrap_or_default().to_owned();
-                    let license = entry["license"].as_str().unwrap_or_default().to_owned();
-                    div()
-                        .flex()
-                        .flex_col()
-                        .when(index > 0, |row| {
-                            row.border_t_1()
-                                .border_color(widgets::fade(theme.border, 0.5))
-                        })
-                        .child(
-                            div()
-                                .id(SharedString::from(id.clone()))
-                                .flex()
-                                .items_center()
-                                .gap(px(10.))
-                                .h(px(36.))
-                                .px_4()
-                                .cursor_pointer()
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.toggle_fold(&id, cx)),
-                                )
-                                .child(icon(
-                                    if open {
-                                        "chevron-down"
-                                    } else {
-                                        "chevron-right"
-                                    },
-                                    px(14.),
-                                    theme.muted_foreground,
-                                ))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.foreground)
-                                        .child(name),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(license),
-                                ),
-                        )
-                        .when(open, |row| {
-                            row.child(
-                                div()
-                                    .px_4()
-                                    .pb_3()
-                                    .text_xs()
-                                    .font_family(crate::assets::MONO_FONT)
-                                    .text_color(theme.muted_foreground)
-                                    .child(
-                                        entry["noticeText"].as_str().unwrap_or_default().to_owned(),
-                                    ),
-                            )
-                        })
-                }))
-                .into_any_element()
+            let open_key = view.scratch.get(LICENSES_OPEN_ENTRY).cloned();
+            let rows: Vec<AnyElement> = manifest["entries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|entry| license_matches(entry, &terms))
+                .enumerate()
+                .map(|(index, entry)| {
+                    let key = json!([entry["kind"], entry["name"], entry["version"]]);
+                    license_row(index, entry, open_key.as_ref() == Some(&key), theme, cx)
+                })
+                .collect();
+            if rows.is_empty() {
+                div()
+                    .px_4()
+                    .py_8()
+                    .text_center()
+                    .text_sm()
+                    .line_height(px(24.))
+                    .text_color(theme.muted_foreground)
+                    .child("No licenses match that search.")
+                    .into_any_element()
+            } else {
+                div().flex().flex_col().children(rows).into_any_element()
+            }
         }
     };
-    let count = match view.loaded("licenses") {
-        Some(Load::Ready(manifest)) => manifest["entries"].as_array().map_or(0, Vec::len),
-        _ => 0,
-    };
+    let search_focused = view.inputs.get(LICENSES_SEARCH).is_some_and(|input| {
+        gpui_kit::Focusable::focus_handle(input.read(cx), cx).is_focused(window)
+    });
+    let count = div()
+        .whitespace_nowrap()
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .child(if shown == total {
+            format!("{total} notices")
+        } else {
+            format!("{shown} of {total}")
+        });
+    let action = (total > 0).then(|| match search {
+        None => div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(count)
+            .child(
+                micro_icon_button("licenses-search-button", "search", theme).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.scratch
+                            .insert(LICENSES_SEARCH_OPEN.into(), json!(false));
+                        cx.notify();
+                    },
+                )),
+            )
+            .into_any_element(),
+        Some(search) => div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(count)
+            .child(
+                widgets::field(theme, Some(176.))
+                    .h(px(26.))
+                    .px(px(9.))
+                    .gap(px(5.))
+                    // `has-focus-visible:border-ring ring-[3px] ring-inset ring-ring/24`.
+                    .when(search_focused, |field| {
+                        field
+                            .border_color(theme.ring)
+                            .shadow(vec![gpui_kit::BoxShadow {
+                                color: theme.ring.opacity(0.24),
+                                offset: gpui_kit::point(px(0.), px(0.)),
+                                blur_radius: px(0.),
+                                spread_radius: px(3.),
+                                inset: true,
+                            }])
+                    })
+                    .child(icon(
+                        "search",
+                        px(12.),
+                        widgets::fade(theme.muted_foreground, 0.8),
+                    ))
+                    .child(div().flex_1().min_w_0().child(search)),
+            )
+            .into_any_element(),
+    });
     vec![
         widgets::section(
             "open-source-licenses",
             "Third-party notices",
-            (count > 0).then(|| {
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("{count} notices"))
-                    .into_any_element()
-            }),
+            action,
             None,
             widgets::group(vec![body], theme),
             theme,
