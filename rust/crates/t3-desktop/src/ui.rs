@@ -108,12 +108,20 @@ pub fn provider_icon(
     size: Pixels,
     theme: &Theme,
 ) -> gpui_kit::AnyElement {
-    use gpui_kit::IntoElement as _;
     let driver = session
         .providers
         .iter()
         .find(|provider| provider.instance_id == instance_id)
-        .map_or(instance_id, |provider| provider.driver.as_str());
+        .map(|provider| provider.driver.as_str())
+        .or_else(|| session.server_settings["providerInstances"][instance_id]["driver"].as_str())
+        .unwrap_or(instance_id);
+    driver_icon(driver, size, theme)
+}
+
+/// `ProviderInstanceIcon` by driver: the bundled marks, then the provider packages' own icons
+/// (`ProviderPackageIcon`, drawn in their colours per theme), else a bot.
+pub fn driver_icon(driver: &str, size: Pixels, theme: &Theme) -> gpui_kit::AnyElement {
+    use gpui_kit::IntoElement as _;
     match driver {
         "codex" | "openai" => icon("provider-openai", size, theme.foreground).into_any_element(),
         "claudeAgent" => {
@@ -123,6 +131,15 @@ pub fn provider_icon(
             .size(size)
             .flex_none()
             .into_any_element(),
+        "cursor" | "fx" | "opencode" | "kiro" | "muse" | "pi" => {
+            gpui_kit::img(SharedString::from(format!(
+                "images/provider-{driver}-{}.svg",
+                if theme.is_dark() { "dark" } else { "light" }
+            )))
+            .size(size)
+            .flex_none()
+            .into_any_element()
+        }
         "acpRegistry" | "devReplay" => div()
             .flex()
             .flex_none()

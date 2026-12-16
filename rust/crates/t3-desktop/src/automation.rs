@@ -264,6 +264,44 @@ fn run(
                 window.refresh();
             });
         }
+        // `wheel <x> <y> <dy>`: a pixel scroll-wheel event at a window position (inner scrollers).
+        "wheel" => {
+            let mut parts = rest.split_whitespace().map(str::parse::<f32>);
+            let (Some(Ok(x)), Some(Ok(y)), Some(Ok(dy))) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                return Err("expected <x> <y> <dy>".into());
+            };
+            let position = gpui_kit::point(gpui_kit::px(x), gpui_kit::px(y));
+            window.defer(cx, move |window, cx| {
+                use gpui_kit::{
+                    Modifiers, MouseMoveEvent, PlatformInput, ScrollDelta, ScrollEvent,
+                    ScrollSource, TouchPhase,
+                };
+                window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position,
+                        pressed_button: None,
+                        modifiers: Modifiers::default(),
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    PlatformInput::Scroll(ScrollEvent {
+                        position,
+                        delta: ScrollDelta::Pixels(gpui_kit::point(
+                            gpui_kit::px(0.),
+                            gpui_kit::px(-dy),
+                        )),
+                        modifiers: Modifiers::default(),
+                        touch_phase: TouchPhase::Moved,
+                        source: ScrollSource::Pointer,
+                    }),
+                    cx,
+                );
+                window.refresh();
+            });
+        }
         "activate" => window.activate_window(),
         "scroll-top" => {
             let thread = session.read(cx).thread.clone();

@@ -404,6 +404,7 @@ pub enum SettingsEvent {
 #[derive(Clone)]
 pub enum ConfirmAction {
     RestoreDefaults,
+    Run(std::rc::Rc<dyn Fn(&mut SettingsView, &mut Context<SettingsView>)>),
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -433,6 +434,10 @@ pub struct SettingsView {
     pub sliders: HashMap<String, Entity<gpui_kit::component::slider::SliderState>>,
     /// Blur/Enter subscriptions of the text fields in `inputs`.
     pub field_subscriptions: Vec<Subscription>,
+    /// Page-local state (drafts, open editors, inline errors) by key.
+    pub scratch: HashMap<String, Value>,
+    /// Scroll handles for nested scroll areas, by element id.
+    pub nested_scrolls: HashMap<&'static str, ScrollHandle>,
     pub leaving: bool,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -479,6 +484,8 @@ impl SettingsView {
             selected_provider: None,
             sliders: HashMap::new(),
             field_subscriptions: Vec::new(),
+            scratch: HashMap::new(),
+            nested_scrolls: HashMap::new(),
             leaving: false,
             focus,
             _subscriptions: subscriptions,
@@ -495,6 +502,7 @@ impl SettingsView {
                 self.inputs.clear();
                 cx.notify();
             }
+            ConfirmAction::Run(run) => run(self, cx),
         }
     }
 
@@ -1420,6 +1428,7 @@ impl Render for SettingsView {
                             ),
                     ),
             )
+            .children(pages::wizard::overlay(self, &theme, window, cx))
             .with_animation(
                 if leaving {
                     "settings-leave"
