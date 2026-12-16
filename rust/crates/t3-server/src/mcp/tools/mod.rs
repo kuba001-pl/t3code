@@ -24,6 +24,7 @@ pub mod search;
 pub mod send;
 pub mod theme;
 pub mod threads;
+pub mod transfer;
 pub mod worktree;
 pub mod writes;
 
@@ -109,6 +110,7 @@ async fn environment_tools(
         "t3_project_create" => project_write::create(state, caller, args).await,
         "t3_project_update" => project_write::update(state, caller, args).await,
         "t3_project_delete" => project_write::delete(state, caller, args).await,
+        "t3_thread_transfer" => transfer::transfer(state, caller, args).await,
         _ => return None,
     })
 }
