@@ -167,6 +167,9 @@ struct Session {
     prompt_ids: bool,
     /// `nextElicitationOrdinal`.
     elicitations: Arc<std::sync::atomic::AtomicUsize>,
+    /// Force stop killed the agent: its turn waits for the force stop's settlement instead of
+    /// failing the run.
+    force_stopped: AtomicBool,
 }
 
 impl Session {
@@ -1045,6 +1048,7 @@ impl Providers {
             mcp_over_acp,
             can_close: !initialize["agentCapabilities"]["sessionCapabilities"]["close"].is_null(),
             elicitations: Arc::default(),
+            force_stopped: AtomicBool::new(false),
             prompt_ids: flavor_kind == acp_flavor::FlavorKind::Kiro
                 && initialize["agentCapabilities"]["sessionCapabilities"]["fork"]["_meta"]["kiro"]
                     ["messageId"]
@@ -1260,6 +1264,40 @@ impl Providers {
         let mut ended = active.ended.subscribe();
         let _ = active.interrupt.send(());
         let _ = ended.wait_for(|ended| *ended).await;
+    }
+
+    /// Force stop's `agentScope.kill`: the agent processes serving only `thread_id` among
+    /// `provider_session_ids` are killed at once and their sessions recorded stopped. Codex's
+    /// shared app-server is never killed for one thread. Whether any process was killed.
+    pub async fn kill_thread(&self, thread_id: &str, provider_session_ids: &[String]) -> bool {
+        let mut killed = false;
+        for id in provider_session_ids {
+            let session = {
+                let mut sessions = self.sessions.lock().await;
+                match sessions.get(id) {
+                    Some(session) if session.thread_id == thread_id => sessions.remove(id),
+                    _ => None,
+                }
+            };
+            if let Some(session) = session {
+                session.force_stopped.store(true, Ordering::SeqCst);
+                session.client.kill().await;
+                self.record_stopped(&session).await;
+                killed = true;
+            } else if self.claude.detach(id).await
+                || self.pi.detach(id).await
+                || self.muse.detach(id).await
+            {
+                killed = true;
+            }
+        }
+        killed
+    }
+
+    /// `providerSessions.isLive`.
+    pub async fn is_live(&self, provider_session_id: &str) -> bool {
+        self.sessions.lock().await.contains_key(provider_session_id)
+            || self.codex.is_live(provider_session_id).await
     }
 
     /// Stops a session that ran no turn since `generation` (`idle_timeout`).
@@ -1899,6 +1937,11 @@ async fn run_turn(
             }
         }
     }
+    if outcome.is_err() && !settled_by_stop && session.force_stopped.load(Ordering::SeqCst) {
+        settled_by_stop = tokio::time::timeout(Duration::from_secs(10), &mut stopped)
+            .await
+            .is_ok();
+    }
     *lock(&session.active) = None;
     // Cancelled, refused or failed prompts may have been dropped: their notes go out again.
     if let Ok(result) = &outcome
@@ -1972,8 +2015,14 @@ async fn run_turn(
         events.extend(terminal.into_iter().take(1));
         writer.finish(events, Vec::new()).await;
     } else if settled_by_stop || run_settled(&engine, &started.run_id).await {
-        // The command that stopped the run already settled it and captured its checkpoint.
-        events.extend(terminal);
+        // The command that stopped the run already settled it and captured its checkpoint; the
+        // ended turn leaves its provider thread idle (`finalProviderThreadStatus`).
+        events.extend(terminal.into_iter().map(|mut event| {
+            if event.kind == "provider-thread.updated" && event.payload["status"] == "active" {
+                event.payload["status"] = json!("idle");
+            }
+            event
+        }));
         writer.finish(events, Vec::new()).await;
     } else {
         events.extend(finalize(&engine, started, status, terminal).await);

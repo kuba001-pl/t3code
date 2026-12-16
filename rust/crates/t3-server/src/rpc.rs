@@ -66,9 +66,10 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
         "orchestration.subscribeShell"
         | "orchestration.subscribeThread"
         | "orchestration.subscribePromptSuggestion" => (READ, Kind::Stream),
-        "orchestration.dispatchCommand" | "orchestration.launchThread" | "projects.mutate" => {
-            ("orchestration:operate", Kind::Unary)
-        }
+        "orchestration.dispatchCommand"
+        | "orchestration.launchThread"
+        | "orchestration.forceStopThread"
+        | "projects.mutate" => ("orchestration:operate", Kind::Unary),
         _ => return None,
     })
 }
@@ -156,6 +157,10 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
     if let Some(reply) = crate::forge::dispatch(state, session, tag, &payload).await {
         return reply;
     }
+    if let Some(reply) = crate::scheduled_tasks::rpc::dispatch(state, session, tag, &payload).await
+    {
+        return reply;
+    }
     let Some((scope, _kind)) = method(tag) else {
         eprintln!("rpc: {tag} is not implemented by this server");
         return Reply::Exit(die(format!("Unknown request tag: {tag}")));
@@ -196,6 +201,7 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
         }
         "orchestration.dispatchCommand" => dispatch_command(state, payload).await,
         "orchestration.launchThread" => launch_thread(state, payload).await,
+        "orchestration.forceStopThread" => force_stop_thread(state, &payload).await,
         "projects.mutate" => {
             let command_id = payload.get("commandId").cloned().unwrap_or(Value::Null);
             match state.orchestrator.mutate_project(payload).await {
@@ -233,6 +239,70 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             turn_diff(state, tag, &payload).await
         }
         _ => Reply::Exit(die(format!("Unknown request tag: {tag}"))),
+    }
+}
+
+/// `orchestration.forceStopThread` (`ThreadManagementService.forceStopThread`).
+async fn force_stop_thread(state: &SharedState, payload: &Value) -> Reply {
+    use crate::orchestration::force_stop::{ForceStopError, force_stop};
+    let blank = |key: &str| {
+        Reply::Exit(die(format!(
+            "Expected a non-blank string\n  at [\"{key}\"]"
+        )))
+    };
+    let Some(thread_id) = payload.get("threadId").and_then(Value::as_str) else {
+        return Reply::Exit(die(
+            "Expected { readonly threadId: ThreadId; readonly runId?: RunId }",
+        ));
+    };
+    if thread_id.trim().is_empty() {
+        return blank("threadId");
+    }
+    let run_id = payload.get("runId");
+    if let Some(run_id) = run_id {
+        match run_id.as_str() {
+            Some(id) if id.trim().is_empty() => return blank("runId"),
+            Some(_) => {}
+            None => {
+                return Reply::Exit(die(
+                    "Expected { readonly threadId: ThreadId; readonly runId?: RunId }",
+                ));
+            }
+        }
+    }
+    match force_stop(
+        &state.orchestrator,
+        thread_id,
+        run_id.and_then(Value::as_str),
+    )
+    .await
+    {
+        Ok(result) => success(result),
+        Err(error) => {
+            let mut body = json!({
+                "_tag": "OrchestrationV2ForceStopThreadError",
+                "threadId": thread_id,
+            });
+            match error {
+                ForceStopError::Superseded => body["reason"] = json!("superseded"),
+                ForceStopError::NotFound => {
+                    body["cause"] = json!({
+                        "name": "OrchestratorProjectionError",
+                        "message": format!(
+                            "Failed to load orchestration projection for thread {thread_id}."
+                        ),
+                        "cause": {
+                            "name": "ProjectionStoreThreadNotFoundError",
+                            "message": format!(
+                                "No orchestration projection exists for thread {thread_id}."
+                            ),
+                        },
+                    });
+                }
+                ForceStopError::Failed => {}
+            }
+            Reply::Exit(fail(body))
+        }
     }
 }
 

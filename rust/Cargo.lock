@@ -7606,6 +7606,7 @@ dependencies = [
  "icu_normalizer",
  "icu_properties",
  "image",
+ "jiff 0.2.46",
  "jpeg-encoder",
  "notify",
  "portable-pty",

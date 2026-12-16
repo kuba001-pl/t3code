@@ -291,11 +291,12 @@ fn refuse_option_like(
     name: Option<&str>,
 ) -> Result<(), GitCommandError> {
     match name {
-        Some(name) if name.starts_with('-') => Err(GitCommandError::new(
+        // A lone - still means the previous checkout.
+        Some(name) if name != "-" && name.starts_with('-') => Err(GitCommandError::new(
             operation,
             "git",
             cwd,
-            "Refusing a ref name that looks like an option.",
+            "Ref names cannot start with '-'.",
         )),
         _ => Ok(()),
     }

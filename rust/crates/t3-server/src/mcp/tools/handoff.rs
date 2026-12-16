@@ -1,0 +1,446 @@
+//! `t3_worktree_handoff` (`WorktreeMcpService.handoff`): moves the calling thread into a new
+//! worktree on a new branch, optionally queueing a prompt that resumes it there.
+
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
+
+use serde_json::{Value, json};
+
+use super::project::{project_row, resolve_project_settings};
+use super::{access, ok};
+use crate::SharedState;
+use crate::mcp::{Caller, ToolResult};
+use crate::orchestration::str_field;
+use crate::vcs::{refs, worktree as git};
+
+/// Threads with a handoff underway: two at once would create two worktrees and orphan one.
+static IN_FLIGHT: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+fn worktree_failure(code: &str, message: &str) -> Value {
+    json!({"_tag": "WorktreeMcpFailure", "code": code, "message": message})
+}
+
+fn operation_failed(prefix: &str, error: &impl std::fmt::Display) -> Value {
+    worktree_failure("operation_failed", &format!("{prefix}: {error}"))
+}
+
+struct GitMessage(String);
+
+impl std::fmt::Display for GitMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn git_message(error: &crate::vcs::driver::GitCommandError) -> GitMessage {
+    GitMessage(error.message())
+}
+
+/// `loadThread`: the caller's live thread.
+async fn load_thread(state: &SharedState, thread_id: &str) -> Result<Value, Value> {
+    let not_found = || {
+        worktree_failure(
+            "thread_not_found",
+            &format!("Thread '{thread_id}' was not found."),
+        )
+    };
+    access::shell(state, thread_id)
+        .await
+        .map_err(|_| {
+            worktree_failure(
+                "operation_failed",
+                &format!(
+                    "Unable to read thread {thread_id}: The operation could not be completed."
+                ),
+            )
+        })?
+        .ok_or_else(not_found)
+}
+
+/// `projectCommandsForAgent`: whether the project's own code may run for this agent now.
+fn project_commands(thread: &Value) -> &'static str {
+    let origin = &thread["linkOrigin"];
+    if origin.is_object() && origin["access"] != "full-access" && origin["adopted"] != true {
+        return "request-not-permitted";
+    }
+    if thread["runtimeMode"] == "full-access" && thread["interactionMode"] == "default" {
+        "permitted"
+    } else {
+        "agent-below-full-access"
+    }
+}
+
+async fn project_commands_now(state: &SharedState, thread_id: &str) -> &'static str {
+    match load_thread(state, thread_id).await {
+        Ok(thread) => project_commands(&thread),
+        // A thread that cannot be read might be below Full access.
+        Err(_) => "agent-below-full-access",
+    }
+}
+
+/// `TaskFolders.plan` is not null: a tracked repository other than the project, or a layout.
+fn plans_task_folder(project: &Value) -> bool {
+    let root = std::path::Path::new(str_field(project, "workspaceRoot").unwrap_or_default());
+    let layout = std::fs::read_to_string(root.join("t3.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .is_some_and(|config| config.get("worktreeLayout").is_some_and(|l| !l.is_null()));
+    let tracked = project["trackedFolders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|folder| str_field(folder, "path"))
+        .map(std::path::Path::new)
+        .any(|path| path != root && path.join(".git").is_dir());
+    layout || tracked
+}
+
+pub async fn handoff(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
+    super::worktree::require_thread_caller(caller, "This tool")?;
+    access::writing_caller(state, caller).await?;
+    super::worktree::require_worktree_capability(caller)?;
+    let thread_id = caller
+        .thread
+        .as_ref()
+        .map(|t| t.thread_id.clone())
+        .unwrap_or_default();
+    if !IN_FLIGHT
+        .lock()
+        .expect("handoffs")
+        .insert(thread_id.clone())
+    {
+        return Err(worktree_failure(
+            "handoff_in_progress",
+            &format!("A worktree handoff is already in progress for thread '{thread_id}'."),
+        ));
+    }
+    let result = perform(state, caller, &thread_id, args).await;
+    IN_FLIGHT.lock().expect("handoffs").remove(&thread_id);
+    result
+}
+
+#[allow(clippy::too_many_lines)]
+async fn perform(
+    state: &SharedState,
+    caller: &Caller,
+    thread_id: &str,
+    args: &Value,
+) -> ToolResult {
+    let already_in_worktree = |path: &str| {
+        worktree_failure(
+            "already_in_worktree",
+            &format!("Thread '{thread_id}' is already attached to worktree '{path}'."),
+        )
+    };
+    let thread = load_thread(state, thread_id).await?;
+    if let Some(path) = str_field(&thread, "worktreePath") {
+        return Err(already_in_worktree(path));
+    }
+    if !thread["archivedAt"].is_null() {
+        return Err(worktree_failure(
+            "invalid_request",
+            &format!("Thread '{thread_id}' is archived and cannot be handed off to a worktree."),
+        ));
+    }
+    let project_id = str_field(&thread, "projectId")
+        .unwrap_or_default()
+        .to_owned();
+    let project = project_row(state, &project_id).await?.ok_or_else(|| {
+        worktree_failure(
+            "project_not_found",
+            &format!("Project '{project_id}' was not found for thread '{thread_id}'."),
+        )
+    })?;
+    let project_cwd = str_field(&project, "workspaceRoot")
+        .unwrap_or_default()
+        .to_owned();
+    if plans_task_folder(&project) {
+        return Err(worktree_failure(
+            "operation_failed",
+            "Unable to read the project's repositories: task folders are not supported by this server yet.",
+        ));
+    }
+    let local = crate::vcs::status::local_status(&project_cwd, false)
+        .await
+        .map_err(|e| operation_failed("Unable to read git status", &git_message(&e)))?;
+    if local["isRepo"] != true {
+        return Err(worktree_failure(
+            "invalid_request",
+            &format!("Project workspace '{project_cwd}' is not a git repository."),
+        ));
+    }
+    let branch = str_field(args, "branch").unwrap_or_default().to_owned();
+    let branches = git::list_local_branch_names(&project_cwd)
+        .await
+        .map_err(|e| operation_failed("Unable to list branches", &git_message(&e)))?;
+    if branches.contains(&branch) {
+        let checkout = refs::list_refs(&json!({
+            "cwd": project_cwd,
+            "query": branch,
+            "refKind": "local",
+        }))
+        .await
+        .ok()
+        .and_then(|result| {
+            result["refs"].as_array().and_then(|refs| {
+                refs.iter()
+                    .find(|r| str_field(r, "name") == Some(&branch) && r["isRemote"] != true)
+                    .and_then(|r| str_field(r, "worktreePath").map(str::to_owned))
+            })
+        });
+        let (at, and_worktree) = match &checkout {
+            Some(path) => (
+                format!(" and is checked out at '{path}'"),
+                " and its worktree",
+            ),
+            None => (String::new(), ""),
+        };
+        return Err(worktree_failure(
+            "invalid_request",
+            &format!(
+                "Branch '{branch}' already exists{at}. Choose a different branch name, or delete the existing branch{and_worktree} first."
+            ),
+        ));
+    }
+    let base_ref = match str_field(args, "baseRef") {
+        Some(base) => base.to_owned(),
+        None => match str_field(&local, "refName") {
+            Some(name) => name.to_owned(),
+            None => {
+                return Err(worktree_failure(
+                    "invalid_request",
+                    "Could not determine the current branch of the project workspace (detached HEAD?). Pass baseRef explicitly.",
+                ));
+            }
+        },
+    };
+    let start_from_origin = match args.get("startFromOrigin").and_then(Value::as_bool) {
+        Some(start) => start,
+        None => {
+            let settings = state.host.settings.get();
+            resolve_project_settings(&settings, &project_id, &project)
+                .new_worktrees_start_from_origin
+        }
+    };
+    let mut worktree_base = base_ref.clone();
+    let mut base_ref_name = base_ref.clone();
+    let mut started_from_origin = false;
+    if start_from_origin {
+        let fetch_failed = |e: crate::vcs::driver::GitCommandError| {
+            operation_failed(
+                &format!("Unable to fetch the remote base of '{base_ref}'"),
+                &git_message(&e),
+            )
+        };
+        if let Some(remote) = git::resolve_worktree_base_remote(&project_cwd, &base_ref)
+            .await
+            .map_err(fetch_failed)?
+            && let Some(fetched) = git::fetch_worktree_base_commit(&project_cwd, &remote)
+                .await
+                .map_err(fetch_failed)?
+        {
+            worktree_base = fetched.commit_sha;
+            base_ref_name = format!("refs/remotes/{}", fetched.remote_ref_name);
+            started_from_origin = true;
+        }
+    }
+    let uuid = uuid::Uuid::new_v4();
+    let session = caller
+        .thread
+        .as_ref()
+        .map(|t| super::threads::uri_component(&t.provider_session_id))
+        .unwrap_or_default();
+    let command_id = format!("command:mcp:{session}:worktree-handoff:{uuid}");
+    let continuation_message_id = format!("message:mcp:{session}:worktree-continuation:{uuid}");
+
+    let directory = crate::workspace::known::worktrees_directory(state);
+    let submodules = crate::vcs::worktree_submodules(state, &project_cwd).await;
+    let created = refs::create_worktree_with(
+        &json!({
+            "cwd": project_cwd,
+            "refName": worktree_base,
+            "newRefName": branch,
+            "baseRefName": base_ref_name,
+            "path": null,
+        }),
+        &directory,
+        None,
+        submodules.as_deref(),
+    )
+    .await
+    .map_err(|e| operation_failed("Unable to create the worktree", &git_message(&e)))?;
+    let worktree_path = str_field(&created["worktree"], "path")
+        .unwrap_or_default()
+        .to_owned();
+    let ref_name = str_field(&created["worktree"], "refName")
+        .unwrap_or_default()
+        .to_owned();
+
+    let bound = bind(
+        state,
+        thread_id,
+        &command_id,
+        &continuation_message_id,
+        &ref_name,
+        &worktree_path,
+        args,
+    )
+    .await;
+    if let Err(error) = bound {
+        let _ = refs::remove_worktree(&project_cwd, &worktree_path, true).await;
+        let _ = git::delete_local_branch(&project_cwd, &ref_name, true).await;
+        return Err(error);
+    }
+    let continuation = if args.get("continuationPrompt").is_none() {
+        json!({"status": "skipped"})
+    } else {
+        let id = command_id.clone();
+        let started = state
+            .read(move |connection| {
+                let mut statement = connection.prepare(
+                    "SELECT payload_json FROM orchestration_v2_events
+                     WHERE command_id = ?1 AND event_type = 'run.created'",
+                )?;
+                let rows = statement.query_map([&id], |row| row.get::<_, String>(0))?;
+                let mut started = false;
+                for text in rows {
+                    let payload: Value = serde_json::from_str(&text?).unwrap_or_default();
+                    started |= payload["status"] != "queued";
+                }
+                Ok(started)
+            })
+            .await
+            .unwrap_or(false);
+        json!({"status": "scheduled", "delivery": if started { "started" } else { "queued" }})
+    };
+    crate::vcs::broadcaster::get().refresh_in_background(&worktree_path);
+
+    let mut setup_script = json!({"status": "skipped"});
+    let permission = if args.get("runSetupScript") == Some(&json!(false)) {
+        None
+    } else {
+        Some(project_commands_now(state, thread_id).await)
+    };
+    if permission == Some("permitted") {
+        setup_script = run_setup_script(
+            state,
+            thread_id,
+            &project_id,
+            &project,
+            &project_cwd,
+            &worktree_path,
+        )
+        .await;
+    }
+    let mut note = if continuation["status"] == "scheduled" {
+        "Handoff recorded. Changing the workspace detaches this provider session, so the current turn ends shortly after this call; the queued continuation prompt then starts the next turn inside the worktree with the conversation preserved. The worktree is not removed automatically when the thread is deleted.".to_owned()
+    } else {
+        "Handoff recorded. Changing the workspace detaches this provider session, so the current turn ends shortly after this call; the conversation continues inside the worktree when the thread receives its next message. Pass continuationPrompt to resume automatically. The worktree is not removed automatically when the thread is deleted.".to_owned()
+    };
+    if permission == Some("agent-below-full-access") {
+        note.push_str(
+            " Project setup scripts do not run for a handoff from a thread below Full access.",
+        );
+    }
+    ok(json!({
+        "worktreePath": worktree_path,
+        "branch": ref_name,
+        "baseRef": base_ref,
+        "startedFromOrigin": started_from_origin,
+        "setupScript": setup_script,
+        "continuation": continuation,
+        "note": note,
+    }))
+}
+
+/// `recheckAndBind`: points the thread at the worktree unless a concurrent binding landed.
+async fn bind(
+    state: &SharedState,
+    thread_id: &str,
+    command_id: &str,
+    continuation_message_id: &str,
+    ref_name: &str,
+    worktree_path: &str,
+    args: &Value,
+) -> Result<(), Value> {
+    let recheck = load_thread(state, thread_id).await?;
+    if let Some(path) = str_field(&recheck, "worktreePath") {
+        return Err(worktree_failure(
+            "already_in_worktree",
+            &format!("Thread '{thread_id}' is already attached to worktree '{path}'."),
+        ));
+    }
+    if !recheck["archivedAt"].is_null() {
+        return Err(worktree_failure(
+            "invalid_request",
+            &format!(
+                "Thread '{thread_id}' was archived while the worktree was being created; the handoff was rolled back."
+            ),
+        ));
+    }
+    let mut command = json!({
+        "type": "thread.metadata.update",
+        "commandId": command_id,
+        "threadId": thread_id,
+        "branch": ref_name,
+        "worktreePath": worktree_path,
+        "expectedWorktreePath": null,
+    });
+    if let Some(text) = args.get("continuationPrompt") {
+        command["continuation"] = json!({"messageId": continuation_message_id, "text": text});
+    }
+    state
+        .orchestrator
+        .dispatch_json(command)
+        .await
+        .map(|_| ())
+        .map_err(|_| {
+            worktree_failure(
+                "operation_failed",
+                &format!(
+                    "Unable to re-point the thread at the worktree: Failed to dispatch orchestration command thread.metadata.update ({command_id})."
+                ),
+            )
+        })
+}
+
+/// `ProjectSetupScriptRunner.runForThread` for the new worktree, its failure reported.
+async fn run_setup_script(
+    state: &SharedState,
+    thread_id: &str,
+    project_id: &str,
+    project: &Value,
+    project_cwd: &str,
+    worktree_path: &str,
+) -> Value {
+    let settings = state.host.settings.get();
+    let scripts = crate::orchestration::setup_script::resolve_scripts(
+        &settings,
+        project_id,
+        &project["scripts"],
+    );
+    let Some(script) = crate::orchestration::setup_script::setup_script(&scripts) else {
+        return json!({"status": "no-script"});
+    };
+    match crate::orchestration::setup_script::start(
+        thread_id,
+        project_cwd,
+        worktree_path,
+        &script,
+        None,
+    )
+    .await
+    {
+        Ok(started) => json!({
+            "status": "started",
+            "scriptName": started.name,
+            "terminalId": started.terminal_id,
+        }),
+        Err(detail) => {
+            eprintln!(
+                "worktree handoff setup script failed for {thread_id} in {worktree_path}: {detail}"
+            );
+            json!({"status": "failed", "detail": detail})
+        }
+    }
+}

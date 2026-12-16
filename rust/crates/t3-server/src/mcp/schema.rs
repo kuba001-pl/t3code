@@ -3,10 +3,21 @@
 //! `<message>\n  at ["key"][0]...`. Optional arguments accept `null` as absent, as the TS
 //! parameter schemas do.
 
+use std::collections::HashSet;
+
 use serde_json::{Map, Value};
 
 /// `Err(message)` for `Invalid parameters for tool '<name>': <message>`.
 pub fn check(schema: &Value, args: &Map<String, Value>) -> Result<(), String> {
+    check_with(schema, args, &HashSet::new())
+}
+
+/// [`check`], refusing blank strings at the `non_blank` paths ([`super::string_rules`]).
+pub fn check_with(
+    schema: &Value,
+    args: &Map<String, Value>,
+    non_blank: &HashSet<String>,
+) -> Result<(), String> {
     let properties = schema["properties"].as_object();
     let unknown: Vec<&String> = args
         .keys()
@@ -31,7 +42,7 @@ pub fn check(schema: &Value, args: &Map<String, Value>) -> Result<(), String> {
         ));
     }
     let mut issues = Vec::new();
-    object(schema, args, &mut String::new(), &mut issues);
+    object(schema, args, &mut String::new(), &mut issues, non_blank);
     if issues.is_empty() {
         Ok(())
     } else {
@@ -43,7 +54,13 @@ fn push(issues: &mut Vec<String>, path: &str, message: String) {
     issues.push(format!("{message}\n  at {path}"));
 }
 
-fn object(schema: &Value, value: &Map<String, Value>, path: &mut String, issues: &mut Vec<String>) {
+fn object(
+    schema: &Value,
+    value: &Map<String, Value>,
+    path: &mut String,
+    issues: &mut Vec<String>,
+    non_blank: &HashSet<String>,
+) {
     let required: Vec<&str> = schema["required"]
         .as_array()
         .map(|names| names.iter().filter_map(Value::as_str).collect())
@@ -57,7 +74,7 @@ fn object(schema: &Value, value: &Map<String, Value>, path: &mut String, issues:
                 None if is_required => push(issues, path, "Missing key".into()),
                 None => {}
                 Some(Value::Null) if !is_required => {}
-                Some(item) => check_value(property, item, !is_required, path, issues),
+                Some(item) => check_value(property, item, !is_required, path, issues, non_blank),
             }
             path.truncate(at);
         }
@@ -70,7 +87,7 @@ fn object(schema: &Value, value: &Map<String, Value>, path: &mut String, issues:
             }
             let at = path.len();
             path.push_str(&format!("[\"{key}\"]"));
-            check_value(extra, item, false, path, issues);
+            check_value(extra, item, false, path, issues, non_blank);
             path.truncate(at);
         }
     }
@@ -128,12 +145,13 @@ fn check_value(
     optional: bool,
     path: &mut String,
     issues: &mut Vec<String>,
+    non_blank: &HashSet<String>,
 ) {
     if let Some(branches) = schema["anyOf"].as_array() {
         let mut first = None;
         for branch in branches {
             let mut found = Vec::new();
-            check_value(branch, value, false, path, &mut found);
+            check_value(branch, value, false, path, &mut found, non_blank);
             if found.is_empty() {
                 return;
             }
@@ -151,7 +169,12 @@ fn check_value(
     match schema["type"].as_str() {
         Some("string") => match value.as_str() {
             Some(text) => {
-                if let Some(message) = length(
+                if text.trim().is_empty()
+                    && !non_blank.is_empty()
+                    && non_blank.contains(&super::string_rules::rule_path(path))
+                {
+                    push(issues, path, "Expected a non-blank string".into());
+                } else if let Some(message) = length(
                     schema,
                     text.encode_utf16().count(),
                     "minLength",
@@ -207,7 +230,7 @@ fn check_value(
                     for (index, item) in items.iter().enumerate() {
                         let at = path.len();
                         path.push_str(&format!("[{index}]"));
-                        check_value(item_schema, item, false, path, issues);
+                        check_value(item_schema, item, false, path, issues, non_blank);
                         path.truncate(at);
                     }
                 }
@@ -215,7 +238,7 @@ fn check_value(
             None => push(issues, path, expected(schema, optional)),
         },
         Some("object") => match value.as_object() {
-            Some(fields) => object(schema, fields, path, issues),
+            Some(fields) => object(schema, fields, path, issues, non_blank),
             None => push(issues, path, expected(schema, optional)),
         },
         _ => {}

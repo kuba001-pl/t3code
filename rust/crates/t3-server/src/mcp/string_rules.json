@@ -1,0 +1,1238 @@
+{
+ "ci_logs": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"repository\"]",
+   "[\"check\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"repository\"]",
+   "[\"check\"]"
+  ]
+ },
+ "ci_rerun": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"repository\"]",
+   "[\"check\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"repository\"]",
+   "[\"check\"]"
+  ]
+ },
+ "comment_on_issue": {
+  "nonBlank": [
+   "[\"url\"]",
+   "[\"key\"]",
+   "[\"projectId\"]"
+  ],
+  "trim": [
+   "[\"url\"]",
+   "[\"key\"]",
+   "[\"projectId\"]"
+  ]
+ },
+ "create_issue": {
+  "nonBlank": [
+   "[\"projectId\"]",
+   "[\"scope\"]",
+   "[\"title\"]",
+   "[\"labels\"][]",
+   "[\"assignees\"][]"
+  ],
+  "trim": [
+   "[\"projectId\"]",
+   "[\"scope\"]",
+   "[\"title\"]",
+   "[\"labels\"][]",
+   "[\"assignees\"][]"
+  ]
+ },
+ "create_threads": {
+  "nonBlank": [
+   "[\"threads\"][][\"prompt\"]",
+   "[\"threads\"][][\"title\"]",
+   "[\"threads\"][][\"target\"][\"providerInstanceId\"]",
+   "[\"threads\"][][\"target\"][\"driverKind\"]",
+   "[\"threads\"][][\"target\"][\"model\"]",
+   "[\"threads\"][][\"target\"][\"environmentId\"]",
+   "[\"threads\"][][\"target\"][\"projectId\"]",
+   "[\"clientRequestId\"]"
+  ],
+  "trim": [
+   "[\"threads\"][][\"prompt\"]",
+   "[\"threads\"][][\"title\"]",
+   "[\"threads\"][][\"target\"][\"providerInstanceId\"]",
+   "[\"threads\"][][\"target\"][\"driverKind\"]",
+   "[\"threads\"][][\"target\"][\"model\"]",
+   "[\"threads\"][][\"target\"][\"environmentId\"]",
+   "[\"threads\"][][\"target\"][\"projectId\"]",
+   "[\"clientRequestId\"]"
+  ]
+ },
+ "delegate_task": {
+  "nonBlank": [
+   "[\"task\"]",
+   "[\"target\"][\"providerInstanceId\"]",
+   "[\"target\"][\"driverKind\"]",
+   "[\"target\"][\"model\"]",
+   "[\"target\"][\"options\"][][\"id\"]",
+   "[\"target\"][\"environmentId\"]",
+   "[\"target\"][\"projectId\"]",
+   "[\"title\"]",
+   "[\"clientRequestId\"]"
+  ],
+  "trim": [
+   "[\"task\"]",
+   "[\"target\"][\"providerInstanceId\"]",
+   "[\"target\"][\"driverKind\"]",
+   "[\"target\"][\"model\"]",
+   "[\"target\"][\"options\"][][\"id\"]",
+   "[\"target\"][\"environmentId\"]",
+   "[\"target\"][\"projectId\"]",
+   "[\"title\"]",
+   "[\"clientRequestId\"]"
+  ]
+ },
+ "delete_scheduled_task": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"scheduledTaskId\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"scheduledTaskId\"]"
+  ]
+ },
+ "device_close": {
+  "nonBlank": [
+   "[\"deviceId\"]",
+   "[\"hostId\"]"
+  ],
+  "trim": [
+   "[\"deviceId\"]",
+   "[\"hostId\"]"
+  ]
+ },
+ "device_open": {
+  "nonBlank": [
+   "[\"deviceId\"]",
+   "[\"hostId\"]"
+  ],
+  "trim": [
+   "[\"deviceId\"]",
+   "[\"hostId\"]"
+  ]
+ },
+ "device_screenshot": {
+  "nonBlank": [
+   "[\"deviceId\"]",
+   "[\"hostId\"]"
+  ],
+  "trim": [
+   "[\"deviceId\"]",
+   "[\"hostId\"]"
+  ]
+ },
+ "link_issue": {
+  "nonBlank": [
+   "[\"url\"]",
+   "[\"key\"]",
+   "[\"projectId\"]",
+   "[\"threadId\"]"
+  ],
+  "trim": [
+   "[\"url\"]",
+   "[\"key\"]",
+   "[\"projectId\"]",
+   "[\"threadId\"]"
+  ]
+ },
+ "link_pull_request": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"url\"]",
+   "[\"repository\"]",
+   "[\"host\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"url\"]",
+   "[\"repository\"]",
+   "[\"host\"]"
+  ]
+ },
+ "link_pull_requests": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"urls\"][]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"urls\"][]"
+  ]
+ },
+ "list_issues": {
+  "nonBlank": [
+   "[\"projectId\"]",
+   "[\"query\"]"
+  ],
+  "trim": [
+   "[\"projectId\"]",
+   "[\"query\"]"
+  ]
+ },
+ "list_scheduled_tasks": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"projectId\"]",
+   "[\"scheduledTaskId\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"projectId\"]",
+   "[\"scheduledTaskId\"]"
+  ]
+ },
+ "list_thread_issues": {
+  "nonBlank": [
+   "[\"threadId\"]"
+  ],
+  "trim": [
+   "[\"threadId\"]"
+  ]
+ },
+ "list_thread_pull_requests": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]"
+  ]
+ },
+ "orchestrator_capabilities": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"search\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"search\"]"
+  ]
+ },
+ "preview_act": {
+  "nonBlank": [
+   "[\"tabId\"]",
+   "[\"locator\"]",
+   "[\"selector\"]",
+   "[\"source\"]",
+   "[\"target\"]"
+  ],
+  "trim": [
+   "[\"tabId\"]",
+   "[\"locator\"]",
+   "[\"selector\"]",
+   "[\"source\"]",
+   "[\"target\"]"
+  ]
+ },
+ "preview_dialog": {
+  "nonBlank": [
+   "[\"tabId\"]"
+  ],
+  "trim": [
+   "[\"tabId\"]"
+  ]
+ },
+ "preview_evaluate": {
+  "nonBlank": [
+   "[\"tabId\"]",
+   "[\"expression\"]"
+  ],
+  "trim": [
+   "[\"tabId\"]",
+   "[\"expression\"]"
+  ]
+ },
+ "preview_navigate": {
+  "nonBlank": [
+   "[\"tabId\"]"
+  ],
+  "trim": [
+   "[\"tabId\"]"
+  ]
+ },
+ "preview_open": {
+  "nonBlank": [
+   "[\"tabId\"]",
+   "[\"profileId\"]"
+  ],
+  "trim": [
+   "[\"tabId\"]",
+   "[\"profileId\"]"
+  ]
+ },
+ "preview_recording_start": {
+  "nonBlank": [
+   "[\"tabId\"]"
+  ],
+  "trim": [
+   "[\"tabId\"]"
+  ]
+ },
+ "preview_recording_stop": {
+  "nonBlank": [
+   "[\"tabId\"]"
+  ],
+  "trim": [
+   "[\"tabId\"]"
+  ]
+ },
+ "preview_resize": {
+  "nonBlank": [
+   "[\"tabId\"]"
+  ],
+  "trim": [
+   "[\"tabId\"]"
+  ]
+ },
+ "preview_set_appearance": {
+  "nonBlank": [
+   "[\"tabId\"]"
+  ],
+  "trim": [
+   "[\"tabId\"]"
+  ]
+ },
+ "preview_snapshot": {
+  "nonBlank": [
+   "[\"tabId\"]"
+  ],
+  "trim": [
+   "[\"tabId\"]"
+  ]
+ },
+ "preview_status": {
+  "nonBlank": [
+   "[\"tabId\"]"
+  ],
+  "trim": [
+   "[\"tabId\"]"
+  ]
+ },
+ "preview_wait_for": {
+  "nonBlank": [
+   "[\"tabId\"]",
+   "[\"selector\"]",
+   "[\"locator\"]",
+   "[\"text\"]",
+   "[\"urlIncludes\"]"
+  ],
+  "trim": [
+   "[\"tabId\"]",
+   "[\"selector\"]",
+   "[\"locator\"]",
+   "[\"urlIncludes\"]"
+  ]
+ },
+ "pull_request_create": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"head\"]",
+   "[\"title\"]",
+   "[\"base\"]",
+   "[\"labels\"][]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"head\"]",
+   "[\"title\"]",
+   "[\"base\"]",
+   "[\"labels\"][]"
+  ]
+ },
+ "pull_request_list": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"query\"]",
+   "[\"cursor\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"query\"]",
+   "[\"cursor\"]"
+  ]
+ },
+ "pull_request_merge": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"repository\"]",
+   "[\"expectedHeadSha\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"repository\"]",
+   "[\"expectedHeadSha\"]"
+  ]
+ },
+ "pull_request_read": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"repository\"]",
+   "[\"cursor\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"repository\"]",
+   "[\"cursor\"]"
+  ]
+ },
+ "pull_request_respond": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"repository\"]",
+   "[\"reviewThreadId\"]",
+   "[\"body\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"repository\"]",
+   "[\"reviewThreadId\"]",
+   "[\"body\"]"
+  ]
+ },
+ "pull_request_review": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"repository\"]",
+   "[\"expectedHeadSha\"]",
+   "[\"comments\"][][\"path\"]",
+   "[\"comments\"][][\"body\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"repository\"]",
+   "[\"expectedHeadSha\"]",
+   "[\"comments\"][][\"path\"]",
+   "[\"comments\"][][\"body\"]"
+  ]
+ },
+ "pull_request_update": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"repository\"]",
+   "[\"title\"]",
+   "[\"addLabels\"][]",
+   "[\"removeLabels\"][]",
+   "[\"requestReviewers\"][]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"repository\"]",
+   "[\"title\"]",
+   "[\"addLabels\"][]",
+   "[\"removeLabels\"][]",
+   "[\"requestReviewers\"][]"
+  ]
+ },
+ "read_issue": {
+  "nonBlank": [
+   "[\"url\"]",
+   "[\"key\"]",
+   "[\"projectId\"]"
+  ],
+  "trim": [
+   "[\"url\"]",
+   "[\"key\"]",
+   "[\"projectId\"]"
+  ]
+ },
+ "read_pull_request_guide": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"url\"]",
+   "[\"repository\"]",
+   "[\"host\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"url\"]",
+   "[\"repository\"]",
+   "[\"host\"]"
+  ]
+ },
+ "request_secret": {
+  "nonBlank": [
+   "[\"label\"]",
+   "[\"reason\"]",
+   "[\"url\"]",
+   "[\"placeholder\"]",
+   "[\"fields\"][][\"name\"]",
+   "[\"fields\"][][\"label\"]",
+   "[\"fields\"][][\"placeholder\"]",
+   "[\"clientRequestId\"]"
+  ],
+  "trim": [
+   "[\"label\"]",
+   "[\"reason\"]",
+   "[\"placeholder\"]",
+   "[\"fields\"][][\"name\"]",
+   "[\"fields\"][][\"label\"]",
+   "[\"fields\"][][\"placeholder\"]",
+   "[\"clientRequestId\"]"
+  ]
+ },
+ "run_scheduled_task_now": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"taskId\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"taskId\"]"
+  ]
+ },
+ "schedule_task": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"projectId\"]",
+   "[\"prompt\"]",
+   "[\"schedule\"][\"timeOfDay\"]",
+   "[\"schedule\"][\"runAt\"]",
+   "[\"schedule\"][\"signature\"][\"header\"]",
+   "[\"title\"]",
+   "[\"clientRequestId\"]",
+   "[\"scheduledTaskId\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"projectId\"]",
+   "[\"prompt\"]",
+   "[\"schedule\"][\"signature\"][\"header\"]",
+   "[\"title\"]",
+   "[\"clientRequestId\"]",
+   "[\"scheduledTaskId\"]"
+  ]
+ },
+ "set_issue_state": {
+  "nonBlank": [
+   "[\"url\"]",
+   "[\"key\"]",
+   "[\"projectId\"]",
+   "[\"state\"]"
+  ],
+  "trim": [
+   "[\"url\"]",
+   "[\"key\"]",
+   "[\"projectId\"]",
+   "[\"state\"]"
+  ]
+ },
+ "t3_attachment_discard": {
+  "nonBlank": [
+   "[\"attachmentId\"]"
+  ],
+  "trim": [
+   "[\"attachmentId\"]"
+  ]
+ },
+ "t3_attachment_prepare_upload": {
+  "nonBlank": [
+   "[\"upload\"][\"name\"]",
+   "[\"upload\"][\"mimeType\"]"
+  ],
+  "trim": [
+   "[\"upload\"][\"name\"]",
+   "[\"upload\"][\"mimeType\"]"
+  ]
+ },
+ "t3_background_wait": {
+  "nonBlank": [
+   "[\"taskIds\"][]"
+  ],
+  "trim": [
+   "[\"taskIds\"][]"
+  ]
+ },
+ "t3_environment_link": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"url\"]",
+   "[\"hint\"]",
+   "[\"reason\"]",
+   "[\"clientRequestId\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"url\"]",
+   "[\"hint\"]",
+   "[\"reason\"]",
+   "[\"clientRequestId\"]"
+  ]
+ },
+ "t3_environment_preferences_update": {
+  "nonBlank": [
+   "[\"environmentId\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"sourceControlWritingStyle\"][\"customInstructions\"]"
+  ]
+ },
+ "t3_environment_read": {
+  "nonBlank": [
+   "[\"environmentId\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]"
+  ]
+ },
+ "t3_environment_unlink": {
+  "nonBlank": [
+   "[\"environmentId\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]"
+  ]
+ },
+ "t3_mcp_server_update": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"projectId\"]",
+   "[\"name\"]",
+   "[\"server\"][\"command\"]",
+   "[\"server\"][\"url\"]",
+   "[\"server\"][\"oauth\"][\"clientId\"]",
+   "[\"server\"][\"oauth\"][\"clientSecret\"][\"secretRef\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"projectId\"]",
+   "[\"name\"]",
+   "[\"server\"][\"command\"]",
+   "[\"server\"][\"url\"]",
+   "[\"server\"][\"oauth\"][\"clientId\"]",
+   "[\"server\"][\"oauth\"][\"clientSecret\"][\"secretRef\"]"
+  ]
+ },
+ "t3_mcp_servers_read": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"projectId\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"projectId\"]"
+  ]
+ },
+ "t3_pending_request": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"requestId\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"requestId\"]"
+  ]
+ },
+ "t3_preview_close": {
+  "nonBlank": [
+   "[\"tabId\"]"
+  ],
+  "trim": [
+   "[\"tabId\"]"
+  ]
+ },
+ "t3_project_clone": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"provider\"]",
+   "[\"repository\"]",
+   "[\"remoteUrl\"]",
+   "[\"destinationPath\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"provider\"]",
+   "[\"repository\"]",
+   "[\"remoteUrl\"]",
+   "[\"destinationPath\"]"
+  ]
+ },
+ "t3_project_create": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"title\"]",
+   "[\"workspaceRoot\"]",
+   "[\"defaultModelSelection\"][\"instanceId\"]",
+   "[\"defaultModelSelection\"][\"model\"]",
+   "[\"defaultModelSelection\"][\"options\"][][\"id\"]",
+   "[\"defaultModelSelection\"][\"options\"][][\"value\"]",
+   "[\"scripts\"][][\"id\"]",
+   "[\"scripts\"][][\"name\"]",
+   "[\"scripts\"][][\"command\"]",
+   "[\"scripts\"][][\"previewUrl\"]",
+   "[\"trackedFolders\"][][\"path\"]",
+   "[\"trackedFolders\"][][\"name\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"title\"]",
+   "[\"workspaceRoot\"]",
+   "[\"defaultModelSelection\"][\"instanceId\"]",
+   "[\"defaultModelSelection\"][\"model\"]",
+   "[\"defaultModelSelection\"][\"options\"][][\"id\"]",
+   "[\"defaultModelSelection\"][\"options\"][][\"value\"]",
+   "[\"scripts\"][][\"id\"]",
+   "[\"scripts\"][][\"name\"]",
+   "[\"scripts\"][][\"command\"]",
+   "[\"scripts\"][][\"previewUrl\"]",
+   "[\"trackedFolders\"][][\"name\"]"
+  ]
+ },
+ "t3_project_delete": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"projectId\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"projectId\"]"
+  ]
+ },
+ "t3_project_list": {
+  "nonBlank": [
+   "[\"environmentId\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]"
+  ]
+ },
+ "t3_project_read": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"projectId\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"projectId\"]"
+  ]
+ },
+ "t3_project_update": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"projectId\"]",
+   "[\"title\"]",
+   "[\"workspaceRoot\"]",
+   "[\"defaultModelSelection\"][\"instanceId\"]",
+   "[\"defaultModelSelection\"][\"model\"]",
+   "[\"defaultModelSelection\"][\"options\"][][\"id\"]",
+   "[\"defaultModelSelection\"][\"options\"][][\"value\"]",
+   "[\"projectIcon\"][\"name\"]",
+   "[\"projectIcon\"][\"emoji\"]",
+   "[\"projectIcon\"][\"text\"]",
+   "[\"faviconPath\"]",
+   "[\"scripts\"][][\"id\"]",
+   "[\"scripts\"][][\"name\"]",
+   "[\"scripts\"][][\"command\"]",
+   "[\"scripts\"][][\"previewUrl\"]",
+   "[\"trackedFolders\"][][\"path\"]",
+   "[\"trackedFolders\"][][\"name\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"projectId\"]",
+   "[\"title\"]",
+   "[\"workspaceRoot\"]",
+   "[\"defaultModelSelection\"][\"instanceId\"]",
+   "[\"defaultModelSelection\"][\"model\"]",
+   "[\"defaultModelSelection\"][\"options\"][][\"id\"]",
+   "[\"defaultModelSelection\"][\"options\"][][\"value\"]",
+   "[\"projectIcon\"][\"name\"]",
+   "[\"projectIcon\"][\"emoji\"]",
+   "[\"projectIcon\"][\"text\"]",
+   "[\"scripts\"][][\"id\"]",
+   "[\"scripts\"][][\"name\"]",
+   "[\"scripts\"][][\"command\"]",
+   "[\"scripts\"][][\"previewUrl\"]",
+   "[\"trackedFolders\"][][\"name\"]"
+  ]
+ },
+ "t3_queue": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"queuedRunId\"]",
+   "[\"beforeRunId\"]",
+   "[\"targetRunId\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"queuedRunId\"]",
+   "[\"beforeRunId\"]",
+   "[\"targetRunId\"]"
+  ]
+ },
+ "t3_theme_set": {
+  "nonBlank": [
+   "[\"theme\"][\"name\"]"
+  ],
+  "trim": [
+   "[\"theme\"][\"name\"]"
+  ]
+ },
+ "t3_thread_configure": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"modelSelection\"][\"instanceId\"]",
+   "[\"modelSelection\"][\"model\"]",
+   "[\"modelSelection\"][\"options\"][][\"id\"]",
+   "[\"modelSelection\"][\"options\"][][\"value\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"modelSelection\"][\"instanceId\"]",
+   "[\"modelSelection\"][\"model\"]",
+   "[\"modelSelection\"][\"options\"][][\"id\"]",
+   "[\"modelSelection\"][\"options\"][][\"value\"]"
+  ]
+ },
+ "t3_thread_force_stop": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"runId\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"runId\"]"
+  ]
+ },
+ "t3_thread_group": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"group\"][\"id\"]",
+   "[\"group\"][\"name\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"group\"][\"id\"]",
+   "[\"group\"][\"name\"]"
+  ]
+ },
+ "t3_thread_handoff": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"projectId\"]",
+   "[\"continuationPrompt\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"projectId\"]",
+   "[\"continuationPrompt\"]"
+  ]
+ },
+ "t3_thread_import": {
+  "nonBlank": [
+   "[\"group\"][\"id\"]",
+   "[\"group\"][\"name\"]",
+   "[\"source\"][\"environmentId\"]",
+   "[\"source\"][\"threadId\"]",
+   "[\"source\"][\"handoffId\"]",
+   "[\"projectId\"]",
+   "[\"title\"]",
+   "[\"modelSelection\"][\"instanceId\"]",
+   "[\"modelSelection\"][\"model\"]",
+   "[\"modelSelection\"][\"options\"][][\"id\"]",
+   "[\"modelSelection\"][\"options\"][][\"value\"]",
+   "[\"worktreePath\"]",
+   "[\"branch\"]",
+   "[\"bundle\"][\"attachmentId\"]",
+   "[\"bundle\"][\"branch\"]",
+   "[\"bundle\"][\"tip\"]",
+   "[\"bundle\"][\"snapshot\"]",
+   "[\"subagentBranches\"][][\"branch\"]",
+   "[\"subagentBranches\"][][\"commit\"]",
+   "[\"continuationPrompt\"]"
+  ],
+  "trim": [
+   "[\"group\"][\"id\"]",
+   "[\"group\"][\"name\"]",
+   "[\"source\"][\"environmentId\"]",
+   "[\"source\"][\"threadId\"]",
+   "[\"source\"][\"handoffId\"]",
+   "[\"projectId\"]",
+   "[\"title\"]",
+   "[\"modelSelection\"][\"instanceId\"]",
+   "[\"modelSelection\"][\"model\"]",
+   "[\"modelSelection\"][\"options\"][][\"id\"]",
+   "[\"modelSelection\"][\"options\"][][\"value\"]",
+   "[\"worktreePath\"]",
+   "[\"branch\"]",
+   "[\"bundle\"][\"attachmentId\"]",
+   "[\"bundle\"][\"branch\"]",
+   "[\"bundle\"][\"tip\"]",
+   "[\"bundle\"][\"snapshot\"]",
+   "[\"subagentBranches\"][][\"branch\"]",
+   "[\"subagentBranches\"][][\"commit\"]",
+   "[\"continuationPrompt\"]"
+  ]
+ },
+ "t3_thread_interrupt": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"runId\"]",
+   "[\"clientRequestId\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"runId\"]",
+   "[\"clientRequestId\"]"
+  ]
+ },
+ "t3_thread_launch": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"projectId\"]",
+   "[\"title\"]",
+   "[\"modelSelection\"][\"instanceId\"]",
+   "[\"modelSelection\"][\"model\"]",
+   "[\"modelSelection\"][\"options\"][][\"id\"]",
+   "[\"modelSelection\"][\"options\"][][\"value\"]",
+   "[\"workspaceStrategy\"][\"branch\"]",
+   "[\"workspaceStrategy\"][\"worktreePath\"]",
+   "[\"workspaceStrategy\"][\"baseRef\"]",
+   "[\"workspaceStrategy\"][\"repositories\"][][\"path\"]",
+   "[\"attachments\"][][\"id\"]",
+   "[\"attachments\"][][\"name\"]",
+   "[\"attachments\"][][\"mimeType\"]",
+   "[\"clientRequestId\"]",
+   "[\"delegatedFrom\"][\"environmentId\"]",
+   "[\"delegatedFrom\"][\"threadId\"]",
+   "[\"workflowRun\"][\"environmentId\"]",
+   "[\"workflowRun\"][\"runId\"]",
+   "[\"workflowRun\"][\"workflow\"]",
+   "[\"workflowRun\"][\"step\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"projectId\"]",
+   "[\"title\"]",
+   "[\"modelSelection\"][\"instanceId\"]",
+   "[\"modelSelection\"][\"model\"]",
+   "[\"modelSelection\"][\"options\"][][\"id\"]",
+   "[\"modelSelection\"][\"options\"][][\"value\"]",
+   "[\"workspaceStrategy\"][\"branch\"]",
+   "[\"workspaceStrategy\"][\"worktreePath\"]",
+   "[\"workspaceStrategy\"][\"baseRef\"]",
+   "[\"workspaceStrategy\"][\"repositories\"][][\"path\"]",
+   "[\"attachments\"][][\"id\"]",
+   "[\"attachments\"][][\"name\"]",
+   "[\"attachments\"][][\"mimeType\"]",
+   "[\"clientRequestId\"]",
+   "[\"delegatedFrom\"][\"environmentId\"]",
+   "[\"delegatedFrom\"][\"threadId\"]",
+   "[\"workflowRun\"][\"environmentId\"]",
+   "[\"workflowRun\"][\"runId\"]",
+   "[\"workflowRun\"][\"workflow\"]",
+   "[\"workflowRun\"][\"step\"]"
+  ]
+ },
+ "t3_thread_list": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"projectId\"]",
+   "[\"titleContains\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"projectId\"]",
+   "[\"titleContains\"]"
+  ]
+ },
+ "t3_thread_organize": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]"
+  ]
+ },
+ "t3_thread_read": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"itemId\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"itemId\"]"
+  ]
+ },
+ "t3_thread_search": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"projectId\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"projectId\"]"
+  ]
+ },
+ "t3_thread_send": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"message\"]",
+   "[\"clientRequestId\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"message\"]",
+   "[\"clientRequestId\"]"
+  ]
+ },
+ "t3_thread_send_attachments": {
+  "nonBlank": [
+   "[\"threadId\"]",
+   "[\"attachments\"][][\"id\"]",
+   "[\"attachments\"][][\"name\"]",
+   "[\"attachments\"][][\"mimeType\"]"
+  ],
+  "trim": [
+   "[\"threadId\"]",
+   "[\"attachments\"][][\"id\"]",
+   "[\"attachments\"][][\"name\"]",
+   "[\"attachments\"][][\"mimeType\"]"
+  ]
+ },
+ "t3_thread_transfer": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"sourcePoint\"][\"runId\"]",
+   "[\"sourcePoint\"][\"checkpointId\"]",
+   "[\"targetThreadId\"]",
+   "[\"title\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"sourcePoint\"][\"runId\"]",
+   "[\"sourcePoint\"][\"checkpointId\"]",
+   "[\"targetThreadId\"]",
+   "[\"title\"]"
+  ]
+ },
+ "t3_thread_update": {
+  "nonBlank": [
+   "[\"threadId\"]",
+   "[\"title\"]",
+   "[\"clientRequestId\"]",
+   "[\"environmentId\"]"
+  ],
+  "trim": [
+   "[\"threadId\"]",
+   "[\"title\"]",
+   "[\"clientRequestId\"]",
+   "[\"environmentId\"]"
+  ]
+ },
+ "t3_thread_wait": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"runId\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"runId\"]"
+  ]
+ },
+ "t3_workflow": {
+  "nonBlank": [
+   "[\"workflow\"]",
+   "[\"idempotencyKey\"]",
+   "[\"runId\"]",
+   "[\"tag\"]",
+   "[\"subject\"]",
+   "[\"kind\"]",
+   "[\"wait\"]",
+   "[\"key\"]",
+   "[\"channel\"]",
+   "[\"signalId\"]",
+   "[\"before\"]"
+  ],
+  "trim": [
+   "[\"workflow\"]",
+   "[\"idempotencyKey\"]",
+   "[\"runId\"]",
+   "[\"signalId\"]",
+   "[\"before\"]"
+  ]
+ },
+ "t3_workflow_stop": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"subagentId\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"subagentId\"]"
+  ]
+ },
+ "t3_worktree_handoff": {
+  "nonBlank": [
+   "[\"branch\"]",
+   "[\"baseRef\"]",
+   "[\"continuationPrompt\"]"
+  ],
+  "trim": [
+   "[\"branch\"]",
+   "[\"baseRef\"]",
+   "[\"continuationPrompt\"]"
+  ]
+ },
+ "t3_worktree_list": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"query\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"query\"]"
+  ]
+ },
+ "task_cancel": {
+  "nonBlank": [
+   "[\"taskId\"]",
+   "[\"clientRequestId\"]"
+  ],
+  "trim": [
+   "[\"taskId\"]",
+   "[\"clientRequestId\"]"
+  ]
+ },
+ "task_status": {
+  "nonBlank": [
+   "[\"taskId\"]"
+  ],
+  "trim": [
+   "[\"taskId\"]"
+  ]
+ },
+ "unlink_issue": {
+  "nonBlank": [
+   "[\"url\"]",
+   "[\"key\"]",
+   "[\"projectId\"]",
+   "[\"threadId\"]"
+  ],
+  "trim": [
+   "[\"url\"]",
+   "[\"key\"]",
+   "[\"projectId\"]",
+   "[\"threadId\"]"
+  ]
+ },
+ "unlink_pull_request": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"url\"]",
+   "[\"repository\"]",
+   "[\"host\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"url\"]",
+   "[\"repository\"]",
+   "[\"host\"]"
+  ]
+ },
+ "unlink_pull_requests": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]"
+  ]
+ },
+ "unwatch_pull_request": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"url\"]",
+   "[\"repository\"]",
+   "[\"host\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"url\"]",
+   "[\"repository\"]",
+   "[\"host\"]"
+  ]
+ },
+ "watch_pull_request": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"url\"]",
+   "[\"repository\"]",
+   "[\"host\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"threadId\"]",
+   "[\"url\"]",
+   "[\"repository\"]",
+   "[\"host\"]"
+  ]
+ },
+ "write_pull_request_guides": {
+  "nonBlank": [
+   "[\"environmentId\"]",
+   "[\"pullRequests\"][][\"url\"]",
+   "[\"pullRequests\"][][\"repository\"]",
+   "[\"pullRequests\"][][\"host\"]"
+  ],
+  "trim": [
+   "[\"environmentId\"]",
+   "[\"pullRequests\"][][\"url\"]",
+   "[\"pullRequests\"][][\"repository\"]",
+   "[\"pullRequests\"][][\"host\"]"
+  ]
+ }
+}

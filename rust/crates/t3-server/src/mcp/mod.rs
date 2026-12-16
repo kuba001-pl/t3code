@@ -24,6 +24,7 @@ pub mod catalog;
 pub mod registry;
 pub mod schema;
 pub mod sessions;
+pub mod string_rules;
 pub mod token;
 pub mod tools;
 
@@ -661,6 +662,13 @@ async fn run_tool(
         return proxy_call(state, caller, args).await;
     }
     let mut fields = args.as_object().cloned().unwrap_or_default();
+    // `schedule_task`'s schedule decodes from JSON text too (`OrchestratorMcpScheduleFromJsonString`).
+    if name == "schedule_task"
+        && let Some(Value::String(text)) = fields.get("schedule")
+        && let Ok(schedule @ Value::Object(_)) = serde_json::from_str::<Value>(text)
+    {
+        fields.insert("schedule".into(), schedule);
+    }
     // `delegate_task` decodes a target sent as JSON text too (`Schema.fromJsonString`).
     if name == "delegate_task"
         && let Some(Value::String(text)) = fields.get("target")
@@ -678,9 +686,13 @@ async fn run_tool(
     {
         *options = Value::Object(serde_json::Map::new());
     }
-    schema::check(&tool.tool["inputSchema"], &advertised_fields)
-        .and_then(|()| refine(name, &fields))
-        .map_err(|message| format!("Invalid parameters for tool '{name}': {message}"))?;
+    schema::check_with(
+        &tool.tool["inputSchema"],
+        &advertised_fields,
+        &string_rules::for_tool(name).non_blank,
+    )
+    .and_then(|()| refine(name, &fields))
+    .map_err(|message| format!("Invalid parameters for tool '{name}': {message}"))?;
     // Optional arguments sent as null are absent (`McpClientInput`'s decoding).
     let mut fields: serde_json::Map<String, Value> =
         fields.into_iter().filter(|(_, v)| !v.is_null()).collect();
@@ -690,7 +702,7 @@ async fn run_tool(
     {
         legacy_options_to_array(options);
     }
-    trim_arguments(name, &mut fields);
+    string_rules::trim(name, &mut fields);
     for (tool, key, maximum) in CLAMPED_ARGUMENTS {
         if tool == name
             && let Some(value) = fields.get_mut(key)
@@ -712,36 +724,6 @@ async fn run_tool(
         "orchestration_error",
         &format!("{name} is not available on this server yet."),
     ))))
-}
-
-/// `TrimmedNonEmptyString` arguments of the delegation tools decode trimmed.
-fn trim_arguments(name: &str, fields: &mut serde_json::Map<String, Value>) {
-    let trim = |value: &mut Value| {
-        if let Value::String(text) = value {
-            *text = text.trim().to_owned();
-        }
-    };
-    let keys: &[&str] = match name {
-        "delegate_task" => &["task", "title", "clientRequestId"],
-        "task_cancel" | "create_threads" => &["clientRequestId"],
-        _ => &[],
-    };
-    for key in keys {
-        if let Some(value) = fields.get_mut(*key) {
-            trim(value);
-        }
-    }
-    if name == "create_threads"
-        && let Some(Value::Array(threads)) = fields.get_mut("threads")
-    {
-        for thread in threads {
-            for key in ["prompt", "title"] {
-                if let Some(value) = thread.get_mut(key) {
-                    trim(value);
-                }
-            }
-        }
-    }
 }
 
 /// `clampedPositiveInt` arguments: a larger value decodes as the maximum.
@@ -822,6 +804,48 @@ fn refine(name: &str, args: &serde_json::Map<String, Value>) -> Result<(), Strin
         && (args.get("action") == Some(&json!("rename"))) != given("title")
     {
         return Err("rename requires title; regenerate_title does not accept one.".into());
+    }
+    // `SourceControlCloneRepositoryInput`'s trimmed strings, in schema order.
+    if name == "t3_project_clone"
+        && let Some(key) = ["repository", "remoteUrl", "destinationPath"]
+            .into_iter()
+            .find(|key| {
+                args.get(*key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| v.trim().is_empty())
+            })
+    {
+        return Err(format!("Expected a non-blank string\n  at [\"{key}\"]"));
+    }
+    // `ProjectIconOverride` is a union by `kind`; the advertised schema flattens it.
+    if name == "t3_project_update"
+        && let Some(icon) = args.get("projectIcon").filter(|icon| icon.is_object())
+    {
+        let required: &[&str] = match icon["kind"].as_str() {
+            Some("lucide") => &["name", "color"],
+            Some("emoji") => &["emoji"],
+            Some("monogram") => &["text", "color"],
+            _ => &[],
+        };
+        let missing: Vec<String> = required
+            .iter()
+            .filter(|key| icon.get(**key).is_none_or(Value::is_null))
+            .map(|key| format!("Missing key\n  at [\"projectIcon\"][\"{key}\"]"))
+            .collect();
+        if !missing.is_empty() {
+            return Err(missing.join("\n"));
+        }
+    }
+    if matches!(name, "t3_theme_read" | "t3_theme_set")
+        && args
+            .get("themeId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !tools::theme::is_theme_id(id))
+    {
+        return Err(format!(
+            "Expected a string matching the RegExp {}\n  at [\"themeId\"]",
+            tools::theme::THEME_ID_PATTERN
+        ));
     }
     Ok(())
 }

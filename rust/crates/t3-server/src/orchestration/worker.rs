@@ -277,6 +277,18 @@ pub fn reconcile(connection: &Connection, trigger: Trigger) -> rusqlite::Result<
     let mut out = Vec::new();
     for thread_id in threads {
         let mut events = Vec::new();
+        // Nodes of requests answered by a message stay open, with their cards.
+        let mut message_nodes: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let native_subagent = super::sink::read_payload(
+            connection,
+            "orchestration_v2_projection_threads",
+            "thread_id",
+            &thread_id,
+        )?
+        .is_some_and(|thread| {
+            thread["lineage"]["relationshipToParent"] == "subagent"
+                && thread["creationSource"] == "provider"
+        });
         let runs = payloads(
             "SELECT payload_json FROM orchestration_v2_projection_runs
              WHERE thread_id = ?1 AND status IN ('preparing', 'starting', 'running', 'waiting')
@@ -291,6 +303,42 @@ pub fn reconcile(connection: &Connection, trigger: Trigger) -> rusqlite::Result<
                 str_field(run, "id").unwrap_or_default(),
             )? {
                 let node = str_field(&request, "nodeId").map(str::to_owned);
+                let item = question_item(connection, &thread_id, &request)?;
+                let item_on_node = item
+                    .as_ref()
+                    .is_some_and(|item| item["nodeId"] == request["nodeId"]);
+                let capability = str_field(&request["responseCapability"], "type");
+                // The lost provider callback cannot resume; a persisted question is answered by
+                // the user's next message instead.
+                let question = request["kind"] == "user_input"
+                    && capability == Some("live")
+                    && item_on_node
+                    && !native_subagent
+                    && item.as_ref().is_some_and(|item| {
+                        item["questions"].as_array().is_some_and(|questions| {
+                            !questions.is_empty()
+                                && questions.iter().all(|q| {
+                                    q["question"].as_str().is_some_and(|t| !t.trim().is_empty())
+                                })
+                        })
+                    });
+                if question
+                    || (capability == Some("message")
+                        && (request["kind"] != "user_input" || item_on_node))
+                {
+                    if let Some(node) = &node {
+                        message_nodes.insert(node.clone());
+                    }
+                    if question {
+                        let mut request = request;
+                        request["responseCapability"] = json!({"type": "message"});
+                        events.push(
+                            Event::new(&thread_id, "runtime-request.updated", &now, request)
+                                .node(node.as_deref()),
+                        );
+                    }
+                    continue;
+                }
                 let mut request = request;
                 request["status"] = json!(match trigger {
                     Trigger::Startup => "expired",
@@ -337,6 +385,9 @@ pub fn reconcile(connection: &Connection, trigger: Trigger) -> rusqlite::Result<
                 &run_id,
             )? {
                 let id = str_field(&node, "id").map(str::to_owned);
+                if id.as_ref().is_some_and(|id| message_nodes.contains(id)) {
+                    continue;
+                }
                 events.push(tag(
                     Event::new(&thread_id, "node.updated", &now, cancelled(node)),
                     id.as_deref(),
@@ -373,6 +424,12 @@ pub fn reconcile(connection: &Connection, trigger: Trigger) -> rusqlite::Result<
                 &run_id,
             )? {
                 let node = str_field(&item, "nodeId").map(str::to_owned);
+                if node
+                    .as_ref()
+                    .is_some_and(|node| message_nodes.contains(node))
+                {
+                    continue;
+                }
                 let mut item = cancelled(item);
                 item["updatedAt"] = json!(now);
                 if item.get("streaming").is_some() {
@@ -536,6 +593,25 @@ pub fn shutdown_session_events(connection: &Connection) -> rusqlite::Result<Vec<
         )?);
     }
     Ok(events)
+}
+
+/// The `user_input_request` card a request asked its questions on.
+fn question_item(
+    connection: &Connection,
+    thread_id: &str,
+    request: &Value,
+) -> rusqlite::Result<Option<Value>> {
+    let text: Option<String> = connection
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = ?1 AND type = 'user_input_request'
+               AND json_extract(payload_json, '$.requestId') = ?2
+             LIMIT 1",
+            params![thread_id, str_field(request, "id").unwrap_or_default()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    text.map(|text| parse_payload(&text)).transpose()
 }
 
 /// `writeReleasedRuntimeRequestEvents` for `server_shutdown`: the session's pending live

@@ -256,6 +256,10 @@ impl Sessions {
             .cloned()
     }
 
+    pub async fn is_live(&self, provider_session_id: &str) -> bool {
+        self.find(provider_session_id).await.is_some()
+    }
+
     /// Delivers an answer; `false` when the session is not a Codex session.
     pub async fn respond(
         &self,

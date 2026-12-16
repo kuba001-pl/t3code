@@ -1999,21 +1999,27 @@ pub fn decide_fork(
     {
         return refuse("A subagent cannot start a side chat.");
     }
-    if source.get("group").is_some_and(|g| !g.is_null()) && !side_chat {
-        // Reusing the source's group needs the Thread groups setting, as Node reads it.
-    }
+    // A fork the user sees as its own thread stays with its source's group, and an ungrouped
+    // source joins a new one with it. A side chat does not.
     let groups = !side_chat && settings.get("threadGroupsEnabled") == Some(&json!(true));
-    if groups && is_null(&source, "group") {
-        return refuse("Forking into a new thread group is not supported by this server yet.");
-    }
+    let made_group = if groups && is_null(&source, "group") {
+        super::groups::new_group_for(&source)
+    } else {
+        None
+    };
+    let group = match (groups, is_null(&source, "group")) {
+        (false, _) => None,
+        (true, true) => made_group.clone(),
+        (true, false) => Some(source["group"].clone()),
+    };
     let mut target = source.clone();
     if let Value::Object(object) = &mut target {
         for key in ["delegatedFrom", "workflowRun", "handoff", "group"] {
             object.remove(key);
         }
     }
-    if groups {
-        target["group"] = source["group"].clone();
+    if let Some(group) = &group {
+        target["group"] = group.clone();
     }
     set_or_remove(&mut target, "pullRequests", without_watches(&source));
     let created_by = cmd.str("createdBy").unwrap_or("user");
@@ -2160,12 +2166,225 @@ pub fn decide_fork(
     let transfer_instance = str_field(&transfer, "sourceProviderInstanceId")
         .map(str::to_owned)
         .or(target_instance);
+    let mut events = vec![thread_event(
+        target_id,
+        "thread.created",
+        &created_at,
+        target,
+    )];
+    if let Some(group) = made_group {
+        let mut grouped = source.clone();
+        grouped["group"] = group;
+        events.push(thread_event(
+            source_id,
+            "thread.tags-updated",
+            &created_at,
+            grouped,
+        ));
+    }
+    events.push(
+        Event::new(target_id, "context-transfer.created", &created_at, transfer)
+            .instance(transfer_instance.as_deref()),
+    );
     Ok(Plan {
-        events: vec![
-            thread_event(target_id, "thread.created", &created_at, target),
-            Event::new(target_id, "context-transfer.created", &created_at, transfer)
-                .instance(transfer_instance.as_deref()),
-        ],
+        events,
+        effects: Vec::new(),
+    })
+}
+
+/// `contextSourcePointForRun`, with the run's provider thread.
+fn context_source_point(
+    connection: &Connection,
+    thread_id: &str,
+    run: &Value,
+) -> Result<(Value, Option<Value>), Refusal> {
+    let mut point = json!({"threadId": thread_id, "runId": run["id"]});
+    if let Some(checkpoint) = run.get("checkpointId").filter(|c| !c.is_null()) {
+        point["checkpointId"] = checkpoint.clone();
+    }
+    let provider_thread = match str_field(run, "providerThreadId") {
+        Some(id) => read_payload(
+            connection,
+            "orchestration_v2_projection_provider_threads",
+            "provider_thread_id",
+            id,
+        )
+        .map_err(sql)?,
+        None => None,
+    };
+    if let Some(reference) = provider_thread
+        .as_ref()
+        .and_then(|t| t.get("nativeThreadRef"))
+        .filter(|r| !r.is_null())
+    {
+        point["providerThreadRef"] = reference.clone();
+    }
+    let turn: Option<Value> = connection
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_provider_turns
+             WHERE run_attempt_id = ?1 ORDER BY ordinal DESC LIMIT 1",
+            [str_field(run, "activeAttemptId").unwrap_or_default()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(sql)?
+        .map(|text| parse_payload(&text))
+        .transpose()
+        .map_err(sql)?;
+    if let Some(reference) = turn
+        .as_ref()
+        .and_then(|t| t.get("nativeTurnRef"))
+        .filter(|r| !r.is_null())
+    {
+        point["providerTurnRef"] = reference.clone();
+    }
+    Ok((point, provider_thread))
+}
+
+fn context_transfers(connection: &Connection, thread_id: &str) -> Result<Vec<Value>, Refusal> {
+    rows(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_context_transfers
+         WHERE (source_thread_id = ?1 OR target_thread_id = ?1) ORDER BY rowid ASC",
+        thread_id,
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// thread.merge_back
+
+/// `dispatchThreadMergeBack`: a pending merge-back transfer from a fork into the thread it
+/// forked from, superseding the pair's earlier pending one.
+pub fn decide_merge_back(
+    connection: &Connection,
+    cmd: &Cmd<'_>,
+    now: &str,
+) -> Result<Plan, Refusal> {
+    let source_id = cmd.str("sourceThreadId").unwrap_or_default();
+    let target_id = cmd.str("targetThreadId").unwrap_or_default();
+    let source = load_thread(connection, source_id)?;
+    let target = load_thread(connection, target_id)?;
+    let lineage = &source["lineage"];
+    if str_field(lineage, "relationshipToParent") != Some("fork")
+        || str_field(lineage, "parentThreadId") != Some(target_id)
+    {
+        return refuse(format!("Thread {source_id} is not a fork of {target_id}."));
+    }
+    if !is_null(&source, "deletedAt") {
+        return refuse(format!("Thread {source_id} was deleted."));
+    }
+    if !is_null(&target, "deletedAt") || !is_null(&target, "archivedAt") {
+        return refuse(format!("Thread {target_id} is archived or deleted."));
+    }
+    if runs(connection, target_id)?
+        .iter()
+        .any(|run| is_active_run(run) || run_status(run) == "queued")
+    {
+        return refuse(
+            "Finish or stop the target thread's active work and clear its queue before merging back.",
+        );
+    }
+    let target_transfers = context_transfers(connection, target_id)?;
+    let pending_merge = |transfer: &&Value| {
+        str_field(transfer, "type") == Some("merge_back")
+            && str_field(transfer, "status") == Some("pending")
+            && str_field(transfer, "targetThreadId") == Some(target_id)
+    };
+    if target_transfers
+        .iter()
+        .filter(pending_merge)
+        .any(|transfer| str_field(transfer, "sourceThreadId") != Some(source_id))
+    {
+        return refuse(format!(
+            "Thread {target_id} already has pending context from another side chat or fork. Send a message there first."
+        ));
+    }
+    let point = cmd.get("sourcePoint").cloned().unwrap_or(Value::Null);
+    let Some(run) = fork_source_run(connection, source_id, &point)? else {
+        return refuse(format!(
+            "No stable source run was found for merge-back source {}.",
+            str_field(&point, "type").unwrap_or_default()
+        ));
+    };
+    if !matches!(run_status(&run), "completed" | "waiting") {
+        return refuse(format!(
+            "Merge-back source run {} is {}; only provider-finished runs are supported.",
+            str_field(&run, "id").unwrap_or_default(),
+            run_status(&run)
+        ));
+    }
+    let Some(fork) = context_transfers(connection, source_id)?
+        .into_iter()
+        .rev()
+        .find(|transfer| {
+            str_field(transfer, "type") == Some("fork")
+                && str_field(transfer, "sourceThreadId") == Some(target_id)
+                && str_field(transfer, "targetThreadId") == Some(source_id)
+        })
+    else {
+        return refuse(format!(
+            "No fork transfer exists between {target_id} and {source_id}."
+        ));
+    };
+    let (source_point, provider_thread) = context_source_point(connection, source_id, &run)?;
+    let created_at = cmd
+        .str("createdAt")
+        .and_then(parse_iso)
+        .map_or_else(|| now.to_owned(), format_iso);
+    let transfer_id = format!(
+        "context-transfer:type:merge_back:source-thread:{}:target-thread:{}:{}",
+        ids::enc(source_id),
+        ids::enc(target_id),
+        ids::uuid()
+    );
+    let instance = str_field(&run, "providerInstanceId").map(str::to_owned);
+    let mut events = Vec::new();
+    for pending in target_transfers.iter().filter(pending_merge) {
+        if str_field(pending, "sourceThreadId") != Some(source_id) {
+            continue;
+        }
+        let mut superseded = pending.clone();
+        superseded["status"] = json!("superseded");
+        superseded["error"] = json!(format!("Superseded by merge-back transfer {transfer_id}."));
+        superseded["updatedAt"] = json!(created_at);
+        events.push(
+            Event::new(
+                target_id,
+                "context-transfer.updated",
+                &created_at,
+                superseded,
+            )
+            .instance(instance.as_deref()),
+        );
+    }
+    let transfer = json!({
+        "id": transfer_id,
+        "type": "merge_back",
+        "sourceThreadId": source_id,
+        "targetThreadId": target_id,
+        "sourcePoint": source_point,
+        "basePoint": fork["sourcePoint"],
+        "sourceProviderInstanceId": run["providerInstanceId"],
+        "targetProviderInstanceId": target["modelSelection"]["instanceId"],
+        "targetRunId": null,
+        "status": "pending",
+        "resolution": null,
+        "createdBy": cmd.str("createdBy").unwrap_or("user"),
+        "error": if provider_thread.is_none() {
+            json!("Source merge-back run has no provider thread.")
+        } else {
+            Value::Null
+        },
+        "createdAt": created_at,
+        "updatedAt": created_at,
+        "consumedAt": null,
+    });
+    events.push(
+        Event::new(target_id, "context-transfer.created", &created_at, transfer)
+            .instance(instance.as_deref()),
+    );
+    Ok(Plan {
+        events,
         effects: Vec::new(),
     })
 }
