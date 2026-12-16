@@ -1165,6 +1165,25 @@ impl Providers {
         Ok(())
     }
 
+    /// The `provider-turn.steer` effect: steers the running turn in place.
+    pub async fn steer(
+        &self,
+        provider_session_id: &str,
+        provider_turn_id: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        match self
+            .cursor
+            .steer(provider_session_id, provider_turn_id, text)
+            .await
+        {
+            Some(result) => result,
+            None => Err(format!(
+                "Provider session {provider_session_id} cannot steer turn {provider_turn_id} in place."
+            )),
+        }
+    }
+
     /// Live sessions (the ones `providerSessions.get` finds).
     pub async fn live_session_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.sessions.lock().await.keys().cloned().collect();

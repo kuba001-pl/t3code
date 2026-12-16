@@ -524,10 +524,20 @@ pub fn steer_into_run(
             "Changing the model while steering a turn is not supported by this server yet.".into(),
         ));
     }
-    if !steering_restarts(&session["capabilities"]["turns"], force_restart)? {
-        return Err(Refusal(
-            "Steering a turn in place is not supported by this server yet; queue the message instead.".into(),
-        ));
+    let turns = &session["capabilities"]["turns"];
+    // A provider that cannot take attachments mid-turn restarts the turn for them.
+    let attachments_need_restart =
+        attachments > 0 && turns["activeSteeringAcceptsAttachments"] == json!(false);
+    if !steering_restarts(turns, force_restart || attachments_need_restart)? {
+        return steer_in_place(
+            connection,
+            input,
+            &target,
+            &root_node_id,
+            &provider_thread_id,
+            &provider_session_id,
+            &provider_turn,
+        );
     }
 
     let now = crate::time::now_iso();
@@ -687,6 +697,69 @@ pub fn steer_into_run(
             "providerTurnId": provider_turn["id"],
             "interruptedAttemptId": attempt_id,
             "runId": target_id,
+        }),
+    }];
+    Ok((events, effects))
+}
+
+/// `dispatchSteerIntoRun`'s active-steering branch: the message joins the running turn and the
+/// `provider-turn.steer` effect hands it to the provider.
+#[allow(clippy::too_many_arguments)]
+fn steer_in_place(
+    connection: &Connection,
+    input: &SteerInput<'_>,
+    target: &Value,
+    root_node_id: &str,
+    provider_thread_id: &str,
+    provider_session_id: &str,
+    provider_turn: &Value,
+) -> Result<(Vec<Event>, Vec<Effect>), Refusal> {
+    let thread_id = input.thread_id;
+    let target_id = str_field(target, "id").unwrap_or_default();
+    let instance = str_field(target, "providerInstanceId").map(str::to_owned);
+    let provider_turn_id = str_field(provider_turn, "id").unwrap_or_default();
+    let now = crate::time::now_iso();
+    let ordinal = commands::next_turn_item_ordinal(connection, thread_id)?;
+    let events = steering_message(
+        input,
+        target_id,
+        root_node_id,
+        Some(provider_turn_id),
+        provider_thread_id,
+        &now,
+        ordinal,
+    )
+    .into_iter()
+    .map(|event| {
+        event
+            .run(Some(target_id))
+            .node(Some(root_node_id))
+            .instance(instance.as_deref())
+    })
+    .collect();
+    let latest_run_ordinal: i64 = connection
+        .query_row(
+            "SELECT COALESCE(MAX(ordinal), 0) FROM orchestration_v2_projection_runs
+             WHERE thread_id = ?1",
+            [thread_id],
+            |row| row.get(0),
+        )
+        .map_err(sql)?;
+    let effects = vec![Effect {
+        id: format!(
+            "effect:{}:provider-turn.steer:{provider_turn_id}",
+            input.command_id
+        ),
+        command_id: input.command_id.to_owned(),
+        thread_id: thread_id.to_owned(),
+        request: json!({
+            "type": "provider-turn.steer",
+            "providerSessionId": provider_session_id,
+            "providerThreadId": provider_thread_id,
+            "providerTurnId": provider_turn_id,
+            "messageId": input.message_id,
+            "modelSelection": input.model_selection,
+            "steerFollowUpAfterRunOrdinal": latest_run_ordinal,
         }),
     }];
     Ok((events, effects))

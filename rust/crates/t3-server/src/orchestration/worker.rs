@@ -719,6 +719,7 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
             let run_id = str_field(payload, "runId").unwrap_or_default();
             start_run(&orchestrator, &effect.thread_id, run_id, will_retry).await
         }
+        "provider-turn.steer" => execute_steer(&orchestrator, &effect).await,
         "runtime-request.respond" => orchestrator
             .providers
             .respond(
@@ -892,6 +893,90 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
 /// `ThreadTitleRegenerationService.execute`: the request ends with a completion unless another
 /// one replaced it. This server has no title model, so a request with something to title fails
 /// as Node's does when text generation fails.
+/// `providerTurnControl.steer`: the persisted steering message into the running turn. A
+/// provider that declines it, or a turn that completed first, gets the message as its own turn
+/// (`command:steer-follow-up`).
+async fn execute_steer(orchestrator: &Arc<Orchestrator>, effect: &Claimed) -> Result<(), String> {
+    let payload = &effect.payload;
+    let message_id = str_field(payload, "messageId").unwrap_or_default().to_owned();
+    let provider_turn_id = str_field(payload, "providerTurnId")
+        .unwrap_or_default()
+        .to_owned();
+    let lookup = message_id.clone();
+    let message = orchestrator
+        .engine
+        .read(move |connection| {
+            super::sink::read_payload(
+                connection,
+                "orchestration_v2_projection_messages",
+                "message_id",
+                &lookup,
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "The persisted steering message or target run is missing.".to_owned())?;
+    let result = orchestrator
+        .providers
+        .steer(
+            str_field(payload, "providerSessionId").unwrap_or_default(),
+            &provider_turn_id,
+            str_field(&message, "text").unwrap_or_default(),
+        )
+        .await;
+    let Err(detail) = result else {
+        return Ok(());
+    };
+    let declined = detail == crate::provider::cursor::STEER_DECLINED;
+    let turn_id = provider_turn_id.clone();
+    let completed = orchestrator
+        .engine
+        .read(move |connection| {
+            super::sink::read_payload(
+                connection,
+                "orchestration_v2_projection_provider_turns",
+                "provider_turn_id",
+                &turn_id,
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|turn| str_field(&turn, "status") == Some("completed"));
+    if !declined && !completed {
+        return Err(detail);
+    }
+    let mut follow_up = json!({
+        "type": "message.dispatch",
+        "commandId": format!("command:steer-follow-up:{}", effect.effect_id),
+        "threadId": effect.thread_id,
+        "messageId": message_id,
+    });
+    if declined && let Some(run_id) = str_field(&message, "runId") {
+        follow_up["steerFollowUpOfRunId"] = json!(run_id);
+    }
+    if let Some(ordinal) = payload.get("steerFollowUpAfterRunOrdinal") {
+        follow_up["steerFollowUpAfterRunOrdinal"] = ordinal.clone();
+    }
+    follow_up["text"] = message["text"].clone();
+    if let Some(context) = message.get("context").filter(|context| !context.is_null()) {
+        follow_up["context"] = context.clone();
+    }
+    follow_up["attachments"] = message.get("attachments").cloned().unwrap_or(json!([]));
+    if declined && let Some(selection) = payload.get("modelSelection") {
+        follow_up["modelSelection"] = selection.clone();
+    }
+    follow_up["dispatchMode"] =
+        json!({"type": if declined { "queue_after_active" } else { "start_immediately" }});
+    follow_up["createdBy"] = message["createdBy"].clone();
+    follow_up["creationSource"] = message["creationSource"].clone();
+    orchestrator
+        .dispatch_json(follow_up)
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 async fn execute_title(
     orchestrator: &Arc<Orchestrator>,
     thread_id: &str,
