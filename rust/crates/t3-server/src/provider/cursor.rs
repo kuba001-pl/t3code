@@ -1383,6 +1383,15 @@ async fn run_turn(
             .await
             .is_ok_and(|result| result == true);
     let run_ordinal = started.run["ordinal"].clone();
+    // A usage limit refreshes the account's usage windows (`ProviderEventIngestor`).
+    if failure
+        .as_ref()
+        .is_some_and(|failure| failure["class"] == "usage_limit")
+    {
+        let status = providers.status.clone();
+        let instance_id = started.instance_id.clone();
+        tokio::spawn(async move { status.refresh_usage(&instance_id).await });
+    }
     writer.emit(turn.finish(
         status,
         failure,

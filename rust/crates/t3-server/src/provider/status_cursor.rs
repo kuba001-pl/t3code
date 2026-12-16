@@ -507,7 +507,7 @@ fn clamp_percent(value: f64) -> Value {
 }
 
 /// `readCursorUsageLimits`.
-async fn usage_limits(instance: &Value) -> Value {
+pub(super) async fn usage_limits(instance: &Value) -> Value {
     let checked_at = now_iso();
     let read = async {
         let endpoint = str_field(&instance["config"], "apiEndpoint")

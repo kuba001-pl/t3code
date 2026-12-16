@@ -258,6 +258,35 @@ impl Status {
         self.round.subscribe()
     }
 
+    /// `ManagedServerProvider.refreshUsage` after a turn hit a usage limit: only the instance's
+    /// usage windows are read again (drivers with a usage probe of their own).
+    pub async fn refresh_usage(&self, instance_id: &str) {
+        let _probing = self.probing.lock().await;
+        let caches = self.config.caches_dir();
+        let Some(mut snapshot) = cached_snapshot(&caches, instance_id) else {
+            return;
+        };
+        // `canRefreshUsage`.
+        if snapshot["driver"] != "cursor"
+            || snapshot["enabled"] != true
+            || snapshot["installed"] != true
+            || snapshot["auth"]["status"] == "unauthenticated"
+        {
+            return;
+        }
+        let settings = read_settings(&self.config.settings_path());
+        let instance = settings
+            .get("providerInstances")
+            .and_then(|instances| instances.get(instance_id))
+            .cloned()
+            .unwrap_or(Value::Null);
+        snapshot["usageLimits"] = super::status_cursor::usage_limits(&instance).await;
+        if let Ok(text) = serde_json::to_string_pretty(&snapshot) {
+            let _ = std::fs::write(caches.join(format!("{instance_id}.json")), text);
+        }
+        self.round.send_modify(|round| *round += 1);
+    }
+
     /// Probes every instance, writes the caches and returns the provider list.
     pub async fn refresh(&self) -> Vec<Value> {
         let _probing = self.probing.lock().await;
