@@ -823,6 +823,17 @@ fn refine(name: &str, args: &serde_json::Map<String, Value>) -> Result<(), Strin
     {
         return Err("rename requires title; regenerate_title does not accept one.".into());
     }
+    if matches!(name, "t3_theme_read" | "t3_theme_set")
+        && args
+            .get("themeId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !tools::theme::is_theme_id(id))
+    {
+        return Err(format!(
+            "Expected a string matching the RegExp {}\n  at [\"themeId\"]",
+            tools::theme::THEME_ID_PATTERN
+        ));
+    }
     Ok(())
 }
 

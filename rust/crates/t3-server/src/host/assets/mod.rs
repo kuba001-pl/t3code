@@ -15,7 +15,7 @@ mod serve;
 mod signer;
 mod store;
 mod tool_images;
-mod upload;
+pub mod upload;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
