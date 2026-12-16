@@ -108,6 +108,7 @@ async fn environment_tools(
         "t3_environment_unlink" => environment::unlink(state, caller, args).await,
         "t3_attachment_prepare_upload" => attachment::prepare_upload(state, caller, args).await,
         "t3_attachment_discard" => attachment::discard(state, caller, args).await,
+        "t3_thread_send_attachments" => attachment::send(state, caller, args).await,
         "t3_project_create" => project_write::create(state, caller, args).await,
         "t3_project_update" => project_write::update(state, caller, args).await,
         "t3_project_delete" => project_write::delete(state, caller, args).await,
