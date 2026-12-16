@@ -26,6 +26,7 @@ pub mod opens;
 pub mod output;
 pub mod rollback;
 pub mod runtime;
+pub mod settlement;
 pub mod setup_script;
 pub mod shell;
 pub mod sink;

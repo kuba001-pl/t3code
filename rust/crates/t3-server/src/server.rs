@@ -125,6 +125,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     crate::host::telemetry::start(&state);
     crate::host::storage::start_cleanup(&state);
     crate::scheduled_tasks::start(&state);
+    crate::orchestration::settlement::start(&state);
     // Editor discovery probes helpers; warm its cache before the first config read.
     std::thread::spawn(crate::workspace::editor::available_editors);
 
