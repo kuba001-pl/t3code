@@ -23,6 +23,7 @@ mod provider_sections;
 mod provider_setup;
 mod providers;
 mod source_control;
+mod store_qr;
 mod threads;
 mod voice;
 pub mod wizard;

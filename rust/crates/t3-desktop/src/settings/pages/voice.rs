@@ -1,13 +1,15 @@
 //! `VoiceSettingsPanel`'s top level: transcription and read aloud. This client has no dictation
-//! or speech output yet, so the destination, cleanup and provider controls are shown inert; the
-//! dictionary (a device setting) works.
+//! or speech output yet, so the destination, cleanup, provider and microphone controls are shown
+//! inert; the dictionaries and the recognition and shortcut preferences are saved.
 
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 use serde_json::Value;
 
+use super::Choice;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{SettingsView, page_section, title};
 use crate::theme::Theme;
@@ -30,14 +32,17 @@ fn inert_select(icon_name: &'static str, label: &str, theme: &Theme) -> AnyEleme
         .into_any_element()
 }
 
-pub fn render(
+/// `DictionaryEditor`: words added from a comma-separated field, removed from their chips.
+fn dictionary_editor(
     view: &mut SettingsView,
+    id: &'static str,
+    key: &'static str,
     theme: &Theme,
     window: &mut Window,
     cx: &mut Context<SettingsView>,
-) -> Vec<AnyElement> {
+) -> AnyElement {
     let words: Vec<String> = view
-        .value("speechCustomWords", cx)
+        .value(key, cx)
         .as_array()
         .map(|list| {
             list.iter()
@@ -45,13 +50,14 @@ pub fn render(
                 .collect()
         })
         .unwrap_or_default();
+    let field_id = format!("{id}-search");
     let draft = view
         .inputs
-        .get("speech-dictionary-search")
+        .get(&field_id)
         .map(|input| input.read(cx).value().to_string())
         .unwrap_or_default();
     let input = view.bare_text_field(
-        "speech-dictionary-search",
+        &field_id,
         "",
         "Add words, separated by commas",
         window,
@@ -60,8 +66,9 @@ pub fn render(
     );
     let add_words = {
         let words = words.clone();
+        let field_id = field_id.clone();
         move |this: &mut SettingsView, window: &mut Window, cx: &mut Context<SettingsView>| {
-            let Some(input) = this.inputs.get("speech-dictionary-search").cloned() else {
+            let Some(input) = this.inputs.get(&field_id).cloned() else {
                 return;
             };
             let text = input.read(cx).value().to_string();
@@ -81,7 +88,7 @@ pub fn render(
             input.update(cx, |input, cx| input.set_value("", window, cx));
             this.update(
                 vec![(
-                    "speechCustomWords",
+                    key,
                     Value::Array(next.into_iter().map(Value::from).collect()),
                 )],
                 cx,
@@ -101,7 +108,7 @@ pub fn render(
                 .map(|(_, word)| Value::from(word.clone()))
                 .collect();
             div()
-                .id(SharedString::from(format!("speech-word-{index}")))
+                .id(SharedString::from(format!("{id}-word-{index}")))
                 .flex()
                 .items_center()
                 .gap_1()
@@ -115,55 +122,270 @@ pub fn render(
                 .child(icon("x", px(12.), theme.muted_foreground))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.update(
-                        vec![("speechCustomWords", Value::Array(remaining.clone()))],
-                        cx,
-                    );
+                    this.update(vec![(key, Value::Array(remaining.clone()))], cx);
                 }))
         }));
-    let dictionary = Row::new(title("speech-dictionary"))
-        .description("Names and terms to spell your way, saved on this device.")
-        .children(
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .pt_3()
+        .child(
             div()
                 .flex()
-                .flex_col()
                 .gap_2()
-                .pt_3()
-                .pb_2()
+                .child(
+                    widgets::field(theme, None)
+                        .flex_1()
+                        .h(px(32.))
+                        .child(div().flex_1().child(input)),
+                )
+                .child(
+                    widgets::outline_button(
+                        SharedString::from(format!("{id}-add")),
+                        Some("plus"),
+                        "Add",
+                        false,
+                        theme,
+                    )
+                    .h(px(32.))
+                    .w(px(72.))
+                    .when(can_add, |button| {
+                        button.on_click(cx.listener(move |this, _, window, cx| {
+                            add_words(this, window, cx);
+                        }))
+                    })
+                    .when(!can_add, |button| button.opacity(0.64)),
+                ),
+        )
+        .when(!words.is_empty(), |editor| editor.child(chips))
+        .into_any_element()
+}
+
+/// `AdvancedGroup`: a small muted heading over its rows.
+fn group(heading: &'static str, rows: Vec<AnyElement>, theme: &Theme) -> AnyElement {
+    let divider = widgets::fade(theme.border, 0.5);
+    div()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .px_4()
+                .pt_4()
+                .pb_1()
+                .text_xs()
+                .line_height(px(16.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.muted_foreground)
+                .child(heading),
+        )
+        .children(rows.into_iter().enumerate().map(move |(index, row)| {
+            div()
+                .when(index > 0, |row| row.border_t_1().border_color(divider))
+                .child(row)
+        }))
+        .into_any_element()
+}
+
+/// `MicrophoneOrderList` before any device is listed: the system default, in use.
+fn microphone_list(theme: &Theme) -> AnyElement {
+    let success = gpui_kit::Hsla::from(gpui_kit::rgb(0x00_bc_7d));
+    div()
+        .pt_3()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .h(px(38.))
+                .px_3()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(widgets::fade(theme.border, 0.6))
+                .child(
+                    div()
+                        .w(px(12.))
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("1"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.foreground)
+                        .child("System default"),
+                )
+                .child(
+                    div()
+                        .px_1()
+                        .rounded(px(4.))
+                        .bg(success.opacity(0.12))
+                        .text_xs()
+                        .line_height(px(16.))
+                        .text_color(success)
+                        .child("In use"),
+                )
+                .child(div().flex_1())
+                // The drag handle, then the move buttons and the (empty) remove slot, `icon-xs`.
                 .child(
                     div()
                         .flex()
-                        .gap_2()
-                        .child(
-                            widgets::field(theme, None)
-                                .flex_1()
-                                .h(px(32.))
-                                .child(div().flex_1().child(input)),
+                        .items_center()
+                        .gap(px(2.))
+                        .opacity(0.64)
+                        .child(div().mr(px(10.)).child(icon(
+                            "grip-vertical",
+                            px(14.),
+                            theme.muted_foreground,
+                        )))
+                        .children(["arrow-up", "arrow-down"].map(|name| {
+                            div()
+                                .flex()
+                                .size(px(24.))
+                                .items_center()
+                                .justify_center()
+                                .child(icon(name, px(14.), theme.muted_foreground))
+                        }))
+                        .child(div().size(px(24.))),
+                ),
+        )
+        .into_any_element()
+}
+
+pub fn render(
+    view: &mut SettingsView,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) -> Vec<AnyElement> {
+    let dictionary_field = dictionary_editor(
+        view,
+        "speech-dictionary",
+        "speechCustomWords",
+        theme,
+        window,
+        cx,
+    );
+    let dictionary = Row::new("Your dictionary")
+        .description("Names and terms to spell your way, saved on this device.")
+        .children(div().pb_2().child(dictionary_field))
+        .render(theme);
+    let shared_field = dictionary_editor(
+        view,
+        "speech-project-dictionary",
+        "speechProjectCustomWords",
+        theme,
+        window,
+        cx,
+    );
+    let shortcut_modes = [
+        ("auto", "Auto", "Tap to toggle, hold to talk"),
+        ("hold", "Hold", "Record while held"),
+        ("toggle", "Toggle", "Tap to start, tap to stop"),
+    ];
+    let mode = view.value("voiceShortcutMode", cx);
+    let hint = shortcut_modes
+        .iter()
+        .find(|(value, _, _)| mode == *value)
+        .map_or("Tap to toggle, hold to talk", |(_, _, hint)| hint);
+    let shortcut = view.select(
+        "dictation-shortcut-mode",
+        &mode,
+        shortcut_modes
+            .iter()
+            .map(|(value, label, hint)| {
+                let mut choice = Choice::new(*value, *label);
+                choice.description = Some((*hint).into());
+                choice
+            })
+            .collect(),
+        160.,
+        theme,
+        cx,
+        |this, value, cx| this.update(vec![("voiceShortcutMode", value)], cx),
+    );
+    let advanced = view.advanced(
+        "voice-advanced",
+        vec![
+            group(
+                "Microphone",
+                vec![
+                    Row::new("Microphone")
+                        .description(
+                            "Voice input uses the first connected microphone in this list.",
                         )
-                        .child(
+                        .control(
                             widgets::outline_button(
-                                "speech-add-word",
-                                Some("plus"),
-                                "Add",
+                                "voice-refresh-microphones",
+                                None,
+                                "",
                                 false,
                                 theme,
                             )
-                            .h(px(32.))
-                            .w(px(72.))
-                            .when_else(
-                                can_add,
-                                |button| {
-                                    button.on_click(cx.listener(move |this, _, window, cx| {
-                                        add_words(this, window, cx);
-                                    }))
-                                },
-                                |button| button.opacity(0.64),
-                            ),
-                        ),
-                )
-                .child(chips),
-        )
-        .render(theme);
+                            .w(px(28.))
+                            .opacity(0.64)
+                            .child(icon("refresh-cw", px(14.), theme.foreground))
+                            .into_any_element(),
+                        )
+                        .children(div().pb_2().child(microphone_list(theme)))
+                        .render(theme),
+                    Row::new("Test microphone")
+                        .description(
+                            "Record ten seconds and play it back. The audio stays on this device.",
+                        )
+                        .control(
+                            widgets::outline_button(
+                                "voice-test-microphone",
+                                Some("mic"),
+                                "Record",
+                                false,
+                                theme,
+                            )
+                            .opacity(0.64)
+                            .into_any_element(),
+                        )
+                        .render(theme),
+                    Row::new("Dictation shortcut")
+                        .description(format!("{hint}."))
+                        .control(shortcut)
+                        .render(theme),
+                ],
+                theme,
+            ),
+            group(
+                "Recognition",
+                vec![
+                    view.switch_row(
+                        "speech-silence-filtering",
+                        "Skip silence and background noise before transcribing.",
+                        "speechSilenceFiltering",
+                        theme,
+                        cx,
+                    ),
+                    view.switch_row(
+                        "remove-filler-words",
+                        "Drop \u{201c}um\u{201d} and \u{201c}uh\u{201d} from transcripts.",
+                        "speechRemoveFillerWords",
+                        theme,
+                        cx,
+                    ),
+                ],
+                theme,
+            ),
+            group(
+                "Dictionary",
+                vec![
+                    Row::new("Shared dictionary")
+                        .description("Used by everyone who dictates on this environment.")
+                        .children(div().pb_2().child(shared_field))
+                        .render(theme),
+                ],
+                theme,
+            ),
+        ],
+        theme,
+        cx,
+    );
     let transcription = vec![
         Row::new(title("voice-transcription-destination"))
             .description("Where your speech is turned into text.")
@@ -176,6 +398,7 @@ pub fn render(
             )
             .control(widgets::switch("speech-cleanup", false, true, theme))
             .render(theme),
+        advanced,
     ];
     let read_aloud = vec![
         Row::new("Speech provider")
@@ -185,26 +408,8 @@ pub fn render(
             .control(inert_select("volume-x", "Off", theme))
             .render(theme),
     ];
-    let _ = FontWeight::MEDIUM;
     vec![
         page_section("voice-transcription", "Transcription", transcription, theme),
         page_section("read-aloud-section", "Read aloud", read_aloud, theme),
     ]
 }
-
-trait WhenElse: Sized {
-    fn when_else(
-        self,
-        condition: bool,
-        then: impl FnOnce(Self) -> Self,
-        otherwise: impl FnOnce(Self) -> Self,
-    ) -> Self {
-        if condition {
-            then(self)
-        } else {
-            otherwise(self)
-        }
-    }
-}
-
-impl<T> WhenElse for T {}

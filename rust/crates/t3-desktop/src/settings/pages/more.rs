@@ -162,30 +162,28 @@ pub fn about(
                 div()
                     .flex()
                     .gap_2()
-                    .child(
-                        widgets::outline_button(
-                            "mobile-ios",
-                            Some("apple"),
-                            "iPhone and iPad",
-                            false,
-                            theme,
-                        )
-                        .on_click(open_url(
-                            "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824",
-                        )),
-                    )
-                    .child(
-                        widgets::outline_button(
-                            "mobile-android",
-                            Some("android"),
-                            "Android",
-                            false,
-                            theme,
-                        )
-                        .on_click(open_url(
-                            "https://play.google.com/store/apps/details?id=com.t3tools.t3code",
-                        )),
-                    ),
+                    .child(store_button(
+                        view,
+                        "ios",
+                        "apple",
+                        "iPhone and iPad",
+                        "App Store",
+                        "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824",
+                        &super::store_qr::APP_STORE,
+                        theme,
+                        cx,
+                    ))
+                    .child(store_button(
+                        view,
+                        "android",
+                        "android",
+                        "Android",
+                        "Google Play",
+                        "https://play.google.com/store/apps/details?id=com.t3tools.t3code",
+                        &super::store_qr::GOOGLE_PLAY,
+                        theme,
+                        cx,
+                    )),
             )
             .render(theme),
         Row::new(title("welcome-page"))
@@ -636,4 +634,83 @@ pub fn licenses(
         )
         .into_any_element(),
     ]
+}
+
+/// A store button and its popover: the store, a QR code of its link and a button that opens it.
+#[allow(clippy::too_many_arguments)]
+fn store_button(
+    view: &SettingsView,
+    key: &str,
+    glyph: &'static str,
+    label: &'static str,
+    store: &'static str,
+    url: &'static str,
+    code: &'static [&'static str],
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let menu_id = SharedString::from(format!("mobile-{key}"));
+    let open = view.open_menu.as_ref() == Some(&menu_id);
+    let popover = open.then(|| {
+        gpui_kit::deferred(
+            div().absolute().top(px(32.)).right_0().child(
+                crate::ui::popup(theme)
+                    .id(SharedString::from(format!("mobile-{key}-popover")))
+                    .p_4()
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.open_menu = None;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_3()
+                            .whitespace_nowrap()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .line_height(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child(store),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .line_height(px(16.))
+                                    .text_color(theme.muted_foreground)
+                                    .child("Scan with your phone camera."),
+                            )
+                            .child(
+                                div()
+                                    .p(px(6.))
+                                    .rounded(px(10.))
+                                    .bg(gpui_kit::white())
+                                    .child(super::store_qr::code(code, 128., 1, gpui_kit::black())),
+                            )
+                            .child(
+                                widgets::outline_button(
+                                    SharedString::from(format!("mobile-{key}-open")),
+                                    None,
+                                    format!("Open {store}"),
+                                    false,
+                                    theme,
+                                )
+                                .on_click(move |_, _, cx| cx.open_url(url)),
+                            ),
+                    ),
+            ),
+        )
+        .with_priority(1)
+    });
+    div()
+        .relative()
+        .child(
+            widgets::outline_button(menu_id.clone(), Some(glyph), label, false, theme)
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx))),
+        )
+        .children(popover)
+        .into_any_element()
 }

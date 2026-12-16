@@ -184,9 +184,11 @@ pub fn environments(
             .child(map_canvas(view, &label, theme, cx))
             .child(map_footer(view, theme, cx))
             .child(
+                // The machine list under its count: one row per machine past this one.
                 div()
                     .px_4()
-                    .py_3()
+                    .pt_3()
+                    .pb(px(45.))
                     .border_t_1()
                     .border_color(widgets::fade(theme.border, 0.5))
                     .child(
