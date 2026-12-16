@@ -34,11 +34,7 @@ pub fn over(top: Hsla, bottom: Hsla) -> Hsla {
 
 /// `bg-sidebar` behind the settings navigation.
 pub fn nav_bg(theme: &Theme) -> Hsla {
-    if theme.is_dark() {
-        gpui_kit::rgb(0x11_11_11).into()
-    } else {
-        theme.sidebar
-    }
+    theme.settings_nav
 }
 
 /// `shadow-xs/5`.

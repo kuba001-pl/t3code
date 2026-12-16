@@ -1032,11 +1032,7 @@ impl SettingsView {
                             .font_weight(FontWeight::MEDIUM)
                             .cursor_pointer()
                             .when(is_active, |row| {
-                                row.bg(if theme.is_dark() {
-                                    gpui_kit::white().opacity(0.031)
-                                } else {
-                                    theme.sidebar_row_active
-                                })
+                                row.bg(theme.sidebar_row_selected)
                                 .text_color(theme.sidebar_foreground)
                             })
                             .when(!is_active, |row| {

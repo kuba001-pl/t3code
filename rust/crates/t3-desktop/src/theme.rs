@@ -41,6 +41,12 @@ pub struct Theme {
     pub sidebar_row_hover: Hsla,
     /// `--sidebar-row-active`: the open thread's card.
     pub sidebar_row_active: Hsla,
+    /// `--sidebar-row-selected`: the settings nav's current page.
+    pub sidebar_row_selected: Hsla,
+    /// The settings nav: `--sidebar` outside the app sidebar's own dark override.
+    pub settings_nav: Hsla,
+    /// `--ring`: focus and picked-option rings.
+    pub ring: Hsla,
     /// `--secondary-label`: card metadata lines.
     pub secondary_label: Hsla,
     /// `--sidebar-icon-color`.
@@ -156,6 +162,9 @@ impl Theme {
             sidebar_muted_foreground: hex(0xa3_a3_a3),
             sidebar_row_hover: alpha(0xf1_f3_f7, 0.08),
             sidebar_row_active: alpha(0xf1_f3_f7, 0.11),
+            sidebar_row_selected: alpha(0xff_ff_ff, 0.031),
+            settings_nav: hex(0x11_11_11),
+            ring: hex(0x34_6b_f1),
             secondary_label: hex(0x8f_8f_8f),
             sidebar_icon: hex(0x8b_8b_8b),
             sidebar_border: alpha(0xff_ff_ff, 0.08),
@@ -194,6 +203,9 @@ impl Theme {
             sidebar_muted_foreground: hex(0x71_71_7a),
             sidebar_row_hover: hex(0xfc_fc_fc),
             sidebar_row_active: hex(0xff_ff_ff),
+            sidebar_row_selected: hex(0xff_ff_ff),
+            settings_nav: hex(0xfa_fa_fa),
+            ring: hex(0x1b_4e_d8),
             secondary_label: hex(0x71_71_7a),
             sidebar_icon: hex(0x7e_7e_86),
             sidebar_border: hex(0xe4_e4_e7),
@@ -327,10 +339,13 @@ impl Theme {
         set(&mut theme.warning, "warning");
         set(&mut theme.warning_foreground, "warningForeground");
         set(&mut theme.sidebar, "sidebar");
+        set(&mut theme.settings_nav, "sidebar");
         set(&mut theme.sidebar_foreground, "sidebarForeground");
         set(&mut theme.sidebar_muted_foreground, "sidebarMutedForeground");
         set(&mut theme.sidebar_row_hover, "sidebarRowHover");
         set(&mut theme.sidebar_row_active, "sidebarRowActive");
+        set(&mut theme.sidebar_row_selected, "sidebarRowSelected");
+        set(&mut theme.ring, "focus");
         set(&mut theme.sidebar_border, "sidebarBorder");
         set(&mut theme.secondary_label, "secondaryLabel");
         set(&mut theme.code_background, "codeBackground");

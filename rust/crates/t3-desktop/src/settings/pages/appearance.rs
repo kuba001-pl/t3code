@@ -156,7 +156,7 @@ fn mode_card(
         .when(selected, |card| {
             card.border_2()
                 .p(px(8.))
-                .border_color(theme.primary)
+                .border_color(theme.ring)
                 .bg(theme.foreground.opacity(0.012))
         })
         .when(!selected, |card| {
@@ -262,7 +262,7 @@ fn theme_card(
                         .size(px(65.))
                         .rounded_full()
                         .border_2()
-                        .border_color(theme.primary),
+                        .border_color(theme.ring),
                 )
                 .child(
                     div()
