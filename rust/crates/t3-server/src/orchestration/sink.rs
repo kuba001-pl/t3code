@@ -531,6 +531,33 @@ fn touches_thread(kind: &str) -> bool {
     !(kind.starts_with("thread.") || kind.starts_with("provider-session."))
 }
 
+/// `keepRecordedRunField` / `keepRecordedRunOutput`: a lifecycle write carries the run as it
+/// was read, so fields other writes own (the completion cohort, cut background work, the
+/// explicit-queue mark, a submitted output) keep their recorded value when it leaves them out.
+static KEEP_RECORDED_RUN_FIELDS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let keep = |payload: String, path: &str| {
+        format!(
+            "CASE WHEN json_type(excluded.payload_json, '{path}') IS NULL
+               AND json_type(orchestration_v2_projection_runs.payload_json, '{path}') IS NOT NULL
+             THEN json_set({payload}, '{path}', orchestration_v2_projection_runs.payload_json -> '{path}')
+             ELSE {payload} END"
+        )
+    };
+    let fields = keep(
+        keep(
+            keep("excluded.payload_json".into(), "$.delegatedCompletion"),
+            "$.restartCancelledBackgroundWork",
+        ),
+        "$.explicitQueue",
+    );
+    format!(
+        "CASE WHEN json_type(orchestration_v2_projection_runs.payload_json, '$.output') IS NOT NULL
+         THEN json_set({fields}, '$.output',
+           json_extract(orchestration_v2_projection_runs.payload_json, '$.output'))
+         ELSE {fields} END"
+    )
+});
+
 /// `ProjectionStore.apply` for the event types this server emits.
 pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
     if event.kind == "thread.visit-recorded" {
@@ -629,7 +656,8 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
         }
         "run.created" | "run.updated" => {
             connection.execute(
-                "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider,
+                &format!(
+                    "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider,
                    provider_instance_id, provider_thread_id, status, requested_at, completed_at,
                    payload_json)
                  VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -638,7 +666,9 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
                    provider_instance_id = excluded.provider_instance_id,
                    provider_thread_id = excluded.provider_thread_id, status = excluded.status,
                    requested_at = excluded.requested_at, completed_at = excluded.completed_at,
-                   payload_json = excluded.payload_json",
+                   payload_json = {}",
+                    *KEEP_RECORDED_RUN_FIELDS
+                ),
                 params![
                     text(p, "id"),
                     text(p, "threadId"),

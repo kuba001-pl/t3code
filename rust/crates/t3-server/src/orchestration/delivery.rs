@@ -108,6 +108,48 @@ pub fn background_holds(tasks: &Value) -> bool {
     })
 }
 
+/// `wakeWorkStartedAt`: a run a wake (a notice, a delegated result, a continuation, or a child's
+/// message) starts continues the thread's work, so it keeps when that work started.
+/// `delivery` is `immediate`, `automatic-queue` or `explicit-queue`.
+pub fn wake_work_started_at(
+    connection: &Connection,
+    thread_id: &str,
+    trigger: &Value,
+    restart_continuation: bool,
+    delivery: &str,
+) -> Result<Option<Value>, Refusal> {
+    let present = |key: &str| trigger.get(key).is_some_and(|v| !v.is_null());
+    let sender = str_field(trigger, "senderThreadId");
+    let child_message = trigger["createdBy"] == "agent"
+        && trigger["creationSource"] == "mcp"
+        && sender.is_some()
+        && (delivery == "automatic-queue"
+            || (delivery == "immediate"
+                && subagents(connection, thread_id)?.iter().any(|task| {
+                    task["origin"] == "app_owned" && task["childThreadId"].as_str() == sender
+                })));
+    if !present("notification") && !present("delegatedCompletion") && !restart_continuation && !child_message
+    {
+        return Ok(None);
+    }
+    let previous = runs(connection, thread_id)?
+        .into_iter()
+        .filter(|run| !run["startedAt"].is_null())
+        .max_by_key(|run| {
+            (
+                super::date_ms(run, "startedAt").unwrap_or_default(),
+                run["ordinal"].as_i64().unwrap_or_default(),
+            )
+        });
+    Ok(previous.map(|run| {
+        ["workStartedAt", "startedAt", "requestedAt"]
+            .iter()
+            .map(|key| run[*key].clone())
+            .find(|value| !value.is_null())
+            .unwrap_or(Value::Null)
+    }))
+}
+
 /// The child records `delegatedTaskProgress` reads.
 pub struct ChildControls {
     pub thread: Value,

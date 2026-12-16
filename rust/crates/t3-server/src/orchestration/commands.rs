@@ -1122,7 +1122,26 @@ pub fn decide_message_dispatch(
         .driver(driver.as_deref())
         .instance(Some(&instance_id)),
     );
-    events.extend(start.events(None));
+    let mut run_events = start.events(None);
+    let trigger = json!({
+        "createdBy": message_actor(command),
+        "creationSource": creation_source,
+        "senderThreadId": command.extra.get("senderThreadId"),
+        "notification": command.extra.get("notification"),
+        "delegatedCompletion": command.extra.get("delegatedCompletion"),
+    });
+    if let Some(started) = super::delivery::wake_work_started_at(
+        connection,
+        thread_id,
+        &trigger,
+        command.extra.contains_key("restartContinuationOfRunId"),
+        "immediate",
+    )? && let Some(created) = run_events.iter_mut().find(|e| e.kind == "run.created")
+    {
+        created.payload["workStartedAt"] = started;
+        created.payload = canonical_run(created.payload.take());
+    }
+    events.extend(run_events);
     if let Some(scope) = scope.as_mut() {
         scope["runId"] = json!(run);
         scope["nodeId"] = json!(node);
@@ -1651,6 +1670,21 @@ pub fn decide_start_next_queued(
     run["queuePosition"] = Value::Null;
     run["startedAt"] = Value::Null;
     run["contextHandoffId"] = Value::Null;
+    let delivery = if queued["queueHeld"] == true {
+        "explicit-queue"
+    } else {
+        "automatic-queue"
+    };
+    if let Some(started) = super::delivery::wake_work_started_at(
+        connection,
+        thread_id,
+        &message,
+        queued.get("restartContinuationOfRunId").is_some(),
+        delivery,
+    )? {
+        run["workStartedAt"] = started;
+    }
+    let run = canonical_run(run);
     let tag = |event: Event| {
         event
             .run(Some(&run_id))
