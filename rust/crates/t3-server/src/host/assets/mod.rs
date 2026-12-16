@@ -7,13 +7,14 @@ mod decode;
 mod favicon;
 mod files;
 mod issue;
-mod mime;
+pub(crate) mod claim;
+pub(crate) mod mime;
 mod mime_db;
 mod persist;
 mod resolve;
 mod serve;
 mod signer;
-mod store;
+pub(crate) mod store;
 mod tool_images;
 mod upload;
 

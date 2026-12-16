@@ -122,6 +122,25 @@ pub fn create_pending_id(extension: Option<&str>) -> String {
     )
 }
 
+/// `createAttachmentId`: a thread's own id for a file it claims.
+pub fn create_id(thread_id: &str, extension: Option<&str>) -> Option<String> {
+    Some(format!(
+        "{}-{}{}",
+        safe_thread_segment(thread_id)?,
+        uuid::Uuid::new_v4(),
+        id_extension_suffix(extension)
+    ))
+}
+
+/// `parseAttachmentUuid`.
+pub fn attachment_uuid(id: &str) -> Option<String> {
+    let normalized = normalized_id(id)?;
+    ATTACHMENT_ID
+        .captures(&normalized)?
+        .get(2)
+        .map(|m| m.as_str().to_lowercase())
+}
+
 /// `toSafeThreadAttachmentSegment`.
 pub fn safe_thread_segment(thread_id: &str) -> Option<String> {
     let lower = thread_id.trim().to_lowercase();

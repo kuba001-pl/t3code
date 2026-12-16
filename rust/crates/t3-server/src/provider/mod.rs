@@ -10,6 +10,7 @@
 pub mod acp;
 pub mod acp_adapter;
 pub mod acp_flavor;
+pub mod attachments;
 pub mod child;
 mod rollback;
 pub use rollback::RollbackTarget;
@@ -238,6 +239,8 @@ pub(crate) struct RunStartContext {
     pub session_payload: Option<Value>,
     pub cwd: String,
     pub text: String,
+    /// The user message's attachments (`message.attachments`).
+    pub attachments: Vec<Value>,
     pub runtime_mode: String,
     pub interaction_mode: String,
     pub provider_turn_ordinal: i64,
@@ -334,7 +337,7 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
     )
     .map_err(|refusal| failed(refusal.0))?;
     let cwd = str_field(&thread, "worktreePath").map_or(root_dir, str::to_owned);
-    let text: String = connection
+    let message = connection
         .query_row(
             "SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id = ?1",
             [str_field(&run, "userMessageId").unwrap_or_default()],
@@ -342,11 +345,12 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
         )
         .optional()?
         .and_then(|payload| parse_payload(&payload).ok())
-        .and_then(|message| str_field(&message, "text").map(str::to_owned))
-        .unwrap_or_default();
+        .unwrap_or(Value::Null);
+    let attachments = attachments::of_message(&message);
+    let text = str_field(&message, "text").unwrap_or_default().to_owned();
     // A turn asked for a result is told its shape and how to hand it back.
     let text = match run.get("outputSchema").filter(|schema| schema.is_object()) {
-        Some(schema) if !crate::orchestration::output::is_provider_command(&text, 0) => format!(
+        Some(schema) if !crate::orchestration::output::is_provider_command(&text, attachments.len()) => format!(
             "{text}\n\n{}",
             crate::orchestration::output::instructions(schema)
         ),
@@ -376,6 +380,7 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
         session_payload,
         cwd,
         text,
+        attachments,
         provider_turn_ordinal,
         project_id: str_field(&thread, "projectId")
             .unwrap_or_default()
