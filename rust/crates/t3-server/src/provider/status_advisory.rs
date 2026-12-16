@@ -100,6 +100,20 @@ pub(super) async fn pi(binary: &str, version: Option<&str>, installed: bool) -> 
     )
 }
 
+/// OpenCode 2.x (`openCodeUpdateFor("v2")`): the npm `@opencode/cli` release names the latest;
+/// an install T3 cannot attribute to a package manager is updated by whatever installed it.
+pub(super) async fn opencode(binary: &str, version: Option<&str>, installed: bool) -> Value {
+    let install = Install::of(binary);
+    let latest = if installed && version.is_some() {
+        fetch_json("https://registry.npmjs.org/@opencode%2fcli/latest")
+            .await
+            .and_then(|manifest| manifest["version"].as_str().map(str::to_owned))
+    } else {
+        None
+    };
+    version_advisory(version, latest.as_deref(), None, install.real_text().as_deref())
+}
+
 /// The official Muse launcher refreshes its own install when asked to (`MUSE_SYNC_UPDATE`).
 fn muse_launcher_update(install: &Install, channel: Option<&str>) -> Option<String> {
     let real = install.real.as_ref()?;

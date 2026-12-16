@@ -233,7 +233,7 @@ fn runnable(driver: &str, config: &Value) -> bool {
     match driver {
         "codex" | "claudeAgent" => true,
         "acpRegistry" => str_field(config, "commandPath").is_some(),
-        "fx" | "kiro" | "pi" | "muse" | "cursor" => true,
+        "fx" | "kiro" | "pi" | "muse" | "cursor" | "opencode" => true,
         _ => false,
     }
 }
@@ -357,6 +357,7 @@ async fn probe_instance(placeholder: Value, instance: &Value, cwd: &Path) -> Val
             "pi" => super::status_pi::probe_pi(instance, cwd).await,
             "muse" => super::status_muse::probe_muse(instance, cwd).await,
             "cursor" => super::status_cursor::probe_cursor(&instance_id, instance).await,
+            "opencode" => super::status_opencode::probe_opencode(&instance_id, instance, cwd).await,
             _ => probe_binary_only(&driver, config, cwd).await,
         }
     })

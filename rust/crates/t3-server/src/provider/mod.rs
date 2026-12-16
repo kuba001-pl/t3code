@@ -26,6 +26,9 @@ pub mod instructions;
 pub mod mcp;
 pub mod mcp_bridge;
 pub mod muse;
+pub mod opencode;
+pub mod opencode_adapter;
+pub mod opencode_server;
 pub mod muse_adapter;
 pub(crate) mod muse_rpc;
 pub mod pi;
@@ -38,6 +41,7 @@ mod status_cursor;
 mod status_flavors;
 mod status_merge;
 mod status_muse;
+mod status_opencode;
 mod status_pi;
 pub mod stream_json;
 pub mod streaming;
@@ -91,7 +95,7 @@ fn failed(message: impl Into<String>) -> ProviderError {
 /// The provider session id a thread binds to: one shared session per instance for providers that
 /// serve many threads from one process (`IdAllocator.derive.providerSession`), else one per thread.
 pub fn session_id_for(driver: &str, instance_id: &str, thread_id: &str) -> String {
-    if driver == "codex" {
+    if driver == "codex" || driver == "opencode" {
         format!("provider-session:provider-instance:{instance_id}:shared")
     } else {
         ids::provider_session(instance_id, thread_id)
@@ -210,6 +214,7 @@ pub struct Providers {
     pi: pi::Sessions,
     muse: muse::Sessions,
     cursor: cursor::Sessions,
+    opencode: opencode::Sessions,
     /// Provider status probes for the config's provider list.
     pub status: Arc<status::Status>,
     /// Thread-bound credentials for T3's own MCP server.
@@ -560,6 +565,7 @@ impl Providers {
             pi: pi::Sessions::default(),
             muse: muse::Sessions::default(),
             cursor: cursor::Sessions::default(),
+            opencode: opencode::Sessions::default(),
             status,
             mcp: Arc::default(),
             closing: AtomicBool::new(false),
@@ -607,6 +613,7 @@ impl Providers {
             "pi" => pi::start_turn(self, start, run_id).await,
             "muse" => muse::start_turn(self, start, run_id).await,
             "cursor" => cursor::start_turn(self, start, run_id).await,
+            "opencode" => opencode::start_turn(self, start, run_id).await,
             _ => self.start_acp_turn(start, run_id, &driver).await,
         }
     }
@@ -1114,6 +1121,10 @@ impl Providers {
                 .muse
                 .respond(provider_session_id, request_id, decision, answers)
                 .await?
+            || self
+                .opencode
+                .respond(provider_session_id, request_id, decision, answers)
+                .await?
         {
             return Ok(());
         }
@@ -1171,6 +1182,13 @@ impl Providers {
         {
             return Ok(());
         }
+        if let Some(result) = self
+            .opencode
+            .interrupt(provider_session_id, provider_turn_id)
+            .await
+        {
+            return result.map_err(failed);
+        }
         let session = self.sessions.lock().await.get(provider_session_id).cloned();
         if let Some(active) = session.and_then(|session| lock(&session.active).clone())
             && active.provider_turn_id == provider_turn_id
@@ -1195,8 +1213,16 @@ impl Providers {
         &self,
         provider_session_id: &str,
         provider_turn_id: &str,
+        message_id: &str,
         text: &str,
     ) -> Result<(), String> {
+        if let Some(result) = self
+            .opencode
+            .steer(provider_session_id, provider_turn_id, message_id, text)
+            .await
+        {
+            return result;
+        }
         match self
             .cursor
             .steer(provider_session_id, provider_turn_id, text)
@@ -1213,6 +1239,7 @@ impl Providers {
     pub async fn live_session_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.sessions.lock().await.keys().cloned().collect();
         ids.extend(self.cursor.live_ids().await);
+        ids.extend(self.opencode.live_ids().await);
         ids
     }
 
@@ -1290,6 +1317,7 @@ impl Providers {
             && !self.pi.detach(provider_session_id).await
             && !self.muse.detach(provider_session_id).await
             && !self.cursor.detach(provider_session_id).await
+            && !self.opencode.detach(provider_session_id, thread_id).await
         {
             let session = self.sessions.lock().await.remove(provider_session_id);
             if let Some(session) = session {
@@ -1326,6 +1354,7 @@ impl Providers {
         self.pi.shutdown().await;
         self.muse.shutdown().await;
         self.cursor.shutdown().await;
+        self.opencode.shutdown().await;
     }
 }
 
