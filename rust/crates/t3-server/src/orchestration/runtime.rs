@@ -845,7 +845,16 @@ impl Orchestrator {
                 let settings = self.settings();
                 self.engine
                     .command(owned, move |connection| {
-                        commands::decide_message_dispatch(connection, &c, &live, &settings)
+                        let mut plan =
+                            commands::decide_message_dispatch(connection, &c, &live, &settings)?;
+                        let command = serde_json::to_value(&c).map_err(commands::json_error)?;
+                        super::delegation::record_subagent_followup(
+                            connection,
+                            &command,
+                            &settings,
+                            &mut plan.events,
+                        )?;
+                        Ok(plan)
                     })
                     .await
             }

@@ -2823,7 +2823,7 @@ pub(super) fn json_error(error: serde_json::Error) -> Refusal {
 }
 
 /// `latestExecutedRun`: the latest run that started (`runRanAfter` reduces to ordinal here).
-fn latest_executed_run(runs: &[Value]) -> Option<&Value> {
+pub(super) fn latest_executed_run(runs: &[Value]) -> Option<&Value> {
     runs.iter()
         .filter(|run| {
             let status = str_field(run, "status").unwrap_or_default();
