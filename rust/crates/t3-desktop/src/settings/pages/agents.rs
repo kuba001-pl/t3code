@@ -187,7 +187,12 @@ pub fn projects(
 }
 
 /// A muted control the web has but this client doesn't wire yet (`opacity-64`).
-fn inert(id: &'static str, icon_name: Option<&'static str>, label: &str, theme: &Theme) -> AnyElement {
+fn inert(
+    id: &'static str,
+    icon_name: Option<&'static str>,
+    label: &str,
+    theme: &Theme,
+) -> AnyElement {
     widgets::outline_button(id, icon_name, label.to_owned(), false, theme)
         .opacity(0.64)
         .into_any_element()
@@ -225,7 +230,8 @@ fn project_page(
         move |this, text, cx| {
             let text = text.trim().to_owned();
             if text.is_empty() {
-                this.inputs.retain(|key, _| !key.starts_with("project-name-"));
+                this.inputs
+                    .retain(|key, _| !key.starts_with("project-name-"));
                 crate::toast::show(
                     crate::toast::Toast::new(
                         crate::toast::Kind::Warning,
@@ -249,8 +255,11 @@ fn project_page(
                 session.rpc("projects.mutate", payload, cx, |_, result, cx| {
                     if let Err(error) = result {
                         crate::toast::show(
-                            crate::toast::Toast::new(crate::toast::Kind::Error, "Failed to rename project")
-                                .description(super::request_error(&error)),
+                            crate::toast::Toast::new(
+                                crate::toast::Kind::Error,
+                                "Failed to rename project",
+                            )
+                            .description(super::request_error(&error)),
                             cx,
                         );
                     }
@@ -261,7 +270,9 @@ fn project_page(
     let overview = widgets::group(
         vec![
             Row::new("Name")
-                .description("The shared name for this project group in the sidebar and thread lists.")
+                .description(
+                    "The shared name for this project group in the sidebar and thread lists.",
+                )
                 .control(name)
                 .render(theme),
             Row::new("Project icon")
@@ -286,35 +297,41 @@ fn project_page(
     )
     .into_any_element();
     let defaults: Vec<AnyElement> = vec![
-            Row::new("Model")
-                .description("Model for new threads in this project.")
-                .control(inert("project-model", None, "Default model", theme))
-                .render(theme),
-            Row::new("Workspace")
-                .description("Where new threads in this project start.")
-                .control(
-                    widgets::outline_button("project-workspace", None, "Current checkout", false, theme)
-                        .w(px(160.))
-                        .justify_between()
-                        .child(icon("chevron-down", px(16.), theme.foreground))
-                        .opacity(0.64),
+        Row::new("Model")
+            .description("Model for new threads in this project.")
+            .control(inert("project-model", None, "Default model", theme))
+            .render(theme),
+        Row::new("Workspace")
+            .description("Where new threads in this project start.")
+            .control(
+                widgets::outline_button(
+                    "project-workspace",
+                    None,
+                    "Current checkout",
+                    false,
+                    theme,
                 )
-                .render(theme),
+                .w(px(160.))
+                .justify_between()
+                .child(icon("chevron-down", px(16.), theme.foreground))
+                .opacity(0.64),
+            )
+            .render(theme),
     ];
     let actions: Vec<AnyElement> = vec![
-            div()
-                .px_4()
-                .py_2()
-                .text_sm()
-                .line_height(px(20.))
-                .text_color(theme.muted_foreground)
-                .child("No actions configured.")
-                .into_any_element(),
-            add_action_row(
-                "project-add-action",
-                "Runs in this checkout or its worktree, with an optional shortcut.",
-                theme,
-            ),
+        div()
+            .px_4()
+            .py_2()
+            .text_sm()
+            .line_height(px(20.))
+            .text_color(theme.muted_foreground)
+            .child("No actions configured.")
+            .into_any_element(),
+        add_action_row(
+            "project-add-action",
+            "Runs in this checkout or its worktree, with an optional shortcut.",
+            theme,
+        ),
     ];
     let repositories: Vec<AnyElement> = vec![
             Row::new(environment.clone())
@@ -412,21 +429,18 @@ fn project_page(
         }, cx);
     }));
     let danger: Vec<AnyElement> = vec![
-            Row::new("Remove project")
-                .description("Deletes the project entry and its threads. Files on disk are not touched.")
-                .control(remove)
-                .render(theme),
+        Row::new("Remove project")
+            .description(
+                "Deletes the project entry and its threads. Files on disk are not touched.",
+            )
+            .control(remove)
+            .render(theme),
     ];
     vec![
         overview,
         page_section("project-defaults", "New threads", defaults, theme),
         page_section("project-actions", "Actions", actions, theme),
-        page_section(
-            "project-repositories",
-            "Repositories",
-            repositories,
-            theme,
-        ),
+        page_section("project-repositories", "Repositories", repositories, theme),
         page_section("project-checkouts", "Checkouts", checkouts, theme),
         page_section("project-danger", "Danger", danger, theme),
     ]

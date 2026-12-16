@@ -67,7 +67,10 @@ pub fn theme_half(appearance: Appearance, cx: &mut App) -> Option<String> {
         Appearance::Dark => "dark",
         Appearance::Light => "light",
     };
-    halves.get(key).and_then(|id| id.as_str()).map(str::to_owned)
+    halves
+        .get(key)
+        .and_then(|id| id.as_str())
+        .map(str::to_owned)
 }
 
 pub fn set_appearance(appearance: Appearance, cx: &mut App) {

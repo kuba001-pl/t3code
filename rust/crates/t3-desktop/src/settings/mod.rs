@@ -1038,7 +1038,7 @@ impl SettingsView {
                             .cursor_pointer()
                             .when(is_active, |row| {
                                 row.bg(theme.sidebar_row_selected)
-                                .text_color(theme.sidebar_foreground)
+                                    .text_color(theme.sidebar_foreground)
                             })
                             .when(!is_active, |row| {
                                 row.text_color(muted)
@@ -1239,8 +1239,9 @@ impl SettingsView {
                                     this.scope_machine = index == 1;
                                 }
                                 if id == "scope-project" {
-                                    this.selected_project =
-                                        index.checked_sub(1).and_then(|at| project_ids.get(at).cloned());
+                                    this.selected_project = index
+                                        .checked_sub(1)
+                                        .and_then(|at| project_ids.get(at).cloned());
                                     this.inputs.clear();
                                     this.scratch.clear();
                                 }
@@ -1272,7 +1273,8 @@ impl SettingsView {
         // A project scope manages that project on the Projects page; elsewhere it would write
         // project overrides, which this client doesn't edit yet.
         let on_projects = self.page == Page::Projects;
-        let mut project_options = vec![("All projects".to_owned(), selected_project.is_none(), true)];
+        let mut project_options =
+            vec![("All projects".to_owned(), selected_project.is_none(), true)];
         project_options.extend(projects.into_iter().map(|(id, title)| {
             let selected = self.selected_project.as_ref() == Some(&id);
             (title, selected, on_projects)

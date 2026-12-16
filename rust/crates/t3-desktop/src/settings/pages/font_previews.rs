@@ -53,7 +53,12 @@ pub fn prompt(theme: &Theme, family: &str, size: f32) -> AnyElement {
     let mut parts = words("Use");
     parts.push(chip("box", skill, skill, "frontend-design"));
     parts.extend(words("to fix the flaky test in"));
-    parts.push(chip("pierre-typescript", test_icon, file, "surface.test.ts"));
+    parts.push(chip(
+        "pierre-typescript",
+        test_icon,
+        file,
+        "surface.test.ts",
+    ));
     parts.extend(words("and align the header with"));
     parts.push(chip("pierre-react", react_icon, file, "SettingsPanels.tsx"));
     parts.extend(words("before shipping."));

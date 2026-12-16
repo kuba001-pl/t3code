@@ -26,11 +26,13 @@ pub fn render(
         "usage-source:http" => Some(usage_source(view, true, theme, window, cx)),
         "text-generator" => Some(generator_wizard(view, theme, window, cx)),
         "text-generator-models" => generator_models(view, theme, window, cx),
+        "device-host-ssh" => Some(super::device_host_editor::ssh(view, theme, window, cx)),
+        "device-host-eas" => Some(super::device_host_editor::eas(view, theme, window, cx)),
         _ => None,
     }
 }
 
-fn text(view: &SettingsView, key: &str) -> String {
+pub(super) fn text(view: &SettingsView, key: &str) -> String {
     view.scratch
         .get(key)
         .and_then(Value::as_str)
@@ -38,7 +40,7 @@ fn text(view: &SettingsView, key: &str) -> String {
         .to_owned()
 }
 
-fn put(view: &mut SettingsView, key: &str, value: impl Into<Value>) {
+pub(super) fn put(view: &mut SettingsView, key: &str, value: impl Into<Value>) {
     view.scratch.insert(key.to_owned(), value.into());
 }
 
@@ -62,7 +64,7 @@ fn labeled(label: &str, control: AnyElement, theme: &Theme) -> AnyElement {
 
 /// `Input` (default size, 32px) bound to a scratch key; `SecretInput` when `masked`.
 #[allow(clippy::too_many_arguments)]
-fn input(
+pub(super) fn input(
     view: &mut SettingsView,
     key: &str,
     placeholder: &str,
@@ -93,17 +95,32 @@ fn input(
     {
         state.update(cx, |state, cx| state.set_masked(true, window, cx));
     }
+    let focused = view.inputs.get(key).is_some_and(|state| {
+        gpui_kit::Focusable::focus_handle(state.read(cx), cx).is_focused(window)
+    });
     widgets::field(theme, None)
         .w_full()
         .h(px(32.))
         .px(px(11.))
         .when(disabled, |field| field.opacity(0.64))
+        // `has-focus-visible:border-ring ring-[3px] ring-inset ring-ring/24`.
+        .when(focused, |field| {
+            field
+                .border_color(theme.ring)
+                .shadow(vec![gpui_kit::BoxShadow {
+                    color: theme.ring.opacity(0.24),
+                    offset: gpui_kit::point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(3.),
+                    inset: true,
+                }])
+        })
         .child(div().flex_1().min_w_0().child(field))
         .into_any_element()
 }
 
 /// `Button` (default size, 32px), outline or primary.
-fn button(
+pub(super) fn button(
     id: &str,
     label: &str,
     primary: bool,

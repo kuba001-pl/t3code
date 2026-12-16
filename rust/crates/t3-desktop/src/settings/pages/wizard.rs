@@ -305,6 +305,22 @@ pub fn footer(buttons: Vec<AnyElement>) -> AnyElement {
         .into_any_element()
 }
 
+/// `DialogFooter` (default variant): `border-t bg-muted/72`, rounded with the card.
+pub fn bordered_footer(buttons: Vec<AnyElement>, theme: &Theme) -> AnyElement {
+    div()
+        .flex()
+        .justify_end()
+        .gap_2()
+        .px_6()
+        .py_4()
+        .border_t_1()
+        .border_color(theme.border)
+        .bg(theme.muted.opacity(0.72))
+        .rounded_b(RADIUS_2XL - px(1.))
+        .children(buttons)
+        .into_any_element()
+}
+
 /// `Button size="sm"` (default variant): the primary fill.
 pub fn primary_button(
     id: impl Into<SharedString>,

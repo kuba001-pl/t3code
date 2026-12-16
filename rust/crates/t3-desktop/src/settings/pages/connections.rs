@@ -501,11 +501,7 @@ pub fn access(
         _ => String::new(),
     };
     let clients_open = view.unfolded.contains("access-clients");
-    let revoking_others = view
-        .scratch
-        .get("access-busy")
-        .and_then(Value::as_str)
-        == Some("others");
+    let revoking_others = view.scratch.get("access-busy").and_then(Value::as_str) == Some("others");
     let header = div()
         .id("access-clients-toggle")
         .flex()
@@ -516,7 +512,11 @@ pub fn access(
         .cursor_pointer()
         .on_click(cx.listener(|this, _, _, cx| this.toggle_fold("access-clients", cx)))
         .child(icon(
-            if clients_open { "chevron-down" } else { "chevron-right" },
+            if clients_open {
+                "chevron-down"
+            } else {
+                "chevron-right"
+            },
             px(16.),
             theme.muted_foreground,
         ))
@@ -548,7 +548,11 @@ pub fn access(
             widgets::outline_button(
                 "access-revoke",
                 None,
-                if revoking_others { "Revoking…" } else { "Revoke others" },
+                if revoking_others {
+                    "Revoking…"
+                } else {
+                    "Revoke others"
+                },
                 true,
                 theme,
             )
@@ -636,8 +640,7 @@ fn auth_post(
             this.scratch.remove("access-busy");
             if let Some(Err(error)) = result {
                 crate::toast::show(
-                    crate::toast::Toast::new(crate::toast::Kind::Error, failure)
-                        .description(error),
+                    crate::toast::Toast::new(crate::toast::Kind::Error, failure).description(error),
                     cx,
                 );
             }
@@ -691,7 +694,11 @@ fn meta_line(bits: Vec<String>, record: &Value, theme: &Theme) -> gpui_kit::Div 
 }
 
 /// `ConnectedClientListRow` and the pairing link rows under "Authorized clients".
-fn access_rows(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsView>) -> Vec<AnyElement> {
+fn access_rows(
+    view: &SettingsView,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> Vec<AnyElement> {
     let Some(Load::Ready(value)) = view.loaded("auth-access") else {
         return Vec::new();
     };
@@ -709,7 +716,9 @@ fn access_rows(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsView
     let mut rows = Vec::new();
     let now = crate::time::now_ms();
     for link in snapshot["pairingLinks"].as_array().into_iter().flatten() {
-        let expires = link["expiresAt"].as_str().and_then(crate::time::parse_iso_ms);
+        let expires = link["expiresAt"]
+            .as_str()
+            .and_then(crate::time::parse_iso_ms);
         if expires.is_some_and(|at| at <= now) {
             continue;
         }
@@ -728,7 +737,11 @@ fn access_rows(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsView
                         .child(status_dot(theme.warning))
                         .child(label),
                 )
-                .description_element(meta_line(vec![format!("Expires in {minutes}m")], link, theme))
+                .description_element(meta_line(
+                    vec![format!("Expires in {minutes}m")],
+                    link,
+                    theme,
+                ))
                 .control(
                     widgets::outline_button(
                         SharedString::from(format!("access-link-revoke-{id}")),
@@ -808,7 +821,9 @@ fn access_rows(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsView
                         .child("This device"),
                 )
             });
-        let mut row = Row::new(label).title_element(title).description_element(meta_line(bits, client, theme));
+        let mut row = Row::new(label)
+            .title_element(title)
+            .description_element(meta_line(bits, client, theme));
         if !current {
             let revoking = busy.as_deref() == Some(session_id.as_str());
             let revoke_id = session_id.clone();

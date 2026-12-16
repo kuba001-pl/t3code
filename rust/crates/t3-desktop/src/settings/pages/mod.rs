@@ -7,12 +7,13 @@ mod chat;
 mod color_picker;
 mod connections;
 mod desktop_only;
+mod device_host_editor;
 mod devices;
 mod diagnostics;
 mod dialogs;
 mod diffs;
-mod general;
 mod font_previews;
+mod general;
 mod keybinding_when;
 mod keybindings;
 mod maintenance;
@@ -83,6 +84,12 @@ pub fn opened(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
         Page::Licenses => load_licenses(view, cx),
         // `scheduledTasks.subscribe`'s first snapshot; a server without it answers with an error.
         Page::Diagnostics => diagnostics::load(view, cx),
+        Page::Devices => view.load_stream(
+            "device-state",
+            "subscribeDeviceState",
+            serde_json::json!({}),
+            cx,
+        ),
         Page::Access => {
             view.load_stream(
                 "auth-access",
@@ -410,6 +417,7 @@ impl SettingsView {
             let live = id.ends_with("-search")
                 || id.starts_with("dialog-")
                 || id.starts_with("kb-when-expr:");
+            let draft = id.starts_with("dialog-");
             let commit = std::rc::Rc::new(commit);
             let last = std::rc::Rc::new(std::cell::RefCell::new(value.to_owned()));
             self.field_subscriptions.push(cx.subscribe_in(
@@ -417,10 +425,20 @@ impl SettingsView {
                 window,
                 move |this, input, event: &gpui_kit::component::input::InputEvent, _, cx| {
                     use gpui_kit::component::input::InputEvent;
-                    if live && matches!(event, InputEvent::Change) {
+                    // Focus and blur too: a dialog field draws its focus ring.
+                    if live
+                        && matches!(
+                            event,
+                            InputEvent::Change | InputEvent::Focus | InputEvent::Blur
+                        )
+                    {
                         cx.notify();
                     }
-                    if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    // A dialog draft keeps every keystroke: an unfocused field shows its draft,
+                    // and focus can leave without a blur (Tab to the next field).
+                    if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. })
+                        || (draft && matches!(event, InputEvent::Change))
+                    {
                         let text = input.read(cx).value().to_string();
                         if *last.borrow() != text {
                             *last.borrow_mut() = text.clone();

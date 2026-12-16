@@ -341,7 +341,10 @@ impl Theme {
         set(&mut theme.sidebar, "sidebar");
         set(&mut theme.settings_nav, "sidebar");
         set(&mut theme.sidebar_foreground, "sidebarForeground");
-        set(&mut theme.sidebar_muted_foreground, "sidebarMutedForeground");
+        set(
+            &mut theme.sidebar_muted_foreground,
+            "sidebarMutedForeground",
+        );
         set(&mut theme.sidebar_row_hover, "sidebarRowHover");
         set(&mut theme.sidebar_row_active, "sidebarRowActive");
         set(&mut theme.sidebar_row_selected, "sidebarRowSelected");

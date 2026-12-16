@@ -32,9 +32,13 @@ fn block(x: f32, y: f32, w: f32, h: f32, color: Hsla, radius: f32) -> Div {
 /// surface, message action. `None` is T3 Code's `STANDARD_THEME_PREVIEW_COLORS`.
 fn preview_colors(id: Option<&str>, dark: bool) -> [u32; 6] {
     let standard = if dark {
-        [0x0a_0a_0a, 0x0f_0f_10, 0x12_12_12, 0x27_27_2a, 0x27_27_2a, 0x8b_9c_ff]
+        [
+            0x0a_0a_0a, 0x0f_0f_10, 0x12_12_12, 0x27_27_2a, 0x27_27_2a, 0x8b_9c_ff,
+        ]
     } else {
-        [0xfc_fc_fc, 0xfa_fa_fa, 0xff_ff_ff, 0xf4_f4_f5, 0xe4_e4_e7, 0x4f_46_e5]
+        [
+            0xfc_fc_fc, 0xfa_fa_fa, 0xff_ff_ff, 0xf4_f4_f5, 0xe4_e4_e7, 0x4f_46_e5,
+        ]
     };
     let Some(roles) = id.and_then(|id| {
         crate::theme::THEMES["themes"]
@@ -47,7 +51,14 @@ fn preview_colors(id: Option<&str>, dark: bool) -> [u32; 6] {
         return standard;
     };
     let mut colors = standard;
-    let keys = ["canvas", "sidebar", "surface", "accentSurface", "messageSurface", "messageAction"];
+    let keys = [
+        "canvas",
+        "sidebar",
+        "surface",
+        "accentSurface",
+        "messageSurface",
+        "messageAction",
+    ];
     for (color, key) in colors.iter_mut().zip(keys) {
         if let Some(value) = roles[key]
             .as_str()
@@ -219,7 +230,11 @@ fn theme_card(
 ) -> AnyElement {
     let slug = id.unwrap_or("t3-code");
     let orb = |mode: usize, cx: &mut Context<SettingsView>| {
-        let (key, icon_name) = if mode == 0 { ("light", "sun") } else { ("dark", "moon") };
+        let (key, icon_name) = if mode == 0 {
+            ("light", "sun")
+        } else {
+            ("dark", "moon")
+        };
         let picked = owners[mode].as_deref() == id;
         let others = owners.clone();
         div()

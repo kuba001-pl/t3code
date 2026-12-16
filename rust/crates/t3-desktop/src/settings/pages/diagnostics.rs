@@ -4,12 +4,12 @@
 //! diagnostics and OpenTelemetry export. Times are read once per render; nothing repaints
 //! on its own.
 
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, linear_color_stop,
     linear_gradient, px, relative, rgb,
 };
-use gpui_kit::prelude::FluentBuilder as _;
 use serde_json::{Value, json};
 
 use crate::assets::MONO_FONT;
@@ -49,7 +49,12 @@ pub fn load(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
         json!({ "windowMs": window, "bucketMs": bucket }),
         cx,
     );
-    view.load("process-diagnostics", "server.getProcessDiagnostics", json!({}), cx);
+    view.load(
+        "process-diagnostics",
+        "server.getProcessDiagnostics",
+        json!({}),
+        cx,
+    );
     let (window, bucket) = window_of(view, "diag-history-window", &HISTORY_WINDOWS);
     view.load(
         "process-history",
@@ -57,7 +62,12 @@ pub fn load(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
         json!({ "windowMs": window, "bucketMs": bucket }),
         cx,
     );
-    view.load("trace-diagnostics", "server.getTraceDiagnostics", json!({}), cx);
+    view.load(
+        "trace-diagnostics",
+        "server.getTraceDiagnostics",
+        json!({}),
+        cx,
+    );
 }
 
 fn window_of(view: &SettingsView, key: &str, windows: &[(i64, i64); 4]) -> (i64, i64) {
@@ -96,7 +106,11 @@ fn bytes(value: f64) -> String {
             return (two, 2);
         }
         let one = (value * 10.).round() / 10.;
-        if one < 100. { (one, 1) } else { (value.round(), 0) }
+        if one < 100. {
+            (one, 1)
+        } else {
+            (value.round(), 0)
+        }
     };
     let mut next = value / 1024.;
     let mut unit = 0;
@@ -165,7 +179,10 @@ fn diagnostics_duration(value: f64) -> String {
         return format!("{} ms", ms as i64);
     }
     let digits = if value >= 10_000. { 1 } else { 2 };
-    format!("{} s", short_number(round_to(value / 1_000., digits), digits as usize))
+    format!(
+        "{} s",
+        short_number(round_to(value / 1_000., digits), digits as usize)
+    )
 }
 
 fn window_label(window: i64) -> String {
@@ -239,12 +256,19 @@ fn read_at(load: Option<&Load>) -> Option<String> {
 /// `tracking-*`: GPUI has no letter spacing, so each glyph gets its own box. Layout rounds
 /// each glyph box up, which the spacing gives back.
 fn tracked(text: &str, spacing: f32) -> Div {
-    div().flex().flex_none().children(text.chars().map(move |ch| {
-        div()
-            .flex_none()
-            .mr(px(spacing - 0.85))
-            .child(if ch == ' ' { "\u{a0}".to_owned() } else { ch.to_string() })
-    }))
+    div()
+        .flex()
+        .flex_none()
+        .children(text.chars().map(move |ch| {
+            div()
+                .flex_none()
+                .mr(px(spacing - 0.85))
+                .child(if ch == ' ' {
+                    "\u{a0}".to_owned()
+                } else {
+                    ch.to_string()
+                })
+        }))
 }
 
 /// `text-3xs`/`text-2xs font-semibold uppercase tracking-widest`.
@@ -328,7 +352,11 @@ fn refresh_button(
         .rounded(px(6.))
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .child(icon("refresh-cw", px(if size <= 20. { 12. } else { 14. }), theme.muted_foreground))
+        .child(icon(
+            "refresh-cw",
+            px(if size <= 20. { 12. } else { 14. }),
+            theme.muted_foreground,
+        ))
         .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
         .into_any_element()
 }
@@ -406,45 +434,52 @@ fn stats_grid(cells: Vec<(&str, String, bool, Option<Hsla>)>, theme: &Theme) -> 
     let count = cells.len();
     div()
         .flex()
-        .children(cells.into_iter().enumerate().map(|(index, (label, value, info, tone))| {
-            div()
-                .w(relative(1. / count as f32))
-                .min_w_0()
-                .px_5()
-                .py_3()
-                .when(index > 0, |cell| cell.border_l_1().border_color(hairline(theme, 0.6)))
-                .child(
+        .children(
+            cells
+                .into_iter()
+                .enumerate()
+                .map(|(index, (label, value, info, tone))| {
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .text_size(px(11.))
-                        .line_height(px(16.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(muted(theme, 0.7))
-                        .child(tracked(&label.to_uppercase(), 1.1))
-                        .when(info, |row| {
-                            row.child(
-                                div()
-                                    .flex()
-                                    .size(px(14.))
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icon("info", px(12.), muted(theme, 0.6))),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .mt_1()
-                        .text_lg()
-                        .line_height(px(28.))
-                        .font_family(MONO_FONT)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tone.unwrap_or(theme.foreground))
-                        .child(value),
-                )
-        }))
+                        .w(relative(1. / count as f32))
+                        .min_w_0()
+                        .px_5()
+                        .py_3()
+                        .when(index > 0, |cell| {
+                            cell.border_l_1().border_color(hairline(theme, 0.6))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(px(11.))
+                                .line_height(px(16.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(muted(theme, 0.7))
+                                .child(tracked(&label.to_uppercase(), 1.1))
+                                .when(info, |row| {
+                                    row.child(
+                                        div()
+                                            .flex()
+                                            .size(px(14.))
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon("info", px(12.), muted(theme, 0.6))),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .mt_1()
+                                .text_lg()
+                                .line_height(px(28.))
+                                .font_family(MONO_FONT)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tone.unwrap_or(theme.foreground))
+                                .child(value),
+                        )
+                }),
+        )
         .into_any_element()
 }
 
@@ -488,7 +523,11 @@ struct Column {
 }
 
 const fn col(header: &'static str, width: f32, right: bool) -> Column {
-    Column { header, width, right }
+    Column {
+        header,
+        width,
+        right,
+    }
 }
 
 /// The settings tables: fixed column fractions, a `min-w` that scrolls sideways when the card
@@ -522,7 +561,9 @@ fn table(
         .border_b_1()
         .border_color(hairline(theme, 0.6))
         // The sticky `thead`s are `bg-card`; the attribution table's is not.
-        .when(compact && id != "attribution-table", |header| header.bg(theme.card))
+        .when(compact && id != "attribution-table", |header| {
+            header.bg(theme.card)
+        })
         .text_size(px(header_size))
         .line_height(px(if header_size <= 10. { 14. } else { 16. }))
         .font_weight(FontWeight::SEMIBOLD)
@@ -601,7 +642,11 @@ fn mono(text: String, color: Hsla) -> AnyElement {
 }
 
 fn plain(text: String, color: Hsla) -> AnyElement {
-    div().min_w_0().text_color(color).child(text).into_any_element()
+    div()
+        .min_w_0()
+        .text_color(color)
+        .child(text)
+        .into_any_element()
 }
 
 fn strong(text: String, theme: &Theme) -> AnyElement {
@@ -626,7 +671,12 @@ fn status_badge(label: &str, status: &str, neutral: Option<&str>, theme: &Theme)
         ),
         (None, "healthy") => {
             let green: Hsla = rgb(SUCCESS).into();
-            (theme.success_foreground, green.opacity(0.25), green.opacity(0.1), green)
+            (
+                theme.success_foreground,
+                green.opacity(0.25),
+                green.opacity(0.1),
+                green,
+            )
         }
         (None, "starting" | "degraded") => (
             theme.warning_foreground,
@@ -691,7 +741,12 @@ fn resource_telemetry(
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
     let snapshot = match view.loaded("telemetry") {
-        Some(Load::Ready(value)) => Some(value.get("snapshot").cloned().unwrap_or_else(|| value.clone())),
+        Some(Load::Ready(value)) => Some(
+            value
+                .get("snapshot")
+                .cloned()
+                .unwrap_or_else(|| value.clone()),
+        ),
         _ => None,
     };
     let telemetry_error = match view.loaded("telemetry") {
@@ -703,7 +758,9 @@ fn resource_telemetry(
     let all = &snap["groups"]["allT3"];
     let has = snapshot.is_some();
     let shown = |text: String| if has { text } else { "...".to_owned() };
-    let native_status = snap["health"]["native"]["status"].as_str().unwrap_or("unavailable");
+    let native_status = snap["health"]["native"]["status"]
+        .as_str()
+        .unwrap_or("unavailable");
 
     // Resource monitor.
     let action = div()
@@ -717,9 +774,15 @@ fn resource_telemetry(
             "Waiting for sample",
             theme,
         ))
-        .child(refresh_button("telemetry-refresh", 20., theme, cx, |this, cx| {
-            reload(this, "telemetry", cx);
-        }))
+        .child(refresh_button(
+            "telemetry-refresh",
+            20.,
+            theme,
+            cx,
+            |this, cx| {
+                reload(this, "telemetry", cx);
+            },
+        ))
         .into_any_element();
     let sampling = number(snap, "sampleIntervalMs");
     let footprint = div()
@@ -774,25 +837,90 @@ fn resource_telemetry(
         format!("{count} {}", if count == 1 { one } else { other })
     };
     let stats: Vec<(&str, &str, String, Option<String>, Option<Hsla>)> = vec![
-        ("cpu", "Current CPU", shown(format!("{}%", cpu_percent(number(all, "currentCpuPercent")))),
-            has.then(|| format!("{} observed CPU time", cpu_time(number(all, "cpuTimeMs") / 1_000.))), None),
-        ("memory-stick", "Resident memory", shown(bytes(number(all, "currentRssBytes"))),
-            has.then(|| format!("{} combined process peaks", bytes(number(all, "peakRssBytes")))), None),
-        ("activity", "Process count", shown(format!("{}", number(all, "processCount") as i64)),
-            has.then(|| format!("{} · {}", plural(starts, "start", "starts"), plural(exits, "exit", "exits"))), None),
-        ("hard-drive", "Read throughput", shown(rate(number(all, "ioReadBytesPerSecond"))),
-            has.then(|| format!("{} observed", bytes(number(all, "ioReadBytes")))), None),
-        ("database", "Write throughput", shown(rate(write_rate)),
+        (
+            "cpu",
+            "Current CPU",
+            shown(format!(
+                "{}%",
+                cpu_percent(number(all, "currentCpuPercent"))
+            )),
+            has.then(|| {
+                format!(
+                    "{} observed CPU time",
+                    cpu_time(number(all, "cpuTimeMs") / 1_000.)
+                )
+            }),
+            None,
+        ),
+        (
+            "memory-stick",
+            "Resident memory",
+            shown(bytes(number(all, "currentRssBytes"))),
+            has.then(|| {
+                format!(
+                    "{} combined process peaks",
+                    bytes(number(all, "peakRssBytes"))
+                )
+            }),
+            None,
+        ),
+        (
+            "activity",
+            "Process count",
+            shown(format!("{}", number(all, "processCount") as i64)),
+            has.then(|| {
+                format!(
+                    "{} · {}",
+                    plural(starts, "start", "starts"),
+                    plural(exits, "exit", "exits")
+                )
+            }),
+            None,
+        ),
+        (
+            "hard-drive",
+            "Read throughput",
+            shown(rate(number(all, "ioReadBytesPerSecond"))),
+            has.then(|| format!("{} observed", bytes(number(all, "ioReadBytes")))),
+            None,
+        ),
+        (
+            "database",
+            "Write throughput",
+            shown(rate(write_rate)),
             has.then(|| format!("{} observed", bytes(number(all, "ioWriteBytes")))),
-            if write_rate >= 10. * 1_048_576. { Some(theme.destructive) }
-            else if write_rate >= 1_048_576. { Some(theme.warning_foreground) } else { None }),
-        ("gauge", "CPU speed limit",
+            if write_rate >= 10. * 1_048_576. {
+                Some(theme.destructive)
+            } else if write_rate >= 1_048_576. {
+                Some(theme.warning_foreground)
+            } else {
+                None
+            },
+        ),
+        (
+            "gauge",
+            "CPU speed limit",
             shown(speed_limit.map_or_else(|| "Unknown".to_owned(), |limit| format!("{limit:.0}%"))),
-            has.then(|| format!("{} thermal state", snap["power"]["thermalState"].as_str().unwrap_or("unknown"))),
-            speed_limit.filter(|limit| *limit < 80.).map(|_| theme.warning_foreground)),
+            has.then(|| {
+                format!(
+                    "{} thermal state",
+                    snap["power"]["thermalState"].as_str().unwrap_or("unknown")
+                )
+            }),
+            speed_limit
+                .filter(|limit| *limit < 80.)
+                .map(|_| theme.warning_foreground),
+        ),
     ];
     let divider = hairline(theme, 0.55);
-    let icon_stat = |index: usize, (icon_name, label, value, detail, tone): (&str, &str, String, Option<String>, Option<Hsla>)| {
+    let icon_stat = |index: usize,
+                     (icon_name, label, value, detail, tone): (
+        &str,
+        &str,
+        String,
+        Option<String>,
+        Option<Hsla>,
+    )| {
         div()
             .w(relative(1. / 3.))
             .min_w_0()
@@ -831,7 +959,11 @@ fn resource_telemetry(
             }))
     };
     let mut stats = stats.into_iter().enumerate();
-    let first_row: Vec<_> = stats.by_ref().take(3).map(|(index, stat)| icon_stat(index, stat)).collect();
+    let first_row: Vec<_> = stats
+        .by_ref()
+        .take(3)
+        .map(|(index, stat)| icon_stat(index, stat))
+        .collect();
     let second_row: Vec<_> = stats.map(|(index, stat)| icon_stat(index, stat)).collect();
     let aggregate = |key: &str, label: &str, accent: Hsla, index: usize| {
         let group = &snap["groups"][key];
@@ -857,7 +989,9 @@ fn resource_telemetry(
             .min_w_0()
             .px_5()
             .py_4()
-            .when(index > 0, |cell| cell.border_l_1().border_color(hairline(theme, 0.6)))
+            .when(index > 0, |cell| {
+                cell.border_l_1().border_color(hairline(theme, 0.6))
+            })
             .child(
                 div()
                     .absolute()
@@ -898,15 +1032,28 @@ fn resource_telemetry(
                         div()
                             .flex()
                             .gap_4()
-                            .child(pair("CPU", format!("{}%", cpu_percent(number(group, "currentCpuPercent")))).flex_1())
-                            .child(pair("Memory", bytes(number(group, "currentRssBytes"))).flex_1()),
+                            .child(
+                                pair(
+                                    "CPU",
+                                    format!("{}%", cpu_percent(number(group, "currentCpuPercent"))),
+                                )
+                                .flex_1(),
+                            )
+                            .child(
+                                pair("Memory", bytes(number(group, "currentRssBytes"))).flex_1(),
+                            ),
                     )
                     .child(
                         div()
                             .flex()
                             .gap_4()
-                            .child(pair("Read", rate(number(group, "ioReadBytesPerSecond"))).flex_1())
-                            .child(pair("Write", rate(number(group, "ioWriteBytesPerSecond"))).flex_1()),
+                            .child(
+                                pair("Read", rate(number(group, "ioReadBytesPerSecond"))).flex_1(),
+                            )
+                            .child(
+                                pair("Write", rate(number(group, "ioWriteBytesPerSecond")))
+                                    .flex_1(),
+                            ),
                     ),
             )
     };
@@ -937,29 +1084,51 @@ fn resource_telemetry(
                 .border_t_1()
                 .border_color(hairline(theme, 0.6))
                 .bg(widgets::fade(theme.muted, 0.1))
-                .child(aggregate("backend", "Backend + agents", rgb(SUCCESS).into(), 0))
+                .child(aggregate(
+                    "backend",
+                    "Backend + agents",
+                    rgb(SUCCESS).into(),
+                    0,
+                ))
                 .child(aggregate("electron", "Desktop", rgb(INFO).into(), 1))
                 .child(aggregate("monitor", "Monitor overhead", theme.warning, 2))
         }))
         .into_any_element();
-    let monitor = section("resource-monitor", Some("activity"), "Resource monitor", Some(action), monitor_body, theme);
+    let monitor = section(
+        "resource-monitor",
+        Some("activity"),
+        "Resource monitor",
+        Some(action),
+        monitor_body,
+        theme,
+    );
 
     // Host & collection.
     let needs_retry = (!has && telemetry_error.is_some())
         || matches!(native_status, "degraded" | "unavailable" | "stopped");
     let retrying = view.scratch.contains_key("diag-retrying");
     let retry = needs_retry.then(|| {
-        widgets::outline_button("telemetry-retry", Some("refresh-cw"), "Retry monitor", true, theme)
-            .when(retrying, |button| button.opacity(0.64))
-            .on_click(cx.listener(|this, _, _, cx| {
-                if this.scratch.contains_key("diag-retrying") {
-                    return;
-                }
-                this.scratch.insert("diag-retrying".into(), json!(true));
-                cx.notify();
-                let view = cx.entity().downgrade();
-                this.session.update(cx, |session, cx| {
-                    session.rpc("server.retryResourceTelemetry", json!({}), cx, move |_, result, cx| {
+        widgets::outline_button(
+            "telemetry-retry",
+            Some("refresh-cw"),
+            "Retry monitor",
+            true,
+            theme,
+        )
+        .when(retrying, |button| button.opacity(0.64))
+        .on_click(cx.listener(|this, _, _, cx| {
+            if this.scratch.contains_key("diag-retrying") {
+                return;
+            }
+            this.scratch.insert("diag-retrying".into(), json!(true));
+            cx.notify();
+            let view = cx.entity().downgrade();
+            this.session.update(cx, |session, cx| {
+                session.rpc(
+                    "server.retryResourceTelemetry",
+                    json!({}),
+                    cx,
+                    move |_, result, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.scratch.remove("diag-retrying");
                             match result {
@@ -969,22 +1138,30 @@ fn resource_telemetry(
                                     load(this, cx);
                                 }
                                 Err(error) => crate::toast::show(
-                                    crate::toast::Toast::new(crate::toast::Kind::Error, "Could not restart resource monitor")
-                                        .description(error),
+                                    crate::toast::Toast::new(
+                                        crate::toast::Kind::Error,
+                                        "Could not restart resource monitor",
+                                    )
+                                    .description(error),
                                     cx,
                                 ),
                             }
                             cx.notify();
                         });
-                    });
-                });
-            }))
-            .into_any_element()
+                    },
+                );
+            });
+        }))
+        .into_any_element()
     });
     let power = &snap["power"];
     let known = |key: &str| power[key].as_str().is_some_and(|state| state != "unknown");
     let host_signal = has
-        && (known("onBattery") || known("lowPowerMode") || known("idle") || known("locked") || known("thermalState"));
+        && (known("onBattery")
+            || known("lowPowerMode")
+            || known("idle")
+            || known("locked")
+            || known("thermalState"));
     let column_title = |icon_name: &str, label: &str| {
         div()
             .mb_3()
@@ -1010,7 +1187,9 @@ fn resource_telemetry(
             .justify_between()
             .gap_4()
             .py(px(10.))
-            .when(index > 0, |row| row.border_t_1().border_color(hairline(theme, 0.5)))
+            .when(index > 0, |row| {
+                row.border_t_1().border_color(hairline(theme, 0.5))
+            })
             .child(
                 div()
                     .text_size(px(11.))
@@ -1037,17 +1216,33 @@ fn resource_telemetry(
     };
     let host: Vec<AnyElement> = if host_signal {
         let idle_seconds = power["idleSeconds"].as_f64();
-        let thermal = power["thermalState"].as_str().unwrap_or("unknown").to_owned();
+        let thermal = power["thermalState"]
+            .as_str()
+            .unwrap_or("unknown")
+            .to_owned();
         vec![
-            detail_row(0, "Power source", bool_label("onBattery", "Battery", "External power"), None),
-            detail_row(1, "Low power mode", bool_label("lowPowerMode", "Enabled", "Disabled"), None),
+            detail_row(
+                0,
+                "Power source",
+                bool_label("onBattery", "Battery", "External power"),
+                None,
+            ),
+            detail_row(
+                1,
+                "Low power mode",
+                bool_label("lowPowerMode", "Enabled", "Disabled"),
+                None,
+            ),
             detail_row(
                 2,
                 "Idle",
                 format!(
                     "{}{}",
                     bool_label("idle", "Idle", "Active"),
-                    idle_seconds.map_or(String::new(), |seconds| format!(" · {}s", seconds.round() as i64))
+                    idle_seconds.map_or(String::new(), |seconds| format!(
+                        " · {}s",
+                        seconds.round() as i64
+                    ))
                 ),
                 None,
             ),
@@ -1102,14 +1297,17 @@ fn resource_telemetry(
     let health_source = |index: usize, label: &str, source: &Value| {
         let status = source["status"].as_str().unwrap_or("unavailable");
         let error = some(&source["lastError"]).and_then(Value::as_str);
-        let in_browser = status == "unavailable" && error.is_some_and(|error| error.contains("'web' mode"));
+        let in_browser =
+            status == "unavailable" && error.is_some_and(|error| error.contains("'web' mode"));
         div()
             .flex()
             .items_start()
             .justify_between()
             .gap_4()
             .py_3()
-            .when(index > 0, |row| row.border_t_1().border_color(hairline(theme, 0.5)))
+            .when(index > 0, |row| {
+                row.border_t_1().border_color(hairline(theme, 0.5))
+            })
             .child(
                 div()
                     .min_w_0()
@@ -1134,26 +1332,38 @@ fn resource_telemetry(
                             }),
                     ),
             )
-            .child(status_badge("", status, in_browser.then_some("Desktop only"), theme))
+            .child(status_badge(
+                "",
+                status,
+                in_browser.then_some("Desktop only"),
+                theme,
+            ))
             .into_any_element()
     };
     let collection: Vec<AnyElement> = if has {
-        let sidecar = some(&health["sidecarVersion"]).and_then(Value::as_str).map_or_else(
-            || "Unavailable".to_owned(),
-            |version| {
-                format!(
-                    "{version}{}",
-                    some(&health["sidecarPid"])
-                        .and_then(Value::as_i64)
-                        .map_or(String::new(), |pid| format!(" · PID {pid}"))
-                )
-            },
-        );
+        let sidecar = some(&health["sidecarVersion"])
+            .and_then(Value::as_str)
+            .map_or_else(
+                || "Unavailable".to_owned(),
+                |version| {
+                    format!(
+                        "{version}{}",
+                        some(&health["sidecarPid"])
+                            .and_then(Value::as_i64)
+                            .map_or(String::new(), |pid| format!(" · PID {pid}"))
+                    )
+                },
+            );
         let inaccessible = number(health, "inaccessibleProcessCount") as i64;
         vec![
             health_source(0, "Native process monitor", &health["native"]),
             health_source(1, "Electron main process", &health["desktop"]),
-            detail_row(2, "Collection time", duration_micros(number(health, "collectionDurationMicros")), None),
+            detail_row(
+                2,
+                "Collection time",
+                duration_micros(number(health, "collectionDurationMicros")),
+                None,
+            ),
             detail_row(
                 3,
                 "Process scan",
@@ -1164,9 +1374,19 @@ fn resource_telemetry(
                 ),
                 None,
             ),
-            detail_row(4, "Inaccessible", inaccessible.to_string(), (inaccessible > 0).then_some(theme.warning_foreground)),
+            detail_row(
+                4,
+                "Inaccessible",
+                inaccessible.to_string(),
+                (inaccessible > 0).then_some(theme.warning_foreground),
+            ),
             detail_row(5, "Sidecar", sidecar, None),
-            detail_row(6, "Restarts", (number(health, "restartCount") as i64).to_string(), None),
+            detail_row(
+                6,
+                "Restarts",
+                (number(health, "restartCount") as i64).to_string(),
+                None,
+            ),
         ]
     } else {
         vec![
@@ -1201,7 +1421,14 @@ fn resource_telemetry(
                 .children(collection),
         )
         .into_any_element();
-    let host_section = section("host-collection", Some("gauge"), "Host & collection", retry, host_body, theme);
+    let host_section = section(
+        "host-collection",
+        Some("gauge"),
+        "Host & collection",
+        retry,
+        host_body,
+        theme,
+    );
 
     // Resource timeline.
     let history = match view.loaded("telemetry-history") {
@@ -1225,18 +1452,31 @@ fn resource_telemetry(
             theme,
             cx,
         ))
-        .child(refresh_button("timeline-refresh", 20., theme, cx, |this, cx| {
-            reload(this, "telemetry-history", cx);
-        }))
+        .child(refresh_button(
+            "timeline-refresh",
+            20.,
+            theme,
+            cx,
+            |this, cx| {
+                reload(this, "telemetry-history", cx);
+            },
+        ))
         .into_any_element();
     let buckets: Vec<Value> = history["buckets"].as_array().cloned().unwrap_or_default();
-    let max_cpu = buckets.iter().map(|bucket| number(bucket, "avgCpuPercent")).fold(1f64, f64::max);
+    let max_cpu = buckets
+        .iter()
+        .map(|bucket| number(bucket, "avgCpuPercent"))
+        .fold(1f64, f64::max);
     let max_io = buckets
         .iter()
         .map(|bucket| number(bucket, "ioReadBytes") + number(bucket, "ioWriteBytes"))
         .fold(1f64, f64::max);
     let bar_height = |value: f64, max: f64, minimum: f64| {
-        if value <= 0. { 0. } else { (value / max.max(1.) * 100.).max(minimum) }
+        if value <= 0. {
+            0.
+        } else {
+            (value / max.max(1.) * 100.).max(minimum)
+        }
     };
     let legend = |color: Hsla, label: &str| {
         div()
@@ -1296,9 +1536,18 @@ fn resource_telemetry(
                         .h_full()
                         .items_end()
                         .gap(px(1.))
-                        .child(bar(bar_height(number(bucket, "avgCpuPercent"), max_cpu, 2.), theme.foreground.opacity(0.65)))
-                        .child(bar(bar_height(number(bucket, "ioReadBytes"), max_io, 1.), info.opacity(0.7)))
-                        .child(bar(bar_height(number(bucket, "ioWriteBytes"), max_io, 1.), theme.warning.opacity(0.8)))
+                        .child(bar(
+                            bar_height(number(bucket, "avgCpuPercent"), max_cpu, 2.),
+                            theme.foreground.opacity(0.65),
+                        ))
+                        .child(bar(
+                            bar_height(number(bucket, "ioReadBytes"), max_io, 1.),
+                            info.opacity(0.7),
+                        ))
+                        .child(bar(
+                            bar_height(number(bucket, "ioWriteBytes"), max_io, 1.),
+                            theme.warning.opacity(0.8),
+                        ))
                 })),
         );
     let category = |value: &Value| -> &'static str {
@@ -1328,17 +1577,36 @@ fn resource_telemetry(
         .into_iter()
         .flatten()
         .map(|process| {
-            let name = process["name"].as_str().filter(|name| !name.is_empty()).or(process["command"].as_str()).unwrap_or_default();
+            let name = process["name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .or(process["command"].as_str())
+                .unwrap_or_default();
             vec![
                 strong(name.to_owned(), theme),
                 category_cell(process),
-                mono(cpu_time(number(process, "cpuTimeMs") / 1_000.), theme.foreground),
-                mono(format!("{}%", cpu_percent(number(process, "maxCpuPercent"))), theme.foreground),
+                mono(
+                    cpu_time(number(process, "cpuTimeMs") / 1_000.),
+                    theme.foreground,
+                ),
+                mono(
+                    format!("{}%", cpu_percent(number(process, "maxCpuPercent"))),
+                    theme.foreground,
+                ),
                 mono(bytes(number(process, "peakRssBytes")), theme.foreground),
                 mono(bytes(number(process, "ioReadBytes")), theme.info_foreground),
-                mono(bytes(number(process, "ioWriteBytes")), theme.warning_foreground),
-                mono((number(process, "sampleCount") as i64).to_string(), theme.muted_foreground),
-                mono((number(&process["identity"], "pid") as i64).to_string(), theme.muted_foreground),
+                mono(
+                    bytes(number(process, "ioWriteBytes")),
+                    theme.warning_foreground,
+                ),
+                mono(
+                    (number(process, "sampleCount") as i64).to_string(),
+                    theme.muted_foreground,
+                ),
+                mono(
+                    (number(&process["identity"], "pid") as i64).to_string(),
+                    theme.muted_foreground,
+                ),
             ]
         })
         .collect();
@@ -1361,29 +1629,41 @@ fn resource_telemetry(
                 .child(error)
         }))
         .child(chart)
-        .child(div().border_t_1().border_color(hairline(theme, 0.6)).child(table(
-            "timeline-table",
-            &[
-                col("Process", 0.24, false),
-                col("Category", 0.11, false),
-                col("CPU Time", 0.10, true),
-                col("Peak CPU", 0.10, true),
-                col("Peak Mem", 0.11, true),
-                col("Read", 0.11, true),
-                col("Write", 0.11, true),
-                col("Samples", 0.07, true),
-                col("PID", 0.05, true),
-            ],
-            history_rows,
-            "No retained process samples in this window.",
-            1020.,
-            10.,
-            true,
-            20.,
-            theme,
-        )))
+        .child(
+            div()
+                .border_t_1()
+                .border_color(hairline(theme, 0.6))
+                .child(table(
+                    "timeline-table",
+                    &[
+                        col("Process", 0.24, false),
+                        col("Category", 0.11, false),
+                        col("CPU Time", 0.10, true),
+                        col("Peak CPU", 0.10, true),
+                        col("Peak Mem", 0.11, true),
+                        col("Read", 0.11, true),
+                        col("Write", 0.11, true),
+                        col("Samples", 0.07, true),
+                        col("PID", 0.05, true),
+                    ],
+                    history_rows,
+                    "No retained process samples in this window.",
+                    1020.,
+                    10.,
+                    true,
+                    20.,
+                    theme,
+                )),
+        )
         .into_any_element();
-    let timeline = section("resource-timeline", Some("hard-drive"), "Resource timeline", Some(timeline_action), timeline_body, theme);
+    let timeline = section(
+        "resource-timeline",
+        Some("hard-drive"),
+        "Resource timeline",
+        Some(timeline_action),
+        timeline_body,
+        theme,
+    );
 
     // Live process tree.
     let processes: Vec<Value> = snap["processes"].as_array().cloned().unwrap_or_default();
@@ -1394,7 +1674,10 @@ fn resource_telemetry(
             number(&process["identity"], "startTimeMs") as i64
         )
     };
-    let collapsed = |key: &str| view.unfolded.contains(&format!("diag-tree-collapsed-{key}"));
+    let collapsed = |key: &str| {
+        view.unfolded
+            .contains(&format!("diag-tree-collapsed-{key}"))
+    };
     // `visibleResourceTelemetryProcesses`: hide descendants of collapsed rows; depth-0 rows are roots.
     let mut hidden = std::collections::HashSet::new();
     let mut stack: Vec<i64> = processes
@@ -1403,7 +1686,10 @@ fn resource_telemetry(
         .map(|process| number(&process["identity"], "pid") as i64)
         .collect();
     while let Some(pid) = stack.pop() {
-        for child in processes.iter().filter(|process| number(process, "ppid") as i64 == pid) {
+        for child in processes
+            .iter()
+            .filter(|process| number(process, "ppid") as i64 == pid)
+        {
             if number(child, "depth") as i64 == 0 || !hidden.insert(key_of(child)) {
                 continue;
             }
@@ -1416,7 +1702,9 @@ fn resource_telemetry(
         .map(|process| {
             let key = key_of(process);
             let is_collapsed = collapsed(&key);
-            let has_children = process["childPids"].as_array().is_some_and(|children| !children.is_empty());
+            let has_children = process["childPids"]
+                .as_array()
+                .is_some_and(|children| !children.is_empty());
             let category_key = process["category"].as_str().unwrap_or_default();
             let dot_color: Hsla = if category_key == "resource-monitor" {
                 theme.warning
@@ -1427,12 +1715,18 @@ fn resource_telemetry(
             } else {
                 rgb(SUCCESS).into()
             };
-            let name = process["name"].as_str().filter(|name| !name.trim().is_empty()).map_or_else(
-                || process_name(process["command"].as_str().unwrap_or_default()),
-                str::to_owned,
-            );
+            let name = process["name"]
+                .as_str()
+                .filter(|name| !name.trim().is_empty())
+                .map_or_else(
+                    || process_name(process["command"].as_str().unwrap_or_default()),
+                    str::to_owned,
+                );
             let fold_id = format!("diag-tree-collapsed-{key}");
-            let signalable = matches!(category_key, "server-child" | "provider-root" | "terminal-root");
+            let signalable = matches!(
+                category_key,
+                "server-child" | "provider-root" | "terminal-root"
+            );
             vec![
                 tree_name(
                     SharedString::from(format!("diag-tree-toggle-{key}")),
@@ -1445,14 +1739,35 @@ fn resource_telemetry(
                     move |this, cx| this.toggle_fold(&fold_id, cx),
                 ),
                 category_cell(process),
-                mono(format!("{}%", cpu_percent(number(process, "cpuPercent"))), theme.foreground),
-                mono(cpu_time(number(process, "cpuTimeMs") / 1_000.), theme.foreground),
+                mono(
+                    format!("{}%", cpu_percent(number(process, "cpuPercent"))),
+                    theme.foreground,
+                ),
+                mono(
+                    cpu_time(number(process, "cpuTimeMs") / 1_000.),
+                    theme.foreground,
+                ),
                 mono(bytes(number(process, "residentBytes")), theme.foreground),
-                mono(rate(number(process, "ioReadBytesPerSecond")), theme.info_foreground),
-                mono(rate(number(process, "ioWriteBytesPerSecond")), theme.warning_foreground),
-                mono(bytes(number(process, "ioReadBytes")), theme.muted_foreground),
-                mono(bytes(number(process, "ioWriteBytes")), theme.muted_foreground),
-                mono((number(&process["identity"], "pid") as i64).to_string(), theme.muted_foreground),
+                mono(
+                    rate(number(process, "ioReadBytesPerSecond")),
+                    theme.info_foreground,
+                ),
+                mono(
+                    rate(number(process, "ioWriteBytesPerSecond")),
+                    theme.warning_foreground,
+                ),
+                mono(
+                    bytes(number(process, "ioReadBytes")),
+                    theme.muted_foreground,
+                ),
+                mono(
+                    bytes(number(process, "ioWriteBytes")),
+                    theme.muted_foreground,
+                ),
+                mono(
+                    (number(&process["identity"], "pid") as i64).to_string(),
+                    theme.muted_foreground,
+                ),
                 if signalable {
                     signal_actions(
                         &key,
@@ -1509,7 +1824,14 @@ fn resource_telemetry(
             theme,
         ))
         .into_any_element();
-    let tree = section("process-tree", Some("cpu"), "Live process tree", tree_action, tree_body, theme);
+    let tree = section(
+        "process-tree",
+        Some("cpu"),
+        "Live process tree",
+        tree_action,
+        tree_body,
+        theme,
+    );
 
     // Instrumented application I/O.
     let attribution_rows: Vec<Vec<AnyElement>> = snap["attribution"]["entries"]
@@ -1518,12 +1840,33 @@ fn resource_telemetry(
         .flatten()
         .map(|entry| {
             vec![
-                strong(entry["component"].as_str().unwrap_or_default().to_owned(), theme),
-                plain(entry["operation"].as_str().unwrap_or_default().to_owned(), theme.muted_foreground),
-                mono(bytes(number(entry, "logicalReadBytes")), theme.info_foreground),
-                mono(bytes(number(entry, "logicalWriteBytes")), theme.warning_foreground),
-                mono((number(entry, "count") as i64).to_string(), theme.foreground),
-                mono(format!("{}s", duration_seconds(number(entry, "durationMs") / 1_000.)), theme.muted_foreground),
+                strong(
+                    entry["component"].as_str().unwrap_or_default().to_owned(),
+                    theme,
+                ),
+                plain(
+                    entry["operation"].as_str().unwrap_or_default().to_owned(),
+                    theme.muted_foreground,
+                ),
+                mono(
+                    bytes(number(entry, "logicalReadBytes")),
+                    theme.info_foreground,
+                ),
+                mono(
+                    bytes(number(entry, "logicalWriteBytes")),
+                    theme.warning_foreground,
+                ),
+                mono(
+                    (number(entry, "count") as i64).to_string(),
+                    theme.foreground,
+                ),
+                mono(
+                    format!(
+                        "{}s",
+                        duration_seconds(number(entry, "durationMs") / 1_000.)
+                    ),
+                    theme.muted_foreground,
+                ),
             ]
         })
         .collect();
@@ -1565,7 +1908,14 @@ fn resource_telemetry(
             theme,
         )))
         .into_any_element();
-    let io = section("instrumented-io", Some("database"), "Instrumented application I/O", Some(io_action), io_body, theme);
+    let io = section(
+        "instrumented-io",
+        Some("database"),
+        "Instrumented application I/O",
+        Some(io_action),
+        io_body,
+        theme,
+    );
 
     vec![monitor, host_section, timeline, tree, io]
 }
@@ -1601,7 +1951,11 @@ fn tree_name(
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .child(icon(
-                    if collapsed { "chevron-right" } else { "chevron-down" },
+                    if collapsed {
+                        "chevron-right"
+                    } else {
+                        "chevron-down"
+                    },
                     px(14.),
                     theme.muted_foreground,
                 ))
@@ -1656,12 +2010,14 @@ fn signal_actions(
                                     this.scratch.remove(&busy);
                                     let failure = match &result {
                                         Err(error) => Some(error.clone()),
-                                        Ok(value) if value["signaled"].as_bool() == Some(false) => Some(
-                                            some(&value["message"])
-                                                .and_then(Value::as_str)
-                                                .unwrap_or("Failed to send the signal.")
-                                                .to_owned(),
-                                        ),
+                                        Ok(value) if value["signaled"].as_bool() == Some(false) => {
+                                            Some(
+                                                some(&value["message"])
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or("Failed to send the signal.")
+                                                    .to_owned(),
+                                            )
+                                        }
                                         Ok(_) => None,
                                     };
                                     if let Some(message) = failure {
@@ -1683,7 +2039,9 @@ fn signal_actions(
                 };
                 if signal == "SIGKILL" {
                     this.confirm(
-                        format!("Send SIGKILL to process {pid}? This cannot be handled by the process."),
+                        format!(
+                            "Send SIGKILL to process {pid}? This cannot be handled by the process."
+                        ),
                         "",
                         send,
                         cx,
@@ -1707,7 +2065,11 @@ fn view_busy(key: &str) -> String {
     format!("diag-signaling-{key}")
 }
 
-fn live_processes(view: &mut SettingsView, theme: &Theme, cx: &mut Context<SettingsView>) -> AnyElement {
+fn live_processes(
+    view: &mut SettingsView,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
     let load = view.loaded("process-diagnostics");
     let data = match load {
         Some(Load::Ready(value)) => Some(value.clone()),
@@ -1723,9 +2085,15 @@ fn live_processes(view: &mut SettingsView, theme: &Theme, cx: &mut Context<Setti
         .items_center()
         .gap(px(6.))
         .child(last_checked("Checked", read_at(load), "Checking", theme))
-        .child(refresh_button("processes-refresh", 24., theme, cx, |this, cx| {
-            reload(this, "process-diagnostics", cx);
-        }))
+        .child(refresh_button(
+            "processes-refresh",
+            24.,
+            theme,
+            cx,
+            |this, cx| {
+                reload(this, "process-diagnostics", cx);
+            },
+        ))
         .into_any_element();
     let empty = Value::Null;
     let snap = data.as_ref().unwrap_or(&empty);
@@ -1733,10 +2101,30 @@ fn live_processes(view: &mut SettingsView, theme: &Theme, cx: &mut Context<Setti
     let shown = |text: String| if has { text } else { "...".to_owned() };
     let stats = stats_grid(
         vec![
-            ("Child Processes", shown((number(snap, "processCount") as i64).to_string()), false, None),
-            ("CPU", shown(format!("{}%", cpu_percent(number(snap, "totalCpuPercent")))), true, None),
-            ("Memory", shown(bytes(number(snap, "totalRssBytes"))), true, None),
-            ("Server PID", shown((number(snap, "serverPid") as i64).to_string()), false, None),
+            (
+                "Child Processes",
+                shown((number(snap, "processCount") as i64).to_string()),
+                false,
+                None,
+            ),
+            (
+                "CPU",
+                shown(format!("{}%", cpu_percent(number(snap, "totalCpuPercent")))),
+                true,
+                None,
+            ),
+            (
+                "Memory",
+                shown(bytes(number(snap, "totalRssBytes"))),
+                true,
+                None,
+            ),
+            (
+                "Server PID",
+                shown((number(snap, "serverPid") as i64).to_string()),
+                false,
+                None,
+            ),
         ],
         theme,
     );
@@ -1748,7 +2136,10 @@ fn live_processes(view: &mut SettingsView, theme: &Theme, cx: &mut Context<Setti
         messages.push((error, theme.destructive));
     }
     let processes: Vec<Value> = snap["processes"].as_array().cloned().unwrap_or_default();
-    let collapsed = |pid: i64| view.unfolded.contains(&format!("diag-proc-collapsed-{pid}"));
+    let collapsed = |pid: i64| {
+        view.unfolded
+            .contains(&format!("diag-proc-collapsed-{pid}"))
+    };
     let mut hidden_depth: Option<i64> = None;
     let mut rows = Vec::new();
     for process in &processes {
@@ -1766,16 +2157,21 @@ fn live_processes(view: &mut SettingsView, theme: &Theme, cx: &mut Context<Setti
         let command = process["command"].as_str().unwrap_or_default().to_owned();
         let kind = if depth > 0 {
             "Subprocess"
-        } else if ["codex", "claude", "opencode", "cursor"].iter().any(|agent| {
-            command
-                .split(|c: char| !c.is_alphanumeric())
-                .any(|word| word.eq_ignore_ascii_case(agent))
-        }) {
+        } else if ["codex", "claude", "opencode", "cursor"]
+            .iter()
+            .any(|agent| {
+                command
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|word| word.eq_ignore_ascii_case(agent))
+            })
+        {
             "Agent"
         } else {
             "Process"
         };
-        let has_children = process["childPids"].as_array().is_some_and(|children| !children.is_empty());
+        let has_children = process["childPids"]
+            .as_array()
+            .is_some_and(|children| !children.is_empty());
         let fold_id = format!("diag-proc-collapsed-{pid}");
         rows.push(vec![
             tree_name(
@@ -1788,11 +2184,22 @@ fn live_processes(view: &mut SettingsView, theme: &Theme, cx: &mut Context<Setti
                 cx,
                 move |this, cx| this.toggle_fold(&fold_id, cx),
             ),
-            mono(format!("{}%", cpu_percent(number(process, "cpuPercent"))), theme.foreground),
+            mono(
+                format!("{}%", cpu_percent(number(process, "cpuPercent"))),
+                theme.foreground,
+            ),
             mono(bytes(number(process, "rssBytes")), theme.foreground),
-            div().truncate().text_color(theme.muted_foreground).child(command).into_any_element(),
+            div()
+                .truncate()
+                .text_color(theme.muted_foreground)
+                .child(command)
+                .into_any_element(),
             mono(pid.to_string(), theme.muted_foreground),
-            div().truncate().text_color(theme.muted_foreground).child(kind).into_any_element(),
+            div()
+                .truncate()
+                .text_color(theme.muted_foreground)
+                .child(kind)
+                .into_any_element(),
             signal_actions(
                 &pid.to_string(),
                 pid,
@@ -1808,30 +2215,50 @@ fn live_processes(view: &mut SettingsView, theme: &Theme, cx: &mut Context<Setti
         .flex_col()
         .child(stats)
         .children(errors(messages, theme))
-        .child(div().border_t_1().border_color(hairline(theme, 0.6)).child(table(
-            "processes-table",
-            &[
-                col("Name", 0.24, false),
-                col("CPU", 0.08, true),
-                col("Memory", 0.10, true),
-                col("Command", 0.33, false),
-                col("PID", 0.08, true),
-                col("Type", 0.11, false),
-                col("Kill", 0.06, true),
-            ],
-            rows,
-            if loading { "Loading live processes..." } else { "No live descendant processes found." },
-            1040.,
-            11.,
-            true,
-            16.,
-            theme,
-        )))
+        .child(
+            div()
+                .border_t_1()
+                .border_color(hairline(theme, 0.6))
+                .child(table(
+                    "processes-table",
+                    &[
+                        col("Name", 0.24, false),
+                        col("CPU", 0.08, true),
+                        col("Memory", 0.10, true),
+                        col("Command", 0.33, false),
+                        col("PID", 0.08, true),
+                        col("Type", 0.11, false),
+                        col("Kill", 0.06, true),
+                    ],
+                    rows,
+                    if loading {
+                        "Loading live processes..."
+                    } else {
+                        "No live descendant processes found."
+                    },
+                    1040.,
+                    11.,
+                    true,
+                    16.,
+                    theme,
+                )),
+        )
         .into_any_element();
-    section("live-processes", None, "Live Processes", Some(action), body, theme)
+    section(
+        "live-processes",
+        None,
+        "Live Processes",
+        Some(action),
+        body,
+        theme,
+    )
 }
 
-fn resource_history(view: &mut SettingsView, theme: &Theme, cx: &mut Context<SettingsView>) -> AnyElement {
+fn resource_history(
+    view: &mut SettingsView,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
     let load = view.loaded("process-history");
     let data = match load {
         Some(Load::Ready(value)) => Some(value.clone()),
@@ -1857,9 +2284,15 @@ fn resource_history(view: &mut SettingsView, theme: &Theme, cx: &mut Context<Set
             cx,
         ))
         .child(last_checked("Checked", checked, "Checking", theme))
-        .child(refresh_button("history-refresh", 24., theme, cx, |this, cx| {
-            reload(this, "process-history", cx);
-        }))
+        .child(refresh_button(
+            "history-refresh",
+            24.,
+            theme,
+            cx,
+            |this, cx| {
+                reload(this, "process-history", cx);
+            },
+        ))
         .into_any_element();
     let empty = Value::Null;
     let snap = data.as_ref().unwrap_or(&empty);
@@ -1869,11 +2302,25 @@ fn resource_history(view: &mut SettingsView, theme: &Theme, cx: &mut Context<Set
     let top: Vec<Value> = snap["topProcesses"].as_array().cloned().unwrap_or_default();
     let stats = stats_grid(
         vec![
-            ("CPU Time", shown(cpu_time(number(snap, "totalCpuSecondsApprox"))), true, None),
-            ("Samples", shown((number(snap, "retainedSampleCount") as i64).to_string()), true, None),
+            (
+                "CPU Time",
+                shown(cpu_time(number(snap, "totalCpuSecondsApprox"))),
+                true,
+                None,
+            ),
+            (
+                "Samples",
+                shown((number(snap, "retainedSampleCount") as i64).to_string()),
+                true,
+                None,
+            ),
             (
                 "Interval",
-                shown(if interval == 0. { "On demand".into() } else { diagnostics_duration(interval) }),
+                shown(if interval == 0. {
+                    "On demand".into()
+                } else {
+                    diagnostics_duration(interval)
+                }),
                 false,
                 None,
             ),
@@ -1889,7 +2336,10 @@ fn resource_history(view: &mut SettingsView, theme: &Theme, cx: &mut Context<Set
         messages.push((error, theme.destructive));
     }
     let buckets: Vec<Value> = snap["buckets"].as_array().cloned().unwrap_or_default();
-    let max_cpu = buckets.iter().map(|bucket| number(bucket, "maxCpuPercent")).fold(1f64, f64::max);
+    let max_cpu = buckets
+        .iter()
+        .map(|bucket| number(bucket, "maxCpuPercent"))
+        .fold(1f64, f64::max);
     let chart = div()
         .border_t_1()
         .border_color(hairline(theme, 0.6))
@@ -1958,18 +2408,41 @@ fn resource_history(view: &mut SettingsView, theme: &Theme, cx: &mut Context<Set
                     .pl(px(depth.min(6) as f32 * 10.))
                     .child(div().flex_none().size(px(20.)))
                     .child(dot(
-                        if root { theme.warning.opacity(0.9) } else { Hsla::from(rgb(SUCCESS)).opacity(0.8) },
+                        if root {
+                            theme.warning.opacity(0.9)
+                        } else {
+                            Hsla::from(rgb(SUCCESS)).opacity(0.8)
+                        },
                         6.,
                     ))
                     .child(strong(short_process_name(&command), theme))
                     .into_any_element(),
-                mono(cpu_time(number(process, "cpuSecondsApprox")), theme.foreground),
-                mono(format!("{}%", cpu_percent(number(process, "currentCpuPercent"))), theme.foreground),
-                mono(format!("{}%", cpu_percent(number(process, "avgCpuPercent"))), theme.foreground),
-                mono(format!("{}%", cpu_percent(number(process, "maxCpuPercent"))), theme.foreground),
+                mono(
+                    cpu_time(number(process, "cpuSecondsApprox")),
+                    theme.foreground,
+                ),
+                mono(
+                    format!("{}%", cpu_percent(number(process, "currentCpuPercent"))),
+                    theme.foreground,
+                ),
+                mono(
+                    format!("{}%", cpu_percent(number(process, "avgCpuPercent"))),
+                    theme.foreground,
+                ),
+                mono(
+                    format!("{}%", cpu_percent(number(process, "maxCpuPercent"))),
+                    theme.foreground,
+                ),
                 mono(bytes(number(process, "maxRssBytes")), theme.foreground),
-                div().truncate().text_color(theme.muted_foreground).child(command).into_any_element(),
-                mono((number(process, "pid") as i64).to_string(), theme.muted_foreground),
+                div()
+                    .truncate()
+                    .text_color(theme.muted_foreground)
+                    .child(command)
+                    .into_any_element(),
+                mono(
+                    (number(process, "pid") as i64).to_string(),
+                    theme.muted_foreground,
+                ),
             ]
         })
         .collect();
@@ -1979,35 +2452,51 @@ fn resource_history(view: &mut SettingsView, theme: &Theme, cx: &mut Context<Set
         .child(stats)
         .children(errors(messages, theme))
         .child(chart)
-        .child(div().border_t_1().border_color(hairline(theme, 0.6)).child(table(
-            "history-table",
-            &[
-                col("Process", 0.24, false),
-                col("CPU Time", 0.10, true),
-                col("Current", 0.10, true),
-                col("Average", 0.10, true),
-                col("Peak", 0.10, true),
-                col("Max Mem", 0.10, true),
-                col("Command", 0.16, false),
-                col("PID", 0.10, true),
-            ],
-            rows,
-            if loading {
-                "Collecting process resource samples..."
-            } else {
-                "No process resource samples found for this window."
-            },
-            980.,
-            11.,
-            true,
-            16.,
-            theme,
-        )))
+        .child(
+            div()
+                .border_t_1()
+                .border_color(hairline(theme, 0.6))
+                .child(table(
+                    "history-table",
+                    &[
+                        col("Process", 0.24, false),
+                        col("CPU Time", 0.10, true),
+                        col("Current", 0.10, true),
+                        col("Average", 0.10, true),
+                        col("Peak", 0.10, true),
+                        col("Max Mem", 0.10, true),
+                        col("Command", 0.16, false),
+                        col("PID", 0.10, true),
+                    ],
+                    rows,
+                    if loading {
+                        "Collecting process resource samples..."
+                    } else {
+                        "No process resource samples found for this window."
+                    },
+                    980.,
+                    11.,
+                    true,
+                    16.,
+                    theme,
+                )),
+        )
         .into_any_element();
-    section("resource-history", None, "Resource History", Some(action), body, theme)
+    section(
+        "resource-history",
+        None,
+        "Resource History",
+        Some(action),
+        body,
+        theme,
+    )
 }
 
-fn trace_sections(view: &mut SettingsView, theme: &Theme, cx: &mut Context<SettingsView>) -> Vec<AnyElement> {
+fn trace_sections(
+    view: &mut SettingsView,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> Vec<AnyElement> {
     let load = view.loaded("trace-diagnostics");
     let data = match load {
         Some(Load::Ready(value)) => Some(value.clone()),
@@ -2031,7 +2520,9 @@ fn trace_sections(view: &mut SettingsView, theme: &Theme, cx: &mut Context<Setti
         .justify_center()
         .rounded(px(6.))
         .when(logs.is_none(), |button| button.opacity(0.64))
-        .when(logs.is_some(), |button| button.cursor_pointer().hover(move |style| style.bg(hover)))
+        .when(logs.is_some(), |button| {
+            button.cursor_pointer().hover(move |style| style.bg(hover))
+        })
         .child(icon("folder-open", px(14.), theme.muted_foreground))
         .on_click(cx.listener(move |_, _, _, cx| {
             if let Some(path) = &logs {
@@ -2044,9 +2535,15 @@ fn trace_sections(view: &mut SettingsView, theme: &Theme, cx: &mut Context<Setti
         .gap(px(6.))
         .child(last_checked("Checked", read_at(load), "Checking", theme))
         .child(folder)
-        .child(refresh_button("trace-refresh", 24., theme, cx, |this, cx| {
-            reload(this, "trace-diagnostics", cx);
-        }))
+        .child(refresh_button(
+            "trace-refresh",
+            24.,
+            theme,
+            cx,
+            |this, cx| {
+                reload(this, "trace-diagnostics", cx);
+            },
+        ))
         .into_any_element();
     let empty = Value::Null;
     let snap = data.as_ref().unwrap_or(&empty);
@@ -2059,9 +2556,24 @@ fn trace_sections(view: &mut SettingsView, theme: &Theme, cx: &mut Context<Setti
     let stats = stats_grid(
         vec![
             ("Spans", shown(count("recordCount")), false, None),
-            ("Failures", shown(count("failureCount")), false, (failures > 0.).then_some(theme.destructive)),
-            ("Slow Spans", shown(count("slowSpanCount")), true, (slow > 0.).then_some(theme.warning_foreground)),
-            ("Parse Errors", shown(count("parseErrorCount")), false, (parse_errors > 0.).then_some(theme.warning_foreground)),
+            (
+                "Failures",
+                shown(count("failureCount")),
+                false,
+                (failures > 0.).then_some(theme.destructive),
+            ),
+            (
+                "Slow Spans",
+                shown(count("slowSpanCount")),
+                true,
+                (slow > 0.).then_some(theme.warning_foreground),
+            ),
+            (
+                "Parse Errors",
+                shown(count("parseErrorCount")),
+                false,
+                (parse_errors > 0.).then_some(theme.warning_foreground),
+            ),
         ],
         theme,
     );
@@ -2070,7 +2582,9 @@ fn trace_sections(view: &mut SettingsView, theme: &Theme, cx: &mut Context<Setti
         let partial = some(&snap["partialFailure"]).and_then(Value::as_bool) == Some(true);
         messages.push(if partial {
             (
-                format!("Some trace files could not be read, so diagnostics may be incomplete. {error}"),
+                format!(
+                    "Some trace files could not be read, so diagnostics may be incomplete. {error}"
+                ),
                 theme.warning_foreground,
             )
         } else {
@@ -2123,18 +2637,33 @@ fn trace_sections(view: &mut SettingsView, theme: &Theme, cx: &mut Context<Setti
     };
     let latest = list("latestFailures");
     let latest_body = if latest.is_empty() {
-        empty_rows(if loading { "Loading failures..." } else { "No failed spans found." })
+        empty_rows(if loading {
+            "Loading failures..."
+        } else {
+            "No failed spans found."
+        })
     } else {
         table(
             "latest-failures",
-            &[col("Span", 0.3, false), col("Cause", 0.4, false), col("Duration", 0.15, false), col("Ended", 0.15, false)],
+            &[
+                col("Span", 0.3, false),
+                col("Cause", 0.4, false),
+                col("Duration", 0.15, false),
+                col("Ended", 0.15, false),
+            ],
             latest
                 .iter()
                 .map(|failure| {
                     vec![
                         span_cell(&failure["name"]),
-                        plain(failure["cause"].as_str().unwrap_or_default().to_owned(), theme.muted_foreground),
-                        mono(diagnostics_duration(number(failure, "durationMs")), theme.foreground),
+                        plain(
+                            failure["cause"].as_str().unwrap_or_default().to_owned(),
+                            theme.muted_foreground,
+                        ),
+                        mono(
+                            diagnostics_duration(number(failure, "durationMs")),
+                            theme.foreground,
+                        ),
                         mono(ago(&failure["endedAt"]), theme.muted_foreground),
                     ]
                 })
@@ -2149,18 +2678,33 @@ fn trace_sections(view: &mut SettingsView, theme: &Theme, cx: &mut Context<Setti
     };
     let common = list("commonFailures");
     let common_body = if common.is_empty() {
-        empty_rows(if loading { "Loading failure groups..." } else { "No repeated failures found." })
+        empty_rows(if loading {
+            "Loading failure groups..."
+        } else {
+            "No repeated failures found."
+        })
     } else {
         table(
             "common-failures",
-            &[col("Span", 0.3, false), col("Count", 0.12, false), col("Cause", 0.43, false), col("Last Seen", 0.15, false)],
+            &[
+                col("Span", 0.3, false),
+                col("Count", 0.12, false),
+                col("Cause", 0.43, false),
+                col("Last Seen", 0.15, false),
+            ],
             common
                 .iter()
                 .map(|failure| {
                     vec![
                         span_cell(&failure["name"]),
-                        mono((number(failure, "count") as i64).to_string(), theme.foreground),
-                        plain(failure["cause"].as_str().unwrap_or_default().to_owned(), theme.muted_foreground),
+                        mono(
+                            (number(failure, "count") as i64).to_string(),
+                            theme.foreground,
+                        ),
+                        plain(
+                            failure["cause"].as_str().unwrap_or_default().to_owned(),
+                            theme.muted_foreground,
+                        ),
                         mono(ago(&failure["lastSeenAt"]), theme.muted_foreground),
                     ]
                 })
@@ -2175,17 +2719,29 @@ fn trace_sections(view: &mut SettingsView, theme: &Theme, cx: &mut Context<Setti
     };
     let slowest = list("slowestSpans");
     let slowest_body = if slowest.is_empty() {
-        empty_rows(if loading { "Loading slow spans..." } else { "No spans found." })
+        empty_rows(if loading {
+            "Loading slow spans..."
+        } else {
+            "No spans found."
+        })
     } else {
         table(
             "slowest-spans",
-            &[col("Span", 0.44, false), col("Duration", 0.14, false), col("Ended", 0.12, false), col("Trace", 0.30, false)],
+            &[
+                col("Span", 0.44, false),
+                col("Duration", 0.14, false),
+                col("Ended", 0.12, false),
+                col("Trace", 0.30, false),
+            ],
             slowest
                 .iter()
                 .map(|span| {
                     vec![
                         span_cell(&span["name"]),
-                        mono(diagnostics_duration(number(span, "durationMs")), theme.foreground),
+                        mono(
+                            diagnostics_duration(number(span, "durationMs")),
+                            theme.foreground,
+                        ),
                         mono(ago(&span["endedAt"]), theme.muted_foreground),
                         trace_id(&span["traceId"]),
                     ]
@@ -2201,7 +2757,11 @@ fn trace_sections(view: &mut SettingsView, theme: &Theme, cx: &mut Context<Setti
     };
     let span_logs = list("latestWarningAndErrorLogs");
     let logs_body = if span_logs.is_empty() {
-        empty_rows(if loading { "Loading recent logs..." } else { "No warnings or errors found." })
+        empty_rows(if loading {
+            "Loading recent logs..."
+        } else {
+            "No warnings or errors found."
+        })
     } else {
         table(
             "span-logs",
@@ -2228,7 +2788,10 @@ fn trace_sections(view: &mut SettingsView, theme: &Theme, cx: &mut Context<Setti
                             .text_color(theme.foreground.opacity(0.8))
                             .child(event["level"].as_str().unwrap_or_default().to_uppercase())
                             .into_any_element(),
-                        strong(event["spanName"].as_str().unwrap_or_default().to_owned(), theme),
+                        strong(
+                            event["spanName"].as_str().unwrap_or_default().to_owned(),
+                            theme,
+                        ),
                         div()
                             .min_w_0()
                             .line_clamp(2)
@@ -2249,7 +2812,11 @@ fn trace_sections(view: &mut SettingsView, theme: &Theme, cx: &mut Context<Setti
     };
     let top = list("topSpansByCount");
     let top_body = if top.is_empty() {
-        empty_rows(if loading { "Loading span names..." } else { "No spans found." })
+        empty_rows(if loading {
+            "Loading span names..."
+        } else {
+            "No spans found."
+        })
     } else {
         table(
             "top-spans",
@@ -2265,9 +2832,18 @@ fn trace_sections(view: &mut SettingsView, theme: &Theme, cx: &mut Context<Setti
                     vec![
                         span_cell(&span["name"]),
                         mono((number(span, "count") as i64).to_string(), theme.foreground),
-                        mono((number(span, "failureCount") as i64).to_string(), theme.foreground),
-                        mono(diagnostics_duration(number(span, "averageDurationMs")), theme.foreground),
-                        mono(diagnostics_duration(number(span, "maxDurationMs")), theme.foreground),
+                        mono(
+                            (number(span, "failureCount") as i64).to_string(),
+                            theme.foreground,
+                        ),
+                        mono(
+                            diagnostics_duration(number(span, "averageDurationMs")),
+                            theme.foreground,
+                        ),
+                        mono(
+                            diagnostics_duration(number(span, "maxDurationMs")),
+                            theme.foreground,
+                        ),
                     ]
                 })
                 .collect(),
@@ -2280,20 +2856,73 @@ fn trace_sections(view: &mut SettingsView, theme: &Theme, cx: &mut Context<Setti
         )
     };
     vec![
-        section("trace-diagnostics", None, "Trace Diagnostics", Some(action), trace_body, theme),
-        section("latest-failures", None, "Latest Failures", None, latest_body, theme),
-        section("common-failures", None, "Most Common Failures", None, common_body, theme),
-        section("slowest-spans", None, "Slowest Spans", None, slowest_body, theme),
+        section(
+            "trace-diagnostics",
+            None,
+            "Trace Diagnostics",
+            Some(action),
+            trace_body,
+            theme,
+        ),
+        section(
+            "latest-failures",
+            None,
+            "Latest Failures",
+            None,
+            latest_body,
+            theme,
+        ),
+        section(
+            "common-failures",
+            None,
+            "Most Common Failures",
+            None,
+            common_body,
+            theme,
+        ),
+        section(
+            "slowest-spans",
+            None,
+            "Slowest Spans",
+            None,
+            slowest_body,
+            theme,
+        ),
         section("span-logs", None, "Span Logs", None, logs_body, theme),
-        section("top-span-names", None, "Top Span Names", None, top_body, theme),
+        section(
+            "top-span-names",
+            None,
+            "Top Span Names",
+            None,
+            top_body,
+            theme,
+        ),
     ]
 }
 
 /// `SIGNALS` in `TelemetryExportSettings`.
 const OTLP_SIGNALS: [(&str, &str, &str, &str, &str); 3] = [
-    ("otlpTracesUrl", "otlpTracesSource", "otlpTracesVariable", "Traces endpoint", "traces"),
-    ("otlpMetricsUrl", "otlpMetricsSource", "otlpMetricsVariable", "Metrics endpoint", "metrics"),
-    ("otlpLogsUrl", "otlpLogsSource", "otlpLogsVariable", "Logs endpoint", "logs"),
+    (
+        "otlpTracesUrl",
+        "otlpTracesSource",
+        "otlpTracesVariable",
+        "Traces endpoint",
+        "traces",
+    ),
+    (
+        "otlpMetricsUrl",
+        "otlpMetricsSource",
+        "otlpMetricsVariable",
+        "Metrics endpoint",
+        "metrics",
+    ),
+    (
+        "otlpLogsUrl",
+        "otlpLogsSource",
+        "otlpLogsVariable",
+        "Logs endpoint",
+        "logs",
+    ),
 ];
 
 /// `TelemetryExportSettings`: a scope notice across environments, the OTLP form on one.
@@ -2341,47 +2970,52 @@ fn telemetry_export(
                             .text_color(theme.muted_foreground)
                             .child("Choose one environment to configure its telemetry exports."),
                     )
-                    .child(
-                        widgets::group(
-                            vec![
-                                div()
-                                    .id("telemetry-export-environment")
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .min_h(px(44.))
-                                    .px_4()
-                                    .cursor_pointer()
-                                    .hover(move |style| style.bg(hover))
-                                    .child(icon("monitor", px(16.), theme.muted_foreground))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.foreground)
-                                            .child(label),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(address),
-                                    )
-                                    .child(icon("chevron-right", px(16.), theme.muted_foreground))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.scope_machine = true;
-                                        cx.notify();
-                                    }))
-                                    .into_any_element(),
-                            ],
-                            theme,
-                        ),
-                    ),
+                    .child(widgets::group(
+                        vec![
+                            div()
+                                .id("telemetry-export-environment")
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_h(px(44.))
+                                .px_4()
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(hover))
+                                .child(icon("monitor", px(16.), theme.muted_foreground))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .child(label),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(address),
+                                )
+                                .child(icon("chevron-right", px(16.), theme.muted_foreground))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.scope_machine = true;
+                                    cx.notify();
+                                }))
+                                .into_any_element(),
+                        ],
+                        theme,
+                    )),
             )
             .into_any_element();
-        return section("telemetry-export", None, "OpenTelemetry export", None, body, theme);
+        return section(
+            "telemetry-export",
+            None,
+            "OpenTelemetry export",
+            None,
+            body,
+            theme,
+        );
     }
 
     let (saved, running) = {
@@ -2392,10 +3026,15 @@ fn telemetry_export(
         )
     };
     let saving = view.scratch.contains_key("otlp-saving");
-    let message = view.scratch.get("otlp-message").and_then(Value::as_str).map(str::to_owned);
-    let can_check = view.session.read(cx).server_config["environment"]["capabilities"]["otlpEndpointCheck"]
-        .as_bool()
-        == Some(true);
+    let message = view
+        .scratch
+        .get("otlp-message")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let can_check =
+        view.session.read(cx).server_config["environment"]["capabilities"]["otlpEndpointCheck"]
+            .as_bool()
+            == Some(true);
     let mut rows = Vec::new();
     let mut changed = false;
     for (key, source_key, variable_key, label, signal) in OTLP_SIGNALS {
@@ -2403,10 +3042,11 @@ fn telemetry_export(
         let saved_url = saved[key].as_str().unwrap_or_default().to_owned();
         let placeholder = format!("http://localhost:4318/v1/{signal}");
         // `bare_text_field` first: it only subscribes to an input it creates.
-        let input = view.bare_text_field(&id, &saved_url, &placeholder, window, cx, |this, _, cx| {
-            this.scratch.remove("otlp-message");
-            cx.notify();
-        });
+        let input =
+            view.bare_text_field(&id, &saved_url, &placeholder, window, cx, |this, _, cx| {
+                this.scratch.remove("otlp-message");
+                cx.notify();
+            });
         let value = view
             .inputs
             .get(&id)
@@ -2419,12 +3059,21 @@ fn telemetry_export(
             _ => None,
         };
         let running_url = running[key].as_str().unwrap_or_default().to_owned();
-        let variable = override_label.and(running[variable_key].as_str()).map(str::to_owned);
-        let url = if override_label.is_some() { running_url.clone() } else { value.clone() };
+        let variable = override_label
+            .and(running[variable_key].as_str())
+            .map(str::to_owned);
+        let url = if override_label.is_some() {
+            running_url.clone()
+        } else {
+            value.clone()
+        };
         let http = url.len() > 7
-            && (url.to_ascii_lowercase().starts_with("http://") || url.to_ascii_lowercase().starts_with("https://"));
+            && (url.to_ascii_lowercase().starts_with("http://")
+                || url.to_ascii_lowercase().starts_with("https://"));
         let check = view.scratch.get(&format!("otlp-check-{key}")).cloned();
-        let checking = check.as_ref().is_some_and(|check| check["url"] == json!(url) && check["result"].is_null());
+        let checking = check
+            .as_ref()
+            .is_some_and(|check| check["url"] == json!(url) && check["result"].is_null());
         let gray = muted(theme, 0.4);
         // `endpointStatus`.
         let status: Option<(String, Hsla)> = can_check.then(|| {
@@ -2438,7 +3087,10 @@ fn telemetry_export(
             match result["_tag"].as_str() {
                 None => ("Checking…".to_owned(), theme.warning),
                 Some("Accepted") => (
-                    format!("Connected · {} ms", number(result, "latencyMs").round() as i64),
+                    format!(
+                        "Connected · {} ms",
+                        number(result, "latencyMs").round() as i64
+                    ),
                     rgb(SUCCESS).into(),
                 ),
                 Some("Rejected") => (
@@ -2446,7 +3098,12 @@ fn telemetry_export(
                     theme.destructive,
                 ),
                 _ => (
-                    if result["timedOut"].as_bool() == Some(true) { "Timed out" } else { "Unreachable" }.to_owned(),
+                    if result["timedOut"].as_bool() == Some(true) {
+                        "Timed out"
+                    } else {
+                        "Unreachable"
+                    }
+                    .to_owned(),
                     theme.destructive,
                 ),
             }
@@ -2459,44 +3116,54 @@ fn telemetry_export(
         let test_enabled = http && !checking;
         let test = can_check.then(|| {
             let url = url.clone();
-            widgets::outline_button(SharedString::from(format!("otlp-test-{key}")), None, "Test", false, theme)
-                .when(!test_enabled, |button| button.opacity(0.64))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !test_enabled {
-                        return;
-                    }
-                    let check_key = format!("otlp-check-{key}");
-                    this.scratch.insert(check_key.clone(), json!({ "url": url, "result": null }));
-                    let view = cx.entity().downgrade();
-                    let url = url.clone();
-                    this.session.update(cx, |session, cx| {
-                        session.rpc(
-                            "server.checkOtlpEndpoint",
-                            json!({ "signal": signal, "url": url }),
-                            cx,
-                            move |_, result, cx| {
-                                let _ = view.update(cx, |this, cx| {
-                                    // A newer attempt owns the slot.
-                                    let current = this.scratch.get(&check_key).is_some_and(|check| {
-                                        check["url"] == json!(url) && check["result"].is_null()
-                                    });
-                                    if current {
-                                        match result {
-                                            Ok(value) => {
-                                                this.scratch.insert(check_key, json!({ "url": url, "result": value }));
-                                            }
-                                            Err(_) => {
-                                                this.scratch.remove(&check_key);
-                                            }
+            widgets::outline_button(
+                SharedString::from(format!("otlp-test-{key}")),
+                None,
+                "Test",
+                false,
+                theme,
+            )
+            .when(!test_enabled, |button| button.opacity(0.64))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !test_enabled {
+                    return;
+                }
+                let check_key = format!("otlp-check-{key}");
+                this.scratch
+                    .insert(check_key.clone(), json!({ "url": url, "result": null }));
+                let view = cx.entity().downgrade();
+                let url = url.clone();
+                this.session.update(cx, |session, cx| {
+                    session.rpc(
+                        "server.checkOtlpEndpoint",
+                        json!({ "signal": signal, "url": url }),
+                        cx,
+                        move |_, result, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                // A newer attempt owns the slot.
+                                let current = this.scratch.get(&check_key).is_some_and(|check| {
+                                    check["url"] == json!(url) && check["result"].is_null()
+                                });
+                                if current {
+                                    match result {
+                                        Ok(value) => {
+                                            this.scratch.insert(
+                                                check_key,
+                                                json!({ "url": url, "result": value }),
+                                            );
+                                        }
+                                        Err(_) => {
+                                            this.scratch.remove(&check_key);
                                         }
                                     }
-                                    cx.notify();
-                                });
-                            },
-                        );
-                    });
-                    cx.notify();
-                }))
+                                }
+                                cx.notify();
+                            });
+                        },
+                    );
+                });
+                cx.notify();
+            }))
         });
         rows.push(
             div()
@@ -2533,18 +3200,31 @@ fn telemetry_export(
                                 ),
                         )
                         .children(status.map(|(text, _)| {
-                            div().text_xs().line_height(px(16.)).text_color(theme.muted_foreground).child(text)
+                            div()
+                                .text_xs()
+                                .line_height(px(16.))
+                                .text_color(theme.muted_foreground)
+                                .child(text)
                         })),
                 )
                 .child(
                     div()
                         .flex()
                         .gap_2()
-                        .child(widgets::field(theme, None).flex_1().min_w_0().child(div().flex_1().min_w_0().child(input)))
+                        .child(
+                            widgets::field(theme, None)
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().flex_1().min_w_0().child(input)),
+                        )
                         .children(test),
                 )
                 .children((saved_url != running_url || variable.is_some()).then(|| {
-                    let running_text = if running_url.is_empty() { "Disabled".to_owned() } else { running_url.clone() };
+                    let running_text = if running_url.is_empty() {
+                        "Disabled".to_owned()
+                    } else {
+                        running_url.clone()
+                    };
                     div()
                         .text_xs()
                         .line_height(px(16.))
@@ -2590,7 +3270,11 @@ fn telemetry_export(
                 return;
             }
             let saved = this.session.read(cx).server_settings["observability"].clone();
-            let mut observability = if saved.is_object() { saved.clone() } else { json!({}) };
+            let mut observability = if saved.is_object() {
+                saved.clone()
+            } else {
+                json!({})
+            };
             // Re-read the inputs here: typing does not re-render the page, so `enabled` may lag.
             let mut any = false;
             for (key, ..) in OTLP_SIGNALS {
@@ -2624,8 +3308,11 @@ fn telemetry_export(
                                     );
                                 }
                                 Err(error) => crate::toast::show(
-                                    crate::toast::Toast::new(crate::toast::Kind::Error, "Setting not saved")
-                                        .description(error),
+                                    crate::toast::Toast::new(
+                                        crate::toast::Kind::Error,
+                                        "Setting not saved",
+                                    )
+                                    .description(error),
                                     cx,
                                 ),
                             }
@@ -2665,5 +3352,12 @@ fn telemetry_export(
                 .child(div().flex().flex_none().gap_2().child(discard).child(save)),
         )
         .into_any_element();
-    section("telemetry-export", None, "OpenTelemetry export", None, body, theme)
+    section(
+        "telemetry-export",
+        None,
+        "OpenTelemetry export",
+        None,
+        body,
+        theme,
+    )
 }
