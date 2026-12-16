@@ -393,7 +393,12 @@ async fn subscribe_thread(state: &SharedState, payload: Value) -> Reply {
             if payload.get("requestCompletionMarker") == Some(&json!(true)) {
                 values.push(json!({"kind": "synchronized"}));
             }
-            Reply::Live(values, live::thread(published, thread_id.clone(), after))
+            let live = live::thread(published, thread_id.clone(), after);
+            if payload.get("acceptTextDeltas") == Some(&json!(true)) {
+                let (values, live) = crate::orchestration::text_deltas::encode_stream(values, live);
+                return Reply::Live(values, live);
+            }
+            Reply::Live(values, live)
         }
         Err(error) => Reply::Exit(fail(json!({
             "_tag": "OrchestrationV2GetThreadProjectionError",

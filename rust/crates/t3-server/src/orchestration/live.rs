@@ -2,8 +2,8 @@
 //! is taken before the snapshot is read, and anything at or before the snapshot's sequence is
 //! skipped, so no commit falls between the two.
 //!
-//! Plain wire only: shell rows go out whole (`thread.updated`), thread events as `event` items.
-//! The `compact*`/`accept*` opt-ins are not offered, so clients never ask for them.
+//! Shell rows go out whole (`thread.updated`), thread events as `event` items; of the
+//! `compact*`/`accept*` opt-ins only `acceptTextDeltas` is honored (`text_deltas`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
