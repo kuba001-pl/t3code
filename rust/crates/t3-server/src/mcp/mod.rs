@@ -630,13 +630,73 @@ pub fn tool_result(result: ToolResult) -> Value {
             if let Some(tag) = failure.get("_tag").and_then(Value::as_str) {
                 info["tag"] = json!(tag);
             }
+            let text = failure_message(&failure).unwrap_or_else(|| failure.to_string());
             json!({
                 "_meta": {TOOL_ERROR_META: info},
-                "content": [{"type": "text", "text": failure.to_string()}],
+                "content": [{"type": "text", "text": text}],
                 "isError": true,
             })
         }
     }
+}
+
+/// The `Error.message` of a declared failure, which Effect 4.2's `McpServer` sends instead of the
+/// encoded error when it is not empty: a `message` field, or the class's own `message` getter.
+fn failure_message(failure: &Value) -> Option<String> {
+    let field = |key: &str| failure[key].as_str().unwrap_or_default();
+    let message = match failure["_tag"].as_str()? {
+        "McpCapabilityUnavailableError" => format!(
+            "MCP credential does not grant the {} capability.",
+            field("capability")
+        ),
+        "IssueOperationError" => format!(
+            "Issue operation {} failed: {}",
+            field("operation"),
+            field("detail")
+        ),
+        "IssueUnavailableError" => match field("reason") {
+            "tool-missing" => "The tool this tracker is read through is not installed or set up.",
+            "unauthenticated" => "This tracker has no working credentials.",
+            _ => "Issues cannot be browsed for this project yet.",
+        }
+        .to_owned(),
+        "IssueTargetIncompleteError" => {
+            "Pass either url, or key (with projectId when not running inside a T3 thread).".into()
+        }
+        "IssueProjectRequiredError" => {
+            "Pass projectId: this MCP client is not running inside a T3 thread.".into()
+        }
+        "IssueThreadRequiredError" | "PullRequestThreadRequiredError" => {
+            "Pass threadId: this MCP client is not running inside a T3 thread.".into()
+        }
+        "IssueThreadNotFoundError" => format!("Thread {} was not found.", field("threadId")),
+        "IssueProjectNotFoundError" => format!(
+            "Project {} was not found or has no issue tracker.",
+            field("projectId")
+        ),
+        "IssueLinkFailedError" => "Could not change the issue link.".into(),
+        "PullRequestLinkFailedError" => "Could not link the pull request.".into(),
+        "PullRequestUnlinkFailedError" => "Could not unlink the pull request.".into(),
+        "PullRequestListFailedError" => "Could not list the pull request.".into(),
+        "PullRequestProjectNotFoundError" => format!(
+            "No project in this environment is a checkout of {}, so its pull requests cannot be read here. Add one with t3_project_create.",
+            field("repository")
+        ),
+        "PullRequestGuideFailedError" | "PullRequestNothingToDoError" => field("detail").into(),
+        "PullRequestForgeError" => failure["detail"]
+            .as_str()
+            .unwrap_or("Could not read this thread's project.")
+            .into(),
+        "PullRequestBranchHasNoneError" => {
+            "This thread's branch has no known PR. Pass number, or open one with pull_request_create."
+                .into()
+        }
+        "PullRequestCursorInvalidError" => {
+            "This cursor is not from this tool. Pass a nextCursor from its last result.".into()
+        }
+        _ => field("message").into(),
+    };
+    (!message.is_empty()).then_some(message)
 }
 
 /// Runs a tool the caller may call; `Err` is the `InvalidParams` message.

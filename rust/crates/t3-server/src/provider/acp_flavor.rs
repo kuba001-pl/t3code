@@ -711,6 +711,7 @@ impl Configurer<'_> {
                         advertised.join(", ")
                     }
                 ),
+                data: Value::Null,
             });
         };
         self.set_option("mode", json!(target), true).await
@@ -779,6 +780,7 @@ impl Configurer<'_> {
                     code: -32602,
                     message: "The default fx model is unavailable on its configured backend."
                         .to_owned(),
+                    data: Value::Null,
                 });
             }
             self.set_option("model", json!(model), true).await

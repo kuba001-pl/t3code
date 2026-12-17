@@ -15,6 +15,7 @@ pub mod create;
 pub mod delegate;
 pub mod environment;
 pub mod handoff;
+pub mod issues;
 pub mod launch;
 pub mod modes;
 pub mod organize;
@@ -91,6 +92,14 @@ fn call<'a>(
             "list_scheduled_tasks" => scheduled::list(state, caller, &args).await,
             "delete_scheduled_task" => scheduled::delete(state, caller, &args).await,
             "run_scheduled_task_now" => scheduled::run_now(state, caller, &args).await,
+            "list_issues" => issues::list_issues(state, caller, &args).await,
+            "read_issue" => issues::read_issue(state, caller, &args).await,
+            "create_issue" => issues::create_issue(state, caller, &args).await,
+            "comment_on_issue" => issues::comment_on_issue(state, caller, &args).await,
+            "set_issue_state" => issues::set_issue_state(state, caller, &args).await,
+            "link_issue" => issues::link_issue(state, caller, &args).await,
+            "unlink_issue" => issues::unlink_issue(state, caller, &args).await,
+            "list_thread_issues" => issues::list_thread_issues(state, caller, &args).await,
             _ => return environment_tools(state, caller, name, &args).await,
         })
     }

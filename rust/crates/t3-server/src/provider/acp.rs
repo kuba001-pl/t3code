@@ -22,7 +22,12 @@ pub enum AcpError {
     #[error("the agent exited")]
     Closed,
     #[error("agent error {code}: {message}")]
-    Rpc { code: i64, message: String },
+    Rpc {
+        code: i64,
+        message: String,
+        /// The error's `data`, `Null` when it has none.
+        data: Value,
+    },
 }
 
 /// A message the agent sent on its own initiative.
@@ -165,6 +170,7 @@ impl AcpClient {
                                         .and_then(Value::as_str)
                                         .unwrap_or_default()
                                         .to_owned(),
+                                    data: error.get("data").cloned().unwrap_or(Value::Null),
                                 }),
                                 None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
                             };
@@ -233,7 +239,7 @@ impl AcpClient {
         if !self.jsonrpc_member
             && let Value::Object(object) = &mut message
         {
-            object.remove("jsonrpc");
+            object.shift_remove("jsonrpc");
         }
         let mut line = message.to_string();
         line.push('\n');
@@ -253,8 +259,7 @@ impl AcpClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id, Waiter::Reply(tx));
-        self.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
-            .await?;
+        self.write(self.request_frame(id, method, params)).await?;
         rx.await.map_err(|_| AcpError::Closed)?
     }
 
@@ -266,9 +271,17 @@ impl AcpClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id, Waiter::InOrder);
-        self.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
-            .await?;
+        self.write(self.request_frame(id, method, params)).await?;
         Ok(id)
+    }
+
+    /// Codex's client sends a request without params as one with no `params` member.
+    fn request_frame(&self, id: i64, method: &str, params: Value) -> Value {
+        if params.is_null() && !self.jsonrpc_member {
+            json!({"id": id, "method": method})
+        } else {
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+        }
     }
 
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), AcpError> {

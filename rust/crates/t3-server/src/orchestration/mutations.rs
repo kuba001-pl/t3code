@@ -1442,10 +1442,10 @@ pub fn decide_thread_mutation_with(
                     "key": cmd.str("key").unwrap_or_default().trim(),
                     "projectId": cmd.get("projectId"),
                     "url": cmd.get("url"),
-                    "displayKey": cmd.get("displayKey"),
-                    "title": cmd.get("title"),
                     "source": cmd.get("source"),
                     "linkedAt": now,
+                    "displayKey": cmd.get("displayKey"),
+                    "title": cmd.get("title"),
                 }));
                 t["issues"] = Value::Array(links);
                 t["updatedAt"] = json!(now);

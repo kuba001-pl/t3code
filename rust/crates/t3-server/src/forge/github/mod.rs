@@ -155,8 +155,9 @@ impl GitHubError {
                 "GitHub refused the credential for {host}. Run `gh auth login --hostname {host}` and retry."
             ),
             GitHubError::RateLimit { .. } => "GitHub API rate limit exceeded.".into(),
+            // Node's `SourceControlRateLimitPausedError` names the provider kind, not the product.
             GitHubError::Paused { host, .. } => {
-                format!("GitHub requests to {host} are paused until the rate limit resets.")
+                format!("github requests to {host} are paused until the rate limit resets.")
             }
             GitHubError::NotFound { github_errors, .. } => {
                 let said = if github_errors.is_empty() {
