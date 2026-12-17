@@ -169,20 +169,24 @@ impl gpui_kit::Render for Tip {
         _: &mut gpui_kit::Window,
         cx: &mut gpui_kit::Context<Self>,
     ) -> impl gpui_kit::IntoElement {
-        let theme = theme(cx);
-        div()
-            .font_family(crate::assets::UI_FONT)
-            .px_2()
-            .py_1()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
-            .text_xs()
-            .text_color(theme.foreground)
-            .shadow_md()
-            .child(self.0.clone())
+        tip_box(self.0.clone(), theme(cx))
     }
+}
+
+/// The tooltip surface, for popovers placed by their owner (`side="bottom"` and the like).
+pub fn tip_box(text: impl Into<SharedString>, theme: &Theme) -> gpui_kit::Div {
+    div()
+        .font_family(crate::assets::UI_FONT)
+        .px_2()
+        .py_1()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.popover)
+        .text_xs()
+        .text_color(theme.foreground)
+        .shadow_md()
+        .child(text.into())
 }
 
 /// `.tooltip(tip("…"))`.

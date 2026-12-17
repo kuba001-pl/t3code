@@ -35,6 +35,8 @@ const BODY_LINE: gpui_kit::Pixels = px(22.75);
 const PLACEHOLDER: &str = "Ask anything. @ files, $ skills, / commands";
 const APPROVAL_PLACEHOLDER: &str = "Send a message to decline and redirect the agent";
 const QUESTION_PLACEHOLDER: &str = "Type your answer";
+/// `COMPOSER_CONTEXT_TERMINAL_TEXT_MAX_CHARS`.
+const TERMINAL_TEXT_MAX_CHARS: usize = 64_000;
 const CHOOSE_PLACEHOLDER: &str = "Choose an option above";
 const CHOSEN_PLACEHOLDER: &str =
     "Type your own answer, or leave this blank to use the selected option";
@@ -62,6 +64,8 @@ pub struct Composer {
     question_index: usize,
     /// The prompt typed before a question took the text box; it comes back after.
     stashed_prompt: Option<String>,
+    /// Terminal excerpts added to chat, as context records by context id (`terminalContexts`).
+    terminal_contexts: HashMap<String, serde_json::Value>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -141,6 +145,7 @@ impl Composer {
             drafts: HashMap::new(),
             question_index: 0,
             stashed_prompt: None,
+            terminal_contexts: HashMap::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -489,6 +494,11 @@ impl Composer {
                             "title": label,
                         }))
                     }
+                    crate::chips::Chip::Terminal { context_id }
+                        if seen.insert(context_id.clone()) =>
+                    {
+                        self.terminal_contexts.get(&context_id).cloned()
+                    }
                     _ => None,
                 })
                 .collect();
@@ -680,6 +690,72 @@ impl Composer {
         self.typed_answer(cx);
         self.sync_chips(cx);
         self.follow_mentions(cx);
+        cx.notify();
+    }
+
+    /// `addTerminalContext`: the excerpt goes in at the caret as an inline reference.
+    pub fn add_terminal_context(
+        &mut self,
+        context: &crate::terminal::drawer::AddTerminalContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Answers are plain text, so a terminal excerpt cannot ride along with one.
+        if self.active_question(cx).is_some() {
+            crate::toast::show(
+                crate::toast::Toast::new(
+                    crate::toast::Kind::Info,
+                    "Terminal output can't be added to a question answer.",
+                )
+                .description("Answer or dismiss the question first, then add it to chat."),
+                cx,
+            );
+            return;
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let range = if context.line_start == context.line_end {
+            format!("line {}", context.line_start)
+        } else {
+            format!("lines {}-{}", context.line_start, context.line_end)
+        };
+        let label =
+            mentions::context_label(&format!("{} {range}", context.terminal_label), "terminal");
+        let text = context.text.replace("\r\n", "\n");
+        let text: String = text
+            .trim_matches('\n')
+            .chars()
+            .take(TERMINAL_TEXT_MAX_CHARS)
+            .collect();
+        self.terminal_contexts.insert(
+            id.clone(),
+            serde_json::json!({
+                "version": 1,
+                "contextId": format!("terminal_{id}"),
+                "kind": "terminal",
+                "label": label,
+                "terminalId": context.terminal_id,
+                "terminalLabel": context.terminal_label,
+                "lineStart": context.line_start,
+                "lineEnd": context.line_end,
+                "text": text,
+            }),
+        );
+        let value = self.input.read(cx).value().to_string();
+        let cursor = self.input.read(cx).cursor().min(value.len());
+        // `insertInlineContextReference`: a space before unless one is there, one after.
+        let boundary = value[..cursor]
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_whitespace());
+        let reference = format!(
+            "{}[{label}](t3-context://v1/terminal/terminal_{id}) ",
+            if boundary { " " } else { "" }
+        );
+        self.input
+            .update(cx, |input, cx| input.insert(reference, window, cx));
+        self.sync_chips(cx);
+        self.follow_mentions(cx);
+        self.input.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
     }
 
