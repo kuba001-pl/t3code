@@ -13,14 +13,18 @@ pub mod acp_flavor;
 pub(crate) mod acp_registry;
 pub(crate) mod acp_registry_manage;
 pub mod attachments;
+pub(crate) mod auth;
+pub(crate) mod auth_flow;
 pub mod child;
 mod rollback;
 pub use rollback::RollbackTarget;
 pub mod claude;
 pub mod claude_adapter;
+mod claude_auth;
 mod claude_attachments;
 pub mod codex;
 pub mod codex_adapter;
+mod codex_auth;
 pub mod cursor;
 pub mod cursor_adapter;
 mod cursor_skills;
@@ -244,6 +248,8 @@ pub struct Providers {
     closing: AtomicBool,
     /// The latest predicted next message per thread.
     pub suggestions: Arc<suggestions::PromptSuggestions>,
+    /// Sign-in controllers by instance (`ProviderAuthService`).
+    pub(crate) auth: auth::AuthControllers,
 }
 
 /// The steering message `providerTurnControl.steer` hands an adapter
@@ -613,6 +619,7 @@ impl Providers {
             mcp: Arc::default(),
             closing: AtomicBool::new(false),
             suggestions: Arc::default(),
+            auth: auth::AuthControllers::default(),
         }
     }
 

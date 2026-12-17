@@ -1341,7 +1341,11 @@ fn claude_reported_models(catalog: &[Value], reported: &[Value]) -> Vec<Value> {
 
 async fn probe_claude(config: &Value, cwd: &Path) -> Value {
     let launch = claude::launch_base(config);
-    let version = match run_version(&launch.binary, cwd, &launch.env).await {
+    // `mergeClaudeProcessEnvironment`: every Claude process carries T3's entrypoint unless the
+    // user's Claude settings name another (already in `launch.env`, which wins).
+    let mut version_env = vec![("CLAUDE_CODE_ENTRYPOINT".to_owned(), "t3-code".to_owned())];
+    version_env.extend(launch.env.iter().cloned());
+    let version = match run_version(&launch.binary, cwd, &version_env).await {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return json!({"installed": false, "version": null, "status": "error",
                 "auth": {"status": "unknown"},
