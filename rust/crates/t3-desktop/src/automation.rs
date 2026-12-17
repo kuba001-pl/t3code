@@ -453,6 +453,12 @@ fn run(
                 .terminal
                 .update(cx, |drawer, cx| drawer.split(split, window, cx));
         }
+        "terminal-height" => {
+            let height: f32 = rest.parse().map_err(|_| "terminal-height PX")?;
+            workspace
+                .terminal
+                .update(cx, |drawer, cx| drawer.set_height(height, cx));
+        }
         "terminal-close" => workspace
             .terminal
             .update(cx, |drawer, cx| drawer.request_close(None, cx)),

@@ -1651,6 +1651,16 @@ fn stop_button(theme: &Theme, stopping: bool, cx: &Context<Composer>) -> AnyElem
         .into_any_element()
 }
 
+thread_local! {
+    static HEIGHT: std::cell::Cell<f32> = const { std::cell::Cell::new(0.) };
+}
+
+/// The composer's laid-out height, which the terminal drawer leaves to it
+/// (`composerReservedHeight`).
+pub fn reserved_height() -> f32 {
+    HEIGHT.get()
+}
+
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
@@ -1943,11 +1953,20 @@ impl Render for Composer {
                 );
 
         div()
+            .relative()
             .flex()
             .w_full()
             .justify_center()
             .px(px(48.))
             .pb(px(20.))
+            .child(
+                gpui_kit::canvas(
+                    |bounds, _, _| HEIGHT.set(f32::from(bounds.size.height)),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .child(
                 div()
                     .flex()
