@@ -13,7 +13,7 @@ use gpui_kit::{
     AnyElement, Context, DispatchPhase, FontWeight, Hsla, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
     ParentElement, Render, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage, WeakEntity, Window, deferred, div, img, list, px, rgb, uniform_list,
+    StyledImage, StyledText, TextRun, WeakEntity, Window, deferred, div, img, list, px, rgb, uniform_list,
 };
 
 use super::model::{Row, breadcrumbs, name_of};
@@ -549,11 +549,7 @@ impl FilesPanel {
         let copyable = text
             .as_ref()
             .is_some_and(|text| !text.contents.is_empty() && !text.truncated);
-        let savable = previewing
-            && matches!(
-                file.map(|f| &f.state),
-                Some(FileState::Text(_)) | Some(FileState::Image(_))
-            );
+        let savable = previewing;
         div()
             .flex()
             .flex_none()
@@ -1251,6 +1247,8 @@ impl FilesPanel {
                 let cwd = self.absolute("").unwrap_or_default();
                 div()
                     .id("files-read-error")
+                    // `scrollbar-gutter: stable both-edges` keeps 6px clear on each side.
+                    .px(px(6.))
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -1271,15 +1269,14 @@ impl FilesPanel {
                                 div()
                                     .text_color(theme.muted_foreground)
                                     .child("Attempted path")
-                                    .child(div().font_family(MONO_FONT).text_color(theme.foreground).child(attempted))
+                                    .child(
+                                        div()
+                                            .font_family(MONO_FONT)
+                                            .text_color(theme.foreground)
+                                            .child(break_all(&attempted)),
+                                    )
                             }))
-                            .child(
-                                div()
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!(
-                                        "Workspace folder: {cwd}. Check the link's path or locate the file in Files."
-                                    )),
-                            ),
+                            .child(workspace_note(&cwd, theme.muted_foreground)),
                     )
                     .into_any_element()
             }
@@ -1392,6 +1389,31 @@ struct RowState {
     hovered: bool,
     /// The 1-based guide level drawn solid.
     solid: Option<usize>,
+}
+
+/// CSS `break-all`: a zero-width space after each character lets the wrap fall anywhere.
+fn break_all(text: &str) -> String {
+    text.chars().flat_map(|c| [c, '\u{200b}']).collect()
+}
+
+/// "Workspace folder: <cwd>. …" with the folder in the mono font, as the web's inline `<code>`.
+fn workspace_note(cwd: &str, color: Hsla) -> StyledText {
+    let (lead, path) = ("Workspace folder: ", break_all(cwd));
+    let tail = ". Check the link's path or locate the file in Files.";
+    let run = |len, family: &'static str| TextRun {
+        len,
+        font: gpui_kit::font(family),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let runs = vec![
+        run(lead.len(), crate::assets::UI_FONT),
+        run(path.len(), MONO_FONT),
+        run(tail.len(), crate::assets::UI_FONT),
+    ];
+    StyledText::new(format!("{lead}{path}{tail}")).with_runs(runs)
 }
 
 /// One tree row: chevron or file icon, the name, the selection, focus ring and hover.
