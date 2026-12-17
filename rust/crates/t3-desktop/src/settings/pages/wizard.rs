@@ -58,6 +58,22 @@ pub fn overlay(
             .p_4()
             .bg(crate::ui::backdrop(theme))
             .occlude()
+            // The dialog sits beside the settings popup, so its fields' keys never reach the
+            // popup's handler: Esc closes an open menu, else the dialog alone.
+            .capture_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if event.keystroke.key != "escape" {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    if this.open_menu.take().is_some() {
+                        cx.notify();
+                    } else {
+                        close(this, cx);
+                        window.focus(&this.focus_handle_of(), cx);
+                    }
+                }),
+            )
             .on_mouse_down(
                 gpui_kit::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
