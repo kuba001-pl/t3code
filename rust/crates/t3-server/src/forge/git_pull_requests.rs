@@ -12,6 +12,8 @@ use crate::vcs::driver;
 use crate::workspace::wire::{fail, require, success};
 
 const READ: &str = "orchestration:read";
+const WRITE: &str = "source-control:write";
+const OPERATE: &str = "orchestration:operate";
 
 /// `normalizePullRequestReference`.
 fn normalize_reference(reference: &str) -> String {
@@ -83,8 +85,8 @@ pub fn unresolved_driver(operation: &str, cwd: &str) -> Value {
         "cwd": cwd,
         "detail": "Failed to resolve the VCS driver for this Git workflow.",
         "cause": {
-            "message": format!("VCS operation is unsupported for unknown in VcsDriverRegistry.resolve: No supported VCS repository was detected at {cwd}."),
             "name": "VcsUnsupportedOperationError",
+            "message": format!("VCS operation is unsupported for unknown in VcsDriverRegistry.resolve: No supported VCS repository was detected at {cwd}."),
         },
     })
 }
@@ -126,6 +128,9 @@ pub async fn dispatch(
     tag: &str,
     payload: &Value,
 ) -> Option<Reply> {
+    if tag == "git.preparePullRequestThread" {
+        return Some(prepare_pull_request_thread(state, session, payload).await);
+    }
     if tag != "git.resolvePullRequest" {
         return None;
     }
@@ -151,4 +156,65 @@ pub async fn dispatch(
         Ok(record) => success(json!({"pullRequest": resolved_pull_request(&record)})),
         Err(error) => fail(error),
     })
+}
+
+async fn prepare_pull_request_thread(
+    state: &SharedState,
+    session: &Session,
+    payload: &Value,
+) -> Reply {
+    let cwd = match crate::forge::non_blank_string(payload, "cwd") {
+        Ok(cwd) => cwd,
+        Err(reply) => return reply,
+    };
+    let reference = match crate::forge::non_blank_string(payload, "reference") {
+        Ok(reference) => normalize_reference(reference),
+        Err(reply) => return reply,
+    };
+    let worktree = match payload.get("mode") {
+        Some(Value::String(mode)) if mode == "local" || mode == "worktree" => mode == "worktree",
+        None => return crate::workspace::wire::die("Missing key\n  at [\"mode\"]".to_owned()),
+        Some(other) => {
+            return crate::workspace::wire::die(format!(
+                "Expected \"local\" | \"worktree\", got {other}\n  at [\"mode\"]"
+            ));
+        }
+    };
+    let thread_id = payload.get("threadId").and_then(Value::as_str);
+    let mut scopes = vec![WRITE];
+    if worktree && thread_id.is_some() {
+        scopes.push(OPERATE);
+    }
+    if let Some(denied) = require(session, &scopes) {
+        return denied;
+    }
+    if !worktree
+        && let Err(error) = crate::forge::pr_thread::assert_checkout_idle(
+            state,
+            "GitWorkflowService.preparePullRequestThread",
+            cwd,
+        )
+        .await
+    {
+        return fail(error);
+    }
+    if driver::repository_root(cwd).await.is_none() {
+        return fail(unresolved_driver(
+            "GitWorkflowService.preparePullRequestThread",
+            cwd,
+        ));
+    }
+    let input = crate::forge::pr_thread::Input {
+        cwd,
+        reference,
+        worktree,
+        thread_id,
+    };
+    match crate::forge::pr_thread::prepare(state, &input).await {
+        Ok(result) => {
+            crate::vcs::broadcaster::get().refresh_in_background(cwd);
+            success(result)
+        }
+        Err(error) => fail(error),
+    }
 }

@@ -821,7 +821,11 @@ fn parse_remote_fetch_urls(stdout: &str) -> Vec<(String, String)> {
 
 /// `GitVcsDriver.ensureRemote`: the remote already pointing at the repository, or a new one.
 #[allow(clippy::result_large_err)]
-async fn ensure_remote(cwd: &str, preferred: &str, url: &str) -> Result<String, GitCommandError> {
+pub(crate) async fn ensure_remote(
+    cwd: &str,
+    preferred: &str,
+    url: &str,
+) -> Result<String, GitCommandError> {
     let preferred = sanitize_remote_name(preferred);
     let target = super::identity::repository_key_from_remote(url);
     let list = || async {

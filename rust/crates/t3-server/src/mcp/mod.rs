@@ -925,10 +925,13 @@ async fn run_tool(
             return Ok(tool_result(name, result));
         }
     }
-    Ok(tool_result(name, Err(tools::failure(
-        "orchestration_error",
-        &format!("{name} is not available on this server yet."),
-    ))))
+    Ok(tool_result(
+        name,
+        Err(tools::failure(
+            "orchestration_error",
+            &format!("{name} is not available on this server yet."),
+        )),
+    ))
 }
 
 /// `clampedPositiveInt` arguments: a larger value decodes as the maximum.
