@@ -141,19 +141,20 @@ impl RightPanel {
         let diff = cx.new(|cx| DiffPanel::new(session.clone(), window, cx));
         // An agent opening a device in this thread shows its surface (`openDevice` automatic).
         cx.observe(&device, |this, device, cx| {
-            let shown = this.state(cx).is_some_and(|state| {
-                state.open && state.active == Some(Surface::Device)
-            });
-            if device.read(cx).surface && !shown {
-                if let Some(key) = this.thread_key(cx) {
-                    let state = this.threads.entry(key).or_default();
-                    if !state.surfaces.contains(&Surface::Device) {
-                        state.surfaces.push(Surface::Device);
-                    }
-                    state.active = Some(Surface::Device);
-                    state.open = true;
-                    this.sync(cx);
+            let shown = this
+                .state(cx)
+                .is_some_and(|state| state.open && state.active == Some(Surface::Device));
+            if device.read(cx).surface
+                && !shown
+                && let Some(key) = this.thread_key(cx)
+            {
+                let state = this.threads.entry(key).or_default();
+                if !state.surfaces.contains(&Surface::Device) {
+                    state.surfaces.push(Surface::Device);
                 }
+                state.active = Some(Surface::Device);
+                state.open = true;
+                this.sync(cx);
             }
         })
         .detach();
@@ -192,7 +193,8 @@ impl RightPanel {
     }
 
     pub fn is_maximized(&self, cx: &App) -> bool {
-        self.state(cx).is_some_and(|state| state.open && state.maximized)
+        self.state(cx)
+            .is_some_and(|state| state.open && state.maximized)
     }
 
     fn update_state(&mut self, cx: &mut Context<Self>, update: impl FnOnce(&mut PanelState)) {
@@ -214,7 +216,8 @@ impl RightPanel {
         if self.device.read(cx).surface != device {
             self.device.update(cx, |panel, cx| panel.show(device, cx));
         }
-        self.diff.update(cx, |panel, cx| panel.set_visible(diff, cx));
+        self.diff
+            .update(cx, |panel, cx| panel.set_visible(diff, cx));
         cx.notify();
     }
 
@@ -294,7 +297,10 @@ impl RightPanel {
                     .and_then(Value::as_f64)
             })
             .map_or(DEFAULT_WIDTH, |width| width as f32);
-        px(self.drag_width.unwrap_or(saved).clamp(MIN_WIDTH, Self::max_width(window)))
+        px(self
+            .drag_width
+            .unwrap_or(saved)
+            .clamp(MIN_WIDTH, Self::max_width(window)))
     }
 
     /// `getPreviewPanelMaxWidth`: 70% of the window, leaving the chat column 360px.
@@ -307,7 +313,12 @@ impl RightPanel {
             .max(MIN_WIDTH)
     }
 
-    fn on_handle_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_handle_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let width = f32::from(self.width(window, cx));
         self.drag = Some((f32::from(event.position.x), width));
         cx.stop_propagation();
@@ -378,12 +389,21 @@ impl RightPanel {
 
     /// The tab of one surface (`RightPanelTab`): `h-6 rounded-md pl-1.5 pr-2 text-xs`, its icon
     /// turning into the close button while the tab is hovered.
-    fn tab(&self, surface: Surface, active: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn tab(
+        &self,
+        surface: Surface,
+        active: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let (glyph, title): (&str, SharedString) = match surface {
             Surface::Diff => ("file-diff", "Diff".into()),
             Surface::Device => (
                 "smartphone",
-                self.device.read(cx).tab_title(cx).unwrap_or_else(|| "Device".into()),
+                self.device
+                    .read(cx)
+                    .tab_title(cx)
+                    .unwrap_or_else(|| "Device".into()),
             ),
         };
         let group: SharedString = format!("right-panel-tab-{surface:?}").into();
@@ -427,24 +447,20 @@ impl RightPanel {
                     .size(px(16.))
                     .rounded(px(4.))
                     .hover(|style| style.bg(theme.muted))
-                    .child(
-                        div()
-                            .group_hover(group.clone(), |style| style.invisible())
-                            .child(icon(glyph, px(12.), gpui_kit::transparent_black()).text_color(
-                                if active {
-                                    theme.foreground
-                                } else {
-                                    theme.muted_foreground
-                                },
-                            )),
-                    )
+                    .child(div().group_hover(group.clone(), Styled::invisible).child(
+                        icon(glyph, px(12.), gpui_kit::transparent_black()).text_color(if active {
+                            theme.foreground
+                        } else {
+                            theme.muted_foreground
+                        }),
+                    ))
                     .child(
                         div()
                             .absolute()
                             .top(px(2.))
                             .left(px(2.))
                             .invisible()
-                            .group_hover(group, |style| style.visible())
+                            .group_hover(group, Styled::visible)
                             .child(icon("x", px(12.), theme.foreground)),
                     )
                     .tooltip(tip(close_label))
@@ -484,7 +500,11 @@ impl RightPanel {
                         }))
                 })
                 .when(!available, |row| row.tooltip(tip(action.reason)))
-                .child(icon(action.icon, px(16.), theme.muted_foreground.opacity(0.8)))
+                .child(icon(
+                    action.icon,
+                    px(16.),
+                    theme.muted_foreground.opacity(0.8),
+                ))
                 .child(div().flex_1().min_w_0().truncate().child(action.label))
                 .child(
                     div()
@@ -527,7 +547,9 @@ impl RightPanel {
                 .rounded(RADIUS)
                 .text_sm()
                 .text_color(theme.foreground)
-                .when(!available, |row| row.opacity(0.5).tooltip(tip(action.reason)))
+                .when(!available, |row| {
+                    row.opacity(0.5).tooltip(tip(action.reason))
+                })
                 .when(available, |row| {
                     row.cursor_pointer()
                         .when(highlighted, |row| row.bg(hover))
@@ -602,11 +624,11 @@ impl RightPanel {
         } else {
             "Maximize panel"
         };
-        let maximize_tip = match crate::keybindings::shortcut("rightPanel.toggleMaximized", "mod+alt+e", cx)
-        {
-            Some(spec) => format!("{maximize_label} ({})", crate::keybindings::label(&spec)),
-            None => maximize_label.to_owned(),
-        };
+        let maximize_tip =
+            match crate::keybindings::shortcut("rightPanel.toggleMaximized", "mod+alt+e", cx) {
+                Some(spec) => format!("{maximize_label} ({})", crate::keybindings::label(&spec)),
+                None => maximize_label.to_owned(),
+            };
         let terminal_tip = if self.terminal_available {
             format!(
                 "Toggle terminal drawer ({})",
@@ -631,7 +653,11 @@ impl RightPanel {
             .child(
                 toggle(
                     "toggle-maximize",
-                    if maximized { "minimize-2" } else { "maximize-2" },
+                    if maximized {
+                        "minimize-2"
+                    } else {
+                        "maximize-2"
+                    },
                     maximized,
                     glyph,
                 )
@@ -645,7 +671,11 @@ impl RightPanel {
                     "toggle-terminal",
                     "panel-bottom",
                     self.terminal_open,
-                    if available { glyph } else { theme.muted_foreground },
+                    if available {
+                        glyph
+                    } else {
+                        theme.muted_foreground
+                    },
                 )
                 .tooltip(tip(terminal_tip))
                 .when(available, |button| {
@@ -696,7 +726,8 @@ impl Render for RightPanel {
                     return;
                 }
                 entity.update(cx, |this, cx| {
-                    if let (Some((_, start)), Some(next)) = (this.drag.take(), this.drag_width.take())
+                    if let (Some((_, start)), Some(next)) =
+                        (this.drag.take(), this.drag_width.take())
                         && (next - start).abs() >= 0.5
                     {
                         this.save_width(next, cx);
@@ -721,10 +752,15 @@ impl Render for RightPanel {
                     .hover(|style| style.bg(theme.accent))
                     .child(icon("plus", px(14.), theme.muted_foreground))
                     .when(!self.add_menu_open, |button| {
-                        button.tooltip(tip(match crate::keybindings::shortcut("rightPanel.new", "mod+t", cx) {
-                            Some(spec) => format!("Add panel surface ({})", crate::keybindings::label(&spec)),
-                            None => "Add panel surface".to_owned(),
-                        }))
+                        button.tooltip(tip(
+                            match crate::keybindings::shortcut("rightPanel.new", "mod+t", cx) {
+                                Some(spec) => format!(
+                                    "Add panel surface ({})",
+                                    crate::keybindings::label(&spec)
+                                ),
+                                None => "Add panel surface".to_owned(),
+                            },
+                        ))
                     })
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                         this.over_add_trigger = *hovered;

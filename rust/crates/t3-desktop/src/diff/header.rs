@@ -52,7 +52,10 @@ fn xs_button(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let hover = theme.accent;
     let (bg, fg) = if secondary {
-        (Some(gpui_kit::white().opacity(if theme.is_dark() { 0.03 } else { 0. })), theme.foreground)
+        (
+            Some(gpui_kit::white().opacity(if theme.is_dark() { 0.03 } else { 0. })),
+            theme.foreground,
+        )
     } else {
         (None, theme.muted_foreground)
     };
@@ -72,7 +75,7 @@ fn xs_button(
         .text_color(fg)
         .cursor_pointer()
         .map(|button| match (secondary, theme.is_dark()) {
-            (true, true) => button.when_some(bg, |button, bg| button.bg(bg)),
+            (true, true) => button.when_some(bg, Styled::bg),
             // `bg-secondary` (zinc-50).
             (true, false) => button.bg(secondary_light),
             _ => button,
@@ -94,7 +97,11 @@ fn tool(
 }
 
 /// `Button variant="ghost"`: its icon in `--contrast-muted-foreground`.
-fn ghost_button(id: &'static str, glyph: &'static str, theme: &Theme) -> gpui_kit::Stateful<gpui_kit::Div> {
+fn ghost_button(
+    id: &'static str,
+    glyph: &'static str,
+    theme: &Theme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
     tool_colored(id, glyph, false, theme.muted_foreground, theme)
 }
 
@@ -226,7 +233,9 @@ impl DiffPanel {
             payload["baseRef"] = json!(base);
         }
         let request = bridge::spawn(async move {
-            client.call::<Value>("review.getBranchCommits", payload).await
+            client
+                .call::<Value>("review.getBranchCommits", payload)
+                .await
         });
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = request.await;
@@ -241,7 +250,10 @@ impl DiffPanel {
                                     .filter_map(|commit| {
                                         Some((
                                             commit["sha"].as_str()?.to_owned(),
-                                            commit["subject"].as_str().unwrap_or_default().to_owned(),
+                                            commit["subject"]
+                                                .as_str()
+                                                .unwrap_or_default()
+                                                .to_owned(),
                                             commit["committedAt"]
                                                 .as_str()
                                                 .unwrap_or_default()
@@ -337,7 +349,9 @@ impl DiffPanel {
         for local in self.refs.local.iter().filter(|local| name(local) != head) {
             let local_name = name(local);
             let matches: Vec<usize> = (0..self.refs.remote.len())
-                .filter(|index| unused[*index] && remote_branch(&self.refs.remote[*index]) == local_name)
+                .filter(|index| {
+                    unused[*index] && remote_branch(&self.refs.remote[*index]) == local_name
+                })
                 .collect();
             let remote = matches
                 .iter()
@@ -372,8 +386,10 @@ impl DiffPanel {
                 cx.notify();
             }
             "up" if count > 0 => {
-                self.menu_highlight =
-                    Some(self.menu_highlight.map_or(count - 1, |h| (h + count - 1) % count));
+                self.menu_highlight = Some(
+                    self.menu_highlight
+                        .map_or(count - 1, |h| (h + count - 1) % count),
+                );
                 cx.notify();
             }
             _ => {}
@@ -390,11 +406,12 @@ fn scope_menu(panel: &DiffPanel, theme: &Theme, cx: &mut Context<DiffPanel>) -> 
         (_, Choice::Commit(_)) => "",
         _ => "branch",
     };
-    let item = |id: &'static str, label: &'static str, choice: Choice, cx: &mut Context<DiffPanel>| {
-        radio_item(id, value == id, false, theme)
-            .child(div().flex_1().child(label))
-            .on_click(cx.listener(move |this, _, _, cx| this.select(choice.clone(), cx)))
-    };
+    let item =
+        |id: &'static str, label: &'static str, choice: Choice, cx: &mut Context<DiffPanel>| {
+            radio_item(id, value == id, false, theme)
+                .child(div().flex_1().child(label))
+                .on_click(cx.listener(move |this, _, _, cx| this.select(choice.clone(), cx)))
+        };
     let sub = |id: &'static str, label: &'static str, menu: Menu, cx: &mut Context<DiffPanel>| {
         let open = panel.menu == Some(menu);
         radio_item(id, false, open, theme)
@@ -421,14 +438,16 @@ fn scope_menu(panel: &DiffPanel, theme: &Theme, cx: &mut Context<DiffPanel>) -> 
                 cx.notify();
             }
         }))
-        .child(item("branch", "Changes", Choice::Branch, cx).on_hover(cx.listener(
-            |this, hovered: &bool, _, cx| {
-                if *hovered && this.menu != Some(Menu::Scope) {
-                    this.menu = Some(Menu::Scope);
-                    cx.notify();
-                }
-            },
-        )))
+        .child(
+            item("branch", "Changes", Choice::Branch, cx).on_hover(cx.listener(
+                |this, hovered: &bool, _, cx| {
+                    if *hovered && this.menu != Some(Menu::Scope) {
+                        this.menu = Some(Menu::Scope);
+                        cx.notify();
+                    }
+                },
+            )),
+        )
         .child(item("unstaged", "Uncommitted", Choice::Unstaged, cx))
         .child(item("latest", "Latest turn", Choice::LatestTurn, cx));
     if !panel.turns().is_empty() {
@@ -636,14 +655,18 @@ fn base_picker(
         let trailing: AnyElement = if both {
             let (local, remote) = (local.clone(), remote.clone());
             crate::settings::widgets::switch(("base-remote", index), use_remote, false, theme)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                let next = if use_remote { local.clone() } else { remote.clone() };
-                if next.is_some() {
-                    this.select_base(next, cx);
-                }
-            }))
-            .into_any_element()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    let next = if use_remote {
+                        local.clone()
+                    } else {
+                        remote.clone()
+                    };
+                    if next.is_some() {
+                        this.select_base(next, cx);
+                    }
+                }))
+                .into_any_element()
         } else if remote.is_some() {
             div()
                 .id(("remote-only", index))
@@ -701,19 +724,18 @@ fn base_picker(
                     .pb(px(6.))
                     .border_b_1()
                     .border_color(underline)
+                    .child(div().absolute().top(px(6.)).left_0().child(icon(
+                        "search",
+                        px(16.),
+                        theme.muted_foreground.opacity(0.55),
+                    )))
                     .child(
-                        div()
-                            .absolute()
-                            .top(px(6.))
-                            .left_0()
-                            .child(icon("search", px(16.), theme.muted_foreground.opacity(0.55))),
-                    )
-                    .child(
-                        div()
-                            .h(px(26.))
-                            .pl(px(20.))
-                            .text_sm()
-                            .child(Input::new(&panel.ref_query).appearance(false).px_0().h(px(26.))),
+                        div().h(px(26.)).pl(px(20.)).text_sm().child(
+                            Input::new(&panel.ref_query)
+                                .appearance(false)
+                                .px_0()
+                                .h(px(26.)),
+                        ),
                     ),
             ),
         )
@@ -884,15 +906,17 @@ pub fn render(
                             )
                             .max_w(px(192.))
                             .on_hover(track)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_menu(Menu::Base, cx);
-                                if this.menu == Some(Menu::Base) {
-                                    this.ref_query.update(cx, |input, cx| {
-                                        input.set_value("", window, cx);
-                                        input.focus(window, cx);
-                                    });
-                                }
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.toggle_menu(Menu::Base, cx);
+                                    if this.menu == Some(Menu::Base) {
+                                        this.ref_query.update(cx, |input, cx| {
+                                            input.set_value("", window, cx);
+                                            input.focus(window, cx);
+                                        });
+                                    }
+                                },
+                            )),
                         )
                         .children((menu == Some(Menu::Base)).then(|| {
                             deferred(div().absolute().top(px(28.)).left_0().child(base_picker(

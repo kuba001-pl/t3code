@@ -10,8 +10,8 @@ use gpui_kit::{
 
 use crate::assets::UI_FONT;
 use crate::composer::Composer;
-use crate::right_panel::RightPanel;
 use crate::palette::{Palette, PaletteEvent};
+use crate::right_panel::RightPanel;
 use crate::session::{Connection, Selection, Session};
 use crate::sidebar::Sidebar;
 use crate::terminal::drawer::{ConfirmClose, TerminalDrawer, ToggleTerminal};
@@ -582,7 +582,9 @@ impl Render for Workspace {
         crate::frames::frame_started();
         let panel_open = self.right_panel.read(cx).is_open(cx);
         let panel_maximized = self.right_panel.read(cx).is_maximized(cx);
-        let panel_width = self.right_panel.update(cx, |panel, cx| panel.width(window, cx));
+        let panel_width = self
+            .right_panel
+            .update(cx, |panel, cx| panel.width(window, cx));
         let connection = self.session.read(cx).connection.clone();
         let theme = theme(cx).clone();
         let root = div()
@@ -712,7 +714,7 @@ impl Render for Workspace {
                             .flex_1()
                             .h_full()
                             .min_w_0()
-                            .when(panel_open && panel_maximized, |column| column.hidden())
+                            .when(panel_open && panel_maximized, Styled::hidden)
                             .child(
                                 self.thread_view
                                     .clone()

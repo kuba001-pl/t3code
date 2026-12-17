@@ -585,9 +585,14 @@ fn run(
             .device
             .clone()
             .update(cx, |panel, cx| panel.open_device(rest, cx)),
-        "device-3d" => workspace.right_panel.read(cx).device.clone().update(cx, |panel, cx| {
-            panel.set_phone_view(!rest.eq_ignore_ascii_case("off"), cx);
-        }),
+        "device-3d" => workspace
+            .right_panel
+            .read(cx)
+            .device
+            .clone()
+            .update(cx, |panel, cx| {
+                panel.set_phone_view(!rest.eq_ignore_ascii_case("off"), cx);
+            }),
         "device-stop" => workspace
             .right_panel
             .read(cx)

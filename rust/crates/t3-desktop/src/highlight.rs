@@ -151,7 +151,8 @@ fn identifiers(text: &str) -> Vec<Range<usize>> {
         let c = bytes[index];
         if c.is_ascii_alphabetic() || c == b'_' {
             let start = index;
-            while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
             {
                 index += 1;
             }
@@ -175,7 +176,10 @@ pub fn install(cx: &mut App) {
         .highlight_theme
         .clone();
     let defaults = TextViewDefaults::global(cx).with_code_block_highlighter(move |block| {
-        let Some(syntax) = block.lang().and_then(|lang| syntax_for_language(lang.as_ref())) else {
+        let Some(syntax) = block
+            .lang()
+            .and_then(|lang| syntax_for_language(lang.as_ref()))
+        else {
             return Vec::new();
         };
         let code = block.code();
@@ -345,7 +349,16 @@ mod tests {
 
     #[test]
     fn languages_and_paths_resolve() {
-        for lang in ["typescript", "ts", "tsx", "rust", "python", "bash", "shell", "json"] {
+        for lang in [
+            "typescript",
+            "ts",
+            "tsx",
+            "rust",
+            "python",
+            "bash",
+            "shell",
+            "json",
+        ] {
             assert!(syntax_for_language(lang).is_some(), "{lang}");
         }
         assert!(syntax_for_language("text").is_none());

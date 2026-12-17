@@ -68,7 +68,9 @@ fn build(entries: &[Entry]) -> Folder {
                 None => {
                     let key = folder.order.len();
                     folder.order.push((index, true, key));
-                    folder.folders.insert(key, ((*segment).to_owned(), Folder::default()));
+                    folder
+                        .folders
+                        .insert(key, ((*segment).to_owned(), Folder::default()));
                     key
                 }
             };
@@ -91,7 +93,11 @@ fn rows(
 ) {
     for (_, is_folder, key) in &folder.order {
         if *is_folder {
-            let (name, mut child) = folder.folders.get(key).map(|(n, f)| (n.clone(), f)).expect("folder");
+            let (name, mut child) = folder
+                .folders
+                .get(key)
+                .map(|(n, f)| (n.clone(), f))
+                .expect("folder");
             let mut label = name.clone();
             let mut path = format!("{prefix}{name}/");
             while child.files.is_empty() && child.folders.len() == 1 {
@@ -171,11 +177,22 @@ pub fn render(
                 let toggle = path.clone();
                 base.gap(px(5.))
                     .child(icon(
-                        if open { "chevron-down" } else { "chevron-right" },
+                        if open {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
                         px(16.),
                         theme.muted_foreground,
                     ))
-                    .child(div().flex_1().min_w_0().truncate().text_color(theme.foreground).child(label))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme.foreground)
+                            .child(label),
+                    )
                     .children(dot.map(|dot| div().size(px(5.)).rounded_full().bg(dot)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.tree_folds.remove(&toggle) {
@@ -204,7 +221,14 @@ pub fn render(
                         px(16.),
                         rgb(if theme.is_dark() { dark } else { light }).into(),
                     ))
-                    .child(div().flex_1().min_w_0().truncate().text_color(color).child(name))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(color)
+                            .child(name),
+                    )
                     .child(
                         div()
                             .flex_none()

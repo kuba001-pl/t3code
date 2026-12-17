@@ -132,6 +132,9 @@ pub enum Reveal {
     Both,
 }
 
+/// Per hidden range of a file, the lines revealed at its top and bottom.
+type Revealed = HashMap<usize, (u32, u32)>;
+
 /// `expansionLineCount`: lines one click reveals.
 pub const EXPANSION_LINES: u32 = 100;
 
@@ -147,8 +150,16 @@ pub struct GapRange {
 /// The hidden range before hunk `gap` (`gap == hunks.len()`: after the last).
 pub fn gap_range(diff: &FileDiff, gap: usize, new_len: Option<usize>) -> GapRange {
     let first = |hunk: &patch::Hunk| {
-        let new = if hunk.new_count == 0 { hunk.new_start + 1 } else { hunk.new_start };
-        let old = if hunk.old_count == 0 { hunk.old_start + 1 } else { hunk.old_start };
+        let new = if hunk.new_count == 0 {
+            hunk.new_start + 1
+        } else {
+            hunk.new_start
+        };
+        let old = if hunk.old_count == 0 {
+            hunk.old_start + 1
+        } else {
+            hunk.old_start
+        };
         (new.max(1), old.max(1))
     };
     let end_of = |hunk: &patch::Hunk| {
@@ -264,7 +275,7 @@ pub struct DiffPanel {
     /// Horizontal scroll of each file's code when lines don't wrap.
     pub scroll_x: HashMap<String, f32>,
     /// Per scope and file, the lines revealed at the top and bottom of each hidden range.
-    expansions: HashMap<String, HashMap<String, HashMap<usize, (u32, u32)>>>,
+    expansions: HashMap<String, HashMap<String, Revealed>>,
     /// A reveal waiting for its file's contents.
     pending_reveals: HashMap<String, (usize, Reveal)>,
     pub hovered_file: Option<usize>,
@@ -299,8 +310,7 @@ fn change_of(change_type: Option<&str>, prev: Option<&str>) -> Change {
 impl DiffPanel {
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = session.read(cx).thread.clone();
-        let ref_query =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search refs..."));
+        let ref_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search refs..."));
         let subscriptions = vec![
             cx.observe(&model, |this, _, cx| this.on_thread_changed(cx)),
             cx.observe(&session, |this, _, cx| {
@@ -459,11 +469,13 @@ impl DiffPanel {
 
     /// The stored choice, or the default scope's.
     pub fn choice(&self, cx: &App) -> Choice {
-        self.thread_choice(cx).choice.unwrap_or(match self.default_scope {
-            DefaultScope::Branch => Choice::Branch,
-            DefaultScope::Unstaged => Choice::Unstaged,
-            DefaultScope::LatestTurn => Choice::LatestTurn,
-        })
+        self.thread_choice(cx)
+            .choice
+            .unwrap_or(match self.default_scope {
+                DefaultScope::Branch => Choice::Branch,
+                DefaultScope::Unstaged => Choice::Unstaged,
+                DefaultScope::LatestTurn => Choice::LatestTurn,
+            })
     }
 
     /// `diffSelection` and `selectedTurn`.
@@ -516,7 +528,9 @@ impl DiffPanel {
         let cwd = self.cwd(cx)?;
         let whitespace = self.ignore_whitespace(cx);
         let resolved = self.resolved(cx);
-        Some(format!("{thread}\u{1}{cwd}\u{1}{resolved:?}\u{1}{whitespace}"))
+        Some(format!(
+            "{thread}\u{1}{cwd}\u{1}{resolved:?}\u{1}{whitespace}"
+        ))
     }
 
     /// `reviewSectionId` within the thread: the folds of one scope.
@@ -555,11 +569,18 @@ impl DiffPanel {
                 Some(Turn {
                     run: checkpoint["runId"].as_str()?.to_owned(),
                     count: checkpoint["appRunOrdinal"].as_i64()?,
-                    completed: checkpoint["capturedAt"].as_str().unwrap_or_default().to_owned(),
+                    completed: checkpoint["capturedAt"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
                 })
             })
             .collect();
-        turns.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| b.completed.cmp(&a.completed)));
+        turns.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| b.completed.cmp(&a.completed))
+        });
         let count = checkpoints.len();
         let grew = count > self.checkpoints_seen && self.checkpoints_seen > 0;
         self.checkpoints_seen = count;
@@ -863,7 +884,14 @@ impl DiffPanel {
             self.tasks.push(cx.spawn(async move |this, cx| {
                 let result = request.await;
                 let _ = this.update(cx, |this, cx| {
-                    this.file_loaded(generation, &key, &path, prev, kind, result, cx);
+                    let request = FileRequest {
+                        generation,
+                        key,
+                        path,
+                        prev,
+                        kind,
+                    };
+                    this.file_loaded(&request, result, cx);
                     this.tasks.retain(|task| !task.is_ready());
                 });
             }));
@@ -873,14 +901,19 @@ impl DiffPanel {
 
     fn file_loaded(
         &mut self,
-        generation: u64,
-        key: &str,
-        path: &str,
-        prev: Option<String>,
-        kind: String,
+        request: &FileRequest,
         result: Option<Result<Value, t3_client::CallError>>,
         cx: &mut Context<Self>,
     ) {
+        let FileRequest {
+            generation,
+            key,
+            path,
+            prev,
+            kind,
+        } = request;
+        let (generation, prev, key, path) =
+            (*generation, prev.clone(), key.as_str(), path.as_str());
         let Some(loaded) = self.loaded.as_mut().filter(|l| l.generation == generation) else {
             return;
         };
@@ -925,7 +958,11 @@ impl DiffPanel {
             .iter()
             .position(|entry| entry.pending() && !entry.error)
             .unwrap_or(loaded.entries.len());
-        if loaded.entries.get(settled).is_some_and(|entry| entry.requested) {
+        if loaded
+            .entries
+            .get(settled)
+            .is_some_and(|entry| entry.requested)
+        {
             return;
         }
         let next: Vec<usize> = (settled..(settled + 4).min(loaded.entries.len())).collect();
@@ -1003,7 +1040,10 @@ impl DiffPanel {
     }
 
     pub fn set_tree_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        crate::settings::store::set_client(vec![("diffFileTreeOpen".into(), Value::Bool(open))], cx);
+        crate::settings::store::set_client(
+            vec![("diffFileTreeOpen".into(), Value::Bool(open))],
+            cx,
+        );
         cx.notify();
     }
 
@@ -1038,14 +1078,13 @@ impl DiffPanel {
             .or_default()
             .insert(entry.key.clone(), !collapsed);
         if collapsed && entry.pending() {
-            self.request_paths(&[entry.path.clone()], cx);
+            self.request_paths(std::slice::from_ref(&entry.path), cx);
         }
         // Folding a file whose header stuck keeps its header where the file began.
         if !collapsed
-            && let Some(row) = self
-                .rows
-                .iter()
-                .position(|item| matches!(item, view::Item::Row(Row::Header { file }) if *file == index))
+            && let Some(row) = self.rows.iter().position(
+                |item| matches!(item, view::Item::Row(Row::Header { file }) if *file == index),
+            )
             && self.list.logical_scroll_top().item_ix > row
         {
             self.list.scroll_to(ListOffset {
@@ -1100,12 +1139,19 @@ impl DiffPanel {
     }
 
     /// A separator's button: reveals up to 100 lines at one end, or both ends.
-    pub fn reveal_lines(&mut self, file: usize, gap: usize, reveal: Reveal, cx: &mut Context<Self>) {
+    pub fn reveal_lines(
+        &mut self,
+        file: usize,
+        gap: usize,
+        reveal: Reveal,
+        cx: &mut Context<Self>,
+    ) {
         let Some(entry) = self.shown_entries(cx).get(file).cloned() else {
             return;
         };
         let Some(contents) = entry.contents.clone() else {
-            self.pending_reveals.insert(entry.key.clone(), (gap, reveal));
+            self.pending_reveals
+                .insert(entry.key.clone(), (gap, reveal));
             self.load_contents(&entry, cx);
             return;
         };
@@ -1167,7 +1213,9 @@ impl DiffPanel {
         let key = entry.key.clone();
         let path = entry.path.clone();
         let request = bridge::spawn(async move {
-            client.call::<Value>("review.getDiffFileContents", payload).await
+            client
+                .call::<Value>("review.getDiffFileContents", payload)
+                .await
         });
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = request.await;
@@ -1186,7 +1234,8 @@ impl DiffPanel {
                 let contents = Arc::new(Contents {
                     new: lines(value["newContents"].as_str().unwrap_or_default()),
                 });
-                let Some(loaded) = this.loaded.as_mut().filter(|l| l.generation == generation) else {
+                let Some(loaded) = this.loaded.as_mut().filter(|l| l.generation == generation)
+                else {
                     return;
                 };
                 let Some(target) = loaded.entries.iter_mut().find(|e| e.key == key) else {
@@ -1203,7 +1252,8 @@ impl DiffPanel {
                         let names = job.await;
                         let _ = this.update(cx, |this, cx| {
                             if let Some(loaded) = this.loaded.as_mut()
-                                && let Some(target) = loaded.entries.iter_mut().find(|e| e.key == key)
+                                && let Some(target) =
+                                    loaded.entries.iter_mut().find(|e| e.key == key)
                             {
                                 target.contents_highlight = Some(Arc::new(names));
                                 cx.notify();
@@ -1243,11 +1293,9 @@ impl DiffPanel {
         self.selected_tree_path = Some(path.to_owned());
         self.request_paths(&[path.to_owned()], cx);
         self.rebuild(cx);
-        if let Some(row) = self
-            .rows
-            .iter()
-            .position(|item| matches!(item, view::Item::Row(Row::Header { file }) if *file == index))
-        {
+        if let Some(row) = self.rows.iter().position(
+            |item| matches!(item, view::Item::Row(Row::Header { file }) if *file == index),
+        ) {
             self.list.scroll_to(ListOffset {
                 item_ix: row,
                 offset_in_item: px(0.),
@@ -1283,7 +1331,12 @@ impl DiffPanel {
         self.all_entries().iter().fold((0, 0), |(a, d), entry| {
             let (add, del) = entry
                 .stat
-                .or_else(|| entry.diff.as_ref().map(|diff| (diff.additions, diff.deletions)))
+                .or_else(|| {
+                    entry
+                        .diff
+                        .as_ref()
+                        .map(|diff| (diff.additions, diff.deletions))
+                })
                 .unwrap_or((0, 0));
             (a + add, d + del)
         })
@@ -1440,7 +1493,8 @@ impl DiffPanel {
             self.tasks.push(cx.spawn(async move |this, cx| {
                 let highlight = job.await;
                 let _ = this.update(cx, |this, cx| {
-                    if let Some(loaded) = this.loaded.as_mut().filter(|l| l.generation == generation)
+                    if let Some(loaded) =
+                        this.loaded.as_mut().filter(|l| l.generation == generation)
                         && let Some(target) = loaded.entries.iter_mut().find(|e| e.key == key)
                     {
                         target.highlight = Some(Arc::new(highlight));
@@ -1453,7 +1507,9 @@ impl DiffPanel {
     }
 
     pub fn palette(cx: &App) -> Arc<dyn HighlightStyleResolver> {
-        gpui_kit::component::ActiveTheme::theme(cx).highlight_theme.clone()
+        gpui_kit::component::ActiveTheme::theme(cx)
+            .highlight_theme
+            .clone()
     }
 
     /// The debug automation hook's `diff-do` verbs, through the same handlers as the UI.
@@ -1504,7 +1560,8 @@ impl DiffPanel {
                     Some(Menu::Base) => {
                         self.refs = Refs::default();
                         self.load_refs(cx);
-                        self.ref_query.update(cx, |input, cx| input.focus(window, cx));
+                        self.ref_query
+                            .update(cx, |input, cx| input.focus(window, cx));
                     }
                     None => {}
                 }
@@ -1524,6 +1581,15 @@ impl DiffPanel {
         }
         Ok(())
     }
+}
+
+/// One file's patch read: what it was asked for.
+struct FileRequest {
+    generation: u64,
+    key: String,
+    path: String,
+    prev: Option<String>,
+    kind: String,
 }
 
 /// A failed call's message (`error.message`).
@@ -1710,7 +1776,10 @@ impl DiffPanel {
                             .child(error.clone()),
                     ),
                 )
-                .child(Self::message("No patch available for this selection.", theme))
+                .child(Self::message(
+                    "No patch available for this selection.",
+                    theme,
+                ))
                 .into_any_element();
         }
         if loaded.entries.is_empty() {
@@ -1758,9 +1827,11 @@ impl DiffPanel {
                                 .cursor_pointer()
                                 .text_color(theme.foreground)
                                 .font_weight(FontWeight::MEDIUM)
-                                .hover(|style| style.underline())
+                                .hover(Styled::underline)
                                 .child("Show test files")
-                                .on_click(cx.listener(|this, _, _, cx| this.set_hide_tests(false, cx))),
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.set_hide_tests(false, cx)),
+                                ),
                         ),
                 )
                 .into_any_element();

@@ -10,9 +10,9 @@ use std::sync::Arc;
 use gpui_kit::base::input::HighlightStyleResolver;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, Hsla, InteractiveElement, IntoElement, ParentElement,
-    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, StyledText,
-    WeakEntity, Window, div, list, px, rgb,
+    AnyElement, Context, Hsla, InteractiveElement, IntoElement, ParentElement, ScrollEvent,
+    SharedString, StatefulInteractiveElement, Styled, StyledText, WeakEntity, Window, div, list,
+    px, rgb,
 };
 use syntect::parsing::SyntaxReference;
 
@@ -41,8 +41,8 @@ const CH: f32 = 7.8;
 /// Highlight names per line of each side, line-relative (`side_text` ranges cut out of `parse`).
 #[derive(Default)]
 pub struct FileHighlight {
-    old: Vec<Vec<Vec<(Range<usize>, &'static str)>>>,
-    new: Vec<Vec<Vec<(Range<usize>, &'static str)>>>,
+    old: Vec<Vec<LineNames>>,
+    new: Vec<Vec<LineNames>>,
 }
 
 impl FileHighlight {
@@ -279,7 +279,10 @@ fn highlighted(
             .find(|(range, _)| range.start <= start && end <= range.end)
             .and_then(|(_, name)| palette.style(name))
             .unwrap_or_default();
-        if emphasis.iter().any(|range| range.start <= start && end <= range.end) {
+        if emphasis
+            .iter()
+            .any(|range| range.start <= start && end <= range.end)
+        {
             style.background_color = Some(emphasis_bg);
         }
         if style != gpui_kit::HighlightStyle::default() {
@@ -326,6 +329,15 @@ pub fn line_names(syntax: &'static SyntaxReference, lines: &[String]) -> Vec<Lin
         .collect()
 }
 
+/// A cell's kind, text, number, highlight names and changed words.
+type CellParts<'a> = (
+    Kind,
+    SharedString,
+    Option<u32>,
+    &'a [(Range<usize>, &'static str)],
+    &'a [Range<usize>],
+);
+
 /// What one side of a code row shows.
 enum Cell<'a> {
     Empty,
@@ -335,7 +347,10 @@ enum Cell<'a> {
         line: &'a Line,
     },
     /// A revealed unchanged line, by its old and new numbers.
-    Context { old: u32, new: u32 },
+    Context {
+        old: u32,
+        new: u32,
+    },
 }
 
 /// The change icon (`data-change-icon`).
@@ -457,7 +472,7 @@ impl Snapshot {
             .size(px(20.))
             .rounded(px(4.))
             .cursor_pointer()
-            .when(!hovered, |button| button.invisible())
+            .when(!hovered, Styled::invisible)
             .hover(|style| style.bg(theme.accent))
             .child(icon("copy", px(12.), theme.muted_foreground))
             .tooltip(tip("Copy path"))
@@ -509,7 +524,7 @@ impl Snapshot {
             .text_size(px(12.))
             .text_color(colors.fg)
             .cursor_pointer()
-            .when(sticky, |header| header.occlude())
+            .when(sticky, InteractiveElement::occlude)
             .on_hover(move |hovering, _, cx| {
                 if *hovering {
                     let _ = hover_panel.update(cx, |panel, cx| {
@@ -531,7 +546,7 @@ impl Snapshot {
                     .left_0()
                     .w(px(3.))
                     .invisible()
-                    .group_hover(group.clone(), |edge| edge.visible())
+                    .group_hover(group.clone(), Styled::visible)
                     .bg(colors.hover_edge),
             )
             .child(
@@ -569,10 +584,10 @@ impl Snapshot {
                                 let panel = panel.clone();
                                 move |_, _, cx| {
                                     cx.stop_propagation();
-                                    let _ = panel.update(cx, |panel, cx| panel.toggle_file(file, cx));
+                                    let _ =
+                                        panel.update(cx, |panel, cx| panel.toggle_file(file, cx));
                                 }
-                            })
-                            ,
+                            }),
                     )
                     .child(change_icon(entry.change, &colors))
                     .child(title)
@@ -628,46 +643,53 @@ impl Snapshot {
             .h_full()
             .mr(px(2.))
             .gap(px(if multi { 2. } else { 0. }))
-            .children(buttons.into_iter().enumerate().map(|(index, (reveal, flipped))| {
-                let panel = self.panel.clone();
-                let glyph = match reveal {
-                    Reveal::Both => "pierre-diffs-expand-all",
-                    _ => "pierre-diffs-expand",
-                };
-                let (top_round, bottom_round) = match (multi, index) {
-                    (false, _) => (true, true),
-                    (true, 0) => (true, false),
-                    _ => (false, true),
-                };
-                div()
-                    .id(("reveal", file * 1000 + gap * 4 + index))
-                    .flex()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .bg(colors.separator)
-                    .when(top_round, |button| button.rounded_tl(px(6.)))
-                    .when(bottom_round, |button| button.rounded_bl(px(6.)))
-                    .text_color(colors.separator_fg)
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(hover_bg).text_color(fg))
-                    .child(
-                        gpui_kit::svg()
-                            .path(SharedString::from(format!("icons/{glyph}.svg")))
-                            .size(px(if multi { 10. } else { 16. }))
-                            .flex_none()
+            .children(
+                buttons
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (reveal, flipped))| {
+                        let panel = self.panel.clone();
+                        let glyph = match reveal {
+                            Reveal::Both => "pierre-diffs-expand-all",
+                            _ => "pierre-diffs-expand",
+                        };
+                        let (top_round, bottom_round) = match (multi, index) {
+                            (false, _) => (true, true),
+                            (true, 0) => (true, false),
+                            _ => (false, true),
+                        };
+                        div()
+                            .id(("reveal", file * 1000 + gap * 4 + index))
+                            .flex()
+                            .flex_1()
+                            .items_center()
+                            .justify_center()
+                            .bg(colors.separator)
+                            .when(top_round, |button| button.rounded_tl(px(6.)))
+                            .when(bottom_round, |button| button.rounded_bl(px(6.)))
                             .text_color(colors.separator_fg)
-                            .when(flipped, |icon| {
-                                icon.with_transformation(gpui_kit::Transformation::scale(
-                                    gpui_kit::size(1., -1.),
-                                ))
-                            }),
-                    )
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        let _ = panel.update(cx, |panel, cx| panel.reveal_lines(file, gap, reveal, cx));
-                    })
-            }));
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover_bg).text_color(fg))
+                            .child(
+                                gpui_kit::svg()
+                                    .path(SharedString::from(format!("icons/{glyph}.svg")))
+                                    .size(px(if multi { 10. } else { 16. }))
+                                    .flex_none()
+                                    .text_color(colors.separator_fg)
+                                    .when(flipped, |icon| {
+                                        icon.with_transformation(gpui_kit::Transformation::scale(
+                                            gpui_kit::size(1., -1.),
+                                        ))
+                                    }),
+                            )
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let _ = panel.update(cx, |panel, cx| {
+                                    panel.reveal_lines(file, gap, reveal, cx);
+                                });
+                            })
+                    }),
+            );
         let expandable = button_count > 0;
         let content_panel = self.panel.clone();
         let content = div()
@@ -694,8 +716,9 @@ impl Snapshot {
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover_bg).text_color(fg))
                     .on_click(move |_, _, cx| {
-                        let _ = content_panel
-                            .update(cx, |panel, cx| panel.reveal_lines(file, gap, Reveal::Both, cx));
+                        let _ = content_panel.update(cx, |panel, cx| {
+                            panel.reveal_lines(file, gap, Reveal::Both, cx);
+                        });
                     })
             })
             .child(div().truncate().child(text));
@@ -714,12 +737,12 @@ impl Snapshot {
             // The additions column repeats the separator's band without its controls.
             row.child(left)
                 .child(
-                    div().flex_1().min_w_0().h_full().pr_2().child(
-                        div()
-                            .size_full()
-                            .rounded_r(px(6.))
-                            .bg(colors.separator),
-                    ),
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .pr_2()
+                        .child(div().size_full().rounded_r(px(6.)).bg(colors.separator)),
                 )
                 .into_any_element()
         } else {
@@ -728,58 +751,86 @@ impl Snapshot {
     }
 
     /// One side of a code row: the number cell with its change bar, then the code.
-    fn cell(&self, entry: &Entry, diff: &FileDiff, cell: Cell<'_>, new_side: bool, unified: bool) -> AnyElement {
+    fn cell(
+        &self,
+        entry: &Entry,
+        diff: &FileDiff,
+        cell: Cell<'_>,
+        new_side: bool,
+        unified: bool,
+    ) -> AnyElement {
         let colors = self.colors;
         let number_w = number_width(diff);
-        let (kind, text, number, names, emphasis): (Kind, SharedString, Option<u32>, &[(Range<usize>, &'static str)], &[Range<usize>]) =
-            match cell {
-                Cell::Empty => {
-                    // A split row's empty side (`--diffs-bg-buffer`).
-                    return div()
-                        .flex()
-                        .flex_1()
-                        .min_w_0()
-                        .self_stretch()
-                        .child(div().flex_none().w(px(number_w)).bg(colors.bg))
-                        .child(div().flex_1().min_w_0().self_stretch().bg(colors.buffer))
-                        .into_any_element();
-                }
-                Cell::Patch { hunk, index, line } => {
-                    let Line { kind, text, old, new, emphasis } = line;
-                    let number = match kind {
-                        Kind::Deletion => *old,
-                        Kind::Addition => *new,
-                        Kind::Context if unified || new_side => *new,
-                        Kind::Context => *old,
-                    };
-                    let names = match &entry.highlight {
-                        Some(highlight) => {
-                            let side = !matches!(kind, Kind::Deletion) && (unified || new_side);
-                            highlight.line(side, hunk, index)
-                        }
-                        None => &[],
-                    };
-                    (*kind, text.clone().into(), number, names, emphasis.as_slice())
-                }
-                Cell::Context { old, new } => {
-                    let text = entry
-                        .contents
-                        .as_ref()
-                        .and_then(|contents| contents.new.get(new as usize - 1))
-                        .cloned()
-                        .unwrap_or_default();
-                    let names = entry
-                        .contents_highlight
-                        .as_ref()
-                        .and_then(|lines| lines.get(new as usize - 1))
-                        .map_or(&[][..], Vec::as_slice);
-                    let number = if unified || new_side { new } else { old };
-                    (Kind::Context, text.into(), Some(number), names, &[][..])
-                }
-            };
+        let (kind, text, number, names, emphasis): CellParts<'_> = match cell {
+            Cell::Empty => {
+                // A split row's empty side (`--diffs-bg-buffer`).
+                return div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .self_stretch()
+                    .child(div().flex_none().w(px(number_w)).bg(colors.bg))
+                    .child(div().flex_1().min_w_0().self_stretch().bg(colors.buffer))
+                    .into_any_element();
+            }
+            Cell::Patch { hunk, index, line } => {
+                let Line {
+                    kind,
+                    text,
+                    old,
+                    new,
+                    emphasis,
+                } = line;
+                let number = match kind {
+                    Kind::Deletion => *old,
+                    Kind::Addition => *new,
+                    Kind::Context if unified || new_side => *new,
+                    Kind::Context => *old,
+                };
+                let names = match &entry.highlight {
+                    Some(highlight) => {
+                        let side = !matches!(kind, Kind::Deletion) && (unified || new_side);
+                        highlight.line(side, hunk, index)
+                    }
+                    None => &[],
+                };
+                (
+                    *kind,
+                    text.clone().into(),
+                    number,
+                    names,
+                    emphasis.as_slice(),
+                )
+            }
+            Cell::Context { old, new } => {
+                let text = entry
+                    .contents
+                    .as_ref()
+                    .and_then(|contents| contents.new.get(new as usize - 1))
+                    .cloned()
+                    .unwrap_or_default();
+                let names = entry
+                    .contents_highlight
+                    .as_ref()
+                    .and_then(|lines| lines.get(new as usize - 1))
+                    .map_or(&[][..], Vec::as_slice);
+                let number = if unified || new_side { new } else { old };
+                (Kind::Context, text.into(), Some(number), names, &[][..])
+            }
+        };
         let (line_bg, number_bg, number_fg, emphasis_bg) = match kind {
-            Kind::Addition => (colors.add_line, colors.add_number_bg, colors.add_base, colors.add_emphasis),
-            Kind::Deletion => (colors.del_line, colors.del_number_bg, colors.del_base, colors.del_emphasis),
+            Kind::Addition => (
+                colors.add_line,
+                colors.add_number_bg,
+                colors.add_base,
+                colors.add_emphasis,
+            ),
+            Kind::Deletion => (
+                colors.del_line,
+                colors.del_number_bg,
+                colors.del_base,
+                colors.del_emphasis,
+            ),
             Kind::Context => (colors.bg, colors.bg, colors.number, colors.bg),
         };
         let content = highlighted(&text, names, emphasis, emphasis_bg, self.palette.as_ref());
@@ -826,7 +877,9 @@ impl Snapshot {
                     .pl(px(CH))
                     .pr(px(CH))
                     .text_color(colors.fg)
-                    .when(!self.wrap, |cell| cell.overflow_hidden().whitespace_nowrap())
+                    .when(!self.wrap, |cell| {
+                        cell.overflow_hidden().whitespace_nowrap()
+                    })
                     .child(
                         div()
                             .when(!self.wrap, |text| text.ml(px(-offset)).whitespace_nowrap())
@@ -917,7 +970,7 @@ impl Snapshot {
                     move |_, _, cx| {
                         let panel = panel.clone();
                         cx.defer(move |cx| {
-                            let _ = panel.update(cx, |panel, cx| panel.load_next_files(cx));
+                            let _ = panel.update(cx, DiffPanel::load_next_files);
                         });
                     },
                     |_, _, _, _| {},
@@ -944,8 +997,9 @@ impl Snapshot {
                                     let panel = panel.clone();
                                     let path = path.clone();
                                     cx.defer(move |cx| {
-                                        let _ = panel
-                                            .update(cx, |panel, cx| panel.request_paths(&[path], cx));
+                                        let _ = panel.update(cx, |panel, cx| {
+                                            panel.request_paths(&[path], cx);
+                                        });
                                     });
                                 },
                                 |_, _, _, _| {},
@@ -982,22 +1036,30 @@ impl Snapshot {
                 left,
                 right,
             })) => {
-                let side = |index: Option<usize>| match (index, self.patch_line(*file, *hunk, index)) {
-                    (Some(index), Some(line)) => Cell::Patch {
-                        hunk: *hunk,
-                        index,
-                        line,
-                    },
-                    _ => Cell::Empty,
-                };
+                let side =
+                    |index: Option<usize>| match (index, self.patch_line(*file, *hunk, index)) {
+                        (Some(index), Some(line)) => Cell::Patch {
+                            hunk: *hunk,
+                            index,
+                            line,
+                        },
+                        _ => Cell::Empty,
+                    };
                 self.line_row(*file, index, (side(*left), Some(side(*right))))
             }
             Some(Item::Row(Row::Context { file, old, new })) => {
                 let split = self.split
-                    && self.entries.get(*file).and_then(|e| e.diff.as_ref()).is_some_and(|diff| {
-                        matches!(diff.change, Change::Modified | Change::Renamed)
-                    });
-                let cell = || Cell::Context { old: *old, new: *new };
+                    && self
+                        .entries
+                        .get(*file)
+                        .and_then(|e| e.diff.as_ref())
+                        .is_some_and(|diff| {
+                            matches!(diff.change, Change::Modified | Change::Renamed)
+                        });
+                let cell = || Cell::Context {
+                    old: *old,
+                    new: *new,
+                };
                 self.line_row(*file, index, (cell(), split.then(cell)))
             }
             Some(Item::Row(Row::Gap { .. })) => div().w_full().h(px(8.)).into_any_element(),
@@ -1039,7 +1101,9 @@ fn dashed_bar(base: Hsla, dash: Hsla) -> AnyElement {
 
 /// `DiffFileHeaderSkeleton`.
 fn header_skeleton(title_width: f32, theme: &Theme) -> AnyElement {
-    let bone = theme.foreground.opacity(if theme.is_dark() { 0.08 } else { 0.06 });
+    let bone = theme
+        .foreground
+        .opacity(if theme.is_dark() { 0.08 } else { 0.06 });
     div()
         .flex()
         .items_center()
@@ -1070,14 +1134,22 @@ fn header_skeleton(title_width: f32, theme: &Theme) -> AnyElement {
 
 /// `DiffPanelLoadingState`.
 pub fn loading_state(label: &'static str, theme: &Theme) -> AnyElement {
-    let bone = theme.foreground.opacity(if theme.is_dark() { 0.08 } else { 0.06 });
+    let bone = theme
+        .foreground
+        .opacity(if theme.is_dark() { 0.08 } else { 0.06 });
     let line = |width: f32| {
         div()
             .flex()
             .items_center()
             .gap_3()
             .child(div().h(px(10.)).w(px(20.)).rounded_full().bg(bone))
-            .child(div().h(px(10.)).w(gpui_kit::relative(width)).rounded_full().bg(bone))
+            .child(
+                div()
+                    .h(px(10.))
+                    .w(gpui_kit::relative(width))
+                    .rounded_full()
+                    .bg(bone),
+            )
     };
     div()
         .id("diff-loading")
@@ -1184,10 +1256,7 @@ pub fn code_view(
                 });
             }
         })
-        .child(
-            list(state.clone(), move |index, _, _| rows.item(index))
-                .size_full(),
-        )
+        .child(list(state.clone(), move |index, _, _| rows.item(index)).size_full())
         .children(sticky.map(|file| {
             div()
                 .absolute()
@@ -1226,7 +1295,9 @@ fn list_scrollbar(state: &gpui_kit::ListState, theme: &Theme) -> AnyElement {
                         return;
                     }
                     let track = bounds.size.height;
-                    let length = (track * (viewport / (viewport + max))).max(px(24.)).min(track);
+                    let length = (track * (viewport / (viewport + max)))
+                        .max(px(24.))
+                        .min(track);
                     let scrolled = (-state.scroll_px_offset_for_scrollbar().y).clamp(px(0.), max);
                     let top = (track - length) * (scrolled / max);
                     window.paint_quad(

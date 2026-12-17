@@ -65,9 +65,7 @@ impl FileDiff {
     pub fn max_line_number(&self) -> u32 {
         self.hunks
             .iter()
-            .map(|hunk| {
-                (hunk.old_start + hunk.old_count).max(hunk.new_start + hunk.new_count)
-            })
+            .map(|hunk| (hunk.old_start + hunk.old_count).max(hunk.new_start + hunk.new_count))
             .max()
             .unwrap_or(1)
     }
@@ -209,7 +207,10 @@ pub fn parse(patch: &str) -> Vec<FileDiff> {
             old_path = a;
             new_path = b;
             current = Some(FileDiff {
-                path: new_path.clone().or_else(|| old_path.clone()).unwrap_or_default(),
+                path: new_path
+                    .clone()
+                    .or_else(|| old_path.clone())
+                    .unwrap_or_default(),
                 prev_path: None,
                 change: Change::Modified,
                 hunks: Vec::new(),
@@ -501,7 +502,10 @@ fn tokens(text: &str) -> Vec<Range<usize>> {
 
 /// The changed tokens of `old` and `new` (an LCS over tokens), merged into runs; a run of
 /// changes separated only by whitespace joins (`word-alt`).
-fn word_diff(old: &str, new: &str) -> Option<(Vec<Range<usize>>, Vec<Range<usize>>)> {
+/// The changed runs of each side.
+type WordDiff = (Vec<Range<usize>>, Vec<Range<usize>>);
+
+fn word_diff(old: &str, new: &str) -> Option<WordDiff> {
     const MAX: usize = 400;
     let a = tokens(old);
     let b = tokens(new);
@@ -548,7 +552,9 @@ fn word_diff(old: &str, new: &str) -> Option<(Vec<Range<usize>>, Vec<Range<usize
                         && tokens
                             .iter()
                             .enumerate()
-                            .filter(|(k, r)| r.start >= last.end && r.end <= range.start && keep[*k])
+                            .filter(|(k, r)| {
+                                r.start >= last.end && r.end <= range.start && keep[*k]
+                            })
                             .all(|(_, r)| text[r.clone()].trim().is_empty()) =>
                 {
                     last.end = range.end;
@@ -649,19 +655,53 @@ pub fn is_test_file(path: &str) -> bool {
         Regex::new(r"(Tests?|Spec)\.(java|kt|kts|scala|groovy|cs|php|swift|m)$").expect("regex")
     });
     const GENERATED_FILES: [&str; 23] = [
-        ".terraform.lock.hcl", "bun.lock", "bun.lockb", "cargo.lock", "composer.lock",
-        "deno.lock", "flake.lock", "gemfile.lock", "go.sum", "gradle.lockfile", "mix.lock",
-        "npm-shrinkwrap.json", "package-lock.json", "package.resolved", "packages.lock.json",
-        "pdm.lock", "pipfile.lock", "pnpm-lock.yaml", "podfile.lock", "poetry.lock",
-        "pubspec.lock", "uv.lock", "yarn.lock",
+        ".terraform.lock.hcl",
+        "bun.lock",
+        "bun.lockb",
+        "cargo.lock",
+        "composer.lock",
+        "deno.lock",
+        "flake.lock",
+        "gemfile.lock",
+        "go.sum",
+        "gradle.lockfile",
+        "mix.lock",
+        "npm-shrinkwrap.json",
+        "package-lock.json",
+        "package.resolved",
+        "packages.lock.json",
+        "pdm.lock",
+        "pipfile.lock",
+        "pnpm-lock.yaml",
+        "podfile.lock",
+        "poetry.lock",
+        "pubspec.lock",
+        "uv.lock",
+        "yarn.lock",
     ];
     const GENERATED_DIRS: [&str; 3] = ["__generated__", "_generated", "generated"];
     const MOCK_DIRS: [&str; 10] = [
-        "__fixtures__", "__mocks__", "__snapshots__", "fakes", "fixture", "fixtures", "mock",
-        "mocks", "stubs", "testdata",
+        "__fixtures__",
+        "__mocks__",
+        "__snapshots__",
+        "fakes",
+        "fixture",
+        "fixtures",
+        "mock",
+        "mocks",
+        "stubs",
+        "testdata",
     ];
     const TEST_DIRS: [&str; 9] = [
-        "__tests__", "__test__", "cypress", "e2e", "evals", "spec", "specs", "test", "tests",
+        "__tests__",
+        "__test__",
+        "cypress",
+        "e2e",
+        "evals",
+        "spec",
+        "specs",
+        "test",
+        "tests",
     ];
     let mut segments: Vec<&str> = path.split('/').collect();
     let name = segments.pop().unwrap_or_default();
@@ -870,11 +910,23 @@ Binary files a/img.png and /dev/null differ
 
     #[test]
     fn natural_order_and_test_files() {
-        let mut paths = vec!["src/b10.ts", "src/B2.ts", "README.md", "src/a.ts", "docs/x.md"];
+        let mut paths = vec![
+            "src/b10.ts",
+            "src/B2.ts",
+            "README.md",
+            "src/a.ts",
+            "docs/x.md",
+        ];
         paths.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(
             paths,
-            vec!["docs/x.md", "README.md", "src/a.ts", "src/B2.ts", "src/b10.ts"]
+            vec![
+                "docs/x.md",
+                "README.md",
+                "src/a.ts",
+                "src/B2.ts",
+                "src/b10.ts"
+            ]
         );
         assert!(is_test_file("tests/math.test.ts"));
         assert!(is_test_file("src/foo.spec.tsx"));

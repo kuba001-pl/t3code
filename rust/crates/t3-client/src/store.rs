@@ -434,7 +434,9 @@ impl ThreadDetail {
             DomainEventBody::Other {
                 event_type,
                 payload,
-            } if event_type == "checkpoint.captured" || event_type == "checkpoint-scope.created" => {
+            } if event_type == "checkpoint.captured"
+                || event_type == "checkpoint-scope.created" =>
+            {
                 let list = if event_type == "checkpoint.captured" {
                     &mut self.checkpoints
                 } else {
