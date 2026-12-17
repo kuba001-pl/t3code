@@ -64,7 +64,12 @@ impl State {
         before != self.clones.len()
     }
     fn list(&self) -> Value {
-        Value::Array(self.clones.iter().map(|(_, t)| t.snapshot.clone()).collect())
+        Value::Array(
+            self.clones
+                .iter()
+                .map(|(_, t)| t.snapshot.clone())
+                .collect(),
+        )
     }
     fn clear_retention(&mut self, project_id: &str) {
         self.retention.retain(|(id, handle)| {
@@ -242,7 +247,11 @@ fn launch(state: &SharedState, project_id: &str) {
         watcher.abort();
         match outcome {
             Err(join) if join.is_cancelled() => finish(&id, "cancelled", None),
-            Err(_) => finish(&id, "failed", Some("The repository could not be cloned.".into())),
+            Err(_) => finish(
+                &id,
+                "failed",
+                Some("The repository could not be cloned.".into()),
+            ),
             Ok(Err(error)) => {
                 let detail = error["detail"].as_str().unwrap_or_default().to_owned();
                 finish(&id, "failed", Some(detail));
@@ -322,9 +331,11 @@ pub async fn start(state: &SharedState, input: &Value) -> Result<Value, Value> {
             .map(|(id, _)| id.clone())
             .collect();
         // Only a running clone owns its destination; a failed or cancelled one left nothing.
-        let running = overlapping
-            .iter()
-            .any(|id| guard.get(id).is_some_and(|t| t.snapshot["phase"] == "running"));
+        let running = overlapping.iter().any(|id| {
+            guard
+                .get(id)
+                .is_some_and(|t| t.snapshot["phase"] == "running")
+        });
         if running {
             None
         } else {
@@ -400,9 +411,9 @@ pub async fn start(state: &SharedState, input: &Value) -> Result<Value, Value> {
                         "_tag": "OrchestrationDispatchCommandError",
                         "message": "Failed to create clone project.",
                     });
-                    error["cause"] = cause.unwrap_or_else(|| {
-                        json!({"name": "ProjectOperationError", "message": message})
-                    });
+                    error["cause"] = cause.unwrap_or_else(
+                        || json!({"name": "ProjectOperationError", "message": message}),
+                    );
                     return Err(error);
                 }
             }

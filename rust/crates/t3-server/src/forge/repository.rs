@@ -246,7 +246,12 @@ fn prepare_destination(destination: &str) -> Result<String, Value> {
             clone_error(
                 "unknown",
                 "Destination path already exists and is not a directory.",
-                Some(platform_defect(&error, "readDirectory", "scandir", &normalized)),
+                Some(platform_defect(
+                    &error,
+                    "readDirectory",
+                    "scandir",
+                    &normalized,
+                )),
             )
         })?;
         if entries.count() > 0 {
@@ -264,7 +269,12 @@ fn prepare_destination(destination: &str) -> Result<String, Value> {
             clone_error(
                 "unknown",
                 GENERIC_DETAIL,
-                Some(platform_defect(&error, "makeDirectory", "mkdir", &parent_text)),
+                Some(platform_defect(
+                    &error,
+                    "makeDirectory",
+                    "mkdir",
+                    &parent_text,
+                )),
             )
         })?;
     }
@@ -515,7 +525,10 @@ pub async fn clone_repository(
             return Err(primary);
         };
         let retry = if protocol == "https" {
-            matches!(reason, Some("authentication_failed" | "host_key_unverified"))
+            matches!(
+                reason,
+                Some("authentication_failed" | "host_key_unverified")
+            )
         } else {
             reason == Some("authentication_failed")
         };
@@ -533,8 +546,11 @@ pub async fn clone_repository(
         {
             Ok(()) => remote_url = redact_remote_url(&url),
             Err((second, _)) => {
-                let detail =
-                    fallback_failure_detail(protocol, &error_detail(&primary), &error_detail(&second));
+                let detail = fallback_failure_detail(
+                    protocol,
+                    &error_detail(&primary),
+                    &error_detail(&second),
+                );
                 let cause = second.get("cause").cloned();
                 return Err(clone_error(
                     primary["provider"].as_str().unwrap_or(&provider),
@@ -567,7 +583,12 @@ pub async fn discard_clone(destination: &str) -> Result<(), Value> {
         Err(error) => {
             return Err(discard_error(
                 "The clone destination could not be inspected.",
-                Some(platform_defect(&error, "readDirectory", "scandir", &normalized)),
+                Some(platform_defect(
+                    &error,
+                    "readDirectory",
+                    "scandir",
+                    &normalized,
+                )),
             ));
         }
     };
@@ -593,7 +614,10 @@ pub async fn discard_clone(destination: &str) -> Result<(), Value> {
         }
     }
     let cause = last.map(|error| platform_defect(&error, "remove", "rm", &normalized));
-    Err(discard_error("The partial clone could not be removed.", cause))
+    Err(discard_error(
+        "The partial clone could not be removed.",
+        cause,
+    ))
 }
 
 /// `fallbackClone`.
@@ -736,7 +760,11 @@ async fn create_github_repository(
             None => Some(format!("Missing key\n  at [\"{key}\"]")),
             Some(other) => Some(format!(
                 "Expected string, got {}\n  at [\"{key}\"]",
-                if other.is_null() { "null".to_owned() } else { other.to_string() }
+                if other.is_null() {
+                    "null".to_owned()
+                } else {
+                    other.to_string()
+                }
             )),
         });
     if let Some(message) = complaint {
@@ -792,6 +820,7 @@ fn parse_remote_fetch_urls(stdout: &str) -> Vec<(String, String)> {
 }
 
 /// `GitVcsDriver.ensureRemote`: the remote already pointing at the repository, or a new one.
+#[allow(clippy::result_large_err)]
 async fn ensure_remote(cwd: &str, preferred: &str, url: &str) -> Result<String, GitCommandError> {
     let preferred = sanitize_remote_name(preferred);
     let target = super::identity::repository_key_from_remote(url);
@@ -886,7 +915,8 @@ pub async fn publish_repository(state: &SharedState, input: &Value) -> Result<Va
         // Other hosts create repositories through their CLIs or APIs, which are not ported.
         other => return Err(publish_error(other, GENERIC_DETAIL, None)),
     };
-    let generic = |error: GitCommandError| publish_error(provider, GENERIC_DETAIL, Some(git_defect(&error)));
+    let generic =
+        |error: GitCommandError| publish_error(provider, GENERIC_DETAIL, Some(git_defect(&error)));
     let remote_url = select_remote_url(&urls, protocol);
     let preferred = input["remoteName"]
         .as_str()
@@ -923,10 +953,14 @@ pub async fn publish_repository(state: &SharedState, input: &Value) -> Result<Va
         async move {
             crate::vcs::push::push_current_branch(&cwd, None, None, Some(&remote_name))
                 .await
-                .map(|result| (result["branch"].as_str().unwrap_or_default().to_owned(), push_url.clone()))
+                .map(|result| {
+                    (
+                        result["branch"].as_str().unwrap_or_default().to_owned(),
+                        push_url.clone(),
+                    )
+                })
                 .map_err(|error| {
-                    let detail =
-                        push_failure_detail(&urls, &remote_name, &push_url, error.reason);
+                    let detail = push_failure_detail(&urls, &remote_name, &push_url, error.reason);
                     (
                         error.reason,
                         publish_error(provider, &detail, Some(git_defect(&error))),
@@ -935,13 +969,17 @@ pub async fn publish_repository(state: &SharedState, input: &Value) -> Result<Va
         }
     };
     // Like clone, an auto-selected SSH remote switches to HTTPS when SSH is refused.
-    let can_switch = protocol != Some("ssh") && urls["sshUrl"].as_str() == Some(remote_url.as_str());
+    let can_switch =
+        protocol != Some("ssh") && urls["sshUrl"].as_str() == Some(remote_url.as_str());
     let https = urls["url"].as_str().unwrap_or_default().to_owned();
     let (branch, pushed_url) = match push(remote_url.clone()).await {
         Ok(pushed) => pushed,
         Err((reason, ssh_error))
             if can_switch
-                && matches!(reason, Some("authentication_failed" | "host_key_unverified")) =>
+                && matches!(
+                    reason,
+                    Some("authentication_failed" | "host_key_unverified")
+                ) =>
         {
             driver::exec(
                 "SourceControlRepositoryService.publishRepository.switchToHttps",

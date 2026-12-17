@@ -12,7 +12,12 @@ use crate::workspace::wire::{fail, require, success};
 const READ: &str = "orchestration:read";
 const WRITE: &str = "source-control:write";
 
-pub(crate) fn repository_error(operation: &str, provider: &str, detail: &str, cause: Option<Value>) -> Value {
+pub(crate) fn repository_error(
+    operation: &str,
+    provider: &str,
+    detail: &str,
+    cause: Option<Value>,
+) -> Value {
     let mut error = json!({
         "_tag": "SourceControlRepositoryError",
         "provider": provider,
@@ -183,7 +188,9 @@ pub async fn dispatch(
     let result = match tag {
         "subscribeProjectClones" => return Some(Reply::Feed(super::project_clone::subscribe())),
         "projectClone.start" => super::project_clone::start(state, payload).await,
-        "projectClone.cancel" => Ok(json!({"applied": super::project_clone::cancel(project_id).await})),
+        "projectClone.cancel" => {
+            Ok(json!({"applied": super::project_clone::cancel(project_id).await}))
+        }
         "projectClone.retry" => super::project_clone::retry(state, project_id)
             .await
             .map(|applied| json!({"applied": applied})),

@@ -24,7 +24,9 @@ const MID_WORD: f64 = 0.3;
 const TYPO: f64 = 0.45;
 const JOINED_WORDS: f64 = 0.6;
 
-const FILLER_WORDS: &[&str] = &["a", "an", "and", "for", "in", "of", "on", "the", "to", "with"];
+const FILLER_WORDS: &[&str] = &[
+    "a", "an", "and", "for", "in", "of", "on", "the", "to", "with",
+];
 
 /// JS `\s` and `\S` as regex classes.
 const WS: &str = r"[\t\n\x0B\x0C\r \x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}]";
@@ -417,7 +419,9 @@ fn match_token(
             }
             let first = text[index];
             let first_letter_kept = first == token[0]
-                || (token.len() > 3 && first == token[1] && text.get(next(index)) == Some(&token[0]));
+                || (token.len() > 3
+                    && first == token[1]
+                    && text.get(next(index)) == Some(&token[0]));
             if !first_letter_kept {
                 continue;
             }
@@ -672,7 +676,8 @@ fn match_exact_phrase(phrase: &[u16], fields: &[WeightedField]) -> Option<Fields
     if primary_length == 0 && !fields[0].value.is_empty() {
         primary_length = fold_search_field(&fields[0].value).text.len();
     }
-    let whole_name = primary_range.is_some_and(|range| range.start == 0 && range.end == primary_length);
+    let whole_name =
+        primary_range.is_some_and(|range| range.start == 0 && range.end == primary_length);
     let bonus = if whole_name {
         WHOLE_NAME - WHOLE_WORD
     } else if primary_range.is_some() && words.len() > 1 {
@@ -853,8 +858,16 @@ pub fn message_search_tokens(query: &str) -> MessageTokens {
         length >= MESSAGE_TOKEN_MIN_LENGTH || (length == 2 && has_cjk_word(token))
     };
     MessageTokens {
-        long: tokens.iter().filter(|token| searchable(token)).cloned().collect(),
-        short: tokens.iter().filter(|token| !searchable(token)).cloned().collect(),
+        long: tokens
+            .iter()
+            .filter(|token| searchable(token))
+            .cloned()
+            .collect(),
+        short: tokens
+            .iter()
+            .filter(|token| !searchable(token))
+            .cloned()
+            .collect(),
         words: tokens.clone(),
         exact: is_exact_query(&query16),
     }
@@ -976,9 +989,9 @@ impl<'a> WordEndCheck<'a> {
 /// Whether `text` is a commit SHA or UUID part: seven or more hex characters with a digit.
 fn is_hex_id(text: &[u16]) -> bool {
     text.len() >= 7
-        && text.iter().all(|unit| {
-            u8::try_from(*unit).is_ok_and(|byte| byte.is_ascii_hexdigit())
-        })
+        && text
+            .iter()
+            .all(|unit| u8::try_from(*unit).is_ok_and(|byte| byte.is_ascii_hexdigit()))
         && text.iter().any(|unit| (0x30..=0x39).contains(unit))
 }
 
@@ -1161,7 +1174,9 @@ fn find_phrase(text: &[u16], searched: &[u16], pattern: &Pattern, from: usize) -
             }
             false
         };
-        if starts_word_at(text, start) && ends.ends_word_at(end) && !crosses_heading(&mut heading_ends)
+        if starts_word_at(text, start)
+            && ends.ends_word_at(end)
+            && !crosses_heading(&mut heading_ends)
         {
             return Some(Range { start, end });
         }
@@ -1482,8 +1497,7 @@ fn match_reference(normalized: &[u16], thread: &Subject) -> bool {
 }
 
 const LINE: &str = r"[^\n\r\x{2028}\x{2029}]";
-const ITEM_ROUTE: &str =
-    r"/(?:pulls?|pull-requests|issues?|merge_requests)/(?:[0-9]+|[a-z][a-z0-9_]*-[0-9]+)(?=[/?#]|$)";
+const ITEM_ROUTE: &str = r"/(?:pulls?|pull-requests|issues?|merge_requests)/(?:[0-9]+|[a-z][a-z0-9_]*-[0-9]+)(?=[/?#]|$)";
 
 static NUMBER_QUERY: LazyLock<Regex> = LazyLock::new(|| {
     regex(&format!(
@@ -1534,10 +1548,7 @@ enum ItemKind {
 }
 
 enum LinkedItemQuery {
-    Key {
-        kind: Option<ItemKind>,
-        key: String,
-    },
+    Key { kind: Option<ItemKind>, key: String },
     Scoped(String),
     Link(String),
 }
@@ -1671,7 +1682,11 @@ fn thread_search_fields(thread: &Subject) -> Vec<WeightedField> {
     }];
     for pull_request in &thread.pull_requests {
         fields.push(field(&format!("#{}", pull_request.number), 1.0));
-        if let Some(title) = pull_request.title.as_deref().filter(|title| !title.is_empty()) {
+        if let Some(title) = pull_request
+            .title
+            .as_deref()
+            .filter(|title| !title.is_empty())
+        {
             fields.push(field(title, 0.5));
         }
     }
@@ -1720,10 +1735,12 @@ fn match_hint(normalized: &[u16], thread: &Subject, typos: bool) -> bool {
         .pull_requests
         .iter()
         .map(|pull_request| {
-            Some(match pull_request.title.as_deref().filter(|t| !t.is_empty()) {
-                Some(title) => format!("#{} {title}", pull_request.number),
-                None => format!("#{}", pull_request.number),
-            })
+            Some(
+                match pull_request.title.as_deref().filter(|t| !t.is_empty()) {
+                    Some(title) => format!("#{} {title}", pull_request.number),
+                    None => format!("#{}", pull_request.number),
+                },
+            )
         })
         .collect();
     candidates.push(searchable_branch(thread.branch.as_deref()));
@@ -1733,7 +1750,10 @@ fn match_hint(normalized: &[u16], thread: &Subject, typos: bool) -> bool {
         match_search_fields(query, &[field(text, 1.0)], typos).map(|found| found.primary_ranges)
     };
     let hint_for = |query: &[u16]| {
-        candidates.iter().flatten().any(|text| !text.is_empty() && holds(text, query).is_some())
+        candidates
+            .iter()
+            .flatten()
+            .any(|text| !text.is_empty() && holds(text, query).is_some())
     };
     if hint_for(normalized) {
         return true;
@@ -1743,7 +1763,10 @@ fn match_hint(normalized: &[u16], thread: &Subject, typos: bool) -> bool {
     let mut rest: Vec<U16> = Vec::new();
     let mut words = 0;
     let project = thread.project_title.as_deref().filter(|p| !p.is_empty());
-    let label = thread.environment_label.as_deref().filter(|l| !l.is_empty());
+    let label = thread
+        .environment_label
+        .as_deref()
+        .filter(|l| !l.is_empty());
     for token in tokens {
         if filler_optional && is_filler(&token) {
             continue;
@@ -1989,11 +2012,17 @@ mod tests {
         assert_eq!(grade("rust", "Trusty"), Some((0.3, 1)));
         assert_eq!(grade("fts", "drafts"), None);
         assert_eq!(grade("mode", "the model works"), Some((0.8, 4)));
-        assert_eq!(grade("fix sidebar", "please fix the sidebar"), Some((1.1, 7)));
+        assert_eq!(
+            grade("fix sidebar", "please fix the sidebar"),
+            Some((1.1, 7))
+        );
         assert_eq!(grade("fix sidebar", "fix sidebar now"), Some((1.25, 0)));
         assert_eq!(grade("\"fix sidebar\"", "fix the sidebar"), None);
         assert_eq!(grade("cafe", "un Café noir"), Some((1.0, 3)));
-        assert_eq!(grade("resume", "my re\u{301}sume\u{301} here"), Some((1.0, 3)));
+        assert_eq!(
+            grade("resume", "my re\u{301}sume\u{301} here"),
+            Some((1.0, 3))
+        );
         assert_eq!(grade("cafe", "7cafe52bb8"), None);
     }
 

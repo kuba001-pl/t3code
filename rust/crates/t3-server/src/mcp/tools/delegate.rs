@@ -1183,7 +1183,9 @@ pub async fn delegate(state: &SharedState, caller: &Caller, args: &Value) -> Too
 /// named by the parent's branch when that branch still points there.
 async fn child_worktree_strategy(state: &SharedState, parent: &Value) -> Result<Value, Value> {
     use crate::vcs::worktree::resolve_commit;
-    let project_id = str_field(parent, "projectId").unwrap_or_default().to_owned();
+    let project_id = str_field(parent, "projectId")
+        .unwrap_or_default()
+        .to_owned();
     let lookup = project_id.clone();
     let project: Option<(String, String)> = read(state, move |connection| {
         connection
@@ -1221,7 +1223,12 @@ async fn child_worktree_strategy(state: &SharedState, parent: &Value) -> Result<
     let parent_worktree = str_field(parent, "worktreePath");
     let base = resolve_commit(parent_worktree.unwrap_or(&root), "HEAD")
         .await
-        .map_err(|_| failure("invalid_request", "Unable to resolve the parent checkout commit."))?;
+        .map_err(|_| {
+            failure(
+                "invalid_request",
+                "Unable to resolve the parent checkout commit.",
+            )
+        })?;
     // Preparation creates the worktree from the project root, which must have the commit.
     if parent_worktree.is_some() && resolve_commit(&root, &base).await.is_err() {
         return Err(failure(

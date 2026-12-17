@@ -69,7 +69,10 @@ fn palette_differential() {
         .map(subject)
         .collect();
     let s = |units: &U16| js::string(units);
-    let fold: Vec<Value> = queries.iter().map(|q| json!(fold_search_query(q))).collect();
+    let fold: Vec<Value> = queries
+        .iter()
+        .map(|q| json!(fold_search_query(q)))
+        .collect();
     let tokens: Vec<Value> = queries
         .iter()
         .map(|q| {
@@ -84,7 +87,12 @@ fn palette_differential() {
         .collect();
     let readable: Vec<Value> = texts
         .iter()
-        .map(|t| json!([text::readable_search_text(t), s(&text::plain_search_text(t))]))
+        .map(|t| {
+            json!([
+                text::readable_search_text(t),
+                s(&text::plain_search_text(t))
+            ])
+        })
         .collect();
     let grades: Vec<Value> = queries
         .iter()

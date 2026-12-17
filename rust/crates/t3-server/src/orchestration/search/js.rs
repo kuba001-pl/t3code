@@ -150,9 +150,9 @@ pub fn is_letter_mark(cp: Option<u32>) -> bool {
 
 /// `COMBINING_ACCENT`.
 pub fn is_combining_accent(cp: Option<u32>) -> bool {
-    cp.is_some_and(|cp| {
-        matches!(cp, 0x300..=0x36f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0xfe20..=0xfe2f)
-    })
+    cp.is_some_and(
+        |cp| matches!(cp, 0x300..=0x36f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0xfe20..=0xfe2f),
+    )
 }
 
 /// `INDEX_DROPPED_ACCENTS`, the separate accents SQLite's `remove_diacritics 1` drops.
@@ -312,6 +312,8 @@ pub struct Pattern {
     pub ignore_case: bool,
 }
 
+type CodePointTest = fn(Option<u32>) -> bool;
+
 impl Pattern {
     /// `exec` from `from`: the leftmost match, its first successful path in backtracking order.
     pub fn exec(&self, text: &[u16], from: usize) -> Option<(usize, usize)> {
@@ -345,7 +347,7 @@ impl Pattern {
                 self.match_at(text, next, pos + cp_len(found))
             }
             Element::Inside | Element::Accents(_) => {
-                let (test, max): (fn(Option<u32>) -> bool, Option<usize>) = match current {
+                let (test, max): (CodePointTest, Option<usize>) = match current {
                     Element::Inside => (is_dropped_accent, None),
                     Element::Accents(max) => (is_combining_accent, *max),
                     _ => unreachable!(),

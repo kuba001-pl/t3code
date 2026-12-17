@@ -218,11 +218,8 @@ impl Orchestrator {
                     launch.command_id.clone()
                 };
                 let hold = crate::workspace::worktree_setup::hold_workspace(&thread_id);
-                let (orchestrator, thread, reservation) = (
-                    self.clone(),
-                    thread_id.clone(),
-                    launch.command_id.clone(),
-                );
+                let (orchestrator, thread, reservation) =
+                    (self.clone(), thread_id.clone(), launch.command_id.clone());
                 tokio::spawn(async move {
                     orchestrator
                         .prepare_runless_workspace(
@@ -417,10 +414,9 @@ impl Orchestrator {
                     "thread.metadata.update" if continuation.is_some() => {
                         // The follow-up is queued in the same commit, so the workspace change
                         // cannot settle the thread before the message exists.
-                        let mut plan =
-                            mutations::decide_thread_mutation_with(
-                                connection, &cmd, &settings, &now, &busy,
-                            )?;
+                        let mut plan = mutations::decide_thread_mutation_with(
+                            connection, &cmd, &settings, &now, &busy,
+                        )?;
                         if let Some(message) = &continuation {
                             let before = mutations::load_thread(connection, cmd.thread_id)?;
                             let queued = commands::decide_message_dispatch(

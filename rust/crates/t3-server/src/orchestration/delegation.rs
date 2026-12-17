@@ -837,7 +837,9 @@ pub fn record_subagent_followup(
     if !starts_attempt {
         return Ok(());
     }
-    let child_id = str_field(command, "threadId").unwrap_or_default().to_owned();
+    let child_id = str_field(command, "threadId")
+        .unwrap_or_default()
+        .to_owned();
     let child = load_thread(connection, &child_id)?;
     let Some(parent_id) = str_field(&child["lineage"], "parentThreadId").map(str::to_owned) else {
         return Ok(());
@@ -857,9 +859,16 @@ pub fn record_subagent_followup(
     let Some(run) = events
         .iter()
         .rev()
-        .find(|e| matches!(e.kind, "run.created" | "run.updated") && e.payload["id"] == run_id.as_str())
+        .find(|e| {
+            matches!(e.kind, "run.created" | "run.updated") && e.payload["id"] == run_id.as_str()
+        })
         .map(|e| e.payload.clone())
-        .or_else(|| child_runs.iter().find(|r| r["id"] == run_id.as_str()).cloned())
+        .or_else(|| {
+            child_runs
+                .iter()
+                .find(|r| r["id"] == run_id.as_str())
+                .cloned()
+        })
     else {
         return Ok(());
     };
@@ -882,7 +891,9 @@ pub fn record_subagent_followup(
             .collect();
         let mut followups: Vec<&Value> = child_runs
             .iter()
-            .filter(|r| r["id"] != run_id.as_str() && r.get("delegatedTaskId").is_some_and(|t| !t.is_null()))
+            .filter(|r| {
+                r["id"] != run_id.as_str() && r.get("delegatedTaskId").is_some_and(|t| !t.is_null())
+            })
             .collect();
         followups.sort_by_key(|r| std::cmp::Reverse(r["ordinal"].as_i64().unwrap_or_default()));
         latest_followup = followups
@@ -905,7 +916,9 @@ pub fn record_subagent_followup(
     if original["result"].is_null() {
         return Ok(());
     }
-    let now = str_field(&message, "createdAt").unwrap_or_default().to_owned();
+    let now = str_field(&message, "createdAt")
+        .unwrap_or_default()
+        .to_owned();
     let open_followup = latest_followup.as_deref().and_then(|latest| {
         tasks.iter().find(|task| {
             task["id"] == latest
@@ -937,12 +950,18 @@ pub fn record_subagent_followup(
         return Ok(());
     };
     let owner_turn = provider_turn_for_run(connection, &parent_id, &owner)?;
-    let instance = str_field(&run, "providerInstanceId").unwrap_or_default().to_owned();
+    let instance = str_field(&run, "providerInstanceId")
+        .unwrap_or_default()
+        .to_owned();
     let driver = instance_driver(settings, &instance);
     let command_id = str_field(command, "commandId").unwrap_or_default();
     let task_id = task_node_id(command_id);
     let status = if run["status"] == "queued" {
-        if run["queueHeld"] == true { "idle" } else { "pending" }
+        if run["queueHeld"] == true {
+            "idle"
+        } else {
+            "pending"
+        }
     } else {
         "running"
     };
@@ -960,7 +979,10 @@ pub fn record_subagent_followup(
         ("prompt", command["text"].clone()),
         ("title", child["title"].clone()),
         ("completionWake", json!("always")),
-        ("completionDelivery", json!({"state": "pending", "observedByRunId": null})),
+        (
+            "completionDelivery",
+            json!({"state": "pending", "observedByRunId": null}),
+        ),
         ("status", json!(status)),
         ("result", Value::Null),
         ("startedAt", json!(now)),

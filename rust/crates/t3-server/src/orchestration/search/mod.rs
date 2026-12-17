@@ -573,8 +573,7 @@ pub fn search_messages(
         .query_map(
             params![
                 project_ids,
-                Value::from(excluded.iter().map(|id| id.as_str()).collect::<Vec<_>>())
-                    .to_string(),
+                Value::from(excluded.iter().map(|id| id.as_str()).collect::<Vec<_>>()).to_string(),
                 search.fts_match,
                 MESSAGE_CANDIDATE_LIMIT - 1,
                 MESSAGE_SCAN_LIMIT,
@@ -796,7 +795,8 @@ pub fn thread_search_pull_requests(thread: &Value) -> Vec<SubjectPullRequest> {
             .enumerate()
             .map(|(index, link)| (index, link, updated_at(link)))
             .collect();
-        newest_first.sort_by(|left, right| js::chain([right.2 - left.2, left.0 as f64 - right.0 as f64]));
+        newest_first
+            .sort_by(|left, right| js::chain([right.2 - left.2, left.0 as f64 - right.0 as f64]));
         let branch_host = branch_pull_request.and_then(|link| url_host(link["url"].as_str()?));
         let branch_link = match (branch_pull_request, branch_host) {
             (Some(branch_link), Some(host)) => links.iter().position(|link| {
@@ -829,9 +829,12 @@ pub fn thread_search_pull_requests(thread: &Value) -> Vec<SubjectPullRequest> {
                 && std::ptr::eq(*link, &links[position])
                 && link["url"] != branch_pull_request["url"]
             {
-                result
-                    .references
-                    .push(branch_pull_request["url"].as_str().unwrap_or_default().to_owned());
+                result.references.push(
+                    branch_pull_request["url"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                );
             }
             out.push(result);
         }
@@ -931,7 +934,13 @@ fn rank_titles(
 ) -> rusqlite::Result<Vec<usize>> {
     let indexes: Vec<usize> = (0..candidates.len()).collect();
     let matched = palette::rank_search_items(&indexes, |index, typos| {
-        palette::score_thread_search(normalized, &candidates[*index].subject(None), now, typos, picks)
+        palette::score_thread_search(
+            normalized,
+            &candidates[*index].subject(None),
+            now,
+            typos,
+            picks,
+        )
     });
     if matched.len() <= 1 {
         return Ok(matched.into_iter().map(|(index, _)| index).collect());
@@ -1061,10 +1070,7 @@ pub fn search_threads(
         })
         .collect();
     let message_slots = message_hits.len().min(limit / 5);
-    let mut out: Vec<Value> = title_hits
-        .into_iter()
-        .take(limit - message_slots)
-        .collect();
+    let mut out: Vec<Value> = title_hits.into_iter().take(limit - message_slots).collect();
     out.extend(message_hits);
     out.truncate(limit);
     Ok(out)
@@ -1126,8 +1132,18 @@ pub fn search_older_settled(
             let pinned_at: Option<String> = row.get("pinnedAt")?;
             let project_title: String = row.get("projectTitle")?;
             Ok((
-                id, title, branch, pull_requests, linked, branch_pr, issues, opens, created_at,
-                created_by, pinned_at, project_title,
+                id,
+                title,
+                branch,
+                pull_requests,
+                linked,
+                branch_pr,
+                issues,
+                opens,
+                created_at,
+                created_by,
+                pinned_at,
+                project_title,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?

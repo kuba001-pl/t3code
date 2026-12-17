@@ -64,7 +64,12 @@ fn parse_citation_href(href: &str) -> Option<Citation> {
     }
     let url = url::Url::parse(href).ok()?;
     let path = &href[CITATION_HREF_PREFIX.len()..];
-    let parts: Vec<&str> = path.split('?').next().unwrap_or_default().split('/').collect();
+    let parts: Vec<&str> = path
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .split('/')
+        .collect();
     if url.scheme() != "t3-citation"
         || url.host_str() != Some("v1")
         || parts.len() != 3
@@ -92,7 +97,8 @@ fn parse_citation_href(href: &str) -> Option<Citation> {
     }
     let number = |key: &str| {
         let value = get(key).unwrap_or_default();
-        let digits = value.len() >= 1 && value.len() <= 16 && value.bytes().all(|b| b.is_ascii_digit());
+        let digits =
+            !value.is_empty() && value.len() <= 16 && value.bytes().all(|b| b.is_ascii_digit());
         digits
             .then(|| value.parse::<u64>().ok())
             .flatten()
@@ -228,8 +234,7 @@ fn delimiter_at(text: &[u16], index: usize, delimiter: Delimiter) -> Option<usiz
             }
         }
         Delimiter::Parenthesis => {
-            if unit == u16::from(b'\\') && matches!(text.get(index + 1), Some(0x5c | 0x28 | 0x29))
-            {
+            if unit == u16::from(b'\\') && matches!(text.get(index + 1), Some(0x5c | 0x28 | 0x29)) {
                 Some(2)
             } else if matches!(unit, 0x28 | 0x29) {
                 Some(1)
@@ -328,8 +333,7 @@ const MAX_BARE_DESTINATION_PAREN_DEPTH: usize = 32;
 
 /// `bareMarkdownLinkDestinationEnd`.
 fn bare_destination_end(text: &[u16], start: usize) -> Option<usize> {
-    let is_delimiter =
-        |unit: u16| matches!(unit, 0x01..=0x20 | 0x7f | 0x28 | 0x29 | 0x5c);
+    let is_delimiter = |unit: u16| matches!(unit, 0x01..=0x20 | 0x7f | 0x28 | 0x29 | 0x5c);
     let mut depth = 0;
     let mut index = start;
     loop {
@@ -417,7 +421,8 @@ impl DestinationScanner {
 
 /// `decodeLinkLabel`: escapes and `&#91;`/`&#93;` as the characters they stand for.
 fn decode_link_label(label: &[u16]) -> U16 {
-    let is_punct = |unit: u16| matches!(unit, 0x21..=0x2f | 0x3a..=0x40 | 0x5b..=0x60 | 0x7b..=0x7e);
+    let is_punct =
+        |unit: u16| matches!(unit, 0x21..=0x2f | 0x3a..=0x40 | 0x5b..=0x60 | 0x7b..=0x7e);
     let mut out = U16::with_capacity(label.len());
     let mut index = 0;
     while index < label.len() {
@@ -502,7 +507,11 @@ fn decode_search_text(text: &[u16]) -> (U16, Option<U16>) {
             *next_cr = find(0x0d);
         }
         if *next_lf == -1 {
-            return if *next_cr == -1 { len } else { *next_cr as usize };
+            return if *next_cr == -1 {
+                len
+            } else {
+                *next_cr as usize
+            };
         }
         if *next_cr == -1 || *next_lf < *next_cr {
             *next_lf as usize
@@ -561,7 +570,8 @@ fn decode_search_text(text: &[u16]) -> (U16, Option<U16>) {
             i = open_end;
             continue;
         }
-        if ch == u16::from(b'[') || (ch == u16::from(b'!') && base.get(i + 1) == Some(&u16::from(b'[')))
+        if ch == u16::from(b'[')
+            || (ch == u16::from(b'!') && base.get(i + 1) == Some(&u16::from(b'[')))
         {
             let image = ch != u16::from(b'[');
             if i > slice_start {
@@ -643,7 +653,9 @@ fn decode_search_text(text: &[u16]) -> (U16, Option<U16>) {
 
 /// `readableSearchText`: what `search_text` stores, `None` when it is the message text.
 pub fn readable_search_text(text: &str) -> Option<String> {
-    decode_search_text(&u16s(text)).1.map(|units| js::string(&units))
+    decode_search_text(&u16s(text))
+        .1
+        .map(|units| js::string(&units))
 }
 
 /// `plainSearchText`.
@@ -725,12 +737,7 @@ fn slice_without_marks(text: &[u16], start: usize, end: usize) -> U16 {
         js::index_of(text, &u16s("\n\n"), search_from),
         js::index_of(text, &u16s("\n\r\n"), search_from),
     ];
-    let to = end.max(
-        breaks
-            .into_iter()
-            .flatten()
-            .fold(text.len(), usize::min),
-    );
+    let to = end.max(breaks.into_iter().flatten().fold(text.len(), usize::min));
     let context = &text[from..to.min(text.len())];
     // `/`+|\*\*|\n[^\S\n]*\n/g`
     let mut marks: Vec<(usize, U16)> = Vec::new();
@@ -914,9 +921,13 @@ mod tests {
 
     #[test]
     fn citations_read_as_their_quotes() {
-        let href = "t3-citation://v1/env/thread/msg?text=hello+world&start=0&end=11&prefix=&suffix=";
+        let href =
+            "t3-citation://v1/env/thread/msg?text=hello+world&start=0&end=11&prefix=&suffix=";
         let text = format!("look [Assistant quote]({href}) ok");
-        assert_eq!(readable_search_text(&text).as_deref(), Some("look hello world ok"));
+        assert_eq!(
+            readable_search_text(&text).as_deref(),
+            Some("look hello world ok")
+        );
     }
 
     #[test]

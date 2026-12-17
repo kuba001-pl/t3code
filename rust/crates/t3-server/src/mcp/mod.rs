@@ -809,10 +809,9 @@ fn refine(name: &str, args: &serde_json::Map<String, Value>) -> Result<(), Strin
     if name == "t3_thread_search"
         && let Some(query) = args.get("query").and_then(Value::as_str)
     {
-        let trimmed = crate::orchestration::search::js::trim(
-            &crate::orchestration::search::js::u16s(query),
-        )
-        .len();
+        let trimmed =
+            crate::orchestration::search::js::trim(&crate::orchestration::search::js::u16s(query))
+                .len();
         if trimmed < 2 {
             return Err("Expected a value with a length of at least 2\n  at [\"query\"]".into());
         }

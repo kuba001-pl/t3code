@@ -435,14 +435,12 @@ pub async fn search(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
     ));
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let limit = args["limit"].as_f64().map_or(50, |limit| limit as usize);
-    let project_id = str_field(args, "projectId")
-        .map(str::to_owned)
-        .or_else(|| {
-            context
-                .shell
-                .as_ref()
-                .and_then(|shell| str_field(shell, "projectId").map(str::to_owned))
-        });
+    let project_id = str_field(args, "projectId").map(str::to_owned).or_else(|| {
+        context
+            .shell
+            .as_ref()
+            .and_then(|shell| str_field(shell, "projectId").map(str::to_owned))
+    });
     let matches = state
         .read(move |connection| {
             crate::orchestration::search::search_threads(
@@ -458,7 +456,8 @@ pub async fn search(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
         .into_iter()
         .map(|found| {
             let thread_id = str_field(&found, "threadId").unwrap_or_default();
-            let link = access::caller_thread_link(state, caller, thread_id, str_field(&found, "title"));
+            let link =
+                access::caller_thread_link(state, caller, thread_id, str_field(&found, "title"));
             let mut out = Map::new();
             for key in ["threadId", "projectId", "title"] {
                 out.insert(key.into(), found[key].clone());
