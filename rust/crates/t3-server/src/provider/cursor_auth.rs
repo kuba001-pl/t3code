@@ -612,16 +612,13 @@ async fn poll(client: &reqwest::Client, api: &str, uuid: &str, verifier: &str) -
                 .header("accept", "application/json")
                 .json(&json!({"uuid": uuid, "verifier": verifier}))
         };
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(_) => {
-                failures += 1;
-                if failures >= 3 {
-                    return None;
-                }
-                tokio::time::sleep(delay).await;
-                continue;
+        let Ok(response) = request.send().await else {
+            failures += 1;
+            if failures >= 3 {
+                return None;
             }
+            tokio::time::sleep(delay).await;
+            continue;
         };
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             if !pending_seen {
@@ -651,16 +648,13 @@ async fn poll(client: &reqwest::Client, api: &str, uuid: &str, verifier: &str) -
             tokio::time::sleep(delay).await;
             continue;
         }
-        let body = match response.json::<Value>().await {
-            Ok(body) => body,
-            Err(_) => {
-                failures += 1;
-                if failures >= 3 {
-                    return None;
-                }
-                tokio::time::sleep(delay).await;
-                continue;
+        let Ok(body) = response.json::<Value>().await else {
+            failures += 1;
+            if failures >= 3 {
+                return None;
             }
+            tokio::time::sleep(delay).await;
+            continue;
         };
         return match (&body["accessToken"], &body["refreshToken"]) {
             (Value::String(access), Value::String(_)) => Some(access.clone()),

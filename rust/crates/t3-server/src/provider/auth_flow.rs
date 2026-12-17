@@ -248,7 +248,7 @@ impl AuthFlow {
         let mut inner = lock(&self.inner);
         match result {
             Ok(methods) => {
-                self.update_locked(&mut inner, |state| state["methods"] = json!(methods))
+                self.update_locked(&mut inner, |state| state["methods"] = json!(methods));
             }
             Err(error) => self.update_locked(&mut inner, |state| {
                 if state["methods"].is_null() {

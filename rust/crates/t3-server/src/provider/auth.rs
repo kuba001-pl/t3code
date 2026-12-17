@@ -274,10 +274,7 @@ fn check_shared_binding(
     flow: &Controller,
     operation: &str,
 ) -> Result<(), SetupError> {
-    if sharing(providers, flow)
-        .iter()
-        .any(|other| other.is_changing())
-    {
+    if sharing(providers, flow).iter().any(Controller::is_changing) {
         return Err(SetupError::new(
             operation,
             "Another provider instance is changing this shared sign-in. Finish or cancel it first.",
