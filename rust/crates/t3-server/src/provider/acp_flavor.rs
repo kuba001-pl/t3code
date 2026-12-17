@@ -929,6 +929,30 @@ async fn fx_default_choice(flavor: &Flavor, cwd: &str) -> Option<(String, String
     Some((backend, model.to_owned()))
 }
 
+/// `validateModelSelection`: the session advertises its models and this one is not among them
+/// (flavors that apply models themselves, and `default`/`auto`, always pass).
+pub(crate) fn model_not_offered(flavor: &Flavor, state: &ConfigState, model: &str) -> bool {
+    let model = model.trim();
+    if flavor.kind != FlavorKind::Generic
+        || model.is_empty()
+        || model == "default"
+        || model == "auto"
+    {
+        return false;
+    }
+    if let Some(option) = state.model_option() {
+        return option["type"] == "select"
+            && !select_values(option).iter().any(|value| value == model);
+    }
+    state.models.as_ref().is_some_and(|models| {
+        !models["availableModels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|entry| entry["modelId"] == model)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

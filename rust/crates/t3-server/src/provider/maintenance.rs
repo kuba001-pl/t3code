@@ -43,12 +43,34 @@ pub(crate) struct UpdateAction {
 #[derive(Clone, Debug)]
 pub(crate) enum Lookup {
     /// `runProbe` whose trimmed stdout is the version (`mise latest`).
-    MiseLatest { mise: String, tool: String, env: Env },
-    Homebrew { brew: String, name: String, cask: bool, env: Env },
-    NpmGlobal { package: String, prefix: String, env: Env },
-    Pnpm { package: String, env: Env },
-    Bun { package: String, env: Env },
-    VitePlus { package: String, env: Env },
+    MiseLatest {
+        mise: String,
+        tool: String,
+        env: Env,
+    },
+    Homebrew {
+        brew: String,
+        name: String,
+        cask: bool,
+        env: Env,
+    },
+    NpmGlobal {
+        package: String,
+        prefix: String,
+        env: Env,
+    },
+    Pnpm {
+        package: String,
+        env: Env,
+    },
+    Bun {
+        package: String,
+        env: Env,
+    },
+    VitePlus {
+        package: String,
+        env: Env,
+    },
     /// A release channel answering with the bare version (Claude's native updater).
     PlainHttp(String),
     /// Codex's native channel (`{"tag_name": "rust-v1.2.3"}`).
@@ -151,7 +173,11 @@ fn with_update(
 }
 
 /// `makeManualOnlyProviderMaintenanceCapabilities`.
-pub(crate) fn manual(provider: &str, package: Option<&str>, install_path: Option<&str>) -> Capabilities {
+pub(crate) fn manual(
+    provider: &str,
+    package: Option<&str>,
+    install_path: Option<&str>,
+) -> Capabilities {
     let _ = provider;
     Capabilities {
         package_name: package.map(str::to_owned),
@@ -174,7 +200,14 @@ pub(crate) fn targeted_update(capabilities: &Capabilities, version: &str) -> Opt
     let package = capabilities.package_name.as_deref()?;
     let key = update.lock_key.as_str();
     if !(key.starts_with("npm-global:")
-        || ["bun-global", "pnpm-global", "vite-plus-global", "yarn-global", "volta"].contains(&key))
+        || [
+            "bun-global",
+            "pnpm-global",
+            "vite-plus-global",
+            "yarn-global",
+            "volta",
+        ]
+        .contains(&key))
     {
         return None;
     }
@@ -205,7 +238,10 @@ pub(crate) fn targeted_update(capabilities: &Capabilities, version: &str) -> Opt
 
 /// `resolveLatestProviderUpdateAction`: pnpm installs an exact release, since `@latest` honours
 /// `minimumReleaseAge` and would never reach the advertised one.
-pub(crate) fn latest_update(capabilities: &Capabilities, latest: Option<&str>) -> Option<UpdateAction> {
+pub(crate) fn latest_update(
+    capabilities: &Capabilities,
+    latest: Option<&str>,
+) -> Option<UpdateAction> {
     let update = capabilities.update.as_ref()?;
     match latest {
         Some(latest) if update.lock_key == "pnpm-global" => {
@@ -221,9 +257,13 @@ pub(crate) fn normalize(path: &str) -> String {
 
 fn is_vite_plus_path(path: &str) -> bool {
     let normalized = normalize(path);
-    ["/.vite-plus/bin/", "/.local/share/vite-plus/bin/", "/appdata/local/vite-plus/bin/"]
-        .iter()
-        .any(|segment| normalized.contains(segment))
+    [
+        "/.vite-plus/bin/",
+        "/.local/share/vite-plus/bin/",
+        "/appdata/local/vite-plus/bin/",
+    ]
+    .iter()
+    .any(|segment| normalized.contains(segment))
 }
 
 fn is_bun_global_path(path: &str) -> bool {
@@ -401,7 +441,8 @@ pub(crate) fn merged_env(env: &Env) -> Vec<(String, String)> {
 pub(crate) fn resolve_command(command: &str, env: &Env) -> Option<String> {
     use std::os::unix::fs::PermissionsExt;
     let executable = |path: &Path| {
-        std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        std::fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
     };
     if command.contains('/') {
         return executable(Path::new(command)).then(|| command.to_owned());
@@ -488,9 +529,13 @@ fn npm_package_names() -> &'static Mutex<Vec<String>> {
     static NAMES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     NAMES.get_or_init(|| {
         Mutex::new(
-            ["@openai/codex", "@anthropic-ai/claude-code", "@earendil-works/pi-coding-agent"]
-                .map(str::to_owned)
-                .to_vec(),
+            [
+                "@openai/codex",
+                "@anthropic-ai/claude-code",
+                "@earendil-works/pi-coding-agent",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
         )
     })
 }
@@ -508,14 +553,23 @@ const NPM_IGNORED: fn(&str) -> bool =
 /// `runNpmGlobalLatestVersions` for one package.
 async fn npm_global_latest(package: &str, prefix: &str, env: &Env) -> Option<String> {
     let npm = resolve_command("npm", &merged_env(env))?;
-    let env: Env = env.iter().filter(|(k, _)| !NPM_IGNORED(k)).cloned().collect();
+    let env: Env = env
+        .iter()
+        .filter(|(k, _)| !NPM_IGNORED(k))
+        .cloned()
+        .collect();
     let others: Vec<String> = lock(npm_package_names())
         .iter()
         .filter(|name| *name != package)
         .filter(|name| {
             [Path::new(prefix).join("lib"), PathBuf::from(prefix)]
                 .iter()
-                .any(|root| root.join("node_modules").join(name).join("package.json").exists())
+                .any(|root| {
+                    root.join("node_modules")
+                        .join(name)
+                        .join("package.json")
+                        .exists()
+                })
         })
         .cloned()
         .collect();
@@ -548,7 +602,14 @@ async fn pnpm_latest(package: &str, env: &Env) -> Option<String> {
     let pnpm = resolve_command("pnpm", &merged_env(env))?;
     let outdated = run_probe(
         &pnpm,
-        &["outdated", "-g", "--reporter=silent", "--format", "json", package],
+        &[
+            "outdated",
+            "-g",
+            "--reporter=silent",
+            "--format",
+            "json",
+            package,
+        ],
         env,
         &[0, 1],
         Some(PROBE_TIMEOUT),
@@ -563,7 +624,15 @@ async fn pnpm_latest(package: &str, env: &Env) -> Option<String> {
     }
     let listed = run_probe(
         &pnpm,
-        &["ls", "-g", "--reporter=silent", "--depth", "0", "--json", package],
+        &[
+            "ls",
+            "-g",
+            "--reporter=silent",
+            "--depth",
+            "0",
+            "--json",
+            package,
+        ],
         env,
         &[0],
         Some(PROBE_TIMEOUT),
@@ -587,7 +656,14 @@ async fn bun_latest(package: &str, env: &Env) -> Option<String> {
     let bun = resolve_command("bun", &merged_env(env))?;
     let mut env = env.clone();
     env.push(("FORCE_COLOR".into(), "0".into()));
-    let outdated = run_probe(&bun, &["outdated", "-g", package], &env, &[0], Some(PROBE_TIMEOUT)).await?;
+    let outdated = run_probe(
+        &bun,
+        &["outdated", "-g", package],
+        &env,
+        &[0],
+        Some(PROBE_TIMEOUT),
+    )
+    .await?;
     bun_outdated_latest(&outdated, package)
 }
 
@@ -600,11 +676,19 @@ fn npm_pack_version(stdout: &str, package: &str) -> Option<String> {
 }
 
 async fn vite_plus_latest(package: &str, env: &Env) -> Option<String> {
-    let current = run_probe("vp", &["env", "current", "--json"], env, &[0], Some(PROBE_TIMEOUT)).await?;
+    let current = run_probe(
+        "vp",
+        &["env", "current", "--json"],
+        env,
+        &[0],
+        Some(PROBE_TIMEOUT),
+    )
+    .await?;
     let current: Value = serde_json::from_str(&current).ok()?;
     let node = &current["node"];
     let bin = node["bin_path"].as_str()?;
-    if node["installed"] != true || node["source"] == "system PATH" || !Path::new(bin).is_absolute() {
+    if node["installed"] != true || node["source"] == "system PATH" || !Path::new(bin).is_absolute()
+    {
         return None;
     }
     let npm = Path::new(bin).parent()?.join("npm");
@@ -669,7 +753,10 @@ fn urlencoding_component(text: &str) -> String {
 
 fn is_semver(version: &str) -> bool {
     let parts: Vec<&str> = version.split('.').collect();
-    parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
 }
 
 impl Lookup {
@@ -677,14 +764,31 @@ impl Lookup {
         Box::pin(async move {
             match self {
                 Lookup::MiseLatest { mise, tool, env } => {
-                    let latest = run_probe(mise, &["latest", tool], env, &[0], Some(PROBE_TIMEOUT)).await;
+                    let latest =
+                        run_probe(mise, &["latest", tool], env, &[0], Some(PROBE_TIMEOUT)).await;
                     non_empty(latest.as_deref()).filter(|v| !v.contains(char::is_whitespace))
                 }
-                Lookup::Homebrew { brew, name, cask, env } => {
-                    let info = run_probe(brew, &["info", "--json=v2", name], env, &[0], Some(PROBE_TIMEOUT)).await?;
+                Lookup::Homebrew {
+                    brew,
+                    name,
+                    cask,
+                    env,
+                } => {
+                    let info = run_probe(
+                        brew,
+                        &["info", "--json=v2", name],
+                        env,
+                        &[0],
+                        Some(PROBE_TIMEOUT),
+                    )
+                    .await?;
                     homebrew_latest(&info, *cask)
                 }
-                Lookup::NpmGlobal { package, prefix, env } => npm_global_latest(package, prefix, env).await,
+                Lookup::NpmGlobal {
+                    package,
+                    prefix,
+                    env,
+                } => npm_global_latest(package, prefix, env).await,
                 Lookup::Pnpm { package, env } => pnpm_latest(package, env).await,
                 Lookup::Bun { package, env } => bun_latest(package, env).await,
                 Lookup::VitePlus { package, env } => vite_plus_latest(package, env).await,
@@ -701,7 +805,13 @@ impl Lookup {
                     let version = version.strip_prefix('v').unwrap_or(version);
                     non_empty(Some(version))
                 }
-                Lookup::ConfiguredNpm { npm, package, env, cache_dir, first } => {
+                Lookup::ConfiguredNpm {
+                    npm,
+                    package,
+                    env,
+                    cache_dir,
+                    first,
+                } => {
                     if let Some(first) = first
                         && let Some(found) = first.run().await
                     {
@@ -712,7 +822,14 @@ impl Lookup {
                         env.push(("npm_config_cache".into(), dir.display().to_string()));
                     }
                     let spec = format!("{package}@latest");
-                    let out = run_probe(npm, &["view", "--global", "--json", &spec, "version"], &env, &[0], None).await?;
+                    let out = run_probe(
+                        npm,
+                        &["view", "--global", "--json", &spec, "version"],
+                        &env,
+                        &[0],
+                        None,
+                    )
+                    .await?;
                     let value: Value = serde_json::from_str(out.trim()).ok()?;
                     let version = match &value {
                         Value::String(v) => Some(v.as_str()),
@@ -721,7 +838,9 @@ impl Lookup {
                     };
                     let version = non_empty(version);
                     if version.is_none() {
-                        eprintln!("maintenance: configured npm version lookup failed for {package}");
+                        eprintln!(
+                            "maintenance: configured npm version lookup failed for {package}"
+                        );
                     }
                     version
                 }
@@ -734,7 +853,11 @@ impl Lookup {
 fn resolve_next_on_path(context: &Context) -> Context {
     let shim_dir = Path::new(&context.resolved)
         .parent()
-        .map(|dir| normalize(&dir.display().to_string()).trim_end_matches('/').to_owned())
+        .map(|dir| {
+            normalize(&dir.display().to_string())
+                .trim_end_matches('/')
+                .to_owned()
+        })
         .unwrap_or_default();
     let mut env = context.env.clone();
     let path = env_get(&env, "PATH")
@@ -762,21 +885,27 @@ fn resolve_next_on_path(context: &Context) -> Context {
 }
 
 fn follow_shims(context: Context) -> Context {
-    let context = if normalize(&context.resolved).contains("/.local/share/omarchy/agent-accounts/bin/") {
-        resolve_next_on_path(&context)
-    } else {
-        context
-    };
+    let context =
+        if normalize(&context.resolved).contains("/.local/share/omarchy/agent-accounts/bin/") {
+            resolve_next_on_path(&context)
+        } else {
+            context
+        };
     if !is_vite_plus_path(&context.resolved) {
         return context;
     }
-    let shim_dir = Path::new(&context.resolved).parent().map(Path::to_path_buf).unwrap_or_default();
+    let shim_dir = Path::new(&context.resolved)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
     let data_dir = shim_dir.parent().map(Path::to_path_buf).unwrap_or_default();
     let data_text = data_dir.display().to_string().replace('\\', "/");
     let home = if env_get(&context.env, "VP_HOME").is_some_and(|v| !v.is_empty()) {
         None
     } else {
-        data_text.strip_suffix("/.local/share/vite-plus").map(str::to_owned)
+        data_text
+            .strip_suffix("/.local/share/vite-plus")
+            .map(str::to_owned)
     };
     let mut config_paths = Vec::new();
     if let Some(home) = home {
@@ -813,10 +942,15 @@ pub(crate) fn read_wrapper_script(path: &str) -> String {
 fn is_mise_wrapper_script(context: &Context) -> bool {
     let script = read_wrapper_script(&context.real);
     script.starts_with("#!")
-        && script.split_whitespace().collect::<Vec<_>>().windows(2).any(|pair| {
-            pair[0].ends_with("mise") && (pair[0] == "mise" || pair[0].ends_with("/mise"))
-                && (pair[1] == "x" || pair[1] == "exec")
-        })
+        && script
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|pair| {
+                pair[0].ends_with("mise")
+                    && (pair[0] == "mise" || pair[0].ends_with("/mise"))
+                    && (pair[1] == "x" || pair[1] == "exec")
+            })
 }
 
 fn mise_tool_installs(listing: &str, tool: &str) -> Vec<Value> {
@@ -824,7 +958,9 @@ fn mise_tool_installs(listing: &str, tool: &str) -> Vec<Value> {
         return Vec::new();
     };
     match value {
-        Value::Array(installs) if installs.iter().all(|i| i["install_path"].is_string()) => installs,
+        Value::Array(installs) if installs.iter().all(|i| i["install_path"].is_string()) => {
+            installs
+        }
         Value::Object(by_tool) if by_tool.keys().all(|key| key == tool) => by_tool
             .get(tool)
             .and_then(Value::as_array)
@@ -869,7 +1005,14 @@ async fn resolve_mise(
     let Some(mise_path) = mise_path else {
         return not_owned(&context.real);
     };
-    let which = run_probe(&mise_path, &["which", tool], &context.env, &[0], Some(PROBE_TIMEOUT)).await;
+    let which = run_probe(
+        &mise_path,
+        &["which", tool],
+        &context.env,
+        &[0],
+        Some(PROBE_TIMEOUT),
+    )
+    .await;
     let resolved_path = non_empty(which.as_deref()).map(|path| real_path(&path));
     let binary_path = if is_shim {
         resolved_path.clone()
@@ -880,7 +1023,9 @@ async fn resolve_mise(
         return manual_at(&context.real);
     };
     let binary = normalize(&binary_path);
-    let runs_binary = resolved_path.as_deref().is_some_and(|path| normalize(path) == binary);
+    let runs_binary = resolved_path
+        .as_deref()
+        .is_some_and(|path| normalize(path) == binary);
     let Some(listing) = run_probe(
         &mise_path,
         &["ls", "--json", "--installed", tool],
@@ -890,9 +1035,15 @@ async fn resolve_mise(
     )
     .await
     else {
-        return if runs_binary { manual_at(&binary_path) } else { not_owned(&binary_path) };
+        return if runs_binary {
+            manual_at(&binary_path)
+        } else {
+            not_owned(&binary_path)
+        };
     };
-    let is_under = |path: &str, dir: &str| path.starts_with(&format!("{}/", normalize(dir).trim_end_matches('/')));
+    let is_under = |path: &str, dir: &str| {
+        path.starts_with(&format!("{}/", normalize(dir).trim_end_matches('/')))
+    };
     let owning: Vec<Value> = mise_tool_installs(&listing, tool)
         .into_iter()
         .filter(|install| {
@@ -907,26 +1058,39 @@ async fn resolve_mise(
     if !runs_binary {
         return manual_at(&binary_path);
     }
-    let install = owning
-        .iter()
-        .find(|candidate| candidate["active"] == true && candidate["requested_version"] == "latest");
+    let install = owning.iter().find(|candidate| {
+        candidate["active"] == true && candidate["requested_version"] == "latest"
+    });
     let Some(install) = install.filter(|_| upgrade) else {
         return manual_at(&binary_path);
     };
-    let install_path = install["install_path"].as_str().unwrap_or_default().to_owned();
+    let install_path = install["install_path"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
     if !is_shim {
         let trimmed = install_path.replace('\\', "/");
         let trimmed = trimmed.trim_end_matches('/');
-        let tool_dir = trimmed.rsplit_once('/').map_or(trimmed, |(dir, _)| dir).to_owned();
-        let latest_dirs = [tool_dir.clone(), real_path(&tool_dir)].map(|dir| format!("{dir}/latest"));
+        let tool_dir = trimmed
+            .rsplit_once('/')
+            .map_or(trimmed, |(dir, _)| dir)
+            .to_owned();
+        let latest_dirs =
+            [tool_dir.clone(), real_path(&tool_dir)].map(|dir| format!("{dir}/latest"));
         let resolved = normalize(&context.resolved);
         if !latest_dirs.iter().any(|dir| is_under(&resolved, dir)) {
             return manual_at(&binary_path);
         }
     }
-    let configured = run_probe(&mise_path, &["ls", "--json", "--installed"], &context.env, &[0], Some(PROBE_TIMEOUT))
-        .await
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let configured = run_probe(
+        &mise_path,
+        &["ls", "--json", "--installed"],
+        &context.env,
+        &[0],
+        Some(PROBE_TIMEOUT),
+    )
+    .await
+    .and_then(|text| serde_json::from_str::<Value>(&text).ok());
     let configured_tool = configured
         .as_ref()
         .and_then(Value::as_object)
@@ -935,7 +1099,9 @@ async fn resolve_mise(
                 installs
                     .as_array()?
                     .iter()
-                    .any(|candidate| candidate["install_path"].as_str() == Some(install_path.as_str()))
+                    .any(|candidate| {
+                        candidate["install_path"].as_str() == Some(install_path.as_str())
+                    })
                     .then(|| name.clone())
             })
         })
@@ -955,7 +1121,10 @@ async fn resolve_mise(
         tool: tool.to_owned(),
         env: context.env.clone(),
     });
-    capabilities.latest_version_cache_key = Some(format!("mise\0{mise_path}\0{tool}\0{}", env_key(&context.env)));
+    capabilities.latest_version_cache_key = Some(format!(
+        "mise\0{mise_path}\0{tool}\0{}",
+        env_key(&context.env)
+    ));
     Some(capabilities)
 }
 
@@ -984,7 +1153,12 @@ async fn macports_owner(context: &Context) -> Option<String> {
         let prefix = port
             .parent()
             .and_then(Path::parent)
-            .map(|dir| format!("{}/", normalize(&dir.display().to_string()).trim_end_matches('/')))
+            .map(|dir| {
+                format!(
+                    "{}/",
+                    normalize(&dir.display().to_string()).trim_end_matches('/')
+                )
+            })
             .unwrap_or_default();
         let owned: Vec<&str> = command_paths
             .iter()
@@ -996,15 +1170,28 @@ async fn macports_owner(context: &Context) -> Option<String> {
         }
         let mut args = vec!["provides"];
         args.extend(owned);
-        let Some(output) = run_probe(&port.display().to_string(), &args, &context.env, &[0], Some(PROBE_TIMEOUT)).await
+        let Some(output) = run_probe(
+            &port.display().to_string(),
+            &args,
+            &context.env,
+            &[0],
+            Some(PROBE_TIMEOUT),
+        )
+        .await
         else {
             return Some(String::new());
         };
         if let Some((_, rest)) = output.split_once("is provided by: ") {
             let name = rest.split_whitespace().next().unwrap_or_default();
             let usable = !name.is_empty()
-                && name.chars().all(|c| c.is_ascii_alphanumeric() || "_.+-".contains(c));
-            return Some(if usable { name.to_owned() } else { String::new() });
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_.+-".contains(c));
+            return Some(if usable {
+                name.to_owned()
+            } else {
+                String::new()
+            });
         }
     }
     None
@@ -1028,7 +1215,8 @@ fn is_volta_install(context: &Context, package: &str) -> bool {
     }
     let script = read_wrapper_script(&context.real).replace("\r\n", "\n");
     let script = script.strip_suffix('\n').unwrap_or(&script);
-    script == "@echo off\nvolta run %~n0 %*" || script == "#!/bin/bash\nvolta run \"$(basename $0)\" \"$@\""
+    script == "@echo off\nvolta run %~n0 %*"
+        || script == "#!/bin/bash\nvolta run \"$(basename $0)\" \"$@\""
 }
 
 /// `resolveHomebrewProviderMaintenance`.
@@ -1043,7 +1231,14 @@ async fn resolve_homebrew(
     } else {
         resolve_command("brew", &merged_env(&context.env))?
     };
-    let prefix = run_probe(&brew, &["--prefix"], &context.env, &[0], Some(PROBE_TIMEOUT)).await;
+    let prefix = run_probe(
+        &brew,
+        &["--prefix"],
+        &context.env,
+        &[0],
+        Some(PROBE_TIMEOUT),
+    )
+    .await;
     let prefix = non_empty(prefix.as_deref()).map(|prefix| real_path(&prefix))?;
     if normalize(&prefix) != normalize(&homebrew.prefix) {
         return None;
@@ -1072,7 +1267,10 @@ async fn resolve_homebrew(
 }
 
 /// `resolvePackageManagedProviderMaintenance`.
-pub(crate) async fn resolve_package_managed(definition: &Definition, context: Option<Context>) -> Capabilities {
+pub(crate) async fn resolve_package_managed(
+    definition: &Definition,
+    context: Option<Context>,
+) -> Capabilities {
     let provider = definition.provider;
     let package = definition.package;
     remember_npm_package(package);
@@ -1113,8 +1311,13 @@ pub(crate) async fn resolve_package_managed(definition: &Definition, context: Op
     {
         return native;
     }
-    let fallback = if definition.native.as_ref().is_some_and(|n| n.requires_command_path)
-        || command_paths.iter().any(|path| normalize(path).contains("/node_modules/"))
+    let fallback = if definition
+        .native
+        .as_ref()
+        .is_some_and(|n| n.requires_command_path)
+        || command_paths
+            .iter()
+            .any(|path| normalize(path).contains("/node_modules/"))
     {
         manual_caps.clone()
     } else {
@@ -1129,9 +1332,14 @@ pub(crate) async fn resolve_package_managed(definition: &Definition, context: Op
             None,
             Some(context.env.clone()),
         );
-        capabilities.lookup = Some(Lookup::VitePlus { package: package.into(), env: context.env.clone() });
-        capabilities.latest_version_cache_key =
-            Some(format!("vite-plus-global\0{package}\0{}", env_key(&context.env)));
+        capabilities.lookup = Some(Lookup::VitePlus {
+            package: package.into(),
+            env: context.env.clone(),
+        });
+        capabilities.latest_version_cache_key = Some(format!(
+            "vite-plus-global\0{package}\0{}",
+            env_key(&context.env)
+        ));
         return capabilities;
     }
     if let Some(bun_command) = command_paths.iter().find(|path| is_bun_global_path(path)) {
@@ -1151,11 +1359,21 @@ pub(crate) async fn resolve_package_managed(definition: &Definition, context: Op
             None,
             Some(env.clone()),
         );
-        capabilities.lookup = Some(Lookup::Bun { package: package.into(), env });
+        capabilities.lookup = Some(Lookup::Bun {
+            package: package.into(),
+            env,
+        });
         return capabilities;
     }
     if command_paths.iter().any(|path| is_pnpm_global_path(path)) {
-        let version = run_probe("pnpm", &["--version"], &context.env, &[0], Some(PROBE_TIMEOUT)).await;
+        let version = run_probe(
+            "pnpm",
+            &["--version"],
+            &context.env,
+            &[0],
+            Some(PROBE_TIMEOUT),
+        )
+        .await;
         let allow_build = version
             .as_deref()
             .is_some_and(|v| super::status_flavors::compare_versions(v.trim(), "10.4.0").is_ge());
@@ -1164,8 +1382,18 @@ pub(crate) async fn resolve_package_managed(definition: &Definition, context: Op
             args.push(format!("--allow-build={package}"));
         }
         args.push(format!("{package}@latest"));
-        let mut capabilities = with_update(Some(package), "pnpm", args, "pnpm-global", None, Some(context.env.clone()));
-        capabilities.lookup = Some(Lookup::Pnpm { package: package.into(), env: context.env.clone() });
+        let mut capabilities = with_update(
+            Some(package),
+            "pnpm",
+            args,
+            "pnpm-global",
+            None,
+            Some(context.env.clone()),
+        );
+        capabilities.lookup = Some(Lookup::Pnpm {
+            package: package.into(),
+            env: context.env.clone(),
+        });
         return capabilities;
     }
     if command_paths.iter().any(|path| is_yarn_global_path(path)) {
@@ -1235,7 +1463,10 @@ fn env_key(env: &Env) -> String {
 
 /// `withConfiguredNpmVersionLookup`: npm owns the registry, scoped auth and proxies, so an
 /// install without an installer lookup of its own asks the user's npm.
-pub(crate) fn with_configured_npm(mut capabilities: Capabilities, npm_cache_dir: Option<&Path>) -> Capabilities {
+pub(crate) fn with_configured_npm(
+    mut capabilities: Capabilities,
+    npm_cache_dir: Option<&Path>,
+) -> Capabilities {
     let Some(package) = capabilities.package_name.clone() else {
         return capabilities;
     };
@@ -1308,7 +1539,8 @@ fn latest_versions() -> &'static Mutex<LatestVersions> {
 
 /// One lookup per key at a time, so concurrent snapshots share an answer.
 fn key_lock(key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    static LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
     lock(LOCKS.get_or_init(Mutex::default))
         .entry(key.to_owned())
         .or_default()
@@ -1331,9 +1563,15 @@ where
         Some(version) => version,
         None => {
             let version = lookup.await;
-            let ttl = if version.is_some() { FOUND_TTL } else { MISSING_TTL };
+            let ttl = if version.is_some() {
+                FOUND_TTL
+            } else {
+                MISSING_TTL
+            };
             let mut cache = lock(latest_versions());
-            cache.entries.insert(key.to_owned(), (Instant::now() + ttl, version.clone()));
+            cache
+                .entries
+                .insert(key.to_owned(), (Instant::now() + ttl, version.clone()));
             if let Some(found) = &version {
                 cache.last_known.insert(key.to_owned(), found.clone());
             }
@@ -1359,7 +1597,10 @@ pub(crate) fn invalidate(capabilities: &Capabilities) {
 }
 
 /// `resolveLatestProviderVersion`.
-pub(crate) async fn latest_version(capabilities: &Capabilities, fallback_to_stale: bool) -> Option<String> {
+pub(crate) async fn latest_version(
+    capabilities: &Capabilities,
+    fallback_to_stale: bool,
+) -> Option<String> {
     let installer = installer_key(capabilities);
     let npm_fallback = capabilities.latest_version.is_none() && capabilities.package_name.is_some();
     if let (Some(key), Some(lookup)) = (&installer, &capabilities.lookup) {
@@ -1403,7 +1644,9 @@ pub(crate) fn advisory(
                     Some(path) => format!(
                         "Version {latest} is out. T3 Code runs {path}; update it with the app or tool that installed it."
                     ),
-                    None => format!("Version {latest} is out. Update it with the app or tool that installed it."),
+                    None => format!(
+                        "Version {latest} is out. Update it with the app or tool that installed it."
+                    ),
                 }
             } else {
                 UPDATE_ACTION_MESSAGE.to_owned()
@@ -1429,7 +1672,12 @@ pub(crate) fn advisory(
 }
 
 /// `enrichProviderSnapshotWithVersionAdvisory`.
-pub(crate) async fn enrich(snapshot: &mut Value, capabilities: &Capabilities, enable_checks: bool, fallback_to_stale: bool) {
+pub(crate) async fn enrich(
+    snapshot: &mut Value,
+    capabilities: &Capabilities,
+    enable_checks: bool,
+    fallback_to_stale: bool,
+) {
     let current = match snapshot.get("installedVersion") {
         Some(installed) => installed.as_str().map(str::to_owned),
         None => snapshot["version"].as_str().map(str::to_owned),
@@ -1516,7 +1764,8 @@ pub(crate) const PI: Definition = Definition {
 
 fn is_opencode_native_path(path: &str) -> bool {
     let normalized = normalize(path);
-    normalized.ends_with("/.opencode/bin/opencode") || normalized.ends_with("/.opencode/bin/opencode.exe")
+    normalized.ends_with("/.opencode/bin/opencode")
+        || normalized.ends_with("/.opencode/bin/opencode.exe")
 }
 
 fn opencode_native_home(path: &str) -> Option<String> {
@@ -1525,7 +1774,11 @@ fn opencode_native_home(path: &str) -> Option<String> {
     let at = ["/.opencode/bin/opencode.exe", "/.opencode/bin/opencode"]
         .iter()
         .find_map(|suffix| lower.ends_with(suffix).then(|| lower.len() - suffix.len()))?;
-    Some(if at == 0 { "/".to_owned() } else { slash[..at].to_owned() })
+    Some(if at == 0 {
+        "/".to_owned()
+    } else {
+        slash[..at].to_owned()
+    })
 }
 
 fn opencode_native_env(context: &Context) -> Env {
@@ -1577,7 +1830,11 @@ fn claude_update_channel() -> String {
         })
         .unwrap_or_default();
     drop_ins.sort();
-    paths.extend(drop_ins.into_iter().map(|name| managed.join("managed-settings.d").join(name)));
+    paths.extend(
+        drop_ins
+            .into_iter()
+            .map(|name| managed.join("managed-settings.d").join(name)),
+    );
     paths
         .iter()
         .filter_map(|path| std::fs::read_to_string(path).ok())
@@ -1633,21 +1890,24 @@ fn pi_is_bun_binary_release(command: &str) -> bool {
     if !script.starts_with("#!") {
         return false;
     }
-    script.lines().find_map(|line| {
-        let rest = line.trim_start_matches([' ', '\t']).strip_prefix("exec")?;
-        if !rest.starts_with([' ', '\t']) {
-            return None;
-        }
-        let rest = rest.trim_start_matches([' ', '\t']);
-        let target = if let Some(quoted) = rest.strip_prefix('"') {
-            quoted.split('"').next()
-        } else if let Some(quoted) = rest.strip_prefix('\'') {
-            quoted.split('\'').next()
-        } else {
-            rest.split_whitespace().next()
-        }?;
-        target.starts_with('/').then(|| has_export_html(target))
-    }).unwrap_or(false)
+    script
+        .lines()
+        .find_map(|line| {
+            let rest = line.trim_start_matches([' ', '\t']).strip_prefix("exec")?;
+            if !rest.starts_with([' ', '\t']) {
+                return None;
+            }
+            let rest = rest.trim_start_matches([' ', '\t']);
+            let target = if let Some(quoted) = rest.strip_prefix('"') {
+                quoted.split('"').next()
+            } else if let Some(quoted) = rest.strip_prefix('\'') {
+                quoted.split('\'').next()
+            } else {
+                rest.split_whitespace().next()
+            }?;
+            target.starts_with('/').then(|| has_export_html(target))
+        })
+        .unwrap_or(false)
 }
 
 /// The instance's executable and environment as its driver resolves them
@@ -1660,11 +1920,20 @@ pub(crate) fn context_for(binary: &str, env: Env) -> Option<Context> {
     let merged = merged_env(&env);
     let resolved = resolve_command(binary, &merged)?;
     let real = std::fs::canonicalize(&resolved).ok()?.display().to_string();
-    Some(Context { resolved, real, env: merged })
+    Some(Context {
+        resolved,
+        real,
+        env: merged,
+    })
 }
 
 /// Maintenance capabilities for a provider instance (`snapshot.resolveMaintenance`).
-pub(crate) async fn resolve_instance(driver: &str, instance: &Value, npm_cache_dir: &Path, opencode_v2: Option<bool>) -> Option<Capabilities> {
+pub(crate) async fn resolve_instance(
+    driver: &str,
+    instance: &Value,
+    npm_cache_dir: &Path,
+    opencode_v2: Option<bool>,
+) -> Option<Capabilities> {
     let config = &instance["config"];
     let binary = |default: &str| {
         config["binaryPath"]
@@ -1680,7 +1949,11 @@ pub(crate) async fn resolve_instance(driver: &str, instance: &Value, npm_cache_d
             let context = context_for(&binary("codex"), env);
             let mut capabilities = resolve_package_managed(&CODEX, context).await;
             capabilities = with_configured_npm(capabilities, Some(npm_cache_dir));
-            if capabilities.update.as_ref().is_some_and(|u| u.lock_key == "codex-native") {
+            if capabilities
+                .update
+                .as_ref()
+                .is_some_and(|u| u.lock_key == "codex-native")
+            {
                 capabilities.latest_version = Some(None);
                 capabilities.latest_version_cache_key = Some(CODEX_NATIVE_CHANNEL.to_owned());
                 capabilities.lookup = Some(Lookup::CodexChannel(CODEX_NATIVE_CHANNEL.to_owned()));
@@ -1691,7 +1964,11 @@ pub(crate) async fn resolve_instance(driver: &str, instance: &Value, npm_cache_d
             let context = context_for(&binary("claude"), env);
             let mut capabilities = resolve_package_managed(&CLAUDE, context).await;
             capabilities = with_configured_npm(capabilities, Some(npm_cache_dir));
-            if capabilities.update.as_ref().is_some_and(|u| u.lock_key == "claudeAgent-native") {
+            if capabilities
+                .update
+                .as_ref()
+                .is_some_and(|u| u.lock_key == "claudeAgent-native")
+            {
                 let url = format!("{CLAUDE_NATIVE_RELEASES}/{}", claude_update_channel());
                 capabilities.latest_version = Some(None);
                 capabilities.latest_version_cache_key = Some(url.clone());
@@ -1761,7 +2038,11 @@ pub(crate) async fn instance_capabilities(
         .unwrap_or_else(|| manual(driver, None, None));
     lock(resolutions()).insert(
         instance_id.to_owned(),
-        CachedResolution { at: Instant::now(), key, capabilities: capabilities.clone() },
+        CachedResolution {
+            at: Instant::now(),
+            key,
+            capabilities: capabilities.clone(),
+        },
     );
     capabilities
 }
@@ -1778,11 +2059,18 @@ mod tests {
     #[test]
     fn npm_prefix_from_real_path() {
         assert_eq!(
-            npm_global_prefix("/usr/local/lib/node_modules/@openai/codex/bin/codex.js", "@openai/codex").as_deref(),
+            npm_global_prefix(
+                "/usr/local/lib/node_modules/@openai/codex/bin/codex.js",
+                "@openai/codex"
+            )
+            .as_deref(),
             Some("/usr/local")
         );
         assert_eq!(
-            npm_global_prefix("/p/node_modules/x/lib/node_modules/@openai/codex/bin/codex.js", "@openai/codex"),
+            npm_global_prefix(
+                "/p/node_modules/x/lib/node_modules/@openai/codex/bin/codex.js",
+                "@openai/codex"
+            ),
             None
         );
         assert_eq!(
@@ -1794,7 +2082,10 @@ mod tests {
             Some("/h/.local/share/mise/installs/node/22.1.0")
         );
         assert_eq!(
-            npm_global_prefix("/h/mise/installs/codex/1.0.0/lib/node_modules/@openai/codex/x", "@openai/codex"),
+            npm_global_prefix(
+                "/h/mise/installs/codex/1.0.0/lib/node_modules/@openai/codex/x",
+                "@openai/codex"
+            ),
             None
         );
     }
@@ -1802,30 +2093,55 @@ mod tests {
     #[test]
     fn homebrew_keg() {
         let owner = homebrew_ownership("/opt/homebrew/Cellar/codex/0.1.0/bin/codex").unwrap();
-        assert_eq!((owner.cask, owner.name.as_str(), owner.prefix.as_str()), (false, "codex", "/opt/homebrew"));
+        assert_eq!(
+            (owner.cask, owner.name.as_str(), owner.prefix.as_str()),
+            (false, "codex", "/opt/homebrew")
+        );
         let cask = homebrew_ownership("/opt/homebrew/Caskroom/claude-code/1.0/claude").unwrap();
         assert!(cask.cask);
-        assert_eq!(homebrew_latest(r#"{"casks":[{"version":"2.1.0,abc"}]}"#, true).as_deref(), Some("2.1.0"));
+        assert_eq!(
+            homebrew_latest(r#"{"casks":[{"version":"2.1.0,abc"}]}"#, true).as_deref(),
+            Some("2.1.0")
+        );
     }
 
     #[test]
     fn targeted_pnpm_update() {
-        let caps = with_update(Some("pkg"), "pnpm", vec!["add".into(), "-g".into(), "pkg@latest".into()], "pnpm-global", None, None);
+        let caps = with_update(
+            Some("pkg"),
+            "pnpm",
+            vec!["add".into(), "-g".into(), "pkg@latest".into()],
+            "pnpm-global",
+            None,
+            None,
+        );
         let update = latest_update(&caps, Some("2.0.0")).unwrap();
         assert_eq!(update.command, "pnpm add -g pkg@2.0.0");
-        assert_eq!(advisory(Some("1.0.0"), Some("2.0.0"), Value::Null, &caps)["canInstallVersion"], true);
+        assert_eq!(
+            advisory(Some("1.0.0"), Some("2.0.0"), Value::Null, &caps)["canInstallVersion"],
+            true
+        );
     }
 
     #[test]
     fn bun_table() {
         let table = "| Package | Current | Update | Latest | Workspace |\n| pkg | 1.0.0 | 1.0.0 | 2.0.0 * | x |\n";
         assert_eq!(bun_outdated_latest(table, "pkg").as_deref(), Some("2.0.0"));
-        assert_eq!(npm_pack_version("scope-name-1.2.3.tgz\n", "@scope/name").as_deref(), Some("1.2.3"));
+        assert_eq!(
+            npm_pack_version("scope-name-1.2.3.tgz\n", "@scope/name").as_deref(),
+            Some("1.2.3")
+        );
     }
 
     #[test]
     fn codex_home() {
-        assert_eq!(codex_standalone_home("/h/.codex/packages/standalone/bin/codex").as_deref(), Some("/h/.codex"));
-        assert_eq!(codex_standalone_home("/packages/standalone/codex").as_deref(), Some("/"));
+        assert_eq!(
+            codex_standalone_home("/h/.codex/packages/standalone/bin/codex").as_deref(),
+            Some("/h/.codex")
+        );
+        assert_eq!(
+            codex_standalone_home("/packages/standalone/codex").as_deref(),
+            Some("/")
+        );
     }
 }

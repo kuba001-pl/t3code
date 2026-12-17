@@ -72,13 +72,22 @@ pub(crate) fn apply_update_states(providers: &mut [Value]) {
     }
 }
 
-fn update_state(status: &str, started_at: Option<&str>, finished_at: Option<&str>, message: Option<&str>, output: Option<String>) -> Value {
+fn update_state(
+    status: &str,
+    started_at: Option<&str>,
+    finished_at: Option<&str>,
+    message: Option<&str>,
+    output: Option<String>,
+) -> Value {
     json!({"status": status, "startedAt": started_at, "finishedAt": finished_at,
         "message": message, "output": output})
 }
 
 fn lock_key(capabilities: &Capabilities) -> Option<&str> {
-    capabilities.update.as_ref().map(|update| update.lock_key.as_str())
+    capabilities
+        .update
+        .as_ref()
+        .map(|update| update.lock_key.as_str())
 }
 
 /// `installationTargetKey`.
@@ -146,20 +155,30 @@ fn strip_vt(text: &str) -> String {
 /// `toProgressLine`.
 fn progress_line(line: &str) -> Option<String> {
     let trailing_escape = line.ends_with('\u{1b}')
-        || line
-            .rfind('\u{1b}')
-            .is_some_and(|at| line[at + 1..].strip_prefix('[').is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit())));
+        || line.rfind('\u{1b}').is_some_and(|at| {
+            line[at + 1..]
+                .strip_prefix('[')
+                .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit()))
+        });
     if trailing_escape {
         return None;
     }
-    let text = strip_vt(line).split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = strip_vt(line)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     if text.is_empty() {
         return None;
     }
     Some(if text.chars().count() <= PROGRESS_MAX_LENGTH {
         text
     } else {
-        format!("{}…", text.chars().take(PROGRESS_MAX_LENGTH - 1).collect::<String>())
+        format!(
+            "{}…",
+            text.chars()
+                .take(PROGRESS_MAX_LENGTH - 1)
+                .collect::<String>()
+        )
     })
 }
 
@@ -197,7 +216,12 @@ fn command_output(result: &CommandResult) -> Option<String> {
 fn failure_reason(result: &CommandResult) -> Option<String> {
     let streams: Vec<Vec<String>> = [&result.stderr, &result.stdout]
         .iter()
-        .map(|output| split_lines(output).iter().filter_map(|line| progress_line(line)).collect())
+        .map(|output| {
+            split_lines(output)
+                .iter()
+                .filter_map(|line| progress_line(line))
+                .collect()
+        })
         .collect();
     streams
         .iter()
@@ -232,7 +256,9 @@ fn instances_of(providers: &Providers, driver: &str) -> Vec<(String, Value, bool
         .into_iter()
         .filter(|placeholder| placeholder["driver"] == driver)
         .map(|placeholder| {
-            let id = str_field(&placeholder, "instanceId").unwrap_or_default().to_owned();
+            let id = str_field(&placeholder, "instanceId")
+                .unwrap_or_default()
+                .to_owned();
             let instance = settings
                 .get("providerInstances")
                 .and_then(|instances| instances.get(&id))
@@ -244,7 +270,12 @@ fn instances_of(providers: &Providers, driver: &str) -> Vec<(String, Value, bool
 }
 
 /// `getProviderMaintenanceCapabilitiesForInstance`.
-async fn capabilities_for(providers: &Providers, instance_id: &str, driver: &str, fresh: bool) -> Capabilities {
+async fn capabilities_for(
+    providers: &Providers,
+    instance_id: &str,
+    driver: &str,
+    fresh: bool,
+) -> Capabilities {
     let Some((_, instance, _)) = instances_of(providers, driver)
         .into_iter()
         .find(|(id, _, _)| id == instance_id)
@@ -252,13 +283,25 @@ async fn capabilities_for(providers: &Providers, instance_id: &str, driver: &str
         return maintenance::manual(driver, None, None);
     };
     let npm_cache = providers.engine().config.caches_dir().join("npm");
-    let opencode_v2 = (driver == "opencode").then(|| opencode_generation_v2(providers, instance_id));
-    maintenance::instance_capabilities(instance_id, driver, &instance, &npm_cache, opencode_v2.flatten(), fresh).await
+    let opencode_v2 =
+        (driver == "opencode").then(|| opencode_generation_v2(providers, instance_id));
+    maintenance::instance_capabilities(
+        instance_id,
+        driver,
+        &instance,
+        &npm_cache,
+        opencode_v2.flatten(),
+        fresh,
+    )
+    .await
 }
 
 fn opencode_generation_v2(providers: &Providers, instance_id: &str) -> Option<bool> {
-    let cached = super::status::cached_snapshot(&providers.engine().config.caches_dir(), instance_id)?;
-    let version = cached["installedVersion"].as_str().or(cached["version"].as_str())?;
+    let cached =
+        super::status::cached_snapshot(&providers.engine().config.caches_dir(), instance_id)?;
+    let version = cached["installedVersion"]
+        .as_str()
+        .or(cached["version"].as_str())?;
     Some(!version.starts_with("1.") && !version.starts_with("0."))
 }
 
@@ -282,7 +325,12 @@ async fn siblings(
     ids
 }
 
-fn set_state(providers: &Providers, instance_ids: &[String], state: Option<Value>, target: Option<&str>) {
+fn set_state(
+    providers: &Providers,
+    instance_ids: &[String],
+    state: Option<Value>,
+    target: Option<&str>,
+) {
     {
         let mut states = lock(states());
         for id in instance_ids {
@@ -309,7 +357,11 @@ fn snapshot_of(providers: &Providers, instance_id: &str) -> Option<Value> {
 
 /// `verifyFromRefresh`: the refreshed instance's snapshot with an advisory that must come from a
 /// live lookup.
-async fn verify(providers: &Providers, instance_id: &str, capabilities: &Capabilities) -> Vec<Value> {
+async fn verify(
+    providers: &Providers,
+    instance_id: &str,
+    capabilities: &Capabilities,
+) -> Vec<Value> {
     let enable = read_settings(&providers.engine().config.settings_path())
         .get("enableProviderUpdateChecks")
         .and_then(Value::as_bool)
@@ -362,18 +414,27 @@ async fn drain(providers: &Providers, instance_ids: &[String]) {
 }
 
 /// Runs the update command with its output tail as progress (`runProviderMaintenanceCommand`).
-async fn run_command(update: &UpdateAction, on_progress: impl Fn(String) + Send + Sync) -> Result<CommandResult, String> {
+async fn run_command(
+    update: &UpdateAction,
+    on_progress: impl Fn(String) + Send + Sync,
+) -> Result<CommandResult, String> {
     use tokio::io::AsyncReadExt;
     let mut env = maintenance::merged_env(&update.env.clone().unwrap_or_default());
     let mut curlrc = None;
-    if update.lock_key == maintenance::HOMEBREW_LOCK_KEY && !env.iter().any(|(k, _)| k == "HOMEBREW_CURLRC") {
+    if update.lock_key == maintenance::HOMEBREW_LOCK_KEY
+        && !env.iter().any(|(k, _)| k == "HOMEBREW_CURLRC")
+    {
         let path = std::env::temp_dir().join(format!("t3-homebrew-curl-{}", uuid::Uuid::new_v4()));
-        std::fs::write(&path, "connect-timeout = 30\nspeed-limit = 1\nspeed-time = 120\n")
-            .map_err(|_| "Could not configure Homebrew download timeouts.".to_owned())?;
+        std::fs::write(
+            &path,
+            "connect-timeout = 30\nspeed-limit = 1\nspeed-time = 120\n",
+        )
+        .map_err(|_| "Could not configure Homebrew download timeouts.".to_owned())?;
         env.push(("HOMEBREW_CURLRC".into(), path.display().to_string()));
         curlrc = Some(path);
     }
-    let executable = maintenance::resolve_command(&update.executable, &env).unwrap_or_else(|| update.executable.clone());
+    let executable = maintenance::resolve_command(&update.executable, &env)
+        .unwrap_or_else(|| update.executable.clone());
     let spawned = tokio::process::Command::new(&executable)
         .args(&update.args)
         .env_clear()
@@ -388,12 +449,18 @@ async fn run_command(update: &UpdateAction, on_progress: impl Fn(String) + Send 
             if let Some(path) = &curlrc {
                 let _ = std::fs::remove_file(path);
             }
-            return Err(format!("Failed to run update command {}: {error}", update.executable));
+            return Err(format!(
+                "Failed to run update command {}: {error}",
+                update.executable
+            ));
         }
     };
     let pending: Arc<Mutex<Option<String>>> = Arc::default();
-    let collect = |stream: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>, pending: Arc<Mutex<Option<String>>>| async move {
-        let Some(mut stream) = stream else { return String::new() };
+    let collect = |stream: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>,
+                   pending: Arc<Mutex<Option<String>>>| async move {
+        let Some(mut stream) = stream else {
+            return String::new();
+        };
         let mut out: Vec<u8> = Vec::new();
         let mut partial = String::new();
         let mut chunk = [0u8; 8192];
@@ -408,7 +475,14 @@ async fn run_command(update: &UpdateAction, on_progress: impl Fn(String) + Send 
                     let mut parts = split_lines(&format!("{partial}{text}"));
                     partial = parts.pop().unwrap_or_default();
                     if partial.chars().count() > PARTIAL_LINE_MAX_LENGTH {
-                        partial = partial.chars().rev().take(PARTIAL_LINE_MAX_LENGTH).collect::<Vec<_>>().into_iter().rev().collect();
+                        partial = partial
+                            .chars()
+                            .rev()
+                            .take(PARTIAL_LINE_MAX_LENGTH)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect();
                     }
                     let line = progress_line(&partial)
                         .or_else(|| parts.iter().rev().find_map(|line| progress_line(line)));
@@ -420,10 +494,16 @@ async fn run_command(update: &UpdateAction, on_progress: impl Fn(String) + Send 
         }
         String::from_utf8_lossy(&out).into_owned()
     };
-    let stdout: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>> = child.stdout.take().map(|s| Box::new(s) as _);
-    let stderr: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>> = child.stderr.take().map(|s| Box::new(s) as _);
+    let stdout: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>> =
+        child.stdout.take().map(|s| Box::new(s) as _);
+    let stderr: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>> =
+        child.stderr.take().map(|s| Box::new(s) as _);
     let reading = async {
-        tokio::join!(collect(stdout, pending.clone()), collect(stderr, pending.clone()), child.wait())
+        tokio::join!(
+            collect(stdout, pending.clone()),
+            collect(stderr, pending.clone()),
+            child.wait()
+        )
     };
     tokio::pin!(reading);
     let mut ticker = tokio::time::interval(PROGRESS_INTERVAL);
@@ -442,7 +522,11 @@ async fn run_command(update: &UpdateAction, on_progress: impl Fn(String) + Send 
         let _ = std::fs::remove_file(path);
     }
     let status = status.map_err(|error| error.to_string())?;
-    Ok(CommandResult { stdout, stderr, exit_code: status.code() })
+    Ok(CommandResult {
+        stdout,
+        stderr,
+        exit_code: status.code(),
+    })
 }
 
 fn update_error(provider: &str, reason: &str) -> Value {
@@ -450,28 +534,55 @@ fn update_error(provider: &str, reason: &str) -> Value {
 }
 
 /// `updateProvider`: the provider list after the update settles, or a `ServerProviderUpdateError`.
-pub(crate) async fn update_provider(providers: Arc<Providers>, input: &Value) -> Result<Value, Value> {
+pub(crate) async fn update_provider(
+    providers: Arc<Providers>,
+    input: &Value,
+) -> Result<Value, Value> {
     let provider = str_field(input, "provider").unwrap_or_default().to_owned();
-    let instance_id = str_field(input, "instanceId").unwrap_or(&provider).to_owned();
+    let instance_id = str_field(input, "instanceId")
+        .unwrap_or(&provider)
+        .to_owned();
     let target_version = str_field(input, "targetVersion").map(str::to_owned);
     let capabilities = capabilities_for(&providers, &instance_id, &provider, false).await;
-    let (Some(lock_key), Some(target)) = (lock_key(&capabilities).map(str::to_owned), target_key(&provider, &capabilities)) else {
-        return Err(update_error(&provider, "This provider does not support one-click updates."));
+    let (Some(lock_key), Some(target)) = (
+        lock_key(&capabilities).map(str::to_owned),
+        target_key(&provider, &capabilities),
+    ) else {
+        return Err(update_error(
+            &provider,
+            "This provider does not support one-click updates.",
+        ));
     };
     if !lock(running_targets()).insert(target.clone()) {
-        return Err(update_error(&provider, "An update is already running for this provider."));
+        return Err(update_error(
+            &provider,
+            "An update is already running for this provider.",
+        ));
     }
     // Installers cannot be safely killed mid-install, so the update outlives the caller.
     let task = tokio::spawn({
         let providers = providers.clone();
         let target = target.clone();
         async move {
-            let result = run_update(&providers, &provider, &instance_id, target_version.as_deref(), &target, &lock_key).await;
+            let result = run_update(
+                &providers,
+                &provider,
+                &instance_id,
+                target_version.as_deref(),
+                &target,
+                &lock_key,
+            )
+            .await;
             lock(running_targets()).remove(&target);
             result
         }
     });
-    let providers_list = task.await.map_err(|_| update_error(str_field(input, "provider").unwrap_or_default(), "Update command failed."))?;
+    let providers_list = task.await.map_err(|_| {
+        update_error(
+            str_field(input, "provider").unwrap_or_default(),
+            "Update command failed.",
+        )
+    })?;
     Ok(json!({"providers": providers_list}))
 }
 
@@ -483,21 +594,52 @@ async fn run_update(
     target: &str,
     lock_key: &str,
 ) -> Vec<Value> {
-    let same_target = |key: String| move |capabilities: &Capabilities| target_key(provider, capabilities).as_deref() == Some(key.as_str());
+    let same_target = |key: String| {
+        move |capabilities: &Capabilities| {
+            target_key(provider, capabilities).as_deref() == Some(key.as_str())
+        }
+    };
     let recipients = Arc::new(Mutex::new(
-        siblings(providers, instance_id, provider, true, same_target(target.to_owned())).await,
+        siblings(
+            providers,
+            instance_id,
+            provider,
+            true,
+            same_target(target.to_owned()),
+        )
+        .await,
     ));
     let set = |state: Value| {
         let ids = lock(&recipients).clone();
         set_state(providers, &ids, Some(state), target_version);
     };
-    set(update_state("queued", None, None, Some("Waiting for another provider update to finish."), None));
+    set(update_state(
+        "queued",
+        None,
+        None,
+        Some("Waiting for another provider update to finish."),
+        None,
+    ));
     let key_lock = lock_for(lock_key);
     let _guard = key_lock.lock().await;
     let started_at = now_iso();
-    let running = |message: &str| set(update_state("running", Some(&started_at), None, Some(message), None));
+    let running = |message: &str| {
+        set(update_state(
+            "running",
+            Some(&started_at),
+            None,
+            Some(message),
+            None,
+        ))
+    };
     let finish = |status: &str, message: &str, output: Option<String>| {
-        set(update_state(status, Some(&started_at), Some(&now_iso()), Some(message), output));
+        set(update_state(
+            status,
+            Some(&started_at),
+            Some(&now_iso()),
+            Some(message),
+            output,
+        ));
         providers.status.providers()
     };
     running("Checking for the latest version");
@@ -509,8 +651,18 @@ async fn run_update(
     let fresh_target = target_key(provider, &fresh);
     if let Some(fresh_target) = fresh_target.as_deref().filter(|key| *key != target) {
         let previous = lock(&recipients).clone();
-        let next = siblings(providers, instance_id, provider, true, same_target(fresh_target.to_owned())).await;
-        let dropped: Vec<String> = previous.into_iter().filter(|id| !next.contains(id)).collect();
+        let next = siblings(
+            providers,
+            instance_id,
+            provider,
+            true,
+            same_target(fresh_target.to_owned()),
+        )
+        .await;
+        let dropped: Vec<String> = previous
+            .into_iter()
+            .filter(|id| !next.contains(id))
+            .collect();
         set_state(providers, &dropped, None, None);
         *lock(&recipients) = next;
         running("Checking for the latest version");
@@ -527,11 +679,18 @@ async fn run_update(
         Some(version) => maintenance::targeted_update(&fresh, version),
         None => maintenance::latest_update(&fresh, candidate.as_deref()),
     };
-    let compat_status = compatibility.as_ref().and_then(|c| c["status"].as_str()).unwrap_or_default().to_owned();
+    let compat_status = compatibility
+        .as_ref()
+        .and_then(|c| c["status"].as_str())
+        .unwrap_or_default()
+        .to_owned();
     let rejected = match target_version {
         Some(version) => {
             command.is_none()
-                || compatibility.as_ref().and_then(|c| c["recommendedVersion"].as_str()) != Some(version)
+                || compatibility
+                    .as_ref()
+                    .and_then(|c| c["recommendedVersion"].as_str())
+                    != Some(version)
                 || compat_status != "supported"
         }
         None => compat_status == "broken" || compat_status == "unsupported",
@@ -559,19 +718,28 @@ async fn run_update(
                 })
         });
         if already_current {
-            let message = if needs_opencode_restart(&verified) { OPENCODE_SERVER_RESTART_MESSAGE } else { "Already up to date." };
+            let message = if needs_opencode_restart(&verified) {
+                OPENCODE_SERVER_RESTART_MESSAGE
+            } else {
+                "Already up to date."
+            };
             return finish("succeeded", message, None);
         }
     }
 
     running("Waiting for running provider work to finish.");
     let sharing = siblings(providers, instance_id, provider, false, |capabilities| {
-        capabilities.update.as_ref().is_some_and(|update| update.lock_key == lock_key)
+        capabilities
+            .update
+            .as_ref()
+            .is_some_and(|update| update.lock_key == lock_key)
     })
     .await;
     drain(providers, &sharing).await;
     let current = capabilities_for(providers, instance_id, provider, true).await;
-    if self::lock_key(&current) != Some(lock_key) || target_key(provider, &current) != target_key(provider, &fresh) {
+    if self::lock_key(&current) != Some(lock_key)
+        || target_key(provider, &current) != target_key(provider, &fresh)
+    {
         return finish("failed", CHANGED, None);
     }
     running(&format!("Running {}", describe(&command)));
@@ -607,28 +775,46 @@ async fn run_update(
                 .map_or_else(|| snapshot["version"].as_str(), Value::as_str);
             snapshot["installed"] != true
                 || (snapshot["status"] == "error"
-                    && (snapshot["auth"]["status"] != "unauthenticated" || !snapshot["version"].is_string()))
-                || target_version.is_some_and(|target| installed_version.map(|v| v.trim_start_matches('v')) != Some(target))
+                    && (snapshot["auth"]["status"] != "unauthenticated"
+                        || !snapshot["version"].is_string()))
+                || target_version.is_some_and(|target| {
+                    installed_version.map(|v| v.trim_start_matches('v')) != Some(target)
+                })
         });
     let startup_failure = verified
         .iter()
-        .find(|snapshot| snapshot["status"] == "error" && snapshot["message"].as_str().is_some_and(|m| !m.trim().is_empty()))
+        .find(|snapshot| {
+            snapshot["status"] == "error"
+                && snapshot["message"]
+                    .as_str()
+                    .is_some_and(|m| !m.trim().is_empty())
+        })
         .and_then(|snapshot| snapshot["message"].as_str().map(|m| m.trim().to_owned()));
     let still_outdated = target_version.is_none()
-        && verified.iter().any(|snapshot| snapshot["versionAdvisory"]["status"] == "behind_latest");
+        && verified
+            .iter()
+            .any(|snapshot| snapshot["versionAdvisory"]["status"] == "behind_latest");
     let message = if could_not_verify {
         match startup_failure {
-            Some(failure) => format!("Update command completed, but the provider cannot start: {failure}"),
-            None => "Update command completed, but T3 Code could not verify the provider version.".to_owned(),
+            Some(failure) => {
+                format!("Update command completed, but the provider cannot start: {failure}")
+            }
+            None => "Update command completed, but T3 Code could not verify the provider version."
+                .to_owned(),
         }
     } else if still_outdated {
-        "Update command completed, but T3 Code still detects an outdated provider version.".to_owned()
+        "Update command completed, but T3 Code still detects an outdated provider version."
+            .to_owned()
     } else if needs_opencode_restart(&verified) {
         OPENCODE_SERVER_RESTART_MESSAGE.to_owned()
     } else {
         "Provider updated.".to_owned()
     };
-    let status = if could_not_verify || still_outdated { "unchanged" } else { "succeeded" };
+    let status = if could_not_verify || still_outdated {
+        "unchanged"
+    } else {
+        "succeeded"
+    };
     finish(status, &message, command_output(&result))
 }
 
@@ -643,7 +829,13 @@ mod tests {
             stderr: "npm error code EACCES\nnpm error permission denied\nTry again\n".into(),
             exit_code: Some(243),
         };
-        assert_eq!(failure_message(&result), "Update command exited with code 243: npm error permission denied");
-        assert_eq!(progress_line("\u{1b}[32m  done \u{1b}[0m"), Some("done".into()));
+        assert_eq!(
+            failure_message(&result),
+            "Update command exited with code 243: npm error permission denied"
+        );
+        assert_eq!(
+            progress_line("\u{1b}[32m  done \u{1b}[0m"),
+            Some("done".into())
+        );
     }
 }

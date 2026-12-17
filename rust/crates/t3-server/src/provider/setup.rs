@@ -20,8 +20,11 @@ fn setup_error(instance_id: &str, operation: &str, detail: &str) -> Value {
 /// The instance's driver and settings entry, `None` when the registry has no such instance.
 fn instance(providers: &Providers, instance_id: &str) -> Option<(String, Value)> {
     let settings = read_settings(&providers.engine().config.settings_path());
-    let placeholders = crate::server_config::read_providers(std::path::Path::new("/nonexistent"), &settings);
-    let placeholder = placeholders.iter().find(|p| p["instanceId"] == instance_id)?;
+    let placeholders =
+        crate::server_config::read_providers(std::path::Path::new("/nonexistent"), &settings);
+    let placeholder = placeholders
+        .iter()
+        .find(|p| p["instanceId"] == instance_id)?;
     // Drivers this build does not register have no instance (`listUnavailable`).
     if placeholder["availability"] == "unavailable" {
         return None;
@@ -31,7 +34,12 @@ fn instance(providers: &Providers, instance_id: &str) -> Option<(String, Value)>
         .and_then(|instances| instances.get(instance_id))
         .cloned()
         .unwrap_or(Value::Null);
-    Some((str_field(placeholder, "driver").unwrap_or_default().to_owned(), entry))
+    Some((
+        str_field(placeholder, "driver")
+            .unwrap_or_default()
+            .to_owned(),
+        entry,
+    ))
 }
 
 /// `VendorCliInstallation`'s idle state.
@@ -54,9 +62,19 @@ fn require_route(
     operation: &str,
     refuse_custom_executable: bool,
 ) -> Result<Route, Value> {
-    let not_available = || setup_error(instance_id, operation, "Installation is not available for this provider instance.");
+    let not_available = || {
+        setup_error(
+            instance_id,
+            operation,
+            "Installation is not available for this provider instance.",
+        )
+    };
     let (driver, entry) = instance(providers, instance_id).ok_or_else(not_available)?;
-    let binary = entry["config"]["binaryPath"].as_str().map(str::trim).unwrap_or_default().to_owned();
+    let binary = entry["config"]["binaryPath"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
     let custom = || {
         setup_error(
             instance_id,
@@ -69,7 +87,11 @@ fn require_route(
             if refuse_custom_executable && !binary.is_empty() && binary != "codex" {
                 return Err(custom());
             }
-            Ok(if entry["config"]["setupMode"] == "managed" { Route::Managed } else { Route::Vendor("codex") })
+            Ok(if entry["config"]["setupMode"] == "managed" {
+                Route::Managed
+            } else {
+                Route::Vendor("codex")
+            })
         }
         "claudeAgent" => {
             if refuse_custom_executable && !binary.is_empty() && binary != "claude" {
@@ -88,7 +110,11 @@ fn require_route(
 }
 
 fn not_ported(instance_id: &str, operation: &str) -> Value {
-    setup_error(instance_id, operation, "This server cannot run this provider setup step yet.")
+    setup_error(
+        instance_id,
+        operation,
+        "This server cannot run this provider setup step yet.",
+    )
 }
 
 /// `provider.install.subscribe`: the installation's state, then its changes.
@@ -108,15 +134,17 @@ pub(crate) fn install(providers: &Providers, tag: &str, input: &Value) -> Result
             require_route(providers, instance_id, "install", true)?;
             Err(not_ported(instance_id, "install"))
         }
-        "provider.install.cancel" => match require_route(providers, instance_id, "cancel-install", false)? {
-            // Nothing runs, so no operation id is current.
-            Route::Vendor(_) => Err(setup_error(
-                instance_id,
-                "cancel",
-                "This installation is no longer current. Refresh its status before cancelling.",
-            )),
-            Route::Managed => Err(not_ported(instance_id, "cancel-install")),
-        },
+        "provider.install.cancel" => {
+            match require_route(providers, instance_id, "cancel-install", false)? {
+                // Nothing runs, so no operation id is current.
+                Route::Vendor(_) => Err(setup_error(
+                    instance_id,
+                    "cancel",
+                    "This installation is no longer current. Refresh its status before cancelling.",
+                )),
+                Route::Managed => Err(not_ported(instance_id, "cancel-install")),
+            }
+        }
         _ => match require_route(providers, instance_id, "remove-install", true)? {
             Route::Vendor(_) => Err(setup_error(
                 instance_id,
@@ -142,10 +170,23 @@ pub(crate) fn auth(providers: &Providers, tag: &str, input: &Value) -> Value {
         _ => "subscribe",
     };
     match instance(providers, instance_id) {
-        None => setup_error(instance_id, operation, "This provider instance is no longer available."),
-        Some((driver, _)) if matches!(driver.as_str(), "codex" | "claudeAgent" | "cursor" | "antigravity" | "acpRegistry") => {
+        None => setup_error(
+            instance_id,
+            operation,
+            "This provider instance is no longer available.",
+        ),
+        Some((driver, _))
+            if matches!(
+                driver.as_str(),
+                "codex" | "claudeAgent" | "cursor" | "antigravity" | "acpRegistry"
+            ) =>
+        {
             not_ported(instance_id, operation)
         }
-        Some(_) => setup_error(instance_id, operation, "This provider does not support sign-in in T3 Code."),
+        Some(_) => setup_error(
+            instance_id,
+            operation,
+            "This provider does not support sign-in in T3 Code.",
+        ),
     }
 }

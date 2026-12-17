@@ -730,24 +730,7 @@ impl Providers {
                 session
             }
         };
-        if relaunch.is_none() {
-            let mut current = session.model.lock().await;
-            if *current != model {
-                let cwd = lock(&session.payload)["cwd"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned();
-                acp_flavor::Configurer {
-                    client: &session.client,
-                    session_id: &session.native_id(),
-                    state: &session.config,
-                    cwd: &cwd,
-                }
-                .switch_model(&session.flavor, &model)
-                .await?;
-                *current = model.clone();
-            }
-        }
+
         // ACP agents cannot truncate: a rollback left a fresh session the summary must refill.
         let handoffs = self
             .prepare_handoffs(&start, &session.native_id(), false, false)
@@ -780,9 +763,56 @@ impl Providers {
                 .await
                 .map_err(|error| failed(error.to_string()))?;
         }
+        // `configureSession` + `validateModelSelection` run inside the started turn, so a model
+        // the agent does not take fails the turn.
+        if relaunch.is_none() && *session.model.lock().await != model {
+            let rejected =
+                acp_flavor::model_not_offered(&session.flavor, &lock(&session.config), &model);
+            let cwd = lock(&session.payload)["cwd"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let switched = if rejected {
+                Err(None)
+            } else {
+                acp_flavor::Configurer {
+                    client: &session.client,
+                    session_id: &session.native_id(),
+                    state: &session.config,
+                    cwd: &cwd,
+                }
+                .switch_model(&session.flavor, &model)
+                .await
+                .map_err(Some)
+            };
+            match switched {
+                Ok(()) => *session.model.lock().await = model.clone(),
+                Err(error) => {
+                    let message = match error {
+                        None | Some(acp::AcpError::Rpc { code: -32602, .. }) => format!(
+                            "The agent did not accept the model \"{model}\". Choose another model for this provider, then retry."
+                        ),
+                        Some(_) => START_FAILED.to_owned(),
+                    };
+                    let events = failed_start_terminal_with(&self.engine, &started, &message).await;
+                    self.engine
+                        .write(events, checkpoint_effects(&started))
+                        .await
+                        .map_err(|error| failed(error.to_string()))?;
+                    return Ok(());
+                }
+            }
+        }
         if let Some(dead) = relaunch {
             match self
-                .relaunch_session(&start, &instance_id, driver, &provider_session_id, &model, &dead)
+                .relaunch_session(
+                    &start,
+                    &instance_id,
+                    driver,
+                    &provider_session_id,
+                    &model,
+                    &dead,
+                )
                 .await
             {
                 Some(replacement) => session = replacement,
@@ -937,16 +967,17 @@ impl Providers {
         let payload = lock(&dead.payload).clone();
         let driver = str_field(&payload, "driver").map(str::to_owned);
         events.push(
-            Event::new(&started.thread_id, "provider-session.updated", &now_iso(), payload)
-                .driver(driver.as_deref())
-                .instance(Some(&started.instance_id)),
+            Event::new(
+                &started.thread_id,
+                "provider-session.updated",
+                &now_iso(),
+                payload,
+            )
+            .driver(driver.as_deref())
+            .instance(Some(&started.instance_id)),
         );
         let checkpointed = checkpoint_captured(&self.engine, &started.run_id);
-        if let Err(error) = self
-            .engine
-            .write(events, checkpoint_effects(started))
-            .await
-        {
+        if let Err(error) = self.engine.write(events, checkpoint_effects(started)).await {
             eprintln!("provider: failed to record the failed relaunch: {error}");
             return;
         }
@@ -2039,6 +2070,17 @@ pub(crate) fn settled_by_command(
 /// the attempt fails, "The provider could not start this turn" is recorded under a provider turn
 /// named for the attempt, and the run, its root node and the provider thread settle.
 pub(crate) async fn failed_start_terminal(engine: &Engine, started: &Started) -> Vec<Event> {
+    failed_start_terminal_with(engine, started, START_FAILED).await
+}
+
+const START_FAILED: &str = "The provider could not start this turn. Retry the turn; if it keeps failing, check the provider setup and server logs.";
+
+/// [`failed_start_terminal`] with the failure's own message.
+pub(crate) async fn failed_start_terminal_with(
+    engine: &Engine,
+    started: &Started,
+    message: &str,
+) -> Vec<Event> {
     let attempt_id = str_field(&started.attempt, "id").unwrap_or_default();
     let failed_turn_id = ids::provider_turn(&started.driver, &format!("failed:{attempt_id}"));
     let now = now_iso();
@@ -2065,8 +2107,7 @@ pub(crate) async fn failed_start_terminal(engine: &Engine, started: &Started) ->
             "completedAt": now,
             "updatedAt": now,
             "type": "error",
-            "failure": {"class": "provider_error", "code": null,
-                "message": "The provider could not start this turn. Retry the turn; if it keeps failing, check the provider setup and server logs.",
+            "failure": {"class": "provider_error", "code": null, "message": message,
                 "retryable": null},
         }),
     ));

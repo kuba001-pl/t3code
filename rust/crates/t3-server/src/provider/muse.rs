@@ -712,8 +712,14 @@ pub(crate) async fn start_turn(
                         .await;
                     }
                     Err(error) => {
-                        return fail_start(providers, session, &started, &provider_session_id, &error)
-                            .await;
+                        return fail_start(
+                            providers,
+                            session,
+                            &started,
+                            &provider_session_id,
+                            &error,
+                        )
+                        .await;
                     }
                 }
             }
@@ -781,7 +787,12 @@ async fn fail_start(
         });
     } else {
         let generation = session.turns.load(Ordering::SeqCst);
-        schedule_idle_stop(providers.clone(), session, provider_session_id.to_owned(), generation);
+        schedule_idle_stop(
+            providers.clone(),
+            session,
+            provider_session_id.to_owned(),
+            generation,
+        );
     }
     Ok(())
 }

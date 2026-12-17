@@ -35,9 +35,15 @@ fn probe_failure(error: &AcpError) -> Value {
     let authentication_failed = matches!(error, AcpError::Rpc { code: -32000, .. })
         || auth_words.iter().any(|word| detail.contains(word));
     if authentication_failed {
-        operation_error("authentication_failed", "The ACP agent could not complete authentication.")
+        operation_error(
+            "authentication_failed",
+            "The ACP agent could not complete authentication.",
+        )
     } else {
-        operation_error("probe_failed", "The ACP agent could not create a test session.")
+        operation_error(
+            "probe_failed",
+            "The ACP agent could not create a test session.",
+        )
     }
 }
 
@@ -53,12 +59,24 @@ fn management_failure(operation: Operation, error: &AcpError) -> Value {
 fn classify_management_failure(operation: Operation, error: &AcpError) -> Value {
     if matches!(error, AcpError::Rpc { code: -32601, .. }) {
         return match operation {
-            Operation::List => operation_error("session_list_unsupported", "The ACP agent does not advertise session listing."),
-            Operation::Delete => operation_error("session_delete_unsupported", "The ACP agent does not advertise session deletion."),
+            Operation::List => operation_error(
+                "session_list_unsupported",
+                "The ACP agent does not advertise session listing.",
+            ),
+            Operation::Delete => operation_error(
+                "session_delete_unsupported",
+                "The ACP agent does not advertise session deletion.",
+            ),
             Operation::ProvidersList | Operation::ProvidersSet | Operation::ProvidersDisable => {
-                operation_error("providers_unsupported", "The ACP agent does not advertise provider configuration.")
+                operation_error(
+                    "providers_unsupported",
+                    "The ACP agent does not advertise provider configuration.",
+                )
             }
-            Operation::Logout => operation_error("logout_unsupported", "The ACP agent does not advertise logout."),
+            Operation::Logout => operation_error(
+                "logout_unsupported",
+                "The ACP agent does not advertise logout.",
+            ),
         };
     }
     let classified = probe_failure(error);
@@ -66,17 +84,25 @@ fn classify_management_failure(operation: Operation, error: &AcpError) -> Value 
         return classified;
     }
     match operation {
-        Operation::Delete => operation_error("session_delete_failed", "Could not delete the ACP session."),
-        Operation::ProvidersList => operation_error("providers_list_failed", "Could not list ACP providers."),
-        Operation::ProvidersSet | Operation::ProvidersDisable => {
-            operation_error("provider_configuration_failed", "Could not update the ACP provider configuration.")
+        Operation::Delete => {
+            operation_error("session_delete_failed", "Could not delete the ACP session.")
         }
+        Operation::ProvidersList => {
+            operation_error("providers_list_failed", "Could not list ACP providers.")
+        }
+        Operation::ProvidersSet | Operation::ProvidersDisable => operation_error(
+            "provider_configuration_failed",
+            "Could not update the ACP provider configuration.",
+        ),
         _ => classified,
     }
 }
 
 fn unsupported(method: &str) -> AcpError {
-    AcpError::Rpc { code: -32601, message: format!("ACP agent does not advertise {method} support") }
+    AcpError::Rpc {
+        code: -32601,
+        message: format!("ACP agent does not advertise {method} support"),
+    }
 }
 
 /// `makeAcpRegistryManagementRuntime` + its `initialize`, then `run` against the agent.
@@ -144,16 +170,25 @@ async fn project_root(providers: &Providers, project_id: &str) -> Result<String,
         })
         .await
         .map_err(|_| operation_error("project_not_found", &format!("Project {project_id} is unavailable.")))?;
-    found.ok_or_else(|| operation_error("project_not_found", &format!("Project {project_id} was not found.")))
+    found.ok_or_else(|| {
+        operation_error(
+            "project_not_found",
+            &format!("Project {project_id} was not found."),
+        )
+    })
 }
 
 /// `AcpRegistrySessions.sessionManager`: the instance's settings entry and its last snapshot.
 fn session_manager(providers: &Providers, instance_id: &str) -> Result<(Value, Value), Value> {
     let config = &providers.engine().config;
     let settings = read_settings(&config.settings_path());
-    let placeholders = crate::server_config::read_providers(std::path::Path::new("/nonexistent"), &settings);
+    let placeholders =
+        crate::server_config::read_providers(std::path::Path::new("/nonexistent"), &settings);
     let Some(placeholder) = placeholders.iter().find(|p| p["instanceId"] == instance_id) else {
-        return Err(operation_error("instance_not_found", &format!("Provider instance {instance_id} was not found.")));
+        return Err(operation_error(
+            "instance_not_found",
+            &format!("Provider instance {instance_id} was not found."),
+        ));
     };
     if placeholder["driver"] != "acpRegistry" {
         return Err(operation_error(
@@ -166,7 +201,8 @@ fn session_manager(providers: &Providers, instance_id: &str) -> Result<(Value, V
         .and_then(|instances| instances.get(instance_id))
         .cloned()
         .unwrap_or(Value::Null);
-    let snapshot = super::status::cached_snapshot(&config.caches_dir(), instance_id).unwrap_or(Value::Null);
+    let snapshot =
+        super::status::cached_snapshot(&config.caches_dir(), instance_id).unwrap_or(Value::Null);
     Ok((instance, snapshot))
 }
 
@@ -175,11 +211,17 @@ fn bounded_text(text: &str, max: usize) -> String {
 }
 
 fn bounded_opaque(value: &Value, max: usize) -> Option<String> {
-    value.as_str().filter(|text| !text.is_empty() && text.chars().count() <= max).map(str::to_owned)
+    value
+        .as_str()
+        .filter(|text| !text.is_empty() && text.chars().count() <= max)
+        .map(str::to_owned)
 }
 
 fn bounded_path(value: &Value, max: usize) -> Option<String> {
-    value.as_str().filter(|text| !text.trim().is_empty() && text.chars().count() <= max).map(str::to_owned)
+    value
+        .as_str()
+        .filter(|text| !text.trim().is_empty() && text.chars().count() <= max)
+        .map(str::to_owned)
 }
 
 /// `normalizeAcpRegistryWebUrl`.
@@ -241,7 +283,10 @@ async fn list_sessions(providers: &Providers, input: &Value) -> Result<Value, Va
     let cwd = project_root(providers, str_field(input, "projectId").unwrap_or_default()).await?;
     let (instance, snapshot) = session_manager(providers, instance_id)?;
     if snapshot["nativeSessions"]["canList"] != true {
-        return Err(operation_error("session_list_unsupported", "The ACP agent does not advertise session listing."));
+        return Err(operation_error(
+            "session_list_unsupported",
+            "The ACP agent does not advertise session listing.",
+        ));
     }
     let cursor = input.get("cursor").cloned();
     let request_cwd = cwd.clone();
@@ -261,19 +306,34 @@ async fn list_sessions(providers: &Providers, input: &Value) -> Result<Value, Va
             }
             let listed = client.request("session/list", params).await?;
             let caps = &initialized["agentCapabilities"];
-            Ok(json!({"listed": listed, "canLoad": caps["loadSession"] == true,
+            Ok(
+                json!({"listed": listed, "canLoad": caps["loadSession"] == true,
                 "canResume": !caps["sessionCapabilities"]["resume"].is_null(),
-                "canDelete": !caps["sessionCapabilities"]["delete"].is_null()}))
+                "canDelete": !caps["sessionCapabilities"]["delete"].is_null()}),
+            )
         },
     )
     .await?;
     let next = listed["listed"]["nextCursor"].as_str().map(str::to_owned);
-    if next.as_ref().is_some_and(|c| c.chars().count() > SESSION_CURSOR_MAX_LENGTH) {
-        return Err(operation_error("probe_failed", "The ACP agent returned a session page cursor that is too long."));
+    if next
+        .as_ref()
+        .is_some_and(|c| c.chars().count() > SESSION_CURSOR_MAX_LENGTH)
+    {
+        return Err(operation_error(
+            "probe_failed",
+            "The ACP agent returned a session page cursor that is too long.",
+        ));
     }
     let mut sessions = Vec::new();
-    for session in listed["listed"]["sessions"].as_array().into_iter().flatten() {
-        let (Some(session_id), Some(cwd)) = (bounded_opaque(&session["sessionId"], 1_024), bounded_path(&session["cwd"], 4_096)) else {
+    for session in listed["listed"]["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let (Some(session_id), Some(cwd)) = (
+            bounded_opaque(&session["sessionId"], 1_024),
+            bounded_path(&session["cwd"], 4_096),
+        ) else {
             continue;
         };
         let directories: Vec<String> = session["additionalDirectories"]
@@ -283,7 +343,12 @@ async fn list_sessions(providers: &Providers, input: &Value) -> Result<Value, Va
             .filter_map(|d| bounded_path(d, 4_096))
             .take(32)
             .collect();
-        let text = |value: &Value, max| value.as_str().map(|t| bounded_text(t, max)).filter(|t| !t.is_empty());
+        let text = |value: &Value, max| {
+            value
+                .as_str()
+                .map(|t| bounded_text(t, max))
+                .filter(|t| !t.is_empty())
+        };
         let thread_id = owner_thread(providers, instance_id, &session_id).await;
         let imported = thread_exists(providers, &thread_id).await;
         sessions.push(json!({
@@ -295,7 +360,9 @@ async fn list_sessions(providers: &Providers, input: &Value) -> Result<Value, Va
             "importedThreadId": if imported { json!(thread_id) } else { Value::Null },
         }));
     }
-    let long = next.as_ref().is_some_and(|c| c.chars().count() > LEGACY_SESSION_CURSOR_MAX_LENGTH);
+    let long = next
+        .as_ref()
+        .is_some_and(|c| c.chars().count() > LEGACY_SESSION_CURSOR_MAX_LENGTH);
     let mut result = json!({
         "sessions": sessions,
         "nextCursor": if long { Value::Null } else { json!(next) },
@@ -315,7 +382,10 @@ async fn delete_session(providers: &Providers, input: &Value) -> Result<Value, V
     let cwd = project_root(providers, str_field(input, "projectId").unwrap_or_default()).await?;
     let (instance, snapshot) = session_manager(providers, instance_id)?;
     if snapshot["nativeSessions"]["canDelete"] != true {
-        return Err(operation_error("session_delete_unsupported", "The ACP agent does not advertise session deletion."));
+        return Err(operation_error(
+            "session_delete_unsupported",
+            "The ACP agent does not advertise session deletion.",
+        ));
     }
     let thread_id = owner_thread(providers, instance_id, &session_id).await;
     if thread_exists(providers, &thread_id).await {
@@ -329,12 +399,17 @@ async fn delete_session(providers: &Providers, input: &Value) -> Result<Value, V
         &instance,
         &cwd,
         Operation::Delete,
-        ("session_delete_failed", "The ACP session delete request timed out."),
+        (
+            "session_delete_failed",
+            "The ACP session delete request timed out.",
+        ),
         |client, initialized| async move {
             if initialized["agentCapabilities"]["sessionCapabilities"]["delete"].is_null() {
                 return Err(unsupported("session/delete"));
             }
-            client.request("session/delete", json!({"sessionId": session_id})).await
+            client
+                .request("session/delete", json!({"sessionId": session_id}))
+                .await
         },
     )
     .await?;
@@ -347,7 +422,10 @@ async fn providers_list(instance_id: &str, instance: &Value, cwd: &str) -> Resul
         instance,
         cwd,
         Operation::ProvidersList,
-        ("providers_list_failed", "The ACP provider list request timed out."),
+        (
+            "providers_list_failed",
+            "The ACP provider list request timed out.",
+        ),
         |client, initialized| async move {
             if initialized["agentCapabilities"]["providers"].is_null() {
                 return Err(unsupported("provider configuration"));
@@ -371,8 +449,13 @@ async fn providers_list(instance_id: &str, instance: &Value, cwd: &str) -> Resul
                 .take(16)
                 .collect();
             let current = &provider["current"];
-            let current = match (bounded_opaque(&current["apiType"], 64), web_url(&current["baseUrl"])) {
-                (Some(api_type), Some(base_url)) if !current.is_null() => json!({"apiType": api_type, "baseUrl": base_url}),
+            let current = match (
+                bounded_opaque(&current["apiType"], 64),
+                web_url(&current["baseUrl"]),
+            ) {
+                (Some(api_type), Some(base_url)) if !current.is_null() => {
+                    json!({"apiType": api_type, "baseUrl": base_url})
+                }
                 _ => Value::Null,
             };
             Some(json!({"providerId": provider_id, "supported": supported,
@@ -387,19 +470,35 @@ async fn list_providers(providers: &Providers, input: &Value) -> Result<Value, V
     let cwd = project_root(providers, str_field(input, "projectId").unwrap_or_default()).await?;
     let (instance, snapshot) = session_manager(providers, instance_id)?;
     if snapshot["configurableProviders"] != true {
-        return Err(operation_error("providers_unsupported", "The ACP agent does not advertise provider configuration."));
+        return Err(operation_error(
+            "providers_unsupported",
+            "The ACP agent does not advertise provider configuration.",
+        ));
     }
     providers_list(instance_id, &instance, &cwd).await
 }
 
 /// `closeInstance` + the configuration request, then `refreshInstance`.
-async fn configure_provider(providers: &Arc<Providers>, input: &Value, disable: bool) -> Result<Value, Value> {
+async fn configure_provider(
+    providers: &Arc<Providers>,
+    input: &Value,
+    disable: bool,
+) -> Result<Value, Value> {
     let instance_id = str_field(input, "instanceId").unwrap_or_default();
-    let provider_id = str_field(input, "providerId").unwrap_or_default().to_owned();
+    let provider_id = str_field(input, "providerId")
+        .unwrap_or_default()
+        .to_owned();
     let cwd = project_root(providers, str_field(input, "projectId").unwrap_or_default()).await?;
     let (instance, _) = session_manager(providers, instance_id)?;
-    if !disable && input["headers"].as_object().is_some_and(|headers| headers.len() > 32) {
-        return Err(operation_error("provider_configuration_failed", "ACP provider configuration accepts at most 32 headers."));
+    if !disable
+        && input["headers"]
+            .as_object()
+            .is_some_and(|headers| headers.len() > 32)
+    {
+        return Err(operation_error(
+            "provider_configuration_failed",
+            "ACP provider configuration accepts at most 32 headers.",
+        ));
     }
     let listed = providers_list(instance_id, &instance, &cwd).await?;
     let provider = listed["providers"]
@@ -426,7 +525,9 @@ async fn configure_provider(providers: &Arc<Providers>, input: &Value, disable: 
             Some(_) => {}
         }
     } else if !provider.as_ref().is_some_and(|p| {
-        p["supported"].as_array().is_some_and(|s| s.iter().any(|t| t == api_type.as_str()))
+        p["supported"]
+            .as_array()
+            .is_some_and(|s| s.iter().any(|t| t == api_type.as_str()))
     }) {
         return Err(operation_error(
             "provider_configuration_failed",
@@ -437,49 +538,83 @@ async fn configure_provider(providers: &Arc<Providers>, input: &Value, disable: 
     let request = if disable {
         json!({"providerId": provider_id})
     } else {
-        let mut request = json!({"providerId": provider_id, "apiType": api_type, "baseUrl": input["baseUrl"]});
+        let mut request =
+            json!({"providerId": provider_id, "apiType": api_type, "baseUrl": input["baseUrl"]});
         if let Some(headers) = input.get("headers") {
             request["headers"] = headers.clone();
         }
         request
     };
     let (operation, method, timeout) = if disable {
-        (Operation::ProvidersDisable, "providers/disable", "The ACP provider disable request timed out.")
+        (
+            Operation::ProvidersDisable,
+            "providers/disable",
+            "The ACP provider disable request timed out.",
+        )
     } else {
-        (Operation::ProvidersSet, "providers/set", "The ACP provider configuration request timed out.")
+        (
+            Operation::ProvidersSet,
+            "providers/set",
+            "The ACP provider configuration request timed out.",
+        )
     };
-    with_agent(instance_id, &instance, &cwd, operation, ("provider_configuration_failed", timeout), |client, initialized| async move {
-        if initialized["agentCapabilities"]["providers"].is_null() {
-            return Err(unsupported("provider configuration"));
-        }
-        client.request(method, request).await
-    })
+    with_agent(
+        instance_id,
+        &instance,
+        &cwd,
+        operation,
+        ("provider_configuration_failed", timeout),
+        |client, initialized| async move {
+            if initialized["agentCapabilities"]["providers"].is_null() {
+                return Err(unsupported("provider configuration"));
+            }
+            client.request(method, request).await
+        },
+    )
     .await?;
     providers.status.refresh_only(Some(instance_id)).await;
-    Ok(if disable { json!({"disabled": true}) } else { json!({"configured": true}) })
+    Ok(if disable {
+        json!({"disabled": true})
+    } else {
+        json!({"configured": true})
+    })
 }
 
 async fn logout(providers: &Arc<Providers>, input: &Value) -> Result<Value, Value> {
     let instance_id = str_field(input, "instanceId").unwrap_or_default();
     let (instance, snapshot) = session_manager(providers, instance_id)?;
     if snapshot["auth"]["canLogout"] != true {
-        return Err(operation_error("logout_unsupported", "The ACP agent does not advertise logout."));
+        return Err(operation_error(
+            "logout_unsupported",
+            "The ACP agent does not advertise logout.",
+        ));
     }
     providers.close_instance_sessions(instance_id).await;
     let cwd = providers.engine().config.cwd.display().to_string();
-    with_agent(instance_id, &instance, &cwd, Operation::Logout, ("probe_failed", "The ACP logout request timed out."), |client, initialized| async move {
-        if initialized["agentCapabilities"]["auth"]["logout"].is_null() {
-            return Err(unsupported("logout"));
-        }
-        client.request("logout", json!({})).await
-    })
+    with_agent(
+        instance_id,
+        &instance,
+        &cwd,
+        Operation::Logout,
+        ("probe_failed", "The ACP logout request timed out."),
+        |client, initialized| async move {
+            if initialized["agentCapabilities"]["auth"]["logout"].is_null() {
+                return Err(unsupported("logout"));
+            }
+            client.request("logout", json!({})).await
+        },
+    )
     .await?;
     providers.status.refresh_only(Some(instance_id)).await;
     Ok(json!({"loggedOut": true}))
 }
 
 /// The ACP Registry RPCs this module answers, by method.
-pub(crate) async fn handle(providers: &Arc<Providers>, tag: &str, input: &Value) -> Result<Value, Value> {
+pub(crate) async fn handle(
+    providers: &Arc<Providers>,
+    tag: &str,
+    input: &Value,
+) -> Result<Value, Value> {
     match tag {
         "server.listAcpRegistrySessions" => list_sessions(providers, input).await,
         "server.deleteAcpRegistrySession" => delete_session(providers, input).await,
@@ -489,6 +624,9 @@ pub(crate) async fn handle(providers: &Arc<Providers>, tag: &str, input: &Value)
         "server.logoutAcpRegistry" => logout(providers, input).await,
         // No URL sign-in waits for consent in this server (`acceptUrlAuthentication`).
         "server.acceptAcpRegistryUrlAuth" => Ok(json!({"accepted": false})),
-        _ => Err(operation_error("probe_failed", &format!("Unknown ACP Registry request {tag}."))),
+        _ => Err(operation_error(
+            "probe_failed",
+            &format!("Unknown ACP Registry request {tag}."),
+        )),
     }
 }

@@ -357,13 +357,24 @@ impl Status {
                 .unwrap_or_else(|| placeholder.clone());
             async move {
                 let mut snapshot = probe_instance(placeholder, &instance, &cwd).await;
-                let driver = str_field(&snapshot, "driver").unwrap_or_default().to_owned();
-                if snapshot["enabled"] == true && super::maintenance::package_managed(&driver) && driver != "opencode" {
+                let driver = str_field(&snapshot, "driver")
+                    .unwrap_or_default()
+                    .to_owned();
+                if snapshot["enabled"] == true
+                    && super::maintenance::package_managed(&driver)
+                    && driver != "opencode"
+                {
                     let capabilities = super::maintenance::instance_capabilities(
-                        &instance_id, &driver, &instance, &npm_cache, None, fresh,
+                        &instance_id,
+                        &driver,
+                        &instance,
+                        &npm_cache,
+                        None,
+                        fresh,
                     )
                     .await;
-                    super::maintenance::enrich(&mut snapshot, &capabilities, enable_checks, true).await;
+                    super::maintenance::enrich(&mut snapshot, &capabilities, enable_checks, true)
+                        .await;
                 }
                 let snapshot = super::status_merge::merge(Some(&previous), snapshot);
                 (instance_id, snapshot)

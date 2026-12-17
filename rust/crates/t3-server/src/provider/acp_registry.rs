@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
-
-const ACP_REGISTRY_URL: &str = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
+const ACP_REGISTRY_URL: &str =
+    "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
 const MAX_REGISTRY_BYTES: usize = 1024 * 1024;
 const MAX_AGENTS: usize = 512;
 const DEFAULT_SEARCH_LIMIT: usize = 20;
@@ -49,7 +49,9 @@ fn bounded(value: &Value, max: usize) -> Option<String> {
 fn matches_id(text: &str) -> bool {
     let mut chars = text.chars();
     text.chars().count() <= 128
-        && chars.next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && chars
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c))
 }
 
@@ -78,12 +80,22 @@ fn exact_runner_version(text: &str) -> bool {
         None => (text, ""),
     };
     let parts: Vec<&str> = core.split('.').collect();
-    if parts.len() != 3 || parts.iter().any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_digit())) {
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()))
+    {
         return false;
     }
-    let ident = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c));
+    let ident = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-".contains(c))
+    };
     match rest.split_once('+') {
-        Some((pre, build)) => (pre.is_empty() || (pre.starts_with('-') && ident(&pre[1..]))) && ident(build),
+        Some((pre, build)) => {
+            (pre.is_empty() || (pre.starts_with('-') && ident(&pre[1..]))) && ident(build)
+        }
         None => rest.is_empty() || (rest.starts_with('-') && ident(&rest[1..])),
     }
 }
@@ -132,7 +144,10 @@ fn args_env(source: &Value, out: &mut Map<String, Value>) -> Option<()> {
         if args.len() > 64 {
             return None;
         }
-        let args: Option<Vec<Value>> = args.iter().map(|a| bounded(a, 1_024).map(Value::String)).collect();
+        let args: Option<Vec<Value>> = args
+            .iter()
+            .map(|a| bounded(a, 1_024).map(Value::String))
+            .collect();
         out.insert("args".into(), Value::Array(args?));
     }
     if let Some(env) = source.get("env") {
@@ -157,13 +172,19 @@ fn decode_agent(candidate: &Value) -> Option<Value> {
     agent.insert("name".into(), json!(trimmed(&candidate["name"], 160)?));
     let version = trimmed(&candidate["version"], 128).filter(|v| valid_version(v))?;
     agent.insert("version".into(), json!(version));
-    agent.insert("description".into(), json!(bounded(&candidate["description"], 1_024)?));
+    agent.insert(
+        "description".into(),
+        json!(bounded(&candidate["description"], 1_024)?),
+    );
     if let Some(authors) = candidate.get("authors") {
         let authors = authors.as_array()?;
         if authors.len() > 16 {
             return None;
         }
-        let authors: Option<Vec<Value>> = authors.iter().map(|a| bounded(a, 256).map(Value::String)).collect();
+        let authors: Option<Vec<Value>> = authors
+            .iter()
+            .map(|a| bounded(a, 256).map(Value::String))
+            .collect();
         agent.insert("authors".into(), Value::Array(authors?));
     }
     if let Some(license) = candidate.get("license") {
@@ -194,9 +215,14 @@ fn decode_agent(candidate: &Value) -> Option<Value> {
         }
         distribution.insert("binary".into(), Value::Object(targets));
     }
-    for (kind, check) in [("npx", npx_package as fn(&str) -> bool), ("uvx", uvx_package)] {
+    for (kind, check) in [
+        ("npx", npx_package as fn(&str) -> bool),
+        ("uvx", uvx_package),
+    ] {
         if let Some(entry) = source.get(kind) {
-            let package = entry["package"].as_str().filter(|p| p.chars().count() <= 256 && check(p))?;
+            let package = entry["package"]
+                .as_str()
+                .filter(|p| p.chars().count() <= 256 && check(p))?;
             let mut out = Map::new();
             out.insert("package".into(), json!(package));
             args_env(entry, &mut out)?;
@@ -209,14 +235,31 @@ fn decode_agent(candidate: &Value) -> Option<Value> {
 
 /// `decodeRegistryText`.
 fn decode_index(text: &str) -> Result<Value, Value> {
-    let decoded: Value = serde_json::from_str(text)
-        .map_err(|_| operation_error("registry_unavailable", "ACP Registry returned invalid JSON."))?;
-    let invalid = || operation_error("registry_unavailable", "ACP Registry returned an invalid index.");
-    let version = trimmed(&decoded["version"], 128).filter(|v| valid_version(v)).ok_or_else(invalid)?;
-    let agents = decoded["agents"].as_array().filter(|a| a.len() <= MAX_AGENTS).ok_or_else(invalid)?;
+    let decoded: Value = serde_json::from_str(text).map_err(|_| {
+        operation_error(
+            "registry_unavailable",
+            "ACP Registry returned invalid JSON.",
+        )
+    })?;
+    let invalid = || {
+        operation_error(
+            "registry_unavailable",
+            "ACP Registry returned an invalid index.",
+        )
+    };
+    let version = trimmed(&decoded["version"], 128)
+        .filter(|v| valid_version(v))
+        .ok_or_else(invalid)?;
+    let agents = decoded["agents"]
+        .as_array()
+        .filter(|a| a.len() <= MAX_AGENTS)
+        .ok_or_else(invalid)?;
     let valid: Vec<Value> = agents.iter().filter_map(decode_agent).collect();
     if valid.len() < agents.len() {
-        eprintln!("acp registry: ignored {} invalid entries", agents.len() - valid.len());
+        eprintln!(
+            "acp registry: ignored {} invalid entries",
+            agents.len() - valid.len()
+        );
     }
     Ok(json!({"version": version, "agents": valid}))
 }
@@ -227,11 +270,22 @@ fn cache_path(cache_dir: &Path) -> PathBuf {
 
 async fn fetch_index(cache_dir: &Path) -> Result<Value, Value> {
     let url = registry_url();
-    let unavailable = || operation_error("registry_unavailable", &format!("Could not fetch ACP Registry index from {url}."));
-    let client = reqwest::Client::builder().timeout(REQUEST_TIMEOUT).build().map_err(|_| unavailable())?;
+    let unavailable = || {
+        operation_error(
+            "registry_unavailable",
+            &format!("Could not fetch ACP Registry index from {url}."),
+        )
+    };
+    let client = reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .map_err(|_| unavailable())?;
     let response = client.get(&url).send().await.map_err(|error| {
         if error.is_timeout() {
-            operation_error("registry_unavailable", "Timed out fetching ACP Registry index.")
+            operation_error(
+                "registry_unavailable",
+                "Timed out fetching ACP Registry index.",
+            )
         } else {
             unavailable()
         }
@@ -239,23 +293,33 @@ async fn fetch_index(cache_dir: &Path) -> Result<Value, Value> {
     if !response.status().is_success() {
         return Err(unavailable());
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|_| operation_error("registry_unavailable", "Could not read ACP Registry response body."))?;
+    let bytes = response.bytes().await.map_err(|_| {
+        operation_error(
+            "registry_unavailable",
+            "Could not read ACP Registry response body.",
+        )
+    })?;
     if bytes.len() > MAX_REGISTRY_BYTES {
         return Err(operation_error(
             "registry_unavailable",
             &format!("ACP Registry index exceeds {MAX_REGISTRY_BYTES} bytes."),
         ));
     }
-    let text = String::from_utf8(bytes.to_vec())
-        .map_err(|_| operation_error("registry_unavailable", "ACP Registry index is not valid UTF-8."))?;
+    let text = String::from_utf8(bytes.to_vec()).map_err(|_| {
+        operation_error(
+            "registry_unavailable",
+            "ACP Registry index is not valid UTF-8.",
+        )
+    })?;
     let index = decode_index(&text)?;
     let path = cache_path(cache_dir);
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
-        let temporary = dir.join(format!("registry.json.{}-{}.tmp", std::process::id(), uuid::Uuid::new_v4()));
+        let temporary = dir.join(format!(
+            "registry.json.{}-{}.tmp",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
         if std::fs::write(&temporary, &text).is_ok() {
             let _ = std::fs::rename(&temporary, &path);
         }
@@ -316,19 +380,29 @@ pub(crate) fn platform_target() -> Option<String> {
     } else {
         return None;
     };
-    let libc = if os == "linux" && cfg!(target_env = "musl") { "-musl" } else { "" };
+    let libc = if os == "linux" && cfg!(target_env = "musl") {
+        "-musl"
+    } else {
+        ""
+    };
     Some(format!("{os}-{arch}{libc}"))
 }
 
 /// `resolveAcpRegistryDistribution` with the `auto` preference: the kind and its entry.
-pub(crate) fn resolve_distribution(agent: &Value, target: Option<&str>) -> Option<(&'static str, Value)> {
+pub(crate) fn resolve_distribution(
+    agent: &Value,
+    target: Option<&str>,
+) -> Option<(&'static str, Value)> {
     let candidates: Vec<&str> = match target {
         Some("windows-aarch64") => vec!["windows-aarch64", "windows-x86_64"],
         Some(target) => vec![target],
         None => Vec::new(),
     };
     let distribution = &agent["distribution"];
-    if let Some(binary) = candidates.iter().find_map(|t| distribution["binary"].get(*t)) {
+    if let Some(binary) = candidates
+        .iter()
+        .find_map(|t| distribution["binary"].get(*t))
+    {
         return Some(("binary", binary.clone()));
     }
     for kind in ["npx", "uvx"] {
@@ -349,10 +423,19 @@ fn search_rank(agent: &Value, query: &str) -> Option<u32> {
     let name = agent["name"].as_str().unwrap_or_default().to_lowercase();
     let authors = agent["authors"]
         .as_array()
-        .map(|authors| authors.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
+        .map(|authors| {
+            authors
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
         .unwrap_or_default()
         .to_lowercase();
-    let description = agent["description"].as_str().unwrap_or_default().to_lowercase();
+    let description = agent["description"]
+        .as_str()
+        .unwrap_or_default()
+        .to_lowercase();
     let terms: Vec<&str> = normalized.split_whitespace().collect();
     if id == normalized || name == normalized {
         return Some(0);
@@ -365,10 +448,16 @@ fn search_rank(agent: &Value, query: &str) -> Option<u32> {
         .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit()))
         .filter(|t| !t.is_empty())
         .collect();
-    if terms.iter().all(|term| tokens.iter().any(|token| token.starts_with(term))) {
+    if terms
+        .iter()
+        .all(|term| tokens.iter().any(|token| token.starts_with(term)))
+    {
         return Some(20);
     }
-    if terms.iter().all(|term| id.contains(term) || name.contains(term)) {
+    if terms
+        .iter()
+        .all(|term| id.contains(term) || name.contains(term))
+    {
         return Some(30);
     }
     if terms.iter().all(|term| authors.contains(term)) {
@@ -423,7 +512,9 @@ pub(crate) async fn search(cache_dir: &Path, input: &Value) -> Result<Value, Val
             .then_with(|| name(left.1).cmp(&name(right.1)))
             .then_with(|| id(left.1).cmp(&id(right.1)))
     });
-    let limit = input["limit"].as_u64().map_or(DEFAULT_SEARCH_LIMIT, |l| l as usize);
+    let limit = input["limit"]
+        .as_u64()
+        .map_or(DEFAULT_SEARCH_LIMIT, |l| l as usize);
     let agents: Vec<Value> = ranked
         .into_iter()
         .take(limit)

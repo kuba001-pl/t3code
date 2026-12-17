@@ -1737,8 +1737,26 @@ fn decide_queue_message(
     let run_id = ids::run(thread_id, ordinal);
     let node_id = ids::root_node(&run_id);
     let attempt_id = ids::attempt(&run_id, 1);
+    // A message for another instance runs on that instance's latest root provider thread.
+    let queue_instance = read_payload(
+        connection,
+        "orchestration_v2_projection_provider_threads",
+        "provider_thread_id",
+        &provider_thread_id,
+    )
+    .map_err(sql)?
+    .and_then(|thread| str_field(&thread, "providerInstanceId").map(str::to_owned));
+    let mut switches = false;
+    if !fresh && queue_instance.as_deref() != Some(instance_id.as_str()) {
+        match super::switch::latest_root_provider_thread(connection, thread_id, &instance_id)? {
+            Some(existing) => {
+                provider_thread_id = str_field(&existing, "id").unwrap_or_default().to_owned();
+            }
+            None => switches = true,
+        }
+    }
     // A fresh start reserves its own provider thread; it gets a native conversation at start.
-    let reserved = fresh.then(|| {
+    let reserved = (fresh || switches).then(|| {
         let driver = instance_driver(settings, &instance_id);
         provider_thread_id = ids::pending_provider_thread(&driver, &run_id);
         json!({

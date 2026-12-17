@@ -324,6 +324,24 @@ pub fn route(
             }
         }
     };
+    // A steer that switches provider needs a new turn; a provider that cannot restart its turn
+    // for new input takes it after the turn.
+    if command.delivery_intent.is_none()
+        && let (DispatchMode::SteerActive { target_run_id }, Some(selection)) =
+            (&command.dispatch_mode, &command.model_selection)
+        && let Some(target) = run_by_id(connection, active, target_run_id)?
+        && mutations::is_active_run(&target)
+        && str_field(&target, "providerInstanceId") != Some(selection.instance_id.as_str())
+        && !stop_reached(connection, thread_id, target_run_id)?
+    {
+        let turns = match turn_capabilities(connection, &target)? {
+            Some(turns) => turns,
+            None => crate::provider::acp_capabilities()["turns"].clone(),
+        };
+        if switch_waits_for_turn(&turns) {
+            mode = Mode::Queue;
+        }
+    }
     // `resolveMessageDispatchIntent`, then commands never steer.
     if let Mode::Steer(target_id) = &mode {
         if let Some(target) = run_by_id(connection, active, target_id)? {
@@ -548,10 +566,9 @@ pub fn steer_into_run(
     if selection_changed && instance_changed {
         return Err(refuse_switch());
     }
+    // Same-provider selections apply on the next turn (`apply_on_next_turn`): one that steers
+    // in place carries it, one that restarts its turn starts the new attempt with it.
     let restarts = steering_restarts(turns, force_restart || attachments_need_restart)?;
-    if selection_changed && restarts {
-        return Err(refuse_switch());
-    }
     if !restarts {
         return steer_in_place(
             connection,
@@ -624,6 +641,13 @@ pub fn steer_into_run(
         root["completedAt"] = json!(now);
         events.push(old(Event::new(thread_id, "node.updated", &now, root)));
     }
+    if selection_changed {
+        events.extend(super::switch::selection_event(
+            &thread,
+            &input.model_selection,
+            &now,
+        ));
+    }
     let mut run = target.clone();
     run["providerInstanceId"] = json!(instance_id);
     run["modelSelection"] = input.model_selection.clone();
@@ -693,19 +717,21 @@ pub fn steer_into_run(
         }),
     )));
     let ordinal = commands::next_turn_item_ordinal(connection, thread_id)?;
-    events.extend(
-        steering_message(
-            input,
-            target_id,
-            &next_root_id,
-            None,
-            &provider_thread_id,
-            &now,
-            ordinal,
-        )
-        .into_iter()
-        .map(new),
+    let mut steering = steering_message(
+        input,
+        target_id,
+        &next_root_id,
+        None,
+        &provider_thread_id,
+        &now,
+        ordinal,
     );
+    // `modelSwitchSince`: the restarted run is the latest the timeline shows.
+    if selection_changed {
+        steering[1].payload["modelSwitch"] =
+            json!({"from": target["modelSelection"], "to": input.model_selection});
+    }
+    events.extend(steering.into_iter().map(new));
     let effects = vec![Effect {
         id: format!(
             "effect:{}:provider-turn.restart:{}",

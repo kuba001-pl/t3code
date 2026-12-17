@@ -228,7 +228,8 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             }
         }
         "provider.install.subscribe" => {
-            match crate::provider::setup::install_subscribe(&state.orchestrator.providers, &payload) {
+            match crate::provider::setup::install_subscribe(&state.orchestrator.providers, &payload)
+            {
                 Ok(value) => Reply::Stream(vec![value]),
                 Err(error) => Reply::Exit(fail(error)),
             }
