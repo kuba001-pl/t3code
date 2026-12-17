@@ -810,6 +810,10 @@ impl SettingsView {
                 cx.stop_propagation();
                 if self.open_menu.take().is_some() {
                     cx.notify();
+                } else if pages::wizard::kind(self).is_some() {
+                    // Esc closes the topmost dialog only, as Base UI's nested dialogs do.
+                    pages::wizard::close(self, cx);
+                    window.focus(&self.focus, cx);
                 } else if self.scratch.remove(pages::LICENSES_SEARCH_OPEN).is_some() {
                     // The licenses search closes and clears; Settings stays open.
                     if let Some(input) = self.inputs.get("licenses-search").cloned() {
@@ -1210,24 +1214,34 @@ impl SettingsView {
                 .text_color(muted)
                 .child(text)
         };
+        let machine = machine_icon(&session.server_settings, &session.server_config);
         let menu = |this: &Self,
                     id: &'static str,
+                    leading: Option<&'static str>,
                     label: String,
                     options: Vec<(String, bool, bool)>,
                     cx: &mut Context<Self>| {
             let menu_id = SharedString::from(id);
             let open = this.open_menu.as_ref() == Some(&menu_id);
-            let trigger = widgets::outline_button(menu_id.clone(), None, label, false, theme)
-                .gap_1()
-                .child(icon(
-                    "chevron-down",
-                    px(14.),
-                    fade(theme.muted_foreground, 0.7),
-                ))
-                .on_click(cx.listener({
-                    let menu_id = menu_id.clone();
-                    move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
-                }));
+            // `[&_svg]:-mx-0.5` on a `size-3.5` icon, 6px before the label.
+            let leading = leading.map(|name| {
+                icon(name, px(14.), theme.foreground)
+                    .ml(px(-2.))
+                    .mr(px(-2.))
+                    .into_any_element()
+            });
+            let trigger =
+                widgets::outline_button_with(menu_id.clone(), leading, label, false, theme)
+                    .gap_1()
+                    .child(icon(
+                        "chevron-down",
+                        px(14.),
+                        fade(theme.muted_foreground, 0.7),
+                    ))
+                    .on_click(cx.listener({
+                        let menu_id = menu_id.clone();
+                        move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
+                    }));
             let popup = open.then(|| {
                 let rows: Vec<AnyElement> = options
                     .into_iter()
@@ -1305,6 +1319,7 @@ impl SettingsView {
             .child(menu(
                 self,
                 "scope-project",
+                None,
                 selected_project.unwrap_or_else(|| "All projects".into()),
                 project_options,
                 cx,
@@ -1313,6 +1328,7 @@ impl SettingsView {
             .child(menu(
                 self,
                 "scope-environment",
+                on.then_some(machine),
                 if on {
                     environment
                 } else {
@@ -1322,6 +1338,24 @@ impl SettingsView {
                 cx,
             ))
             .into_any_element()
+    }
+}
+
+/// `EnvironmentMachineIcon` for `resolveEnvironmentMachineKind`: the user's
+/// `settings.environmentIcon`, else the detected `environment.platform.machine`, else a server.
+pub fn machine_icon(settings: &Value, config: &Value) -> &'static str {
+    let kind = settings["environmentIcon"]
+        .as_str()
+        .or_else(|| config["environment"]["platform"]["machine"].as_str())
+        .unwrap_or("server");
+    match kind {
+        "cloud" => "cloud",
+        "linux" => "machine-linux",
+        "desktop" => "monitor",
+        "laptop" => "laptop",
+        "mac-mini" => "machine-mac-mini",
+        "mac-studio" => "machine-mac-studio",
+        _ => "server",
     }
 }
 

@@ -414,11 +414,13 @@ fn text_generators(
         );
         rows.push(
             Row::new(name.clone())
+                // An `inline-flex` title sits on the h3's baseline: 2px down, 22px tall.
                 .title_element(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(10.))
+                        .pt(px(2.))
                         .child(generator_icon(&config, &name, theme))
                         .child(name.clone()),
                 )

@@ -10,6 +10,7 @@ mod bridge;
 mod code_block;
 mod composer;
 mod credentials;
+mod custom_snooze;
 mod device_frame;
 mod device_panel;
 mod device_stream;

@@ -921,7 +921,8 @@ fn accent_foreground(accent: Hsla) -> Hsla {
 }
 
 /// The flat section the editor stacks (`SettingsSection` inside `[data-provider-detail]`):
-/// a heading, then rows divided edge to edge.
+/// a heading, then rows divided edge to edge inside the group card, whose 1px border the
+/// detail pane hides but keeps.
 fn flat_section(heading: AnyElement, rows: Vec<AnyElement>, theme: &Theme) -> AnyElement {
     let divider = widgets::fade(theme.border, 0.5);
     div()
@@ -933,6 +934,7 @@ fn flat_section(heading: AnyElement, rows: Vec<AnyElement>, theme: &Theme) -> An
             div()
                 .flex()
                 .flex_col()
+                .py(px(1.))
                 .children(rows.into_iter().enumerate().map(move |(index, row)| {
                     div()
                         .when(index > 0, |row| row.border_t_1().border_color(divider))
@@ -1127,10 +1129,7 @@ fn editor(
     if let Some(detail) = detail.filter(|_| enabled) {
         status = status.child(div().min_w_0().child(format!("· {detail}")));
     }
-    let status_row = Row::new("Status")
-        .stacked()
-        .description_element(status)
-        .render(theme);
+    let status_row = Row::new("Status").stacked().status(status).render(theme);
 
     // Display name with the accent colour picker.
     let accent = instance["accentColor"]

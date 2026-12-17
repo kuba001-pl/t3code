@@ -162,6 +162,7 @@ fn setup_section(
                     .items_end()
                     .gap_2()
                     .text_xs()
+                    .line_height(px(16.))
                     .child(
                         div()
                             .text_color(theme.muted_foreground)
@@ -342,9 +343,11 @@ fn setup_section(
                     .bg(theme.primary),
             )
     });
-    let mut runtime = Row::new("Runtime")
+    let runtime = Row::new("Runtime")
         .stacked()
         .description(format!("Install and manage {name}."))
+        // Always present, so an empty status still adds its 6px like the web's.
+        .status(status)
         .control(
             div()
                 .flex()
@@ -366,14 +369,6 @@ fn setup_section(
                         .child(div().flex_1().min_w_0().children(action)),
                 ),
         );
-    if custom_binary || (!installed && !can_install) {
-        runtime = runtime.children(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(status),
-        );
-    }
     rows.push(runtime.render(theme));
     rows.extend(authentication(view, id, live, environment, theme, cx));
     let error = view

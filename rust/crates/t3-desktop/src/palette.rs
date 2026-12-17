@@ -76,6 +76,7 @@ enum ThreadAct {
     Unsettle,
     Wake,
     Snooze(String),
+    CustomSnooze,
     RegenerateTitle,
     MarkUnread,
     AutoSettle(bool),
@@ -945,6 +946,15 @@ impl Palette {
                             ThreadAct::Snooze(preset.until),
                         )
                     })
+                    .chain(std::iter::once(Item {
+                        icon: ItemIcon::None,
+                        ..option(
+                            "snooze:custom".into(),
+                            "clock",
+                            "Custom…".into(),
+                            ThreadAct::CustomSnooze,
+                        )
+                    }))
                     .collect()
             }
             View::AutoSettle => {
@@ -1483,6 +1493,13 @@ impl Palette {
             }
             ThreadAct::Delete => {
                 cx.emit(PaletteEvent::ConfirmDelete { thread_id, title });
+                return None;
+            }
+            // The workspace closes the palette and opens the dialog.
+            ThreadAct::CustomSnooze => {
+                session.update(cx, |_, cx| {
+                    cx.emit(crate::session::RequestCustomSnooze(thread_id));
+                });
                 return None;
             }
             ThreadAct::RestartSession => {

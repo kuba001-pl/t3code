@@ -617,14 +617,39 @@ impl Sidebar {
             .into_any_element()
     }
 
-    /// `SnoozeMenuButton`'s popup: the presets with their wake times. The web's "Custom…" row
-    /// opens a date dialog this client doesn't have yet, so it is left out.
+    /// `SnoozeMenuButton`'s popup: the presets with their wake times, then "Custom…", which opens
+    /// the custom snooze dialog.
     fn snooze_menu(&self, thread: &ThreadShell, theme: &Theme, cx: &Context<Self>) -> AnyElement {
         let presets = {
             let session = self.session.read(cx);
             snooze::presets(session.snooze_presets.as_ref(), time::now_ms())
         };
         let hover = theme.accent;
+        let has_presets = !presets.is_empty();
+        let custom_thread = thread.id.clone();
+        let custom = div()
+            .id("snooze-custom")
+            .flex()
+            .items_center()
+            .min_h(px(28.))
+            .px_2()
+            .py_1()
+            .rounded(px(4.))
+            .cursor_pointer()
+            .text_sm()
+            .line_height(px(20.))
+            .text_color(theme.foreground)
+            .hover(move |style| style.bg(hover))
+            .child("Custom…")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.snooze_menu = None;
+                let thread_id = custom_thread.clone();
+                this.session.update(cx, |_, cx| {
+                    cx.emit(crate::session::RequestCustomSnooze(thread_id));
+                });
+            }));
+        let separator = has_presets.then(|| div().mx_2().my_1().h(px(1.)).bg(theme.border));
         let rows = presets.into_iter().enumerate().map(|(index, preset)| {
             let thread_id = thread.id.clone();
             div()
@@ -671,7 +696,9 @@ impl Sidebar {
                         this.snooze_menu = None;
                         cx.notify();
                     }))
-                    .children(rows),
+                    .children(rows)
+                    .children(separator)
+                    .child(custom),
             ),
         )
         .with_priority(1)
