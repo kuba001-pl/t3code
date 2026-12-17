@@ -1210,14 +1210,23 @@ impl SettingsView {
                 .text_color(muted)
                 .child(text)
         };
+        let machine = machine_icon(&session.server_settings, &session.server_config);
         let menu = |this: &Self,
                     id: &'static str,
+                    leading: Option<&'static str>,
                     label: String,
                     options: Vec<(String, bool, bool)>,
                     cx: &mut Context<Self>| {
             let menu_id = SharedString::from(id);
             let open = this.open_menu.as_ref() == Some(&menu_id);
-            let trigger = widgets::outline_button(menu_id.clone(), None, label, false, theme)
+            // `[&_svg]:-mx-0.5` on a `size-3.5` icon, 6px before the label.
+            let leading = leading.map(|name| {
+                icon(name, px(14.), theme.foreground)
+                    .ml(px(-2.))
+                    .mr(px(-2.))
+                    .into_any_element()
+            });
+            let trigger = widgets::outline_button_with(menu_id.clone(), leading, label, false, theme)
                 .gap_1()
                 .child(icon(
                     "chevron-down",

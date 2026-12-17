@@ -409,16 +409,30 @@ pub fn outline_button(
     small: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
+    let icon_size = if small { 14. } else { 16. };
+    outline_button_with(
+        id,
+        icon_name.map(|name| icon(name, px(icon_size), theme.foreground).into_any_element()),
+        label,
+        small,
+        theme,
+    )
+}
+
+/// `outline_button` with any leading element (a machine icon at its own size).
+pub fn outline_button_with(
+    id: impl Into<ElementId>,
+    leading: Option<AnyElement>,
+    label: impl Into<SharedString>,
+    small: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
     let hover = if theme.is_dark() {
         fade(theme.input, 0.64)
     } else {
         theme.accent
     };
-    let (height, pad, icon_size) = if small {
-        (24., 8., 14.)
-    } else {
-        (28., 10., 16.)
-    };
+    let (height, pad) = if small { (24., 8.) } else { (28., 10.) };
     div()
         .id(id)
         .flex()
@@ -439,7 +453,7 @@ pub fn outline_button(
         .text_color(theme.foreground)
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .children(icon_name.map(|name| icon(name, px(icon_size), theme.foreground)))
+        .children(leading)
         .child(label.into())
 }
 
