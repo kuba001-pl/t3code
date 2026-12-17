@@ -15,6 +15,7 @@ use serde_json::{Map, Value};
 
 use crate::device_panel::DevicePanel;
 use crate::diff::DiffPanel;
+use crate::files::{FilesEvent, FilesPanel, Target};
 use crate::session::{Selection, Session};
 use crate::settings::widgets::kbd;
 use crate::terminal::drawer::{PanelChange, TerminalDrawer};
@@ -37,6 +38,10 @@ pub enum Surface {
     Device,
     /// A Terminal tab (`terminal:<first id>`); its terminals live in the drawer.
     Terminal(SharedString),
+    /// The workspace tree (`files`).
+    Files,
+    /// A workspace file or folder (`file:<path>`).
+    File(SharedString),
 }
 
 impl Surface {
@@ -46,13 +51,29 @@ impl Surface {
             Surface::Diff => "diff",
             Surface::Device => "device",
             Surface::Terminal(id) => id,
+            Surface::Files => "files",
+            Surface::File(id) => id,
         }
+    }
+
+    /// A file tab's workspace path.
+    pub fn file_path(&self) -> Option<&str> {
+        match self {
+            Surface::File(id) => id.strip_prefix("file:"),
+            _ => None,
+        }
+    }
+
+    fn file(path: &str) -> Self {
+        Surface::File(format!("file:{path}").into())
     }
 
     fn from_id(id: &str) -> Option<Self> {
         match id {
             "diff" => Some(Surface::Diff),
             "device" => Some(Surface::Device),
+            "files" => Some(Surface::Files),
+            _ if id.starts_with("file:") => Some(Surface::File(id.to_owned().into())),
             _ if id.starts_with("terminal:") => Some(Surface::Terminal(id.to_owned().into())),
             _ => None,
         }
@@ -62,6 +83,7 @@ impl Surface {
 /// What a launcher row opens: a surface as is, or a new Terminal tab.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Launch {
+    Files,
     Diff,
     Device,
     Terminal,
@@ -74,6 +96,10 @@ struct PanelState {
     maximized: bool,
     surfaces: Vec<Surface>,
     active: Option<Surface>,
+    /// The file tab that the next single-click file replaces (`tabMode: "preview"`).
+    preview: Option<Surface>,
+    /// Per tab, the breadcrumb trail kept after moving up (`folderTrail`).
+    trails: HashMap<String, String>,
 }
 
 /// A launcher or add-menu row (`SurfaceAction`).
@@ -104,8 +130,8 @@ const ACTIONS: [Action; 8] = [
         label: "Files",
         icon: "files",
         shortcut: "F",
-        surface: None,
-        reason: "Not available in this client yet.",
+        surface: Some(Launch::Files),
+        reason: "Available when a project is open.",
     },
     Action {
         label: "Diff",
@@ -148,6 +174,7 @@ pub struct RightPanel {
     session: Entity<Session>,
     pub device: Entity<DevicePanel>,
     pub diff: Entity<DiffPanel>,
+    pub files: Entity<FilesPanel>,
     terminal: Entity<TerminalDrawer>,
     threads: HashMap<String, PanelState>,
     pub add_menu_open: bool,
@@ -161,6 +188,8 @@ pub struct RightPanel {
     /// The terminal drawer's state, for its toggle (set by the workspace).
     pub terminal_open: bool,
     pub terminal_available: bool,
+    /// A confirm dialog is up (set by the workspace).
+    pub modal_open: bool,
 }
 
 impl Focusable for RightPanel {
@@ -178,6 +207,17 @@ impl RightPanel {
     ) -> Self {
         let device = cx.new(|cx| DevicePanel::new(session.clone(), cx));
         let diff = cx.new(|cx| DiffPanel::new(session.clone(), window, cx));
+        let files = cx.new(|cx| FilesPanel::new(session.clone(), window, cx));
+        cx.subscribe(&files, |this, _, event: &FilesEvent, cx| match event {
+            FilesEvent::Open { path, kept } => this.open_file(path, *kept, cx),
+            FilesEvent::Navigate {
+                path,
+                trail,
+                keep_source,
+            } => this.navigate_folder(path, trail, *keep_source, cx),
+            FilesEvent::AddToChat(_) => {}
+        })
+        .detach();
         // An agent opening a device in this thread shows its surface (`openDevice` automatic).
         cx.observe(&device, |this, device, cx| {
             let shown = this
@@ -211,6 +251,7 @@ impl RightPanel {
             session,
             device,
             diff,
+            files,
             terminal,
             threads,
             add_menu_open: false,
@@ -221,6 +262,7 @@ impl RightPanel {
             drag_width: None,
             terminal_open: false,
             terminal_available: false,
+            modal_open: false,
         }
     }
 
@@ -247,11 +289,24 @@ impl RightPanel {
                     .and_then(Surface::from_id)
                     .filter(|surface| surfaces.contains(surface))
                     .or_else(|| surfaces.first().cloned());
+                let preview = value["previewSurfaceId"]
+                    .as_str()
+                    .and_then(Surface::from_id)
+                    .filter(|surface| surfaces.contains(surface));
+                let trails = value["folderTrails"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(id, _)| surfaces.iter().any(|s| s.id() == id.as_str()))
+                    .filter_map(|(id, trail)| Some((id.clone(), trail.as_str()?.to_owned())))
+                    .collect();
                 let state = PanelState {
                     open: value["isOpen"].as_bool().unwrap_or(false) && !surfaces.is_empty(),
                     maximized: false,
                     surfaces,
                     active,
+                    preview,
+                    trails,
                 };
                 Some((key.clone(), state))
             })
@@ -265,11 +320,18 @@ impl RightPanel {
             .iter()
             .filter(|(_, state)| !state.surfaces.is_empty())
             .map(|(key, state)| {
-                let state = serde_json::json!({
+                let mut value = serde_json::json!({
                     "isOpen": state.open,
                     "activeSurfaceId": state.active.as_ref().map(Surface::id),
                     "surfaces": state.surfaces.iter().map(Surface::id).collect::<Vec<_>>(),
                 });
+                if let Some(preview) = &state.preview {
+                    value["previewSurfaceId"] = preview.id().into();
+                }
+                if !state.trails.is_empty() {
+                    value["folderTrails"] = serde_json::json!(state.trails);
+                }
+                let state = value;
                 (key.clone(), state)
             })
             .collect();
@@ -290,6 +352,13 @@ impl RightPanel {
 
     fn state(&self, cx: &App) -> Option<&PanelState> {
         self.threads.get(&self.thread_key(cx)?)
+    }
+
+    /// The open panel's active tab is Files or a file.
+    pub fn shows_files(&self, cx: &App) -> bool {
+        self.state(cx).is_some_and(|state| {
+            state.open && matches!(state.active, Some(Surface::Files | Surface::File(_)))
+        })
     }
 
     pub fn is_open(&self, cx: &App) -> bool {
@@ -323,6 +392,20 @@ impl RightPanel {
         }
         self.diff
             .update(cx, |panel, cx| panel.set_visible(diff, cx));
+        let target = active.filter(|_| open).and_then(|active| {
+            let trail = self
+                .state(cx)
+                .and_then(|state| state.trails.get(active.id()).cloned());
+            match &active {
+                Surface::Files => Some(Target { path: None, trail }),
+                Surface::File(_) => Some(Target {
+                    path: active.file_path().map(str::to_owned),
+                    trail,
+                }),
+                _ => None,
+            }
+        });
+        self.files.update(cx, |panel, cx| panel.show(target, cx));
         cx.notify();
     }
 
@@ -355,8 +438,121 @@ impl RightPanel {
         });
     }
 
+    /// `openFile(path, tabMode)`: replaces the standalone tree and the preview tab.
+    pub fn open_file(&mut self, path: &str, kept: bool, cx: &mut Context<Self>) {
+        let path = path.trim_end_matches('/');
+        if path.is_empty() || path == "." {
+            self.open(Surface::Files, cx);
+            return;
+        }
+        let surface = Surface::file(path);
+        self.update_state(cx, |state| {
+            state.surfaces.retain(|s| *s != Surface::Files);
+            state.trails.remove("files");
+            let existing = state.surfaces.contains(&surface);
+            let preview = !kept && (!existing || state.preview.as_ref() == Some(&surface));
+            if !existing {
+                let slot = state
+                    .preview
+                    .as_ref()
+                    .filter(|_| preview)
+                    .and_then(|old| state.surfaces.iter().position(|s| s == old));
+                match slot {
+                    Some(index) => {
+                        let old = std::mem::replace(&mut state.surfaces[index], surface.clone());
+                        state.trails.remove(old.id());
+                    }
+                    None => state.surfaces.push(surface.clone()),
+                }
+            }
+            if preview {
+                state.preview = Some(surface.clone());
+            } else if state.preview.as_ref() == Some(&surface) {
+                state.preview = None;
+            }
+            state.trails.remove(surface.id());
+            state.active = Some(surface);
+            state.open = true;
+        });
+    }
+
+    /// `keepFile`: a preview tab stays.
+    fn keep_file(&mut self, surface: &Surface, cx: &mut Context<Self>) {
+        if self.state(cx).and_then(|state| state.preview.as_ref()) == Some(surface) {
+            self.update_state(cx, |state| state.preview = None);
+        }
+    }
+
+    /// `navigateFolder`: the active file tab moves to a folder (`""` is the tree).
+    fn navigate_folder(
+        &mut self,
+        path: &str,
+        trail: &str,
+        keep_source: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source) = self
+            .state(cx)
+            .and_then(|state| state.active.clone())
+            .filter(|active| matches!(active, Surface::Files | Surface::File(_)))
+        else {
+            return;
+        };
+        let target = if path.is_empty() {
+            Surface::Files
+        } else {
+            Surface::file(path)
+        };
+        self.update_state(cx, |state| {
+            let Some(index) = state.surfaces.iter().position(|s| *s == source) else {
+                return;
+            };
+            let existing = state
+                .surfaces
+                .iter()
+                .enumerate()
+                .any(|(i, s)| i != index && *s == target);
+            let surfaces = std::mem::take(&mut state.surfaces);
+            state.surfaces = surfaces
+                .into_iter()
+                .enumerate()
+                .flat_map(|(i, surface)| {
+                    if i == index {
+                        let mut kept = if keep_source { vec![surface] } else { vec![] };
+                        if !existing {
+                            kept.push(target.clone());
+                        }
+                        kept
+                    } else if !existing && target != Surface::Files && surface == Surface::Files {
+                        vec![]
+                    } else {
+                        vec![surface]
+                    }
+                })
+                .collect();
+            if !keep_source {
+                state.trails.remove(source.id());
+                if state.preview.as_ref() == Some(&source) {
+                    state.preview = None;
+                }
+            }
+            if !existing {
+                if trail == path {
+                    state.trails.remove(target.id());
+                } else {
+                    state
+                        .trails
+                        .insert(target.id().to_owned(), trail.to_owned());
+                }
+            }
+            state.active = Some(target);
+            state.open = true;
+        });
+    }
+
     fn launch(&mut self, launch: Launch, window: &mut Window, cx: &mut Context<Self>) {
         match launch {
+            Launch::Files => self.open(Surface::Files, cx),
             Launch::Diff => self.open(Surface::Diff, cx),
             Launch::Device => self.open(Surface::Device, cx),
             // `addTerminalSurface`: the drawer starts the shell and reports the new tab.
@@ -528,6 +724,7 @@ impl RightPanel {
                 matches!(self.session.read(cx).selection, Selection::Thread(_))
             }
             Some(Launch::Diff) => true,
+            Some(Launch::Files) => self.files.read(cx).workspace(cx).is_some(),
             Some(Launch::Terminal) => self.terminal.read(cx).available(cx),
             None => false,
         }
@@ -542,8 +739,16 @@ impl RightPanel {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let mut tint = None;
         let (glyph, title): (&str, SharedString) = match &surface {
             Surface::Diff => ("file-diff", "Diff".into()),
+            Surface::Files => ("files", "Files".into()),
+            Surface::File(_) => {
+                let path = surface.file_path().unwrap_or_default();
+                let (glyph, light, dark) = crate::file_icons::file_icon(path);
+                tint = Some(gpui_kit::rgb(if theme.is_dark() { dark } else { light }).into());
+                (glyph, crate::files::model::name_of(path).to_owned().into())
+            }
             Surface::Device => (
                 "smartphone",
                 self.device
@@ -556,6 +761,7 @@ impl RightPanel {
                 self.terminal.read(cx).panel_title(id, cx),
             ),
         };
+        let preview = self.state(cx).and_then(|state| state.preview.as_ref()) == Some(&surface);
         let group: SharedString = format!("right-panel-tab-{surface:?}").into();
         let hover = theme.accent.opacity(0.6);
         let foreground = theme.foreground;
@@ -585,7 +791,12 @@ impl RightPanel {
             })
             .on_click(cx.listener({
                 let surface = surface.clone();
-                move |this, _, window, cx| this.activate(surface.clone(), window, cx)
+                move |this, event: &gpui_kit::ClickEvent, window, cx| {
+                    if event.click_count() >= 2 && !event.modifiers().shift {
+                        this.keep_file(&surface, cx);
+                    }
+                    this.activate(surface.clone(), window, cx);
+                }
             }))
             .child(
                 div()
@@ -599,11 +810,13 @@ impl RightPanel {
                     .rounded(px(4.))
                     .hover(|style| style.bg(theme.muted))
                     .child(div().group_hover(group.clone(), Styled::invisible).child(
-                        icon(glyph, px(12.), gpui_kit::transparent_black()).text_color(if active {
-                            theme.foreground
-                        } else {
-                            theme.muted_foreground
-                        }),
+                        icon(glyph, px(12.), gpui_kit::transparent_black()).text_color(
+                            tint.unwrap_or(if active {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
+                            }),
+                        ),
                     ))
                     .child(
                         div()
@@ -614,13 +827,21 @@ impl RightPanel {
                             .group_hover(group, Styled::visible)
                             .child(icon("x", px(12.), theme.foreground)),
                     )
-                    .tooltip(tip(close_label))
+                    // GPUI keeps a tooltip up while the pointer is inside its trigger, even
+                    // under a dialog opened from the keyboard; the web's closes with the dialog.
+                    .when(!self.modal_open, |close| close.tooltip(tip(close_label)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.close_surface(surface.clone(), cx);
                     })),
             )
-            .child(div().min_w_0().truncate().child(title))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .when(preview, Styled::italic)
+                    .child(title),
+            )
             .into_any_element()
     }
 
@@ -956,6 +1177,7 @@ impl Render for RightPanel {
         let body = match &state.active {
             Some(Surface::Diff) => self.diff.clone().into_any_element(),
             Some(Surface::Device) => self.device.clone().into_any_element(),
+            Some(Surface::Files | Surface::File(_)) => self.files.clone().into_any_element(),
             Some(Surface::Terminal(id)) => self
                 .terminal
                 .update(cx, |drawer, cx| drawer.render_panel(id, window, cx)),

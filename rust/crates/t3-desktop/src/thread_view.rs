@@ -135,12 +135,13 @@ impl ThreadView {
                 .child(icon(name, px(16.), glyph))
         };
         div()
+            .relative()
             .flex()
             .flex_none()
             .items_center()
             .h(TOPBAR_HEIGHT)
             .pl(px(20.))
-            .pr(px(13.))
+            .pr(px(20.))
             .text_sm()
             .font_weight(FontWeight::MEDIUM)
             .when(!self.sidebar_open, |header| {
@@ -161,38 +162,63 @@ impl ThreadView {
                         }),
                 )
             })
-            .children(project.map(|project| {
+            .child(
+                // The breadcrumbs stop short of the titlebar controls drawn over their right
+                // padding (`pr-10` beside an open panel, else `pr-24`).
                 div()
                     .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_1p5()
-                    .text_color(theme.muted_foreground)
-                    .child(project_icon(Some(project), &project.title, px(14.), theme))
-                    .child(project.title.clone())
-            }))
-            .when(project.is_some(), |header| {
-                header.child(
-                    div()
-                        .flex_none()
-                        .mx_3()
-                        .text_color(theme.muted_foreground)
-                        .font_weight(FontWeight::NORMAL)
-                        .child("/"),
-                )
-            })
-            .child(
-                div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_color(theme.foreground)
-                    .child(title),
+                    .items_center()
+                    .pr(px(if self.right_panel_open { 40. } else { 96. }))
+                    .children(project.map(|project| {
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1p5()
+                            .text_color(theme.muted_foreground)
+                            .child(project_icon(Some(project), &project.title, px(14.), theme))
+                            .child(project.title.clone())
+                    }))
+                    .when(project.is_some(), |header| {
+                        header.child(
+                            div()
+                                .flex_none()
+                                .mx_3()
+                                .text_color(theme.muted_foreground)
+                                .font_weight(FontWeight::NORMAL)
+                                .child("/"),
+                        )
+                    })
+                    .child(
+                        // The title button keeps room for its hover chevron (`size-3.5`, `gap-1`).
+                        div().flex().flex_1().min_w(px(40.)).child(
+                            div()
+                                .flex()
+                                .min_w_0()
+                                .max_w_full()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(theme.foreground)
+                                        .child(title),
+                                )
+                                .child(div().flex_none().size(px(14.))),
+                        ),
+                    ),
             )
             .child(
                 div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right(px(13.))
                     .flex()
-                    .flex_none()
+                    .items_center()
                     .gap_1()
                     .child(tool("square-menu"))
                     .when(!self.right_panel_open, |tools| {
@@ -780,7 +806,7 @@ fn user_message(item: &TurnItem, session: &Session, theme: &Theme) -> AnyElement
 
 /// `ChatMarkdown` typography: 14px body with 10.4px paragraph gaps, 18px semibold `h2`,
 /// borderless tables with a semibold header, 13px code blocks.
-fn chat_markdown_style(theme: &Theme) -> TextViewStyle {
+pub fn chat_markdown_style(theme: &Theme) -> TextViewStyle {
     // Cells pad 12px on both sides but the web's first and last columns sit flush with the text
     // column (`th:first-child { padding-left: 0 }`): the table hangs 12px out on each side.
     let mut table = StyleRefinement::default()
@@ -830,7 +856,7 @@ pub fn table_rule(theme: &Theme) -> gpui_kit::Hsla {
     theme.border.opacity(0.6)
 }
 
-fn inline_code_style(theme: &Theme) -> StyleRefinement {
+pub fn inline_code_style(theme: &Theme) -> StyleRefinement {
     StyleRefinement::default()
         .bg(theme.foreground.opacity(0.1))
         .rounded(px(4.))

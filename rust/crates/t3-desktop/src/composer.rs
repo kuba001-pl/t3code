@@ -44,6 +44,9 @@ const CHOSEN_PLACEHOLDER: &str =
 pub struct Composer {
     session: Entity<Session>,
     input: Entity<TextareaState>,
+    /// The chips last given to the input, and whether its height must be laid out again.
+    chip_ids: Vec<String>,
+    chips_settle: bool,
     picker_search: Entity<InputState>,
     placeholder: &'static str,
     /// The model the next send uses; reset to the thread's when the thread changes.
@@ -133,6 +136,8 @@ impl Composer {
         Self {
             session,
             input,
+            chip_ids: Vec::new(),
+            chips_settle: false,
             picker_search,
             placeholder: PLACEHOLDER,
             model: None,
@@ -459,6 +464,11 @@ impl Composer {
                 .any(|skill| skill == name)
                 .then(|| name.to_owned())
         });
+        let ids: Vec<String> = chips.iter().map(|(_, chip, _)| chip.id()).collect();
+        if ids != self.chip_ids {
+            self.chip_ids = ids;
+            self.chips_settle = true;
+        }
         let mut content = InputContent::new(text.clone());
         for (range, chip, label) in chips {
             let token =
@@ -756,6 +766,28 @@ impl Composer {
         self.sync_chips(cx);
         self.follow_mentions(cx);
         self.input.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// `insertTextAtEnd(text, {ensureLeadingBoundary})`: a space first unless one is there.
+    pub fn insert_at_end(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.input.read(cx).value().to_string();
+        let boundary = value
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_whitespace());
+        self.input.update(cx, |input, cx| {
+            input.set_selected_range(value.len()..value.len(), cx);
+            input.insert(
+                format!("{}{text}", if boundary { " " } else { "" }),
+                window,
+                cx,
+            );
+            input.focus(window, cx);
+        });
+        self.typed_answer(cx);
+        self.sync_chips(cx);
+        self.follow_mentions(cx);
         cx.notify();
     }
 
@@ -1739,6 +1771,13 @@ pub fn reserved_height() -> f32 {
 
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // gpui-base measures chips while painting and then recounts the auto-grow rows, but a
+        // notify during paint draws no new frame, so the box kept the height of the hidden link
+        // text. A frame after chips change lays it out at the rows the chips leave.
+        if std::mem::take(&mut self.chips_settle) {
+            let input = self.input.clone();
+            window.on_next_frame(move |_, cx| input.update(cx, |_, cx| cx.notify()));
+        }
         let theme = theme(cx).clone();
         let is_draft = matches!(self.session.read(cx).selection, Selection::Draft(_));
         self.sync_question(window, cx);

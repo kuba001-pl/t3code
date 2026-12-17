@@ -21,6 +21,7 @@ mod dialog;
 mod diff;
 mod file_icons;
 mod file_link;
+mod files;
 mod frames;
 mod highlight;
 mod keybindings;
@@ -65,7 +66,8 @@ actions!(
         SettleThread,
         PinThread,
         UndoThreadAction,
-        OpenSettings
+        OpenSettings,
+        OpenFavoriteEditor
     ]
 );
 
@@ -143,6 +145,7 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
             not_terminal,
         ),
         (pick("cmd-j", "ctrl-j"), "terminal.toggle", None),
+        (pick("cmd-o", "ctrl-o"), "editor.openFavorite", None),
         (pick("cmd-d", "ctrl-d"), "terminal.split", terminal),
         (
             pick("cmd-shift-d", "ctrl-shift-d"),

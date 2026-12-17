@@ -62,6 +62,12 @@ pub fn syntax_for_path(path: &str) -> Option<&'static SyntaxReference> {
 
 /// Runs the grammar over `text` (one document) and keeps the spans that name a colour.
 pub fn parse(syntax: &SyntaxReference, text: &str) -> Names {
+    parse_names(syntax, text, false)
+}
+
+/// [`parse`], naming parameter declarations `variable.parameter` when `parameters` is set: the
+/// file editor colours them, the diff leaves them in the text colour.
+pub fn parse_names(syntax: &SyntaxReference, text: &str, parameters: bool) -> Names {
     let syntaxes = &*SYNTAXES;
     let mut parser = ParseState::new(syntax);
     let mut scopes = ScopeStack::new();
@@ -75,11 +81,10 @@ pub fn parse(syntax: &SyntaxReference, text: &str) -> Names {
             return;
         }
         // The innermost scope that names something wins: a string's quotes colour as the string.
-        let name = scopes
-            .scopes
-            .iter()
-            .rev()
-            .find_map(|scope| *names.entry(*scope).or_insert_with(|| semantic_name(*scope)));
+        let name = scopes.scopes.iter().rev().find_map(|scope| {
+            (*names.entry(*scope).or_insert_with(|| semantic_name(*scope)))
+                .filter(|name| parameters || *name != "variable.parameter")
+        });
         let mut add = |range: Range<usize>, name: &'static str| match highlights.last_mut() {
             Some((last, last_name)) if last.end == range.start && *last_name == name => {
                 last.end = range.end;
@@ -204,8 +209,7 @@ fn semantic_name(scope: Scope) -> Option<&'static str> {
         // `${` and `}` in a template literal, which the web's Highlights capture as special.
         "punctuation.special"
     } else if is("variable.parameter") {
-        // The web leaves a parameter's declaration in the text colour.
-        return None;
+        "variable.parameter"
     } else if is("punctuation.separator.annotation.result") {
         // Python's `->`.
         "operator"

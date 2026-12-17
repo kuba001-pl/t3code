@@ -12,13 +12,15 @@ use gpui_kit::{
 };
 
 use crate::theme::Theme;
-use crate::ui::popup;
+use crate::ui::{icon, popup};
 
 #[derive(Clone)]
 pub struct Item {
     pub id: &'static str,
     pub label: SharedString,
     pub disabled: bool,
+    /// A 16px muted glyph before the label (`item.icon`).
+    pub icon: Option<&'static str>,
 }
 
 impl Item {
@@ -27,7 +29,13 @@ impl Item {
             id,
             label: label.into(),
             disabled: false,
+            icon: None,
         }
+    }
+
+    pub fn icon(mut self, icon: &'static str) -> Self {
+        self.icon = Some(icon);
+        self
     }
 
     pub fn disabled(mut self, disabled: bool) -> Self {
@@ -143,6 +151,10 @@ pub fn render(
                 })
                 .on_click(move |_, window, cx| pick(id, window, cx))
             })
+            .children(
+                item.icon
+                    .map(|glyph| icon(glyph, px(16.), theme.muted_foreground)),
+            )
             .child(
                 div()
                     .min_w_0()

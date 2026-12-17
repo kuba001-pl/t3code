@@ -252,7 +252,7 @@ fn expand_tabs(text: &str) -> SharedString {
 }
 
 /// A line's syntax runs with its changed words' background (`--diffs-bg-*-emphasis`) laid over.
-fn highlighted(
+pub(crate) fn highlighted(
     text: &str,
     names: &[(Range<usize>, &'static str)],
     emphasis: &[Range<usize>],
@@ -296,7 +296,11 @@ fn highlighted(
 pub type LineNames = Vec<(Range<usize>, &'static str)>;
 
 /// Highlights a whole file version and cuts the names per line (revealed context).
-pub fn line_names(syntax: &'static SyntaxReference, lines: &[String]) -> Vec<LineNames> {
+pub fn line_names(
+    syntax: &'static SyntaxReference,
+    lines: &[String],
+    parameters: bool,
+) -> Vec<LineNames> {
     let mut text = String::new();
     let mut ranges = Vec::with_capacity(lines.len());
     for line in lines {
@@ -305,7 +309,7 @@ pub fn line_names(syntax: &'static SyntaxReference, lines: &[String]) -> Vec<Lin
         ranges.push(start..text.len());
         text.push('\n');
     }
-    let names = crate::highlight::parse(syntax, &text);
+    let names = crate::highlight::parse_names(syntax, &text, parameters);
     let mut cursor = 0;
     ranges
         .into_iter()
