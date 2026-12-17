@@ -795,7 +795,7 @@ impl RightPanel {
                     if event.click_count() >= 2 && !event.modifiers().shift {
                         this.keep_file(&surface, cx);
                     }
-                    this.activate(surface.clone(), window, cx)
+                    this.activate(surface.clone(), window, cx);
                 }
             }))
             .child(
@@ -839,7 +839,7 @@ impl RightPanel {
                 div()
                     .min_w_0()
                     .truncate()
-                    .when(preview, |title| title.italic())
+                    .when(preview, Styled::italic)
                     .child(title),
             )
             .into_any_element()

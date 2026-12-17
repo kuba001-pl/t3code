@@ -296,7 +296,7 @@ mod tests {
 
     #[test]
     fn sorts_folders_then_dot_names_then_names() {
-        let mut entries = vec![
+        let mut entries = [
             file("b.ts"),
             file("A.ts"),
             dir("src"),

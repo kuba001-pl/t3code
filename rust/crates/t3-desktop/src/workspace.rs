@@ -19,8 +19,9 @@ use crate::theme::{RADIUS, RADIUS_2XL, RADIUS_XL, SIDEBAR_WIDTH};
 use crate::thread_view::ThreadView;
 use crate::ui::{ButtonKind, button, icon, theme};
 use crate::{
-    CloseRightPanelSurface, NewLocalThread, OpenFavoriteEditor, OpenSettings, PinThread, SettleThread, ToggleDiff,
-    TogglePalette, ToggleRightPanel, ToggleRightPanelMaximized, ToggleSidebar, UndoThreadAction,
+    CloseRightPanelSurface, NewLocalThread, OpenFavoriteEditor, OpenSettings, PinThread,
+    SettleThread, ToggleDiff, TogglePalette, ToggleRightPanel, ToggleRightPanelMaximized,
+    ToggleSidebar, UndoThreadAction,
 };
 
 pub struct Workspace {
@@ -485,7 +486,7 @@ impl Workspace {
     fn open_favorite_editor(&mut self, cx: &mut Context<Self>) {
         let files = self.right_panel.read(cx).files.clone();
         if self.right_panel.read(cx).shows_files(cx)
-            && files.update(cx, |files, cx| files.open_favorite(cx))
+            && files.update(cx, super::files::FilesPanel::open_favorite)
         {
             return;
         }

@@ -13,7 +13,8 @@ use gpui_kit::{
     AnyElement, Context, DispatchPhase, FontWeight, Hsla, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
     ParentElement, Render, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage, StyledText, TextRun, WeakEntity, Window, deferred, div, img, list, px, rgb, uniform_list,
+    StyledImage, StyledText, TextRun, WeakEntity, Window, deferred, div, img, list, px, rgb,
+    uniform_list,
 };
 
 use super::model::{Row, breadcrumbs, name_of};
@@ -337,7 +338,7 @@ impl FilesPanel {
             .flex_col()
             .size_full()
             .min_h_0()
-            .when(inset, |pane| pane.pt_0())
+            .when(inset, Styled::pt_0)
             .child(subheader)
             .child(body)
             .into_any_element()
@@ -770,7 +771,9 @@ impl FilesPanel {
                                 )))
                                 .child(editor_label(&editor))
                                 .when_some(
-                                    chord.clone().filter(|_| preferred.as_deref() == Some(editor.as_str())),
+                                    chord
+                                        .clone()
+                                        .filter(|_| preferred.as_deref() == Some(editor.as_str())),
                                     |row, chord| {
                                         row.child(
                                             div()
@@ -803,14 +806,16 @@ impl FilesPanel {
                             popup(theme)
                                 .id("files-editor-menu")
                                 .track_focus(&self.editor_focus)
-                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                                    if event.keystroke.key == "escape" {
-                                        this.editor_menu = false;
-                                        this.code_focus.focus(window, cx);
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    }
-                                }))
+                                .on_key_down(cx.listener(
+                                    |this, event: &KeyDownEvent, window, cx| {
+                                        if event.keystroke.key == "escape" {
+                                            this.editor_menu = false;
+                                            this.code_focus.focus(window, cx);
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
                                 .min_w(px(160.))
                                 .p_1()
                                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -1028,8 +1033,8 @@ impl FilesPanel {
                         .flex()
                         .w_full()
                         .bg(colors.bg)
-                        .when(index == 0, |row| row.pt_2())
-                        .when(index == last, |row| row.pb_2())
+                        .when(index == 0, Styled::pt_2)
+                        .when(index == last, Styled::pb_2)
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             let _ = panel.update(cx, |this, cx| {
                                 this.active_line = index + 1;
@@ -1584,7 +1589,7 @@ fn group_digits(value: u32) -> String {
     let digits = value.to_string();
     let mut out = String::new();
     for (index, c) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
