@@ -456,6 +456,15 @@ impl TerminalDrawer {
         Some((cwd, worktree))
     }
 
+    /// Sets the open thread's drawer height as a finished drag would (debug automation).
+    #[cfg_attr(not(automation), allow(dead_code))]
+    pub fn set_height(&mut self, height: f32, cx: &mut Context<Self>) {
+        if let Some((_, state)) = self.state_mut(cx) {
+            state.height = height;
+        }
+        cx.notify();
+    }
+
     fn state_mut(&mut self, cx: &App) -> Option<(ThreadId, &mut ThreadTerminals)> {
         let id = self.thread_id(cx)?;
         let state = self.threads.entry(id.clone()).or_default();
@@ -668,9 +677,19 @@ impl TerminalDrawer {
         }
     }
 
+    /// `resolveTerminalDrawerMaxHeight`: three quarters of the window, but never so tall that
+    /// the chat header and the composer lose their room. May be under [`MIN_HEIGHT`].
     fn max_height(window: &Window) -> f32 {
         let viewport = f32::from(window.viewport_size().height);
-        MIN_HEIGHT.max((viewport * 0.75).floor())
+        let cap = MIN_HEIGHT.max((viewport * 0.75).floor());
+        let room =
+            viewport - f32::from(crate::theme::TOPBAR_HEIGHT) - crate::composer::reserved_height();
+        cap.min(room.max(0.))
+    }
+
+    /// `clampDrawerHeight`: at least the minimum, then at most `max` (which wins).
+    fn clamp_height(height: f32, max: f32) -> f32 {
+        height.round().max(MIN_HEIGHT).min(max)
     }
 
     fn on_handle_down(
@@ -997,10 +1016,8 @@ impl Render for TerminalDrawer {
         }
         let theme = theme(cx).clone();
         let max = Self::max_height(window);
-        let height = self
-            .drag_height
-            .unwrap_or(state.height)
-            .clamp(MIN_HEIGHT, max);
+        let height = self.drag_height.unwrap_or(state.height);
+        let height = Self::clamp_height(height, max);
 
         if self.drag.is_some() {
             let entity = cx.entity();
@@ -1010,8 +1027,10 @@ impl Render for TerminalDrawer {
                 }
                 entity.update(cx, |this, cx| {
                     if let Some((start_y, start_height)) = this.drag {
-                        let next = (start_height + (start_y - f32::from(event.position.y)))
-                            .clamp(MIN_HEIGHT, Self::max_height(window));
+                        let next = Self::clamp_height(
+                            start_height + (start_y - f32::from(event.position.y)),
+                            Self::max_height(window),
+                        );
                         this.drag_height = Some(next);
                         cx.notify();
                     }

@@ -267,6 +267,13 @@ pub struct DiffPanel {
     pub menu: Option<Menu>,
     pub over_trigger: bool,
     pub menu_highlight: Option<usize>,
+    /// The open Turn or Commits submenu's keyboard highlight.
+    pub sub_highlight: Option<usize>,
+    /// The scope menu takes the keys while open (`Menu` focuses its popup).
+    pub menu_focus: FocusHandle,
+    pub focus_menu: bool,
+    /// The scope trigger's left edge in the window, for which side a submenu opens on.
+    pub scope_left: std::rc::Rc<std::cell::Cell<f32>>,
     pub commits: Commits,
     pub refs: Refs,
     pub ref_query: Entity<InputState>,
@@ -346,6 +353,10 @@ impl DiffPanel {
             menu: None,
             over_trigger: false,
             menu_highlight: None,
+            sub_highlight: None,
+            menu_focus: cx.focus_handle(),
+            focus_menu: false,
+            scope_left: std::rc::Rc::default(),
             commits: Commits::default(),
             refs: Refs::default(),
             ref_query,
@@ -1555,8 +1566,13 @@ impl DiffPanel {
                     "base" => Some(Menu::Base),
                     _ => None,
                 };
+                self.menu_highlight = None;
+                self.sub_highlight = None;
                 match self.menu {
-                    Some(Menu::Scope | Menu::Turns | Menu::Commits) => self.load_commits(cx),
+                    Some(Menu::Scope | Menu::Turns | Menu::Commits) => {
+                        self.focus_menu = true;
+                        self.load_commits(cx);
+                    }
                     Some(Menu::Base) => {
                         self.refs = Refs::default();
                         self.load_refs(cx);

@@ -489,7 +489,9 @@ impl Snapshot {
                 row.child(
                     div()
                         .min_w_0()
-                        .truncate()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis_start()
                         .opacity(0.7)
                         .line_height(px(16.))
                         .child(prev),
@@ -497,9 +499,12 @@ impl Snapshot {
                 .child(icon("pierre-diffs-arrow-right-short", px(16.), colors.fg))
             })
             .child(
+                // `[data-title] { direction: rtl }`: a long path keeps its file name.
                 div()
                     .min_w_0()
-                    .truncate()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis_start()
                     .line_height(px(16.))
                     .child(entry.path.clone()),
             );
