@@ -7,6 +7,7 @@
 //! wire-only omissions) is reproduced here explicitly.
 
 pub mod attachments;
+pub mod background_note;
 pub mod branch_name;
 pub mod checkpoints;
 pub mod commands;
