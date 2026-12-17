@@ -414,6 +414,46 @@ pub(crate) async fn logout(
     }
 }
 
+/// `tryHandlePromptCommand`: `/logout` sent to a provider that signs out from chat (Grok
+/// Build) signs it out; `false` for any other message.
+pub(crate) async fn try_handle_prompt_command(
+    providers: &Arc<Providers>,
+    instance_id: &str,
+    text: &str,
+    has_attachments: bool,
+    sent_by_person: bool,
+) -> Result<bool, SetupError> {
+    let is_logout_prompt = |controller: &Controller| {
+        matches!(controller, Controller::Cursor(_))
+            && !has_attachments
+            && crate::orchestration::title_prompt::js_trim(text) == "/logout"
+    };
+    let Lookup::Controller(found) = lookup(providers, instance_id) else {
+        return Ok(false);
+    };
+    if !is_logout_prompt(&found) {
+        return Ok(false);
+    }
+    if !sent_by_person {
+        return Err(SetupError::new(
+            "logout",
+            "Only a person can sign out of a provider from chat. Sign out in Settings.",
+        ));
+    }
+    let _changing = providers.auth.credential_changes.lock().await;
+    let controller = controller(providers, instance_id, "logout")?;
+    if !is_logout_prompt(&controller) {
+        return Ok(false);
+    }
+    check_shared_binding(providers, &controller, "logout")?;
+    let stop = stop_sessions(providers, &controller);
+    match controller {
+        Controller::Flow(flow) => flow.logout(stop).await,
+        Controller::Cursor(auth) => auth.logout(stop).await,
+    }?;
+    Ok(true)
+}
+
 /// `provider.auth.subscribe`.
 pub(crate) fn subscribe(
     providers: &Arc<Providers>,

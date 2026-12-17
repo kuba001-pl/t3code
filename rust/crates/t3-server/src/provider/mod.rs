@@ -46,6 +46,7 @@ pub mod pi;
 pub mod pi_adapter;
 pub mod pi_launch;
 pub mod pi_rpc;
+mod prompt_commands;
 mod registry_auth;
 pub(crate) mod setup;
 pub mod status;
@@ -655,6 +656,9 @@ impl Providers {
         let driver = str_field(&start.provider_thread, "driver")
             .unwrap_or("acpRegistry")
             .to_owned();
+        if prompt_commands::handle(self, &start, run_id).await? {
+            return Ok(());
+        }
         // A provider turn keeps the thread's MCP credential alive however long it goes unused.
         self.mcp.touch(&start.thread_id);
         // The baseline lands before the prompt, so the turn's own edits are what it diffs.
