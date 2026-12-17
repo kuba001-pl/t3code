@@ -4,6 +4,7 @@
 
 mod adf;
 mod github;
+mod gitlab;
 mod jira;
 mod linear;
 mod linear_docs;
@@ -1134,7 +1135,7 @@ fn canonical_workspace(kind: Kind, issue_url: &Value) -> Option<String> {
     match kind {
         Kind::Linear => linear::parse_issue_url(&url).map(|l| l.workspace),
         Kind::Jira => jira::parse_issue_url(&url).map(|l| l.workspace),
-        Kind::GitHub => None,
+        Kind::GitHub | Kind::GitLab => None,
     }
 }
 
