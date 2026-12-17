@@ -150,6 +150,9 @@ pub struct FilesPanel {
     pub zoom: Option<f32>,
     /// Showing the bare tree focuses its search field at the next frame.
     pub focus_search: bool,
+    /// A file opened by a click takes focus from the tree (the web focuses its editor).
+    pub code_focus: FocusHandle,
+    pub focus_code: bool,
     /// A tree row's right-click menu and the row it acts on.
     pub row_menu: Option<(crate::context_menu::MenuState, Row)>,
     tasks: Vec<Task<()>>,
@@ -220,6 +223,8 @@ impl FilesPanel {
             copied: false,
             zoom: None,
             focus_search: false,
+            code_focus: cx.focus_handle(),
+            focus_code: false,
             row_menu: None,
             tasks: Vec::new(),
             _subscriptions: subscriptions,
@@ -696,13 +701,27 @@ impl FilesPanel {
             }
             let state = match result {
                 Ok(value) => {
-                    let contents = value["contents"].as_str().unwrap_or_default().to_owned();
-                    let text = Text::new(&requested, contents, &value);
-                    let count = text.lines.len();
-                    if this.code.item_count() != count {
-                        this.code.reset(count);
-                    }
-                    FileState::Text(Arc::new(text))
+                    // Highlighting a large file takes a while: it runs off the main thread.
+                    let generation = this.generation;
+                    let path = requested.clone();
+                    let build = cx
+                        .background_spawn(async move { Text::new(&path, &value) });
+                    this.tasks.retain(|task| !task.is_ready());
+                    this.tasks.push(cx.spawn(async move |this, cx| {
+                        let text = build.await;
+                        let _ = this.update(cx, |this, cx| {
+                            if this.generation != generation {
+                                return;
+                            }
+                            let count = text.lines.len();
+                            if this.code.item_count() != count {
+                                this.code.reset(count);
+                            }
+                            this.set_file_state(&requested, FileState::Text(Arc::new(text)));
+                            cx.notify();
+                        });
+                    }));
+                    return;
                 }
                 Err(CallError::Failed(error)) if failure(&error) == Some("path_not_file") => {
                     FileState::Folder
@@ -724,10 +743,7 @@ impl FilesPanel {
                     }
                 }
             };
-            if let Some(file) = this.file.as_mut() {
-                file.state = state;
-            }
-            let _ = cx;
+            this.set_file_state(&requested, state);
         });
     }
 
@@ -749,7 +765,7 @@ impl FilesPanel {
         self.call("assets.createUrl", payload, cx, move |this, result, cx| {
             let Some(url) = result
                 .ok()
-                .and_then(|value| value["url"].as_str().map(str::to_owned))
+                .and_then(|value| value["relativeUrl"].as_str().map(str::to_owned))
                 .and_then(|url| base.join(&url).ok())
             else {
                 this.set_file_state(&requested, image_error());
@@ -995,7 +1011,7 @@ impl FilesPanel {
             session.rpc("assets.createUrl", payload, cx, move |_, result, cx| {
                 let Some(url) = result
                     .ok()
-                    .and_then(|value| value["url"].as_str().map(str::to_owned))
+                    .and_then(|value| value["relativeUrl"].as_str().map(str::to_owned))
                     .and_then(|url| base.join(&url).ok())
                 else {
                     failed(cx, "The file could not be loaded. Try again.");
@@ -1124,6 +1140,8 @@ impl FilesPanel {
                     .into_iter()
                     .find(|row| row.path == arg)
                     .ok_or("no such row")?;
+                self.focus.focus(window, cx);
+                self.focus_code = !row.dir && !is_image(&row.path);
                 self.activate(&row, false, cx);
             }
             "key" => {
@@ -1135,6 +1153,13 @@ impl FilesPanel {
                 .update(cx, |input, cx| input.set_value(arg.to_owned(), window, cx)),
             "explorer" => self.toggle_explorer(cx),
             "toggle-all" => self.toggle_all(cx),
+            "collapse" => {
+                self.expand_all = false;
+                self.expanded.clear();
+                self.cursor = None;
+                self.selected = None;
+                self.save_expanded(cx);
+            }
             "wrap" => self.wrap_override = Some(arg != "off"),
             "crumb" => self.open_crumb_menu(arg, cx),
             "refresh" => self.refresh(cx),
@@ -1163,7 +1188,8 @@ impl FilesPanel {
 }
 
 impl Text {
-    fn new(path: &str, contents: String, value: &Value) -> Self {
+    fn new(path: &str, value: &Value) -> Self {
+        let contents = value["contents"].as_str().unwrap_or_default().to_owned();
         let mut lines: Vec<String> = contents.split('\n').map(str::to_owned).collect();
         for line in &mut lines {
             if line.ends_with('\r') {
@@ -1172,7 +1198,7 @@ impl Text {
         }
         // Pierre's editor shows the empty line after a final newline.
         let names = crate::highlight::syntax_for_path(path)
-            .map(|syntax| crate::diff::view::line_names(syntax, &lines))
+            .map(|syntax| crate::diff::view::line_names(syntax, &lines, true))
             .unwrap_or_default();
         Self {
             lines,

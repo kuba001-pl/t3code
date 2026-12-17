@@ -5,6 +5,8 @@
 
 use std::sync::Arc;
 
+use gpui_kit::base::input::HighlightStyleResolver;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -66,6 +68,26 @@ struct CodeColors {
     active_bg: Hsla,
     active_number_bg: Hsla,
     active_number: Hsla,
+    /// `variable.parameter` in `@pierre/highlights`' theme.
+    parameter: Hsla,
+}
+
+/// The diff's palette plus the editor's parameter colour.
+struct EditorPalette {
+    inner: Arc<dyn HighlightStyleResolver>,
+    parameter: Hsla,
+}
+
+impl HighlightStyleResolver for EditorPalette {
+    fn style(&self, name: &str) -> Option<gpui_kit::HighlightStyle> {
+        if name == "variable.parameter" {
+            return Some(gpui_kit::HighlightStyle {
+                color: Some(self.parameter),
+                ..Default::default()
+            });
+        }
+        self.inner.style(name)
+    }
 }
 
 impl CodeColors {
@@ -77,14 +99,16 @@ impl CodeColors {
                 active_bg: rgb(0x1a_23_2e).into(),
                 active_number_bg: rgb(0x1a_23_2e).into(),
                 active_number: rgb(0x53_af_ff).into(),
+                parameter: rgb(0xa3_a3_a3).into(),
             }
         } else {
             Self {
-                bg: rgb(0xf8_f8_f8).into(),
-                number: rgb(0x55_55_55).into(),
-                active_bg: rgb(0xe6_ef_fb).into(),
-                active_number_bg: rgb(0xe6_ef_fb).into(),
-                active_number: rgb(0x14_74_e0).into(),
+                bg: rgb(0xff_ff_ff).into(),
+                number: rgb(0x56_56_56).into(),
+                active_bg: rgb(0xe6_f0_ff).into(),
+                active_number_bg: rgb(0xe6_f0_ff).into(),
+                active_number: rgb(0x20_64_9e).into(),
+                parameter: rgb(0x4b_4b_4b).into(),
             }
         }
     }
@@ -171,6 +195,7 @@ impl FilesPanel {
             .is_some_and(|entries| entries.iter().any(|e| e.dir));
         let collapses = self.all_expanded();
         let focused = self.focus.contains_focused(window, cx);
+        let search_focused = gpui_kit::Focusable::focus_handle(self.search.read(cx), cx).is_focused(window);
         let subheader = div()
             .flex()
             .flex_none()
@@ -195,10 +220,37 @@ impl FilesPanel {
             .child(
                 div()
                     .id("files-search")
+                    .relative()
+                    .flex()
+                    .items_center()
                     .flex_1()
                     .min_w_0()
                     .h(px(28.))
+                    .rounded(px(8.))
+                    .border_1()
                     .text_sm()
+                    // `InputGroup variant="ghost"`: no chrome until hovered or focused, then the
+                    // ring border with its 3px inset ring at 24%.
+                    .map(|field| {
+                        if search_focused {
+                            field
+                                .border_color(theme.ring)
+                                .bg(theme.background)
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .rounded(px(7.))
+                                        .border(px(3.))
+                                        .border_color(theme.ring.opacity(0.24)),
+                                )
+                        } else {
+                            let hover = theme.muted.opacity(0.4);
+                            field
+                                .border_color(gpui_kit::transparent_black())
+                                .hover(move |style| style.bg(hover))
+                        }
+                    })
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key == "escape" {
                             if this.query.is_empty() {
@@ -215,10 +267,9 @@ impl FilesPanel {
                     }))
                     .child(
                         Input::new(&self.search)
-                            .appearance(true)
-                            .bordered(true)
-                            .h(px(28.))
-                            .rounded(px(8.)),
+                            .appearance(false)
+                            .small()
+                            .px(px(9.)),
                     ),
             )
             .when(has_folders, |header| {
@@ -883,7 +934,10 @@ impl FilesPanel {
         let wrap = self.word_wrap(cx);
         let digits = text.lines.len().max(1).to_string().len() as f32;
         let number_w = 25.4 + CH * digits;
-        let palette = crate::diff::DiffPanel::palette(cx);
+        let palette = EditorPalette {
+            inner: crate::diff::DiffPanel::palette(cx),
+            parameter: colors.parameter,
+        };
         let text = text.clone();
         let last = text.lines.len().saturating_sub(1);
         let active = self.active_line;
@@ -894,6 +948,7 @@ impl FilesPanel {
         div()
             .id("files-code")
             .group("files-code")
+            .track_focus(&self.code_focus)
             .relative()
             .flex_1()
             .min_w_0()
@@ -906,7 +961,7 @@ impl FilesPanel {
                 list(state.clone(), move |index, _, _| {
                     let line = text.lines.get(index).map(String::as_str).unwrap_or("");
                     let names = text.names.get(index).map_or(&[][..], Vec::as_slice);
-                    let content = crate::diff::view::highlighted(line, names, &[], colors.bg, palette.as_ref());
+                    let content = crate::diff::view::highlighted(line, names, &[], colors.bg, &palette);
                     let is_active = index + 1 == active;
                     let panel = panel.clone();
                     let scroll_panel = panel.clone();
@@ -945,16 +1000,17 @@ impl FilesPanel {
                             })
                         })
                         .child(
+                            // The gutter's caret-line band stops 2px short of the text's.
                             div()
                                 .flex()
                                 .w_full()
                                 .min_h(px(LINE_HEIGHT))
-                                .when(is_active, |row| row.bg(colors.active_bg))
                                 .child(
                                     div()
                                         .flex_none()
-                                        .w(px(number_w))
-                                        .pr(px(CH))
+                                        .w(px(number_w - 2.))
+                                        .mr(px(2.))
+                                        .pr(px(CH - 2.))
                                         .text_right()
                                         .when(is_active, |n| n.bg(colors.active_number_bg))
                                         .text_color(if is_active {
@@ -969,7 +1025,7 @@ impl FilesPanel {
                                         .flex_1()
                                         .min_w_0()
                                         .pl(px(CH))
-                                        .pr(px(CH))
+                                        .when(is_active, |cell| cell.bg(colors.active_bg))
                                         .when(!wrap, |cell| cell.overflow_hidden().whitespace_nowrap())
                                         .child(
                                             div()
@@ -1302,13 +1358,15 @@ fn row_element(
         icon(glyph, px(16.), rgb(if theme.is_dark() { dark } else { light }).into())
             .into_any_element()
     };
-    let ring = theme.ring;
+    // Pierre trees draw focus in its own blue (`--trees-focus-ring-color`), not the theme ring.
+    let ring: Hsla = rgb(0x00_9f_ff).into();
     let activate = row.clone();
     let open_kept = row.clone();
     let click_panel = panel.clone();
     div()
         .id(("file-row", index))
         .relative()
+        .w_full()
         .flex()
         .items_center()
         .gap(px(ICON_GAP))
@@ -1323,10 +1381,10 @@ fn row_element(
             fg
         })
         .cursor_pointer()
-        .when(state.selected, |r| r.bg(fg.opacity(0.12)))
         .when(state.focused, |r| {
             r.border_1().border_color(ring).bg(ring.opacity(0.1)).pl(px(indent - 1.))
         })
+        .when(state.selected, |r| r.bg(fg.opacity(0.12)))
         .when(!state.selected && !state.focused, |r| r.hover(move |s| s.bg(hover)))
         .when(state.guide, |r| {
             r.child(
@@ -1360,6 +1418,7 @@ fn row_element(
                 if kept && row.dir {
                     return;
                 }
+                this.focus_code = !row.dir && !super::is_image(&row.path);
                 this.activate(&row, kept, cx);
             });
         })
@@ -1383,6 +1442,9 @@ impl Render for FilesPanel {
         let theme = theme(cx).clone();
         if std::mem::take(&mut self.focus_search) {
             self.search.update(cx, |input, cx| input.focus(window, cx));
+        }
+        if std::mem::take(&mut self.focus_code) {
+            window.focus(&self.code_focus, cx);
         }
         if let Some((start_x, start_width)) = self.explorer_drag {
             let entity = cx.entity();

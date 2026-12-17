@@ -1256,7 +1256,7 @@ impl DiffPanel {
                 if let Some(syntax) = crate::highlight::syntax_for_path(&path) {
                     let job = cx.background_executor().spawn({
                         let contents = contents.clone();
-                        async move { view::line_names(syntax, &contents.new) }
+                        async move { view::line_names(syntax, &contents.new, false) }
                     });
                     let key = key.clone();
                     this.tasks.push(cx.spawn(async move |this, cx| {
