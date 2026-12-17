@@ -1004,6 +1004,138 @@ pub async fn list_thread_pull_requests(
     }))
 }
 
+/// The `message` of a pull request service error.
+fn service_error_message(error: &Value) -> String {
+    let field = |key: &str| error[key].as_str().map(str::to_owned);
+    match error["_tag"].as_str().unwrap_or_default() {
+        "PullRequestOperationError" => format!(
+            "Pull request operation {} failed: {}",
+            field("operation").unwrap_or_default(),
+            field("detail").unwrap_or_default()
+        ),
+        "PullRequestUnavailableError" => match error["reason"].as_str().unwrap_or_default() {
+            "cli-missing" => field("requirement").unwrap_or_else(|| {
+                "The tool this host is read through is not installed or set up.".into()
+            }),
+            "cli-unauthenticated" => field("requirement")
+                .unwrap_or_else(|| "This host has no working credentials.".into()),
+            "provider-unsupported" => {
+                "Change requests cannot be browsed for this project's host yet.".into()
+            }
+            _ => match field("host") {
+                Some(host) => format!(
+                    "No project in T3 Code is on {host}. Add any {host} project to read its change requests."
+                ),
+                None => format!(
+                    "{} is not a project in T3 Code. Add it as a project to read its change requests.",
+                    field("repository").unwrap_or_else(|| "This repository".into())
+                ),
+            },
+        },
+        _ => field("message")
+            .or_else(|| field("detail"))
+            .unwrap_or_default(),
+    }
+}
+
+/// `forgeFailure`.
+fn forge_failure(error: &Value) -> Value {
+    json!({"_tag": "PullRequestForgeError", "detail": service_error_message(error)})
+}
+
+/// `listCursors.decode`: base64url JSON of a record of non-blank strings.
+fn decode_list_cursors(cursor: &str) -> Option<serde_json::Map<String, Value>> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(cursor.trim_end_matches('='))
+        .ok()?;
+    let Value::Object(map) = serde_json::from_slice::<Value>(&bytes).ok()? else {
+        return None;
+    };
+    map.iter()
+        .all(|(key, value)| {
+            !key.trim().is_empty()
+                && key.trim() == key
+                && value.as_str().is_some_and(|v| {
+                    !v.trim().is_empty() && v.trim() == v && v.encode_utf16().count() <= 4096
+                })
+        })
+        .then_some(map)
+}
+
+fn encode_list_cursors(cursors: &Value) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(cursors.to_string())
+}
+
+pub async fn pull_request_list(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
+    let thread = require_thread(state, caller, None, "PullRequestForgeError").await?;
+    let cursors = match text(args, "cursor") {
+        None => None,
+        Some(cursor) => Some(
+            decode_list_cursors(cursor)
+                .ok_or_else(|| json!({"_tag": "PullRequestCursorInvalidError"}))?,
+        ),
+    };
+    let input = crate::forge::pr_list::ListInput {
+        state: text(args, "state").unwrap_or("open").to_owned(),
+        involvement: Some(text(args, "involvement").unwrap_or("all").to_owned()),
+        filters: None,
+        project_id: thread["projectId"].as_str().map(str::to_owned),
+        project_ids: None,
+        host: None,
+        limit: Some(args["limit"].as_u64().unwrap_or(30)),
+        query: text(args, "query").map(str::to_owned),
+        cursors,
+    };
+    let listed = crate::forge::pr_list::list(state, input)
+        .await
+        .map_err(|error| forge_failure(&error))?;
+    let entries = listed["entries"].as_array().cloned().unwrap_or_default();
+    if entries.is_empty()
+        && let Some(failure) = listed["errors"]
+            .as_array()
+            .and_then(|errors| errors.first())
+    {
+        let mut error = json!({
+            "_tag": "PullRequestForgeError",
+            "detail": failure["message"].as_str().unwrap_or_default(),
+        });
+        if failure["reason"].is_string() {
+            error["reason"] = failure["reason"].clone();
+        }
+        return Err(error);
+    }
+    let null_or = |value: &Value| {
+        if value.is_null() {
+            Value::Null
+        } else {
+            value.clone()
+        }
+    };
+    let next_cursor = match listed["nextCursors"].as_object() {
+        Some(cursors) if !cursors.is_empty() => json!(encode_list_cursors(&listed["nextCursors"])),
+        _ => Value::Null,
+    };
+    ok(json!({
+        "pullRequests": entries.iter().map(|entry| json!({
+            "number": entry["number"],
+            "title": entry["title"],
+            "url": entry["url"],
+            "author": null_or(&entry["author"]["login"]),
+            "headBranch": entry["headBranch"],
+            "baseBranch": entry["baseBranch"],
+            "state": entry["state"],
+            "isDraft": entry["isDraft"],
+            "reviewDecision": null_or(&entry["reviewDecision"]),
+            "checksState": null_or(&entry["checksState"]),
+            "updatedAt": entry["updatedAt"],
+        })).collect::<Vec<_>>(),
+        "truncated": listed["truncated"],
+        "nextCursor": next_cursor,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
