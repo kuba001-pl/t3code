@@ -188,6 +188,8 @@ pub struct RightPanel {
     /// The terminal drawer's state, for its toggle (set by the workspace).
     pub terminal_open: bool,
     pub terminal_available: bool,
+    /// A confirm dialog is up (set by the workspace).
+    pub modal_open: bool,
 }
 
 impl Focusable for RightPanel {
@@ -260,6 +262,7 @@ impl RightPanel {
             drag_width: None,
             terminal_open: false,
             terminal_available: false,
+            modal_open: false,
         }
     }
 
@@ -530,7 +533,9 @@ impl RightPanel {
                 if trail == path {
                     state.trails.remove(target.id());
                 } else {
-                    state.trails.insert(target.id().to_owned(), trail.to_owned());
+                    state
+                        .trails
+                        .insert(target.id().to_owned(), trail.to_owned());
                 }
             }
             state.active = Some(target);
@@ -815,7 +820,9 @@ impl RightPanel {
                             .group_hover(group, Styled::visible)
                             .child(icon("x", px(12.), theme.foreground)),
                     )
-                    .tooltip(tip(close_label))
+                    // GPUI keeps a tooltip up while the pointer is inside its trigger, even
+                    // under a dialog opened from the keyboard; the web's closes with the dialog.
+                    .when(!self.modal_open, |close| close.tooltip(tip(close_label)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.close_surface(surface.clone(), cx);

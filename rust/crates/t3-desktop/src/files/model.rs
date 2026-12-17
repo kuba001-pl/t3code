@@ -243,7 +243,10 @@ pub fn search_rows(
         }
     }
     let mut shown = Listings::default();
-    for entry in known.values().filter(|entry| visible.contains(entry.path.as_str())) {
+    for entry in known
+        .values()
+        .filter(|entry| visible.contains(entry.path.as_str()))
+    {
         shown
             .children
             .entry(parent_of(&entry.path).to_owned())
@@ -318,10 +321,7 @@ mod tests {
             .iter()
             .map(|row| (row.label.as_str(), row.depth))
             .collect();
-        assert_eq!(
-            labels,
-            [("a/b", 0), ("c.ts", 1), ("d.ts", 1), ("z.md", 0)]
-        );
+        assert_eq!(labels, [("a/b", 0), ("c.ts", 1), ("d.ts", 1), ("z.md", 0)]);
     }
 
     #[test]

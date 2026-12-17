@@ -81,16 +81,10 @@ pub fn parse_names(syntax: &SyntaxReference, text: &str, parameters: bool) -> Na
             return;
         }
         // The innermost scope that names something wins: a string's quotes colour as the string.
-        let name = scopes
-            .scopes
-            .iter()
-            .rev()
-            .find_map(|scope| {
-                (*names
-                    .entry(*scope)
-                    .or_insert_with(|| semantic_name(*scope)))
+        let name = scopes.scopes.iter().rev().find_map(|scope| {
+            (*names.entry(*scope).or_insert_with(|| semantic_name(*scope)))
                 .filter(|name| parameters || *name != "variable.parameter")
-            });
+        });
         let mut add = |range: Range<usize>, name: &'static str| match highlights.last_mut() {
             Some((last, last_name)) if last.end == range.start && *last_name == name => {
                 last.end = range.end;

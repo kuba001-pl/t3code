@@ -190,7 +190,8 @@ impl FilesPanel {
             .is_some_and(|entries| entries.iter().any(|e| e.dir));
         let collapses = self.all_expanded();
         let focused = self.focus.contains_focused(window, cx);
-        let search_focused = gpui_kit::Focusable::focus_handle(self.search.read(cx), cx).is_focused(window);
+        let search_focused =
+            gpui_kit::Focusable::focus_handle(self.search.read(cx), cx).is_focused(window);
         let subheader = div()
             .flex()
             .flex_none()
@@ -228,17 +229,14 @@ impl FilesPanel {
                     // ring border with its 3px inset ring at 24%.
                     .map(|field| {
                         if search_focused {
-                            field
-                                .border_color(theme.ring)
-                                .bg(theme.background)
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .rounded(px(7.))
-                                        .border(px(3.))
-                                        .border_color(theme.ring.opacity(0.24)),
-                                )
+                            field.border_color(theme.ring).bg(theme.background).child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .rounded(px(7.))
+                                    .border(px(3.))
+                                    .border_color(theme.ring.opacity(0.24)),
+                            )
                         } else {
                             let hover = theme.muted.opacity(0.4);
                             field
@@ -319,14 +317,16 @@ impl FilesPanel {
             body = body.child(status("Loading files…".into(), theme.muted_foreground));
         }
         if no_matches {
-            body = body.when(ready && !self.search_pending, |body| body.child(
-                div()
-                    .px_3()
-                    .py_4()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("No matching files."),
-            ));
+            body = body.when(ready && !self.search_pending, |body| {
+                body.child(
+                    div()
+                        .px_3()
+                        .py_4()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("No matching files."),
+                )
+            });
         } else {
             // A search shows its first match focused while typing goes on (`focusCandidate`).
             let ring = focused || (searching && search_focused);
@@ -413,13 +413,11 @@ impl FilesPanel {
                                         && cursor.as_deref() == Some(row.path.as_str()),
                                     menu: menu_row.as_deref() == Some(row.path.as_str()),
                                     loading: row.dir && row.expanded && loading.contains(&row.path),
-                                    guide: guide_parent.as_ref().is_some_and(
-                                        |(parent, depth)| {
-                                            row.depth == *depth
-                                                && *depth > 0
-                                                && super::model::parent_of(&row.path) == parent
-                                        },
-                                    ),
+                                    guide: guide_parent.as_ref().is_some_and(|(parent, depth)| {
+                                        row.depth == *depth
+                                            && *depth > 0
+                                            && super::model::parent_of(&row.path) == parent
+                                    }),
                                 },
                                 &theme,
                                 panel.clone(),
@@ -541,12 +539,14 @@ impl FilesPanel {
             Some(FileState::Text(text)) => Some(text.clone()),
             _ => None,
         };
-        let is_folder = matches!(file.map(|f| &f.state), Some(FileState::Folder))
-            || self.target.path.is_none();
+        let is_folder =
+            matches!(file.map(|f| &f.state), Some(FileState::Folder)) || self.target.path.is_none();
         let previewing = !is_folder;
         let wrap = self.word_wrap(cx);
         let markdown = name_of(&path).to_ascii_lowercase().ends_with(".md");
-        let copyable = text.as_ref().is_some_and(|text| !text.contents.is_empty() && !text.truncated);
+        let copyable = text
+            .as_ref()
+            .is_some_and(|text| !text.contents.is_empty() && !text.truncated);
         let savable = previewing
             && matches!(
                 file.map(|f| &f.state),
@@ -605,7 +605,11 @@ impl FilesPanel {
                     action(
                         "files-copy",
                         if self.copied { "check" } else { "copy" },
-                        if self.copied { "Copied" } else { "Copy contents" },
+                        if self.copied {
+                            "Copied"
+                        } else {
+                            "Copy contents"
+                        },
                         None,
                         theme,
                     )
@@ -874,8 +878,12 @@ impl FilesPanel {
                         icon("folder", px(16.), theme.muted_foreground).into_any_element()
                     } else {
                         let (glyph, light, dark) = crate::file_icons::file_icon(&entry.path);
-                        icon(glyph, px(16.), rgb(if theme.is_dark() { dark } else { light }).into())
-                            .into_any_element()
+                        icon(
+                            glyph,
+                            px(16.),
+                            rgb(if theme.is_dark() { dark } else { light }).into(),
+                        )
+                        .into_any_element()
                     };
                     rows.push(
                         item(SharedString::from(format!("crumb-entry-{index}")))
@@ -956,7 +964,13 @@ impl FilesPanel {
         };
         let panel = cx.entity().downgrade();
         let scroll_x = self.scroll_x;
-        let widest = text.lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as f32 * CH;
+        let widest = text
+            .lines
+            .iter()
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(0) as f32
+            * CH;
         let state = self.code.clone();
         div()
             .id("files-code")
@@ -974,7 +988,8 @@ impl FilesPanel {
                 list(state.clone(), move |index, _, _| {
                     let line = text.lines.get(index).map(String::as_str).unwrap_or("");
                     let names = text.names.get(index).map_or(&[][..], Vec::as_slice);
-                    let content = crate::diff::view::highlighted(line, names, &[], colors.bg, &palette);
+                    let content =
+                        crate::diff::view::highlighted(line, names, &[], colors.bg, &palette);
                     let is_active = index + 1 == active;
                     let panel = panel.clone();
                     let scroll_panel = panel.clone();
@@ -1039,10 +1054,14 @@ impl FilesPanel {
                                         .min_w_0()
                                         .pl(px(CH))
                                         .when(is_active, |cell| cell.bg(colors.active_bg))
-                                        .when(!wrap, |cell| cell.overflow_hidden().whitespace_nowrap())
+                                        .when(!wrap, |cell| {
+                                            cell.overflow_hidden().whitespace_nowrap()
+                                        })
                                         .child(
                                             div()
-                                                .when(!wrap, |t| t.ml(px(-scroll_x)).whitespace_nowrap())
+                                                .when(!wrap, |t| {
+                                                    t.ml(px(-scroll_x)).whitespace_nowrap()
+                                                })
                                                 .child(content),
                                         ),
                                 ),
@@ -1055,12 +1074,22 @@ impl FilesPanel {
     }
 
     /// `PreviewImageContent`: the size and zoom row, then the image fitted with 16px around it.
-    fn image(&mut self, picture: &Arc<Picture>, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn image(
+        &mut self,
+        picture: &Arc<Picture>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let fit = self.image_fit(picture);
         let scale = self.zoom.unwrap_or(fit);
         let hover = theme.accent;
-        let zoom_button = |id: &'static str, glyph: &'static str, label: &'static str, pressed: Option<bool>, enabled: bool| {
-            action(id, glyph, label, pressed, theme).when(!enabled, |b| b.opacity(0.64).cursor_default())
+        let zoom_button = |id: &'static str,
+                           glyph: &'static str,
+                           label: &'static str,
+                           pressed: Option<bool>,
+                           enabled: bool| {
+            action(id, glyph, label, pressed, theme)
+                .when(!enabled, |b| b.opacity(0.64).cursor_default())
         };
         let width = picture.width as f32 * scale;
         let height = picture.height as f32 * scale;
@@ -1091,7 +1120,11 @@ impl FilesPanel {
                     .border_color(theme.border.opacity(0.6))
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(format!("{} × {}", group_digits(picture.width), group_digits(picture.height)))
+                    .child(format!(
+                        "{} × {}",
+                        group_digits(picture.width),
+                        group_digits(picture.height)
+                    ))
                     .child(
                         div()
                             .flex()
@@ -1119,18 +1152,34 @@ impl FilesPanel {
                                     })),
                             )
                             .child(
-                                zoom_button("zoom-fit", "scan", "Fit image", Some(self.zoom.is_none()), true)
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                zoom_button(
+                                    "zoom-fit",
+                                    "scan",
+                                    "Fit image",
+                                    Some(self.zoom.is_none()),
+                                    true,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
                                         this.zoom = None;
                                         cx.notify();
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
-                                zoom_button("zoom-actual", "maximize", "Actual image size", Some(self.zoom == Some(1.)), true)
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                zoom_button(
+                                    "zoom-actual",
+                                    "maximize",
+                                    "Actual image size",
+                                    Some(self.zoom == Some(1.)),
+                                    true,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
                                         this.zoom = Some(1.);
                                         cx.notify();
-                                    })),
+                                    },
+                                )),
                             ),
                     ),
             )
@@ -1188,7 +1237,9 @@ impl FilesPanel {
             FileState::Text(text) => Body::Text(text.clone()),
             FileState::Image(picture) => Body::Image(picture.clone()),
             FileState::Folder => Body::Folder,
-            FileState::Error { message, attempted } => Body::Error(message.clone(), attempted.clone()),
+            FileState::Error { message, attempted } => {
+                Body::Error(message.clone(), attempted.clone())
+            }
         });
         let _ = window;
         match state {
@@ -1370,8 +1421,12 @@ fn row_element(
         .into_any_element()
     } else {
         let (glyph, light, dark) = crate::file_icons::file_icon(&row.path);
-        icon(glyph, px(16.), rgb(if theme.is_dark() { dark } else { light }).into())
-            .into_any_element()
+        icon(
+            glyph,
+            px(16.),
+            rgb(if theme.is_dark() { dark } else { light }).into(),
+        )
+        .into_any_element()
     };
     // Pierre trees draw focus in its own blue (`--trees-focus-ring-color`), not the theme ring.
     let ring: Hsla = rgb(0x00_9f_ff).into();
@@ -1401,7 +1456,9 @@ fn row_element(
         })
         .when(state.menu, |r| r.bg(ring.opacity(0.08)))
         .when(state.selected, |r| r.bg(fg.opacity(0.12)))
-        .when(!state.selected && !state.focused && !state.menu, |r| r.hover(move |s| s.bg(hover)))
+        .when(!state.selected && !state.focused && !state.menu, |r| {
+            r.hover(move |s| s.bg(hover))
+        })
         .when(state.guide, |r| {
             r.child(
                 div()
@@ -1416,19 +1473,16 @@ fn row_element(
         .child(glyph)
         .child(
             // A merged chain's segments, `" / "` apart with Pierre's 2px gaps.
-            div()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(2.))
-                .children(row.label.split('/').enumerate().map(|(index, segment)| {
+            div().flex().flex_1().min_w_0().gap(px(2.)).children(
+                row.label.split('/').enumerate().map(|(index, segment)| {
                     div()
                         .flex()
                         .min_w_0()
                         .gap(px(2.))
                         .when(index > 0, |part| part.child(div().flex_none().child("/")))
                         .child(div().min_w_0().truncate().child(segment.to_owned()))
-                })),
+                }),
+            ),
         )
         .on_mouse_down(MouseButton::Right, {
             let row = row.clone();
@@ -1443,7 +1497,11 @@ fn row_element(
         })
         .on_click(move |event, window, cx| {
             let kept = event.click_count() >= 2;
-            let row = if kept { open_kept.clone() } else { activate.clone() };
+            let row = if kept {
+                open_kept.clone()
+            } else {
+                activate.clone()
+            };
             let _ = click_panel.update(cx, |this, cx| {
                 window.focus(&this.focus, cx);
                 if kept && row.dir {
@@ -1489,7 +1547,8 @@ impl Render for FilesPanel {
                 entity.update(cx, |this, cx| {
                     let row = f32::from(this.panel_width.get().unwrap_or(px(540.)));
                     let max = (row - 256.).clamp(160., 560.);
-                    let next = (start_width + (start_x - f32::from(event.position.x))).clamp(160., max);
+                    let next =
+                        (start_width + (start_x - f32::from(event.position.x))).clamp(160., max);
                     this.explorer_drag_width = Some(next);
                     cx.notify();
                 });
@@ -1509,7 +1568,10 @@ impl Render for FilesPanel {
             });
         }
         let folder = self.target.path.is_none()
-            || matches!(self.file.as_ref().map(|f| &f.state), Some(FileState::Folder));
+            || matches!(
+                self.file.as_ref().map(|f| &f.state),
+                Some(FileState::Folder)
+            );
         let header = !folder || self.target.trail.is_some() || self.target.path.is_some();
         let width_cell = self.panel_width.clone();
         let entity = cx.entity().downgrade();
@@ -1543,14 +1605,24 @@ impl Render for FilesPanel {
         }
         let body = self.file_body(window, cx);
         let explorer = self.explorer_open.then(|| self.explorer(window, cx));
-        root.child(self.subheader(&theme, cx)).children(self.row_menu(&theme, cx)).child(
-            div()
-                .flex()
-                .flex_1()
-                .min_h_0()
-                .overflow_hidden()
-                .child(div().flex().flex_col().flex_1().min_w_0().min_h_0().child(body))
-                .children(explorer),
-        )
+        root.child(self.subheader(&theme, cx))
+            .children(self.row_menu(&theme, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(body),
+                    )
+                    .children(explorer),
+            )
     }
 }

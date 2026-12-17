@@ -762,10 +762,17 @@ impl Composer {
     /// `insertTextAtEnd(text, {ensureLeadingBoundary})`: a space first unless one is there.
     pub fn insert_at_end(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let value = self.input.read(cx).value().to_string();
-        let boundary = value.chars().next_back().is_some_and(|c| !c.is_whitespace());
+        let boundary = value
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_whitespace());
         self.input.update(cx, |input, cx| {
             input.set_selected_range(value.len()..value.len(), cx);
-            input.insert(format!("{}{text}", if boundary { " " } else { "" }), window, cx);
+            input.insert(
+                format!("{}{text}", if boundary { " " } else { "" }),
+                window,
+                cx,
+            );
             input.focus(window, cx);
         });
         self.typed_answer(cx);

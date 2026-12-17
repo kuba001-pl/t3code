@@ -673,6 +673,13 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let modal = self.confirm.is_some();
+        if self.right_panel.read(cx).modal_open != modal {
+            self.right_panel.update(cx, |panel, cx| {
+                panel.modal_open = modal;
+                cx.notify();
+            });
+        }
         crate::frames::frame_started();
         let panel_open = self.right_panel.read(cx).is_open(cx);
         let panel_maximized = self.right_panel.read(cx).is_maximized(cx);

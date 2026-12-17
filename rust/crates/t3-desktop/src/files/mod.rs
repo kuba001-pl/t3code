@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    App, AppContext, Point, Context, Entity, EventEmitter, FocusHandle, Focusable, ListAlignment,
-    ListState, Pixels, Size, Subscription, Task, UniformListScrollHandle, Window, px,
+    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, ListAlignment,
+    ListState, Pixels, Point, Size, Subscription, Task, UniformListScrollHandle, Window, px,
 };
 use serde_json::{Value, json};
 use t3_client::CallError;
@@ -409,29 +409,34 @@ impl FilesPanel {
         }
         let dir = dir.to_owned();
         let payload = json!({"cwd": cwd, "directoryPath": dir});
-        self.call("projects.listEntries", payload, cx, move |this, result, cx| {
-            this.loading.remove(&dir);
-            match result {
-                Ok(value) => {
-                    let entries = value["entries"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Entry::from_json)
-                        .collect();
-                    this.listings.set(&dir, entries);
-                    if dir.is_empty() {
-                        this.list_error = None;
+        self.call(
+            "projects.listEntries",
+            payload,
+            cx,
+            move |this, result, cx| {
+                this.loading.remove(&dir);
+                match result {
+                    Ok(value) => {
+                        let entries = value["entries"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Entry::from_json)
+                            .collect();
+                        this.listings.set(&dir, entries);
+                        if dir.is_empty() {
+                            this.list_error = None;
+                        }
+                        this.after_listing(&dir, cx);
                     }
-                    this.after_listing(&dir, cx);
+                    Err(error) if dir.is_empty() => this.list_error = Some(error_message(&error)),
+                    // A folder that no longer lists closes (`requested` drops it).
+                    Err(_) => {
+                        this.expanded.remove(&dir);
+                    }
                 }
-                Err(error) if dir.is_empty() => this.list_error = Some(error_message(&error)),
-                // A folder that no longer lists closes (`requested` drops it).
-                Err(_) => {
-                    this.expanded.remove(&dir);
-                }
-            }
-        });
+            },
+        );
     }
 
     /// A listed folder: its only-child folder opens with it, expand-all reaches its children,
@@ -469,7 +474,12 @@ impl FilesPanel {
     /// Opens a path's folders and selects it (`loadFileAncestors` + the reveal effect).
     fn reveal(&mut self, path: &str, cx: &mut Context<Self>) {
         let mut ancestor = String::new();
-        for segment in path.split('/').collect::<Vec<_>>().split_last().map_or(&[][..], |(_, rest)| rest) {
+        for segment in path
+            .split('/')
+            .collect::<Vec<_>>()
+            .split_last()
+            .map_or(&[][..], |(_, rest)| rest)
+        {
             if !ancestor.is_empty() {
                 ancestor.push('/');
             }
@@ -539,26 +549,31 @@ impl FilesPanel {
         };
         self.search_pending = true;
         let payload = json!({"cwd": cwd, "query": query, "limit": SEARCH_LIMIT});
-        self.call("projects.searchEntries", payload, cx, move |this, result, _| {
-            if this.query.trim() != query {
-                return;
-            }
-            this.search_pending = false;
-            match result {
-                Ok(value) => {
-                    let entries = value["entries"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Entry::from_json)
-                        .collect();
-                    let truncated = value["truncated"].as_bool().unwrap_or(false);
-                    this.search_result = Some((query, entries, truncated));
-                    this.focus_first_match();
+        self.call(
+            "projects.searchEntries",
+            payload,
+            cx,
+            move |this, result, _| {
+                if this.query.trim() != query {
+                    return;
                 }
-                Err(error) => this.list_error = Some(error_message(&error)),
-            }
-        });
+                this.search_pending = false;
+                match result {
+                    Ok(value) => {
+                        let entries = value["entries"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Entry::from_json)
+                            .collect();
+                        let truncated = value["truncated"].as_bool().unwrap_or(false);
+                        this.search_result = Some((query, entries, truncated));
+                        this.focus_first_match();
+                    }
+                    Err(error) => this.list_error = Some(error_message(&error)),
+                }
+            },
+        );
     }
 
     pub fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -677,7 +692,12 @@ impl FilesPanel {
                 }
                 Some(row) => {
                     let depth = row.depth;
-                    index.and_then(|i| rows[..i].iter().rposition(|r| r.dir && r.depth + 1 == depth))
+                    index
+                        .and_then(|i| {
+                            rows[..i]
+                                .iter()
+                                .rposition(|r| r.dir && r.depth + 1 == depth)
+                        })
                         .or(index)
                 }
                 None => Some(0),
@@ -735,8 +755,7 @@ impl FilesPanel {
                     // Highlighting a large file takes a while: it runs off the main thread.
                     let generation = this.generation;
                     let path = requested.clone();
-                    let build = cx
-                        .background_spawn(async move { Text::new(&path, &value) });
+                    let build = cx.background_spawn(async move { Text::new(&path, &value) });
                     this.tasks.retain(|task| !task.is_ready());
                     this.tasks.push(cx.spawn(async move |this, cx| {
                         let text = build.await;
@@ -791,7 +810,8 @@ impl FilesPanel {
             return;
         };
         let absolute = format!("{}/{path}", cwd.trim_end_matches('/'));
-        let payload = json!({"resource": {"_tag": "media-file", "threadId": thread, "path": absolute}});
+        let payload =
+            json!({"resource": {"_tag": "media-file", "threadId": thread, "path": absolute}});
         let requested = path.clone();
         self.call("assets.createUrl", payload, cx, move |this, result, cx| {
             let Some(url) = result
@@ -926,7 +946,11 @@ impl FilesPanel {
 
     /// `FolderContentsMenu`: lists the crumb's folder.
     pub fn open_crumb_menu(&mut self, crumb: &str, cx: &mut Context<Self>) {
-        if self.crumb_menu.as_ref().is_some_and(|menu| menu.crumb == crumb) {
+        if self
+            .crumb_menu
+            .as_ref()
+            .is_some_and(|menu| menu.crumb == crumb)
+        {
             self.crumb_menu = None;
             cx.notify();
             return;
@@ -949,8 +973,10 @@ impl FilesPanel {
             return None;
         }
         let parent = model::parent_of(&menu.dir).to_owned();
-        (menu.crumb.is_empty() || parent == menu.crumb || parent.starts_with(&format!("{}/", menu.crumb)))
-            .then_some(parent)
+        (menu.crumb.is_empty()
+            || parent == menu.crumb
+            || parent.starts_with(&format!("{}/", menu.crumb)))
+        .then_some(parent)
     }
 
     /// The menu's keys (`Menu`): arrows, Home/End, Enter/Space, Escape, and Left to go back.
@@ -1020,25 +1046,30 @@ impl FilesPanel {
             return;
         };
         let payload = json!({"cwd": cwd, "directoryPath": dir});
-        self.call("projects.listEntries", payload, cx, move |this, result, _| {
-            let Some(menu) = this.crumb_menu.as_mut().filter(|menu| menu.dir == dir) else {
-                return;
-            };
-            menu.entries = Some(match result {
-                Ok(value) => {
-                    let mut entries: Vec<Entry> = value["entries"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Entry::from_json)
-                        .filter(|entry| model::parent_of(&entry.path) == dir)
-                        .collect();
-                    entries.sort_by(model::compare);
-                    Ok(entries)
-                }
-                Err(error) => Err(error_message(&error)),
-            });
-        });
+        self.call(
+            "projects.listEntries",
+            payload,
+            cx,
+            move |this, result, _| {
+                let Some(menu) = this.crumb_menu.as_mut().filter(|menu| menu.dir == dir) else {
+                    return;
+                };
+                menu.entries = Some(match result {
+                    Ok(value) => {
+                        let mut entries: Vec<Entry> = value["entries"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Entry::from_json)
+                            .filter(|entry| model::parent_of(&entry.path) == dir)
+                            .collect();
+                        entries.sort_by(model::compare);
+                        Ok(entries)
+                    }
+                    Err(error) => Err(error_message(&error)),
+                });
+            },
+        );
     }
 
     /// `navigateToFolder`: a breadcrumb moves this tab up to a folder, keeping the trail.
@@ -1179,7 +1210,8 @@ impl FilesPanel {
         match id {
             "open" | "reveal-in-folder" => {
                 if let Some(absolute) = self.absolute(&row.path) {
-                    let mut payload = serde_json::json!({"cwd": absolute, "editor": "file-manager"});
+                    let mut payload =
+                        serde_json::json!({"cwd": absolute, "editor": "file-manager"});
                     if id == "reveal-in-folder" {
                         payload["reveal"] = true.into();
                     }
@@ -1275,7 +1307,10 @@ impl FilesPanel {
                 let at = at.unwrap_or(Point::new(middle.width, middle.height));
                 self.open_row_menu(row, at, cx);
                 let picked = self.row_menu.as_ref().and_then(|(menu, _)| {
-                    menu.items.iter().find(|item| item.id == id).map(|item| item.id)
+                    menu.items
+                        .iter()
+                        .find(|item| item.id == id)
+                        .map(|item| item.id)
                 });
                 if let Some(id) = picked {
                     self.run_row_menu(id, window, cx);
@@ -1319,10 +1354,7 @@ fn failure(error: &RpcError) -> Option<&str> {
 
 fn error_message(error: &CallError) -> String {
     match error {
-        CallError::Failed(error) => error
-            .message()
-            .unwrap_or("An error occurred.")
-            .to_owned(),
+        CallError::Failed(error) => error.message().unwrap_or("An error occurred.").to_owned(),
         other => other.to_string(),
     }
 }
