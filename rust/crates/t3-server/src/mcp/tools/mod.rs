@@ -22,6 +22,7 @@ pub mod organize;
 pub mod project;
 pub mod project_clone;
 pub mod project_write;
+pub mod pr_forge;
 pub mod pull_requests;
 pub mod read;
 pub mod scheduled;
@@ -114,6 +115,13 @@ fn call<'a>(
             "read_pull_request_guide" => {
                 pull_requests::read_pull_request_guide(state, caller, &args).await
             }
+            "pull_request_read" => pr_forge::pull_request_read(state, caller, &args).await,
+            "pull_request_update" => pr_forge::pull_request_update(state, caller, &args).await,
+            "pull_request_respond" => pr_forge::pull_request_respond(state, caller, &args).await,
+            "pull_request_review" => pr_forge::pull_request_review(state, caller, &args).await,
+            "pull_request_merge" => pr_forge::pull_request_merge(state, caller, &args).await,
+            "ci_logs" => pr_forge::ci_logs(state, caller, &args).await,
+            "ci_rerun" => pr_forge::ci_rerun(state, caller, &args).await,
             _ => return environment_tools(state, caller, name, &args).await,
         })
     }

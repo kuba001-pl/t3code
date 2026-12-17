@@ -10,6 +10,7 @@ pub mod issue_trackers;
 pub mod issues;
 pub mod kinds;
 pub mod pr_actions;
+pub mod pr_checks;
 pub mod pr_activity;
 pub mod pr_detail;
 pub mod pr_details;

@@ -286,6 +286,17 @@ pub(super) async fn current_head(
     Ok(trimmed(&core.pr["headRefOid"]))
 }
 
+/// `getChangeRequestChecks`: a fresh read of the pull request's checks, past every cache.
+pub(super) async fn fresh_checks(
+    settings: &Value,
+    project: &ListProject,
+    number: u64,
+) -> Result<Vec<Value>, GitHubError> {
+    let (core, approvals) = read_checks(settings, project, number).await?;
+    let detail = to_detail(project, &core, approvals, None, crate::time::now_ms());
+    Ok(detail["checks"].as_array().cloned().unwrap_or_default())
+}
+
 /// `getViewerPermissions` with `includeUpdateBranch`: the core read's access, with whether the
 /// viewer may update the branch now.
 pub(super) async fn viewer_permissions_with_branch(
