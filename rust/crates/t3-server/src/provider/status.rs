@@ -287,8 +287,34 @@ impl Status {
         self.round.send_modify(|round| *round += 1);
     }
 
-    /// Probes every instance, writes the caches and returns the provider list.
+    /// Republishes the provider list (an update state changed).
+    pub fn publish(&self) {
+        self.round.send_modify(|round| *round += 1);
+    }
+
+    /// The provider list as clients see it.
+    pub fn providers(&self) -> Vec<Value> {
+        let settings = read_settings(&self.config.settings_path());
+        server_config::read_providers(&self.config.caches_dir(), &settings)
+    }
+
+    /// Probes every instance, writes the caches and returns the provider list. Like every
+    /// requested refresh, installer metadata resolves fresh.
     pub async fn refresh(&self) -> Vec<Value> {
+        self.refresh_only(None).await
+    }
+
+    /// The startup probe round: installer metadata resolved within the hour is reused.
+    pub async fn refresh_initial(&self) -> Vec<Value> {
+        self.probe(None, false).await
+    }
+
+    /// `refreshInstance`: probes one instance (all of them for `None`).
+    pub async fn refresh_only(&self, only: Option<&str>) -> Vec<Value> {
+        self.probe(only, true).await
+    }
+
+    async fn probe(&self, only: Option<&str>, fresh: bool) -> Vec<Value> {
         let _probing = self.probing.lock().await;
         let settings = read_settings(&self.config.settings_path());
         let caches = self.config.caches_dir();
@@ -299,7 +325,17 @@ impl Status {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
+        let enable_checks = settings
+            .get("enableProviderUpdateChecks")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let npm_cache = caches.join("npm");
+        let placeholders: Vec<Value> = placeholders
+            .into_iter()
+            .filter(|placeholder| only.is_none_or(|id| placeholder["instanceId"] == id))
+            .collect();
         let probes = placeholders.into_iter().map(|placeholder| {
+            let npm_cache = npm_cache.clone();
             let instance_id = str_field(&placeholder, "instanceId")
                 .unwrap_or_default()
                 .to_owned();
@@ -320,7 +356,15 @@ impl Status {
                 })
                 .unwrap_or_else(|| placeholder.clone());
             async move {
-                let snapshot = probe_instance(placeholder, &instance, &cwd).await;
+                let mut snapshot = probe_instance(placeholder, &instance, &cwd).await;
+                let driver = str_field(&snapshot, "driver").unwrap_or_default().to_owned();
+                if snapshot["enabled"] == true && super::maintenance::package_managed(&driver) && driver != "opencode" {
+                    let capabilities = super::maintenance::instance_capabilities(
+                        &instance_id, &driver, &instance, &npm_cache, None, fresh,
+                    )
+                    .await;
+                    super::maintenance::enrich(&mut snapshot, &capabilities, enable_checks, true).await;
+                }
                 let snapshot = super::status_merge::merge(Some(&previous), snapshot);
                 (instance_id, snapshot)
             }

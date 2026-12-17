@@ -797,7 +797,7 @@ pub(super) fn version_advisory(
         "canInstallVersion": false, "checkedAt": crate::time::now_iso(), "message": message})
 }
 
-fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
+pub(super) fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
     let parse = |text: &str| -> Option<(u64, u64, u64)> {
         let core = text
             .trim()

@@ -73,6 +73,15 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
         | "orchestration.launchThread"
         | "orchestration.forceStopThread"
         | "projects.mutate" => ("orchestration:operate", Kind::Unary),
+        "server.updateProvider" => ("providers:manage", Kind::Unary),
+        "server.searchAcpRegistry"
+        | "server.listAcpRegistrySessions"
+        | "server.listAcpRegistryProviders" => (READ, Kind::Unary),
+        "server.deleteAcpRegistrySession" => ("orchestration:operate", Kind::Unary),
+        "server.acceptAcpRegistryUrlAuth"
+        | "server.setAcpRegistryProvider"
+        | "server.disableAcpRegistryProvider"
+        | "server.logoutAcpRegistry" => ("providers:manage", Kind::Unary),
         _ => return None,
     })
 }
@@ -180,6 +189,33 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             &state.config_inputs(session.settings_client),
             false,
         )),
+        "server.updateProvider" => {
+            let providers = state.orchestrator.providers.clone();
+            match crate::provider::maintenance_runner::update_provider(providers, &payload).await {
+                Ok(value) => success(value),
+                Err(error) => Reply::Exit(fail(error)),
+            }
+        }
+        "server.searchAcpRegistry" => {
+            let caches = state.orchestrator.engine.config.caches_dir();
+            match crate::provider::acp_registry::search(&caches, &payload).await {
+                Ok(value) => success(value),
+                Err(error) => Reply::Exit(fail(error)),
+            }
+        }
+        "server.listAcpRegistrySessions"
+        | "server.deleteAcpRegistrySession"
+        | "server.listAcpRegistryProviders"
+        | "server.setAcpRegistryProvider"
+        | "server.disableAcpRegistryProvider"
+        | "server.logoutAcpRegistry"
+        | "server.acceptAcpRegistryUrlAuth" => {
+            let providers = state.orchestrator.providers.clone();
+            match crate::provider::acp_registry_manage::handle(&providers, tag, &payload).await {
+                Ok(value) => success(value),
+                Err(error) => Reply::Exit(fail(error)),
+            }
+        }
         "server.refreshProviders" => {
             let providers = state.orchestrator.providers.status.refresh().await;
             success(json!({"providers": providers}))

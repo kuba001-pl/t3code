@@ -226,6 +226,7 @@ pub fn read_providers(caches_dir: &Path, settings: &Map<String, Value>) -> Vec<V
         };
         key(left).cmp(&key(right))
     });
+    crate::provider::maintenance_runner::apply_update_states(&mut providers);
     providers
 }
 

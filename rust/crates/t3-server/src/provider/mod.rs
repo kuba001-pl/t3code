@@ -10,6 +10,8 @@
 pub mod acp;
 pub mod acp_adapter;
 pub mod acp_flavor;
+pub(crate) mod acp_registry;
+pub(crate) mod acp_registry_manage;
 pub mod attachments;
 pub mod child;
 mod rollback;
@@ -25,6 +27,8 @@ mod cursor_skills;
 pub mod cursor_worker;
 mod handoffs;
 pub mod instructions;
+pub(crate) mod maintenance;
+pub(crate) mod maintenance_runner;
 pub mod mcp;
 pub mod mcp_bridge;
 pub mod muse;
@@ -591,7 +595,7 @@ impl Providers {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let probing = status.clone();
             runtime.spawn(async move {
-                probing.refresh().await;
+                probing.refresh_initial().await;
             });
         }
         Self {
@@ -1576,6 +1580,39 @@ impl Providers {
         }
         if revoke_mcp {
             self.mcp.clear(thread_id, None);
+        }
+    }
+
+    /// `providerSessionManager.closeInstance`: every ACP session of the instance stops (manual
+    /// shutdown) before its agent's configuration or sign-in changes.
+    pub(crate) async fn close_instance_sessions(&self, instance_id: &str) {
+        let belongs = |session: &Arc<Session>| {
+            lock(&session.payload)["providerInstanceId"].as_str() == Some(instance_id)
+        };
+        let live: Vec<Arc<Session>> = {
+            let mut sessions = self.sessions.lock().await;
+            let ids: Vec<String> = sessions
+                .iter()
+                .filter(|(_, session)| belongs(session))
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.iter().filter_map(|id| sessions.remove(id)).collect()
+        };
+        let dead: Vec<Arc<Session>> = {
+            let mut gone = self.gone.lock().await;
+            let ids: Vec<String> = gone
+                .iter()
+                .filter(|(_, session)| belongs(session))
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.iter().filter_map(|id| gone.remove(id)).collect()
+        };
+        for session in live {
+            session.close().await;
+            self.record_stopped(&session).await;
+        }
+        for session in dead {
+            self.record_stopped(&session).await;
         }
     }
 

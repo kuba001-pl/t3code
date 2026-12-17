@@ -1,25 +1,15 @@
-//! Version advisories for Pi and Muse Code (`PiMaintenanceResolver`, `museMaintenance` and
+//! Version advisories for OpenCode and Muse Code (`museMaintenance` and
 //! `enrichMuseSnapshot`): where the binary came from decides whether T3 can update it, and a free
 //! registry lookup names the latest release.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::Value;
 
 use super::status_flavors::{quote_shell_word, resolve_command, version_advisory};
 
-const PI_NPM_PACKAGE: &str = "@earendil-works/pi-coding-agent";
 const MUSE_CHANNELS: &[&str] = &["muse-stable", "muse-canary"];
-/// Install roots a package manager owns: T3 leaves those updates to it.
-const MANAGED_MARKERS: &[&str] = &[
-    "/node_modules/",
-    "/mise/installs/",
-    "/nix/store/",
-    "/Cellar/",
-    "/home/linuxbrew/",
-    "/opt/homebrew/",
-];
 
 async fn fetch_json(url: &str) -> Option<Value> {
     let client = reqwest::Client::builder()
@@ -47,57 +37,9 @@ impl Install {
         Self { resolved, real }
     }
 
-    fn managed(&self) -> bool {
-        [self.resolved.as_ref(), self.real.as_ref()]
-            .iter()
-            .flatten()
-            .any(|path| {
-                let text = path.display().to_string();
-                MANAGED_MARKERS.iter().any(|marker| text.contains(marker))
-            })
-    }
-
     fn real_text(&self) -> Option<String> {
         self.real.as_ref().map(|path| path.display().to_string())
     }
-}
-
-/// Pi's bun-binary release ships `export-html/` beside the executable; `pi update --self`
-/// refuses it.
-fn is_bun_binary_release(real: &Path) -> bool {
-    real.parent()
-        .is_some_and(|dir| dir.join("export-html").exists())
-}
-
-/// Pi updates itself (`pi update --self`) unless a package manager owns the install.
-pub(super) async fn pi(binary: &str, version: Option<&str>, installed: bool) -> Value {
-    let install = Install::of(binary);
-    let manual = install.managed() || install.real.as_deref().is_some_and(is_bun_binary_release);
-    let update_command = match (&install.resolved, manual) {
-        (Some(path), false) => Some(format!(
-            "{} update --self",
-            quote_shell_word(&path.display().to_string())
-        )),
-        _ => None,
-    };
-    let latest = if installed && version.is_some() {
-        let url = format!(
-            "https://registry.npmjs.org/{}/latest",
-            PI_NPM_PACKAGE.replace('/', "%2f")
-        );
-        fetch_json(&url)
-            .await
-            .and_then(|manifest| manifest["version"].as_str().map(str::to_owned))
-    } else {
-        None
-    };
-    let install_path = if manual { install.real_text() } else { None };
-    version_advisory(
-        version,
-        latest.as_deref(),
-        update_command.as_deref(),
-        install_path.as_deref(),
-    )
 }
 
 /// OpenCode 2.x (`openCodeUpdateFor("v2")`): the npm `@opencode/cli` release names the latest;
