@@ -334,6 +334,11 @@ impl Orchestrator {
         } else {
             Vec::new()
         };
+        let busy = if MUTATIONS.contains(&kind.as_str()) {
+            self.providers.busy_session_ids().await
+        } else {
+            Vec::new()
+        };
         let owned = OwnedCommand {
             command_id: str_field(&payload, "commandId")
                 .unwrap_or_default()
@@ -413,7 +418,9 @@ impl Orchestrator {
                         // The follow-up is queued in the same commit, so the workspace change
                         // cannot settle the thread before the message exists.
                         let mut plan =
-                            mutations::decide_thread_mutation(connection, &cmd, &settings, &now)?;
+                            mutations::decide_thread_mutation_with(
+                                connection, &cmd, &settings, &now, &busy,
+                            )?;
                         if let Some(message) = &continuation {
                             let before = mutations::load_thread(connection, cmd.thread_id)?;
                             let queued = commands::decide_message_dispatch(
@@ -446,9 +453,9 @@ impl Orchestrator {
                         }
                         Ok(plan)
                     }
-                    kind if MUTATIONS.contains(&kind) => {
-                        mutations::decide_thread_mutation(connection, &cmd, &settings, &now)
-                    }
+                    kind if MUTATIONS.contains(&kind) => mutations::decide_thread_mutation_with(
+                        connection, &cmd, &settings, &now, &busy,
+                    ),
                     other => Err(Refusal(format!(
                         "{other} is not supported by this server yet."
                     ))),

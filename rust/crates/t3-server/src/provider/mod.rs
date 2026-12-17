@@ -1251,6 +1251,17 @@ impl Providers {
         ids
     }
 
+    /// ACP sessions whose `hasPendingBackgroundWork` probe holds: a prompt still on the wire.
+    pub async fn busy_session_ids(&self) -> Vec<String> {
+        self.sessions
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, session)| lock(&session.active).is_some())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// `providerTurnControl.interruptAndAwaitTerminal`: cancels the turn and returns once its
     /// terminal events are written.
     pub async fn interrupt_and_await(&self, provider_session_id: &str, provider_turn_id: &str) {
