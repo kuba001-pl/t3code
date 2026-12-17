@@ -1,0 +1,314 @@
+//! The file tree's data (`FileBrowserPanel.tsx` over `@pierre/trees`): lazily listed folders,
+//! Pierre's child order, single-child folder chains merged into one row
+//! (`flattenEmptyDirectories`), and the visible rows for the open folders.
+
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+
+/// `ProjectEntry`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub path: String,
+    pub dir: bool,
+    pub ignored: bool,
+}
+
+impl Entry {
+    pub fn from_json(value: &serde_json::Value) -> Option<Self> {
+        Some(Self {
+            path: value["path"].as_str()?.to_owned(),
+            dir: value["kind"].as_str()? == "directory",
+            ignored: value["ignored"].as_bool().unwrap_or(false),
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        name_of(&self.path)
+    }
+}
+
+pub fn name_of(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+pub fn parent_of(path: &str) -> &str {
+    path.rfind('/').map_or("", |index| &path[..index])
+}
+
+/// ICU's root collation in short: punctuation, then digits, then letters.
+fn collation_key(c: char) -> (u8, char) {
+    let class = if c.is_alphabetic() {
+        2
+    } else if c.is_numeric() {
+        1
+    } else {
+        0
+    };
+    (class, c)
+}
+
+/// `defaultChildrenComparator`: folders, then dot-names, then case-insensitive names.
+pub fn compare(a: &Entry, b: &Entry) -> Ordering {
+    b.dir
+        .cmp(&a.dir)
+        .then_with(|| b.name().starts_with('.').cmp(&a.name().starts_with('.')))
+        .then_with(|| {
+            let a = a.name().to_lowercase();
+            let b = b.name().to_lowercase();
+            a.chars()
+                .map(collation_key)
+                .cmp(b.chars().map(collation_key))
+        })
+}
+
+/// One visible row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    /// The entry the row opens; for a merged folder chain, its deepest folder.
+    pub path: String,
+    /// `a/b/c` for a merged chain, else the name.
+    pub label: String,
+    pub depth: usize,
+    pub dir: bool,
+    pub ignored: bool,
+    pub expanded: bool,
+}
+
+/// The listed folders (`""` is the root) and their children.
+#[derive(Default)]
+pub struct Listings {
+    pub children: HashMap<String, Vec<Entry>>,
+}
+
+impl Listings {
+    pub fn set(&mut self, dir: &str, mut entries: Vec<Entry>) {
+        entries.retain(|entry| parent_of(&entry.path) == dir);
+        entries.sort_by(compare);
+        // A folder that vanished takes its listed descendants with it.
+        let kept: HashSet<&str> = entries
+            .iter()
+            .filter(|e| e.dir)
+            .map(|e| e.path.as_str())
+            .collect();
+        let prefix = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
+        };
+        let stale: Vec<String> = self
+            .children
+            .keys()
+            .filter(|path| {
+                path.starts_with(&prefix) && path.as_str() != dir && !path.is_empty() && {
+                    let rest = &path[prefix.len()..];
+                    let top = rest.split('/').next().unwrap_or(rest);
+                    !kept.contains(format!("{prefix}{top}").as_str())
+                }
+            })
+            .cloned()
+            .collect();
+        for path in stale {
+            self.children.remove(&path);
+        }
+        self.children.insert(dir.to_owned(), entries);
+    }
+
+    pub fn is_listed(&self, dir: &str) -> bool {
+        self.children.contains_key(dir)
+    }
+
+    /// The rows under `dir`: a folder with exactly one child that is a folder joins it.
+    pub fn rows(&self, expanded: &HashSet<String>) -> Vec<Row> {
+        let mut out = Vec::new();
+        self.push_rows("", 0, expanded, &mut out);
+        out
+    }
+
+    fn push_rows(&self, dir: &str, depth: usize, expanded: &HashSet<String>, out: &mut Vec<Row>) {
+        let Some(children) = self.children.get(dir) else {
+            return;
+        };
+        for entry in children {
+            if !entry.dir {
+                out.push(Row {
+                    path: entry.path.clone(),
+                    label: entry.name().to_owned(),
+                    depth,
+                    dir: false,
+                    ignored: entry.ignored,
+                    expanded: false,
+                });
+                continue;
+            }
+            let (path, label) = self.chain(entry);
+            let open = expanded.contains(&path);
+            out.push(Row {
+                path: path.clone(),
+                label,
+                depth,
+                dir: true,
+                ignored: entry.ignored,
+                expanded: open,
+            });
+            if open {
+                self.push_rows(&path, depth + 1, expanded, out);
+            }
+        }
+    }
+
+    /// A folder and the only-child folders below it, while they are listed.
+    pub fn chain(&self, entry: &Entry) -> (String, String) {
+        let mut path = entry.path.clone();
+        let mut label = entry.name().to_owned();
+        for _ in 0..16 {
+            match self.children.get(&path).map(Vec::as_slice) {
+                Some([only]) if only.dir => {
+                    label = format!("{label}/{}", only.name());
+                    path = only.path.clone();
+                }
+                _ => break,
+            }
+        }
+        (path, label)
+    }
+
+    /// Every listed folder that expand-all opens (ignored ones open only by hand).
+    pub fn expandable(&self) -> Vec<String> {
+        self.children
+            .values()
+            .flatten()
+            .filter(|entry| entry.dir && !entry.ignored)
+            .map(|entry| entry.path.clone())
+            .collect()
+    }
+}
+
+/// The rows of a search: the matches, their folders open, nothing else.
+pub fn search_rows(matches: &[Entry]) -> Vec<Row> {
+    let mut listings = Listings::default();
+    let mut dirs: HashMap<String, Vec<Entry>> = HashMap::new();
+    let mut seen = HashSet::new();
+    for entry in matches {
+        let mut add = |entry: Entry| {
+            if seen.insert(entry.path.clone()) {
+                dirs.entry(parent_of(&entry.path).to_owned())
+                    .or_default()
+                    .push(entry);
+            }
+        };
+        let segments: Vec<&str> = entry.path.split('/').collect();
+        for index in 1..segments.len() {
+            add(Entry {
+                path: segments[..index].join("/"),
+                dir: true,
+                ignored: false,
+            });
+        }
+        add(entry.clone());
+    }
+    let expanded: HashSet<String> = dirs.keys().cloned().collect();
+    for (dir, entries) in dirs {
+        listings.set(&dir, entries);
+    }
+    // Merged chains open at their deepest folder.
+    let mut open = expanded.clone();
+    for dir in &expanded {
+        open.insert(dir.clone());
+    }
+    listings.rows(&open)
+}
+
+/// `fileBreadcrumbs`: the project, then each segment of a workspace path.
+pub fn breadcrumbs(project: &str, path: &str) -> Vec<(String, String)> {
+    let mut out = vec![(project.to_owned(), String::new())];
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    for index in 0..parts.len() {
+        out.push((parts[index].to_owned(), parts[..=index].join("/")));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str) -> Entry {
+        Entry {
+            path: path.into(),
+            dir: false,
+            ignored: false,
+        }
+    }
+
+    fn dir(path: &str) -> Entry {
+        Entry {
+            path: path.into(),
+            dir: true,
+            ignored: false,
+        }
+    }
+
+    #[test]
+    fn sorts_folders_then_dot_names_then_names() {
+        let mut entries = vec![
+            file("b.ts"),
+            file("A.ts"),
+            dir("src"),
+            file(".env"),
+            dir(".git"),
+            file("_x"),
+        ];
+        entries.sort_by(compare);
+        let names: Vec<_> = entries.iter().map(Entry::name).collect();
+        assert_eq!(names, [".git", "src", ".env", "_x", "A.ts", "b.ts"]);
+    }
+
+    #[test]
+    fn merges_single_folder_chains() {
+        let mut listings = Listings::default();
+        listings.set("", vec![dir("a"), file("z.md")]);
+        listings.set("a", vec![dir("a/b")]);
+        listings.set("a/b", vec![file("a/b/c.ts"), file("a/b/d.ts")]);
+        let open: HashSet<String> = ["a/b".to_owned()].into();
+        let rows = listings.rows(&open);
+        let labels: Vec<_> = rows
+            .iter()
+            .map(|row| (row.label.as_str(), row.depth))
+            .collect();
+        assert_eq!(
+            labels,
+            [("a/b", 0), ("c.ts", 1), ("d.ts", 1), ("z.md", 0)]
+        );
+    }
+
+    #[test]
+    fn relisting_drops_removed_folders() {
+        let mut listings = Listings::default();
+        listings.set("", vec![dir("a"), dir("b")]);
+        listings.set("a", vec![file("a/x")]);
+        listings.set("b", vec![file("b/y")]);
+        listings.set("", vec![dir("b")]);
+        assert!(!listings.is_listed("a"));
+        assert!(listings.is_listed("b"));
+    }
+
+    #[test]
+    fn search_rows_open_the_match_folders() {
+        let rows = search_rows(&[file("src/lib/math.ts"), file("README.md")]);
+        let labels: Vec<_> = rows.iter().map(|row| row.label.as_str()).collect();
+        assert_eq!(labels, ["src/lib", "math.ts", "README.md"]);
+    }
+
+    #[test]
+    fn breadcrumbs_start_at_the_project() {
+        assert_eq!(
+            breadcrumbs("demo", "src/lib/a.ts"),
+            [
+                ("demo".to_owned(), String::new()),
+                ("src".to_owned(), "src".to_owned()),
+                ("lib".to_owned(), "src/lib".to_owned()),
+                ("a.ts".to_owned(), "src/lib/a.ts".to_owned()),
+            ]
+        );
+    }
+}

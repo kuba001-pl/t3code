@@ -135,6 +135,19 @@ impl Workspace {
             },
         )
         .detach();
+        let files = right_panel.read(cx).files.clone();
+        cx.subscribe_in(
+            &files,
+            window,
+            |this, _, event: &crate::files::FilesEvent, window, cx| {
+                if let crate::files::FilesEvent::AddToChat(mention) = event {
+                    this.composer.update(cx, |composer, cx| {
+                        composer.insert_at_end(&format!("{mention} "), window, cx);
+                    });
+                }
+            },
+        )
+        .detach();
         cx.observe(&terminal, |this, terminal, cx| {
             let open = terminal.read(cx).is_open(cx);
             let available = terminal.read(cx).available(cx);

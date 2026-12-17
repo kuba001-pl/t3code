@@ -21,6 +21,7 @@ mod dialog;
 mod diff;
 mod file_icons;
 mod file_link;
+mod files;
 mod frames;
 mod highlight;
 mod keybindings;

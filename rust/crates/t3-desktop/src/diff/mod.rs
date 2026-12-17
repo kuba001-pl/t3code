@@ -10,7 +10,7 @@
 mod header;
 pub mod patch;
 mod tree;
-mod view;
+pub mod view;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

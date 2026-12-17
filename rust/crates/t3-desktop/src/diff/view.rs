@@ -252,7 +252,7 @@ fn expand_tabs(text: &str) -> SharedString {
 }
 
 /// A line's syntax runs with its changed words' background (`--diffs-bg-*-emphasis`) laid over.
-fn highlighted(
+pub(crate) fn highlighted(
     text: &str,
     names: &[(Range<usize>, &'static str)],
     emphasis: &[Range<usize>],

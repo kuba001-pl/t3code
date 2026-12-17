@@ -644,6 +644,25 @@ fn run(
             let (verb, arg) = rest.split_once(' ').unwrap_or((rest, ""));
             diff.update(cx, |diff, cx| diff.automate(verb, arg, window, cx))?;
         }
+        // `files [PATH] [kept]`: the Files tree, or PATH as a (preview) file tab.
+        "files" => {
+            let (path, kept) = rest
+                .strip_suffix(" kept")
+                .map_or((rest, false), |path| (path, true));
+            workspace.right_panel.update(cx, |panel, cx| {
+                if path.is_empty() {
+                    panel.open(crate::right_panel::Surface::Files, cx);
+                } else {
+                    panel.open_file(path, kept, cx);
+                }
+            });
+        }
+        // `files-do click|key|search|explorer|toggle-all|wrap|crumb|refresh|menu ARG`.
+        "files-do" => {
+            let files = workspace.right_panel.read(cx).files.clone();
+            let (verb, arg) = rest.split_once(' ').unwrap_or((rest, ""));
+            files.update(cx, |files, cx| files.automate(verb, arg, window, cx))?;
+        }
         "device-refresh" => workspace
             .right_panel
             .read(cx)
