@@ -280,7 +280,9 @@ impl Status {
             .and_then(|instances| instances.get(instance_id))
             .cloned()
             .unwrap_or(Value::Null);
-        snapshot["usageLimits"] = super::status_cursor::usage_limits(&instance).await;
+        let key = super::cursor_auth::api_key(&self.config.secrets_dir(), instance_id, &instance);
+        snapshot["usageLimits"] =
+            super::status_cursor::usage_limits(&instance, key.as_deref()).await;
         if let Ok(text) = serde_json::to_string_pretty(&snapshot) {
             let _ = std::fs::write(caches.join(format!("{instance_id}.json")), text);
         }
@@ -348,6 +350,7 @@ impl Status {
             } else {
                 self.config.cwd.clone()
             };
+            let secrets_dir = self.config.secrets_dir();
             // The snapshot this probe updates: the last one written, else the pending one.
             let previous = cached_snapshot(&caches, &instance_id)
                 .filter(|cached| {
@@ -356,7 +359,7 @@ impl Status {
                 })
                 .unwrap_or_else(|| placeholder.clone());
             async move {
-                let mut snapshot = probe_instance(placeholder, &instance, &cwd).await;
+                let mut snapshot = probe_instance(placeholder, &instance, &cwd, &secrets_dir).await;
                 let driver = str_field(&snapshot, "driver")
                     .unwrap_or_default()
                     .to_owned();
@@ -390,7 +393,12 @@ impl Status {
     }
 }
 
-async fn probe_instance(placeholder: Value, instance: &Value, cwd: &Path) -> Value {
+async fn probe_instance(
+    placeholder: Value,
+    instance: &Value,
+    cwd: &Path,
+    secrets_dir: &Path,
+) -> Value {
     let config = &instance["config"];
     let driver = str_field(&placeholder, "driver")
         .unwrap_or_default()
@@ -411,7 +419,9 @@ async fn probe_instance(placeholder: Value, instance: &Value, cwd: &Path) -> Val
             "kiro" => super::status_flavors::probe_kiro(instance, cwd).await,
             "pi" => super::status_pi::probe_pi(instance, cwd).await,
             "muse" => super::status_muse::probe_muse(instance, cwd).await,
-            "cursor" => super::status_cursor::probe_cursor(&instance_id, instance).await,
+            "cursor" => {
+                super::status_cursor::probe_cursor(&instance_id, instance, secrets_dir).await
+            }
             "opencode" => super::status_opencode::probe_opencode(&instance_id, instance, cwd).await,
             _ => probe_binary_only(&driver, config, cwd).await,
         }

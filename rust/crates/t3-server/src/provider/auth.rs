@@ -78,10 +78,54 @@ impl Backend {
     }
 }
 
+/// An instance's sign-in controller: the shared state machine with a driver backend, or Grok
+/// Build's own (`makeCursorAuth`).
+#[derive(Clone)]
+pub(crate) enum Controller {
+    Flow(Arc<AuthFlow>),
+    Cursor(Arc<super::cursor_auth::CursorAuth>),
+}
+
+impl Controller {
+    fn instance_id(&self) -> &str {
+        match self {
+            Self::Flow(flow) => &flow.instance_id,
+            Self::Cursor(auth) => &auth.instance_id,
+        }
+    }
+
+    fn binding(&self) -> &(&'static str, String) {
+        match self {
+            Self::Flow(flow) => &flow.binding,
+            Self::Cursor(auth) => &auth.binding,
+        }
+    }
+
+    pub(crate) fn is_changing(&self) -> bool {
+        match self {
+            Self::Flow(flow) => flow.is_changing(),
+            Self::Cursor(auth) => auth.is_changing(),
+        }
+    }
+
+    fn invalidate(&self) {
+        if let Self::Flow(flow) = self {
+            flow.invalidate();
+        }
+    }
+
+    fn close(&self) {
+        match self {
+            Self::Flow(flow) => flow.close(),
+            Self::Cursor(auth) => auth.close(),
+        }
+    }
+}
+
 /// The controllers by instance, with the settings entry each was built from.
 #[derive(Default)]
 pub(crate) struct AuthControllers {
-    by_instance: Mutex<HashMap<String, (Value, Arc<AuthFlow>)>>,
+    by_instance: Mutex<HashMap<String, (Value, Controller)>>,
     /// `credentialChanges`: one sign-in start, sign-out or method removal at a time.
     credential_changes: tokio::sync::Mutex<()>,
 }
@@ -91,7 +135,7 @@ enum Lookup {
     Unsupported,
     /// Supported by Node, not by this server yet.
     NotPorted,
-    Controller(Arc<AuthFlow>),
+    Controller(Controller),
 }
 
 fn instance_entry(providers: &Providers, instance_id: &str) -> Option<(String, Value)> {
@@ -112,10 +156,20 @@ fn lookup(providers: &Providers, instance_id: &str) -> Lookup {
     let status = providers.status.clone();
     let config = &entry["config"];
     let built = match driver.as_str() {
+        "cursor" => Controller::Cursor(super::cursor_auth::CursorAuth::new(
+            instance_id,
+            &entry,
+            &providers.engine().config.state_dir,
+            status,
+        )),
         "claudeAgent" => {
             let auth = super::claude_auth::ClaudeAuth::new(instance_id, &entry, status);
             let key = auth.credential_key();
-            AuthFlow::new(instance_id, ("provider", key), Backend::Claude(auth))
+            Controller::Flow(AuthFlow::new(
+                instance_id,
+                ("provider", key),
+                Backend::Claude(auth),
+            ))
         }
         "codex" if config["setupMode"] != "managed" => {
             let auth = super::codex_auth::CodexCliAuth::new(
@@ -125,7 +179,11 @@ fn lookup(providers: &Providers, instance_id: &str) -> Lookup {
                 providers.engine().config.cwd.clone(),
             );
             let key = auth.credential_key();
-            AuthFlow::new(instance_id, ("provider", key), Backend::CodexCli(auth))
+            Controller::Flow(AuthFlow::new(
+                instance_id,
+                ("provider", key),
+                Backend::CodexCli(auth),
+            ))
         }
         "acpRegistry" if config["source"] == "local" => {
             let auth = super::registry_auth::RegistryAuth::new(
@@ -135,9 +193,13 @@ fn lookup(providers: &Providers, instance_id: &str) -> Lookup {
                 status,
             );
             let key = auth.credential_key();
-            AuthFlow::new(instance_id, ("provider", key), Backend::Registry(auth))
+            Controller::Flow(AuthFlow::new(
+                instance_id,
+                ("provider", key),
+                Backend::Registry(auth),
+            ))
         }
-        "codex" | "cursor" | "antigravity" | "acpRegistry" => return Lookup::NotPorted,
+        "codex" | "antigravity" | "acpRegistry" => return Lookup::NotPorted,
         _ => return Lookup::Unsupported,
     };
     let previous =
@@ -170,7 +232,7 @@ fn controller(
     providers: &Providers,
     instance_id: &str,
     operation: &str,
-) -> Result<Arc<AuthFlow>, SetupError> {
+) -> Result<Controller, SetupError> {
     match lookup(providers, instance_id) {
         Lookup::Controller(flow) => Ok(flow),
         Lookup::Missing => Err(SetupError::new(
@@ -189,18 +251,27 @@ fn controller(
 }
 
 /// The other built controllers that share `flow`'s sign-in.
-fn sharing(providers: &Providers, flow: &AuthFlow) -> Vec<Arc<AuthFlow>> {
+fn sharing(providers: &Providers, flow: &Controller) -> Vec<Controller> {
     lock(&providers.auth.by_instance)
         .values()
-        .filter(|(_, other)| other.instance_id != flow.instance_id && other.binding == flow.binding)
+        .filter(|(_, other)| {
+            other.instance_id() != flow.instance_id() && other.binding() == flow.binding()
+        })
         .map(|(_, other)| other.clone())
         .collect()
+}
+
+/// Whether the instance's sign-in is changing (`withAccess` admission).
+pub(crate) fn is_changing(providers: &Providers, instance_id: &str) -> bool {
+    lock(&providers.auth.by_instance)
+        .get(instance_id)
+        .is_some_and(|(_, controller)| controller.is_changing())
 }
 
 /// `checkSharedBinding`.
 fn check_shared_binding(
     providers: &Providers,
-    flow: &AuthFlow,
+    flow: &Controller,
     operation: &str,
 ) -> Result<(), SetupError> {
     if sharing(providers, flow)
@@ -217,14 +288,14 @@ fn check_shared_binding(
 
 /// `stopSessions`: every live session of the instance, and of instances sharing its sign-in,
 /// stops; those instances' sign-in states reset.
-fn stop_sessions(providers: &Arc<Providers>, flow: &Arc<AuthFlow>) -> StopSessions {
+fn stop_sessions(providers: &Arc<Providers>, flow: &Controller) -> StopSessions {
     let providers = providers.clone();
     let flow = flow.clone();
     Box::pin(async move {
         let others = sharing(&providers, &flow);
-        providers.close_instance_sessions(&flow.instance_id).await;
+        providers.close_instance_sessions(flow.instance_id()).await;
         for other in &others {
-            providers.close_instance_sessions(&other.instance_id).await;
+            providers.close_instance_sessions(other.instance_id()).await;
         }
         for other in others {
             other.invalidate();
@@ -252,16 +323,27 @@ pub(crate) async fn handle(
             let _changing = providers.auth.credential_changes.lock().await;
             let flow = controller(providers, instance_id, "start").map_err(wire)?;
             check_shared_binding(providers, &flow, "start").map_err(wire)?;
-            flow.start(
-                owner,
-                stop_sessions(providers, &flow),
-                text(input, "methodId").map(str::to_owned),
-                text(input, "callbackMode").map(str::to_owned),
-            )
+            let stop = stop_sessions(providers, &flow);
+            match flow {
+                Controller::Flow(flow) => flow.start(
+                    owner,
+                    stop,
+                    text(input, "methodId").map(str::to_owned),
+                    text(input, "callbackMode").map(str::to_owned),
+                ),
+                Controller::Cursor(auth) => auth.start(owner, stop).await,
+            }
             .map_err(wire)
         }
         "provider.auth.respond" => {
-            let flow = controller(providers, instance_id, "respond").map_err(wire)?;
+            let Controller::Flow(flow) =
+                controller(providers, instance_id, "respond").map_err(wire)?
+            else {
+                return Err(wire(SetupError::new(
+                    "respond",
+                    "This provider does not accept this sign-in interaction.",
+                )));
+            };
             flow.respond(
                 owner,
                 flow_id,
@@ -271,7 +353,14 @@ pub(crate) async fn handle(
             .map_err(wire)
         }
         "provider.auth.complete" => {
-            let flow = controller(providers, instance_id, "complete").map_err(wire)?;
+            let Controller::Flow(flow) =
+                controller(providers, instance_id, "complete").map_err(wire)?
+            else {
+                return Err(wire(SetupError::new(
+                    "complete",
+                    "Finish signing in on the page that opened. No redirect URL is needed.",
+                )));
+            };
             flow.complete(
                 owner,
                 flow_id,
@@ -280,13 +369,22 @@ pub(crate) async fn handle(
             .map_err(wire)
         }
         "provider.auth.cancel" => {
-            let flow = controller(providers, instance_id, "cancel").map_err(wire)?;
-            flow.cancel(owner, flow_id).await.map_err(wire)
+            match controller(providers, instance_id, "cancel").map_err(wire)? {
+                Controller::Flow(flow) => flow.cancel(owner, flow_id).await,
+                Controller::Cursor(auth) => auth.cancel(owner, flow_id).await,
+            }
+            .map_err(wire)
         }
         "provider.auth.removeMethod" => {
             let _changing = providers.auth.credential_changes.lock().await;
             let flow = controller(providers, instance_id, "removeMethod").map_err(wire)?;
             check_shared_binding(providers, &flow, "removeMethod").map_err(wire)?;
+            let Controller::Flow(flow) = flow else {
+                return Err(wire(SetupError::new(
+                    "removeMethod",
+                    "This provider does not support removing saved sign-in methods.",
+                )));
+            };
             if !flow.supports_remove_method() {
                 return Err(wire(SetupError::new(
                     "removeMethod",
@@ -309,7 +407,11 @@ pub(crate) async fn logout(
     let _changing = providers.auth.credential_changes.lock().await;
     let flow = controller(providers, instance_id, "logout")?;
     check_shared_binding(providers, &flow, "logout")?;
-    flow.logout(stop_sessions(providers, &flow)).await
+    let stop = stop_sessions(providers, &flow);
+    match flow {
+        Controller::Flow(flow) => flow.logout(stop).await,
+        Controller::Cursor(auth) => auth.logout(stop).await,
+    }
 }
 
 /// `provider.auth.subscribe`.
@@ -319,6 +421,10 @@ pub(crate) fn subscribe(
     owner: &str,
 ) -> Result<tokio::sync::mpsc::Receiver<Vec<Value>>, Value> {
     let instance_id = text(input, "instanceId").unwrap_or_default();
-    let flow = controller(providers, instance_id, "subscribe").map_err(|e| e.wire(instance_id))?;
-    Ok(flow.subscribe(owner))
+    Ok(
+        match controller(providers, instance_id, "subscribe").map_err(|e| e.wire(instance_id))? {
+            Controller::Flow(flow) => flow.subscribe(owner),
+            Controller::Cursor(auth) => auth.subscribe(owner),
+        },
+    )
 }

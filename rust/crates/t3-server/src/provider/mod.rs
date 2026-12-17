@@ -27,6 +27,7 @@ pub mod codex_adapter;
 mod codex_auth;
 pub mod cursor;
 pub mod cursor_adapter;
+mod cursor_auth;
 mod cursor_skills;
 pub mod cursor_worker;
 mod handoffs;
