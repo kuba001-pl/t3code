@@ -928,39 +928,7 @@ impl Providers {
     /// fails with "The provider could not start this turn", its checkpoint is captured, and the
     /// session it no longer has an agent for is released.
     async fn fail_relaunched_turn(self: &Arc<Self>, started: &Started, dead: Arc<Session>) {
-        let attempt_id = str_field(&started.attempt, "id").unwrap_or_default();
-        let failed_turn_id = ids::provider_turn(&started.driver, &format!("failed:{attempt_id}"));
-        let now = now_iso();
-        let item = started.tag(Event::new(
-            &started.thread_id,
-            "turn-item.updated",
-            &now,
-            json!({
-                "id": ids::provider_turn_item(
-                    &started.driver,
-                    &format!("terminal-failure:{failed_turn_id}"),
-                ),
-                "threadId": started.thread_id,
-                "runId": started.run_id,
-                "nodeId": started.root_node_id,
-                "providerThreadId": started.provider_thread_id,
-                "providerTurnId": failed_turn_id,
-                "nativeItemRef": null,
-                "parentItemId": null,
-                "ordinal": 0,
-                "status": "failed",
-                "title": "Provider error",
-                "startedAt": now,
-                "completedAt": now,
-                "updatedAt": now,
-                "type": "error",
-                "failure": {"class": "provider_error", "code": null,
-                    "message": "The provider could not start this turn. Retry the turn; if it keeps failing, check the provider setup and server logs.",
-                    "retryable": null},
-            }),
-        ));
-        let mut events = finalize(&self.engine, started, "failed", Vec::new()).await;
-        events.insert(1, item);
+        let mut events = failed_start_terminal(&self.engine, started).await;
         let payload = lock(&dead.payload).clone();
         let driver = str_field(&payload, "driver").map(str::to_owned);
         events.push(
@@ -2029,9 +1997,49 @@ pub(crate) fn settled_by_command(
     }
 }
 
+/// `startRootRun`'s failed terminal when the adapter's `startTurn` failed after the run started:
+/// the attempt fails, "The provider could not start this turn" is recorded under a provider turn
+/// named for the attempt, and the run, its root node and the provider thread settle.
+pub(crate) async fn failed_start_terminal(engine: &Engine, started: &Started) -> Vec<Event> {
+    let attempt_id = str_field(&started.attempt, "id").unwrap_or_default();
+    let failed_turn_id = ids::provider_turn(&started.driver, &format!("failed:{attempt_id}"));
+    let now = now_iso();
+    let item = started.tag(Event::new(
+        &started.thread_id,
+        "turn-item.updated",
+        &now,
+        json!({
+            "id": ids::provider_turn_item(
+                &started.driver,
+                &format!("terminal-failure:{failed_turn_id}"),
+            ),
+            "threadId": started.thread_id,
+            "runId": started.run_id,
+            "nodeId": started.root_node_id,
+            "providerThreadId": started.provider_thread_id,
+            "providerTurnId": failed_turn_id,
+            "nativeItemRef": null,
+            "parentItemId": null,
+            "ordinal": 0,
+            "status": "failed",
+            "title": "Provider error",
+            "startedAt": now,
+            "completedAt": now,
+            "updatedAt": now,
+            "type": "error",
+            "failure": {"class": "provider_error", "code": null,
+                "message": "The provider could not start this turn. Retry the turn; if it keeps failing, check the provider setup and server logs.",
+                "retryable": null},
+        }),
+    ));
+    let mut events = finalize(engine, started, "failed", Vec::new()).await;
+    events.insert(1, item);
+    events
+}
+
 /// Resolves once the run records its settled checkpoint. Subscribes before it is awaited, so a
 /// commit in between is not missed.
-fn checkpoint_captured(
+pub(crate) fn checkpoint_captured(
     engine: &Arc<Engine>,
     run_id: &str,
 ) -> impl Future<Output = ()> + Send + 'static {

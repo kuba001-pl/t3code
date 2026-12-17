@@ -157,13 +157,19 @@ pub(crate) fn params(session_id: Option<&str>, params: Value, command_id: Option
     Value::Object(out)
 }
 
-/// `Muse <method> failed: <message>`, as the adapter words a rejected request.
-pub(crate) fn failure(method: &str, error: &AcpError) -> String {
+/// The SDK's error for a request pending when the host's output ended.
+pub(crate) const HOST_EOF: &str = "connection reached EOF";
+
+/// `Muse <method> failed: <message>`, as the adapter words a rejected request. The SDK says
+/// "connection is closed" for a request sent after the host went away, and "connection reached
+/// EOF" for one the host died under.
+pub(crate) fn failure(method: &str, error: &AcpError, closed_before: bool) -> String {
     match error {
         AcpError::Rpc { message, .. } if !message.is_empty() => {
             format!("Muse {method} failed: {message}")
         }
-        AcpError::Closed => format!("Muse {method} failed: connection is closed"),
+        AcpError::Closed if closed_before => format!("Muse {method} failed: connection is closed"),
+        AcpError::Closed => format!("Muse {method} failed: {HOST_EOF}"),
         _ => format!("Muse {method} failed"),
     }
 }
