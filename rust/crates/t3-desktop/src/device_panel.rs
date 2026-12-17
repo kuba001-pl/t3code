@@ -24,7 +24,7 @@ use crate::bridge::{self, Pump};
 use crate::device_frame;
 use crate::device_stream::{self, DeviceStream, Phase, Status};
 use crate::session::{Selection, Session};
-use crate::theme::{RADIUS, RADIUS_XL, TOPBAR_HEIGHT, Theme};
+use crate::theme::{RADIUS, RADIUS_XL, Theme};
 use crate::ui::{ButtonKind, button, icon, theme};
 
 #[derive(Clone, Debug, Deserialize)]
@@ -258,16 +258,17 @@ impl DevicePanel {
         }
     }
 
-    /// Shows or hides the panel. Hidden, it holds no subscription and no stream.
-    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
-        self.visible = visible;
+    /// Shows the Device surface (the right panel's active tab) or hides it. Hidden, it holds
+    /// no subscription and no stream.
+    pub fn show(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.visible = shown;
+        self.surface = shown;
         self.sync(cx);
     }
 
-    /// Opens the Device surface (the launcher's "Device" row).
-    pub fn open_surface(&mut self, cx: &mut Context<Self>) {
-        self.surface = true;
-        self.sync(cx);
+    /// The tab's title: the shown device's name.
+    pub fn tab_title(&self, cx: &App) -> Option<SharedString> {
+        self.active_device(cx).map(|device| device.name.into())
     }
 
     fn sync(&mut self, cx: &mut Context<Self>) {
@@ -1818,111 +1819,21 @@ impl DevicePanel {
             )
             .into_any_element()
     }
-
-    fn launcher(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let hover = theme.accent.opacity(0.6);
-        div()
-            .flex()
-            .flex_1()
-            .min_h_0()
-            .items_center()
-            .justify_center()
-            .px(px(24.))
-            .pb(TOPBAR_HEIGHT)
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(320.))
-                    .py(px(24.))
-                    .child(
-                        div()
-                            .mb(px(12.))
-                            .text_center()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.foreground)
-                            .child("Open a surface"),
-                    )
-                    .child(
-                        div()
-                            .id("surface-device")
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .h(px(32.))
-                            .px(px(10.))
-                            .rounded(RADIUS)
-                            .text_sm()
-                            .text_color(theme.foreground)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover))
-                            .child(icon("smartphone", px(16.), theme.foreground))
-                            .child(div().flex_1().child("Device"))
-                            .on_click(cx.listener(|this, _, _, cx| this.open_surface(cx))),
-                    ),
-            )
-            .into_any_element()
-    }
 }
 
 impl Render for DevicePanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
         let active = self.active_device(cx);
-        let tab_title: SharedString = active
-            .as_ref()
-            .map_or("Device".into(), |d| d.name.clone().into());
-        let header = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_1()
-            .h(TOPBAR_HEIGHT)
-            .px(px(8.))
-            .border_b_1()
-            .border_color(theme.border)
-            .when(self.surface, |h| {
-                h.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .h(px(28.))
-                        .px(px(8.))
-                        .rounded(RADIUS)
-                        .bg(theme.accent)
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.foreground)
-                        .child(icon("smartphone", px(12.), theme.foreground))
-                        .child(tab_title)
-                        .child(
-                            icon_button(
-                                "close-surface",
-                                "x",
-                                theme.muted_foreground,
-                                false,
-                                &theme,
-                            )
-                            .size(px(16.))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.surface = false;
-                                this.set_active(None, cx);
-                                this.sync(cx);
-                            })),
-                        ),
-                )
-            });
+        if !self.surface {
+            return div().into_any_element();
+        }
         let mut root = div()
             .flex()
             .flex_col()
             .size_full()
             .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(header);
-        if !self.surface {
-            return root.child(self.launcher(&theme, cx));
-        }
+            .text_color(theme.foreground);
         let thread = self.thread_id(cx);
         let booting: Vec<String> = self
             .state
@@ -2015,6 +1926,7 @@ impl Render for DevicePanel {
                     .child(body),
             ),
         )
+        .into_any_element()
     }
 }
 

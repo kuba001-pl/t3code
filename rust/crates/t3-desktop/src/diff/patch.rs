@@ -171,7 +171,7 @@ pub fn parse(patch: &str) -> Vec<FileDiff> {
     let mut files: Vec<FileDiff> = Vec::new();
     let mut current: Option<FileDiff> = None;
     let mut old_path: Option<String> = None;
-    let mut new_path: Option<String> = None;
+    let mut new_path: Option<String>;
     let mut old_line = 0u32;
     let mut new_line = 0u32;
     let mut in_hunk = false;

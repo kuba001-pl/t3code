@@ -1,0 +1,808 @@
+//! The right panel (`RightPanelTabs.tsx`, `rightPanelStore.ts`): each thread's own tabs of
+//! surfaces (Diff, Device), the "Open a surface" launcher, the add-surface menu, the window's
+//! top-right layout controls while it is open, and its resizable width.
+
+use std::collections::HashMap;
+
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, App, AppContext, Context, DispatchPhase, Entity, FocusHandle, Focusable,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, deferred, div, px,
+};
+use serde_json::{Map, Value};
+
+use crate::device_panel::DevicePanel;
+use crate::diff::DiffPanel;
+use crate::session::{Selection, Session};
+use crate::settings::widgets::kbd;
+use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
+use crate::ui::{icon, popup, theme, tip};
+
+/// `PREVIEW_PANEL_DEFAULT_WIDTH` / `_MIN_WIDTH` / `_MAX_WIDTH_FRACTION` / `SIBLING_COLUMN_MIN_WIDTH`.
+pub const DEFAULT_WIDTH: f32 = 540.;
+const MIN_WIDTH: f32 = 360.;
+const MAX_FRACTION: f32 = 0.7;
+const SIBLING_MIN_WIDTH: f32 = 360.;
+/// Per-thread widths (`t3code:preview-panel-width:<thread>`).
+const WIDTHS_KEY: &str = "previewPanelWidths";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Surface {
+    Diff,
+    Device,
+}
+
+/// One thread's panel (`ThreadRightPanelState`).
+#[derive(Clone, Debug, Default)]
+struct PanelState {
+    open: bool,
+    maximized: bool,
+    surfaces: Vec<Surface>,
+    active: Option<Surface>,
+}
+
+/// A launcher or add-menu row (`SurfaceAction`).
+struct Action {
+    label: &'static str,
+    icon: &'static str,
+    shortcut: &'static str,
+    surface: Option<Surface>,
+    reason: &'static str,
+}
+
+const ACTIONS: [Action; 8] = [
+    Action {
+        label: "Browser",
+        icon: "globe",
+        shortcut: "B",
+        surface: None,
+        reason: "Only available in the desktop app.",
+    },
+    Action {
+        label: "Terminal",
+        icon: "square-terminal",
+        shortcut: "T",
+        surface: None,
+        reason: "Not available in this client yet.",
+    },
+    Action {
+        label: "Files",
+        icon: "files",
+        shortcut: "F",
+        surface: None,
+        reason: "Not available in this client yet.",
+    },
+    Action {
+        label: "Diff",
+        icon: "file-diff",
+        shortcut: "D",
+        surface: Some(Surface::Diff),
+        reason: "Available for Git repositories.",
+    },
+    Action {
+        label: "Pull request",
+        icon: "git-pull-request",
+        shortcut: "P",
+        surface: None,
+        reason: "No pull request on this branch yet.",
+    },
+    Action {
+        label: "Linked items",
+        icon: "link",
+        shortcut: "L",
+        surface: None,
+        reason: "No linked items available.",
+    },
+    Action {
+        label: "Device",
+        icon: "smartphone",
+        shortcut: "M",
+        surface: Some(Surface::Device),
+        reason: "Available from a thread.",
+    },
+    Action {
+        label: "Subagents",
+        icon: "bot",
+        shortcut: "A",
+        surface: None,
+        reason: "No subagents in this thread yet.",
+    },
+];
+
+pub struct RightPanel {
+    session: Entity<Session>,
+    pub device: Entity<DevicePanel>,
+    pub diff: Entity<DiffPanel>,
+    threads: HashMap<String, PanelState>,
+    add_menu: bool,
+    over_add_trigger: bool,
+    /// The launcher's keyboard highlight (`highlightIndex`).
+    highlight: Option<usize>,
+    focus: FocusHandle,
+    /// A drag of the left edge: the pointer's start x and the start width.
+    drag: Option<(f32, f32)>,
+    drag_width: Option<f32>,
+    /// The terminal drawer's state, for its toggle (set by the workspace).
+    pub terminal_open: bool,
+    pub terminal_available: bool,
+}
+
+impl Focusable for RightPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl RightPanel {
+    pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let device = cx.new(|cx| DevicePanel::new(session.clone(), cx));
+        let diff = cx.new(|cx| DiffPanel::new(session.clone(), window, cx));
+        // An agent opening a device in this thread shows its surface (`openDevice` automatic).
+        cx.observe(&device, |this, device, cx| {
+            let shown = this.state(cx).is_some_and(|state| {
+                state.open && state.active == Some(Surface::Device)
+            });
+            if device.read(cx).surface && !shown {
+                if let Some(key) = this.thread_key(cx) {
+                    let state = this.threads.entry(key).or_default();
+                    if !state.surfaces.contains(&Surface::Device) {
+                        state.surfaces.push(Surface::Device);
+                    }
+                    state.active = Some(Surface::Device);
+                    state.open = true;
+                    this.sync(cx);
+                }
+            }
+        })
+        .detach();
+        cx.observe(&session, |this, _, cx| this.sync(cx)).detach();
+        Self {
+            session,
+            device,
+            diff,
+            threads: HashMap::new(),
+            add_menu: false,
+            over_add_trigger: false,
+            highlight: None,
+            focus: cx.focus_handle(),
+            drag: None,
+            drag_width: None,
+            terminal_open: false,
+            terminal_available: false,
+        }
+    }
+
+    /// The thread whose panel shows: a thread, or a draft's project.
+    fn thread_key(&self, cx: &App) -> Option<String> {
+        match &self.session.read(cx).selection {
+            Selection::Thread(id) => Some(id.clone()),
+            Selection::Draft(project) => Some(format!("draft:{project}")),
+            Selection::None => None,
+        }
+    }
+
+    fn state(&self, cx: &App) -> Option<&PanelState> {
+        self.threads.get(&self.thread_key(cx)?)
+    }
+
+    pub fn is_open(&self, cx: &App) -> bool {
+        self.state(cx).is_some_and(|state| state.open)
+    }
+
+    pub fn is_maximized(&self, cx: &App) -> bool {
+        self.state(cx).is_some_and(|state| state.open && state.maximized)
+    }
+
+    fn update_state(&mut self, cx: &mut Context<Self>, update: impl FnOnce(&mut PanelState)) {
+        let Some(key) = self.thread_key(cx) else {
+            return;
+        };
+        update(self.threads.entry(key).or_default());
+        self.add_menu = false;
+        self.sync(cx);
+    }
+
+    /// Shows the active surface and hides the rest: a hidden surface holds no subscription.
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        let (open, active) = self
+            .state(cx)
+            .map_or((false, None), |state| (state.open, state.active));
+        let device = open && active == Some(Surface::Device);
+        let diff = open && active == Some(Surface::Diff);
+        if self.device.read(cx).surface != device {
+            self.device.update(cx, |panel, cx| panel.show(device, cx));
+        }
+        self.diff.update(cx, |panel, cx| panel.set_visible(diff, cx));
+        cx.notify();
+    }
+
+    /// `toggleVisibility`.
+    pub fn toggle(&mut self, cx: &mut Context<Self>) {
+        self.update_state(cx, |state| {
+            state.open = !state.open;
+            if state.open && state.active.is_none() {
+                state.active = state.surfaces.first().copied();
+            }
+        });
+    }
+
+    /// `rightPanel.toggleMaximized`.
+    pub fn toggle_maximized(&mut self, cx: &mut Context<Self>) {
+        if !self.is_open(cx) {
+            return;
+        }
+        self.update_state(cx, |state| state.maximized = !state.maximized);
+    }
+
+    /// `open(ref, kind)`: activates the surface, adding its tab first.
+    pub fn open(&mut self, surface: Surface, cx: &mut Context<Self>) {
+        self.update_state(cx, |state| {
+            if !state.surfaces.contains(&surface) {
+                state.surfaces.push(surface);
+            }
+            state.active = Some(surface);
+            state.open = true;
+        });
+    }
+
+    /// `diff.toggle`: closes the panel when Diff is showing, else opens Diff.
+    pub fn toggle_diff(&mut self, cx: &mut Context<Self>) {
+        let showing = self
+            .state(cx)
+            .is_some_and(|state| state.open && state.active == Some(Surface::Diff));
+        if showing {
+            self.update_state(cx, |state| state.open = false);
+        } else {
+            self.open(Surface::Diff, cx);
+        }
+    }
+
+    /// Closing the last tab closes the panel (`isOpen: surfaces.length > 0 && isOpen`).
+    pub fn close_surface(&mut self, surface: Surface, cx: &mut Context<Self>) {
+        self.update_state(cx, |state| {
+            let index = state.surfaces.iter().position(|s| *s == surface);
+            state.surfaces.retain(|s| *s != surface);
+            if state.active == Some(surface) {
+                state.active = index
+                    .and_then(|index| {
+                        state
+                            .surfaces
+                            .get(index)
+                            .or_else(|| state.surfaces.get(index.saturating_sub(1)))
+                    })
+                    .copied();
+            }
+            state.open = state.open && !state.surfaces.is_empty();
+        });
+    }
+
+    /// `rightPanel.close`: closes the active tab.
+    pub fn close_active(&mut self, cx: &mut Context<Self>) {
+        if let Some(active) = self.state(cx).filter(|s| s.open).and_then(|s| s.active) {
+            self.close_surface(active, cx);
+        }
+    }
+
+    pub fn width(&self, window: &Window, cx: &mut App) -> Pixels {
+        let saved = self
+            .thread_key(cx)
+            .and_then(|key| {
+                crate::settings::store::client_value(WIDTHS_KEY, cx)
+                    .get(&key)
+                    .and_then(Value::as_f64)
+            })
+            .map_or(DEFAULT_WIDTH, |width| width as f32);
+        px(self.drag_width.unwrap_or(saved).clamp(MIN_WIDTH, Self::max_width(window)))
+    }
+
+    /// `getPreviewPanelMaxWidth`: 70% of the window, leaving the chat column 360px.
+    fn max_width(window: &Window) -> f32 {
+        let viewport = f32::from(window.viewport_size().width);
+        let sidebar = f32::from(crate::theme::SIDEBAR_WIDTH);
+        (viewport * MAX_FRACTION)
+            .floor()
+            .min(viewport - sidebar - SIBLING_MIN_WIDTH)
+            .max(MIN_WIDTH)
+    }
+
+    fn on_handle_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let width = f32::from(self.width(window, cx));
+        self.drag = Some((f32::from(event.position.x), width));
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn save_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        let Some(key) = self.thread_key(cx) else {
+            return;
+        };
+        let mut widths = crate::settings::store::client_value(WIDTHS_KEY, cx)
+            .as_object()
+            .cloned()
+            .unwrap_or_else(Map::new);
+        widths.insert(key, Value::from(width.round()));
+        crate::settings::store::set_client(vec![(WIDTHS_KEY.into(), Value::Object(widths))], cx);
+    }
+
+    fn on_launcher_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let keys = &event.keystroke;
+        if keys.modifiers.control || keys.modifiers.alt || keys.modifiers.platform {
+            return;
+        }
+        let available: Vec<usize> = (0..ACTIONS.len())
+            .filter(|index| self.available(&ACTIONS[*index], cx))
+            .collect();
+        match keys.key.as_str() {
+            "down" | "up" => {
+                let position = self
+                    .highlight
+                    .and_then(|current| available.iter().position(|index| *index == current));
+                let next = match (keys.key.as_str(), position) {
+                    ("down", None) => 0,
+                    ("down", Some(position)) => (position + 1) % available.len(),
+                    (_, None) => available.len() - 1,
+                    (_, Some(position)) => (position + available.len() - 1) % available.len(),
+                };
+                self.highlight = available.get(next).copied();
+                cx.notify();
+            }
+            "enter" | "space" => {
+                if let Some(surface) = self.highlight.and_then(|index| ACTIONS[index].surface) {
+                    self.open(surface, cx);
+                }
+            }
+            key => {
+                if let Some(action) = ACTIONS
+                    .iter()
+                    .find(|action| action.shortcut.eq_ignore_ascii_case(key))
+                    .filter(|action| self.available(action, cx))
+                    && let Some(surface) = action.surface
+                {
+                    self.open(surface, cx);
+                }
+            }
+        }
+    }
+
+    fn available(&self, action: &Action, cx: &App) -> bool {
+        match action.surface {
+            Some(Surface::Device) => {
+                matches!(self.session.read(cx).selection, Selection::Thread(_))
+            }
+            Some(Surface::Diff) => true,
+            None => false,
+        }
+    }
+
+    /// The tab of one surface (`RightPanelTab`): `h-6 rounded-md pl-1.5 pr-2 text-xs`, its icon
+    /// turning into the close button while the tab is hovered.
+    fn tab(&self, surface: Surface, active: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let (glyph, title): (&str, SharedString) = match surface {
+            Surface::Diff => ("file-diff", "Diff".into()),
+            Surface::Device => (
+                "smartphone",
+                self.device.read(cx).tab_title(cx).unwrap_or_else(|| "Device".into()),
+            ),
+        };
+        let group: SharedString = format!("right-panel-tab-{surface:?}").into();
+        let hover = theme.accent.opacity(0.6);
+        let foreground = theme.foreground;
+        let close_label: SharedString = format!("Close {title}").into();
+        div()
+            .id(SharedString::from(format!("tab-{surface:?}")))
+            .group(group.clone())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .h(px(24.))
+            .max_w(px(144.))
+            .pl(px(6.))
+            .pr(px(8.))
+            .rounded(px(6.))
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .cursor_pointer()
+            .map(|tab| {
+                if active {
+                    tab.bg(theme.accent).text_color(theme.foreground)
+                } else {
+                    tab.text_color(theme.muted_foreground)
+                        .hover(move |style| style.bg(hover).text_color(foreground))
+                }
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.update_state(cx, |state| state.active = Some(surface));
+            }))
+            .child(
+                div()
+                    .id(SharedString::from(format!("close-{surface:?}")))
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(16.))
+                    .rounded(px(4.))
+                    .hover(|style| style.bg(theme.muted))
+                    .child(
+                        div()
+                            .group_hover(group.clone(), |style| style.invisible())
+                            .child(icon(glyph, px(12.), gpui_kit::transparent_black()).text_color(
+                                if active {
+                                    theme.foreground
+                                } else {
+                                    theme.muted_foreground
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(2.))
+                            .left(px(2.))
+                            .invisible()
+                            .group_hover(group, |style| style.visible())
+                            .child(icon("x", px(12.), theme.foreground)),
+                    )
+                    .tooltip(tip(close_label))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.close_surface(surface, cx);
+                    })),
+            )
+            .child(div().min_w_0().truncate().child(title))
+            .into_any_element()
+    }
+
+    /// The add-surface menu (`MenuPopup` with `SurfaceMenuItem`s).
+    fn add_menu(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let rows = ACTIONS.iter().enumerate().map(|(index, action)| {
+            let available = self.available(action, cx);
+            let surface = action.surface;
+            let hover = theme.accent;
+            div()
+                .id(("add-surface", index))
+                .flex()
+                .items_center()
+                .gap_2()
+                .h(px(28.))
+                .px_2()
+                .rounded(px(4.))
+                .text_sm()
+                .text_color(theme.foreground)
+                .when(!available, |row| row.opacity(0.64))
+                .when(available, |row| {
+                    row.cursor_pointer()
+                        .hover(move |style| style.bg(hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(surface) = surface {
+                                this.open(surface, cx);
+                            }
+                        }))
+                })
+                .when(!available, |row| row.tooltip(tip(action.reason)))
+                .child(icon(action.icon, px(16.), theme.muted_foreground.opacity(0.8)))
+                .child(div().flex_1().min_w_0().truncate().child(action.label))
+                .child(
+                    div()
+                        .ml_auto()
+                        .pl_4()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.secondary_label)
+                        .child(action.shortcut),
+                )
+        });
+        popup(theme)
+            .id("add-surface-menu")
+            .min_w(px(160.))
+            .p_1()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if !this.over_add_trigger {
+                    this.add_menu = false;
+                    cx.notify();
+                }
+            }))
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// `RightPanelEmptyState`.
+    fn launcher(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let hover = theme.accent.opacity(0.6);
+        let rows = ACTIONS.iter().enumerate().map(|(index, action)| {
+            let available = self.available(action, cx);
+            let surface = action.surface;
+            let highlighted = self.highlight == Some(index);
+            div()
+                .id(("surface", index))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .h(px(32.))
+                .px(px(10.))
+                .rounded(RADIUS)
+                .text_sm()
+                .text_color(theme.foreground)
+                .when(!available, |row| row.opacity(0.5).tooltip(tip(action.reason)))
+                .when(available, |row| {
+                    row.cursor_pointer()
+                        .when(highlighted, |row| row.bg(hover))
+                        .hover(move |style| style.bg(hover))
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if *hovered {
+                                this.highlight = Some(index);
+                            } else if this.highlight == Some(index) {
+                                this.highlight = None;
+                            }
+                            cx.notify();
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(surface) = surface {
+                                this.open(surface, cx);
+                            }
+                        }))
+                })
+                .child(icon(action.icon, px(16.), theme.foreground))
+                .child(div().flex_1().min_w_0().truncate().child(action.label))
+                .child(kbd(action.shortcut, theme))
+        });
+        div()
+            .id("surface-launcher")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                this.on_launcher_key(event, cx);
+            }))
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .justify_center()
+            .px(px(24.))
+            .pb(TOPBAR_HEIGHT)
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(320.))
+                    .py(px(24.))
+                    .child(
+                        div()
+                            .mb(px(12.))
+                            .text_center()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child("Open a surface"),
+                    )
+                    .child(div().flex().flex_col().gap(px(2.)).children(rows)),
+            )
+            .into_any_element()
+    }
+
+    /// `WorkspaceTitlebarControls` with `PanelLayoutControls`: maximize, terminal, right panel.
+    fn controls(&self, maximized: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let hover = theme.accent;
+        let glyph = theme.foreground.opacity(0.8);
+        let toggle = |id: &'static str, name: &'static str, pressed: bool, color| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(28.))
+                .rounded(RADIUS)
+                .when(pressed, |button| button.bg(hover))
+                .child(icon(name, px(16.), color))
+        };
+        let maximize_label = if maximized {
+            "Restore panel size"
+        } else {
+            "Maximize panel"
+        };
+        let maximize_tip = match crate::keybindings::shortcut("rightPanel.toggleMaximized", "mod+alt+e", cx)
+        {
+            Some(spec) => format!("{maximize_label} ({})", crate::keybindings::label(&spec)),
+            None => maximize_label.to_owned(),
+        };
+        let terminal_tip = if self.terminal_available {
+            format!(
+                "Toggle terminal drawer ({})",
+                crate::terminal::drawer::shortcut_label("Mod+J")
+            )
+        } else {
+            "Terminal drawer is unavailable".to_owned()
+        };
+        let panel_tip = match crate::keybindings::shortcut("rightPanel.toggle", "mod+alt+b", cx) {
+            Some(spec) => format!("Toggle right panel ({})", crate::keybindings::label(&spec)),
+            None => "Toggle right panel".to_owned(),
+        };
+        let available = self.terminal_available;
+        div()
+            .absolute()
+            .top_0()
+            .right(px(13.))
+            .h(TOPBAR_HEIGHT)
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                toggle(
+                    "toggle-maximize",
+                    if maximized { "minimize-2" } else { "maximize-2" },
+                    maximized,
+                    glyph,
+                )
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .tooltip(tip(maximize_tip))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_maximized(cx))),
+            )
+            .child(
+                toggle(
+                    "toggle-terminal",
+                    "panel-bottom",
+                    self.terminal_open,
+                    if available { glyph } else { theme.muted_foreground },
+                )
+                .tooltip(tip(terminal_tip))
+                .when(available, |button| {
+                    button
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hover))
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(
+                                Box::new(crate::terminal::drawer::ToggleTerminal),
+                                cx,
+                            );
+                        })
+                }),
+            )
+            .child(
+                toggle("toggle-right-panel", "panel-right", true, glyph)
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .tooltip(tip(panel_tip))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle(cx))),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for RightPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = theme(cx).clone();
+        let state = self.state(cx).cloned().unwrap_or_default();
+        if self.drag.is_some() {
+            let entity = cx.entity();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                entity.update(cx, |this, cx| {
+                    if let Some((start_x, start_width)) = this.drag {
+                        let next = (start_width + (start_x - f32::from(event.position.x)))
+                            .clamp(MIN_WIDTH, Self::max_width(window));
+                        this.drag_width = Some(next);
+                        cx.notify();
+                    }
+                });
+            });
+            let entity = cx.entity();
+            window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                entity.update(cx, |this, cx| {
+                    if let (Some((_, start)), Some(next)) = (this.drag.take(), this.drag_width.take())
+                        && (next - start).abs() >= 0.5
+                    {
+                        this.save_width(next, cx);
+                    }
+                    cx.notify();
+                });
+            });
+        }
+        let add_trigger = div()
+            .relative()
+            .flex_none()
+            .child(
+                div()
+                    .id("add-surface")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.))
+                    .rounded(RADIUS)
+                    .cursor_pointer()
+                    .when(self.add_menu, |button| button.bg(theme.accent))
+                    .hover(|style| style.bg(theme.accent))
+                    .child(icon("plus", px(14.), theme.muted_foreground))
+                    .when(!self.add_menu, |button| {
+                        button.tooltip(tip(match crate::keybindings::shortcut("rightPanel.new", "mod+t", cx) {
+                            Some(spec) => format!("Add panel surface ({})", crate::keybindings::label(&spec)),
+                            None => "Add panel surface".to_owned(),
+                        }))
+                    })
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        this.over_add_trigger = *hovered;
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.add_menu = !this.add_menu;
+                        cx.notify();
+                    })),
+            )
+            .children(self.add_menu.then(|| {
+                deferred(
+                    div()
+                        .absolute()
+                        .top(px(30.))
+                        .left_0()
+                        .child(self.add_menu(&theme, cx)),
+                )
+                .with_priority(1)
+            }));
+        let tabs = div()
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .h(TOPBAR_HEIGHT)
+            .pl_2()
+            .pr(px(112.))
+            .children(
+                state
+                    .surfaces
+                    .iter()
+                    .map(|surface| self.tab(*surface, state.active == Some(*surface), &theme, cx))
+                    .collect::<Vec<_>>(),
+            )
+            .child(add_trigger)
+            .child(self.controls(state.maximized, &theme, cx));
+        let body = match state.active {
+            Some(Surface::Diff) => self.diff.clone().into_any_element(),
+            Some(Surface::Device) => self.device.clone().into_any_element(),
+            None => self.launcher(&theme, cx),
+        };
+        div()
+            .id("right-panel")
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(tabs)
+            .child(
+                div().relative().flex().flex_col().flex_1().min_h_0().child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .flex_col()
+                        .child(body),
+                ),
+            )
+            // The invisible resize strip over the left border.
+            .when(!state.maximized, |panel| {
+                panel.child(
+                    div()
+                        .id("right-panel-resize")
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(-3.))
+                        .w(px(6.))
+                        .cursor_col_resize()
+                        .on_mouse_down(MouseButton::Left, cx.listener(Self::on_handle_down)),
+                )
+            })
+    }
+}

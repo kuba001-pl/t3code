@@ -522,39 +522,97 @@ fn run(
         }
         // The right panel and its Device surface, through the same handlers as the UI.
         "right-panel" => {
-            if workspace.right_panel_open != (rest != "close") {
-                workspace.toggle_right_panel(cx);
+            let open = workspace.right_panel.read(cx).is_open(cx);
+            match rest {
+                "maximize" => workspace
+                    .right_panel
+                    .update(cx, crate::right_panel::RightPanel::toggle_maximized),
+                _ if open != (rest != "close") => workspace.toggle_right_panel(cx),
+                _ => {}
             }
         }
-        "device-surface" => workspace
-            .device_panel
-            .update(cx, crate::device_panel::DevicePanel::open_surface),
+        "device-surface" => workspace.right_panel.update(cx, |panel, cx| {
+            panel.open(crate::right_panel::Surface::Device, cx);
+        }),
+        // `diff [branch|unstaged|latest|turn RUN|commit SHA]`: opens the Diff surface on a scope.
+        "diff" => {
+            workspace.right_panel.update(cx, |panel, cx| {
+                panel.open(crate::right_panel::Surface::Diff, cx);
+            });
+            let diff = workspace.right_panel.read(cx).diff.clone();
+            let mut words = rest.split_whitespace();
+            let choice = match (words.next(), words.next()) {
+                (Some("branch"), _) => Some(crate::diff::Choice::Branch),
+                (Some("unstaged"), _) => Some(crate::diff::Choice::Unstaged),
+                (Some("latest"), _) => Some(crate::diff::Choice::LatestTurn),
+                (Some("turn"), Some(count)) => {
+                    let count: i64 = count.parse().map_err(|_| "turn N")?;
+                    diff.read(cx)
+                        .turns()
+                        .iter()
+                        .find(|turn| turn.count == count)
+                        .map(|turn| crate::diff::Choice::Turn(turn.run.clone()))
+                }
+                (Some("commit"), Some(sha)) => Some(crate::diff::Choice::Commit(sha.to_owned())),
+                _ => None,
+            };
+            if let Some(choice) = choice {
+                diff.update(cx, |diff, cx| diff.select(choice, cx));
+            }
+        }
+        // `diff-do expand-all|split|stacked|wrap|nowrap|tree|notree|refresh|file N|menu M|base REF`.
+        "diff-do" => {
+            let diff = workspace.right_panel.read(cx).diff.clone();
+            let (verb, arg) = rest.split_once(' ').unwrap_or((rest, ""));
+            diff.update(cx, |diff, cx| diff.automate(verb, arg, cx))?;
+        }
         "device-refresh" => workspace
-            .device_panel
+            .right_panel
+            .read(cx)
+            .device
+            .clone()
             .update(cx, crate::device_panel::DevicePanel::refresh),
         "device-open" => workspace
-            .device_panel
+            .right_panel
+            .read(cx)
+            .device
+            .clone()
             .update(cx, |panel, cx| panel.open_device(rest, cx)),
-        "device-3d" => workspace.device_panel.update(cx, |panel, cx| {
+        "device-3d" => workspace.right_panel.read(cx).device.clone().update(cx, |panel, cx| {
             panel.set_phone_view(!rest.eq_ignore_ascii_case("off"), cx);
         }),
         "device-stop" => workspace
-            .device_panel
+            .right_panel
+            .read(cx)
+            .device
+            .clone()
             .update(cx, |panel, cx| panel.stop_device(rest, cx)),
         "device-close" => {
             let power_off = rest == "power-off";
             workspace
-                .device_panel
+                .right_panel
+                .read(cx)
+                .device
+                .clone()
                 .update(cx, |panel, cx| panel.close_device(power_off, cx));
         }
         "device-button" => workspace
-            .device_panel
+            .right_panel
+            .read(cx)
+            .device
+            .clone()
             .update(cx, |panel, cx| panel.press(rest, cx)),
         "device-type" => workspace
-            .device_panel
+            .right_panel
+            .read(cx)
+            .device
+            .clone()
             .update(cx, |panel, cx| panel.type_text(rest, cx)),
         "device-key" => workspace
-            .device_panel
+            .right_panel
+            .read(cx)
+            .device
+            .clone()
             .update(cx, |panel, cx| panel.press_key(rest, cx)),
         // `device-tap X Y` and `device-swipe X1 Y1 X2 Y2 [ms]` in normalized 0..1 coordinates.
         "device-tap" | "device-swipe" => {
@@ -569,7 +627,7 @@ fn run(
                 ("device-swipe", [x1, y1, x2, y2, ms]) => ((*x1, *y1), (*x2, *y2), *ms as u64),
                 _ => return Err("device-tap X Y | device-swipe X1 Y1 X2 Y2 [ms]".into()),
             };
-            let panel = workspace.device_panel.clone();
+            let panel = workspace.right_panel.read(cx).device.clone();
             panel.update(cx, |panel, cx| {
                 panel.touch(crate::device_stream::Phase::Begin, from.0, from.1, cx);
             });
@@ -593,14 +651,20 @@ fn run(
             .detach();
         }
         "device-screenshot" => workspace
-            .device_panel
+            .right_panel
+            .read(cx)
+            .device
+            .clone()
             .update(cx, crate::device_panel::DevicePanel::screenshot),
         // `device-action {"type":"setOrientation","value":"landscape_left"}`: a rail control.
         "device-action" => {
             let body =
                 serde_json::from_str(rest).map_err(|e| format!("device-action JSON: {e}"))?;
             workspace
-                .device_panel
+                .right_panel
+                .read(cx)
+                .device
+                .clone()
                 .update(cx, |panel, cx| panel.act(body, cx));
         }
         other => return Err(format!("unknown command {other}")),

@@ -15,6 +15,7 @@ mod device_panel;
 mod device_stream;
 mod device_video;
 mod dialog;
+mod diff;
 mod file_icons;
 mod file_link;
 mod frames;
@@ -24,6 +25,7 @@ mod mentions;
 mod model_name;
 mod palette;
 mod project_icon;
+mod right_panel;
 mod session;
 mod settings;
 mod sidebar;
@@ -52,6 +54,9 @@ actions!(
         CycleAppearance,
         ToggleSidebar,
         ToggleRightPanel,
+        ToggleRightPanelMaximized,
+        CloseRightPanelSurface,
+        ToggleDiff,
         TogglePalette,
         NewLocalThread,
         SettleThread,

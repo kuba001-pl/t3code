@@ -42,6 +42,8 @@ pub struct ThreadView {
     /// The terminal drawer's state, for the header toggle (set by the workspace).
     pub terminal_open: bool,
     pub terminal_available: bool,
+    /// The right panel is open: its own header carries the terminal and panel toggles.
+    pub right_panel_open: bool,
     /// What this view reads from the session; other session changes don't redraw it.
     seen: SessionView,
 }
@@ -111,6 +113,7 @@ impl ThreadView {
             sidebar_open: true,
             terminal_open: false,
             terminal_available: false,
+            right_panel_open: false,
             seen,
         }
     }
@@ -192,7 +195,7 @@ impl ThreadView {
                     .flex_none()
                     .gap_1()
                     .child(tool("square-menu"))
-                    .child({
+                    .when(!self.right_panel_open, |tools| tools.child({
                         // `Toggle variant="ghost" size="sm"`: pressed while the drawer is open.
                         let available = self.terminal_available;
                         let label = if available {
@@ -232,16 +235,18 @@ impl ThreadView {
                                     })
                             })
                             .tooltip(crate::ui::tip(label))
-                    })
-                    .child(
-                        tool("panel-right")
-                            .id("toggle-right-panel")
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(hover))
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(ToggleRightPanel), cx);
-                            }),
-                    ),
+                    }))
+                    .when(!self.right_panel_open, |tools| {
+                        tools.child(
+                            tool("panel-right")
+                                .id("toggle-right-panel")
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(hover))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(ToggleRightPanel), cx);
+                                }),
+                        )
+                    }),
             )
             .into_any_element()
     }

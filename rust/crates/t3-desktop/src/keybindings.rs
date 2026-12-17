@@ -43,6 +43,9 @@ fn action_name(command: &str) -> Option<&'static str> {
     Some(match command {
         "sidebar.toggle" => "t3::ToggleSidebar",
         "rightPanel.toggle" => "t3::ToggleRightPanel",
+        "rightPanel.toggleMaximized" => "t3::ToggleRightPanelMaximized",
+        "rightPanel.close" => "t3::CloseRightPanelSurface",
+        "diff.toggle" => "t3::ToggleDiff",
         "commandPalette.toggle" => "t3::TogglePalette",
         "chat.newLocal" => "t3::NewLocalThread",
         "appearance.cycle" => "t3::CycleAppearance",
@@ -64,6 +67,9 @@ fn action(command: &str) -> Option<Box<dyn Action>> {
     Some(match command {
         "sidebar.toggle" => Box::new(ToggleSidebar),
         "rightPanel.toggle" => Box::new(ToggleRightPanel),
+        "rightPanel.toggleMaximized" => Box::new(crate::ToggleRightPanelMaximized),
+        "rightPanel.close" => Box::new(crate::CloseRightPanelSurface),
+        "diff.toggle" => Box::new(crate::ToggleDiff),
         "commandPalette.toggle" => Box::new(TogglePalette),
         "chat.newLocal" => Box::new(NewLocalThread),
         "appearance.cycle" => Box::new(CycleAppearance),

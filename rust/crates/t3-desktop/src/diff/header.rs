@@ -1,0 +1,1049 @@
+//! The diff panel's header row (`headerRow` in `DiffPanel.tsx`): the scope menu with its Turn and
+//! Commits submenus, the base ref picker, the totals, and the view toggles.
+
+use gpui_kit::Focusable as _;
+use gpui_kit::component::input::Input;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, deferred, div, px,
+};
+use serde_json::{Value, json};
+
+use super::{Choice, DiffPanel, GitKind, Menu, Resolved};
+use crate::assets::MONO_FONT;
+use crate::bridge;
+use crate::theme::Theme;
+use crate::ui::{icon, popup, tip};
+
+/// `--contrast-accent` (a pressed ghost toggle) and `bg-input/40` (the segmented track).
+pub fn pressed_bg(theme: &Theme) -> Hsla {
+    if theme.is_dark() {
+        gpui_kit::white().opacity(0.04)
+    } else {
+        theme.accent
+    }
+}
+
+fn segmented_track(theme: &Theme) -> Hsla {
+    if theme.is_dark() {
+        gpui_kit::white().opacity(0.044)
+    } else {
+        theme.input.opacity(0.4)
+    }
+}
+
+fn segmented_active(theme: &Theme) -> Hsla {
+    if theme.is_dark() {
+        gpui_kit::white().opacity(0.118)
+    } else {
+        theme.background
+    }
+}
+
+/// `Button size="xs"`: 24px, `px-[7px]`, text-xs medium, a 14px chevron.
+fn xs_button(
+    id: &'static str,
+    label: SharedString,
+    secondary: bool,
+    open: bool,
+    theme: &Theme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let hover = theme.accent;
+    let (bg, fg) = if secondary {
+        (Some(gpui_kit::white().opacity(if theme.is_dark() { 0.03 } else { 0. })), theme.foreground)
+    } else {
+        (None, theme.muted_foreground)
+    };
+    let secondary_light = theme.muted;
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.))
+        .h(px(24.))
+        .min_w_0()
+        .px(px(7.))
+        .rounded(px(8.))
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .cursor_pointer()
+        .map(|button| match (secondary, theme.is_dark()) {
+            (true, true) => button.when_some(bg, |button, bg| button.bg(bg)),
+            (true, false) => button.bg(secondary_light),
+            _ => button,
+        })
+        .when(open, |button| button.bg(hover).text_color(theme.foreground))
+        .hover(move |style| style.bg(hover))
+        .child(div().min_w_0().truncate().child(label))
+        .child(icon("chevron-down", px(14.), fg).opacity(0.7))
+}
+
+/// `Toggle variant="ghost" size="sm"` or `Button size="icon-sm" variant="ghost"`: 28px, a 14px icon.
+fn tool(
+    id: &'static str,
+    glyph: &'static str,
+    pressed: bool,
+    theme: &Theme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let hover = theme.accent;
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(28.))
+        .rounded(px(8.))
+        .cursor_pointer()
+        .when(pressed, |button| button.bg(pressed_bg(theme)))
+        .hover(move |style| style.bg(hover))
+        .child(icon(glyph, px(14.), theme.foreground.opacity(0.8)))
+}
+
+/// `MenuRadioItem`: 28px, `px-2`, text-sm; the checked row tinted.
+fn radio_item(
+    id: impl Into<gpui_kit::ElementId>,
+    checked: bool,
+    highlighted: bool,
+    theme: &Theme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let hover = theme.accent;
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_2()
+        .min_h(px(28.))
+        .px_2()
+        .py_1()
+        .rounded(px(4.))
+        .text_sm()
+        .text_color(theme.foreground)
+        .cursor_pointer()
+        .when(checked, |row| row.bg(theme.foreground.opacity(0.08)))
+        .when(highlighted, |row| row.bg(hover))
+        .hover(move |style| style.bg(hover))
+}
+
+fn disabled_item(text: impl Into<SharedString>, theme: &Theme) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .min_h(px(28.))
+        .px_2()
+        .py_1()
+        .text_sm()
+        .text_color(theme.foreground)
+        .opacity(0.64)
+        .child(text.into())
+        .into_any_element()
+}
+
+/// The scope trigger's label (`selectedScopeLabel`).
+fn scope_label(panel: &DiffPanel, cx: &gpui_kit::App) -> SharedString {
+    match panel.resolved(cx) {
+        Resolved::Turn { latest: true, .. } => "Latest turn".into(),
+        Resolved::Turn { count, .. } => format!("Turn {count}").into(),
+        Resolved::Git {
+            kind: GitKind::Commit,
+            sha,
+            ..
+        } => {
+            let sha = sha.unwrap_or_default();
+            panel
+                .source()
+                .filter(|source| source.head_ref.as_deref() == Some(sha.as_str()))
+                .and_then(|source| source.commit_subject.clone())
+                .unwrap_or_else(|| "Commit".into())
+                .into()
+        }
+        Resolved::Git {
+            kind: GitKind::Unstaged,
+            ..
+        } => "Uncommitted".into(),
+        Resolved::Git { .. } => "Changes".into(),
+    }
+}
+
+impl DiffPanel {
+    fn toggle_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
+        self.menu = if self.menu == Some(menu) {
+            None
+        } else {
+            Some(menu)
+        };
+        self.menu_highlight = None;
+        match self.menu {
+            Some(Menu::Scope) => self.load_commits(cx),
+            Some(Menu::Base) => {
+                self.refs = super::Refs::default();
+                self.load_refs(cx);
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// `review.getBranchCommits` for the Commits submenu.
+    pub(super) fn load_commits(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.session.read(cx).client().cloned() else {
+            return;
+        };
+        let Some(cwd) = self.cwd(cx) else {
+            return;
+        };
+        let mut payload = json!({ "cwd": cwd });
+        if let Some(base) = self.thread_choice(cx).base {
+            payload["baseRef"] = json!(base);
+        }
+        let request = bridge::spawn(async move {
+            client.call::<Value>("review.getBranchCommits", payload).await
+        });
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Some(Ok(value)) => {
+                        this.commits.list = value["commits"]
+                            .as_array()
+                            .map(|commits| {
+                                commits
+                                    .iter()
+                                    .filter_map(|commit| {
+                                        Some((
+                                            commit["sha"].as_str()?.to_owned(),
+                                            commit["subject"].as_str().unwrap_or_default().to_owned(),
+                                            commit["committedAt"]
+                                                .as_str()
+                                                .unwrap_or_default()
+                                                .to_owned(),
+                                        ))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        this.commits.truncated = value["truncated"] == json!(true);
+                        this.commits.error = None;
+                    }
+                    Some(Err(error)) => {
+                        this.commits.error = Some(super::error_text(&error).to_string());
+                    }
+                    None => {}
+                }
+                this.commits.loaded = true;
+                cx.notify();
+                this.tasks.retain(|task| !task.is_ready());
+            });
+        }));
+    }
+
+    /// `vcs.listRefs` local and remote, filtered by the search (`baseRefChoices`).
+    pub fn load_refs(&mut self, cx: &mut Context<Self>) {
+        if self.menu != Some(Menu::Base) {
+            return;
+        }
+        let Some(client) = self.session.read(cx).client().cloned() else {
+            return;
+        };
+        let cwd = self
+            .loaded
+            .as_ref()
+            .map(|loaded| loaded.cwd.clone())
+            .or_else(|| self.cwd(cx))
+            .unwrap_or_default();
+        let query = self.ref_query.read(cx).value().trim().to_owned();
+        let payload = |kind: &str| {
+            let mut payload = json!({
+                "cwd": cwd,
+                "includeMatchingRemoteRefs": true,
+                "refKind": kind,
+                "limit": 100,
+            });
+            if !query.is_empty() {
+                payload["query"] = json!(query);
+            }
+            payload
+        };
+        let (local, remote) = (payload("local"), payload("remote"));
+        let request = bridge::spawn(async move {
+            let local = client.call::<Value>("vcs.listRefs", local).await;
+            let remote = client.call::<Value>("vcs.listRefs", remote).await;
+            (local, remote)
+        });
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some((local, remote)) = result {
+                    let refs = |value: Result<Value, _>| {
+                        value
+                            .ok()
+                            .and_then(|value| value["refs"].as_array().cloned())
+                            .unwrap_or_default()
+                    };
+                    this.refs.local = refs(local);
+                    this.refs.remote = refs(remote);
+                    this.refs.loaded = true;
+                }
+                cx.notify();
+                this.tasks.retain(|task| !task.is_ready());
+            });
+        }));
+    }
+
+    /// `buildBaseRefChoices`: (label, local name, remote name).
+    fn base_choices(&self, head: &str) -> Vec<(String, Option<String>, Option<String>)> {
+        let name = |value: &Value| value["name"].as_str().unwrap_or_default().to_owned();
+        let remote_branch = |value: &Value| {
+            let name = name(value);
+            match value["remoteName"].as_str() {
+                Some(remote) => name
+                    .strip_prefix(&format!("{remote}/"))
+                    .map(str::to_owned)
+                    .unwrap_or(name),
+                None => name,
+            }
+        };
+        let mut unused: Vec<bool> = vec![true; self.refs.remote.len()];
+        let mut choices = Vec::new();
+        for local in self.refs.local.iter().filter(|local| name(local) != head) {
+            let local_name = name(local);
+            let matches: Vec<usize> = (0..self.refs.remote.len())
+                .filter(|index| unused[*index] && remote_branch(&self.refs.remote[*index]) == local_name)
+                .collect();
+            let remote = matches
+                .iter()
+                .find(|index| self.refs.remote[**index]["remoteName"] == "origin")
+                .or(matches.first())
+                .copied();
+            if let Some(index) = remote {
+                unused[index] = false;
+            }
+            choices.push((
+                local_name.clone(),
+                Some(local_name),
+                remote.map(|index| name(&self.refs.remote[index])),
+            ));
+        }
+        for (index, remote) in self.refs.remote.iter().enumerate() {
+            if unused[index] {
+                choices.push((name(remote), None, Some(name(remote))));
+            }
+        }
+        choices
+    }
+
+    fn on_menu_key(&mut self, event: &KeyDownEvent, count: usize, cx: &mut Context<Self>) {
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                self.menu = None;
+                cx.notify();
+            }
+            "down" if count > 0 => {
+                self.menu_highlight = Some(self.menu_highlight.map_or(0, |h| (h + 1) % count));
+                cx.notify();
+            }
+            "up" if count > 0 => {
+                self.menu_highlight =
+                    Some(self.menu_highlight.map_or(count - 1, |h| (h + count - 1) % count));
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn scope_menu(panel: &DiffPanel, theme: &Theme, cx: &mut Context<DiffPanel>) -> AnyElement {
+    let resolved = panel.resolved(cx);
+    let value = match (&resolved, panel.choice(cx)) {
+        (Resolved::Turn { latest: true, .. }, _) => "latest",
+        (Resolved::Turn { .. }, _) => "",
+        (_, Choice::Unstaged) => "unstaged",
+        (_, Choice::Commit(_)) => "",
+        _ => "branch",
+    };
+    let item = |id: &'static str, label: &'static str, choice: Choice, cx: &mut Context<DiffPanel>| {
+        radio_item(id, value == id, false, theme)
+            .child(div().flex_1().child(label))
+            .on_click(cx.listener(move |this, _, _, cx| this.select(choice.clone(), cx)))
+    };
+    let sub = |id: &'static str, label: &'static str, menu: Menu, cx: &mut Context<DiffPanel>| {
+        let open = panel.menu == Some(menu);
+        radio_item(id, false, open, theme)
+            .child(div().flex_1().child(label))
+            .child(icon("chevron-right", px(16.), theme.muted_foreground).opacity(0.8))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered && this.menu != Some(menu) {
+                    this.menu = Some(menu);
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.menu = Some(menu);
+                cx.notify();
+            }))
+    };
+    let mut menu = popup(theme)
+        .id("diff-scope-menu")
+        .min_w(px(160.))
+        .p_1()
+        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            if !this.over_trigger {
+                this.menu = None;
+                cx.notify();
+            }
+        }))
+        .child(item("branch", "Changes", Choice::Branch, cx).on_hover(cx.listener(
+            |this, hovered: &bool, _, cx| {
+                if *hovered && this.menu != Some(Menu::Scope) {
+                    this.menu = Some(Menu::Scope);
+                    cx.notify();
+                }
+            },
+        )))
+        .child(item("unstaged", "Uncommitted", Choice::Unstaged, cx))
+        .child(item("latest", "Latest turn", Choice::LatestTurn, cx));
+    if !panel.turns().is_empty() {
+        menu = menu.child(sub("turn-sub", "Turn", Menu::Turns, cx));
+    }
+    menu = menu.child(sub("commits-sub", "Commits", Menu::Commits, cx));
+    let submenu: Option<AnyElement> = match panel.menu {
+        Some(Menu::Turns) => {
+            let selected = match &resolved {
+                Resolved::Turn { run, .. } => Some(run.clone()),
+                Resolved::Git { .. } => None,
+            };
+            let rows: Vec<AnyElement> = panel
+                .turns()
+                .iter()
+                .enumerate()
+                .map(|(index, turn)| {
+                    let run = turn.run.clone();
+                    radio_item(
+                        ("turn", index),
+                        selected.as_deref() == Some(turn.run.as_str()),
+                        false,
+                        theme,
+                    )
+                    .child(div().child(format!("Turn {}", turn.count)))
+                    .child(
+                        div()
+                            .ml_auto()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(crate::time::clock(&turn.completed)),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select(Choice::Turn(run.clone()), cx);
+                    }))
+                    .into_any_element()
+                })
+                .collect();
+            Some(
+                popup(theme)
+                    .id("diff-turns")
+                    .min_w(px(160.))
+                    .p_1()
+                    .children(rows)
+                    .into_any_element(),
+            )
+        }
+        Some(Menu::Commits) => {
+            let selected = match &resolved {
+                Resolved::Git {
+                    kind: GitKind::Commit,
+                    sha,
+                    ..
+                } => sha.clone(),
+                _ => None,
+            };
+            let now = crate::time::now();
+            let rows: Vec<AnyElement> = panel
+                .commits
+                .list
+                .iter()
+                .enumerate()
+                .map(|(index, (sha, subject, at))| {
+                    let choice = Choice::Commit(sha.clone());
+                    radio_item(
+                        ("commit", index),
+                        selected.as_deref() == Some(sha.as_str()),
+                        false,
+                        theme,
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_3()
+                            .child(div().flex_1().min_w_0().truncate().child(subject.clone()))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(crate::time::relative_ago(at, now)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px_2()
+                            .font_family(MONO_FONT)
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(sha.chars().take(7).collect::<String>()),
+                    )
+                    .tooltip(tip(subject.clone()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.select(choice.clone(), cx)))
+                    .into_any_element()
+                })
+                .collect();
+            let status = if let Some(error) = &panel.commits.error {
+                Some(disabled_item(error.clone(), theme))
+            } else if !panel.commits.loaded {
+                Some(disabled_item("Loading commits...", theme))
+            } else if panel.commits.list.is_empty() {
+                Some(disabled_item("No commits on this branch.", theme))
+            } else if panel.commits.truncated {
+                Some(disabled_item(
+                    format!("Showing latest {} commits", panel.commits.list.len()),
+                    theme,
+                ))
+            } else {
+                None
+            };
+            Some(
+                popup(theme)
+                    .id("diff-commits")
+                    .w(px(384.))
+                    .max_h(px(320.))
+                    .p_1()
+                    .overflow_y_scroll()
+                    .children(rows)
+                    .children(status)
+                    .into_any_element(),
+            )
+        }
+        _ => None,
+    };
+    let turns_offset = if panel.turns().is_empty() { 0. } else { 28. };
+    div()
+        .relative()
+        .child(menu)
+        .children(submenu.map(|submenu| {
+            let top = match panel.menu {
+                Some(Menu::Turns) => 84.,
+                _ => 84. + turns_offset,
+            };
+            div()
+                .absolute()
+                .top(px(top - 4.))
+                .left(px(156.))
+                .child(submenu)
+        }))
+        .into_any_element()
+}
+
+fn base_picker(
+    panel: &DiffPanel,
+    head: &str,
+    selected: Option<&str>,
+    theme: &Theme,
+    window: &Window,
+    cx: &mut Context<DiffPanel>,
+) -> AnyElement {
+    let query = panel.ref_query.read(cx).value().trim().to_lowercase();
+    let choices: Vec<_> = panel
+        .base_choices(head)
+        .into_iter()
+        .filter(|(label, local, remote)| {
+            query.is_empty()
+                || [Some(label), local.as_ref(), remote.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|name| name.to_lowercase().contains(&query))
+        })
+        .collect();
+    let underline = if panel.ref_query.read(cx).focus_handle(cx).is_focused(window) {
+        theme.primary
+    } else {
+        theme.border.opacity(0.7)
+    };
+    let hover = theme.accent;
+    let mut rows: Vec<AnyElement> = Vec::new();
+    if query.is_empty() {
+        rows.push(
+            div()
+                .id("base-automatic")
+                .flex()
+                .items_center()
+                .h(px(28.))
+                .px_2()
+                .rounded(px(4.))
+                .text_sm()
+                .cursor_pointer()
+                .when(selected.is_none(), |row| row.bg(theme.accent))
+                .hover(move |style| style.bg(hover))
+                .child("Automatic")
+                .on_click(cx.listener(|this, _, _, cx| this.select_base(None, cx)))
+                .into_any_element(),
+        );
+    }
+    for (index, (label, local, remote)) in choices.into_iter().enumerate() {
+        let use_remote = remote.is_some() && selected == remote.as_deref();
+        let value = if use_remote {
+            remote.clone()
+        } else {
+            local.clone().or_else(|| remote.clone())
+        };
+        let is_selected = selected.is_some() && selected == value.as_deref();
+        let both = local.is_some() && remote.is_some();
+        let trailing: AnyElement = if both {
+            let (local, remote) = (local.clone(), remote.clone());
+            crate::settings::widgets::switch(("base-remote", index), use_remote, false, theme)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                let next = if use_remote { local.clone() } else { remote.clone() };
+                if next.is_some() {
+                    this.select_base(next, cx);
+                }
+            }))
+            .into_any_element()
+        } else if remote.is_some() {
+            div()
+                .id(("remote-only", index))
+                .flex()
+                .justify_end()
+                .child(icon("check", px(12.), theme.muted_foreground))
+                .tooltip(tip("Remote only"))
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+        rows.push(
+            div()
+                .id(("base", index))
+                .flex()
+                .items_center()
+                .h(px(28.))
+                .px_2()
+                .rounded(px(4.))
+                .text_sm()
+                .cursor_pointer()
+                .when(is_selected, |row| row.bg(theme.accent))
+                .hover(move |style| style.bg(hover))
+                .child(div().flex_1().min_w_0().truncate().pr_2().child(label))
+                .child(div().w(px(32.)).flex().justify_end().child(trailing))
+                .on_click(cx.listener(move |this, _, _, cx| this.select_base(value.clone(), cx)))
+                .into_any_element(),
+        );
+    }
+    let empty = rows.is_empty() && panel.refs.loaded;
+    popup(theme)
+        .id("diff-base-picker")
+        .w(px(288.))
+        .flex()
+        .flex_col()
+        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            if !this.over_trigger {
+                this.menu = None;
+                cx.notify();
+            }
+        }))
+        .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            if event.keystroke.key == "escape" {
+                this.menu = None;
+                cx.notify();
+            }
+        }))
+        .child(
+            div().flex_none().px_3().pt(px(10.)).child(
+                div()
+                    .relative()
+                    .top(px(-1.))
+                    .pb(px(6.))
+                    .border_b_1()
+                    .border_color(underline)
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(6.))
+                            .left_0()
+                            .child(icon("search", px(16.), theme.muted_foreground.opacity(0.55))),
+                    )
+                    .child(
+                        div()
+                            .h(px(26.))
+                            .pl(px(20.))
+                            .text_sm()
+                            .child(Input::new(&panel.ref_query).appearance(false).px_0().h(px(26.))),
+                    ),
+            ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .border_b_1()
+                .border_color(theme.border.opacity(0.7))
+                .pl_3()
+                .pr(px(26.))
+                .pt_2()
+                .pb(px(6.))
+                .text_size(px(10.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted_foreground)
+                .child(div().w(px(16.)))
+                .child(div().flex_1().child("BRANCH"))
+                .child("REMOTE"),
+        )
+        .child(
+            div()
+                .id("base-list")
+                .flex()
+                .flex_col()
+                .max_h(px(256.))
+                .overflow_y_scroll()
+                .p_1()
+                .children(rows)
+                .when(empty, |list| {
+                    list.child(
+                        div()
+                            .px_2()
+                            .py_2()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("No matching refs."),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+pub fn render(
+    panel: &mut DiffPanel,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut Context<DiffPanel>,
+) -> AnyElement {
+    let resolved = panel.resolved(cx);
+    let is_git = matches!(resolved, Resolved::Git { .. });
+    let label = scope_label(panel, cx);
+    let commit_sha = match &resolved {
+        Resolved::Git {
+            kind: GitKind::Commit,
+            sha,
+            ..
+        } => sha.clone(),
+        _ => None,
+    };
+    let selected_base = match &resolved {
+        Resolved::Git { base, .. } => base.clone(),
+        Resolved::Turn { .. } => None,
+    };
+    let can_pick_base = matches!(
+        resolved,
+        Resolved::Git {
+            kind: GitKind::Branch,
+            ..
+        }
+    ) && panel.cwd(cx).is_some();
+    let head = panel
+        .source()
+        .and_then(|source| source.head_ref.clone())
+        .unwrap_or_else(|| "HEAD".into());
+    let base_label: SharedString = panel
+        .source()
+        .and_then(|source| source.base_ref.clone())
+        .or_else(|| selected_base.clone())
+        .unwrap_or_else(|| "Automatic".into())
+        .into();
+    let menu = panel.menu;
+    let track = cx.listener(|this, hovered: &bool, _, cx| {
+        this.over_trigger = *hovered;
+        cx.notify();
+    });
+    let scope_trigger = div()
+        .relative()
+        .flex_none()
+        .min_w_0()
+        .child(
+            xs_button(
+                "diff-scope",
+                label.clone(),
+                true,
+                matches!(menu, Some(Menu::Scope | Menu::Turns | Menu::Commits)),
+                theme,
+            )
+            .on_hover(track)
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::Scope, cx))),
+        )
+        .children(
+            matches!(menu, Some(Menu::Scope | Menu::Turns | Menu::Commits)).then(|| {
+                deferred(
+                    div()
+                        .absolute()
+                        .top(px(28.))
+                        .left_0()
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                            this.on_menu_key(event, 0, cx);
+                        }))
+                        .child(scope_menu(panel, theme, cx)),
+                )
+                .with_priority(1)
+            }),
+        );
+    let mut left = div()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .gap_3()
+        .child(scope_trigger);
+    if let Some(sha) = &commit_sha {
+        left = left.child(
+            div()
+                .flex_none()
+                .font_family(MONO_FONT)
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(sha.chars().take(7).collect::<String>()),
+        );
+    }
+    if can_pick_base {
+        let track = cx.listener(|this, hovered: &bool, _, cx| {
+            this.over_trigger = *hovered;
+            cx.notify();
+        });
+        let compare_tip = format!("{head} → {base_label}");
+        left = left.child(
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(
+                    div()
+                        .id("diff-compare")
+                        .flex_none()
+                        .child("vs")
+                        .tooltip(tip(compare_tip)),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .child(
+                            xs_button(
+                                "diff-base",
+                                base_label.clone(),
+                                false,
+                                menu == Some(Menu::Base),
+                                theme,
+                            )
+                            .max_w(px(192.))
+                            .on_hover(track)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_menu(Menu::Base, cx);
+                                if this.menu == Some(Menu::Base) {
+                                    this.ref_query.update(cx, |input, cx| {
+                                        input.set_value("", window, cx);
+                                        input.focus(window, cx);
+                                    });
+                                }
+                            })),
+                        )
+                        .children((menu == Some(Menu::Base)).then(|| {
+                            deferred(div().absolute().top(px(28.)).left_0().child(base_picker(
+                                panel,
+                                &head,
+                                selected_base.as_deref(),
+                                theme,
+                                window,
+                                cx,
+                            )))
+                            .with_priority(1)
+                        })),
+                ),
+        );
+    }
+    let (additions, deletions) = panel.line_stat();
+    let has_files = !panel.all_entries().is_empty();
+    let all_collapsed = panel.all_collapsed(cx);
+    let split = panel.split(cx);
+    let wrap = panel.word_wrap(cx);
+    let whitespace = panel.ignore_whitespace(cx);
+    let tests = panel.test_file_count();
+    let hide_tests = panel.hide_tests(cx);
+    let tree_open = panel.tree_open(cx);
+    let refreshing = panel.is_refreshing();
+    let seg_hover = if theme.is_dark() {
+        gpui_kit::white().opacity(0.035)
+    } else {
+        theme.background.opacity(0.55)
+    };
+    let segment = |id: &'static str, glyph: &'static str, active: bool, label: &'static str| {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(24.))
+            .w(px(30.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .when(active, |seg| seg.bg(segmented_active(theme)))
+            .when(!active, |seg| seg.hover(move |style| style.bg(seg_hover)))
+            .child(icon(
+                glyph,
+                px(14.),
+                if active {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                },
+            ))
+            .tooltip(tip(label))
+    };
+    let mut right = div().flex().flex_none().items_center().gap_1();
+    if has_files {
+        right = right.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .mr_1()
+                .font_family(MONO_FONT)
+                .text_size(px(10.))
+                .child(
+                    div()
+                        .text_color(view::addition_foreground(theme))
+                        .child(format!("+{}", view::compact_count(additions))),
+                )
+                .child(
+                    div()
+                        .text_color(view::deletion_foreground(theme))
+                        .child(format!("-{}", view::compact_count(deletions))),
+                ),
+        );
+    }
+    if is_git {
+        right = right.child(
+            tool("diff-refresh", "refresh-cw", false, theme)
+                .when(refreshing, |button| button.opacity(0.7))
+                .tooltip(tip(if refreshing {
+                    "Refreshing diff…"
+                } else {
+                    "Refresh diff"
+                }))
+                .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+        );
+    }
+    if has_files {
+        let label = if all_collapsed {
+            "Expand all files"
+        } else {
+            "Collapse all files"
+        };
+        right = right.child(
+            tool(
+                "diff-collapse-all",
+                if all_collapsed {
+                    "chevrons-up-down"
+                } else {
+                    "chevrons-down-up"
+                },
+                false,
+                theme,
+            )
+            .tooltip(tip(label))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx))),
+        );
+    }
+    right = right
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .gap(px(2.))
+                .p(px(2.))
+                .rounded(px(10.))
+                .bg(segmented_track(theme))
+                .child(
+                    segment("diff-stacked", "rows-3", !split, "Stacked diff view")
+                        .on_click(cx.listener(|this, _, _, cx| this.set_layout(false, cx))),
+                )
+                .child(
+                    segment("diff-split", "columns-2", split, "Split diff view")
+                        .on_click(cx.listener(|this, _, _, cx| this.set_layout(true, cx))),
+                ),
+        )
+        .child(
+            tool("diff-wrap", "text-wrap", wrap, theme)
+                .tooltip(tip(if wrap {
+                    "Disable line wrapping"
+                } else {
+                    "Enable line wrapping"
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_wrap(!wrap, cx))),
+        )
+        .child(
+            tool("diff-whitespace", "pilcrow", whitespace, theme)
+                .tooltip(tip(if whitespace {
+                    "Show whitespace changes"
+                } else {
+                    "Hide whitespace changes"
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_whitespace(!whitespace, cx))),
+        );
+    if tests > 0 {
+        let label = if hide_tests {
+            if tests == 1 {
+                "Show 1 hidden test file".to_owned()
+            } else {
+                format!("Show {tests} hidden test files")
+            }
+        } else {
+            "Hide test files".to_owned()
+        };
+        right = right.child(
+            tool("diff-hide-tests", "flask-conical-off", hide_tests, theme)
+                .tooltip(tip(label))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_hide_tests(!hide_tests, cx))),
+        );
+    }
+    if has_files {
+        right = right.child(
+            tool("diff-tree", "folder-tree", tree_open, theme)
+                .tooltip(tip(if tree_open {
+                    "Hide file tree"
+                } else {
+                    "Show file tree"
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_tree_open(!tree_open, cx))),
+        );
+    }
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .h(px(28.))
+        .mb_3()
+        .px_2()
+        .child(left)
+        .child(right)
+        .into_any_element()
+}
+
+use super::view;
