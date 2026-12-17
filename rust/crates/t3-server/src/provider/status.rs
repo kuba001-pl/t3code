@@ -144,19 +144,17 @@ pub fn apply_presentation(provider: &mut Value, instance_id: &str, driver: &str)
     }
 }
 
-/// What a driver's initial snapshot carries before any probe (`makePending*Provider`,
-/// `buildInitial*ProviderSnapshot`), beyond the presentation.
-pub fn apply_placeholder(provider: &mut Value, driver: &str, instance: Option<&Value>) {
-    let config = instance.map_or(&Value::Null, |instance| &instance["config"]);
+/// The key two instances share when one can resume the other's native threads
+/// (`continuationIdentity.continuationKey`): one Codex or Claude home, else the instance itself.
+pub fn continuation_group_key(driver: &str, instance_id: &str, config: &Value) -> String {
     let home_setting = str_field(config, "homePath")
         .map(str::trim)
         .filter(|path| !path.is_empty());
-    stamp_setup(provider, driver, config);
     match driver {
-        "codex" => {
-            let home = codex::expand_home(home_setting.unwrap_or("~/.codex"));
-            provider["continuation"] = json!({"groupKey": format!("codex:home:{home}")});
-        }
+        "codex" => format!(
+            "codex:home:{}",
+            codex::expand_home(home_setting.unwrap_or("~/.codex"))
+        ),
         "claudeAgent" => {
             let home = match home_setting {
                 Some(path) => codex::expand_home(path),
@@ -168,7 +166,25 @@ pub fn apply_placeholder(provider: &mut Value, driver: &str, instance: Option<&V
             };
             // Two instances reaching one home through a symlink share sessions.
             let home = std::fs::canonicalize(&home).map_or(home, |path| path.display().to_string());
-            provider["continuation"] = json!({"groupKey": format!("claude:home:{home}")});
+            format!("claude:home:{home}")
+        }
+        _ => format!("{driver}:instance:{instance_id}"),
+    }
+}
+
+/// What a driver's initial snapshot carries before any probe (`makePending*Provider`,
+/// `buildInitial*ProviderSnapshot`), beyond the presentation.
+pub fn apply_placeholder(provider: &mut Value, driver: &str, instance: Option<&Value>) {
+    let config = instance.map_or(&Value::Null, |instance| &instance["config"]);
+    stamp_setup(provider, driver, config);
+    match driver {
+        "codex" => {
+            provider["continuation"] =
+                json!({"groupKey": continuation_group_key(driver, "codex", config)});
+        }
+        "claudeAgent" => {
+            provider["continuation"] =
+                json!({"groupKey": continuation_group_key(driver, "claudeAgent", config)});
             if provider["models"].as_array().is_some_and(Vec::is_empty) {
                 let mut models = claude_catalog_models(None);
                 mark_legacy(driver, &mut models);

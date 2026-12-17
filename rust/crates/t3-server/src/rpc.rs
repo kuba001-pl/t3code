@@ -725,7 +725,17 @@ fn dispatch_error(command: &Value, error: &CommitError) -> Value {
         "detail": error.to_string(),
     });
     // The orchestrator's refusal travels as the cause, as T3's `OrchestratorDispatchError`.
-    if let CommitError::Refused(refusal) = error {
+    if let CommitError::Refused(refusal) = error
+        && refusal
+            .0
+            .ends_with("Wait for it to finish, then retry the provider selection change.")
+    {
+        // Node raises this one as its own tagged error, not a dispatch failure.
+        wire["cause"] = json!({
+            "message": refusal.0,
+            "name": "OrchestratorProviderSelectionBusyError",
+        });
+    } else if let CommitError::Refused(refusal) = error {
         wire["cause"] = json!({
             "cause": refusal.0,
             "message": format!(

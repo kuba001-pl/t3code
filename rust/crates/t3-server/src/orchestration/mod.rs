@@ -26,6 +26,7 @@ pub mod mutations;
 pub mod notification;
 pub mod opens;
 pub mod output;
+pub mod queued_start;
 pub mod rollback;
 pub mod runtime;
 pub mod search;

@@ -1090,26 +1090,29 @@ impl Providers {
         let cwd = PathBuf::from(&start.cwd);
         let mut env = flavor.env.clone();
         env.extend(context.process_env.iter().cloned());
-        let (client, mut inbound) = AcpClient::spawn_with(&acp::Spawn {
-            command: &flavor.command,
-            args: &flavor.args,
-            cwd: &cwd,
-            env,
-            env_remove: Vec::new(),
-            jsonrpc_member: true,
-            log_label: "acp agent",
-        })?;
+        let spawn = || {
+            AcpClient::spawn_with(&acp::Spawn {
+                command: &flavor.command,
+                args: &flavor.args,
+                cwd: &cwd,
+                env: env.clone(),
+                env_remove: Vec::new(),
+                jsonrpc_member: true,
+                log_label: "acp agent",
+            })
+        };
+        let (mut client, mut inbound) = spawn()?;
         // A session that fails to open takes its agent down with it.
         let mut killer = KillOnDrop(Some(client.clone()));
-        let initialize = client
+        let mut initialize = client
             .request("initialize", flavor.initialize_params())
             .await?;
-        let servers = context.session_servers(&initialize);
+        let mut servers = context.session_servers(&initialize);
         // A provider thread that already has a native session resumes it.
         let resume = start.provider_thread["nativeThreadRef"]["nativeId"]
             .as_str()
             .map(str::to_owned);
-        let (native_id, setup) = match resume {
+        let resumed = match &resume {
             Some(native_id) => {
                 let can_load = initialize["agentCapabilities"]["loadSession"] == true;
                 let method = if !can_load
@@ -1119,27 +1122,55 @@ impl Providers {
                 } else {
                     "session/load"
                 };
-                let result = client
-                    .request(
-                        method,
-                        flavor.session_params(
-                            json!({"sessionId": native_id, "cwd": start.cwd}),
-                            servers,
-                        ),
-                    )
-                    .await?;
-                (native_id, result)
+                Some(
+                    client
+                        .request(
+                            method,
+                            flavor.session_params(
+                                json!({"sessionId": native_id, "cwd": start.cwd}),
+                                servers.clone(),
+                            ),
+                        )
+                        .await
+                        .map(|result| (native_id.clone(), result)),
+                )
             }
-            None => {
+            None => None,
+        };
+        let (native_id, setup) = match resumed {
+            Some(Ok(resumed)) => resumed,
+            resumed => {
+                // A native session that no longer loads leaves this agent behind: a new agent
+                // starts a new session, and a turn on the lost one fails with the load error.
+                let load_failure = match resumed {
+                    Some(Err(error)) => {
+                        if let Some(old) = killer.0.take() {
+                            old.kill().await;
+                        }
+                        (client, inbound) = spawn()?;
+                        killer.0 = Some(client.clone());
+                        initialize = client
+                            .request("initialize", flavor.initialize_params())
+                            .await?;
+                        servers = context.session_servers(&initialize);
+                        Some(error)
+                    }
+                    _ => None,
+                };
                 let result = client
                     .request(
                         "session/new",
-                        flavor.session_params(json!({"cwd": start.cwd}), servers),
+                        flavor.session_params(json!({"cwd": start.cwd}), servers.clone()),
                     )
                     .await?;
                 let native_id = str_field(&result, "sessionId")
                     .ok_or_else(|| failed("session/new returned no sessionId"))?
                     .to_owned();
+                if let Some(error) = load_failure
+                    && resume.as_deref() != Some(native_id.as_str())
+                {
+                    return Err(error.into());
+                }
                 (native_id, result)
             }
         };

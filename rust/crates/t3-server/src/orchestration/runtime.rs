@@ -747,13 +747,15 @@ impl Orchestrator {
         let _guard = lock.lock().await;
         let id = thread_id.to_owned();
         let selected = selected.map(str::to_owned);
+        let settings = self.settings();
         let decided = self
             .engine
             .read(move |connection| {
-                Ok(commands::decide_start_next_queued(
+                Ok(super::queued_start::decide_start_next_queued(
                     connection,
                     &id,
                     selected.as_deref(),
+                    &settings,
                 ))
             })
             .await;
