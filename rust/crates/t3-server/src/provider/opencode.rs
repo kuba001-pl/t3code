@@ -1013,6 +1013,24 @@ impl Sessions {
         true
     }
 
+    /// `closeInstance`: the instance's OpenCode sessions close; their ids, for the release
+    /// records.
+    pub async fn release_instance(&self, instance_id: &str) -> Vec<String> {
+        let taken: Vec<(String, Arc<OcSession>)> = {
+            let mut sessions = self.by_id.lock().await;
+            let ids: Vec<String> = sessions
+                .iter()
+                .filter(|(_, session)| session.instance_id == instance_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| sessions.remove(&id).map(|session| (id, session)))
+                .collect()
+        };
+        futures_util::future::join_all(taken.iter().map(|(_, session)| session.close())).await;
+        taken.into_iter().map(|(id, _)| id).collect()
+    }
+
     pub async fn shutdown(&self) {
         let sessions: Vec<Arc<OcSession>> = self
             .by_id

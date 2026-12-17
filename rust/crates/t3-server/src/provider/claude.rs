@@ -420,6 +420,25 @@ impl Sessions {
         }
     }
 
+    /// `closeInstance`: the instance's CLIs stop; their ids, for the release records.
+    pub async fn release_instance(&self, instance_id: &str) -> Vec<String> {
+        let taken: Vec<(String, Arc<ClaudeSession>)> = {
+            let mut sessions = self.by_session.lock().await;
+            let ids: Vec<String> = sessions
+                .iter()
+                .filter(|(_, session)| session.payload["providerInstanceId"] == instance_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| sessions.remove(&id).map(|session| (id, session)))
+                .collect()
+        };
+        for (_, session) in &taken {
+            session.close().await;
+        }
+        taken.into_iter().map(|(id, _)| id).collect()
+    }
+
     /// `provider-session.detach`: a Claude session serves one thread, so detaching releases its
     /// CLI. `false` when the session is not a Claude session.
     pub async fn detach(&self, provider_session_id: &str) -> bool {

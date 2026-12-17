@@ -10,6 +10,7 @@ pub mod attachments;
 pub mod branch_name;
 pub mod checkpoints;
 pub mod commands;
+pub mod composer_context;
 pub mod created;
 pub mod delegation;
 pub mod delivery;

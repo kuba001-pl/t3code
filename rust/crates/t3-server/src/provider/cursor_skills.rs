@@ -427,6 +427,21 @@ fn mentions(text: &str) -> Vec<(usize, usize, String)> {
     found
 }
 
+/// `codexSkillMentionText`: a skill typed with any currency sign (`€review`) becomes the
+/// `$review` that Codex parses as a skill mention.
+pub(super) fn codex_skill_mention_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (start, _, _) in mentions(text) {
+        let sign_end = start + text[start..].chars().next().map_or(0, char::len_utf8);
+        out.push_str(&text[last..start]);
+        out.push('$');
+        last = sign_end;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 fn is_currency(c: char) -> bool {
     static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
     PATTERN

@@ -263,6 +263,25 @@ impl Sessions {
         true
     }
 
+    /// `closeInstance`: the instance's Grok Build sessions close; their ids, for the release
+    /// records.
+    pub async fn release_instance(&self, instance_id: &str) -> Vec<String> {
+        let taken: Vec<(String, Arc<CursorSession>)> = {
+            let mut sessions = self.by_session.lock().await;
+            let ids: Vec<String> = sessions
+                .iter()
+                .filter(|(_, session)| lock(&session.payload)["providerInstanceId"] == instance_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| sessions.remove(&id).map(|session| (id, session)))
+                .collect()
+        };
+        futures_util::future::join_all(taken.iter().map(|(_, session)| session.close(&self.pool)))
+            .await;
+        taken.into_iter().map(|(id, _)| id).collect()
+    }
+
     pub async fn shutdown(&self) {
         let sessions: Vec<Arc<CursorSession>> = self
             .by_session

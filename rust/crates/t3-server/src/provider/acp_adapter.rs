@@ -286,6 +286,21 @@ impl AcpTurn {
         self.end_open_tools(|id| json!({"toolCallId": id, "status": "failed"}))
     }
 
+    /// `terminalizeOpenForegroundTools(context, "failed", {unstartedOnly})`: an agent that answered
+    /// the prompt with an error may still finish the tools it started, never pending ones.
+    pub fn fail_unstarted_tools(&mut self) -> Vec<Event> {
+        let pending: Vec<String> = self
+            .tools
+            .iter()
+            .filter(|(_, tool)| tool.data.get("status").and_then(Value::as_str) == Some("pending"))
+            .map(|(id, _)| id.clone())
+            .collect();
+        pending
+            .into_iter()
+            .flat_map(|id| self.on_tool(&json!({"toolCallId": id, "status": "failed"})))
+            .collect()
+    }
+
     fn end_open_tools(&mut self, end: impl Fn(&str) -> Value) -> Vec<Event> {
         let open: Vec<String> = self
             .tools

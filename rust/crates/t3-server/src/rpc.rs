@@ -245,8 +245,17 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             &state.orchestrator.providers,
             &payload,
             &session.session_id,
+            state.host.settings.subscribe(),
         ) {
-            Ok(feed) => Reply::Feed(feed),
+            Ok((feed, failed)) => {
+                let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move {
+                    if let Ok(error) = failed.await {
+                        let _ = exit_tx.send(fail(error));
+                    }
+                });
+                Reply::FeedThenExit(feed, exit_rx)
+            }
             Err(error) => Reply::Exit(fail(error)),
         },
         "provider.auth.start"

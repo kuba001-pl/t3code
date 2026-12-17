@@ -158,7 +158,7 @@ pub(crate) async fn handle(
     start: &RunStartContext,
     run_id: &str,
 ) -> Result<bool, super::ProviderError> {
-    let text = start.text.clone();
+    let text = start.raw_text.clone();
     if !start.attachments.is_empty() || !js_trim(&text).starts_with('/') {
         return Ok(false);
     }
@@ -201,7 +201,10 @@ pub(crate) async fn handle(
         match super::auth::try_handle_prompt_command(
             providers,
             &auth_instance,
-            &text,
+            &crate::orchestration::composer_context::project_for_provider(
+                &text,
+                &start.context_records,
+            ),
             false,
             projection.sent_by_person,
         )

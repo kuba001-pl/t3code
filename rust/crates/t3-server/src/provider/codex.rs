@@ -314,6 +314,16 @@ impl Sessions {
         }
     }
 
+    /// `closeInstance`: the instance's shared app-server stops; its id, for the release records.
+    pub async fn release_instance(&self, instance_id: &str) -> Vec<String> {
+        let Some(session) = self.by_instance.lock().await.remove(instance_id) else {
+            return Vec::new();
+        };
+        session.client.shutdown(Duration::from_secs(2)).await;
+        lock(&session.mcp).clear();
+        vec![session.provider_session_id.clone()]
+    }
+
     /// `provider-session.detach` for one thread of the shared app-server: the thread is unloaded
     /// (`unloadThread`); its MCP credential stays with the live app-server unless revoked.
     pub async fn detach(&self, provider_session_id: &str, thread_id: &str, revoke: bool) -> bool {
@@ -559,7 +569,11 @@ fn codex_input(
     use super::attachments as files;
     let dir = providers.engine().config.attachments_dir();
     let mut items = Vec::new();
-    let text = files::text_with_paths(text, &start.attachments, &dir);
+    let text = files::text_with_paths(
+        &super::cursor_skills::codex_skill_mention_text(text),
+        &start.attachments,
+        &dir,
+    );
     if !text.is_empty() {
         items.push(json!({"text": text, "type": "text"}));
     }

@@ -8,6 +8,7 @@
 //! report their install state honestly with a warning instead of claiming readiness.
 //! Snapshots are written to `<home>/caches/<instanceId>.json`, the cache the config reads.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -238,30 +239,103 @@ fn runnable(driver: &str, config: &Value) -> bool {
     }
 }
 
+/// `ENRICHMENT_REFRESH_TIMEOUT`: how long a requested refresh waits for the version lookup
+/// before it publishes the checked snapshot without it.
+const ENRICHMENT_REFRESH_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// One instance's probe state (`ManagedServerProvider`): checks are serialised per instance, and
+/// the version lookup runs after the check, outside that lock, so a slow package manager never
+/// holds up the next check (a sign-in's re-probe, a settings change).
+#[derive(Default)]
+struct Instance {
+    probing: tokio::sync::Mutex<()>,
+    enrichment: std::sync::Mutex<Enrichment>,
+    /// The newest enrichment generation that ended (published or superseded).
+    done: watch::Sender<u64>,
+}
+
+#[derive(Default)]
+struct Enrichment {
+    generation: u64,
+    /// A checked snapshot a requested refresh holds back until its version lookup ends.
+    pending: Option<Value>,
+}
+
+/// What the probes and the background version lookups share.
+struct Shared {
+    caches: std::path::PathBuf,
+    round: watch::Sender<u64>,
+    instances: std::sync::Mutex<HashMap<String, Arc<Instance>>>,
+}
+
+impl Shared {
+    fn instance(&self, instance_id: &str) -> Arc<Instance> {
+        super::lock(&self.instances)
+            .entry(instance_id.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    fn write(&self, instance_id: &str, snapshot: &Value) {
+        if let Ok(text) = serde_json::to_string_pretty(snapshot) {
+            let _ = std::fs::write(self.caches.join(format!("{instance_id}.json")), text);
+        }
+        self.round.send_modify(|round| *round += 1);
+    }
+
+    /// `publishEnrichedSnapshot`: the looked-up snapshot replaces the checked one unless a newer
+    /// check started meanwhile.
+    fn finish_enrichment(&self, instance_id: &str, generation: u64, enriched: &Value) {
+        let instance = self.instance(instance_id);
+        {
+            let mut enrichment = super::lock(&instance.enrichment);
+            if enrichment.generation == generation {
+                enrichment.pending = None;
+                self.write(instance_id, enriched);
+            }
+        }
+        instance
+            .done
+            .send_modify(|done| *done = (*done).max(generation));
+    }
+
+    /// `publishPendingSnapshot`: a held-back snapshot whose lookup is still running goes out.
+    fn publish_pending(&self, instance_id: &str, generation: u64) {
+        let instance = self.instance(instance_id);
+        let mut enrichment = super::lock(&instance.enrichment);
+        if enrichment.generation == generation
+            && let Some(snapshot) = enrichment.pending.take()
+        {
+            self.write(instance_id, &snapshot);
+        }
+    }
+}
+
 /// The provider statuses and a counter that moves whenever a probe round finishes.
 pub struct Status {
     config: ServerConfig,
-    round: watch::Sender<u64>,
-    probing: tokio::sync::Mutex<()>,
+    shared: Arc<Shared>,
 }
 
 impl Status {
     pub fn new(config: ServerConfig) -> Arc<Self> {
-        Arc::new(Self {
-            config,
+        let shared = Arc::new(Shared {
+            caches: config.caches_dir(),
             round: watch::channel(0).0,
-            probing: tokio::sync::Mutex::new(()),
-        })
+            instances: std::sync::Mutex::default(),
+        });
+        Arc::new(Self { config, shared })
     }
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {
-        self.round.subscribe()
+        self.shared.round.subscribe()
     }
 
     /// `ManagedServerProvider.refreshUsage` after a turn hit a usage limit: only the instance's
     /// usage windows are read again (drivers with a usage probe of their own).
     pub async fn refresh_usage(&self, instance_id: &str) {
-        let _probing = self.probing.lock().await;
+        let state = self.shared.instance(instance_id);
+        let _probing = state.probing.lock().await;
         let caches = self.config.caches_dir();
         let Some(mut snapshot) = cached_snapshot(&caches, instance_id) else {
             return;
@@ -283,15 +357,12 @@ impl Status {
         let key = super::cursor_auth::api_key(&self.config.secrets_dir(), instance_id, &instance);
         snapshot["usageLimits"] =
             super::status_cursor::usage_limits(&instance, key.as_deref()).await;
-        if let Ok(text) = serde_json::to_string_pretty(&snapshot) {
-            let _ = std::fs::write(caches.join(format!("{instance_id}.json")), text);
-        }
-        self.round.send_modify(|round| *round += 1);
+        self.shared.write(instance_id, &snapshot);
     }
 
     /// Republishes the provider list (an update state changed).
     pub fn publish(&self) {
-        self.round.send_modify(|round| *round += 1);
+        self.shared.round.send_modify(|round| *round += 1);
     }
 
     /// The provider list as clients see it.
@@ -306,18 +377,24 @@ impl Status {
         self.refresh_only(None).await
     }
 
-    /// The startup probe round: installer metadata resolved within the hour is reused.
+    /// The startup probe round: installer metadata resolved within the hour is reused, and each
+    /// checked snapshot is published before its version lookup ends.
     pub async fn refresh_initial(&self) -> Vec<Value> {
         self.probe(None, false).await
     }
 
-    /// `refreshInstance`: probes one instance (all of them for `None`).
+    /// `refreshInstance`: probes one instance (all of them for `None`), waiting up to
+    /// [`ENRICHMENT_REFRESH_TIMEOUT`] for its version lookup before publishing.
     pub async fn refresh_only(&self, only: Option<&str>) -> Vec<Value> {
         self.probe(only, true).await
     }
 
-    async fn probe(&self, only: Option<&str>, fresh: bool) -> Vec<Value> {
-        let _probing = self.probing.lock().await;
+    /// A rebuilt instance's first check: published before its version lookup ends.
+    pub async fn recheck(&self, instance_id: &str) {
+        self.probe(Some(instance_id), false).await;
+    }
+
+    async fn probe(&self, only: Option<&str>, requested: bool) -> Vec<Value> {
         let settings = read_settings(&self.config.settings_path());
         let caches = self.config.caches_dir();
         let _ = std::fs::create_dir_all(&caches);
@@ -331,26 +408,41 @@ impl Status {
             .get("enableProviderUpdateChecks")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let npm_cache = caches.join("npm");
-        let placeholders: Vec<Value> = placeholders
+        let probes = placeholders
             .into_iter()
             .filter(|placeholder| only.is_none_or(|id| placeholder["instanceId"] == id))
-            .collect();
-        let probes = placeholders.into_iter().map(|placeholder| {
-            let npm_cache = npm_cache.clone();
-            let instance_id = str_field(&placeholder, "instanceId")
-                .unwrap_or_default()
-                .to_owned();
-            let instance = configured.get(&instance_id).cloned().unwrap_or(Value::Null);
-            // Claude's machine probe runs in the state dir (`checkClaudeProviderStatus(stateDir)`).
-            let cwd = if placeholder["driver"] == "claudeAgent" {
-                self.config.state_dir.clone()
-            } else if placeholder["driver"] == "pi" {
-                caches.join("pi-status-probe")
-            } else {
-                self.config.cwd.clone()
-            };
-            let secrets_dir = self.config.secrets_dir();
+            .map(|placeholder| {
+                let instance_id = str_field(&placeholder, "instanceId")
+                    .unwrap_or_default()
+                    .to_owned();
+                let instance = configured.get(&instance_id).cloned().unwrap_or(Value::Null);
+                self.probe_one(placeholder, instance_id, instance, enable_checks, requested)
+            });
+        futures_util::future::join_all(probes).await;
+        self.shared.round.send_modify(|round| *round += 1);
+        server_config::read_providers(&caches, &settings)
+    }
+
+    async fn probe_one(
+        &self,
+        placeholder: Value,
+        instance_id: String,
+        instance: Value,
+        enable_checks: bool,
+        requested: bool,
+    ) {
+        let caches = self.config.caches_dir();
+        // Claude's machine probe runs in the state dir (`checkClaudeProviderStatus(stateDir)`).
+        let cwd = if placeholder["driver"] == "claudeAgent" {
+            self.config.state_dir.clone()
+        } else if placeholder["driver"] == "pi" {
+            caches.join("pi-status-probe")
+        } else {
+            self.config.cwd.clone()
+        };
+        let state = self.shared.instance(&instance_id);
+        let generation = {
+            let _probing = state.probing.lock().await;
             // The snapshot this probe updates: the last one written, else the pending one.
             let previous = cached_snapshot(&caches, &instance_id)
                 .filter(|cached| {
@@ -358,38 +450,87 @@ impl Status {
                         && cached["enabled"] == placeholder["enabled"]
                 })
                 .unwrap_or_else(|| placeholder.clone());
-            async move {
-                let mut snapshot = probe_instance(placeholder, &instance, &cwd, &secrets_dir).await;
-                let driver = str_field(&snapshot, "driver")
-                    .unwrap_or_default()
-                    .to_owned();
-                if snapshot["enabled"] == true
-                    && super::maintenance::package_managed(&driver)
-                    && driver != "opencode"
-                {
-                    let capabilities = super::maintenance::instance_capabilities(
-                        &instance_id,
-                        &driver,
-                        &instance,
-                        &npm_cache,
-                        None,
-                        fresh,
-                    )
-                    .await;
-                    super::maintenance::enrich(&mut snapshot, &capabilities, enable_checks, true)
-                        .await;
+            let snapshot =
+                probe_instance(placeholder, &instance, &cwd, &self.config.secrets_dir()).await;
+            let driver = str_field(&snapshot, "driver")
+                .unwrap_or_default()
+                .to_owned();
+            let mut snapshot = super::status_merge::merge(Some(&previous), snapshot);
+            let enriches = snapshot["enabled"] == true
+                && super::maintenance::package_managed(&driver)
+                && driver != "opencode";
+            if enriches {
+                keep_known_latest_version(&previous, &mut snapshot);
+            }
+            let generation = {
+                let mut enrichment = super::lock(&state.enrichment);
+                enrichment.generation += 1;
+                enrichment.pending = None;
+                if enriches && requested {
+                    enrichment.pending = Some(snapshot.clone());
+                } else {
+                    self.shared.write(&instance_id, &snapshot);
                 }
-                let snapshot = super::status_merge::merge(Some(&previous), snapshot);
-                (instance_id, snapshot)
+                enrichment.generation
+            };
+            if !enriches {
+                state
+                    .done
+                    .send_modify(|done| *done = (*done).max(generation));
+                return;
             }
-        });
-        for (instance_id, snapshot) in futures_util::future::join_all(probes).await {
-            if let Ok(text) = serde_json::to_string_pretty(&snapshot) {
-                let _ = std::fs::write(caches.join(format!("{instance_id}.json")), text);
-            }
+            let shared = self.shared.clone();
+            let id = instance_id.clone();
+            let npm_cache = caches.join("npm");
+            // Not cancelled by a newer check: a lookup in flight is shared through the
+            // latest-version cache, and its answer is dropped if the generation moved on.
+            tokio::spawn(async move {
+                let capabilities = super::maintenance::instance_capabilities(
+                    &id, &driver, &instance, &npm_cache, None, requested,
+                )
+                .await;
+                super::maintenance::enrich(&mut snapshot, &capabilities, enable_checks, true).await;
+                shared.finish_enrichment(&id, generation, &snapshot);
+            });
+            generation
+        };
+        if !requested {
+            return;
         }
-        self.round.send_modify(|round| *round += 1);
-        server_config::read_providers(&caches, &settings)
+        // `awaitEnrichment`: a requested refresh shows the looked-up version when it comes in
+        // time, else the checked snapshot as it is.
+        let mut done = state.done.subscribe();
+        let finished = tokio::time::timeout(
+            ENRICHMENT_REFRESH_TIMEOUT,
+            done.wait_for(|done| *done >= generation),
+        )
+        .await;
+        if !matches!(finished, Ok(Ok(_))) {
+            self.shared.publish_pending(&instance_id, generation);
+        }
+    }
+}
+
+/// `keepKnownLatestVersion`: a check cannot know the latest version, so until the lookup
+/// answers again the last answer for the same installed version stays.
+fn keep_known_latest_version(previous: &Value, probed: &mut Value) {
+    let known = &previous["versionAdvisory"];
+    let current = match probed.get("installedVersion") {
+        Some(installed) => installed.clone(),
+        None => probed["version"].clone(),
+    };
+    let has_latest = |advisory: &Value| {
+        advisory["latestVersion"]
+            .as_str()
+            .is_some_and(|latest| !latest.is_empty())
+    };
+    if probed["enabled"] == true
+        && probed["installed"] == true
+        && has_latest(known)
+        && !has_latest(&probed["versionAdvisory"])
+        && known["currentVersion"] == current
+    {
+        probed["versionAdvisory"] = known.clone();
     }
 }
 

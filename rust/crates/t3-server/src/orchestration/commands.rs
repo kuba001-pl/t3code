@@ -454,16 +454,21 @@ pub fn decide_launch(
         Event::new(thread_id, "thread.created", &now, thread.clone()).instance(Some(&instance_id)),
     ];
     let visited_at = crate::time::now_iso();
-    thread["lastVisitedAt"] = json!(visited_at);
-    events.push(
-        Event::new(
-            thread_id,
-            "thread.metadata-updated",
-            &visited_at,
-            thread.clone(),
-        )
-        .instance(Some(&instance_id)),
-    );
+    // `dispatchMessage`'s read watermark, a millisecond early so a completion in the same
+    // millisecond is unread; `/compact` and `/logout` set none.
+    if !super::titles::is_maintenance(&initial.text, initial.attachments.len()) {
+        let now_ms = crate::time::parse_iso(&visited_at).unwrap_or_default();
+        thread["lastVisitedAt"] = json!(crate::time::format_iso(now_ms - 1));
+        events.push(
+            Event::new(
+                thread_id,
+                "thread.metadata-updated",
+                &visited_at,
+                thread.clone(),
+            )
+            .instance(Some(&instance_id)),
+        );
+    }
     // `generateTitle`: the first message seeds the title and asks the model for a better one.
     let mut effects = Vec::new();
     if launch.generate_title == Some(true) {
@@ -1643,7 +1648,8 @@ pub(super) fn dispatch_preamble(
     now: &str,
 ) -> Result<(Vec<Event>, Vec<Effect>), Refusal> {
     let thread_id = command.thread_id.as_str();
-    let (mut events, mut current) = dispatch_prefix(thread, thread_id, now);
+    let maintenance = super::titles::is_maintenance(&command.text, command.attachments.len());
+    let (mut events, mut current) = dispatch_prefix(thread, thread_id, now, maintenance);
     let send = super::titles::Send {
         command_id: command.command_id.as_str(),
         message_id: command.message_id.as_str(),
@@ -1662,8 +1668,14 @@ pub(super) fn dispatch_preamble(
     Ok((events, effects))
 }
 
-/// What any send does to the thread first: a read watermark, then it wakes and unsettles.
-fn dispatch_prefix(thread: &Value, thread_id: &str, now: &str) -> (Vec<Event>, Value) {
+/// What any send does to the thread first: a read watermark (not for `/compact` or `/logout`),
+/// then it wakes and unsettles.
+fn dispatch_prefix(
+    thread: &Value,
+    thread_id: &str,
+    now: &str,
+    maintenance: bool,
+) -> (Vec<Event>, Value) {
     let now_ms = crate::time::parse_iso(now).unwrap_or_default();
     let mut events = Vec::new();
     let mut current = thread.clone();
@@ -1678,7 +1690,7 @@ fn dispatch_prefix(thread: &Value, thread_id: &str, now: &str) -> (Vec<Event>, V
         )
         .instance(instance.as_deref())
     };
-    if thread.get("lastVisitedAt").is_none_or(Value::is_null) {
+    if !maintenance && thread.get("lastVisitedAt").is_none_or(Value::is_null) {
         thread["lastVisitedAt"] = json!(crate::time::format_iso(now_ms - 1));
         events.push(thread_event("thread.metadata-updated", thread.clone()));
     }
