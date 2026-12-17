@@ -154,6 +154,11 @@ pub struct OpenSettings(pub &'static str);
 
 impl EventEmitter<OpenSettings> for Session {}
 
+/// A snooze menu's "Custom…": the workspace opens the custom snooze dialog for this thread.
+pub struct RequestCustomSnooze(pub ThreadId);
+
+impl EventEmitter<RequestCustomSnooze> for Session {}
+
 impl EventEmitter<SelectionChanged> for Session {}
 impl EventEmitter<OpenAddProject> for Session {}
 impl EventEmitter<DraftRestored> for Session {}

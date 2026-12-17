@@ -55,6 +55,10 @@ pub struct Workspace {
     settings_leaving: Option<Entity<crate::settings::SettingsView>>,
     settings_return: Option<gpui_kit::FocusHandle>,
     _settings_events: Option<gpui_kit::Subscription>,
+    /// The "Custom…" snooze dialog, and where focus returns when it closes.
+    pub custom_snooze: Option<Entity<crate::custom_snooze::CustomSnooze>>,
+    custom_snooze_return: Option<gpui_kit::FocusHandle>,
+    _custom_snooze_events: Option<gpui_kit::Subscription>,
 }
 
 type ConfirmAction = dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
@@ -136,6 +140,14 @@ impl Workspace {
             },
         )
         .detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, _, event: &crate::session::RequestCustomSnooze, window, cx| {
+                this.open_custom_snooze(event.0.clone(), window, cx);
+            },
+        )
+        .detach();
         let activity = cx.new(|cx| crate::activity::Activity::new(session.clone(), window, cx));
         let toasts = crate::toast::stack(cx);
         Self {
@@ -162,7 +174,56 @@ impl Workspace {
             settings_leaving: None,
             settings_return: None,
             _settings_events: None,
+            custom_snooze: None,
+            custom_snooze_return: None,
+            _custom_snooze_events: None,
         }
+    }
+
+    /// Opens the custom snooze dialog (`requestCustomSnooze`) for a thread.
+    pub fn open_custom_snooze(
+        &mut self,
+        thread_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::custom_snooze::{CustomSnooze, CustomSnoozeEvent};
+        if self.palette.is_some() {
+            self.close_palette(false, window, cx);
+        }
+        if self.custom_snooze.is_none() {
+            self.custom_snooze_return = window.focused(cx);
+        }
+        let dialog = cx.new(|cx| CustomSnooze::new(thread_id, window, cx));
+        self._custom_snooze_events = Some(cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, event: &CustomSnoozeEvent, window, cx| match event {
+                CustomSnoozeEvent::Close => this.close_custom_snooze(window, cx),
+                CustomSnoozeEvent::Snooze(thread_id, until) => {
+                    let (thread_id, until) = (thread_id.clone(), until.clone());
+                    this.close_custom_snooze(window, cx);
+                    this.session
+                        .update(cx, |session, cx| session.snooze(thread_id, until, cx));
+                }
+                CustomSnoozeEvent::EditOptions => {
+                    this.close_custom_snooze(window, cx);
+                    this.open_settings("/settings/threads", window, cx);
+                }
+            },
+        ));
+        self.custom_snooze = Some(dialog);
+        cx.notify();
+    }
+
+    pub fn close_custom_snooze(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._custom_snooze_events = None;
+        if self.custom_snooze.take().is_some()
+            && let Some(handle) = self.custom_snooze_return.take()
+        {
+            window.focus(&handle, cx);
+        }
+        cx.notify();
     }
 
     /// Opens settings on `path` (or moves the open modal there).
@@ -712,6 +773,7 @@ impl Render for Workspace {
         .children(self.settings.clone())
         .children(self.palette_leaving.clone())
         .children(self.palette.clone())
+        .children(self.custom_snooze.clone())
         .children(self.confirm_dialog(cx))
         .child(self.toasts.clone())
         // Painted last: closes the automation frame log's timing of this frame.
