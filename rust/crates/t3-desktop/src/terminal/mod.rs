@@ -3,5 +3,7 @@
 pub mod connection;
 pub mod drawer;
 pub mod emulator;
+pub mod links;
 pub mod paint;
 pub mod pane;
+pub mod text;

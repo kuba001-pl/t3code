@@ -1,28 +1,49 @@
 //! One terminal viewport (`ThreadTerminalDrawer.tsx` viewport + `terminal/ghostty/surface.ts`):
-//! paints the grid, turns keys, mouse and wheel into PTY input, and owns selection and copy.
+//! paints the grid, turns keys, mouse and wheel into PTY input, and owns selection and copy, the
+//! find bar (`FindBar`), links in the output and the right-click menu.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use alacritty_terminal::index::{Point, Side};
 use alacritty_terminal::selection::SelectionType;
 use alacritty_terminal::term::TermMode;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Bounds, ClipboardItem, Context, DispatchPhase, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Render, ScrollEvent, Styled, Task, Window, canvas, div,
+    App, AppContext, Bounds, ClipboardItem, Context, DispatchPhase, Entity, EventEmitter,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, ScrollEvent,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, deferred,
+    div, px,
 };
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::connection::{AttachTarget, Connection, Handle, TerminalKey, Wake, lock};
 use super::emulator::{GridSize, encode_key};
+use super::links::{self, Kind};
 use super::paint::{self, Metrics, PADDING, TerminalColors};
-use crate::ui::theme;
+use super::text::{self, Match};
+use crate::context_menu::{self, Item, KeyOutcome, MenuState};
+use crate::ui::{icon, theme};
 
 /// The pane's shell ended; the drawer closes its tab.
 pub struct PaneEnded;
 /// The pane was clicked or focused; the drawer makes it the active terminal.
 pub struct PaneActivated;
+/// "Add to chat" on a selection (`TerminalContextSelection` without the label).
+pub struct AddSelection {
+    pub line_start: usize,
+    pub line_end: usize,
+    pub text: String,
+}
+/// A path link was clicked: the drawer opens it in the preferred editor.
+pub struct OpenPath(pub String);
+
+/// `TERMINAL_LINK_DRAG_THRESHOLD_PX`: a press that moves further starts a selection instead.
+const LINK_DRAG_THRESHOLD: f32 = 4.;
 
 /// Where the grid was last drawn, for mapping the pointer to cells.
 #[derive(Clone, Copy)]
@@ -32,8 +53,27 @@ struct Layout {
     origin_y: Pixels,
 }
 
+/// The link under the pointer that can be opened.
+#[derive(Clone, Debug, PartialEq)]
+struct HoverLink {
+    kind: Kind,
+    /// The URL, or the path resolved against the terminal's folder (with its position).
+    target: String,
+    start: Point,
+    end: Point,
+}
+
+struct Find {
+    input: Entity<InputState>,
+    matches: Vec<Match>,
+    active: Option<usize>,
+    _events: Subscription,
+}
+
 pub struct TerminalPane {
     pub key: TerminalKey,
+    client: t3_client::Client,
+    cwd: String,
     connection: Connection,
     focus: FocusHandle,
     layout: Rc<Cell<Option<Layout>>>,
@@ -42,11 +82,22 @@ pub struct TerminalPane {
     /// Sub-row wheel travel carried to the next event.
     scroll_remainder: f32,
     pub status: Option<String>,
+    find: Option<Find>,
+    menu: Option<MenuState>,
+    hover: Option<HoverLink>,
+    /// A press on a link: where it started, until it is released (opens) or dragged (selects).
+    link_press: Option<(HoverLink, gpui_kit::Point<Pixels>, Point, Side)>,
+    /// Whether each path exists on the server (`filesystem.getMetadata`); absent while asked.
+    known_paths: HashMap<String, bool>,
+    /// The pointer over the grid, to find the hovered link again after output or an answer.
+    pointer: Option<gpui_kit::Point<Pixels>>,
     _wake: Task<()>,
 }
 
 impl EventEmitter<PaneEnded> for TerminalPane {}
 impl EventEmitter<PaneActivated> for TerminalPane {}
+impl EventEmitter<AddSelection> for TerminalPane {}
+impl EventEmitter<OpenPath> for TerminalPane {}
 
 impl Focusable for TerminalPane {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -65,10 +116,10 @@ impl TerminalPane {
         let (wake_tx, mut wake_rx) = mpsc::unbounded_channel();
         // The first attach uses a nominal grid; the first paint resizes to the real fit.
         let connection = Connection::attach(
-            client,
+            client.clone(),
             key.clone(),
             AttachTarget {
-                cwd,
+                cwd: cwd.clone(),
                 worktree_path,
                 size: GridSize { cols: 80, rows: 24 },
             },
@@ -85,6 +136,8 @@ impl TerminalPane {
                         match event {
                             Wake::Repaint => {
                                 this.connection.handle.clear_dirty();
+                                // Output can move the text a hovered link was found in.
+                                this.refresh_hover(cx);
                                 cx.notify();
                             }
                             Wake::Status(status) => this.status = Some(status),
@@ -99,12 +152,20 @@ impl TerminalPane {
         });
         Self {
             key,
+            client,
+            cwd,
             connection,
             focus: cx.focus_handle(),
             layout: Rc::new(Cell::new(None)),
             selecting: Rc::new(Cell::new(false)),
             scroll_remainder: 0.,
             status: None,
+            find: None,
+            menu: None,
+            hover: None,
+            link_press: None,
+            known_paths: HashMap::new(),
+            pointer: None,
             _wake: wake,
         }
     }
@@ -165,13 +226,54 @@ impl TerminalPane {
         }
     }
 
+    fn find_focused(&self, window: &Window, cx: &App) -> bool {
+        self.find
+            .as_ref()
+            .is_some_and(|find| find.input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let m = keystroke.modifiers;
+        if let Some(menu) = self.menu.as_mut() {
+            match menu.key(keystroke.key.as_str()) {
+                KeyOutcome::Ignored => {}
+                KeyOutcome::Moved => {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                KeyOutcome::Pick(id) => {
+                    cx.stop_propagation();
+                    self.run_menu(id, window, cx);
+                    return;
+                }
+                KeyOutcome::Dismiss => {
+                    cx.stop_propagation();
+                    self.menu = None;
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        // Keys typed into the find bar are the bar's.
+        if self.find_focused(window, cx) {
+            if keystroke.key == "escape" {
+                cx.stop_propagation();
+                self.close_find(window, cx);
+            }
+            return;
+        }
         if m.platform || m.function {
             return;
         }
         let key = keystroke.key.as_str();
+        // `isTerminalFindShortcut`: Ctrl+Shift+F (⌘F on macOS).
+        if m.control && m.shift && !m.alt && key == "f" {
+            cx.stop_propagation();
+            self.open_find(window, cx);
+            return;
+        }
         let handled = match (m.control, m.shift, m.alt, key) {
             (true, true, false, "c") | (true, false, false, "insert") => {
                 self.copy(cx);
@@ -239,12 +341,273 @@ impl TerminalPane {
         };
         if handled {
             cx.stop_propagation();
-            let _ = window;
         }
     }
 
+    // ---- Find -------------------------------------------------------------------------------
+
+    /// Opens the find bar, or refocuses it (`openFind`).
+    pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.is_none() {
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Find in terminal")
+                    .context_menu(false)
+            });
+            let events = cx.subscribe_in(
+                &input,
+                window,
+                |this, input, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        let query = input.read(cx).value().to_string();
+                        this.change_find(&query, cx);
+                    }
+                    InputEvent::PressEnter { shift, .. } => {
+                        let _ = window;
+                        this.step_find(!*shift, cx);
+                    }
+                    _ => {}
+                },
+            );
+            self.find = Some(Find {
+                input,
+                matches: Vec::new(),
+                active: None,
+                _events: events,
+            });
+        }
+        if let Some(find) = &self.find {
+            find.input.update(cx, |input, cx| input.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// `changeFindQuery`: the newest match first, nearest the prompt.
+    fn change_find(&mut self, query: &str, cx: &mut Context<Self>) {
+        let mut emulator = lock(&self.connection.handle.emulator);
+        let matches = emulator.find(query);
+        let active = matches.len().checked_sub(1);
+        let had_active = self.find.as_ref().is_some_and(|find| find.active.is_some());
+        match active {
+            Some(index) => emulator.reveal(matches[index]),
+            None if had_active => emulator.clear_selection(),
+            None => {}
+        }
+        drop(emulator);
+        if let Some(find) = self.find.as_mut() {
+            find.matches = matches;
+            find.active = active;
+        }
+        cx.notify();
+    }
+
+    /// `stepFind`: searches again (output may have moved matches) and moves from the current one.
+    fn step_find(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(find) = self.find.as_ref() else {
+            return;
+        };
+        let query = find.input.read(cx).value().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let current = find.active.and_then(|index| find.matches.get(index).copied());
+        let mut emulator = lock(&self.connection.handle.emulator);
+        let matches = emulator.find(&query);
+        let at = current.and_then(|current| {
+            matches.iter().position(|m| {
+                m.line > current.line || (m.line == current.line && m.start >= current.start)
+            })
+        });
+        let after = at.unwrap_or(matches.len()) as isize;
+        let exact = at.is_some_and(|at| {
+            current.is_some_and(|c| matches[at].line == c.line && matches[at].start == c.start)
+        });
+        let next = if forward {
+            if exact { after + 1 } else { after }
+        } else {
+            after - 1
+        };
+        let active = (!matches.is_empty())
+            .then(|| next.rem_euclid(matches.len() as isize) as usize);
+        if let Some(index) = active {
+            emulator.reveal(matches[index]);
+        }
+        drop(emulator);
+        if let Some(find) = self.find.as_mut() {
+            find.matches = matches;
+            find.active = active;
+        }
+        cx.notify();
+    }
+
+    /// `closeFind`: a selected match would turn the next Ctrl+C into a copy.
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(find) = self.find.take()
+            && find.active.is_some()
+        {
+            lock(&self.connection.handle.emulator).clear_selection();
+        }
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    fn find_bar(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let find = self.find.as_ref()?;
+        let theme = theme(cx).clone();
+        let query = find.input.read(cx).value();
+        let total = find.matches.len();
+        let count = if query.is_empty() {
+            String::new()
+        } else {
+            text::count_label(find.active, total)
+        };
+        let no_results = !query.is_empty() && total == 0;
+        let nav_disabled = total == 0;
+        let hover = theme.accent;
+        let button = |id: &'static str, glyph: &'static str, disabled: bool| {
+            div()
+                .id(id)
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(24.))
+                .rounded_full()
+                .child(icon(glyph, px(16.), theme.muted_foreground))
+                .when(disabled, |button| button.opacity(0.64))
+                .when(!disabled, |button| {
+                    button.cursor_pointer().hover(move |style| style.bg(hover))
+                })
+        };
+        let width = self
+            .layout
+            .get()
+            .map_or(px(352.), |layout| {
+                px(352.).min(layout.bounds.size.width - px(24.))
+            });
+        Some(
+            deferred(
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(8.))
+                    .w(width)
+                    .child(
+                        crate::ui::popup(&theme)
+                            .id("terminal-find")
+                            .rounded(px(16.))
+                            .flex()
+                            .items_center()
+                            .h(px(36.))
+                            .w_full()
+                            .text_sm()
+                            .child(
+                                div().flex_1().min_w_0().pl(px(15.)).pr(px(8.)).child(
+                                    Input::new(&find.input)
+                                        .appearance(false)
+                                        .px_0()
+                                        .h(px(26.)),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .pr_1()
+                                    .child(
+                                        div()
+                                            .min_w(px(40.))
+                                            .text_center()
+                                            .text_xs()
+                                            .text_color(if no_results {
+                                                theme.error_foreground
+                                            } else {
+                                                theme.muted_foreground
+                                            })
+                                            .child(count),
+                                    )
+                                    .child(
+                                        button("find-previous", "chevron-up", nav_disabled)
+                                            .when(!nav_disabled, |b| {
+                                                b.on_click(cx.listener(|this, _, _, cx| {
+                                                    this.step_find(false, cx);
+                                                }))
+                                            }),
+                                    )
+                                    .child(
+                                        button("find-next", "chevron-down", nav_disabled)
+                                            .when(!nav_disabled, |b| {
+                                                b.on_click(cx.listener(|this, _, _, cx| {
+                                                    this.step_find(true, cx);
+                                                }))
+                                            }),
+                                    )
+                                    .child(button("find-close", "x", false).on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.close_find(window, cx);
+                                        }),
+                                    )),
+                            ),
+                    ),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
+
+    // ---- Context menu -----------------------------------------------------------------------
+
+    /// `terminalContextMenuItems`.
+    fn open_menu(&mut self, position: gpui_kit::Point<Pixels>, cx: &mut Context<Self>) {
+        let selected = lock(&self.handle().emulator).has_selection();
+        self.menu = Some(MenuState::new(
+            vec![
+                Item::new("add-to-chat", "Add to chat").disabled(!selected),
+                Item::new("copy", "Copy").disabled(!selected),
+                Item::new("paste", "Paste").disabled(!self.running()),
+                Item::new("select-all", "Select all"),
+                Item::new("scroll-to-bottom", "Jump to latest"),
+            ],
+            position,
+        ));
+        cx.notify();
+    }
+
+    fn run_menu(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        match id {
+            "add-to-chat" => {
+                let emulator = lock(&self.handle().emulator);
+                let lines = emulator.selection_lines();
+                let text = emulator.selection_text();
+                drop(emulator);
+                if let (Some((line_start, line_end)), Some(text)) = (lines, text) {
+                    cx.emit(AddSelection {
+                        line_start,
+                        line_end,
+                        text,
+                    });
+                }
+                return cx.notify();
+            }
+            "copy" => {
+                self.copy(cx);
+            }
+            "paste" => self.paste(cx),
+            "select-all" => lock(&self.handle().emulator).select_all(),
+            "scroll-to-bottom" => lock(&self.handle().emulator).scroll_to_bottom(),
+            _ => {}
+        }
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    // ---- Pointer ----------------------------------------------------------------------------
+
     /// The viewport cell under `position`, clamped to the grid, and which half of it.
-    fn cell_at(&self, position: gpui_kit::Point<Pixels>) -> Option<(Point, Side)> {
+    fn cell_at(&self, position: gpui_kit::Point<Pixels>) -> Option<(Point, Side, usize, usize)> {
         let layout = self.layout.get()?;
         let emulator = lock(&self.handle().emulator);
         let size = emulator.size();
@@ -260,7 +623,7 @@ impl TerminalPane {
         } else {
             Side::Right
         };
-        Some((emulator.point_at(col, row), side))
+        Some((emulator.point_at(col, row), side, col, row))
     }
 
     fn mouse_reporting(&self) -> bool {
@@ -269,9 +632,120 @@ impl TerminalPane {
             .intersects(TermMode::MOUSE_MODE)
     }
 
+    /// The openable link under `position`: URLs always, paths once the server confirms them.
+    fn link_at(&mut self, position: gpui_kit::Point<Pixels>, cx: &mut Context<Self>) -> Option<HoverLink> {
+        let layout = self.layout.get()?;
+        let inside = position.x >= layout.bounds.origin.x + PADDING
+            && position.y >= layout.bounds.origin.y + layout.origin_y;
+        if !inside {
+            return None;
+        }
+        let (point, _, _, row) = self.cell_at(position)?;
+        let line = lock(&self.handle().emulator).logical_line(row);
+        let index = line.cells.iter().position(|cell| *cell == point)?;
+        let link = links::at(&line.text, index)?;
+        let start = line.cells[link.range.start];
+        let end = line.cells[link.range.end - 1];
+        let target = match link.kind {
+            Kind::Url => link.text.clone(),
+            Kind::Path => {
+                let target = links::resolve(&link.text, &self.cwd, None);
+                let (path, _) = links::split_position(&target);
+                match self.known_paths.get(path) {
+                    Some(true) => target,
+                    Some(false) => return None,
+                    None => {
+                        self.check_path(path.to_owned(), cx);
+                        return None;
+                    }
+                }
+            }
+        };
+        Some(HoverLink {
+            kind: link.kind,
+            target,
+            start,
+            end,
+        })
+    }
+
+    /// Asks the server whether `path` exists; the hover refreshes when it answers.
+    fn check_path(&mut self, path: String, cx: &mut Context<Self>) {
+        // Missing until the server answers, so hovering again meanwhile asks nothing new.
+        self.known_paths.insert(path.clone(), false);
+        let client = self.client.clone();
+        let asked = path.clone();
+        let request = crate::bridge::spawn(async move {
+            client
+                .call::<Value>("filesystem.getMetadata", json!({"paths": [asked]}))
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let exists = matches!(
+                request.await,
+                Some(Ok(value)) if value["entries"][0].is_object()
+            );
+            let _ = this.update(cx, |this, cx| {
+                this.known_paths.insert(path, exists);
+                if exists {
+                    this.refresh_hover(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// `refreshHoveredLink`: the link under the last pointer position, if it still holds one.
+    fn refresh_hover(&mut self, cx: &mut Context<Self>) {
+        if self.hover.is_none() && self.pointer.is_none() {
+            return;
+        }
+        let hover = match self.pointer {
+            Some(pointer) if !self.selecting.get() && !self.mouse_reporting() => {
+                self.link_at(pointer, cx)
+            }
+            _ => None,
+        };
+        self.hover = hover;
+    }
+
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.pointer = Some(event.position);
+        if let Some((link, origin, point, side)) = self.link_press.clone() {
+            let moved = (f32::from(event.position.x - origin.x)).hypot(f32::from(event.position.y - origin.y));
+            if moved > LINK_DRAG_THRESHOLD {
+                // A drag from a link selects, starting where it was pressed.
+                let _ = link;
+                self.link_press = None;
+                self.hover = None;
+                let mut emulator = lock(&self.handle().emulator);
+                emulator.clear_selection();
+                emulator.start_selection(SelectionType::Simple, point, side);
+                drop(emulator);
+                self.selecting.set(true);
+                cx.notify();
+            }
+            return;
+        }
+        if self.selecting.get() || event.pressed_button.is_some() {
+            return;
+        }
+        let hover = if self.mouse_reporting() && !event.modifiers.shift {
+            None
+        } else {
+            self.link_at(event.position, cx)
+        };
+        if hover != self.hover {
+            self.hover = hover;
+            cx.notify();
+        }
+        let _ = window;
+    }
+
     /// An SGR (or legacy) mouse report for button `code` at the cell under `position`.
     fn mouse_report(&self, code: u8, pressed: bool, position: gpui_kit::Point<Pixels>) {
-        let Some((point, _)) = self.cell_at(position) else {
+        let Some((point, _, _, _)) = self.cell_at(position) else {
             return;
         };
         let emulator = lock(&self.handle().emulator);
@@ -303,6 +777,9 @@ impl TerminalPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.menu.take().is_some() {
+            cx.notify();
+        }
         self.focus(window, cx);
         cx.emit(PaneActivated);
         match event.button {
@@ -311,14 +788,22 @@ impl TerminalPane {
                     self.mouse_report(0, true, event.position);
                     return;
                 }
-                let Some((point, side)) = self.cell_at(event.position) else {
+                let Some((point, side, _, _)) = self.cell_at(event.position) else {
                     return;
                 };
+                if event.click_count == 1 && !event.modifiers.shift {
+                    let link = self.link_at(event.position, cx);
+                    if let Some(link) = link {
+                        self.link_press = Some((link, event.position, point, side));
+                        return;
+                    }
+                }
                 let kind = match event.click_count {
                     2 => SelectionType::Semantic,
                     n if n >= 3 => SelectionType::Lines,
                     _ => SelectionType::Simple,
                 };
+                self.hover = None;
                 let mut emulator = lock(&self.handle().emulator);
                 if kind == SelectionType::Simple {
                     emulator.clear_selection();
@@ -334,8 +819,22 @@ impl TerminalPane {
                     self.paste_text(&text);
                 }
             }
+            MouseButton::Right => {
+                cx.stop_propagation();
+                self.open_menu(event.position, cx);
+            }
             _ => {}
         }
+    }
+
+    /// Opens what a released link press points at (`handleLinkActivate`).
+    fn activate(&mut self, link: HoverLink, cx: &mut Context<Self>) {
+        self.hover = None;
+        match link.kind {
+            Kind::Url => cx.open_url(&link.target),
+            Kind::Path => cx.emit(OpenPath(link.target)),
+        }
+        cx.notify();
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -350,6 +849,7 @@ impl TerminalPane {
             return;
         }
         self.scroll_remainder -= lines as f32;
+        self.hover = None;
         let mode = lock(&self.handle().emulator).mode();
         if mode.intersects(TermMode::MOUSE_MODE) && !event.modifiers.shift {
             let code = if lines > 0 { 64 } else { 65 };
@@ -373,7 +873,7 @@ impl TerminalPane {
 /// Window-wide drag and release while selecting, so a drag can leave the pane.
 fn register_drag(
     selecting: Rc<Cell<bool>>,
-    entity: gpui_kit::Entity<TerminalPane>,
+    entity: Entity<TerminalPane>,
     window: &mut Window,
 ) {
     {
@@ -401,7 +901,7 @@ fn register_drag(
                     emulator.scroll(-1);
                 }
                 drop(emulator);
-                if let Some((point, side)) = this.cell_at(event.position) {
+                if let Some((point, side, _, _)) = this.cell_at(event.position) {
                     lock(&this.handle().emulator).update_selection(point, side);
                 }
                 cx.notify();
@@ -425,8 +925,10 @@ fn register_drag(
                         cx.notify();
                     });
                 } else {
-                    entity.update(cx, |this, _| {
-                        if this.mouse_reporting() && !event.modifiers.shift {
+                    entity.update(cx, |this, cx| {
+                        if let Some((link, ..)) = this.link_press.take() {
+                            this.activate(link, cx);
+                        } else if this.mouse_reporting() && !event.modifiers.shift {
                             this.mouse_report(0, false, event.position);
                         }
                     });
@@ -438,13 +940,49 @@ fn register_drag(
 
 impl Render for TerminalPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = TerminalColors::new(theme(cx));
+        let theme_ref = theme(cx).clone();
+        let colors = TerminalColors::new(&theme_ref);
         let background = colors.background;
         let handle = self.handle().clone();
         let layout = self.layout.clone();
         let focused = self.focus.is_focused(window);
         let entity = cx.entity();
         let selecting = self.selecting.clone();
+        let link = self.hover.as_ref().map(|link| (link.start, link.end));
+        let cursor = if self.hover.is_some() {
+            gpui_kit::CursorStyle::PointingHand
+        } else {
+            gpui_kit::CursorStyle::IBeam
+        };
+        let menu = self.menu.as_ref().map(|menu| {
+            let pick = entity.clone();
+            let hover = entity.clone();
+            let dismiss = entity.clone();
+            context_menu::render(
+                menu,
+                &theme_ref,
+                move |id, window, cx| pick.update(cx, |this, cx| this.run_menu(id, window, cx)),
+                move |row, _, cx| {
+                    hover.update(cx, |this, cx| {
+                        if let Some(menu) = this.menu.as_mut()
+                            && (row.is_some() || menu.highlight.is_some())
+                        {
+                            if row.is_some() {
+                                menu.highlight = row;
+                            }
+                            cx.notify();
+                        }
+                    });
+                },
+                move |_, cx| {
+                    dismiss.update(cx, |this, cx| {
+                        this.menu = None;
+                        cx.notify();
+                    });
+                },
+            )
+        });
+        let find = self.find_bar(cx);
         div()
             .id(gpui_kit::ElementId::Name(
                 format!("terminal-{}", self.key.terminal_id).into(),
@@ -455,38 +993,62 @@ impl Render for TerminalPane {
             .size_full()
             .overflow_hidden()
             .bg(background)
-            .cursor(gpui_kit::CursorStyle::IBeam)
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !*hovered {
+                    this.pointer = None;
+                    if this.hover.take().is_some() {
+                        cx.notify();
+                    }
+                }
+            }))
             .on_scroll(cx.listener(Self::on_scroll))
             .child(
-                canvas(
-                    move |bounds, window, _| {
-                        let metrics = paint::metrics(window);
-                        let (cols, rows) = paint::fit(bounds, metrics);
-                        handle.resize(GridSize { cols, rows });
-                        (handle, metrics)
-                    },
-                    move |bounds, (handle, metrics), window, cx| {
-                        let started = crate::frames::start();
-                        let emulator = lock(&handle.emulator);
-                        let anchor = emulator.history_len() > 0;
-                        let origin_y =
-                            paint::origin_y(bounds, emulator.size().rows, metrics, anchor);
-                        layout.set(Some(Layout {
-                            bounds,
-                            metrics,
-                            origin_y,
-                        }));
-                        paint::paint(&emulator, bounds, metrics, &colors, focused, window, cx);
-                        paint::paint_scrollbar(&emulator, bounds, theme(cx), window);
-                        drop(emulator);
-                        crate::frames::TERMINAL.record(started);
-                        register_drag(selecting, entity, window);
-                    },
-                )
-                .size_full(),
+                div()
+                    .id("terminal-grid")
+                    .size_full()
+                    .cursor(cursor)
+                    .child(
+                        canvas(
+                            move |bounds, window, _| {
+                                let metrics = paint::metrics(window);
+                                let (cols, rows) = paint::fit(bounds, metrics);
+                                handle.resize(GridSize { cols, rows });
+                                (handle, metrics)
+                            },
+                            move |bounds, (handle, metrics), window, cx| {
+                                let started = crate::frames::start();
+                                let emulator = lock(&handle.emulator);
+                                let anchor = emulator.history_len() > 0;
+                                let origin_y = paint::origin_y(
+                                    bounds,
+                                    emulator.size().rows,
+                                    metrics,
+                                    anchor,
+                                );
+                                layout.set(Some(Layout {
+                                    bounds,
+                                    metrics,
+                                    origin_y,
+                                }));
+                                paint::paint(
+                                    &emulator, bounds, metrics, &colors, focused, link, window,
+                                    cx,
+                                );
+                                paint::paint_scrollbar(&emulator, bounds, theme(cx), window);
+                                drop(emulator);
+                                crate::frames::TERMINAL.record(started);
+                                register_drag(selecting, entity, window);
+                            },
+                        )
+                        .size_full(),
+                    ),
             )
+            .children(find)
+            .children(menu)
     }
 }

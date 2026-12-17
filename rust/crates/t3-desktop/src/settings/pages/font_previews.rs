@@ -319,7 +319,7 @@ pub fn terminal(theme: &Theme) -> AnyElement {
                         rows: TERMINAL_ROWS,
                     });
                     emulator.advance(&transcript());
-                    paint::paint(&emulator, bounds, metrics, &colors, false, window, cx);
+                    paint::paint(&emulator, bounds, metrics, &colors, false, None, window, cx);
                 },
             )
             .w_full()

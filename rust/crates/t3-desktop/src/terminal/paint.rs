@@ -212,10 +212,13 @@ pub fn paint(
     metrics: Metrics,
     colors: &TerminalColors,
     focused: bool,
+    link: Option<(Point, Point)>,
     window: &mut Window,
     cx: &mut App,
 ) {
     window.paint_quad(fill(bounds, colors.background));
+    // `inHoveredLink`: the hovered link's cells are underlined in their own colour.
+    let in_link = |at: Point| link.is_some_and(|(start, end)| start <= at && at <= end);
     let grid = emulator.size();
     let content = emulator.term.renderable_content();
     let display_offset = content.display_offset as i32;
@@ -377,7 +380,8 @@ pub fn paint(
             color: fg,
             bold: cell.flags.contains(Flags::BOLD),
             italic: cell.flags.contains(Flags::ITALIC),
-            underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
+            underline: cell.flags.intersects(Flags::ALL_UNDERLINES)
+                || in_link(Point::new(indexed.point.line, indexed.point.column)),
             strike: cell.flags.contains(Flags::STRIKEOUT),
         };
         let zero = cell.zerowidth().map(<[char]>::to_vec);
