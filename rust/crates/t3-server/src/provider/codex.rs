@@ -204,6 +204,60 @@ pub struct CodexSession {
     thread_turns: Mutex<HashMap<String, u64>>,
     /// The MCP credential each attached thread's config carries, held while this app-server runs.
     mcp: Mutex<HashMap<String, McpLease>>,
+    reported: Mutex<ReportedModels>,
+}
+
+/// The models Codex reports per native thread (`subagentSelections`). A reroute names one turn;
+/// until new settings arrive, the thread's model is unknown.
+#[derive(Default)]
+struct ReportedModels {
+    threads: HashMap<String, String>,
+    rerouted_turns: HashMap<String, String>,
+    rerouted_threads: HashSet<String>,
+}
+
+impl ReportedModels {
+    fn settings(&mut self, native_thread_id: &str, model: Option<&str>) {
+        self.rerouted_threads.remove(native_thread_id);
+        self.set(native_thread_id, model);
+    }
+
+    fn set(&mut self, native_thread_id: &str, model: Option<&str>) {
+        if let Some(model) = model.map(str::trim).filter(|model| !model.is_empty()) {
+            self.threads
+                .insert(native_thread_id.to_owned(), model.to_owned());
+        }
+    }
+
+    fn on_notification(&mut self, method: &str, params: &Value) {
+        let thread = params["threadId"].as_str().unwrap_or_default();
+        match method {
+            "thread/settings/updated" => {
+                self.settings(thread, params["threadSettings"]["model"].as_str());
+            }
+            "model/rerouted" => {
+                let to_model = params["toModel"].as_str().unwrap_or_default();
+                self.rerouted_turns.insert(
+                    params["turnId"].as_str().unwrap_or_default().to_owned(),
+                    to_model.to_owned(),
+                );
+                self.rerouted_threads.insert(thread.to_owned());
+                self.set(thread, Some(to_model));
+            }
+            _ => {}
+        }
+    }
+
+    /// `reportedTurnModel`.
+    fn turn_model(&mut self, native_thread_id: &str, native_turn_id: &str) -> Option<String> {
+        if let Some(rerouted) = self.rerouted_turns.remove(native_turn_id) {
+            return Some(rerouted);
+        }
+        if self.rerouted_threads.contains(native_thread_id) {
+            return None;
+        }
+        self.threads.get(native_thread_id).cloned()
+    }
 }
 
 /// What `startupPhase` describes (`currentStartupPhase`): a thread resuming, else the latest
@@ -528,6 +582,7 @@ async fn open_session(
         turns: Mutex::new(HashMap::new()),
         thread_turns: Mutex::new(HashMap::new()),
         mcp: Mutex::new(HashMap::new()),
+        reported: Mutex::new(ReportedModels::default()),
     });
     let routed = Arc::downgrade(&session);
     let weak_providers = Arc::downgrade(providers);
@@ -555,6 +610,9 @@ async fn open_session(
                     let _ = write_by_thread(providers.engine(), events).await;
                 }
                 continue;
+            }
+            if let Inbound::Notification { method, params } = &message {
+                lock(&session.reported).on_notification(method, params);
             }
             if matches!(message, Inbound::Exited) {
                 for (_, route) in lock(&session.routes).drain() {
@@ -835,7 +893,11 @@ pub(crate) async fn start_turn(
                 .resuming
                 .retain(|thread| *thread != start.thread_id);
             write(session.report_phase()).await?;
-            resumed?;
+            let resumed = resumed?;
+            // A resume applies new settings without sending thread/settings/updated.
+            if resumed["thread"]["id"].as_str() == Some(native.as_str()) {
+                lock(&session.reported).settings(&native, resumed["model"].as_str());
+            }
             native
         }
         None => {
@@ -1200,6 +1262,8 @@ async fn run_turn(
     for request in pending {
         events.extend(turn.cancel_events(&request));
     }
+    turn.executed_model =
+        lock(&session.reported).turn_model(&native_thread_id, &turn.ctx.native_turn_id);
     events.extend(turn.finish(status, &completed_at));
     if settled_by_stop || run_settled(&engine, &started.run_id).await {
         // The command that stopped the run already settled it and captured its checkpoint.
