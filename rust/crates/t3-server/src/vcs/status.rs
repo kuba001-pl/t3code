@@ -865,6 +865,26 @@ pub async fn remote_status(
     cwd: &str,
     refresh_upstream: bool,
 ) -> Result<Option<Value>, GitCommandError> {
+    Ok(remote_status_details(cwd, refresh_upstream)
+        .await?
+        .map(|(value, _)| value))
+}
+
+/// What the status pull request lookup reads off `statusDetailsRemote`.
+pub struct RemoteDetails {
+    pub branch: Option<String>,
+    pub upstream_ref: Option<String>,
+    pub default_branch: Option<String>,
+    pub is_default_branch: bool,
+    pub has_primary_remote: bool,
+}
+
+/// `statusDetailsRemote` as the remote status part, with the details its pull request lookup
+/// takes.
+pub async fn remote_status_details(
+    cwd: &str,
+    refresh_upstream: bool,
+) -> Result<Option<(Value, RemoteDetails)>, GitCommandError> {
     if !std::path::Path::new(cwd).is_dir() {
         return Ok(None);
     }
@@ -992,13 +1012,23 @@ pub async fn remote_status(
         }
         _ => 0,
     };
-    Ok(Some(json!({
+    let value = json!({
         "hasUpstream": upstream_ref.is_some(),
         "aheadCount": ahead,
         "behindCount": behind,
         "aheadOfDefaultCount": ahead_of_default,
         "pr": null,
-    })))
+    });
+    Ok(Some((
+        value,
+        RemoteDetails {
+            branch,
+            upstream_ref,
+            default_branch,
+            is_default_branch: is_default,
+            has_primary_remote,
+        },
+    )))
 }
 
 fn branch_from_head_ref(value: &str) -> Option<String> {

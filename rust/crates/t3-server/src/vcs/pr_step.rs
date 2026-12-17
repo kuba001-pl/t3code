@@ -59,11 +59,15 @@ pub struct Forge {
 
 impl Forge {
     pub async fn detect(state: &SharedState, cwd: &str) -> Forge {
+        Self::detect_with(crate::forge::settings(state), cwd).await
+    }
+
+    pub async fn detect_with(settings: Value, cwd: &str) -> Forge {
         let context = kinds::detect_provider_context(cwd).await;
         Forge {
             kind: context.as_ref().map_or("unknown", |c| c.provider.kind),
             host: context.as_ref().and_then(context_host),
-            settings: crate::forge::settings(state),
+            settings,
         }
     }
 
@@ -94,19 +98,23 @@ impl Forge {
         head_selector: &str,
         limit: u64,
     ) -> Result<Vec<Value>, Failure> {
+        self.list(cwd, head_selector, ListState::Open, limit).await
+    }
+
+    /// `listChangeRequests`; an unregistered provider has none.
+    pub(super) async fn list(
+        &self,
+        cwd: &str,
+        head_selector: &str,
+        state: ListState,
+        limit: u64,
+    ) -> Result<Vec<Value>, Failure> {
         if !self.github() {
             return Ok(Vec::new());
         }
         let listed = match self.locator(cwd).await {
             Ok(locator) => {
-                pulls::list_by_head(
-                    &self.settings,
-                    &locator,
-                    head_selector,
-                    ListState::Open,
-                    limit,
-                )
-                .await
+                pulls::list_by_head(&self.settings, &locator, head_selector, state, limit).await
             }
             Err(failure) => Err(failure),
         };
@@ -192,9 +200,18 @@ impl Forge {
         })
     }
 
-    /// `headBranchProbe`: GitHub matches bare heads, so it reads a full page of them.
-    fn probe(&self, selectors: &[String]) -> (Vec<String>, u64) {
+    /// `headBranchProbe`: GitHub matches bare heads, so it reads a full page of them; an owner
+    /// selector, when given, is the only one it reads.
+    pub(super) fn probe(
+        &self,
+        selectors: &[String],
+        all: bool,
+        owner: Option<&str>,
+    ) -> (Vec<String>, u64) {
         if self.github() {
+            if let Some(owner) = owner {
+                return (vec![owner.to_owned()], 100);
+            }
             let bare = selectors
                 .iter()
                 .filter(|s| !s.contains(':'))
@@ -202,7 +219,7 @@ impl Forge {
                 .collect();
             (bare, 100)
         } else {
-            (selectors.to_vec(), 1)
+            (selectors.to_vec(), if all { 20 } else { 1 })
         }
     }
 
@@ -234,13 +251,16 @@ pub async fn share_branch_base(state: &SharedState, cwd: &str, branch: &str) {
 }
 
 /// `BranchHeadContext`.
-struct HeadContext {
-    head_branch: String,
-    head_selectors: Vec<String>,
+pub(super) struct HeadContext {
+    pub(super) local_branch: String,
+    pub(super) head_branch: String,
+    pub(super) head_selectors: Vec<String>,
     preferred_head_selector: String,
+    pub(super) remote_name: Option<String>,
+    pub(super) head_remote_url_key: Option<String>,
     head_repository: Option<String>,
-    head_owner: Option<String>,
-    is_cross_repository: bool,
+    pub(super) head_owner: Option<String>,
+    pub(super) is_cross_repository: bool,
 }
 
 /// `resolveRemoteRepositoryContext`.
@@ -314,7 +334,7 @@ fn append_unique(values: &mut Vec<String>, next: Option<&str>) {
 
 /// `resolveBranchHeadContext`: which head a branch's change request has, and the selectors that
 /// find it.
-async fn branch_head_context(
+pub(super) async fn branch_head_context(
     cwd: &str,
     branch: &str,
     upstream_ref: Option<&str>,
@@ -398,11 +418,26 @@ async fn branch_head_context(
         append_unique(&mut selectors, owner_selector.as_deref());
         append_unique(&mut selectors, alias_if_distinct.as_deref());
     }
+    let url_key = |repository: &RemoteRepository| {
+        repository
+            .url
+            .as_deref()
+            .map(crate::forge::identity::repository_key_from_remote)
+    };
     HeadContext {
         preferred_head_selector: match (&owner_selector, is_cross_repository) {
             (Some(owner), true) => owner.clone(),
             _ => head_branch.clone(),
         },
+        local_branch: branch.to_owned(),
+        head_remote_url_key: url_key(&remote).or_else(|| {
+            if remote_name.is_none() {
+                url_key(&origin)
+            } else {
+                None
+            }
+        }),
+        remote_name,
         head_branch,
         head_selectors: selectors,
         head_repository: remote.name_with_owner,
@@ -419,7 +454,7 @@ fn normalized(value: Option<&str>) -> Option<String> {
 }
 
 /// `matchesBranchHeadContext`: whether a listed change request has this head.
-fn matches_head(pr: &Value, head: &HeadContext) -> bool {
+pub(super) fn matches_head(pr: &Value, head: &HeadContext) -> bool {
     if pr["headRefName"].as_str() != Some(head.head_branch.as_str()) {
         return false;
     }
@@ -452,13 +487,14 @@ fn matches_head(pr: &Value, head: &HeadContext) -> bool {
 }
 
 /// `findOpenPr`: the open change request with this head, into `base` when one is named.
-async fn find_open_pr(
+pub(super) async fn find_open_pr(
     forge: &Forge,
     cwd: &str,
     head: &HeadContext,
+    owner_selector: Option<&str>,
     base: Option<&str>,
 ) -> Result<Option<Value>, Failure> {
-    let (selectors, limit) = forge.probe(&head.head_selectors);
+    let (selectors, limit) = forge.probe(&head.head_selectors, false, owner_selector);
     for selector in selectors {
         // Filtering by base happens after the host's limit, so one result can hide the match.
         let limit = if base.is_some() { limit.max(20) } else { limit };
@@ -605,7 +641,11 @@ pub async fn ensure_head_is_not_base(
         Some(&remote),
     )
     .await;
-    if base != target_branch || find_open_pr(&forge, cwd, &head, None).await?.is_some() {
+    if base != target_branch
+        || find_open_pr(&forge, cwd, &head, None, None)
+            .await?
+            .is_some()
+    {
         return Ok(());
     }
     Err(manager(
@@ -1039,7 +1079,7 @@ pub async fn run(
         }
         None => branch_head_context(cwd, &branch, details.upstream_ref.as_deref(), None).await,
     };
-    if let Some(existing) = find_open_pr(&forge, cwd, &head, None).await? {
+    if let Some(existing) = find_open_pr(&forge, cwd, &head, None, None).await? {
         return Ok(json!({
             "status": "opened_existing",
             "url": existing["url"],
@@ -1123,7 +1163,7 @@ pub async fn run(
         )
         .await?;
     // The change request exists now, so a failed lookup only loses its metadata.
-    let created = match find_open_pr(&forge, cwd, &head, Some(&base_branch)).await {
+    let created = match find_open_pr(&forge, cwd, &head, None, Some(&base_branch)).await {
         Ok(created) => created,
         Err(error) => {
             eprintln!(
@@ -1171,7 +1211,10 @@ mod tests {
 
     fn head(cross: bool) -> HeadContext {
         HeadContext {
+            local_branch: "work".into(),
             head_branch: "work".into(),
+            remote_name: Some("origin".into()),
+            head_remote_url_key: None,
             head_selectors: vec!["work".into()],
             preferred_head_selector: "work".into(),
             head_repository: Some("Octo/Repo".into()),

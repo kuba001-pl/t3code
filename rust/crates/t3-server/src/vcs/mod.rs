@@ -17,6 +17,7 @@ pub mod push;
 pub mod refs;
 pub mod stacked;
 pub mod status;
+pub mod status_pr;
 pub mod worktree;
 pub mod worktree_create;
 pub mod writer;
