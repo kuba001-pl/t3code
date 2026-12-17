@@ -764,6 +764,13 @@ async fn list(state: &SharedState, input: ListRequest) -> IssueResult {
     }))
 }
 
+/// `list` for a payload the caller already checked (the MCP tools).
+pub(crate) async fn list_payload(state: &SharedState, payload: &Value) -> IssueResult {
+    let request = list_request(payload)
+        .map_err(|_| operation_error("list", "The issue listing request is invalid."))?;
+    list(state, request).await
+}
+
 pub(crate) async fn detail(
     state: &SharedState,
     reference: &ScopeRef,
