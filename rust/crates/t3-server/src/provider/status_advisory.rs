@@ -1,4 +1,4 @@
-//! Version advisories for OpenCode and Muse Code (`museMaintenance` and
+//! Version advisories for Muse Code (`museMaintenance` and
 //! `enrichMuseSnapshot`): where the binary came from decides whether T3 can update it, and a free
 //! registry lookup names the latest release.
 
@@ -36,29 +36,6 @@ impl Install {
             .and_then(|path| std::fs::canonicalize(path).ok());
         Self { resolved, real }
     }
-
-    fn real_text(&self) -> Option<String> {
-        self.real.as_ref().map(|path| path.display().to_string())
-    }
-}
-
-/// OpenCode 2.x (`openCodeUpdateFor("v2")`): the npm `@opencode/cli` release names the latest;
-/// an install T3 cannot attribute to a package manager is updated by whatever installed it.
-pub(super) async fn opencode(binary: &str, version: Option<&str>, installed: bool) -> Value {
-    let install = Install::of(binary);
-    let latest = if installed && version.is_some() {
-        fetch_json("https://registry.npmjs.org/@opencode%2fcli/latest")
-            .await
-            .and_then(|manifest| manifest["version"].as_str().map(str::to_owned))
-    } else {
-        None
-    };
-    version_advisory(
-        version,
-        latest.as_deref(),
-        None,
-        install.real_text().as_deref(),
-    )
 }
 
 /// The official Muse launcher refreshes its own install when asked to (`MUSE_SYNC_UPDATE`).

@@ -473,8 +473,7 @@ impl Status {
                 .to_owned();
             let mut snapshot = super::status_merge::merge(Some(&previous), snapshot);
             let enriches = snapshot["enabled"] == true
-                && super::maintenance::package_managed(&driver)
-                && driver != "opencode";
+                && super::maintenance::package_managed(&driver);
             if enriches {
                 keep_known_latest_version(&previous, &mut snapshot);
             }
@@ -500,12 +499,23 @@ impl Status {
             let npm_cache = caches.join("npm");
             // Not cancelled by a newer check: a lookup in flight is shared through the
             // latest-version cache, and its answer is dropped if the generation moved on.
+            // OpenCode resolves within the generation it runs (`openCodeUpdateFor`).
+            let opencode_v2 = (driver == "opencode")
+                .then(|| {
+                    snapshot["installedVersion"]
+                        .as_str()
+                        .or(snapshot["version"].as_str())
+                        .map(|version| !version.starts_with("1.") && !version.starts_with("0."))
+                })
+                .flatten();
             tokio::spawn(async move {
                 let capabilities = super::maintenance::instance_capabilities(
-                    &id, &driver, &instance, &npm_cache, None, requested,
+                    &id, &driver, &instance, &npm_cache, opencode_v2, requested,
                 )
                 .await;
                 super::maintenance::enrich(&mut snapshot, &capabilities, enable_checks, true).await;
+                // The latest version's compatibility follows the looked-up version.
+                apply_compatibility(&mut snapshot, &driver);
                 shared.finish_enrichment(&id, generation, &snapshot);
             });
             generation
