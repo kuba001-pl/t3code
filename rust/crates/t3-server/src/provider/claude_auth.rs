@@ -198,7 +198,10 @@ impl ClaudeAuth {
             std::io::Write::write_all(&mut file, script.as_bytes())
                 .map_err(|_| failure("Could not prepare Claude Code sign-in."))?;
         }
-        let mut command = self.command(&["auth", "login", &format!("--{method_id}")], directory.path());
+        let mut command = self.command(
+            &["auth", "login", &format!("--{method_id}")],
+            directory.path(),
+        );
         command
             .env("BROWSER", &helper)
             .stdin(Stdio::piped())

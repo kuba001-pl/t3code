@@ -84,9 +84,7 @@ impl CodexCliAuth {
             std::env::var("CODEX_HOME")
                 .ok()
                 .filter(|home| !home.trim().is_empty())
-                .unwrap_or_else(|| {
-                    format!("{}/.codex", std::env::var("HOME").unwrap_or_default())
-                })
+                .unwrap_or_else(|| format!("{}/.codex", std::env::var("HOME").unwrap_or_default()))
         });
         format!("codex:{home}")
     }
@@ -120,7 +118,10 @@ impl CodexCliAuth {
         };
         if initialized.await.is_err() {
             client.shutdown(Duration::from_secs(3)).await;
-            return Err(SetupError::new(operation, "Could not start Codex. Try again."));
+            return Err(SetupError::new(
+                operation,
+                "Could not start Codex. Try again.",
+            ));
         }
         Ok(Client { client, inbound })
     }
@@ -311,7 +312,8 @@ impl CodexCliAuth {
             let client = self.open("logout").await?;
             let result = client.client.request("account/logout", Value::Null).await;
             client.client.shutdown(Duration::from_secs(3)).await;
-            result.map_err(|_| SetupError::new("logout", "Codex could not sign out. Try again."))?;
+            result
+                .map_err(|_| SetupError::new("logout", "Codex could not sign out. Try again."))?;
             Ok::<_, SetupError>(())
         };
         match tokio::time::timeout(Duration::from_secs(30), run).await {

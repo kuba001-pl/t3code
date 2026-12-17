@@ -19,6 +19,8 @@ use super::lock;
 pub(crate) struct SetupError {
     pub operation: String,
     pub detail: String,
+    /// The failure behind it, as Node encodes the error's `cause`.
+    pub cause: Option<Value>,
 }
 
 impl SetupError {
@@ -26,13 +28,32 @@ impl SetupError {
         Self {
             operation: operation.to_owned(),
             detail: detail.into(),
+            cause: None,
         }
     }
 
-    pub fn wire(&self, instance_id: &str) -> Value {
-        json!({"_tag": "ProviderSetupError", "instanceId": instance_id,
-            "operation": self.operation, "detail": self.detail})
+    pub fn with_cause(mut self, cause: Value) -> Self {
+        self.cause = Some(cause);
+        self
     }
+
+    pub fn wire(&self, instance_id: &str) -> Value {
+        let mut error = json!({"_tag": "ProviderSetupError", "instanceId": instance_id,
+            "operation": self.operation, "detail": self.detail});
+        if let Some(cause) = &self.cause {
+            error["cause"] = cause.clone();
+        }
+        error
+    }
+}
+
+/// An agent's JSON-RPC error as Node encodes an `AcpRequestError` cause.
+pub(crate) fn acp_request_cause(code: i64, message: &str, data: &Value) -> Value {
+    let mut inner = json!({"code": code, "message": message});
+    if !data.is_null() {
+        inner["data"] = data.clone();
+    }
+    json!({"cause": inner, "message": message, "name": "AcpRequestError"})
 }
 
 pub(crate) type Respond = Arc<dyn Fn(&Value) -> Result<(), SetupError> + Send + Sync>;
@@ -226,7 +247,9 @@ impl AuthFlow {
         let result = self.backend.methods().await;
         let mut inner = lock(&self.inner);
         match result {
-            Ok(methods) => self.update_locked(&mut inner, |state| state["methods"] = json!(methods)),
+            Ok(methods) => {
+                self.update_locked(&mut inner, |state| state["methods"] = json!(methods))
+            }
             Err(error) => self.update_locked(&mut inner, |state| {
                 if state["methods"].is_null() {
                     state["methods"] = json!([]);
@@ -364,7 +387,11 @@ impl AuthFlow {
             [
                 (
                     "phase",
-                    json!(if result.is_ok() { "succeeded" } else { "failed" }),
+                    json!(if result.is_ok() {
+                        "succeeded"
+                    } else {
+                        "failed"
+                    }),
                 ),
                 ("interaction", Value::Null),
                 ("authorizationUrl", Value::Null),

@@ -920,6 +920,14 @@ async fn probe_codex_client(client: &AcpClient, cwd: &Path) -> Value {
             return fields;
         }
     };
+    let account_info = &account["account"];
+    let authenticated = !account_info.is_null() || account["requiresOpenaiAuth"] == false;
+    if !authenticated {
+        // `probeCodexAppServerProvider` stops at a missing login, before any discovery.
+        return json!({"installed": true, "version": version, "status": "error",
+            "auth": {"status": "unauthenticated"},
+            "message": "Codex is not signed in. Run `codex login`, then try again."});
+    }
     let cwd_text = cwd.display().to_string();
     let (skills, models, config) = tokio::join!(
         client.request("skills/list", json!({"cwds": [cwd_text]})),
@@ -943,10 +951,12 @@ async fn probe_codex_client(client: &AcpClient, cwd: &Path) -> Value {
         },
         client.request("config/read", json!({"includeLayers": false})),
     );
+    // Only a confirmed native route reads the login's quota (`codexRoutesSpendNativeQuota`); an
+    // unread config confirms nothing.
+    let native_usage =
+        config.is_ok() && account["requiresOpenaiAuth"] == true && account_info["type"] != "apiKey";
     let config = config.map(|c| c["config"].clone()).unwrap_or(Value::Null);
-    let account_info = &account["account"];
-    let authenticated = !account_info.is_null() || account["requiresOpenaiAuth"] == false;
-    let rate_limits = if account_info["type"] == "chatgpt" {
+    let rate_limits = if native_usage && account_info["type"] == "chatgpt" {
         client
             .request("account/rateLimits/read", Value::Null)
             .await
@@ -958,15 +968,6 @@ async fn probe_codex_client(client: &AcpClient, cwd: &Path) -> Value {
     fields.insert("installed".into(), json!(true));
     fields.insert("version".into(), json!(version));
     let compat = compatibility_advisory("codex", version.as_deref());
-    if !authenticated {
-        fields.insert("status".into(), json!("error"));
-        fields.insert("auth".into(), json!({"status": "unauthenticated"}));
-        fields.insert(
-            "message".into(),
-            json!("Codex is not signed in. Run `codex login`, then try again."),
-        );
-        return Value::Object(fields);
-    }
     let mut auth = json!({"status": "authenticated"});
     match account_info["type"].as_str() {
         Some("chatgpt") => {
@@ -1662,8 +1663,8 @@ fn acp_discovered_models(setup: &Value) -> Vec<Value> {
     models
 }
 
-/// A local ACP Registry agent's status (`checkAcpRegistryProviderStatus`): the auth-method
-/// discovery `initialize`, then a test session in the server's folder.
+/// A local ACP Registry agent's status (`checkAcpRegistryProviderStatus`): a test session in the
+/// server's folder.
 async fn probe_acp(config: &Value, cwd: &Path) -> Value {
     let command = str_field(config, "commandPath").unwrap_or_default();
     let args: Vec<String> = config["commandArgs"]
@@ -1672,16 +1673,6 @@ async fn probe_acp(config: &Value, cwd: &Path) -> Value {
         .flatten()
         .filter_map(|arg| arg.as_str().map(str::to_owned))
         .collect();
-    let Ok((auth_client, _inbound)) = AcpClient::spawn(command, &args, cwd) else {
-        return json!({"installed": false, "version": null, "status": "error",
-            "auth": {"status": "unknown", "canLogout": false},
-            "setup": {"canInstall": false, "canAuthenticate": false},
-            "message": format!("{command} could not be started.")});
-    };
-    let _ = auth_client
-        .request("initialize", acp_probe_initialize("t3-code-provider-auth"))
-        .await;
-    auth_client.kill().await;
     let Ok((client, _inbound)) = AcpClient::spawn_with(&Spawn {
         command,
         args: &args,

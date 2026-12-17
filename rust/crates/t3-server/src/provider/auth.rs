@@ -15,6 +15,7 @@ use super::{Providers, lock};
 pub(crate) enum Backend {
     Claude(super::claude_auth::ClaudeAuth),
     CodexCli(super::codex_auth::CodexCliAuth),
+    Registry(super::registry_auth::RegistryAuth),
 }
 
 impl Backend {
@@ -22,13 +23,14 @@ impl Backend {
         match self {
             Self::Claude(_) => Some(super::claude_auth::methods()),
             Self::CodexCli(_) => Some(super::codex_auth::methods()),
+            Self::Registry(_) => None,
         }
     }
 
     pub async fn methods(&self) -> Result<Vec<Value>, SetupError> {
-        match self.static_methods() {
-            Some(methods) => Ok(methods),
-            None => Ok(Vec::new()),
+        match self {
+            Self::Registry(auth) => auth.methods().await,
+            _ => Ok(self.static_methods().unwrap_or_default()),
         }
     }
 
@@ -36,6 +38,7 @@ impl Backend {
         match self {
             Self::Claude(_) => Some("claudeai".into()),
             Self::CodexCli(_) => Some("chatgpt".into()),
+            Self::Registry(auth) => auth.default_method(),
         }
     }
 
@@ -52,13 +55,17 @@ impl Backend {
     }
 
     pub fn describe_failure(&self, error: &SetupError) -> String {
-        error.detail.clone()
+        match self {
+            Self::Registry(_) => super::registry_auth::describe_failure(error),
+            _ => error.detail.clone(),
+        }
     }
 
     pub async fn authenticate(&self, method_id: &str, ctx: FlowCtx) -> Result<(), SetupError> {
         match self {
             Self::Claude(auth) => auth.authenticate(method_id, ctx).await,
             Self::CodexCli(auth) => auth.authenticate(method_id, ctx).await,
+            Self::Registry(auth) => auth.authenticate(method_id, ctx).await,
         }
     }
 
@@ -66,6 +73,7 @@ impl Backend {
         match self {
             Self::Claude(auth) => auth.logout().await.map(Some),
             Self::CodexCli(auth) => auth.logout().await.map(Some),
+            Self::Registry(auth) => auth.logout().await.map(|()| None),
         }
     }
 }
@@ -119,15 +127,42 @@ fn lookup(providers: &Providers, instance_id: &str) -> Lookup {
             let key = auth.credential_key();
             AuthFlow::new(instance_id, ("provider", key), Backend::CodexCli(auth))
         }
+        "acpRegistry" if config["source"] == "local" => {
+            let auth = super::registry_auth::RegistryAuth::new(
+                instance_id,
+                &entry,
+                providers.engine().config.cwd.clone(),
+                status,
+            );
+            let key = auth.credential_key();
+            AuthFlow::new(instance_id, ("provider", key), Backend::Registry(auth))
+        }
         "codex" | "cursor" | "antigravity" | "acpRegistry" => return Lookup::NotPorted,
         _ => return Lookup::Unsupported,
     };
-    let previous = lock(&controllers.by_instance)
-        .insert(instance_id.to_owned(), (fingerprint, built.clone()));
+    let previous =
+        lock(&controllers.by_instance).insert(instance_id.to_owned(), (fingerprint, built.clone()));
     if let Some((_, previous)) = previous {
         previous.close();
     }
     Lookup::Controller(built)
+}
+
+/// Builds every instance's sign-in controller, as Node's registry does at startup: an ACP agent's
+/// methods are discovered right away.
+pub(crate) fn warm(providers: &Arc<Providers>) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let settings = crate::server_config::read_settings(&providers.engine().config.settings_path());
+    let ids: Vec<String> = settings
+        .get("providerInstances")
+        .and_then(Value::as_object)
+        .map(|instances| instances.keys().cloned().collect())
+        .unwrap_or_default();
+    for id in ids {
+        let _ = lookup(providers, &id);
+    }
 }
 
 /// `getController`.
@@ -168,7 +203,10 @@ fn check_shared_binding(
     flow: &AuthFlow,
     operation: &str,
 ) -> Result<(), SetupError> {
-    if sharing(providers, flow).iter().any(|other| other.is_changing()) {
+    if sharing(providers, flow)
+        .iter()
+        .any(|other| other.is_changing())
+    {
         return Err(SetupError::new(
             operation,
             "Another provider instance is changing this shared sign-in. Finish or cancel it first.",
@@ -234,8 +272,12 @@ pub(crate) async fn handle(
         }
         "provider.auth.complete" => {
             let flow = controller(providers, instance_id, "complete").map_err(wire)?;
-            flow.complete(owner, flow_id, text(input, "callbackUrl").unwrap_or_default())
-                .map_err(wire)
+            flow.complete(
+                owner,
+                flow_id,
+                text(input, "callbackUrl").unwrap_or_default(),
+            )
+            .map_err(wire)
         }
         "provider.auth.cancel" => {
             let flow = controller(providers, instance_id, "cancel").map_err(wire)?;
