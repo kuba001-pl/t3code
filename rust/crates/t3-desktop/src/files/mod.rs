@@ -122,6 +122,8 @@ pub struct FilesPanel {
     expand_all: bool,
     /// The keyboard cursor (`focusedPath`) and the selected row.
     pub cursor: Option<String>,
+    /// The pointer is over the tree, which shows every indent guide.
+    pub tree_hovered: bool,
     pub selected: Option<String>,
     pub search: Entity<InputState>,
     pub query: String,
@@ -205,6 +207,7 @@ impl FilesPanel {
             expanded: HashSet::new(),
             expand_all: false,
             cursor: None,
+            tree_hovered: false,
             selected: None,
             search,
             query: String::new(),
@@ -1202,6 +1205,21 @@ impl FilesPanel {
         cx.notify();
     }
 
+    /// A key for the open row menu; false when no menu is open.
+    pub fn row_menu_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        use crate::context_menu::KeyOutcome;
+        let Some((menu, _)) = self.row_menu.as_mut() else {
+            return false;
+        };
+        match menu.key(key) {
+            KeyOutcome::Pick(id) => self.run_row_menu(id, window, cx),
+            KeyOutcome::Dismiss => self.row_menu = None,
+            KeyOutcome::Moved | KeyOutcome::Ignored => {}
+        }
+        cx.notify();
+        true
+    }
+
     pub fn run_row_menu(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some((_, row)) = self.row_menu.take() else {
             return;
@@ -1266,7 +1284,9 @@ impl FilesPanel {
             }
             "key" => {
                 self.focus.focus(window, cx);
-                self.tree_key(arg, cx);
+                if !self.row_menu_key(arg, window, cx) {
+                    self.tree_key(arg, cx);
+                }
             }
             "search" => {
                 self.search

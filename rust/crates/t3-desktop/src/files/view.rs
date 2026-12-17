@@ -355,11 +355,18 @@ impl FilesPanel {
         let cursor = self.cursor.clone();
         let loading = self.loading.clone();
         let menu_row = self.row_menu.as_ref().map(|(_, row)| row.path.clone());
-        // The open guide marks the selected row's siblings (`data-item-parent-selected`).
-        let guide_parent = selected.as_ref().and_then(|path| {
-            rows.iter()
-                .find(|row| &row.path == path)
-                .map(|row| (super::model::parent_of(&row.path).to_owned(), row.depth))
+        // Pierre draws the focused row's parent guide solid under that folder's whole subtree
+        // (`data-ancestor-path`) and every other guide only while the tree is hovered.
+        let hovered = self.tree_hovered;
+        let solid = cursor.as_ref().and_then(|path| {
+            let at = rows.iter().position(|row| &row.path == path)?;
+            let depth = rows[at].depth;
+            let parent = rows[..at].iter().rposition(|row| row.depth < depth)?;
+            let end = rows[parent + 1..]
+                .iter()
+                .position(|row| row.depth <= rows[parent].depth)
+                .map_or(rows.len(), |n| parent + 1 + n);
+            Some((parent + 1..end, rows[parent].depth + 1))
         });
         let scroll_theme = theme.clone();
         let theme = theme.clone();
@@ -372,6 +379,10 @@ impl FilesPanel {
             .relative()
             .flex_1()
             .min_h_0()
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.tree_hovered = *hovered;
+                cx.notify();
+            }))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let keys = &event.keystroke;
@@ -383,18 +394,9 @@ impl FilesPanel {
                 if keys.modifiers.control || keys.modifiers.alt || keys.modifiers.platform {
                     return;
                 }
-                if let Some((menu, _)) = this.row_menu.as_mut() {
-                    use crate::context_menu::KeyOutcome;
-                    match menu.key(keys.key.as_str()) {
-                        KeyOutcome::Pick(id) => this.run_row_menu(id, window, cx),
-                        KeyOutcome::Dismiss => this.row_menu = None,
-                        KeyOutcome::Moved | KeyOutcome::Ignored => {}
-                    }
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                if this.tree_key(keys.key.as_str(), cx) {
+                if this.row_menu_key(keys.key.as_str(), window, cx)
+                    || this.tree_key(keys.key.as_str(), cx)
+                {
                     cx.stop_propagation();
                 }
             }))
@@ -413,11 +415,11 @@ impl FilesPanel {
                                         && cursor.as_deref() == Some(row.path.as_str()),
                                     menu: menu_row.as_deref() == Some(row.path.as_str()),
                                     loading: row.dir && row.expanded && loading.contains(&row.path),
-                                    guide: guide_parent.as_ref().is_some_and(|(parent, depth)| {
-                                        row.depth == *depth
-                                            && *depth > 0
-                                            && super::model::parent_of(&row.path) == parent
-                                    }),
+                                    hovered,
+                                    solid: solid
+                                        .as_ref()
+                                        .filter(|(range, _)| range.contains(&index))
+                                        .map(|(_, level)| *level),
                                 },
                                 &theme,
                                 panel.clone(),
@@ -1386,7 +1388,10 @@ struct RowState {
     menu: bool,
     focused: bool,
     loading: bool,
-    guide: bool,
+    /// Shows every indent guide at Pierre's hover opacity.
+    hovered: bool,
+    /// The 1-based guide level drawn solid.
+    solid: Option<usize>,
 }
 
 /// One tree row: chevron or file icon, the name, the selection, focus ring and hover.
@@ -1459,17 +1464,24 @@ fn row_element(
         .when(!state.selected && !state.focused && !state.menu, |r| {
             r.hover(move |s| s.bg(hover))
         })
-        .when(state.guide, |r| {
-            r.child(
+        .children((1..=row.depth).filter_map(|level| {
+            let opacity = if state.solid == Some(level) {
+                1.
+            } else if state.hovered {
+                0.75
+            } else {
+                return None;
+            };
+            Some(
                 div()
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .left(px(ROW_PAD + (row.depth as f32 - 1.) * LEVEL + 8.))
+                    .left(px(ROW_PAD + (level as f32 - 1.) * LEVEL + 7.))
                     .w(px(1.))
-                    .bg(fg.opacity(0.14)),
+                    .bg(fg.opacity(0.14 * opacity)),
             )
-        })
+        }))
         .child(glyph)
         .child(
             // A merged chain's segments, `" / "` apart with Pierre's 2px gaps.
