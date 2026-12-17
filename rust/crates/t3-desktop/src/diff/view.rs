@@ -17,7 +17,7 @@ use gpui_kit::{
 use syntect::parsing::SyntaxReference;
 
 use super::patch::{Change, FileDiff, Kind, Line, Row};
-use super::{DiffPanel, Entry};
+use super::{DiffPanel, Entry, Reveal};
 use crate::assets::{MONO_FONT, UI_FONT};
 use crate::theme::Theme;
 use crate::ui::{icon, tip};
@@ -107,6 +107,10 @@ pub struct Colors {
     del_base: Hsla,
     /// The deletion bar's dashes alternate with this.
     del_dash: Hsla,
+    /// `--diffs-bg-addition-emphasis` / `--diffs-bg-deletion-emphasis`: the base at 20% (15%
+    /// light).
+    add_emphasis: Hsla,
+    del_emphasis: Hsla,
     separator: Hsla,
     separator_fg: Hsla,
     buffer: Hsla,
@@ -136,6 +140,8 @@ impl Colors {
                 del_number_bg: hex(0x17_08_06),
                 del_base: hex(0xff_2e_3f),
                 del_dash: hex(0x33_15_12),
+                add_emphasis: hex(0x07_c4_80).opacity(0.2),
+                del_emphasis: hex(0xff_2e_3f).opacity(0.2),
                 separator: hex(0x07_07_07),
                 separator_fg: fg.opacity(0.5),
                 buffer: fg.opacity(0.1),
@@ -156,6 +162,8 @@ impl Colors {
                 del_number_bg: hex(0xfe_f1_f0),
                 del_base: hex(0xd5_2c_36),
                 del_dash: hex(0xfd_e6_e2),
+                add_emphasis: hex(0x18_a4_6c).opacity(0.15),
+                del_emphasis: hex(0xd5_2c_36).opacity(0.15),
                 separator: hex(0xf5_f5_f6),
                 separator_fg: hex(0x8a_8a_8c),
                 buffer: fg.opacity(0.1),
@@ -221,6 +229,7 @@ struct Snapshot {
     split: bool,
     wrap: bool,
     lazy: bool,
+    expandable: bool,
     palette: Arc<dyn HighlightStyleResolver>,
     hovered: Option<usize>,
     scroll_x: HashMap<String, f32>,
@@ -242,20 +251,91 @@ fn expand_tabs(text: &str) -> SharedString {
     }
 }
 
+/// A line's syntax runs with its changed words' background (`--diffs-bg-*-emphasis`) laid over.
 fn highlighted(
     text: &str,
     names: &[(Range<usize>, &'static str)],
+    emphasis: &[Range<usize>],
+    emphasis_bg: Hsla,
     palette: &dyn HighlightStyleResolver,
 ) -> StyledText {
     let shown = expand_tabs(text);
-    if names.is_empty() || shown.len() != text.len() {
+    if (names.is_empty() && emphasis.is_empty()) || shown.len() != text.len() {
         return StyledText::new(shown);
     }
-    let runs: Vec<_> = names
+    let mut points: Vec<usize> = names
         .iter()
-        .filter_map(|(range, name)| Some((range.clone(), palette.style(name)?)))
+        .flat_map(|(range, _)| [range.start, range.end])
+        .chain(emphasis.iter().flat_map(|range| [range.start, range.end]))
+        .filter(|point| *point <= text.len() && text.is_char_boundary(*point))
         .collect();
+    points.sort_unstable();
+    points.dedup();
+    let mut runs = Vec::new();
+    for pair in points.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        let mut style = names
+            .iter()
+            .find(|(range, _)| range.start <= start && end <= range.end)
+            .and_then(|(_, name)| palette.style(name))
+            .unwrap_or_default();
+        if emphasis.iter().any(|range| range.start <= start && end <= range.end) {
+            style.background_color = Some(emphasis_bg);
+        }
+        if style != gpui_kit::HighlightStyle::default() {
+            runs.push((start..end, style));
+        }
+    }
     StyledText::new(shown).with_highlights(runs)
+}
+
+/// One line's highlight names, line-relative.
+pub type LineNames = Vec<(Range<usize>, &'static str)>;
+
+/// Highlights a whole file version and cuts the names per line (revealed context).
+pub fn line_names(syntax: &'static SyntaxReference, lines: &[String]) -> Vec<LineNames> {
+    let mut text = String::new();
+    let mut ranges = Vec::with_capacity(lines.len());
+    for line in lines {
+        let start = text.len();
+        text.push_str(line);
+        ranges.push(start..text.len());
+        text.push('\n');
+    }
+    let names = crate::highlight::parse(syntax, &text);
+    let mut cursor = 0;
+    ranges
+        .into_iter()
+        .map(|range| {
+            while cursor < names.len() && names[cursor].0.end <= range.start {
+                cursor += 1;
+            }
+            let mut line = Vec::new();
+            let mut index = cursor;
+            while index < names.len() && names[index].0.start < range.end {
+                let (span, name) = &names[index];
+                let start = span.start.max(range.start) - range.start;
+                let end = span.end.min(range.end) - range.start;
+                if start < end {
+                    line.push((start..end, *name));
+                }
+                index += 1;
+            }
+            line
+        })
+        .collect()
+}
+
+/// What one side of a code row shows.
+enum Cell<'a> {
+    Empty,
+    Patch {
+        hunk: usize,
+        index: usize,
+        line: &'a Line,
+    },
+    /// A revealed unchanged line, by its old and new numbers.
+    Context { old: u32, new: u32 },
 }
 
 /// The change icon (`data-change-icon`).
@@ -270,6 +350,11 @@ fn change_icon(change: Change, colors: &Colors) -> AnyElement {
 }
 
 impl Snapshot {
+    fn patch_line(&self, file: usize, hunk: usize, index: Option<usize>) -> Option<&Line> {
+        let diff = self.entries.get(file)?.diff.as_ref()?;
+        diff.hunks.get(hunk)?.lines.get(index?)
+    }
+
     fn header(&self, file: usize, sticky: bool) -> AnyElement {
         let Some(entry) = self.entries.get(file) else {
             return div().into_any_element();
@@ -408,6 +493,7 @@ impl Snapshot {
         div()
             .id(("file-header", file))
             .relative()
+            .w_full()
             .flex()
             .items_center()
             .justify_between()
@@ -493,96 +579,206 @@ impl Snapshot {
             .into_any_element()
     }
 
-    fn separator(&self, file: usize, hunk: usize, hidden: Option<u32>) -> AnyElement {
+    /// A hunk separator (`createSeparator`): the hidden count, and in Git scopes the buttons that
+    /// reveal it, one or (over 100 lines between hunks) two stacked.
+    fn separator(&self, file: usize, gap: usize, hidden: Option<u32>) -> AnyElement {
         let colors = self.colors;
+        let theme = &self.theme;
         let text: SharedString = match hidden {
             Some(1) => "1 unmodified line".into(),
             Some(count) => format!("{count} unmodified lines").into(),
             None => "More unchanged context may be available".into(),
         };
-        let _ = (file, hunk);
-        let half = |text: Option<SharedString>| {
-            div()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .px_2()
-                .child(
-                    div()
-                        .flex()
-                        .size_full()
-                        .items_center()
-                        .px_2()
-                        .rounded(px(6.))
-                        .bg(colors.separator)
-                        .font_family(UI_FONT)
-                        .text_size(px(11.))
-                        .text_color(colors.separator_fg)
-                        .children(text.map(|text| div().truncate().child(text))),
-                )
+        let Some(diff) = self.entries.get(file).and_then(|entry| entry.diff.clone()) else {
+            return div().into_any_element();
         };
-        let row = div().flex().h(px(SEPARATOR_HEIGHT)).bg(colors.bg);
-        let split_file = self
-            .entries
-            .get(file)
-            .and_then(|entry| entry.diff.as_ref())
-            .is_some_and(|diff| matches!(diff.change, Change::Modified | Change::Renamed));
+        let last = gap == diff.hunks.len();
+        let first = gap == 0;
+        let chunked = hidden.is_none_or(|hidden| hidden > super::EXPANSION_LINES);
+        let mut buttons: Vec<(Reveal, bool)> = Vec::new();
+        if self.expandable {
+            if !chunked {
+                buttons.push(match (first, last) {
+                    (false, false) => (Reveal::Both, false),
+                    (true, _) => (Reveal::Bottom, true),
+                    (false, true) => (Reveal::Top, false),
+                });
+            } else {
+                if !first {
+                    buttons.push((Reveal::Top, false));
+                }
+                if !last {
+                    buttons.push((Reveal::Bottom, true));
+                }
+            }
+        }
+        let hover_bg = colors.fg.opacity(0.08);
+        let fg = colors.fg;
+        let multi = buttons.len() > 1;
+        let button_count = buttons.len();
+        let column = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(32.))
+            .h_full()
+            .mr(px(2.))
+            .gap(px(if multi { 2. } else { 0. }))
+            .children(buttons.into_iter().enumerate().map(|(index, (reveal, flipped))| {
+                let panel = self.panel.clone();
+                let glyph = match reveal {
+                    Reveal::Both => "pierre-diffs-expand-all",
+                    _ => "pierre-diffs-expand",
+                };
+                let (top_round, bottom_round) = match (multi, index) {
+                    (false, _) => (true, true),
+                    (true, 0) => (true, false),
+                    _ => (false, true),
+                };
+                div()
+                    .id(("reveal", file * 1000 + gap * 4 + index))
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .bg(colors.separator)
+                    .when(top_round, |button| button.rounded_tl(px(6.)))
+                    .when(bottom_round, |button| button.rounded_bl(px(6.)))
+                    .text_color(colors.separator_fg)
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover_bg).text_color(fg))
+                    .child(
+                        gpui_kit::svg()
+                            .path(SharedString::from(format!("icons/{glyph}.svg")))
+                            .size(px(if multi { 10. } else { 16. }))
+                            .flex_none()
+                            .text_color(colors.separator_fg)
+                            .when(flipped, |icon| {
+                                icon.with_transformation(gpui_kit::Transformation::scale(
+                                    gpui_kit::size(1., -1.),
+                                ))
+                            }),
+                    )
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        let _ = panel.update(cx, |panel, cx| panel.reveal_lines(file, gap, reveal, cx));
+                    })
+            }));
+        let expandable = button_count > 0;
+        let content_panel = self.panel.clone();
+        let content = div()
+            .id(("separator", file * 1000 + gap))
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .items_center()
+            .px_2()
+            .bg(colors.separator)
+            .map(|content| {
+                if expandable {
+                    content.rounded_r(px(6.))
+                } else {
+                    content.rounded(px(6.))
+                }
+            })
+            .font_family(UI_FONT)
+            .text_size(px(11.))
+            .text_color(colors.separator_fg)
+            .when(expandable, |content| {
+                content
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover_bg).text_color(fg))
+                    .on_click(move |_, _, cx| {
+                        let _ = content_panel
+                            .update(cx, |panel, cx| panel.reveal_lines(file, gap, Reveal::Both, cx));
+                    })
+            })
+            .child(div().truncate().child(text));
+        let _ = theme;
+        let left = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .px_2()
+            .when(expandable, |side| side.child(column))
+            .child(content);
+        let row = div().flex().w_full().h(px(SEPARATOR_HEIGHT)).bg(colors.bg);
+        let split_file = matches!(diff.change, Change::Modified | Change::Renamed);
         if self.split && split_file {
-            row.child(half(Some(text.clone())))
-                .child(half(Some(text)))
+            // The additions column repeats the separator's band without its controls.
+            row.child(left)
+                .child(
+                    div().flex_1().min_w_0().h_full().pr_2().child(
+                        div()
+                            .size_full()
+                            .rounded_r(px(6.))
+                            .bg(colors.separator),
+                    ),
+                )
                 .into_any_element()
         } else {
-            row.child(half(Some(text))).into_any_element()
+            row.child(left).into_any_element()
         }
     }
 
-    /// One side of a line: the number cell with its change bar, then the code.
-    fn cell(
-        &self,
-        entry: &Entry,
-        diff: &FileDiff,
-        hunk: usize,
-        index: Option<usize>,
-        new_side: bool,
-        unified: bool,
-    ) -> AnyElement {
+    /// One side of a code row: the number cell with its change bar, then the code.
+    fn cell(&self, entry: &Entry, diff: &FileDiff, cell: Cell<'_>, new_side: bool, unified: bool) -> AnyElement {
         let colors = self.colors;
         let number_w = number_width(diff);
-        let Some(line) = index.and_then(|index| diff.hunks.get(hunk)?.lines.get(index)) else {
-            // A split row's empty side (`--diffs-bg-buffer`).
-            return div()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .self_stretch()
-                .child(div().flex_none().w(px(number_width(diff))).bg(colors.bg))
-                .child(div().flex_1().min_w_0().self_stretch().bg(colors.buffer))
-                .into_any_element();
+        let (kind, text, number, names, emphasis): (Kind, SharedString, Option<u32>, &[(Range<usize>, &'static str)], &[Range<usize>]) =
+            match cell {
+                Cell::Empty => {
+                    // A split row's empty side (`--diffs-bg-buffer`).
+                    return div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .self_stretch()
+                        .child(div().flex_none().w(px(number_w)).bg(colors.bg))
+                        .child(div().flex_1().min_w_0().self_stretch().bg(colors.buffer))
+                        .into_any_element();
+                }
+                Cell::Patch { hunk, index, line } => {
+                    let Line { kind, text, old, new, emphasis } = line;
+                    let number = match kind {
+                        Kind::Deletion => *old,
+                        Kind::Addition => *new,
+                        Kind::Context if unified || new_side => *new,
+                        Kind::Context => *old,
+                    };
+                    let names = match &entry.highlight {
+                        Some(highlight) => {
+                            let side = !matches!(kind, Kind::Deletion) && (unified || new_side);
+                            highlight.line(side, hunk, index)
+                        }
+                        None => &[],
+                    };
+                    (*kind, text.clone().into(), number, names, emphasis.as_slice())
+                }
+                Cell::Context { old, new } => {
+                    let text = entry
+                        .contents
+                        .as_ref()
+                        .and_then(|contents| contents.new.get(new as usize - 1))
+                        .cloned()
+                        .unwrap_or_default();
+                    let names = entry
+                        .contents_highlight
+                        .as_ref()
+                        .and_then(|lines| lines.get(new as usize - 1))
+                        .map_or(&[][..], Vec::as_slice);
+                    let number = if unified || new_side { new } else { old };
+                    (Kind::Context, text.into(), Some(number), names, &[][..])
+                }
+            };
+        let (line_bg, number_bg, number_fg, emphasis_bg) = match kind {
+            Kind::Addition => (colors.add_line, colors.add_number_bg, colors.add_base, colors.add_emphasis),
+            Kind::Deletion => (colors.del_line, colors.del_number_bg, colors.del_base, colors.del_emphasis),
+            Kind::Context => (colors.bg, colors.bg, colors.number, colors.bg),
         };
-        let Line {
-            kind, text, old, new, ..
-        } = line;
-        let number = match kind {
-            Kind::Deletion => *old,
-            Kind::Addition => *new,
-            Kind::Context if unified || new_side => *new,
-            Kind::Context => *old,
-        };
-        let (line_bg, number_bg, number_fg) = match kind {
-            Kind::Addition => (colors.add_line, colors.add_number_bg, colors.add_base),
-            Kind::Deletion => (colors.del_line, colors.del_number_bg, colors.del_base),
-            Kind::Context => (colors.bg, colors.bg, colors.number),
-        };
-        let names: &[(Range<usize>, &'static str)] = match &entry.highlight {
-            Some(highlight) => {
-                let side = !matches!(kind, Kind::Deletion) && (unified || new_side);
-                let index = index.unwrap_or(0);
-                highlight.line(side, hunk, index)
-            }
-            None => &[],
-        };
-        let content = highlighted(text, names, self.palette.as_ref());
+        let content = highlighted(&text, names, emphasis, emphasis_bg, self.palette.as_ref());
         let offset = if self.wrap {
             0.
         } else {
@@ -636,7 +832,7 @@ impl Snapshot {
             .into_any_element()
     }
 
-    fn line_row(&self, file: usize, hunk: usize, left: Option<usize>, right: Option<usize>, pair: bool) -> AnyElement {
+    fn line_row(&self, file: usize, id: usize, cells: (Cell<'_>, Option<Cell<'_>>)) -> AnyElement {
         let Some(entry) = self.entries.get(file) else {
             return div().into_any_element();
         };
@@ -648,7 +844,7 @@ impl Snapshot {
         let wrap = self.wrap;
         let widest = diff.widest_line() as f32 * CH;
         let row = div()
-            .id(("line", file * 100_000 + hunk * 10_000 + left.or(right).unwrap_or(0)))
+            .id(("line", id))
             .flex()
             .w_full()
             .min_h(px(LINE_HEIGHT))
@@ -678,11 +874,11 @@ impl Snapshot {
                     });
                 })
             });
-        let row = if pair {
-            row.child(self.cell(entry, &diff, hunk, left, false, false))
-                .child(self.cell(entry, &diff, hunk, right, true, false))
-        } else {
-            row.child(self.cell(entry, &diff, hunk, left, true, true))
+        let row = match cells {
+            (left, Some(right)) => row
+                .child(self.cell(entry, &diff, left, false, false))
+                .child(self.cell(entry, &diff, right, true, false)),
+            (only, None) => row.child(self.cell(entry, &diff, only, true, true)),
         };
         let hover_panel = self.panel.clone();
         row.on_hover(move |hovering, _, cx| {
@@ -704,6 +900,7 @@ impl Snapshot {
         div()
             .flex()
             .flex_col()
+            .w_full()
             .children((0..count.min(4)).map(|_| {
                 div()
                     .border_b_1()
@@ -759,15 +956,47 @@ impl Snapshot {
                 self.separator(*file, *hunk, *hidden)
             }
             Some(Item::Row(Row::Line { file, hunk, line })) => {
-                self.line_row(*file, *hunk, Some(*line), None, false)
+                let Some(patch_line) = self.patch_line(*file, *hunk, Some(*line)) else {
+                    return div().into_any_element();
+                };
+                self.line_row(
+                    *file,
+                    index,
+                    (
+                        Cell::Patch {
+                            hunk: *hunk,
+                            index: *line,
+                            line: patch_line,
+                        },
+                        None,
+                    ),
+                )
             }
             Some(Item::Row(Row::Pair {
                 file,
                 hunk,
                 left,
                 right,
-            })) => self.line_row(*file, *hunk, *left, *right, true),
-            Some(Item::Row(Row::Gap { .. })) => div().h(px(8.)).into_any_element(),
+            })) => {
+                let side = |index: Option<usize>| match (index, self.patch_line(*file, *hunk, index)) {
+                    (Some(index), Some(line)) => Cell::Patch {
+                        hunk: *hunk,
+                        index,
+                        line,
+                    },
+                    _ => Cell::Empty,
+                };
+                self.line_row(*file, index, (side(*left), Some(side(*right))))
+            }
+            Some(Item::Row(Row::Context { file, old, new })) => {
+                let split = self.split
+                    && self.entries.get(*file).and_then(|e| e.diff.as_ref()).is_some_and(|diff| {
+                        matches!(diff.change, Change::Modified | Change::Renamed)
+                    });
+                let cell = || Cell::Context { old: *old, new: *new };
+                self.line_row(*file, index, (cell(), split.then(cell)))
+            }
+            Some(Item::Row(Row::Gap { .. })) => div().w_full().h(px(8.)).into_any_element(),
             Some(Item::Footer(count)) => self.footer(*count),
             None => div().into_any_element(),
         }
@@ -904,6 +1133,7 @@ pub fn code_view(
         split: panel.split(cx),
         wrap: panel.word_wrap(cx),
         lazy: panel.is_lazy(),
+        expandable: panel.expandable(),
         palette: DiffPanel::palette(cx),
         hovered: panel.hovered_file,
         scroll_x: panel.scroll_x.clone(),

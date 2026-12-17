@@ -35,13 +35,14 @@ fn segmented_track(theme: &Theme) -> Hsla {
 
 fn segmented_active(theme: &Theme) -> Hsla {
     if theme.is_dark() {
-        gpui_kit::white().opacity(0.118)
+        gpui_kit::white().opacity(0.078)
     } else {
         theme.background
     }
 }
 
-/// `Button size="xs"`: 24px, `px-[7px]`, text-xs medium, a 14px chevron.
+/// `Button size="xs"`: 24px, `px-[7px]` inside a 1px border, text-xs medium, a 14px chevron
+/// pulled in 2px each side.
 fn xs_button(
     id: &'static str,
     label: SharedString,
@@ -64,7 +65,7 @@ fn xs_button(
         .gap(px(6.))
         .h(px(24.))
         .min_w_0()
-        .px(px(7.))
+        .px(px(8.))
         .rounded(px(8.))
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
@@ -78,7 +79,7 @@ fn xs_button(
         .when(open, |button| button.bg(hover).text_color(theme.foreground))
         .hover(move |style| style.bg(hover))
         .child(div().min_w_0().truncate().child(label))
-        .child(icon("chevron-down", px(14.), fg).opacity(0.7))
+        .child(icon("chevron-down", px(14.), fg).opacity(0.7).mx(px(-2.)))
 }
 
 /// `Toggle variant="ghost" size="sm"` or `Button size="icon-sm" variant="ghost"`: 28px, a 14px icon.
@@ -86,6 +87,21 @@ fn tool(
     id: &'static str,
     glyph: &'static str,
     pressed: bool,
+    theme: &Theme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    tool_colored(id, glyph, pressed, theme.foreground.opacity(0.8), theme)
+}
+
+/// `Button variant="ghost"`: its icon in `--contrast-muted-foreground`.
+fn ghost_button(id: &'static str, glyph: &'static str, theme: &Theme) -> gpui_kit::Stateful<gpui_kit::Div> {
+    tool_colored(id, glyph, false, theme.muted_foreground, theme)
+}
+
+fn tool_colored(
+    id: &'static str,
+    glyph: &'static str,
+    pressed: bool,
+    color: Hsla,
     theme: &Theme,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let hover = theme.accent;
@@ -100,7 +116,7 @@ fn tool(
         .cursor_pointer()
         .when(pressed, |button| button.bg(pressed_bg(theme)))
         .hover(move |style| style.bg(hover))
-        .child(icon(glyph, px(14.), theme.foreground.opacity(0.8)))
+        .child(icon(glyph, px(14.), color))
 }
 
 /// `MenuRadioItem`: 28px, `px-2`, text-sm; the checked row tinted.
@@ -898,7 +914,7 @@ pub fn render(
             .items_center()
             .justify_center()
             .h(px(24.))
-            .w(px(30.))
+            .w(px(32.))
             .rounded(px(6.))
             .cursor_pointer()
             .when(active, |seg| seg.bg(segmented_active(theme)))
@@ -907,9 +923,9 @@ pub fn render(
                 glyph,
                 px(14.),
                 if active {
-                    theme.foreground
-                } else {
                     theme.muted_foreground
+                } else {
+                    theme.muted_foreground.opacity(0.6)
                 },
             ))
             .tooltip(tip(label))
@@ -938,8 +954,7 @@ pub fn render(
     }
     if is_git {
         right = right.child(
-            tool("diff-refresh", "refresh-cw", false, theme)
-                .when(refreshing, |button| button.opacity(0.7))
+            ghost_button("diff-refresh", "refresh-cw", theme)
                 .tooltip(tip(if refreshing {
                     "Refreshing diff…"
                 } else {
@@ -955,14 +970,13 @@ pub fn render(
             "Collapse all files"
         };
         right = right.child(
-            tool(
+            ghost_button(
                 "diff-collapse-all",
                 if all_collapsed {
                     "chevrons-up-down"
                 } else {
                     "chevrons-down-up"
                 },
-                false,
                 theme,
             )
             .tooltip(tip(label))

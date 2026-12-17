@@ -110,6 +110,70 @@ pub struct Entry {
     /// The file's own patch was cut at the size limit.
     pub truncated: bool,
     pub highlight: Option<Arc<view::FileHighlight>>,
+    /// Both versions of the file, once a separator asked to reveal unchanged lines.
+    pub contents: Option<Arc<Contents>>,
+    /// Highlight names of each line of the new version, for revealed lines.
+    pub contents_highlight: Option<Arc<Vec<view::LineNames>>>,
+}
+
+/// A file's new version by line (`review.getDiffFileContents`); revealed lines are unchanged, so
+/// the new side holds them all.
+pub struct Contents {
+    pub new: Vec<String>,
+}
+
+/// Which end of a hidden range a separator reveals (`expandHunk` directions).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reveal {
+    /// Below the previous hunk.
+    Top,
+    /// Above the next hunk.
+    Bottom,
+    Both,
+}
+
+/// `expansionLineCount`: lines one click reveals.
+pub const EXPANSION_LINES: u32 = 100;
+
+/// The unchanged lines between hunks: new-side lines `start..end` (end unknown after the last
+/// hunk until the contents load) and the old side's offset from them.
+#[derive(Clone, Copy, Debug)]
+pub struct GapRange {
+    pub start: u32,
+    pub end: Option<u32>,
+    pub delta: i64,
+}
+
+/// The hidden range before hunk `gap` (`gap == hunks.len()`: after the last).
+pub fn gap_range(diff: &FileDiff, gap: usize, new_len: Option<usize>) -> GapRange {
+    let first = |hunk: &patch::Hunk| {
+        let new = if hunk.new_count == 0 { hunk.new_start + 1 } else { hunk.new_start };
+        let old = if hunk.old_count == 0 { hunk.old_start + 1 } else { hunk.old_start };
+        (new.max(1), old.max(1))
+    };
+    let end_of = |hunk: &patch::Hunk| {
+        let (new, old) = first(hunk);
+        (new + hunk.new_count, old + hunk.old_count)
+    };
+    let start = match gap.checked_sub(1).and_then(|prev| diff.hunks.get(prev)) {
+        Some(prev) => end_of(prev),
+        None => (1, 1),
+    };
+    match diff.hunks.get(gap) {
+        Some(next) => {
+            let (new, old) = first(next);
+            GapRange {
+                start: start.0,
+                end: Some(new.max(start.0)),
+                delta: i64::from(old) - i64::from(new),
+            }
+        }
+        None => GapRange {
+            start: start.0,
+            end: new_len.map(|len| (len as u32 + 1).max(start.0)),
+            delta: i64::from(start.1) - i64::from(start.0),
+        },
+    }
 }
 
 impl Entry {
@@ -199,6 +263,10 @@ pub struct DiffPanel {
     rows: Vec<view::Item>,
     /// Horizontal scroll of each file's code when lines don't wrap.
     pub scroll_x: HashMap<String, f32>,
+    /// Per scope and file, the lines revealed at the top and bottom of each hidden range.
+    expansions: HashMap<String, HashMap<String, HashMap<usize, (u32, u32)>>>,
+    /// A reveal waiting for its file's contents.
+    pending_reveals: HashMap<String, (usize, Reveal)>,
     pub hovered_file: Option<usize>,
     tree_folds: HashSet<String>,
     selected_tree_path: Option<String>,
@@ -274,6 +342,8 @@ impl DiffPanel {
             list: ListState::new(0, ListAlignment::Top, px(600.)),
             rows: Vec::new(),
             scroll_x: HashMap::new(),
+            expansions: HashMap::new(),
+            pending_reveals: HashMap::new(),
             hovered_file: None,
             tree_folds: HashSet::new(),
             selected_tree_path: None,
@@ -696,6 +766,8 @@ impl DiffPanel {
                             entry.requested = old.requested;
                         } else if old.diff == entry.diff {
                             entry.highlight = old.highlight.clone();
+                            entry.contents = old.contents.clone();
+                            entry.contents_highlight = old.contents_highlight.clone();
                         }
                     }
                 }
@@ -783,6 +855,7 @@ impl DiffPanel {
             let key = entry.key.clone();
             let path = entry.path.clone();
             let prev = entry.prev_path.clone();
+            let kind = source.kind.clone();
             let client = client.clone();
             let request = bridge::spawn(async move {
                 client.call::<Value>("review.getDiffPreview", payload).await
@@ -790,7 +863,7 @@ impl DiffPanel {
             self.tasks.push(cx.spawn(async move |this, cx| {
                 let result = request.await;
                 let _ = this.update(cx, |this, cx| {
-                    this.file_loaded(generation, &key, &path, prev, result, cx);
+                    this.file_loaded(generation, &key, &path, prev, kind, result, cx);
                     this.tasks.retain(|task| !task.is_ready());
                 });
             }));
@@ -804,6 +877,7 @@ impl DiffPanel {
         key: &str,
         path: &str,
         prev: Option<String>,
+        kind: String,
         result: Option<Result<Value, t3_client::CallError>>,
         cx: &mut Context<Self>,
     ) {
@@ -817,7 +891,7 @@ impl DiffPanel {
             Some(Ok(value)) => {
                 let source = value["sources"]
                     .as_array()
-                    .and_then(|sources| sources.first())
+                    .and_then(|sources| sources.iter().find(|s| s["kind"] == kind.as_str()))
                     .cloned()
                     .unwrap_or(Value::Null);
                 let diff = source["diff"].as_str().unwrap_or_default();
@@ -1018,6 +1092,138 @@ impl DiffPanel {
         self.rebuild(cx);
     }
 
+    /// Git scopes can read a file's two versions to reveal unchanged lines (`loadDiffFiles`).
+    pub fn expandable(&self) -> bool {
+        self.loaded
+            .as_ref()
+            .is_some_and(|loaded| loaded.source.is_some())
+    }
+
+    /// A separator's button: reveals up to 100 lines at one end, or both ends.
+    pub fn reveal_lines(&mut self, file: usize, gap: usize, reveal: Reveal, cx: &mut Context<Self>) {
+        let Some(entry) = self.shown_entries(cx).get(file).cloned() else {
+            return;
+        };
+        let Some(contents) = entry.contents.clone() else {
+            self.pending_reveals.insert(entry.key.clone(), (gap, reveal));
+            self.load_contents(&entry, cx);
+            return;
+        };
+        let Some(diff) = entry.diff.as_ref() else {
+            return;
+        };
+        let range = gap_range(diff, gap, Some(contents.new.len()));
+        let Some(end) = range.end else {
+            return;
+        };
+        let scope = self.fold_scope(cx);
+        let gaps = self
+            .expansions
+            .entry(scope)
+            .or_default()
+            .entry(entry.key.clone())
+            .or_default();
+        let (top, bottom) = gaps.entry(gap).or_insert((0, 0));
+        let hidden = (end - range.start).saturating_sub(*top + *bottom);
+        match reveal {
+            Reveal::Top => *top += hidden.min(EXPANSION_LINES),
+            Reveal::Bottom => *bottom += hidden.min(EXPANSION_LINES),
+            Reveal::Both => {
+                let first = hidden.min(EXPANSION_LINES);
+                *top += first;
+                *bottom += (hidden - first).min(EXPANSION_LINES);
+            }
+        }
+        self.rebuild(cx);
+    }
+
+    /// `createGitDiffFileContentsLoader`: both versions, then the reveal that asked for them.
+    fn load_contents(&mut self, entry: &Entry, cx: &mut Context<Self>) {
+        let Some(client) = self.session.read(cx).client().cloned() else {
+            return;
+        };
+        let Some(loaded) = self.loaded.as_ref() else {
+            return;
+        };
+        let Some(source) = loaded.source.clone() else {
+            return;
+        };
+        let change_type = match entry.diff.as_ref().map(|diff| diff.change) {
+            Some(Change::Added) => "new",
+            Some(Change::Deleted) => "deleted",
+            Some(Change::Renamed) => "rename-changed",
+            _ => "change",
+        };
+        let payload = json!({
+            "cwd": loaded.cwd,
+            "sourceKind": source.kind,
+            "changeType": entry.change_type.clone().unwrap_or_else(|| change_type.to_owned()),
+            "baseRef": source.base_ref,
+            "headRef": source.head_ref,
+            "oldPath": entry.prev_path.clone().unwrap_or_else(|| entry.path.clone()),
+            "newPath": entry.path,
+        });
+        let generation = loaded.generation;
+        let key = entry.key.clone();
+        let path = entry.path.clone();
+        let request = bridge::spawn(async move {
+            client.call::<Value>("review.getDiffFileContents", payload).await
+        });
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |this, cx| {
+                this.tasks.retain(|task| !task.is_ready());
+                let lines = |text: &str| -> Vec<String> {
+                    text.split_inclusive('\n')
+                        .map(|line| line.strip_suffix('\n').unwrap_or(line))
+                        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_owned())
+                        .collect()
+                };
+                let Some(Ok(value)) = result else {
+                    this.pending_reveals.remove(&key);
+                    return;
+                };
+                let contents = Arc::new(Contents {
+                    new: lines(value["newContents"].as_str().unwrap_or_default()),
+                });
+                let Some(loaded) = this.loaded.as_mut().filter(|l| l.generation == generation) else {
+                    return;
+                };
+                let Some(target) = loaded.entries.iter_mut().find(|e| e.key == key) else {
+                    return;
+                };
+                target.contents = Some(contents.clone());
+                if let Some(syntax) = crate::highlight::syntax_for_path(&path) {
+                    let job = cx.background_executor().spawn({
+                        let contents = contents.clone();
+                        async move { view::line_names(syntax, &contents.new) }
+                    });
+                    let key = key.clone();
+                    this.tasks.push(cx.spawn(async move |this, cx| {
+                        let names = job.await;
+                        let _ = this.update(cx, |this, cx| {
+                            if let Some(loaded) = this.loaded.as_mut()
+                                && let Some(target) = loaded.entries.iter_mut().find(|e| e.key == key)
+                            {
+                                target.contents_highlight = Some(Arc::new(names));
+                                cx.notify();
+                            }
+                            this.tasks.retain(|task| !task.is_ready());
+                        });
+                    }));
+                }
+                if let Some((gap, reveal)) = this.pending_reveals.remove(&key) {
+                    let shown = this.shown_entries(cx);
+                    if let Some(file) = shown.iter().position(|e| e.key == key) {
+                        this.reveal_lines(file, gap, reveal, cx);
+                        return;
+                    }
+                }
+                this.rebuild(cx);
+            });
+        }));
+    }
+
     pub fn all_collapsed(&self, cx: &mut App) -> bool {
         let scope = self.fold_scope(cx);
         let default = self.files_collapsed_default(cx);
@@ -1108,47 +1314,72 @@ impl DiffPanel {
         let scope = self.fold_scope(cx);
         let default = self.files_collapsed_default(cx);
         let entries = self.shown_entries(cx);
-        let expandable = false;
+        let expandable = self.expandable();
         let mut rows = Vec::new();
         for (index, entry) in entries.iter().enumerate() {
             let collapsed = self.collapsed(entry, &scope, default) || entry.pending();
-            match &entry.diff {
-                Some(diff) if !collapsed => {
-                    let file_rows = patch::rows(&[diff.as_ref()], split, |_| false);
-                    for row in file_rows {
-                        let row = match row {
-                            Row::Header { .. } => Row::Header { file: index },
-                            Row::Separator { hunk, hidden, .. } => Row::Separator {
-                                file: index,
-                                hunk,
-                                hidden,
-                            },
-                            Row::Line { hunk, line, .. } => Row::Line {
-                                file: index,
-                                hunk,
-                                line,
-                            },
-                            Row::Pair {
-                                hunk, left, right, ..
-                            } => Row::Pair {
-                                file: index,
-                                hunk,
-                                left,
-                                right,
-                            },
-                            Row::Gap { .. } => Row::Gap { file: index },
-                        };
-                        // Without a contents loader the trailing context can't be shown.
-                        if !expandable
-                            && matches!(row, Row::Separator { hidden: None, .. })
-                        {
-                            continue;
+            rows.push(view::Item::Row(Row::Header { file: index }));
+            let Some(diff) = entry.diff.as_ref().filter(|_| !collapsed) else {
+                continue;
+            };
+            if diff.hunks.is_empty() {
+                continue;
+            }
+            let one_sided = matches!(diff.change, Change::Added | Change::Deleted);
+            let file_split = split && !one_sided;
+            let revealed = self
+                .expansions
+                .get(&scope)
+                .and_then(|files| files.get(&entry.key));
+            let new_len = entry.contents.as_ref().map(|contents| contents.new.len());
+            for gap in 0..=diff.hunks.len() {
+                if !one_sided {
+                    let range = gap_range(diff, gap, new_len);
+                    match range.end {
+                        Some(end) => {
+                            let total = end - range.start;
+                            let (top, bottom) = revealed
+                                .and_then(|gaps| gaps.get(&gap))
+                                .copied()
+                                .unwrap_or((0, 0));
+                            let top = top.min(total);
+                            let bottom = bottom.min(total - top);
+                            let context = |new: u32| {
+                                view::Item::Row(Row::Context {
+                                    file: index,
+                                    old: (i64::from(new) + range.delta).max(1) as u32,
+                                    new,
+                                })
+                            };
+                            rows.extend((range.start..range.start + top).map(context));
+                            let hidden = total - top - bottom;
+                            if hidden > 0 {
+                                rows.push(view::Item::Row(Row::Separator {
+                                    file: index,
+                                    hunk: gap,
+                                    hidden: Some(hidden),
+                                }));
+                            }
+                            rows.extend((end - bottom..end).map(context));
                         }
-                        rows.push(view::Item::Row(row));
+                        // Without the contents, what follows the last hunk is unknown.
+                        None if expandable => rows.push(view::Item::Row(Row::Separator {
+                            file: index,
+                            hunk: gap,
+                            hidden: None,
+                        })),
+                        None => {}
                     }
                 }
-                _ => rows.push(view::Item::Row(Row::Header { file: index })),
+                if let Some(hunk) = diff.hunks.get(gap) {
+                    rows.extend(
+                        patch::hunk_rows(index, gap, hunk, file_split)
+                            .into_iter()
+                            .map(view::Item::Row),
+                    );
+                }
             }
+            rows.push(view::Item::Row(Row::Gap { file: index }));
         }
         let remaining = self.loaded.as_ref().map_or(0, |loaded| {
             if !loaded.lazy {
@@ -1301,6 +1532,8 @@ fn entries_from_patch(diff: &str) -> Vec<Entry> {
                 error: false,
                 truncated: false,
                 highlight: None,
+                contents: None,
+                contents_highlight: None,
             })
             .collect(),
     )
@@ -1329,6 +1562,8 @@ fn lazy_entries(files: &[Value]) -> Vec<Entry> {
                 error: false,
                 truncated: false,
                 highlight: None,
+                contents: None,
+                contents_highlight: None,
             })
         })
         .collect();

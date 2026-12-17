@@ -162,6 +162,15 @@ fn semantic_name(scope: Scope) -> Option<&'static str> {
     let name = if is("meta.brace") {
         // TypeScript's `( ) [ ]`: Shiki's pierre theme paints them as punctuation.
         "punctuation.bracket"
+    } else if is("punctuation.definition.template-expression") {
+        // `${` and `}` in a template literal, which the web's Highlights capture as special.
+        "punctuation.special"
+    } else if is("variable.parameter") {
+        // The web leaves a parameter's declaration in the text colour.
+        return None;
+    } else if is("keyword.operator.expression") || is("keyword.operator.new") {
+        // `typeof`, `new`, `in`: keywords in the web's palette, not operators.
+        "keyword"
     } else if is("punctuation.definition.string")
         || is("punctuation.definition.comment")
         || is("invalid")

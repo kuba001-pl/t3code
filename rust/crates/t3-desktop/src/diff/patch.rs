@@ -26,6 +26,8 @@ pub struct Line {
     pub text: String,
     pub old: Option<u32>,
     pub new: Option<u32>,
+    /// The changed words of a deletion or addition paired with one (`lineDiffType: word-alt`).
+    pub emphasis: Vec<Range<usize>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -178,6 +180,9 @@ pub fn parse(patch: &str) -> Vec<FileDiff> {
 
     let finish = |file: Option<FileDiff>, files: &mut Vec<FileDiff>| {
         if let Some(mut file) = file {
+            for hunk in &mut file.hunks {
+                emphasize(hunk);
+            }
             file.additions = file
                 .hunks
                 .iter()
@@ -226,6 +231,7 @@ pub fn parse(patch: &str) -> Vec<FileDiff> {
                         text: line[1..].to_owned(),
                         old: Some(old_line),
                         new: Some(new_line),
+                        emphasis: Vec::new(),
                     });
                     old_line += 1;
                     new_line += 1;
@@ -237,6 +243,7 @@ pub fn parse(patch: &str) -> Vec<FileDiff> {
                         text: line[1..].to_owned(),
                         old: None,
                         new: Some(new_line),
+                        emphasis: Vec::new(),
                     });
                     new_line += 1;
                     continue;
@@ -247,6 +254,7 @@ pub fn parse(patch: &str) -> Vec<FileDiff> {
                         text: line[1..].to_owned(),
                         old: Some(old_line),
                         new: None,
+                        emphasis: Vec::new(),
                     });
                     old_line += 1;
                     continue;
@@ -261,6 +269,7 @@ pub fn parse(patch: &str) -> Vec<FileDiff> {
                         text: String::new(),
                         old: Some(old_line),
                         new: Some(new_line),
+                        emphasis: Vec::new(),
                     });
                     old_line += 1;
                     new_line += 1;
@@ -378,6 +387,12 @@ pub enum Row {
     Gap {
         file: usize,
     },
+    /// An unchanged line revealed from the file's contents (`context-expanded`).
+    Context {
+        file: usize,
+        old: u32,
+        new: u32,
+    },
 }
 
 impl Row {
@@ -387,12 +402,15 @@ impl Row {
             | Row::Separator { file, .. }
             | Row::Line { file, .. }
             | Row::Pair { file, .. }
-            | Row::Gap { file } => file,
+            | Row::Gap { file }
+            | Row::Context { file, .. } => file,
         }
     }
 }
 
-/// The rows of `files` (each file's header; its body unless `collapsed(file)`).
+/// The rows of `files` (each file's header; its body unless `collapsed(file)`), without revealed
+/// context: the panel builds its rows with [`hunk_rows`].
+#[cfg(test)]
 pub fn rows(files: &[&FileDiff], split: bool, collapsed: impl Fn(usize) -> bool) -> Vec<Row> {
     let mut rows = Vec::new();
     for (index, file) in files.iter().enumerate() {
@@ -437,6 +455,138 @@ pub fn rows(files: &[&FileDiff], split: bool, collapsed: impl Fn(usize) -> bool)
         rows.push(Row::Gap { file: index });
     }
     rows
+}
+
+/// One hunk's line rows: one per line, or side by side in split.
+pub fn hunk_rows(file: usize, hunk_ix: usize, hunk: &Hunk, split: bool) -> Vec<Row> {
+    let mut rows = Vec::new();
+    if split {
+        push_pairs(&mut rows, file, hunk_ix, hunk);
+    } else {
+        rows.extend((0..hunk.lines.len()).map(|line| Row::Line {
+            file,
+            hunk: hunk_ix,
+            line,
+        }));
+    }
+    rows
+}
+
+/// The pieces a word diff compares: words, runs of spaces, and single other characters.
+fn tokens(text: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((start, c)) = chars.next() {
+        let word = c.is_alphanumeric() || c == '_';
+        let space = c.is_whitespace();
+        let mut end = start + c.len_utf8();
+        if word || space {
+            while let Some(&(index, next)) = chars.peek() {
+                let same = if word {
+                    next.is_alphanumeric() || next == '_'
+                } else {
+                    next.is_whitespace()
+                };
+                if !same {
+                    break;
+                }
+                end = index + next.len_utf8();
+                chars.next();
+            }
+        }
+        out.push(start..end);
+    }
+    out
+}
+
+/// The changed tokens of `old` and `new` (an LCS over tokens), merged into runs; a run of
+/// changes separated only by whitespace joins (`word-alt`).
+fn word_diff(old: &str, new: &str) -> Option<(Vec<Range<usize>>, Vec<Range<usize>>)> {
+    const MAX: usize = 400;
+    let a = tokens(old);
+    let b = tokens(new);
+    if a.len() > MAX || b.len() > MAX || a.is_empty() || b.is_empty() {
+        return None;
+    }
+    let mut table = vec![vec![0u16; b.len() + 1]; a.len() + 1];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            table[i][j] = if old[a[i].clone()] == new[b[j].clone()] {
+                table[i + 1][j + 1] + 1
+            } else {
+                table[i + 1][j].max(table[i][j + 1])
+            };
+        }
+    }
+    if table[0][0] == 0 {
+        return None;
+    }
+    let (mut keep_a, mut keep_b) = (vec![false; a.len()], vec![false; b.len()]);
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if old[a[i].clone()] == new[b[j].clone()] {
+            keep_a[i] = true;
+            keep_b[j] = true;
+            i += 1;
+            j += 1;
+        } else if table[i + 1][j] >= table[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    let runs = |text: &str, tokens: &[Range<usize>], keep: &[bool]| {
+        let mut out: Vec<Range<usize>> = Vec::new();
+        for (index, range) in tokens.iter().enumerate() {
+            if keep[index] {
+                continue;
+            }
+            match out.last_mut() {
+                Some(last) if last.end == range.start => last.end = range.end,
+                Some(last)
+                    if text[last.end..range.start].trim().is_empty()
+                        && tokens
+                            .iter()
+                            .enumerate()
+                            .filter(|(k, r)| r.start >= last.end && r.end <= range.start && keep[*k])
+                            .all(|(_, r)| text[r.clone()].trim().is_empty()) =>
+                {
+                    last.end = range.end;
+                }
+                _ => out.push(range.clone()),
+            }
+        }
+        out
+    };
+    Some((runs(old, &a, &keep_a), runs(new, &b, &keep_b)))
+}
+
+/// Marks the changed words of each deletion paired with an addition in a change block.
+fn emphasize(hunk: &mut Hunk) {
+    let lines = &mut hunk.lines;
+    let mut ix = 0;
+    while ix < lines.len() {
+        if lines[ix].kind == Kind::Context {
+            ix += 1;
+            continue;
+        }
+        let start = ix;
+        while ix < lines.len() && lines[ix].kind == Kind::Deletion {
+            ix += 1;
+        }
+        let add_start = ix;
+        while ix < lines.len() && lines[ix].kind == Kind::Addition {
+            ix += 1;
+        }
+        let pairs = (add_start - start).min(ix - add_start);
+        for offset in 0..pairs {
+            let (d, a) = (start + offset, add_start + offset);
+            if let Some((old, new)) = word_diff(&lines[d].text, &lines[a].text) {
+                lines[d].emphasis = old;
+                lines[a].emphasis = new;
+            }
+        }
+    }
 }
 
 /// Split rows: context on both sides; a run of deletions then additions side by side.
@@ -705,6 +855,17 @@ Binary files a/img.png and /dev/null differ
         assert!(ranges[0][3].is_none());
         let range = ranges[0][4].clone().unwrap();
         assert_eq!(&new[range], "  return `Hi, ${name}!`;");
+    }
+
+    #[test]
+    fn changed_words_are_emphasized() {
+        let files = parse(PATCH);
+        let lines = &files[0].hunks[0].lines;
+        let deletion = &lines[3];
+        let addition = &lines[4];
+        assert_eq!(&deletion.text[deletion.emphasis[0].clone()], "Hello");
+        assert_eq!(&addition.text[addition.emphasis[0].clone()], "Hi");
+        assert_eq!(deletion.emphasis.len(), 1);
     }
 
     #[test]
