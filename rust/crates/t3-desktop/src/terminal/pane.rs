@@ -497,7 +497,8 @@ impl TerminalPane {
                         .id("terminal-find")
                         .occlude()
                         // `dropdown-glass` over the terminal: the surface at 18% + 82% × 80%.
-                        .bg(theme.popover.opacity(0.836))
+                        // Its backdrop blur hides the text under it, so the mix is drawn flat.
+                        .bg(theme.background.blend(theme.popover.opacity(0.836)))
                         .when(focused, |bar| bar.border_color(contrast.opacity(0.18)))
                         .rounded(px(16.))
                         .flex()
@@ -583,9 +584,10 @@ impl TerminalPane {
         self.menu = None;
         match id {
             "add-to-chat" => {
-                let emulator = lock(&self.handle().emulator);
+                let mut emulator = lock(&self.handle().emulator);
                 let lines = emulator.selection_lines();
                 let text = emulator.selection_text();
+                emulator.clear_selection();
                 drop(emulator);
                 if let (Some((line_start, line_end)), Some(text)) = (lines, text) {
                     cx.emit(AddSelection {
