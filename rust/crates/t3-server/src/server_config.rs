@@ -327,6 +327,8 @@ pub struct ConfigInputs<'a> {
     pub descriptor: &'a Value,
     pub auth_descriptor: &'a Value,
     pub client: SettingsClient,
+    /// `ManagedProjectFolders.scratchRoot`, absent while threads without a project are off.
+    pub scratch_root: Option<String>,
 }
 
 /// Feature advertisements this server honours (`ServerConfig` optKey booleans).
@@ -382,6 +384,9 @@ pub fn build_config(inputs: &ConfigInputs<'_>, compact: bool) -> Value {
     }
     feature_flags(&mut object);
     object.insert("featureFlags".into(), json!({}));
+    if let Some(root) = &inputs.scratch_root {
+        object.insert("scratchWorkspaceRoot".into(), json!(root));
+    }
     object.insert(
         "newProjectsRoot".into(),
         json!(config.base_dir.join("projects").display().to_string()),

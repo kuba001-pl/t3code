@@ -53,6 +53,76 @@ pub fn mark_uncancellable(thread_id: &str) {
     lock().cancels.remove(thread_id);
 }
 
+#[derive(Default)]
+struct Holds {
+    held: HashMap<String, (usize, tokio::sync::watch::Sender<bool>)>,
+    failures: HashMap<String, String>,
+}
+
+fn holds() -> std::sync::MutexGuard<'static, Holds> {
+    static HOLDS: OnceLock<Mutex<Holds>> = OnceLock::new();
+    HOLDS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `holdWorkspace`: a launch preparing a thread's worktree with no run to queue behind; the
+/// workspace is released when this drops.
+pub struct WorkspaceHold(String);
+
+pub fn hold_workspace(thread_id: &str) -> WorkspaceHold {
+    let mut state = holds();
+    state.failures.remove(thread_id);
+    state
+        .held
+        .entry(thread_id.to_owned())
+        .or_insert_with(|| (0, tokio::sync::watch::channel(false).0))
+        .0 += 1;
+    WorkspaceHold(thread_id.to_owned())
+}
+
+impl Drop for WorkspaceHold {
+    fn drop(&mut self) {
+        let mut state = holds();
+        let Some(hold) = state.held.get_mut(&self.0) else {
+            return;
+        };
+        hold.0 -= 1;
+        if hold.0 == 0
+            && let Some((_, released)) = state.held.remove(&self.0)
+        {
+            let _ = released.send(true);
+        }
+    }
+}
+
+pub fn workspace_is_held(thread_id: &str) -> bool {
+    holds().held.contains_key(thread_id)
+}
+
+/// `awaitWorkspaceRelease`.
+pub async fn await_workspace_release(thread_id: &str) {
+    let receiver = holds()
+        .held
+        .get(thread_id)
+        .map(|(_, released)| released.subscribe());
+    if let Some(mut receiver) = receiver {
+        let _ = receiver.wait_for(|released| *released).await;
+    }
+}
+
+/// `failWorkspace`: no run carries a run-less preparation's failure, so the thread keeps it.
+pub fn fail_workspace(thread_id: &str, detail: &str) {
+    holds()
+        .failures
+        .insert(thread_id.to_owned(), detail.to_owned());
+}
+
+pub fn workspace_failure(thread_id: &str) -> Option<String> {
+    holds().failures.get(thread_id).cloned()
+}
+
 const DETAIL_MAX: usize = 200;
 const TAIL_LINE_MAX: usize = 400;
 const ERROR_MAX: usize = 1000;

@@ -448,27 +448,15 @@ pub async fn dispatch(
             | "pullRequests.summary"
             | "pullRequests.listStats"
             | "pullRequests.stack"
-            | "subscribeProjectClones"
-            | "projectClone.cancel"
-            | "projectClone.retry"
     );
     if !handled {
         return None;
     }
-    let scope = if tag.starts_with("projectClone.") {
-        "source-control:write"
-    } else {
-        READ
-    };
-    if let Some(denied) = require(session, &[scope]) {
+    if let Some(denied) = require(session, &[READ]) {
         return Some(denied);
     }
     Some(match tag {
         "pullRequests.subscribeRefreshes" => subscribe_refreshes(payload["scoped"] == json!(true)),
-        // No clone jobs run on this server yet (`projectClone.*`).
-        "subscribeProjectClones" => Reply::Stream(vec![json!([])]),
-        // With no clone ever tracked, nothing is running to cancel or failed to retry.
-        "projectClone.cancel" | "projectClone.retry" => success(json!({"applied": false})),
         "pullRequests.invalidate" => {
             invalidate(state, payload).await;
             success(Value::Null)

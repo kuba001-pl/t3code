@@ -689,7 +689,7 @@ async fn run_tool(
     schema::check_with(
         &tool.tool["inputSchema"],
         &advertised_fields,
-        &string_rules::for_tool(name).non_blank,
+        string_rules::for_tool(name),
     )
     .and_then(|()| refine(name, &fields))
     .map_err(|message| format!("Invalid parameters for tool '{name}': {message}"))?;
@@ -804,6 +804,20 @@ fn refine(name: &str, args: &serde_json::Map<String, Value>) -> Result<(), Strin
         && (args.get("action") == Some(&json!("rename"))) != given("title")
     {
         return Err("rename requires title; regenerate_title does not accept one.".into());
+    }
+    // `OrchestrationSearchThreadsInput.query`: a trimmed string of 2 to 200 characters.
+    if name == "t3_thread_search"
+        && let Some(query) = args.get("query").and_then(Value::as_str)
+    {
+        let trimmed =
+            crate::orchestration::search::js::trim(&crate::orchestration::search::js::u16s(query))
+                .len();
+        if trimmed < 2 {
+            return Err("Expected a value with a length of at least 2\n  at [\"query\"]".into());
+        }
+        if trimmed > 200 {
+            return Err("Expected a value with a length of at most 200\n  at [\"query\"]".into());
+        }
     }
     // `SourceControlCloneRepositoryInput`'s trimmed strings, in schema order.
     if name == "t3_project_clone"

@@ -348,6 +348,36 @@ fn workspace_item_id(driver: &str, run_id: &str) -> String {
     )
 }
 
+/// A `defer_start` run's "Preparing workspace" item, running until the workspace is released.
+pub fn workspace_preparation_item(
+    driver: &str,
+    run_id: &str,
+    thread_id: &str,
+    node_id: &str,
+    provider_thread_id: &str,
+    ordinal: i64,
+    now: &str,
+) -> Value {
+    json!({
+        "id": workspace_item_id(driver, run_id),
+        "threadId": thread_id,
+        "runId": run_id,
+        "nodeId": node_id,
+        "providerThreadId": provider_thread_id,
+        "providerTurnId": null,
+        "nativeItemRef": null,
+        "parentItemId": null,
+        "ordinal": ordinal,
+        "status": "running",
+        "title": WORKSPACE_PREPARATION_INPUT,
+        "startedAt": now,
+        "completedAt": null,
+        "updatedAt": now,
+        "type": "command_execution",
+        "input": WORKSPACE_PREPARATION_INPUT,
+    })
+}
+
 /// `thread.create` with an initial message, as `orchestration.launchThread` commits it first: the
 /// thread, a visit, the reserved provider thread, and a run waiting for its workspace.
 pub fn decide_launch(
@@ -371,12 +401,6 @@ pub fn decide_launch(
     }
     let strategy = serde_json::to_value(&launch.workspace_strategy).map_err(json_error)?;
     let Some(initial) = launch.initial_message.as_ref() else {
-        if strategy["type"] == "worktree" {
-            return Err(Refusal(
-                "A new-worktree launch without a first message is not available on this server yet."
-                    .into(),
-            ));
-        }
         return decide_bare_launch(connection, launch, thread_id, &strategy, &root, settings);
     };
     let instance_id = launch.model_selection.instance_id.clone();
@@ -535,24 +559,15 @@ pub fn decide_launch(
             thread_id,
             "turn-item.updated",
             &now,
-            json!({
-                "id": workspace_item_id(&driver, &run_id),
-                "threadId": thread_id,
-                "runId": run_id,
-                "nodeId": node,
-                "providerThreadId": provider_thread_id,
-                "providerTurnId": null,
-                "nativeItemRef": null,
-                "parentItemId": null,
-                "ordinal": 0,
-                "status": "running",
-                "title": WORKSPACE_PREPARATION_INPUT,
-                "startedAt": now,
-                "completedAt": null,
-                "updatedAt": now,
-                "type": "command_execution",
-                "input": WORKSPACE_PREPARATION_INPUT,
-            }),
+            workspace_preparation_item(
+                &driver,
+                &run_id,
+                thread_id,
+                &node,
+                &provider_thread_id,
+                0,
+                &now,
+            ),
         )
         .run(Some(&run_id))
         .node(Some(&node))
@@ -1590,6 +1605,7 @@ fn decide_steer(
         created_by: json!(message_actor(command)),
         creation_source: json!(enum_text(&command.creation_source).unwrap_or_else(|| "web".into())),
         model_selection,
+        sender: super::steer::sender_fields(&json!(command.extra)),
     };
     let (steer_events, steer_effects) =
         super::steer::steer_into_run(connection, &input, target, force_restart, live_sessions)?;
@@ -1677,6 +1693,37 @@ fn dispatch_prefix(thread: &Value, thread_id: &str, now: &str) -> (Vec<Event>, V
     (events, current)
 }
 
+/// `queueTailModelSelection`: the selection the thread will be on once every queued run has
+/// started.
+fn queue_tail_model_selection(
+    connection: &Connection,
+    queued: &[Value],
+    thread: &Value,
+) -> Result<Value, Refusal> {
+    for run in queued.iter().rev() {
+        let message = super::steer::queued_message(
+            connection,
+            str_field(run, "userMessageId").unwrap_or_default(),
+        )?;
+        if !message.as_ref().is_some_and(follows_current_conversation) {
+            return Ok(super::or_null(run, "modelSelection"));
+        }
+    }
+    Ok(super::or_null(thread, "modelSelection"))
+}
+
+/// `followsCurrentConversation` for a stored message.
+fn follows_current_conversation(message: &Value) -> bool {
+    let present = |key: &str| message.get(key).is_some_and(|v| !v.is_null());
+    let buffered = str_field(message, "createdBy") == Some("agent")
+        && str_field(message, "creationSource") == Some("provider")
+        && present("notification")
+        && !present("delegatedCompletion");
+    present("delegatedCompletion")
+        || message.get("followsThreadSelection") == Some(&json!(true))
+        || (message.pointer("/notification/source/kind") == Some(&json!("monitor")) && !buffered)
+}
+
 fn decide_queue_message(
     connection: &Connection,
     command: &MessageDispatch,
@@ -1725,9 +1772,32 @@ fn decide_queue_message(
             released = true;
         }
     }
-    let follows_thread = command.model_selection.is_none();
+    let notification = command.extra.get("notification").filter(|n| n.is_object());
+    let buffered = message_actor(command) == "agent"
+        && enum_text(&command.creation_source).as_deref() == Some("provider")
+        && notification.is_some()
+        && delegated_completion(command).is_none();
+    let follows_current = delegated_completion(command).is_some()
+        || (notification.is_some_and(|n| n.pointer("/source/kind") == Some(&json!("monitor")))
+            && !buffered);
+    // `followsThreadSelection`: a message that names no model runs on the thread's pick when it
+    // starts, not a copy from now.
+    let follows_thread = command.model_selection.is_none()
+        && (scheduled.is_some() || (!follows_current && !buffered));
+    let steer_follow_up_of_active = command
+        .extra
+        .get("steerFollowUpOfRunId")
+        .and_then(Value::as_str)
+        == str_field(active, "id");
     let model_selection = match &command.model_selection {
         Some(selection) => serde_json::to_value(selection).map_err(json_error)?,
+        None if steer_when_ready.is_none()
+            && !steer_follow_up_of_active
+            && !follows_current
+            && !buffered =>
+        {
+            queue_tail_model_selection(connection, &queued, &thread)?
+        }
         None => super::or_null(&thread, "modelSelection"),
     };
     let instance_id = str_field(&model_selection, "instanceId")
@@ -2808,7 +2878,7 @@ pub(super) fn json_error(error: serde_json::Error) -> Refusal {
 }
 
 /// `latestExecutedRun`: the latest run that started (`runRanAfter` reduces to ordinal here).
-fn latest_executed_run(runs: &[Value]) -> Option<&Value> {
+pub(super) fn latest_executed_run(runs: &[Value]) -> Option<&Value> {
     runs.iter()
         .filter(|run| {
             let status = str_field(run, "status").unwrap_or_default();

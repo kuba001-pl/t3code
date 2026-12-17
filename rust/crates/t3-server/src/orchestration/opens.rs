@@ -40,7 +40,7 @@ fn replace_first(text: &str, from: &[char], to: impl Fn(char) -> &'static str) -
 }
 
 /// `foldCharacter`.
-fn fold_character(c: char) -> String {
+pub(crate) fn fold_character(c: char) -> String {
     let mut buffer = [0; 4];
     let decomposed =
         DecomposingNormalizerBorrowed::new_nfkd().normalize(c.encode_utf8(&mut buffer));

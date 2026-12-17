@@ -17,6 +17,19 @@ pub async fn has_commit(cwd: &str, ref_name: &str) -> Result<bool, GitCommandErr
     .map(|result| result.exit_code == 0)
 }
 
+/// `GitVcsDriver.resolveCommit`: the commit `revision` names.
+pub async fn resolve_commit(cwd: &str, revision: &str) -> Result<String, GitCommandError> {
+    let target = format!("{revision}^{{commit}}");
+    driver::stdout(
+        "GitVcsDriver.resolveCommit",
+        cwd,
+        &["rev-parse", "--verify", &target],
+        false,
+    )
+    .await
+    .map(|stdout| stdout.trim().to_owned())
+}
+
 /// `hasRefNamed`: any ref whose path ends with this name.
 pub async fn has_ref_named(cwd: &str, ref_name: &str) -> Result<bool, GitCommandError> {
     if ref_name.contains(['*', '?', '[', '\\']) {

@@ -152,6 +152,54 @@ async fn project_row(state: &SharedState, project_id: &str) -> Option<Value> {
     shells.into_iter().find(|p| p["id"] == id.as_str())
 }
 
+/// `ManagedProjectFolders`' scratch probe: `<base>/scratch`, unless the T3 home sits inside a
+/// Git checkout (whose status and checkpoints the folder would inherit). Answered once.
+static SCRATCH_PROBE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+pub async fn probe_scratch_root(base_dir: &std::path::Path) {
+    let base = base_dir.to_string_lossy().into_owned();
+    let root = match driver::repository_root(&base).await {
+        Some(repository) => {
+            eprintln!(
+                "Threads without a project are off because the T3 home {base} is inside the Git repository {repository}."
+            );
+            None
+        }
+        None => Some(paths::resolve(&[&base, "scratch"])),
+    };
+    let _ = SCRATCH_PROBE.set(root);
+}
+
+/// `scratchRoot`: a symlinked scratch folder keeps the "No project" at whichever of the link or
+/// its target the project was created with.
+pub fn scratch_root(db: &crate::persistence::Db) -> Option<String> {
+    let root = SCRATCH_PROBE.get()?.clone()?;
+    let Ok(target) = std::fs::canonicalize(&root) else {
+        return Some(root);
+    };
+    let target = target.to_string_lossy().into_owned();
+    if target == root {
+        return Some(root);
+    }
+    let lookup = target.clone();
+    let known = db
+        .read(move |connection| {
+            connection
+                .query_row(
+                    "SELECT 1 FROM projection_projects WHERE workspace_root = ?1 AND deleted_at IS NULL",
+                    [lookup],
+                    |_| Ok(()),
+                )
+                .map(|()| true)
+                .or_else(|error| match error {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(false),
+                    other => Err(other),
+                })
+        })
+        .unwrap_or(false);
+    Some(if known { target } else { root })
+}
+
 /// `projects.ensureScratch`.
 pub async fn ensure_scratch(state: &SharedState) -> Result<Value, Value> {
     let base = state.config.base_dir.to_string_lossy().into_owned();

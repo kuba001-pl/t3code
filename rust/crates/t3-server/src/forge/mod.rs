@@ -19,8 +19,10 @@ pub mod pr_linked;
 pub mod pr_list;
 pub mod pr_reads;
 pub mod pr_writes;
+pub mod project_clone;
 pub mod pull_requests;
 pub mod remote;
+pub mod repository;
 pub mod source_control;
 
 use serde_json::Value;

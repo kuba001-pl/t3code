@@ -50,17 +50,17 @@ pub fn errno_code(error: &std::io::Error) -> Option<&'static str> {
 
 /// A Node `fs` error as Effect encodes it in a `Defect` field.
 pub fn io_defect(error: &std::io::Error, syscall: &str, path: &str) -> Value {
-    json!({"message": node_io_message(error, syscall, path), "name": "Error"})
+    json!({"name": "Error", "message": node_io_message(error, syscall, path)})
 }
 
 /// A plain `Error` defect.
 pub fn error_defect(message: impl Into<String>) -> Value {
-    json!({"message": message.into(), "name": "Error"})
+    json!({"name": "Error", "message": message.into()})
 }
 
 /// A tagged server error as a `Defect` cause: its name, its derived message, and its own cause.
 pub fn tagged_defect(tag: &str, message: impl Into<String>, cause: Option<Value>) -> Value {
-    let mut defect = json!({"message": message.into(), "name": tag});
+    let mut defect = json!({"name": tag, "message": message.into()});
     if let Some(cause) = cause {
         defect["cause"] = cause;
     }

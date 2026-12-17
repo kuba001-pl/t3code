@@ -918,9 +918,10 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
                     text(p, "createdAt"),
                     text(p, "updatedAt"),
                     json,
-                    // `readableSearchText` stores text only when link/citation markup changes it;
-                    // markup-free text indexes from the payload.
-                    Option::<String>::None
+                    (!streaming)
+                        .then(|| p.get("text").and_then(Value::as_str))
+                        .flatten()
+                        .and_then(crate::orchestration::search::text::readable_search_text)
                 ],
             )?;
         }

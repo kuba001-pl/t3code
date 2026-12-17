@@ -516,5 +516,6 @@ pub async fn delete(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
     )
     .await
     .map_err(project_failure)?;
+    crate::forge::project_clone::discard(project_id).await;
     ok(deleted)
 }

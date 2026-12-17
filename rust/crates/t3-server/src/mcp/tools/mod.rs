@@ -63,6 +63,7 @@ fn call<'a>(
         Some(match name {
             "tool_search" => search::search(state, caller, &string("query").unwrap_or_default()),
             "t3_thread_list" => threads::list(state, caller, &args).await,
+            "t3_thread_search" => threads::search(state, caller, &args).await,
             "t3_thread_read" => read::read(state, caller, &args).await,
             "t3_thread_launch" => launch::launch(state, caller, &args).await,
             "t3_project_list" => project::list(state, caller, &args).await,

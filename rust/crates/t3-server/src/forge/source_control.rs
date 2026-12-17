@@ -10,12 +10,18 @@ use crate::rpc::Reply;
 use crate::workspace::wire::{fail, require, success};
 
 const READ: &str = "orchestration:read";
+const WRITE: &str = "source-control:write";
 
-fn repository_error(operation: &str, provider: &str, detail: &str, cause: Option<Value>) -> Value {
+pub(crate) fn repository_error(
+    operation: &str,
+    provider: &str,
+    detail: &str,
+    cause: Option<Value>,
+) -> Value {
     let mut error = json!({
         "_tag": "SourceControlRepositoryError",
-        "operation": operation,
         "provider": provider,
+        "operation": operation,
         "detail": detail,
     });
     if let Some(cause) = cause {
@@ -44,16 +50,16 @@ fn transport_safe(value: &str) -> String {
 /// The provider failure behind a lookup, as the repository error's cause.
 fn provider_failure(detail: &str, cause: Value) -> Value {
     json!({
+        "name": "SourceControlProviderError",
         "message": format!(
             "Source control provider github failed in getRepositoryCloneUrls: {detail}"
         ),
-        "name": "SourceControlProviderError",
         "cause": cause,
     })
 }
 
 fn lookup_failure(detail: &str, inner: Option<Value>) -> Value {
-    let mut lookup = json!({"message": "", "name": "GitHubRepositoryLookupError"});
+    let mut lookup = json!({"name": "GitHubRepositoryLookupError", "message": ""});
     if let Some(inner) = inner {
         lookup["cause"] = inner;
     }
@@ -161,13 +167,42 @@ pub async fn dispatch(
     tag: &str,
     payload: &Value,
 ) -> Option<Reply> {
-    if tag != "sourceControl.lookupRepository" {
-        return None;
-    }
-    if let Some(denied) = require(session, &[READ]) {
+    let (scope, required): (&str, &[&str]) = match tag {
+        "sourceControl.lookupRepository" => (READ, &[]),
+        "sourceControl.cloneRepository" => (WRITE, &["destinationPath"]),
+        "sourceControl.publishRepository" => (WRITE, &["cwd", "repository"]),
+        "projectClone.start" => (WRITE, &["projectId", "title", "destinationPath"]),
+        "projectClone.cancel" | "projectClone.retry" => (WRITE, &["projectId"]),
+        "subscribeProjectClones" => (READ, &[]),
+        _ => return None,
+    };
+    if let Some(denied) = require(session, &[scope]) {
         return Some(denied);
     }
-    Some(match lookup(state, payload).await {
+    for key in required {
+        if let Err(reply) = super::non_blank_string(payload, key) {
+            return Some(reply);
+        }
+    }
+    let project_id = payload["projectId"].as_str().unwrap_or_default();
+    let result = match tag {
+        "subscribeProjectClones" => return Some(Reply::Feed(super::project_clone::subscribe())),
+        "projectClone.start" => super::project_clone::start(state, payload).await,
+        "projectClone.cancel" => {
+            Ok(json!({"applied": super::project_clone::cancel(project_id).await}))
+        }
+        "projectClone.retry" => super::project_clone::retry(state, project_id)
+            .await
+            .map(|applied| json!({"applied": applied})),
+        "sourceControl.cloneRepository" => {
+            super::repository::clone_repository(state, payload, &Default::default()).await
+        }
+        "sourceControl.publishRepository" => {
+            super::repository::publish_repository(state, payload).await
+        }
+        _ => lookup(state, payload).await,
+    };
+    Some(match result {
         Ok(value) => success(value),
         Err(error) => fail(error),
     })

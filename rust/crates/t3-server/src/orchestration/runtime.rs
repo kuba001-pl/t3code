@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
-use t3_protocol::commands::{Command, ThreadLaunch, WorkspaceStrategy};
+use t3_protocol::commands::{Command, DispatchMode, ThreadLaunch, WorkspaceStrategy};
 
 use super::commands;
 use super::engine::{CommitError, Engine, OwnedCommand, Plan, Published, Refusal};
@@ -133,6 +133,22 @@ impl Orchestrator {
                 )
             });
         let settings = self.settings();
+        let had_receipt = {
+            let command_id = launch.command_id.clone();
+            self.engine
+                .read(move |connection| {
+                    connection
+                        .query_row(
+                            "SELECT 1 FROM orchestration_command_receipts WHERE command_id = ?1",
+                            [command_id],
+                            |_| Ok(()),
+                        )
+                        .optional()
+                        .map(|row| row.is_some())
+                })
+                .await
+                .map_err(CommitError::from)?
+        };
         let decided_thread = thread_id.clone();
         let launch_input = launch.clone();
         let created = self
@@ -181,6 +197,48 @@ impl Orchestrator {
             .await
             .map_err(CommitError::from)?
             .map_err(|error| CommitError::Storage(error.to_string()))?;
+        if launch.initial_message.is_none()
+            && matches!(
+                launch.workspace_strategy,
+                WorkspaceStrategy::Worktree { .. }
+            )
+        {
+            drop(guard);
+            // A retry prepares the worktree again while the thread has none, as an interrupted
+            // or cancelled setup leaves it; its workspace commands need ids of their own.
+            let bound = projection
+                .pointer("/thread/worktreePath")
+                .is_some_and(|path| !path.is_null());
+            if !had_receipt || !bound {
+                let strategy = serde_json::to_value(&launch.workspace_strategy)
+                    .map_err(|error| CommitError::Storage(error.to_string()))?;
+                let command_id = if had_receipt {
+                    format!("{}:resume:{}", launch.command_id, ids::uuid())
+                } else {
+                    launch.command_id.clone()
+                };
+                let hold = crate::workspace::worktree_setup::hold_workspace(&thread_id);
+                let (orchestrator, thread, reservation) =
+                    (self.clone(), thread_id.clone(), launch.command_id.clone());
+                tokio::spawn(async move {
+                    orchestrator
+                        .prepare_runless_workspace(
+                            &thread,
+                            &command_id,
+                            &reservation,
+                            strategy,
+                            hold,
+                        )
+                        .await;
+                });
+            }
+            return Ok(Launched {
+                thread_id,
+                projection,
+                resumed: resumed || had_receipt,
+                sequence: created,
+            });
+        }
         if launch.initial_message.is_none() {
             drop(guard);
             let id = thread_id.clone();
@@ -273,6 +331,11 @@ impl Orchestrator {
         } else {
             Vec::new()
         };
+        let busy = if MUTATIONS.contains(&kind.as_str()) {
+            self.providers.busy_session_ids().await
+        } else {
+            Vec::new()
+        };
         let owned = OwnedCommand {
             command_id: str_field(&payload, "commandId")
                 .unwrap_or_default()
@@ -351,8 +414,9 @@ impl Orchestrator {
                     "thread.metadata.update" if continuation.is_some() => {
                         // The follow-up is queued in the same commit, so the workspace change
                         // cannot settle the thread before the message exists.
-                        let mut plan =
-                            mutations::decide_thread_mutation(connection, &cmd, &settings, &now)?;
+                        let mut plan = mutations::decide_thread_mutation_with(
+                            connection, &cmd, &settings, &now, &busy,
+                        )?;
                         if let Some(message) = &continuation {
                             let before = mutations::load_thread(connection, cmd.thread_id)?;
                             let queued = commands::decide_message_dispatch(
@@ -385,9 +449,9 @@ impl Orchestrator {
                         }
                         Ok(plan)
                     }
-                    kind if MUTATIONS.contains(&kind) => {
-                        mutations::decide_thread_mutation(connection, &cmd, &settings, &now)
-                    }
+                    kind if MUTATIONS.contains(&kind) => mutations::decide_thread_mutation_with(
+                        connection, &cmd, &settings, &now, &busy,
+                    ),
                     other => Err(Refusal(format!(
                         "{other} is not supported by this server yet."
                     ))),
@@ -707,6 +771,49 @@ impl Orchestrator {
     }
 
     /// `orchestration.dispatchCommand` for the typed turn-flow commands.
+    /// `ensureLaunchWorktree`: a launch without a message prepares its worktree with no run to
+    /// queue behind, so a message waits for it, outside the thread lock the bind needs, rather
+    /// than start in the project's own checkout.
+    async fn ensure_launch_worktree(&self, thread_id: &str) -> Result<(), CommitError> {
+        use crate::workspace::worktree_setup;
+        let worktree_path = |thread_id: String| async move {
+            self.engine
+                .read(move |connection| {
+                    let thread = super::sink::read_payload(
+                        connection,
+                        "orchestration_v2_projection_threads",
+                        "thread_id",
+                        &thread_id,
+                    )?;
+                    let bound = thread
+                        .as_ref()
+                        .and_then(|thread| str_field(thread, "worktreePath"))
+                        .is_some();
+                    let active = mutations::runs(connection, &thread_id)
+                        .map(|runs| runs.iter().any(mutations::is_active_run))
+                        .unwrap_or(false);
+                    Ok((bound, active))
+                })
+                .await
+                .unwrap_or((false, false))
+        };
+        if worktree_setup::workspace_is_held(thread_id) {
+            let (bound, active) = worktree_path(thread_id.to_owned()).await;
+            if !bound && !active {
+                worktree_setup::await_workspace_release(thread_id).await;
+            }
+        }
+        let Some(failure) = worktree_setup::workspace_failure(thread_id) else {
+            return Ok(());
+        };
+        if worktree_path(thread_id.to_owned()).await.0 {
+            return Ok(());
+        }
+        Err(CommitError::Refused(Refusal(format!(
+            "This thread's worktree could not be created, so it will not run in the project's own checkout. Launch a new thread to try again. {failure}"
+        ))))
+    }
+
     pub async fn dispatch(&self, command: Command) -> Result<i64, CommitError> {
         let (thread_id, command_type) = match &command {
             Command::MessageDispatch(c) => (c.thread_id.clone(), "message.dispatch"),
@@ -720,6 +827,14 @@ impl Orchestrator {
             Command::ThreadArchive { thread_id, .. } => (thread_id.clone(), "thread.archive"),
             Command::ThreadVisit { thread_id, .. } => (thread_id.clone(), "thread.visit"),
         };
+        if let Command::MessageDispatch(message) = &command
+            && matches!(
+                message.dispatch_mode,
+                DispatchMode::StartImmediately | DispatchMode::QueueAfterActive
+            )
+        {
+            self.ensure_launch_worktree(&thread_id).await?;
+        }
         let lock = self.engine.thread_lock(&thread_id);
         let _guard = lock.lock().await;
         let owned = OwnedCommand {
@@ -733,7 +848,16 @@ impl Orchestrator {
                 let settings = self.settings();
                 self.engine
                     .command(owned, move |connection| {
-                        commands::decide_message_dispatch(connection, &c, &live, &settings)
+                        let mut plan =
+                            commands::decide_message_dispatch(connection, &c, &live, &settings)?;
+                        let command = serde_json::to_value(&c).map_err(commands::json_error)?;
+                        super::delegation::record_subagent_followup(
+                            connection,
+                            &command,
+                            &settings,
+                            &mut plan.events,
+                        )?;
+                        Ok(plan)
                     })
                     .await
             }
@@ -810,40 +934,68 @@ impl Orchestrator {
 
     /// `projects.mutate` (`ProjectService.create/update/delete` → `ProjectCommands`).
     pub async fn mutate_project(&self, mutation: Value) -> Result<Value, String> {
+        self.mutate_project_with_cause(mutation)
+            .await
+            .map_err(|(message, _)| message)
+    }
+
+    /// [`Self::mutate_project`], with the cause the RPC error carries when there is one.
+    pub async fn mutate_project_with_cause(
+        &self,
+        mutation: Value,
+    ) -> Result<Value, (String, Option<Value>)> {
+        let plain = |message: &str| (message.to_owned(), None);
         let kind = str_field(&mutation, "type").unwrap_or_default().to_owned();
         let project_id = str_field(&mutation, "projectId")
-            .ok_or("projectId is required")?
+            .ok_or_else(|| plain("projectId is required"))?
             .to_owned();
         let command_id = str_field(&mutation, "commandId")
-            .ok_or("commandId is required")?
+            .ok_or_else(|| plain("commandId is required"))?
             .to_owned();
+        // `ProjectOperationError` for `normalize-workspace`, around the root's own failure.
+        let root_failure = |error: crate::workspace::paths::RootError| {
+            (
+                "Failed to mutate project.".to_owned(),
+                Some(json!({
+                    "name": "ProjectOperationError",
+                    "message": format!("Project operation 'normalize-workspace' failed for {project_id}."),
+                    "cause": error.defect(),
+                })),
+            )
+        };
+        let mut mutation = mutation;
         if kind == "project.create" {
             let root = str_field(&mutation, "workspaceRoot")
                 .unwrap_or_default()
                 .trim()
                 .to_owned();
             if root.is_empty() {
-                return Err("The workspace root is required.".into());
+                return Err(plain("The workspace root is required."));
             }
-            let path = std::path::Path::new(&root);
-            if !path.is_dir() {
-                if mutation["createWorkspaceRootIfMissing"] == json!(true) {
-                    std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
-                } else {
-                    return Err(format!("The project directory does not exist: {root}"));
-                }
-            }
+            // `WorkspacePaths.normalizeWorkspaceRoot`: `~/` expands to the home folder.
+            let normalized = crate::workspace::paths::normalize_workspace_root(
+                &root,
+                mutation["createWorkspaceRootIfMissing"] == json!(true),
+            )
+            .map_err(root_failure)?;
+            mutation["workspaceRoot"] = json!(normalized);
+        } else if kind == "project.update"
+            && let Some(root) = str_field(&mutation, "workspaceRoot").map(str::to_owned)
+        {
+            let normalized = crate::workspace::paths::normalize_workspace_root(root.trim(), false)
+                .map_err(root_failure)?;
+            mutation["workspaceRoot"] = json!(normalized);
         }
         let _ = (kind, command_id);
         self.commit_project_mutation(&mutation)
             .await
-            .map_err(|failure| failure.message())?;
+            .map_err(|failure| plain(&failure.message()))?;
         let project = self
             .engine
             .read(move |connection| read_project(connection, &project_id))
             .await
-            .map_err(|error| error.to_string())?;
-        project.ok_or_else(|| "The accepted project command did not produce a project row.".into())
+            .map_err(|error| plain(&error.to_string()))?;
+        project.ok_or_else(|| plain("The accepted project command did not produce a project row."))
     }
 
     /// Commits one decided project command (`ProjectService.commit`), its workspace root already

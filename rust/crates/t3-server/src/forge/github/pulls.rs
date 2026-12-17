@@ -68,7 +68,7 @@ impl ReadFailure {
     /// `notFound(cause)`: the pull request detail over a plain `Error`.
     fn not_found(cause: &str) -> Self {
         Self {
-            cause: Some(json!({"message": cause, "name": "Error"})),
+            cause: Some(json!({"name": "Error", "message": cause})),
             ..Self::new(PULL_REQUEST_NOT_FOUND)
         }
     }
@@ -433,7 +433,7 @@ pub async fn read_pull_request(
                 return Err(ReadFailure::not_found("The pull request does not exist."));
             }
             change_request(node).ok_or_else(|| ReadFailure {
-                cause: Some(json!({"message": "Malformed pull request.", "name": "Error"})),
+                cause: Some(json!({"name": "Error", "message": "Malformed pull request."})),
                 ..ReadFailure::new(decode_detail)
             })
         }

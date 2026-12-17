@@ -886,6 +886,18 @@ pub fn decide_thread_mutation(
     settings: &Map<String, Value>,
     now: &str,
 ) -> Result<Plan, Refusal> {
+    decide_thread_mutation_with(connection, cmd, settings, now, &[])
+}
+
+/// [`decide_thread_mutation`] knowing which provider sessions still run background work.
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+pub fn decide_thread_mutation_with(
+    connection: &Connection,
+    cmd: &Cmd<'_>,
+    settings: &Map<String, Value>,
+    now: &str,
+    busy_sessions: &[String],
+) -> Result<Plan, Refusal> {
     let tid = cmd.thread_id;
     let thread = load_thread(connection, tid)?;
     let now_ms = parse_iso(now).unwrap_or_default();
@@ -1075,9 +1087,12 @@ pub fn decide_thread_mutation(
     } else {
         selection_sessions
     };
-    if cmd.kind == "thread.metadata.update"
-        && !sessions.is_empty()
+    let detaches_live =
+        !matches!(cmd.kind, "thread.archive" | "thread.settle") && !sessions.is_empty();
+    if detaches_live
+        && cmd.kind == "thread.metadata.update"
         && cmd.get("expectedWorktreePath").is_none()
+        && cmd.get("continuation").is_none()
         && runs(connection, tid)?
             .iter()
             .any(|run| matches!(run_status(run), "starting" | "running"))
@@ -1085,6 +1100,15 @@ pub fn decide_thread_mutation(
         return refuse(format!(
             "Thread {tid} has an active turn. Stop the current turn to switch worktrees."
         ));
+    }
+    if detaches_live
+        && sessions.iter().any(|session| {
+            str_field(session, "id").is_some_and(|id| busy_sessions.iter().any(|b| b == id))
+        })
+    {
+        return refuse(
+            "The current session is still running background agents or commands, and this change would end them. Wait for them to finish, or press Stop, then try again.",
+        );
     }
     if tool_overrides_changed && unfinished_work(connection, tid)? {
         return refuse("Tools can change once the thread's current work finishes.");

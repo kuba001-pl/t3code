@@ -47,6 +47,7 @@ unicode-segmentation = "1"
 tokio = { workspace = true, features = ["signal", "io-util", "io-std", "fs", "process"] }
 uuid.workspace = true
 jiff = "0.2"
+fancy-regex = "0.16"
 jpeg-encoder = { version = "0.7", features = ["simd"] }
 
 [dev-dependencies]

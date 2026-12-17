@@ -1529,6 +1529,30 @@ pub fn read_thread_shell(
     Ok(read_shells(connection, &RowFilter::Ids(&ids), None)?.pop())
 }
 
+/// `readShellSnapshot({ location: "active", threadIds })`: the active shells among these threads.
+pub fn read_active_thread_shells(
+    connection: &Connection,
+    thread_ids: &[String],
+) -> rusqlite::Result<Vec<Value>> {
+    let mut statement = connection.prepare(
+        "SELECT thread_id FROM orchestration_v2_projection_threads
+         WHERE thread_id IN (SELECT value FROM json_each(?1))
+           AND deleted_at IS NULL AND archived_at IS NULL",
+    )?;
+    let live: Vec<String> = statement
+        .query_map([json!(thread_ids).to_string()], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let ids: Vec<String> = thread_ids
+        .iter()
+        .filter(|id| live.contains(id))
+        .cloned()
+        .collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    read_shells(connection, &RowFilter::Ids(&ids), Some(Location::Active))
+}
+
 fn read_shells(
     connection: &Connection,
     filter: &RowFilter<'_>,

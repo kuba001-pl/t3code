@@ -65,7 +65,8 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
         | "orchestration.getArchivedShellSnapshot"
         | "orchestration.getTurnDiff"
         | "orchestration.getFullThreadDiff"
-        | "orchestration.getThreadProjection" => (READ, Kind::Unary),
+        | "orchestration.getThreadProjection"
+        | "orchestration.searchThreads" => (READ, Kind::Unary),
         "orchestration.subscribeShell"
         | "orchestration.subscribeThread"
         | "orchestration.subscribePromptSuggestion" => (READ, Kind::Stream),
@@ -207,13 +208,28 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
         "orchestration.forceStopThread" => force_stop_thread(state, &payload).await,
         "projects.mutate" => {
             let command_id = payload.get("commandId").cloned().unwrap_or(Value::Null);
-            match state.orchestrator.mutate_project(payload).await {
-                Ok(project) => success(project),
-                Err(message) => Reply::Exit(fail(json!({
-                    "_tag": "ProjectMutationError",
-                    "commandId": command_id,
-                    "message": message,
-                }))),
+            let deleted = (payload["type"] == "project.delete")
+                .then(|| payload["projectId"].as_str().map(str::to_owned))
+                .flatten();
+            match state.orchestrator.mutate_project_with_cause(payload).await {
+                Ok(project) => {
+                    // A deleted project's clone record and unfinished checkout go with it.
+                    if let Some(project_id) = deleted {
+                        crate::forge::project_clone::discard(&project_id).await;
+                    }
+                    success(project)
+                }
+                Err((message, cause)) => {
+                    let mut error = json!({
+                        "_tag": "ProjectMutationError",
+                        "commandId": command_id,
+                        "message": message,
+                    });
+                    if let Some(cause) = cause {
+                        error["cause"] = cause;
+                    }
+                    Reply::Exit(fail(error))
+                }
             }
         }
         "orchestration.getArchivedShellSnapshot" => {
@@ -242,7 +258,154 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
         "orchestration.getTurnDiff" | "orchestration.getFullThreadDiff" => {
             turn_diff(state, tag, &payload).await
         }
+        "orchestration.searchThreads" => search_threads(state, payload).await,
         _ => Reply::Exit(die(format!("Unknown request tag: {tag}"))),
+    }
+}
+
+/// `OrchestrationV2SearchThreadsInput`: the decoded request, or the schema failure.
+struct SearchRequest {
+    query: String,
+    limit: Option<usize>,
+    older_settled_before: Option<String>,
+    project_ids: Option<Vec<String>>,
+    environment_label: Option<String>,
+    titles_only: bool,
+}
+
+fn decode_search_request(payload: &Value) -> Result<SearchRequest, String> {
+    use crate::orchestration::search::js;
+    let expected = "Expected { readonly query: string; readonly limit?: number; readonly olderSettledBefore?: string; readonly projectIds?: ReadonlyArray<string>; readonly environmentLabel?: string; readonly titlesOnly?: boolean }";
+    let Some(object) = payload.as_object() else {
+        return Err(expected.to_owned());
+    };
+    let at = |message: &str, path: &str| format!("{message}\n  at {path}");
+    let query = match object.get("query") {
+        None => return Err(at("Missing key", "[\"query\"]")),
+        Some(Value::String(query)) => query,
+        Some(_) => return Err(at("Expected string", "[\"query\"]")),
+    };
+    let query = js::string(js::trim(&js::u16s(query)));
+    let length = query.encode_utf16().count();
+    if length < 2 {
+        return Err(at(
+            "Expected a value with a length of at least 2",
+            "[\"query\"]",
+        ));
+    }
+    if length > 200 {
+        return Err(at(
+            "Expected a value with a length of at most 200",
+            "[\"query\"]",
+        ));
+    }
+    let limit = match object.get("limit") {
+        None => None,
+        Some(value) => match value.as_f64() {
+            None => return Err(at("Expected number", "[\"limit\"]")),
+            Some(number) if number.fract() != 0.0 => {
+                return Err(at("Expected an integer", "[\"limit\"]"));
+            }
+            Some(number) if !(1.0..=50.0).contains(&number) => {
+                return Err(at("Expected a value between 1 and 50", "[\"limit\"]"));
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            Some(number) => Some(number as usize),
+        },
+    };
+    let string_key = |key: &str| match object.get(key) {
+        None => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(at("Expected string", &format!("[\"{key}\"]"))),
+    };
+    let older_settled_before = string_key("olderSettledBefore")?;
+    let project_ids = match object.get("projectIds") {
+        None => None,
+        Some(Value::Array(ids)) => {
+            let mut out = Vec::with_capacity(ids.len());
+            for (index, id) in ids.iter().enumerate() {
+                let path = format!("[\"projectIds\"][{index}]");
+                match id.as_str() {
+                    None => return Err(at("Expected string", &path)),
+                    Some(id) if id.trim().is_empty() => {
+                        return Err(at("Expected a non-blank string", &path));
+                    }
+                    Some(id) => out.push(id.trim().to_owned()),
+                }
+            }
+            Some(out)
+        }
+        Some(_) => return Err(at("Expected array", "[\"projectIds\"]")),
+    };
+    let environment_label = string_key("environmentLabel")?;
+    let titles_only = match object.get("titlesOnly") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(at("Expected boolean", "[\"titlesOnly\"]")),
+    };
+    Ok(SearchRequest {
+        query,
+        limit,
+        older_settled_before,
+        project_ids,
+        environment_label,
+        titles_only,
+    })
+}
+
+/// `orchestration.searchThreads` (`searchThreadsWithOlderSettledRows`).
+async fn search_threads(state: &SharedState, payload: Value) -> Reply {
+    use crate::orchestration::search;
+    let request = match decode_search_request(&payload) {
+        Ok(request) => request,
+        Err(message) => return Reply::Exit(die(message)),
+    };
+    let result = state
+        .read(move |connection| {
+            let matches = if request.titles_only {
+                Vec::new()
+            } else {
+                search::search_rpc_messages(
+                    connection,
+                    &request.query,
+                    request.limit.unwrap_or(50),
+                    request.project_ids.clone(),
+                )?
+            };
+            let mut result = json!({
+                "matches": matches.iter().map(search::MessageHit::to_json).collect::<Vec<_>>(),
+            });
+            if let Some(before) = &request.older_settled_before {
+                let message_ids: Vec<String> =
+                    matches.iter().map(|hit| hit.thread_id.clone()).collect();
+                let ids = search::search_older_settled(
+                    connection,
+                    &request.query,
+                    before,
+                    request.project_ids.as_deref(),
+                    request.environment_label.as_deref(),
+                    &message_ids,
+                )?;
+                let threads = shell::read_active_thread_shells(connection, &ids)?;
+                let mut threads = threads;
+                threads.sort_by_key(|thread| {
+                    ids.iter()
+                        .position(|id| thread["id"].as_str() == Some(id.as_str()))
+                        .unwrap_or(usize::MAX)
+                });
+                result["snapshotSequence"] = json!(shell::latest_application_sequence(connection)?);
+                result["threads"] = json!(threads);
+            }
+            Ok(result)
+        })
+        .await;
+    match result {
+        Ok(value) => success(value),
+        Err(error) => Reply::Exit(fail(json!({
+            "_tag": "OrchestrationSearchThreadsError",
+            "message": "Failed to search threads",
+            "cause": {"_tag": "ThreadSearchError", "operation": "query", "message": "Thread search query failed.", "detail": error.to_string()},
+        }))),
     }
 }
 
@@ -585,6 +748,24 @@ async fn launch_thread(state: &SharedState, payload: Value) -> Reply {
         .and_then(|message| message.message_id.clone());
     if let Err(refusal) = state.orchestrator.check_launch(&mut launch).await {
         crate::host::assets::claim::release(&claimed);
+        // A project still being cloned fails `ThreadLaunchService` at `resolve-project`.
+        if refusal.name == "OrchestrationDispatchCommandError" {
+            let command_id = payload.get("commandId").cloned().unwrap_or(Value::Null);
+            return Reply::Exit(fail(json!({
+                "_tag": "OrchestrationV2ThreadLaunchError",
+                "commandId": command_id,
+                "projectId": payload.get("projectId").cloned().unwrap_or(Value::Null),
+                "message": "Failed to launch thread",
+                "cause": {
+                    "name": "ThreadLaunchError",
+                    "message": format!(
+                        "Thread launch {} failed during resolve-project.",
+                        command_id.as_str().unwrap_or_default()
+                    ),
+                    "cause": {"name": refusal.name, "message": refusal.message},
+                },
+            })));
+        }
         return Reply::Exit(fail(json!({
             "_tag": "OrchestrationV2ThreadLaunchError",
             "commandId": payload.get("commandId").cloned().unwrap_or(Value::Null),

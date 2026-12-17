@@ -9,6 +9,9 @@
    "[\"environmentId\"]",
    "[\"repository\"]",
    "[\"check\"]"
+  ],
+  "between": [
+   "[\"tailLines\"]"
   ]
  },
  "ci_rerun": {
@@ -187,6 +190,9 @@
   "trim": [
    "[\"projectId\"]",
    "[\"query\"]"
+  ],
+  "between": [
+   "[\"limit\"]"
   ]
  },
  "list_scheduled_tasks": {
@@ -303,6 +309,10 @@
   ],
   "trim": [
    "[\"tabId\"]"
+  ],
+  "between": [
+   "[\"width\"]",
+   "[\"height\"]"
   ]
  },
  "preview_set_appearance": {
@@ -370,6 +380,9 @@
    "[\"environmentId\"]",
    "[\"query\"]",
    "[\"cursor\"]"
+  ],
+  "between": [
+   "[\"limit\"]"
   ]
  },
  "pull_request_merge": {
@@ -489,6 +502,9 @@
    "[\"fields\"][][\"label\"]",
    "[\"fields\"][][\"placeholder\"]",
    "[\"clientRequestId\"]"
+  ],
+  "between": [
+   "[\"timeoutMs\"]"
   ]
  },
  "run_scheduled_task_now": {
@@ -521,6 +537,11 @@
    "[\"title\"]",
    "[\"clientRequestId\"]",
    "[\"scheduledTaskId\"]"
+  ],
+  "between": [
+   "[\"schedule\"][\"weekdays\"][]",
+   "[\"schedule\"][\"maxDeliveryAgeMinutes\"]",
+   "[\"schedule\"][\"dedupe\"][\"coalesceWindowSeconds\"]"
   ]
  },
  "set_issue_state": {
@@ -999,6 +1020,9 @@
   "trim": [
    "[\"environmentId\"]",
    "[\"projectId\"]"
+  ],
+  "between": [
+   "[\"limit\"]"
   ]
  },
  "t3_thread_send": {
@@ -1093,6 +1117,9 @@
    "[\"runId\"]",
    "[\"signalId\"]",
    "[\"before\"]"
+  ],
+  "between": [
+   "[\"limit\"]"
   ]
  },
  "t3_workflow_stop": {

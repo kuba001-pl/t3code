@@ -756,6 +756,23 @@ pub(crate) fn first_child_run(
             "attachments": [],
         })),
     )));
+    if !scoped {
+        // `defer_start`: the child's first run waits for its worktree.
+        events.push(tag(Event::new(
+            child_id,
+            "turn-item.updated",
+            &now,
+            super::commands::workspace_preparation_item(
+                first.driver,
+                &run_id,
+                child_id,
+                &node_id,
+                &provider_thread_id,
+                1,
+                &now,
+            ),
+        )));
+    }
     if scoped {
         effects.push(Effect {
             id: format!("effect:{}:provider-turn.start:{run_id}", first.command_id),
@@ -765,4 +782,285 @@ pub(crate) fn first_child_run(
         });
     }
     Ok(run_id)
+}
+
+/// `mayStartSubagentFollowup`: provider wakes and a person's or MCP sends can start follow-up work;
+/// monitor updates only report progress.
+fn may_start_followup(command: &Value) -> bool {
+    let set = |key: &str| command.get(key).is_some_and(|v| !v.is_null());
+    if set("scheduledTaskId") || set("restartContinuationOfRunId") {
+        return false;
+    }
+    let text = str_field(command, "text").unwrap_or_default();
+    let attachments = command["attachments"].as_array().map_or(0, Vec::len);
+    if crate::orchestration::title_prompt::js_trim(text).to_lowercase() == "/compact"
+        && attachments == 0
+    {
+        return false;
+    }
+    if let Some(notification) = command.get("notification").filter(|n| !n.is_null()) {
+        return notification["source"]["kind"] != "monitor" || notification["outcome"] != "updated";
+    }
+    command["createdBy"] == "user"
+        || command["creationSource"] == "mcp"
+        || set("usageLimitContinuationOfRunId")
+}
+
+/// `recordSubagentFollowup`: a send that starts new work in a delegated child whose task already
+/// reported becomes a fresh task on the parent, owed a completion wake like the first.
+pub fn record_subagent_followup(
+    connection: &Connection,
+    command: &Value,
+    settings: &Map<String, Value>,
+    events: &mut Vec<Event>,
+) -> Result<(), Refusal> {
+    if !may_start_followup(command) {
+        return Ok(());
+    }
+    let message_id = str_field(command, "messageId").unwrap_or_default();
+    let Some(message) = events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "message.updated" && e.payload["id"] == message_id)
+        .map(|e| e.payload.clone())
+    else {
+        return Ok(());
+    };
+    let Some(run_id) = str_field(&message, "runId").map(str::to_owned) else {
+        return Ok(());
+    };
+    // Only new attempts can own tasks; steers join a snapshot that cannot settle new tasks.
+    let starts_attempt = events.iter().any(|e| {
+        (e.kind == "run.created" && e.payload["id"] == run_id.as_str())
+            || (e.kind == "run-attempt.created" && e.payload["runId"] == run_id.as_str())
+    });
+    if !starts_attempt {
+        return Ok(());
+    }
+    let child_id = str_field(command, "threadId")
+        .unwrap_or_default()
+        .to_owned();
+    let child = load_thread(connection, &child_id)?;
+    let Some(parent_id) = str_field(&child["lineage"], "parentThreadId").map(str::to_owned) else {
+        return Ok(());
+    };
+    // Any thread's send is work the parent waits on; a run the child queues for itself continues
+    // its current task instead.
+    let unset = |key: &str| command.get(key).is_none_or(Value::is_null);
+    if child["lineage"]["relationshipToParent"] != "subagent"
+        || (unset("notification")
+            && command["createdBy"] != "user"
+            && unset("usageLimitContinuationOfRunId")
+            && command["senderThreadId"] == child_id.as_str())
+    {
+        return Ok(());
+    }
+    let child_runs = runs(connection, &child_id)?;
+    let Some(run) = events
+        .iter()
+        .rev()
+        .find(|e| {
+            matches!(e.kind, "run.created" | "run.updated") && e.payload["id"] == run_id.as_str()
+        })
+        .map(|e| e.payload.clone())
+        .or_else(|| {
+            child_runs
+                .iter()
+                .find(|r| r["id"] == run_id.as_str())
+                .cloned()
+        })
+    else {
+        return Ok(());
+    };
+    if run.get("delegatedTaskId").is_some_and(|t| !t.is_null()) {
+        return Ok(());
+    }
+    // A wake continues the follow-up whose run started the held work, else the latest.
+    let mut latest_followup: Option<String> = None;
+    if !unset("notification") {
+        let work_runs: Vec<String> = provider_threads(connection, &child_id)?
+            .iter()
+            .flat_map(|thread| {
+                thread["pendingBackgroundTasks"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .filter(super::delivery::holds_completion)
+            .filter_map(|task| str_field(&task, "runId").map(str::to_owned))
+            .collect();
+        let mut followups: Vec<&Value> = child_runs
+            .iter()
+            .filter(|r| {
+                r["id"] != run_id.as_str() && r.get("delegatedTaskId").is_some_and(|t| !t.is_null())
+            })
+            .collect();
+        followups.sort_by_key(|r| std::cmp::Reverse(r["ordinal"].as_i64().unwrap_or_default()));
+        latest_followup = followups
+            .iter()
+            .find(|r| work_runs.iter().any(|id| r["id"] == id.as_str()))
+            .or(followups.first())
+            .and_then(|r| str_field(r, "delegatedTaskId").map(str::to_owned));
+    }
+    let tasks = subagents(connection, &parent_id)?;
+    let forked_node = (child["forkedFrom"]["type"] == "node")
+        .then(|| str_field(&child["forkedFrom"], "nodeId"))
+        .flatten();
+    let Some(original) = tasks.iter().find(|task| {
+        task["origin"] == "app_owned"
+            && task["childThreadId"] == child_id.as_str()
+            && forked_node.is_some_and(|node| task["id"] == node)
+    }) else {
+        return Ok(());
+    };
+    if original["result"].is_null() {
+        return Ok(());
+    }
+    let now = str_field(&message, "createdAt")
+        .unwrap_or_default()
+        .to_owned();
+    let open_followup = latest_followup.as_deref().and_then(|latest| {
+        tasks.iter().find(|task| {
+            task["id"] == latest
+                && task["origin"] == "app_owned"
+                && task["childThreadId"] == child_id.as_str()
+                && task.get("cancelledRunId").is_none_or(Value::is_null)
+                && task["result"].is_null()
+        })
+    });
+    if let Some(open) = open_followup {
+        let mut payload = run.clone();
+        payload["delegatedTaskId"] = open["id"].clone();
+        events.push(Event::new(&child_id, "run.updated", &now, payload).run(Some(&run_id)));
+        return Ok(());
+    }
+    let parent_runs = runs(connection, &parent_id)?;
+    let owner = parent_runs
+        .iter()
+        .filter(|r| super::mutations::is_active_run(r))
+        .max_by_key(|r| r["ordinal"].as_i64().unwrap_or_default())
+        .or_else(|| super::commands::latest_executed_run(&parent_runs));
+    let Some(owner) = owner.cloned() else {
+        return Ok(());
+    };
+    let (Some(owner_id), Some(owner_root)) = (
+        str_field(&owner, "id").map(str::to_owned),
+        str_field(&owner, "rootNodeId").map(str::to_owned),
+    ) else {
+        return Ok(());
+    };
+    let owner_turn = provider_turn_for_run(connection, &parent_id, &owner)?;
+    let instance = str_field(&run, "providerInstanceId")
+        .unwrap_or_default()
+        .to_owned();
+    let driver = instance_driver(settings, &instance);
+    let command_id = str_field(command, "commandId").unwrap_or_default();
+    let task_id = task_node_id(command_id);
+    let status = if run["status"] == "queued" {
+        if run["queueHeld"] == true {
+            "idle"
+        } else {
+            "pending"
+        }
+    } else {
+        "running"
+    };
+    let mut task = original.clone();
+    for (key, value) in [
+        ("createdBy", command["createdBy"].clone()),
+        ("driver", json!(driver)),
+        ("id", json!(task_id)),
+        ("runId", json!(owner_id)),
+        ("parentNodeId", json!(owner_root)),
+        ("providerInstanceId", json!(instance)),
+        ("providerThreadId", run["providerThreadId"].clone()),
+        ("model", run["modelSelection"]["model"].clone()),
+        ("modelSelection", run["modelSelection"].clone()),
+        ("prompt", command["text"].clone()),
+        ("title", child["title"].clone()),
+        ("completionWake", json!("always")),
+        (
+            "completionDelivery",
+            json!({"state": "pending", "observedByRunId": null}),
+        ),
+        ("status", json!(status)),
+        ("result", Value::Null),
+        ("startedAt", json!(now)),
+        ("completedAt", Value::Null),
+        ("updatedAt", json!(now)),
+    ] {
+        task[key] = value;
+    }
+    if let Some(fields) = task.as_object_mut() {
+        fields.remove("progress");
+        fields.remove("cancelledRunId");
+    }
+    let node = json!({
+        "id": task_id,
+        "threadId": parent_id,
+        "runId": owner_id,
+        "parentNodeId": owner_root,
+        "rootNodeId": owner_root,
+        "kind": "subagent",
+        "status": status,
+        "countsForRun": false,
+        "providerThreadId": run["providerThreadId"],
+        "providerTurnId": null,
+        "nativeItemRef": null,
+        "runtimeRequestId": null,
+        "checkpointScopeId": null,
+        "startedAt": now,
+        "completedAt": null,
+    });
+    let item = json!({
+        "id": task_turn_item_id(command_id),
+        "threadId": parent_id,
+        "runId": owner_id,
+        "nodeId": task_id,
+        "providerThreadId": owner["providerThreadId"],
+        "providerTurnId": owner_turn.as_ref().map_or(Value::Null, |turn| turn["id"].clone()),
+        "nativeItemRef": null,
+        "parentItemId": null,
+        "ordinal": super::commands::next_turn_item_ordinal(connection, &parent_id)?,
+        "status": status,
+        "title": child["title"],
+        "startedAt": now,
+        "completedAt": null,
+        "updatedAt": now,
+        "type": "subagent",
+        "subagentId": task_id,
+        "origin": "app_owned",
+        "driver": driver,
+        "providerInstanceId": instance,
+        "childThreadId": child_id,
+        "prompt": command["text"],
+        "result": null,
+    });
+    // Stop disposed the results owed then; a follow-up started after it is owed a wake again.
+    if owner["delegatedCompletion"]["disposition"] == "stopped" {
+        let mut reopened = owner.clone();
+        reopened["delegatedCompletion"]["disposition"] = json!("open");
+        reopened["delegatedCompletion"]["reopenedAfterStop"] = json!(true);
+        events.push(
+            Event::new(&parent_id, "run.updated", &now, reopened)
+                .run(Some(&owner_id))
+                .node(Some(&owner_root))
+                .instance(str_field(&owner, "providerInstanceId")),
+        );
+    }
+    let mut child_run = run.clone();
+    child_run["delegatedTaskId"] = json!(task_id);
+    events.push(Event::new(&child_id, "run.updated", &now, child_run).run(Some(&run_id)));
+    for (kind, payload) in [
+        ("node.updated", node),
+        ("subagent.updated", task),
+        ("turn-item.updated", item),
+    ] {
+        events.push(
+            Event::new(&parent_id, kind, &now, payload)
+                .run(Some(&owner_id))
+                .node(Some(&task_id)),
+        );
+    }
+    Ok(())
 }
