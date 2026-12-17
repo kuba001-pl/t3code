@@ -741,7 +741,7 @@ impl Providers {
             }
             None => {
                 let (session, payload) = self
-                    .open_session(&start, &instance_id, driver, &provider_session_id, &model)
+                    .open_session(&start, &instance_id, driver, &provider_session_id, &model, false)
                     .await
                     .map_err(|error| {
                         eprintln!("provider: {driver} session failed to open: {error}");
@@ -966,7 +966,7 @@ impl Providers {
         *lock(&dead.payload) = resume.payload.clone();
         let _ = self.engine.write(vec![resume], Vec::new()).await;
         let opened = self
-            .open_session(start, instance_id, driver, provider_session_id, model)
+            .open_session(start, instance_id, driver, provider_session_id, model, true)
             .await;
         // The phase clears whether or not the agent came back.
         let cleared = session_update(dead, |payload| {
@@ -1084,6 +1084,7 @@ impl Providers {
         driver: &str,
         provider_session_id: &str,
         model: &str,
+        relaunch: bool,
     ) -> Result<(Arc<Session>, Value), ProviderError> {
         let flavor = self.flavor(driver, instance_id)?;
         let credential = start.prepare_mcp(self, false).map(|(config, _)| config);
@@ -1113,16 +1114,19 @@ impl Providers {
         let resume = start.provider_thread["nativeThreadRef"]["nativeId"]
             .as_str()
             .map(str::to_owned);
-        let resumed = match &resume {
+        let reopen_method = |initialize: &Value| {
+            let can_load = initialize["agentCapabilities"]["loadSession"] == true;
+            if !can_load
+                && !initialize["agentCapabilities"]["sessionCapabilities"]["resume"].is_null()
+            {
+                "session/resume"
+            } else {
+                "session/load"
+            }
+        };
+        let resumed = match resume.as_ref().filter(|_| !relaunch) {
             Some(native_id) => {
-                let can_load = initialize["agentCapabilities"]["loadSession"] == true;
-                let method = if !can_load
-                    && !initialize["agentCapabilities"]["sessionCapabilities"]["resume"].is_null()
-                {
-                    "session/resume"
-                } else {
-                    "session/load"
-                };
+                let method = reopen_method(&initialize);
                 Some(
                     client
                         .request(
@@ -1172,7 +1176,28 @@ impl Providers {
                 {
                     return Err(error.into());
                 }
-                (native_id, result)
+                // A replacement agent starts a session, then activates the thread's own
+                // (`restartAcpRuntime`, then `activateSession`).
+                match resume.filter(|old| relaunch && *old != native_id) {
+                    Some(old) => {
+                        let loaded = client
+                            .request(
+                                reopen_method(&initialize),
+                                flavor.session_params(
+                                    json!({"sessionId": old, "cwd": start.cwd}),
+                                    servers.clone(),
+                                ),
+                            )
+                            .await?;
+                        let mut setup = result;
+                        if let (Value::Object(setup), Value::Object(loaded)) = (&mut setup, loaded)
+                        {
+                            setup.extend(loaded);
+                        }
+                        (old, setup)
+                    }
+                    None => (native_id, result),
+                }
             }
         };
         let config = Arc::new(Mutex::new(acp_flavor::ConfigState::from_setup(&setup)));
