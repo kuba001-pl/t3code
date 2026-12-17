@@ -3,7 +3,10 @@
 //! outside a project's own scopes may be read, but every write passes `require_writable`.
 
 mod adf;
+mod azure;
+mod forgejo;
 mod github;
+mod gitlab;
 mod jira;
 mod linear;
 mod linear_docs;
@@ -139,8 +142,11 @@ fn authority_of(url: &url::Url) -> String {
     }
 }
 
-/// `repositorySelector` (no host here overrides `issueScope`).
+/// `issueScope`, or `repositorySelector` where the host does not override it.
 fn issue_scope(identity: &Value) -> Option<String> {
+    if identity["provider"] == "azure-devops" {
+        return azure::issue_scope(identity);
+    }
     if let Some(display) = identity["displayName"].as_str().filter(|d| !d.is_empty()) {
         return Some(display.to_owned());
     }
@@ -559,6 +565,7 @@ struct ListRequest {
     labels: Vec<String>,
     assignee: Option<String>,
     sort: String,
+    refresh: bool,
 }
 
 /// `listCursorKey`.
@@ -699,6 +706,7 @@ async fn list(state: &SharedState, input: ListRequest) -> IssueResult {
                             assignee: input.assignee.clone(),
                             sort: input.sort.clone(),
                             cursor: cursor.clone(),
+                            refresh: input.refresh,
                         };
                         project.api.list_issues(&target, &list_input).await
                     }
@@ -1134,7 +1142,7 @@ fn canonical_workspace(kind: Kind, issue_url: &Value) -> Option<String> {
     match kind {
         Kind::Linear => linear::parse_issue_url(&url).map(|l| l.workspace),
         Kind::Jira => jira::parse_issue_url(&url).map(|l| l.workspace),
-        Kind::GitHub => None,
+        Kind::GitHub | Kind::GitLab | Kind::Forgejo | Kind::AzureDevOps => None,
     }
 }
 
@@ -1510,8 +1518,9 @@ fn list_request(payload: &Value) -> Result<ListRequest, Reply> {
             )));
         }
     };
-    optional_bool(payload, "refresh")?;
+    let refresh = optional_bool(payload, "refresh")?.unwrap_or(false);
     Ok(ListRequest {
+        refresh,
         state,
         involvement: involvement.unwrap_or_else(|| "all".into()),
         project_id: optional_trimmed(payload, "projectId")?,

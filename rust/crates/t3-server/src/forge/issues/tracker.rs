@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 
-use super::{github, jira, linear};
+use super::{azure, forgejo, github, gitlab, jira, linear};
 use crate::SharedState;
 
 /// `IssueTrackerError`.
@@ -105,6 +105,9 @@ pub type TrackerResult<T = Value> = Result<T, TrackerError>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     GitHub,
+    GitLab,
+    Forgejo,
+    AzureDevOps,
     Linear,
     Jira,
 }
@@ -114,6 +117,9 @@ impl Kind {
     pub fn of(tracker: &str) -> Option<Kind> {
         Some(match tracker {
             "github" => Kind::GitHub,
+            "gitlab" => Kind::GitLab,
+            "forgejo" => Kind::Forgejo,
+            "azure-devops" => Kind::AzureDevOps,
             "linear" => Kind::Linear,
             "jira" => Kind::Jira,
             _ => return None,
@@ -136,13 +142,16 @@ impl Kind {
     pub fn capabilities(self) -> Value {
         match self {
             Kind::GitHub => github::capabilities(),
+            Kind::GitLab => gitlab::capabilities(),
+            Kind::Forgejo => forgejo::capabilities(),
+            Kind::AzureDevOps => azure::capabilities(),
             Kind::Linear => linear::capabilities(),
             Kind::Jira => jira::capabilities(),
         }
     }
 
     pub fn has_templates(self) -> bool {
-        !matches!(self, Kind::Jira)
+        !matches!(self, Kind::Jira | Kind::AzureDevOps)
     }
 
     pub fn has_link_read(self) -> bool {
@@ -183,6 +192,8 @@ pub struct ListInput {
     pub assignee: Option<String>,
     pub sort: String,
     pub cursor: Option<String>,
+    /// Whether to re-read tracker metadata for a first page.
+    pub refresh: bool,
 }
 
 /// `update`'s present fields.
@@ -198,6 +209,9 @@ impl Api {
     pub async fn get_viewer(&self, target: &Target) -> TrackerResult<String> {
         match self.kind {
             Kind::GitHub => github::get_viewer(self, target).await,
+            Kind::GitLab => gitlab::get_viewer(self, target).await,
+            Kind::Forgejo => forgejo::get_viewer(self, target).await,
+            Kind::AzureDevOps => azure::get_viewer(self, target).await,
             Kind::Linear => linear::get_viewer(self).await,
             Kind::Jira => jira::get_viewer(self).await,
         }
@@ -207,6 +221,9 @@ impl Api {
     pub async fn list_issues(&self, target: &Target, input: &ListInput) -> TrackerResult {
         match self.kind {
             Kind::GitHub => github::list_issues(self, target, input).await,
+            Kind::GitLab => gitlab::list_issues(self, target, input).await,
+            Kind::Forgejo => forgejo::list_issues(self, target, input).await,
+            Kind::AzureDevOps => azure::list_issues(self, target, input).await,
             Kind::Linear => linear::list_issues(self, target, input).await,
             Kind::Jira => jira::list_issues(self, target, input).await,
         }
@@ -215,6 +232,9 @@ impl Api {
     pub async fn get_issue(&self, target: &Target) -> TrackerResult {
         match self.kind {
             Kind::GitHub => github::get_issue(self, target).await,
+            Kind::GitLab => gitlab::get_issue(self, target).await,
+            Kind::Forgejo => forgejo::get_issue(self, target).await,
+            Kind::AzureDevOps => azure::get_issue(self, target).await,
             Kind::Linear => linear::get_issue(self, target).await,
             Kind::Jira => jira::get_issue(self, target).await,
         }
@@ -232,6 +252,9 @@ impl Api {
     pub async fn get_comments(&self, target: &Target, cursor: &str) -> TrackerResult {
         match self.kind {
             Kind::GitHub => github::get_comments(self, target, cursor).await,
+            Kind::GitLab => gitlab::get_comments(self, target, cursor).await,
+            Kind::Forgejo => forgejo::get_comments(self, target, cursor).await,
+            Kind::AzureDevOps => azure::get_comments(self, target, cursor).await,
             Kind::Linear => linear::get_comments(self, target, cursor).await,
             Kind::Jira => jira::get_comments(self, target, cursor).await,
         }
@@ -247,6 +270,9 @@ impl Api {
     ) -> TrackerResult {
         match self.kind {
             Kind::GitHub => github::create(self, target, title, body, labels, assignees).await,
+            Kind::GitLab => gitlab::create(self, target, title, body, labels, assignees).await,
+            Kind::Forgejo => forgejo::create(self, target, title, body, labels, assignees).await,
+            Kind::AzureDevOps => azure::create(self, target, title, body, labels, assignees).await,
             Kind::Linear => linear::create(self, target, title, body, labels, assignees).await,
             Kind::Jira => jira::create(self, target, title, body, labels, assignees).await,
         }
@@ -260,6 +286,9 @@ impl Api {
     ) -> TrackerResult<()> {
         match self.kind {
             Kind::GitHub => github::comment(self, target, body).await,
+            Kind::GitLab => gitlab::comment(self, target, body).await,
+            Kind::Forgejo => forgejo::comment(self, target, body).await,
+            Kind::AzureDevOps => azure::comment(self, target, body).await,
             Kind::Linear => linear::comment(self, target, body).await,
             Kind::Jira => jira::comment(self, target, body, audience).await,
         }
@@ -268,6 +297,9 @@ impl Api {
     pub async fn update(&self, target: &Target, input: &UpdateInput) -> TrackerResult<()> {
         match self.kind {
             Kind::GitHub => github::update(self, target, input).await,
+            Kind::GitLab => gitlab::update(self, target, input).await,
+            Kind::Forgejo => forgejo::update(self, target, input).await,
+            Kind::AzureDevOps => azure::update(self, target, input).await,
             Kind::Linear => linear::update(self, target, input).await,
             Kind::Jira => jira::update(self, target, input).await,
         }
@@ -276,6 +308,9 @@ impl Api {
     pub async fn set_state(&self, target: &Target, state: &str) -> TrackerResult<()> {
         match self.kind {
             Kind::GitHub => github::set_state(self, target, state).await,
+            Kind::GitLab => gitlab::set_state(self, target, state).await,
+            Kind::Forgejo => forgejo::set_state(self, target, state).await,
+            Kind::AzureDevOps => azure::set_state(self, target, state).await,
             Kind::Linear => linear::set_state(self, target, state).await,
             Kind::Jira => jira::set_state(self, target, state).await,
         }
@@ -291,6 +326,13 @@ impl Api {
     ) -> TrackerResult<()> {
         match self.kind {
             Kind::GitHub => github::set_reaction(self, target, subject_id, content, reacted).await,
+            Kind::GitLab => gitlab::set_reaction(self, target, subject_id, content, reacted).await,
+            Kind::Forgejo => {
+                forgejo::set_reaction(self, target, subject_id, content, reacted).await
+            }
+            Kind::AzureDevOps => {
+                azure::set_reaction(self, target, subject_id, content, reacted).await
+            }
             Kind::Linear => linear::set_reaction(self, target, subject_id, content, reacted).await,
             Kind::Jira => Err(TrackerError::new("jira", "setReaction", "failed", "")),
         }
@@ -299,6 +341,14 @@ impl Api {
     pub async fn list_templates(&self, target: &Target) -> TrackerResult {
         match self.kind {
             Kind::GitHub => github::list_templates(self, target).await,
+            Kind::GitLab => gitlab::list_templates(self, target).await,
+            Kind::Forgejo => forgejo::list_templates(self, target).await,
+            Kind::AzureDevOps => Err(TrackerError::new(
+                "azure-devops",
+                "listTemplates",
+                "failed",
+                "",
+            )),
             Kind::Linear => linear::list_templates(self, target).await,
             Kind::Jira => Err(TrackerError::new("jira", "listTemplates", "failed", "")),
         }
@@ -307,6 +357,9 @@ impl Api {
     pub async fn list_candidates(&self, target: &Target, query: Option<&str>) -> TrackerResult {
         match self.kind {
             Kind::GitHub => github::list_candidates(self, target).await,
+            Kind::GitLab => gitlab::list_candidates(self, target).await,
+            Kind::Forgejo => forgejo::list_candidates(self, target).await,
+            Kind::AzureDevOps => azure::list_candidates(self, target).await,
             Kind::Linear => linear::list_candidates(self, target).await,
             Kind::Jira => jira::list_candidates(self, target, query).await,
         }

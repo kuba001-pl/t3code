@@ -35,6 +35,57 @@ pub fn non_repository_local() -> Value {
     })
 }
 
+/// Effect encodes a struct in its schema's field order (`VcsRefreshStatusResult`).
+const STATUS_FIELDS: [&str; 15] = [
+    "isRepo",
+    "sourceControlProvider",
+    "hasPrimaryRemote",
+    "isDefaultRef",
+    "refName",
+    "hasWorkingTreeChanges",
+    "workingTree",
+    "branchChanges",
+    "hasUpstream",
+    "aheadCount",
+    "behindCount",
+    "aheadOfDefaultCount",
+    "pr",
+    "refsRevision",
+    "refsDigest",
+];
+const WORKING_TREE_FIELDS: [&str; 7] = [
+    "rootPath",
+    "files",
+    "filesOmitted",
+    "fileCount",
+    "filesDigest",
+    "insertions",
+    "deletions",
+];
+
+fn ordered(value: Value, fields: &[&str]) -> Value {
+    let Value::Object(mut rest) = value else {
+        return value;
+    };
+    let mut out = serde_json::Map::new();
+    for field in fields {
+        if let Some(value) = rest.shift_remove(*field) {
+            out.insert((*field).to_owned(), value);
+        }
+    }
+    out.extend(rest);
+    Value::Object(out)
+}
+
+/// A status (or its local part) with keys where Node's encoder puts them.
+pub fn in_status_order(value: Value) -> Value {
+    let mut value = ordered(value, &STATUS_FIELDS);
+    if let Some(tree) = value.get_mut("workingTree") {
+        *tree = ordered(tree.take(), &WORKING_TREE_FIELDS);
+    }
+    value
+}
+
 /// `mergeGitStatusParts`.
 pub fn merge_status(local: &Value, remote: Option<&Value>) -> Value {
     let mut merged = local.clone();
@@ -46,7 +97,7 @@ pub fn merge_status(local: &Value, remote: Option<&Value>) -> Value {
             target.insert(key.clone(), value.clone());
         }
     }
-    merged
+    in_status_order(merged)
 }
 
 fn parse_porcelain_path(record: &str) -> Option<String> {
@@ -723,7 +774,7 @@ pub async fn local_status(
     if let Some(changes) = branch_changes {
         local["branchChanges"] = changes;
     }
-    Ok(local)
+    Ok(in_status_order(local))
 }
 
 /// Fetch state per `(gitCommonDir, remote)`: last success or failure streak, and a fetch running.
@@ -865,6 +916,26 @@ pub async fn remote_status(
     cwd: &str,
     refresh_upstream: bool,
 ) -> Result<Option<Value>, GitCommandError> {
+    Ok(remote_status_details(cwd, refresh_upstream)
+        .await?
+        .map(|(value, _)| value))
+}
+
+/// What the status pull request lookup reads off `statusDetailsRemote`.
+pub struct RemoteDetails {
+    pub branch: Option<String>,
+    pub upstream_ref: Option<String>,
+    pub default_branch: Option<String>,
+    pub is_default_branch: bool,
+    pub has_primary_remote: bool,
+}
+
+/// `statusDetailsRemote` as the remote status part, with the details its pull request lookup
+/// takes.
+pub async fn remote_status_details(
+    cwd: &str,
+    refresh_upstream: bool,
+) -> Result<Option<(Value, RemoteDetails)>, GitCommandError> {
     if !std::path::Path::new(cwd).is_dir() {
         return Ok(None);
     }
@@ -992,13 +1063,23 @@ pub async fn remote_status(
         }
         _ => 0,
     };
-    Ok(Some(json!({
+    let value = json!({
         "hasUpstream": upstream_ref.is_some(),
         "aheadCount": ahead,
         "behindCount": behind,
         "aheadOfDefaultCount": ahead_of_default,
         "pr": null,
-    })))
+    });
+    Ok(Some((
+        value,
+        RemoteDetails {
+            branch,
+            upstream_ref,
+            default_branch,
+            is_default_branch: is_default,
+            has_primary_remote,
+        },
+    )))
 }
 
 fn branch_from_head_ref(value: &str) -> Option<String> {

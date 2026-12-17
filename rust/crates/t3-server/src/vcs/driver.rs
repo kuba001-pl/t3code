@@ -269,6 +269,7 @@ pub async fn exec(
         host_language: true,
         stop_at_limit: opts.stop_at_output_limit,
         lines: opts.lines.clone(),
+        classify: None,
     };
     let result = process::run(run)
         .await

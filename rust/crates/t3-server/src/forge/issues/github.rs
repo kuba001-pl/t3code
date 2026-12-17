@@ -1206,6 +1206,7 @@ mod tests {
             assignee: None,
             sort: "updated".into(),
             cursor: None,
+            refresh: false,
         };
         assert_eq!(
             search_query("o/r", &input),

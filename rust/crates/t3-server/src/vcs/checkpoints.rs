@@ -198,6 +198,7 @@ impl Git {
                 host_language: false,
                 stop_at_limit: false,
                 lines: None,
+                classify: None,
             };
             match process::run(input).await {
                 Ok(output) => {

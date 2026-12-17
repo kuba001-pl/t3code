@@ -605,8 +605,50 @@ async fn handle(State(state): State<SharedState>, headers: HeaderMap, body: Stri
     }
 }
 
+/// Tools declared with the default `failureMode: "error"`: Effect's `McpServer` sends their
+/// failure's `Error.message`. Every other toolkit returns failures (`failureMode: "return"`), which
+/// it always sends JSON-encoded.
+fn reports_error_message(name: &str) -> bool {
+    name.starts_with("device_")
+        || name.starts_with("preview_")
+        || name.starts_with("pull_request_")
+        || name.starts_with("ci_")
+        || matches!(
+            name,
+            "list_issues"
+                | "read_issue"
+                | "create_issue"
+                | "comment_on_issue"
+                | "set_issue_state"
+                | "link_issue"
+                | "unlink_issue"
+                | "list_thread_issues"
+                | "link_pull_request"
+                | "link_pull_requests"
+                | "unlink_pull_request"
+                | "unlink_pull_requests"
+                | "list_thread_pull_requests"
+                | "watch_pull_request"
+                | "unwatch_pull_request"
+                | "write_pull_request_guides"
+                | "read_pull_request_guide"
+        )
+}
+
+/// `registerImageTool`'s operation for the tools it registers outside their toolkit.
+fn image_tool_operation(name: &str) -> Option<&'static str> {
+    match name {
+        "device_screenshot" => Some("screenshot"),
+        "html_preview" => Some("preview"),
+        _ => None,
+    }
+}
+
 /// A tool's result as Effect's `McpServer` shapes its `CallToolResult`.
-pub fn tool_result(result: ToolResult) -> Value {
+pub fn tool_result(name: &str, result: ToolResult) -> Value {
+    if let (Err(failure), Some(operation)) = (&result, image_tool_operation(name)) {
+        return image_tool_failure(name, operation, failure);
+    }
     match result {
         Ok(ToolOutput::Json(value)) => json!({
             "content": [{"type": "text", "text": value.to_string()}],
@@ -630,7 +672,10 @@ pub fn tool_result(result: ToolResult) -> Value {
             if let Some(tag) = failure.get("_tag").and_then(Value::as_str) {
                 info["tag"] = json!(tag);
             }
-            let text = failure_message(&failure).unwrap_or_else(|| failure.to_string());
+            let text = reports_error_message(name)
+                .then(|| failure_message(&failure))
+                .flatten()
+                .unwrap_or_else(|| failure.to_string());
             json!({
                 "_meta": {TOOL_ERROR_META: info},
                 "content": [{"type": "text", "text": text}],
@@ -638,6 +683,41 @@ pub fn tool_result(result: ToolResult) -> Value {
             })
         }
     }
+}
+
+/// `imageToolFailure`: the failure's tag, operation and message in `structuredContent.error`,
+/// the message as text.
+fn image_tool_failure(name: &str, operation: &str, failure: &Value) -> Value {
+    let tag = failure["_tag"]
+        .as_str()
+        .map_or_else(|| format!("{name}Error"), str::to_owned);
+    let message = failure_message(failure).unwrap_or_default();
+    let text = match name {
+        "device_screenshot"
+            if tag == "DeviceOperationError" && failure["reason"] == "hub_rejected" =>
+        {
+            format!(
+                "{message} Call device_list to check the device state, and device_open if it needs to be reopened."
+            )
+        }
+        "device_screenshot" if !tag.starts_with("Device") && tag != "OrchestratorMcpFailure" => {
+            "Device screenshot failed.".to_owned()
+        }
+        "html_preview" if tag != "OrchestratorMcpFailure" && tag != "AiError" => {
+            "HTML preview failed.".to_owned()
+        }
+        _ => message,
+    };
+    json!({
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": {"error": {
+            "_tag": tag,
+            "operation": operation,
+            "failureCount": 1,
+            "message": text,
+        }},
+        "isError": true,
+    })
 }
 
 /// The `Error.message` of a declared failure, which Effect 4.2's `McpServer` sends instead of the
@@ -691,6 +771,76 @@ fn failure_message(failure: &Value) -> Option<String> {
             "This thread's branch has no known PR. Pass number, or open one with pull_request_create."
                 .into()
         }
+        "DeviceToolUnavailableError" => field("reason").into(),
+        "DeviceHostUnavailableError" => format!(
+            "{} is unavailable: {}",
+            failure["hostLabel"]
+                .as_str()
+                .map_or_else(|| format!("Device host {}", field("hostId")), str::to_owned),
+            field("reason")
+        ),
+        "DevicePlatformUnavailableError" => format!(
+            "{} devices are unavailable on host {}: {}",
+            field("platform"),
+            field("hostId"),
+            field("reason")
+        ),
+        "DeviceNotFoundError" => format!(
+            "Device {} was not found on host {}.",
+            field("deviceId"),
+            field("hostId")
+        ),
+        "DeviceBootError" => {
+            let explanation = match field("reason") {
+                "disk_space" => "There is not enough free disk space on its device host.",
+                "timeout" => "The device did not become ready in time.",
+                _ => "The simulator or emulator could not start.",
+            };
+            let summary = format!("Device {} failed to boot: {explanation}", field("deviceId"));
+            match failure["diagnostics"].as_str().filter(|d| !d.is_empty()) {
+                Some(diagnostics) => format!("{summary}\n\n{diagnostics}"),
+                None => format!(
+                    "{summary} The device host sent no details. Try again or open another device; if it keeps failing, check the device on that host."
+                ),
+            }
+        }
+        "DeviceOperationError" => {
+            let explanation = match field("reason") {
+                "command_failed" => format!(
+                    "The device command failed{}.",
+                    failure["exitCode"]
+                        .as_f64()
+                        .map_or_else(String::new, |code| format!(" (exit code {code})"))
+                ),
+                "request_failed" => {
+                    "Could not communicate with device support. Try refreshing devices.".into()
+                }
+                "invalid_payload" => "The device request could not be encoded.".into(),
+                "settings_failed" => "Could not read or save device settings.".into(),
+                "hub_rejected" => "The device hub could not complete the request.".into(),
+                _ => "Device support needs npm, which is not on the T3 server's PATH. Install npm (it comes with Node.js from nodejs.org), restart T3 Code, then retry.".into(),
+            };
+            format!("Device {} failed: {explanation}", field("operation"))
+        }
+        "DeviceActionUnavailableError" => {
+            if field("reason") == "helper_missing" {
+                format!(
+                    "Device {} requires a helper missing from this install. Set up device support again.",
+                    field("operation")
+                )
+            } else {
+                format!(
+                    "Device {} is not supported on {}.",
+                    field("operation"),
+                    field("platform")
+                )
+            }
+        }
+        "PullRequestUrlInvalidError" => "This is not a recognised pull request URL. For other HTTP(S) URLs, also pass repository and number.".into(),
+        "PullRequestTargetIncompleteError" => "Pass either url, or both repository and number.".into(),
+        "PullRequestHostRequiredError" => "This thread's project has no recognised remote. Pass host or url.".into(),
+        "PullRequestUrlUnavailableError" => "This thread's project is on a host with no known pull request URL shape. Pass url.".into(),
+        "PullRequestRepositoryInvalidError" => "Pass repository as owner/repo, without the host.".into(),
         "PullRequestCursorInvalidError" => {
             "This cursor is not from this tool. Pass a nextCursor from its last result.".into()
         }
@@ -772,18 +922,21 @@ async fn run_tool(
         }
     }
     if let Some(refusal) = linked_environment_refusal(state, caller, name, &mut fields) {
-        return Ok(tool_result(Err(refusal)));
+        return Ok(tool_result(name, Err(refusal)));
     }
     let args = Value::Object(fields);
     for toolkit in TOOLKITS.iter().filter(|toolkit| (toolkit.enabled)(caller)) {
         if let Some(result) = (toolkit.call)(state, caller, name, args.clone()).await {
-            return Ok(tool_result(result));
+            return Ok(tool_result(name, result));
         }
     }
-    Ok(tool_result(Err(tools::failure(
-        "orchestration_error",
-        &format!("{name} is not available on this server yet."),
-    ))))
+    Ok(tool_result(
+        name,
+        Err(tools::failure(
+            "orchestration_error",
+            &format!("{name} is not available on this server yet."),
+        )),
+    ))
 }
 
 /// `clampedPositiveInt` arguments: a larger value decodes as the maximum.

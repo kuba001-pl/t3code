@@ -518,7 +518,7 @@ pub async fn init_repo(cwd: &str) -> Result<(), GitCommandError> {
     .map(|_| ())
 }
 
-fn fetch_failure_detail(stderr: &str) -> Option<&'static str> {
+pub(crate) fn fetch_failure_detail(stderr: &str) -> Option<&'static str> {
     let lines: Vec<&str> = stderr.lines().map(str::trim).collect();
     let any = |pattern: &str| {
         let re = regex::Regex::new(pattern).expect("valid");

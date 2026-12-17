@@ -14,18 +14,18 @@ const ROW_STACK_FRAGMENT: &str = "fragment PullRequestRowStack on PullRequest{st
 fn search_document(stacks: bool) -> String {
     if stacks {
         format!(
-            "query PullRequestSearchWithStacks($q:String!,$first:Int!,$after:String,$stats:Boolean!){{search(query:$q type:ISSUE first:$first after:$after){{pageInfo{{hasNextPage endCursor}}nodes{{__typename...PullRequestRow...PullRequestRowStack}}}}}}{ROW_FRAGMENT}{ROW_STACK_FRAGMENT}"
+            "query PullRequestSearchWithStacks($q:String!$first:Int!$after:String$stats:Boolean!){{search(query:$q type:ISSUE first:$first after:$after){{pageInfo{{hasNextPage endCursor}}nodes{{__typename...PullRequestRow...PullRequestRowStack}}}}}}{ROW_FRAGMENT}{ROW_STACK_FRAGMENT}"
         )
     } else {
         format!(
-            "query PullRequestSearch($q:String!,$first:Int!,$after:String,$stats:Boolean!){{search(query:$q type:ISSUE first:$first after:$after){{pageInfo{{hasNextPage endCursor}}nodes{{__typename...PullRequestRow}}}}}}{ROW_FRAGMENT}"
+            "query PullRequestSearch($q:String!$first:Int!$after:String$stats:Boolean!){{search(query:$q type:ISSUE first:$first after:$after){{pageInfo{{hasNextPage endCursor}}nodes{{__typename...PullRequestRow}}}}}}{ROW_FRAGMENT}"
         )
     }
 }
 
 fn list_document() -> String {
     format!(
-        "query PullRequestList($owner:String!,$name:String!,$states:[PullRequestState!],$first:Int!,$after:String,$stats:Boolean!){{repository(owner:$owner name:$name){{pullRequests(first:$first after:$after states:$states orderBy:{{field:CREATED_AT direction:DESC}}){{pageInfo{{hasNextPage endCursor}}nodes{{...PullRequestRow}}}}}}}}{ROW_FRAGMENT}"
+        "query PullRequestList($owner:String!$name:String!$states:[PullRequestState!]$first:Int!$after:String$stats:Boolean!){{repository(owner:$owner name:$name){{pullRequests(first:$first after:$after states:$states orderBy:{{field:CREATED_AT direction:DESC}}){{pageInfo{{hasNextPage endCursor}}nodes{{...PullRequestRow}}}}}}}}{ROW_FRAGMENT}"
     )
 }
 

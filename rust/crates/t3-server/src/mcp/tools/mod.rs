@@ -22,6 +22,7 @@ pub mod organize;
 pub mod project;
 pub mod project_clone;
 pub mod project_write;
+pub mod pull_requests;
 pub mod read;
 pub mod scheduled;
 pub mod search;
@@ -100,6 +101,19 @@ fn call<'a>(
             "link_issue" => issues::link_issue(state, caller, &args).await,
             "unlink_issue" => issues::unlink_issue(state, caller, &args).await,
             "list_thread_issues" => issues::list_thread_issues(state, caller, &args).await,
+            "link_pull_request" => pull_requests::link_pull_request(state, caller, &args).await,
+            "link_pull_requests" => pull_requests::link_pull_requests(state, caller, &args).await,
+            "unlink_pull_request" => pull_requests::unlink_pull_request(state, caller, &args).await,
+            "unlink_pull_requests" => {
+                pull_requests::unlink_pull_requests(state, caller, &args).await
+            }
+            "list_thread_pull_requests" => {
+                pull_requests::list_thread_pull_requests(state, caller, &args).await
+            }
+            "pull_request_list" => pull_requests::pull_request_list(state, caller, &args).await,
+            "read_pull_request_guide" => {
+                pull_requests::read_pull_request_guide(state, caller, &args).await
+            }
             _ => return environment_tools(state, caller, name, &args).await,
         })
     }

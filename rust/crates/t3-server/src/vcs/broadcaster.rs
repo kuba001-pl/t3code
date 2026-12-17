@@ -84,8 +84,13 @@ struct State {
     generation_sequence: u64,
 }
 
+/// One full refresh's answer, shared by every caller that queued for it.
+type SharedRefresh = Arc<tokio::sync::watch::Sender<Option<Result<Value, GitCommandError>>>>;
+
 pub struct Broadcaster {
     state: Mutex<State>,
+    /// `queuedRefreshesRef`: a cwd with a refresh running, and the follow-up callers share.
+    queued_refreshes: Mutex<HashMap<String, Option<SharedRefresh>>>,
     changes: broadcast::Sender<Change>,
     branch_changes: broadcast::Sender<BranchChange>,
     local_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -99,6 +104,7 @@ pub fn get() -> &'static Arc<Broadcaster> {
     BROADCASTER.get_or_init(|| {
         Arc::new(Broadcaster {
             state: Mutex::default(),
+            queued_refreshes: Mutex::default(),
             changes: broadcast::channel(MAX_PENDING_CHANGES).0,
             branch_changes: broadcast::channel(MAX_PENDING_CHANGES).0,
             local_locks: Mutex::default(),
@@ -151,7 +157,7 @@ fn project_local(local: &Value, omit_files: bool) -> Value {
     if !files.is_empty() {
         tree["filesDigest"] = json!(files_digest(&files));
     }
-    local
+    status::in_status_order(local)
 }
 
 fn project_event(event: &Value, omit_files: bool) -> Value {
@@ -443,7 +449,19 @@ impl Broadcaster {
         } else {
             None
         };
-        let remote = status::remote_status(cwd, refresh_upstream && !poll).await?;
+        let remote = match status::remote_status_details(cwd, refresh_upstream && !poll).await? {
+            None => None,
+            Some((mut value, details)) => {
+                let settings = Value::Object(
+                    lock(&self.settings_path)
+                        .clone()
+                        .map(|path| crate::server_config::read_settings(&path))
+                        .unwrap_or_default(),
+                );
+                super::status_pr::apply(&settings, cwd, &details, &mut value).await;
+                Some(value)
+            }
+        };
         let revision = if poll {
             self.refs_generation(cwd, digest.clone())
         } else {
@@ -513,6 +531,8 @@ impl Broadcaster {
         let guard = keyed(&self.remote_locks, cwd);
         let _held = guard.lock().await;
         let refresh_upstream = !self.fetch_interval().is_zero();
+        // Bump the PR lookup epoch after earlier remote writers have finished.
+        super::status_pr::bump_epoch(cwd);
         let (remote, _, _) = self.read_remote(cwd, refresh_upstream, false).await?;
         self.update_cached_remote(cwd, remote, true);
         let after = status::ref_snapshot_digest(cwd).await;
@@ -525,8 +545,71 @@ impl Broadcaster {
         Ok(status::merge_status(&local, remote.as_ref()))
     }
 
-    /// `vcs.refreshStatus`.
+    /// `vcs.refreshStatus` (`shareQueuedRefreshStatus`): one full refresh runs per cwd, and
+    /// everyone asking meanwhile shares the single one queued after it.
     pub async fn refresh_status(
+        self: &Arc<Self>,
+        raw_cwd: &str,
+        local_only: bool,
+    ) -> Result<Value, GitCommandError> {
+        if local_only {
+            return self.refresh_status_now(raw_cwd, true).await;
+        }
+        let requested: SharedRefresh = Arc::new(tokio::sync::watch::channel(None).0);
+        let (shared, start) = {
+            let mut queued = lock(&self.queued_refreshes);
+            match queued.get_mut(raw_cwd) {
+                None => {
+                    queued.insert(raw_cwd.to_owned(), None);
+                    (requested.clone(), true)
+                }
+                Some(follow_up) => (follow_up.get_or_insert(requested).clone(), false),
+            }
+        };
+        let mut answer = shared.subscribe();
+        if start {
+            // Owned by the broadcaster, so one caller going away does not cancel it for the rest.
+            let this = self.clone();
+            let cwd = raw_cwd.to_owned();
+            tokio::spawn(async move { this.run_queued_refreshes(cwd, shared).await });
+        }
+        let result = answer
+            .wait_for(Option::is_some)
+            .await
+            .map(|value| value.clone())
+            .ok()
+            .flatten();
+        result.unwrap_or_else(|| {
+            Err(GitCommandError::new(
+                "VcsStatusBroadcaster.refreshStatus",
+                "git",
+                raw_cwd,
+                "The status refresh ended without an answer.",
+            ))
+        })
+    }
+
+    /// `runQueuedRefreshes`.
+    async fn run_queued_refreshes(self: Arc<Self>, raw_cwd: String, first: SharedRefresh) {
+        let mut next = first;
+        loop {
+            let result = self.refresh_status_now(&raw_cwd, false).await;
+            next.send_replace(Some(result));
+            let mut queued = lock(&self.queued_refreshes);
+            match queued.get(&raw_cwd).cloned().flatten() {
+                None => {
+                    queued.remove(&raw_cwd);
+                    return;
+                }
+                Some(follow_up) => {
+                    queued.insert(raw_cwd.clone(), None);
+                    next = follow_up;
+                }
+            }
+        }
+    }
+
+    async fn refresh_status_now(
         self: &Arc<Self>,
         raw_cwd: &str,
         local_only: bool,

@@ -253,11 +253,55 @@ fn check_value(
             None => push(issues, path, expected(schema, optional)),
         },
         Some("object") => match value.as_object() {
-            Some(fields) => object(schema, fields, path, issues, rules),
+            Some(fields) => {
+                if let Some(message) = unmatched_union(schema, fields, path) {
+                    push(issues, path, message);
+                    return;
+                }
+                object(schema, fields, path, issues, rules);
+            }
             None => push(issues, path, expected(schema, optional)),
         },
         _ => {}
     }
+}
+
+/// Arguments that are tagged unions in the TS schemas, advertised as one merged object, with
+/// their tag: by the property's name.
+const TAGGED_UNIONS: [(&str, &str); 8] = [
+    ("schedule", "type"),
+    ("attachments", "type"),
+    ("upload", "type"),
+    ("sourcePoint", "type"),
+    ("workspaceStrategy", "type"),
+    ("projectIcon", "kind"),
+    ("sourceControlWritingStyle", "mode"),
+    ("target", "kind"),
+];
+
+/// A tagged union's issue when no member's tag matches: Effect names every member by its tag,
+/// `Expected { readonly "type": "a", ... } | { readonly "type": "b", ... }`.
+fn unmatched_union(schema: &Value, fields: &Map<String, Value>, path: &str) -> Option<String> {
+    let property = path
+        .rsplit("[\"")
+        .next()
+        .filter(|_| path.contains("[\""))?
+        .split("\"]")
+        .next()?;
+    let tag = TAGGED_UNIONS
+        .iter()
+        .find(|(name, _)| *name == property)
+        .map(|(_, tag)| *tag)?;
+    let tags = schema["properties"][tag]["enum"].as_array()?;
+    if fields.get(tag).is_some_and(|value| tags.contains(value)) {
+        return None;
+    }
+    let members = tags
+        .iter()
+        .map(|value| format!("{{ readonly \"{tag}\": {value}, ... }}"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    Some(format!("Expected {members}"))
 }
 
 #[cfg(test)]

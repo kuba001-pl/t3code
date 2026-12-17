@@ -6,42 +6,6 @@ use serde_json::{Map, Value, json};
 use super::repository::{self, Locator, Reference};
 use super::{GitHubError, graphql};
 
-const PULL_REQUEST_NODE: &str = "fragment PullRequestNode on PullRequest {
-  number
-  title
-  url
-  baseRefName
-  headRefName
-  headRefOid
-  state
-  isDraft
-  mergedAt
-  closedAt
-  updatedAt
-  isCrossRepository
-  headRepository {
-    name
-    nameWithOwner
-  }
-  headRepositoryOwner {
-    login
-  }
-}";
-
-fn by_number_query() -> String {
-    format!(
-        "query PullRequestByNumber($owner: String!, $name: String!, $number: Int!) {{
-  repository(owner: $owner, name: $name) {{
-    pullRequest(number: $number) {{
-      ...PullRequestNode
-    }}
-  }}
-}}
-
-{PULL_REQUEST_NODE}"
-    )
-}
-
 /// `PullRequestsByHead` as T3's batching GraphQL client sends it alone: minified, with its
 /// variables and root field aliased `_0_`.
 const BY_HEAD_QUERY: &str = "query PullRequestsByHead($_0_owner:String!$_0_name:String!$_0_head:String!$_0_states:[PullRequestState!]$_0_first:Int!){_0_repository:repository(owner:$_0_owner name:$_0_name){pullRequests(headRefName:$_0_head states:$_0_states first:$_0_first orderBy:{field:CREATED_AT direction:DESC}){nodes{...PullRequestNode}}}}fragment PullRequestNode on PullRequest{number title url baseRefName headRefName headRefOid state isDraft mergedAt closedAt updatedAt isCrossRepository headRepository{name nameWithOwner}headRepositoryOwner{__typename login}}";
@@ -422,7 +386,7 @@ pub async fn read_pull_request(
                 settings,
                 &locator.host,
                 "getPullRequest",
-                &by_number_query(),
+                super::documents::PULL_REQUEST_BY_NUMBER,
                 json!({"owner": locator.owner, "name": locator.name, "number": number}),
                 true,
             )

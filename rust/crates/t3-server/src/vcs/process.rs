@@ -66,6 +66,8 @@ pub struct Run<'a> {
     /// Receives each stdout and stderr line (`\r\n`, `\r` or `\n` ended) as it arrives, even
     /// past the output cap (`progress` with `keepLineCallbacksAfterTruncation`).
     pub lines: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    /// The command's own reading of a failure's stderr (`classifyFailure`).
+    pub classify: Option<fn(&str) -> Option<&'static str>>,
 }
 
 impl<'a> Run<'a> {
@@ -160,32 +162,39 @@ fn tagged(tag: &str, mut fields: serde_json::Map<String, Value>, message: String
     }
 }
 
+#[cfg(test)]
 fn classify_non_zero_exit(stderr: &str) -> &'static str {
+    classify_with(stderr, None)
+}
+
+fn classify_with(stderr: &str, command_kind: Option<&'static str>) -> &'static str {
     let normalized = stderr.to_lowercase();
-    if [
-        "authentication failed",
-        "not logged in",
-        "no oauth token",
-        "unauthorized",
-    ]
-    .iter()
-    .any(|needle| normalized.contains(needle))
+    if command_kind == Some("authentication")
+        || [
+            "authentication failed",
+            "not logged in",
+            "no oauth token",
+            "unauthorized",
+        ]
+        .iter()
+        .any(|needle| normalized.contains(needle))
     {
         return "authentication";
     }
-    if [
-        "api rate limit",
-        "rate limit exceeded",
-        "secondary rate limit",
-        "too many requests",
-        "http 429",
-    ]
-    .iter()
-    .any(|needle| normalized.contains(needle))
+    if command_kind == Some("rate-limited")
+        || [
+            "api rate limit",
+            "rate limit exceeded",
+            "secondary rate limit",
+            "too many requests",
+            "http 429",
+        ]
+        .iter()
+        .any(|needle| normalized.contains(needle))
     {
         return "rate-limited";
     }
-    "command-failed"
+    command_kind.unwrap_or("command-failed")
 }
 
 fn is_transient_git_exit(stderr: &str) -> bool {
@@ -496,13 +505,20 @@ async fn run_unbounded(input: &Run<'_>) -> Result<Output, VcsError> {
         ));
     };
     if !input.allow_non_zero_exit && code != 0 {
-        let kind = classify_non_zero_exit(&stderr);
+        let kind = classify_with(
+            &stderr,
+            input.classify.and_then(|classify| classify(&stderr)),
+        );
         let detail = if index_locked(&stderr) && input.command == "git" {
             GIT_INDEX_LOCKED_DETAIL.to_owned()
         } else {
             match kind {
                 "authentication" => "Authentication failed.".to_owned(),
                 "rate-limited" => "API rate limit exceeded.".to_owned(),
+                "not-found" => input
+                    .not_found_detail
+                    .clone()
+                    .unwrap_or_else(|| "VCS resource not found.".to_owned()),
                 _ => "Process exited with a non-zero status.".to_owned(),
             }
         };
