@@ -1868,6 +1868,9 @@ impl TerminalDrawer {
                 .right(px(8.))
                 .child(
                     div()
+                        .id("terminal-floating-actions")
+                        // Clicks on the group must not reach the terminal under it.
+                        .occlude()
                         .flex()
                         .items_center()
                         .rounded(px(6.))
