@@ -836,6 +836,11 @@ fn failure_message(failure: &Value) -> Option<String> {
                 )
             }
         }
+        "PullRequestUrlInvalidError" => "This is not a recognised pull request URL. For other HTTP(S) URLs, also pass repository and number.".into(),
+        "PullRequestTargetIncompleteError" => "Pass either url, or both repository and number.".into(),
+        "PullRequestHostRequiredError" => "This thread's project has no recognised remote. Pass host or url.".into(),
+        "PullRequestUrlUnavailableError" => "This thread's project is on a host with no known pull request URL shape. Pass url.".into(),
+        "PullRequestRepositoryInvalidError" => "Pass repository as owner/repo, without the host.".into(),
         "PullRequestCursorInvalidError" => {
             "This cursor is not from this tool. Pass a nextCursor from its last result.".into()
         }
