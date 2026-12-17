@@ -334,6 +334,43 @@ pub struct PanelTerminals {
     split: Split,
 }
 
+impl PanelTerminals {
+    fn to_json(&self) -> Value {
+        let mut value = json!({
+            "id": self.id.as_ref(),
+            "terminalIds": self.terminals,
+            "activeTerminalId": self.active,
+        });
+        if self.split == Split::Vertical {
+            value["splitDirection"] = json!("vertical");
+        }
+        value
+    }
+
+    fn from_json(value: &Value) -> Option<Self> {
+        let terminals: Vec<String> = value["terminalIds"]
+            .as_array()?
+            .iter()
+            .filter_map(|id| id.as_str().map(str::to_owned))
+            .collect();
+        let active = value["activeTerminalId"]
+            .as_str()
+            .filter(|id| terminals.iter().any(|t| t == id))
+            .or(terminals.first().map(String::as_str))?
+            .to_owned();
+        Some(Self {
+            id: value["id"].as_str()?.to_owned().into(),
+            active,
+            split: if value["splitDirection"] == "vertical" {
+                Split::Vertical
+            } else {
+                Split::Horizontal
+            },
+            terminals,
+        })
+    }
+}
+
 /// `subscribeTerminalMetadata` rows: the server's label and whether a child process runs.
 #[derive(Clone, Debug, Default)]
 struct Summary {
@@ -409,6 +446,8 @@ pub struct TerminalDrawer {
     manager_id: Option<String>,
     /// Per thread, the ids the server listed last and the manager that listed them.
     observations: HashMap<ThreadId, (Vec<String>, String)>,
+    /// The same for panel terminals (`terminalObservationsByThreadKey` of the right panel).
+    panel_observations: HashMap<ThreadId, (Vec<String>, String)>,
     /// Terminals closed here, which a lagging metadata row must not bring back as tabs.
     suppressed: HashMap<ThreadId, HashSet<String>>,
     metadata_stream: Option<(Pump, Task<()>)>,
@@ -438,26 +477,45 @@ impl TerminalDrawer {
                 Some((thread.clone(), ThreadTerminals::from_json(value)?))
             })
             .collect();
-        let observations = saved["serverObservationsByThreadKey"]
+        let observations = |key: &str| -> HashMap<ThreadId, (Vec<String>, String)> {
+            saved[key]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(thread, value)| {
+                    let ids = value["ids"]
+                        .as_array()?
+                        .iter()
+                        .filter_map(|id| id.as_str().map(str::to_owned))
+                        .collect();
+                    Some((
+                        thread.clone(),
+                        (ids, value["snapshotId"].as_str()?.to_owned()),
+                    ))
+                })
+                .collect()
+        };
+        let panel_observations = observations("panelObservationsByThreadKey");
+        let observations = observations("serverObservationsByThreadKey");
+        let panels = saved["panelSurfacesByThreadKey"]
             .as_object()
             .into_iter()
             .flatten()
-            .filter_map(|(thread, value)| {
-                let ids = value["ids"]
-                    .as_array()?
-                    .iter()
-                    .filter_map(|id| id.as_str().map(str::to_owned))
+            .map(|(thread, surfaces)| {
+                let surfaces = surfaces
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(PanelTerminals::from_json)
                     .collect();
-                Some((
-                    thread.clone(),
-                    (ids, value["snapshotId"].as_str()?.to_owned()),
-                ))
+                (thread.clone(), surfaces)
             })
             .collect();
         Self {
             session,
             threads,
-            panels: HashMap::new(),
+            panels,
+            panel_observations,
             panes: HashMap::new(),
             pane_thread: None,
             metadata: HashMap::new(),
@@ -484,13 +542,28 @@ impl TerminalDrawer {
                 states.insert(thread.clone(), state.to_json());
             }
         }
-        let mut observed = Map::new();
-        for (thread, (ids, snapshot)) in &self.observations {
-            observed.insert(thread.clone(), json!({"ids": ids, "snapshotId": snapshot}));
-        }
+        let observed = |observations: &HashMap<ThreadId, (Vec<String>, String)>| {
+            observations
+                .iter()
+                .map(|(thread, (ids, snapshot))| {
+                    (thread.clone(), json!({"ids": ids, "snapshotId": snapshot}))
+                })
+                .collect::<Map<_, _>>()
+        };
+        let panels: Map<_, _> = self
+            .panels
+            .iter()
+            .filter(|(_, surfaces)| !surfaces.is_empty())
+            .map(|(thread, surfaces)| {
+                let surfaces = surfaces.iter().map(PanelTerminals::to_json).collect();
+                (thread.clone(), Value::Array(surfaces))
+            })
+            .collect();
         let value = json!({
             "terminalUiStateByThreadKey": states,
-            "serverObservationsByThreadKey": observed,
+            "serverObservationsByThreadKey": observed(&self.observations),
+            "panelSurfacesByThreadKey": panels,
+            "panelObservationsByThreadKey": observed(&self.panel_observations),
         });
         if value != self.saved {
             self.saved = value.clone();
@@ -604,7 +677,35 @@ impl TerminalDrawer {
         if observed.is_empty() {
             self.observations.remove(&thread_id);
         } else {
-            self.observations.insert(thread_id, (observed, manager));
+            self.observations
+                .insert(thread_id.clone(), (observed, manager.clone()));
+        }
+        // `reconcileTerminalSurfaces`: a panel terminal the same manager listed before and no
+        // longer lists has exited; a different manager may still be reattaching old sessions.
+        let listed: HashSet<String> = self
+            .metadata
+            .keys()
+            .filter(|(thread, _)| *thread == thread_id)
+            .map(|(_, terminal)| terminal.clone())
+            .collect();
+        if let Some((ids, snapshot)) = self.panel_observations.get(&thread_id).cloned()
+            && snapshot == manager
+        {
+            for id in ids.iter().filter(|id| !listed.contains(*id)) {
+                self.remove_from_panel(&thread_id, id, cx);
+            }
+        }
+        let mut observed: Vec<String> = self
+            .panel_ids(&thread_id)
+            .into_iter()
+            .filter(|id| listed.contains(id))
+            .collect();
+        observed.sort();
+        if observed.is_empty() {
+            self.panel_observations.remove(&thread_id);
+        } else {
+            self.panel_observations
+                .insert(thread_id, (observed, manager));
         }
         self.persist(cx);
     }
@@ -808,6 +909,7 @@ impl TerminalDrawer {
                         active: id,
                         split: Split::Horizontal,
                     });
+                self.persist(cx);
                 cx.emit(PanelChange::Opened(surface));
             }
         }
@@ -826,6 +928,13 @@ impl TerminalDrawer {
             .get_mut(&thread_id)?
             .iter_mut()
             .find(|panel| panel.id == surface)
+    }
+
+    /// Whether a thread still has this Terminal tab (a restored right panel keeps only those).
+    pub fn has_panel(&self, thread_id: &str, surface: &str) -> bool {
+        self.panels
+            .get(thread_id)
+            .is_some_and(|panels| panels.iter().any(|panel| panel.id == surface))
     }
 
     pub fn panel(&self, surface: &str, cx: &App) -> Option<&PanelTerminals> {
@@ -912,6 +1021,7 @@ impl TerminalDrawer {
                     (at + count - 1) % count
                 };
                 panel.active = panel.terminals[next].clone();
+                self.persist(cx);
             }
         }
         cx.notify();
@@ -1102,6 +1212,7 @@ impl TerminalDrawer {
                     && panel.active != terminal_id
                 {
                     panel.active = terminal_id;
+                    self.persist(cx);
                     cx.notify();
                 }
             }
@@ -1220,6 +1331,7 @@ impl TerminalDrawer {
             {
                 if panel.active != id {
                     panel.active = id;
+                    this.persist(cx);
                     cx.notify();
                 }
             } else if let Some(state) = this.threads.get_mut(&thread_id)
@@ -1388,18 +1500,22 @@ impl TerminalDrawer {
             )
             .when(shown, |slot| {
                 slot.child(
-                    deferred(
-                        div()
-                            .absolute()
-                            .top(relative(1.))
-                            .mt(px(6.))
-                            .left_0()
-                            .right_0()
-                            .flex()
-                            .justify_center()
-                            .child(tip_box(label, &theme).flex_none().whitespace_nowrap()),
-                    )
-                    .with_priority(3),
+                    // Base UI's collision shift: centred, but kept 5px inside the window.
+                    div()
+                        .absolute()
+                        .top(relative(1.))
+                        .mt(px(6.))
+                        .left(relative(0.5))
+                        .size_0()
+                        .child(
+                            deferred(
+                                gpui_kit::anchored()
+                                    .anchor(gpui_kit::Anchor::TopCenter)
+                                    .snap_to_window_with_margin(px(5.))
+                                    .child(tip_box(label, &theme).whitespace_nowrap()),
+                            )
+                            .with_priority(3),
+                        ),
                 )
             })
     }
@@ -1997,6 +2113,18 @@ mod tests {
         assert_eq!(value["terminalGroups"][0]["splitDirection"], "vertical");
         assert_eq!(value["activeTerminalGroupId"], "group-term-3");
         assert_eq!(ThreadTerminals::from_json(&value), Some(state));
+
+        let panel = PanelTerminals {
+            id: "terminal:term-4".into(),
+            terminals: vec!["term-4".into(), "term-5".into()],
+            active: "term-5".into(),
+            split: Split::Vertical,
+        };
+        let restored = PanelTerminals::from_json(&panel.to_json()).expect("panel");
+        assert_eq!(
+            (restored.id, restored.terminals, restored.active, restored.split),
+            (panel.id, panel.terminals, panel.active, panel.split)
+        );
     }
 
     #[test]

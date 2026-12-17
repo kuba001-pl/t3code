@@ -28,6 +28,8 @@ const MAX_FRACTION: f32 = 0.7;
 const SIBLING_MIN_WIDTH: f32 = 360.;
 /// Per-thread widths (`t3code:preview-panel-width:<thread>`).
 const WIDTHS_KEY: &str = "previewPanelWidths";
+/// Per-thread tabs (`t3code:right-panel-state:v2`'s `byThreadKey`).
+const STATE_KEY: &str = "rightPanelState";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Surface {
@@ -35,6 +37,26 @@ pub enum Surface {
     Device,
     /// A Terminal tab (`terminal:<first id>`); its terminals live in the drawer.
     Terminal(SharedString),
+}
+
+impl Surface {
+    /// The surface's id in saved state (`RightPanelSurface.id`).
+    fn id(&self) -> &str {
+        match self {
+            Surface::Diff => "diff",
+            Surface::Device => "device",
+            Surface::Terminal(id) => id,
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "diff" => Some(Surface::Diff),
+            "device" => Some(Surface::Device),
+            _ if id.starts_with("terminal:") => Some(Surface::Terminal(id.to_owned().into())),
+            _ => None,
+        }
+    }
 }
 
 /// What a launcher row opens: a surface as is, or a new Terminal tab.
@@ -171,6 +193,7 @@ impl RightPanel {
                 }
                 state.active = Some(Surface::Device);
                 state.open = true;
+                this.persist(cx);
                 this.sync(cx);
             }
         })
@@ -183,12 +206,13 @@ impl RightPanel {
             PanelChange::Emptied(id) => this.remove_surface(&Surface::Terminal(id.clone()), cx),
         })
         .detach();
+        let threads = Self::load(&terminal, cx);
         Self {
             session,
             device,
             diff,
             terminal,
-            threads: HashMap::new(),
+            threads,
             add_menu_open: false,
             over_add_trigger: false,
             highlight: None,
@@ -197,6 +221,61 @@ impl RightPanel {
             drag_width: None,
             terminal_open: false,
             terminal_available: false,
+        }
+    }
+
+    /// The saved tabs; a Terminal tab comes back only while the drawer still holds it.
+    fn load(terminal: &Entity<TerminalDrawer>, cx: &mut App) -> HashMap<String, PanelState> {
+        let saved = crate::settings::store::client_value(STATE_KEY, cx);
+        let drawer = terminal.read(cx);
+        saved
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, value)| {
+                let surfaces: Vec<Surface> = value["surfaces"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|id| Surface::from_id(id.as_str()?))
+                    .filter(|surface| match surface {
+                        Surface::Terminal(id) => drawer.has_panel(key, id),
+                        _ => true,
+                    })
+                    .collect();
+                let active = value["activeSurfaceId"]
+                    .as_str()
+                    .and_then(Surface::from_id)
+                    .filter(|surface| surfaces.contains(surface))
+                    .or_else(|| surfaces.first().cloned());
+                let state = PanelState {
+                    open: value["isOpen"].as_bool().unwrap_or(false) && !surfaces.is_empty(),
+                    maximized: false,
+                    surfaces,
+                    active,
+                };
+                Some((key.clone(), state))
+            })
+            .collect()
+    }
+
+    /// Saves the tabs when they changed; threads without tabs are left out.
+    fn persist(&self, cx: &mut App) {
+        let value: Map<String, Value> = self
+            .threads
+            .iter()
+            .filter(|(_, state)| !state.surfaces.is_empty())
+            .map(|(key, state)| {
+                let state = serde_json::json!({
+                    "isOpen": state.open,
+                    "activeSurfaceId": state.active.as_ref().map(Surface::id),
+                    "surfaces": state.surfaces.iter().map(Surface::id).collect::<Vec<_>>(),
+                });
+                (key.clone(), state)
+            })
+            .collect();
+        let value = Value::Object(value);
+        if crate::settings::store::client_value(STATE_KEY, cx) != value {
+            crate::settings::store::set_client(vec![(STATE_KEY.into(), value)], cx);
         }
     }
 
@@ -228,6 +307,7 @@ impl RightPanel {
         };
         update(self.threads.entry(key).or_default());
         self.add_menu_open = false;
+        self.persist(cx);
         self.sync(cx);
     }
 
