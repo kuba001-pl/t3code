@@ -882,12 +882,16 @@ pub async fn list_issues(api: &Api, target: &Target, input: &ListInput) -> Track
 
 pub async fn get_issue(api: &Api, target: &Target) -> TrackerResult {
     let identifier = require_identifier("getIssue", &target.key)?;
-    let (issue, me) = tokio::join!(read_issue(api, &identifier, COMMENTS_PAGE), viewer(api));
-    let Some(issue) = issue? else {
-        return Err(not_found("getIssue"));
-    };
+    // A missing issue stops the viewer read rather than waiting for it, as in Node.
+    let (issue, me) = tokio::try_join!(
+        async {
+            read_issue(api, &identifier, COMMENTS_PAGE)
+                .await?
+                .ok_or_else(|| not_found("getIssue"))
+        },
+        async { Ok(viewer(api).await.ok()) }
+    )?;
     let me = me
-        .ok()
         .map(|data| data["viewer"].clone())
         .filter(Value::is_object);
     let viewer_id = me

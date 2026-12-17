@@ -539,12 +539,17 @@ fn to_issue_detail(result: &Value, status_read: Option<&Value>) -> Option<Value>
         else {
             continue;
         };
-        let mut event = json!({"id": id});
-        for (key, value) in fields.as_object().expect("object") {
-            event[key] = value.clone();
+        // `IssueEvent`'s schema order, which is how Node encodes it.
+        let mut event = json!({
+            "id": id,
+            "kind": fields["kind"],
+            "actor": to_actor(&item["actor"]),
+            "createdAt": created_at,
+            "detail": fields["detail"],
+        });
+        if let Some(reference) = fields.get("reference") {
+            event["reference"] = reference.clone();
         }
-        event["actor"] = to_actor(&item["actor"]);
-        event["createdAt"] = json!(created_at);
         events.push(event);
     }
     let mut detail = to_summary(&issue);

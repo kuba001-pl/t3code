@@ -276,9 +276,9 @@ fn form_template(key: &str, document: &Value) -> Result<Value, ()> {
         "name": name,
         "about": about,
         "title": title.unwrap_or_default(),
+        "body": body,
         "labels": labels,
         "assignees": assignees,
-        "body": body,
     }))
 }
 

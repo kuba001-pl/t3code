@@ -896,14 +896,13 @@ pub async fn get_issue(api: &Api, target: &Target) -> TrackerResult {
                 .collect::<Vec<_>>(),
         )
     };
-    let (issue, page, allowed, me) = tokio::join!(
+    // Like Node's `Effect.all`, a failed issue or comment read stops the others.
+    let (issue, (comments, total), allowed, me) = tokio::try_join!(
         read_issue(api, &key),
         comments_page(api, &key, 0),
-        permissions,
-        myself(api)
-    );
-    let issue = issue?;
-    let (comments, total) = page?;
+        async { Ok(permissions.await) },
+        async { Ok(myself(api).await.ok()) }
+    )?;
     let summary = to_summary(&issue, &origin, total);
     let url = summary["url"].as_str().unwrap_or_default().to_owned();
     let has = |name: &str| {
@@ -914,7 +913,7 @@ pub async fn get_issue(api: &Api, target: &Target) -> TrackerResult {
     let mut detail = summary;
     let extra = json!({
         "body": adf_to_markdown(&issue["fields"]["description"]),
-        "viewer": me.ok().map(|m| to_actor(&m)["login"].clone()),
+        "viewer": me.map(|m| to_actor(&m)["login"].clone()),
         "viewerPermissions": {
             "setState": has("TRANSITION_ISSUES"),
             "comment": has("ADD_COMMENTS"),
@@ -1164,9 +1163,9 @@ pub async fn list_candidates(api: &Api, target: &Target, query: Option<&str>) ->
             Some(_) => Ok((Vec::new(), false)),
         }
     };
-    let (label_page, people) = tokio::join!(label_read, assignable(api, &project, filter));
-    let (names, labels_truncated) = label_page?;
-    let (users, people_truncated) = people?;
+    // Like Node's `Effect.all`, the first failure stops the other read.
+    let ((names, labels_truncated), (users, people_truncated)) =
+        tokio::try_join!(label_read, assignable(api, &project, filter))?;
     Ok(json!({
         "labels": names.iter().filter_map(Value::as_str).filter(|n| !n.trim().is_empty())
             .map(|name| json!({"name": name, "color": null, "description": null})).collect::<Vec<_>>(),

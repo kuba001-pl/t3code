@@ -473,16 +473,74 @@ fn store_detail(key: String, detail: &Value) {
 
 // ----- operations -----
 
+/// `IssueListEntry`'s fields in schema order, which is the order Effect encodes them in.
+const ENTRY_FIELDS: [&str; 17] = [
+    "tracker",
+    "host",
+    "scope",
+    "key",
+    "displayKey",
+    "title",
+    "url",
+    "author",
+    "state",
+    "createdAt",
+    "updatedAt",
+    "closedAt",
+    "assignees",
+    "labels",
+    "commentCount",
+    "projectId",
+    "projectTitle",
+];
+
+/// `IssueDetail`'s fields after the entry's, in schema order.
+const DETAIL_FIELDS: [&str; 13] = [
+    "writable",
+    "capabilities",
+    "viewerPermissions",
+    "states",
+    "viewer",
+    "body",
+    "reactions",
+    "comments",
+    "commentAudiences",
+    "commentsCursor",
+    "commentsUnavailable",
+    "events",
+    "linkedPullRequests",
+];
+
+/// The object's fields in the order `fields` names them, then any others as they were.
+fn in_schema_order<'a>(value: Value, fields: impl IntoIterator<Item = &'a str>) -> Value {
+    let Value::Object(mut map) = value else {
+        return value;
+    };
+    let mut ordered = Map::new();
+    for field in fields {
+        if let Some(v) = map.remove(field) {
+            ordered.insert(field.to_owned(), v);
+        }
+    }
+    ordered.extend(map);
+    Value::Object(ordered)
+}
+
+fn to_entry(project: &Project, item: &Value) -> Value {
+    let mut entry = item.clone();
+    entry["tracker"] = json!(project.tracker);
+    entry["host"] = json!(project.host);
+    entry["scope"] = json!(project.scope);
+    entry["projectId"] = json!(project.shell.id);
+    entry["projectTitle"] = json!(project.shell.title);
+    in_schema_order(entry, ENTRY_FIELDS)
+}
+
 fn to_detail(project: &Project, issue: &Value) -> Value {
-    let mut detail = issue.clone();
-    detail["tracker"] = json!(project.tracker);
-    detail["host"] = json!(project.host);
-    detail["scope"] = json!(project.scope);
-    detail["projectId"] = json!(project.shell.id);
-    detail["projectTitle"] = json!(project.shell.title);
+    let mut detail = to_entry(project, issue);
     detail["writable"] = json!(project.writable);
     detail["capabilities"] = project.capabilities();
-    detail
+    in_schema_order(detail, ENTRY_FIELDS.into_iter().chain(DETAIL_FIELDS))
 }
 
 fn mapped(operation: &'static str) -> impl Fn(TrackerError) -> Value {
@@ -592,6 +650,7 @@ async fn list(state: &SharedState, input: ListRequest) -> IssueResult {
         .iter()
         .map(|(_, p)| (viewer_key(p), Arc::new(OnceCell::new())))
         .collect();
+    let viewer_order: Mutex<Vec<String>> = Mutex::default();
     let limit = input.limit;
     let reads = scopes
         .iter()
@@ -599,6 +658,7 @@ async fn list(state: &SharedState, input: ListRequest) -> IssueResult {
             let continuing = input.cursors.as_ref();
             let cell = viewer_cells.get(&viewer_key(project)).cloned();
             let input = &input;
+            let viewer_order = &viewer_order;
             async move {
                 if let Some(continuing) = continuing
                     && !continuing.contains_key(key)
@@ -611,10 +671,20 @@ async fn list(state: &SharedState, input: ListRequest) -> IssueResult {
                     Ok(None)
                 } else {
                     let cell = cell.expect("viewer cell");
-                    cell.get_or_init(|| project.api.get_viewer(&target))
-                        .await
-                        .clone()
-                        .map(Some)
+                    cell.get_or_init(|| async {
+                        let viewer = project.api.get_viewer(&target).await;
+                        // Node fills `viewers` as each read lands, so that is its order too.
+                        if viewer.is_ok() {
+                            viewer_order
+                                .lock()
+                                .expect("viewer order")
+                                .push(viewer_key(project));
+                        }
+                        viewer
+                    })
+                    .await
+                    .clone()
+                    .map(Some)
                 };
                 let page = match viewer {
                     Err(error) => Err(error),
@@ -638,8 +708,9 @@ async fn list(state: &SharedState, input: ListRequest) -> IssueResult {
         })
         .collect::<Vec<_>>();
     use futures_util::StreamExt;
+    // Node records each scope as its read lands, which orders cursors, viewers and ties.
     let results: Vec<_> = futures_util::stream::iter(reads)
-        .buffered(SCOPE_CONCURRENCY)
+        .buffer_unordered(SCOPE_CONCURRENCY)
         .collect()
         .await;
 
@@ -671,13 +742,7 @@ async fn list(state: &SharedState, input: ListRequest) -> IssueResult {
             Ok(page) => {
                 usable.insert(project.host.clone());
                 for item in page["items"].as_array().into_iter().flatten() {
-                    let mut entry = item.clone();
-                    entry["tracker"] = json!(project.tracker);
-                    entry["host"] = json!(project.host);
-                    entry["scope"] = json!(project.scope);
-                    entry["projectId"] = json!(project.shell.id);
-                    entry["projectTitle"] = json!(project.shell.title);
-                    entries.push(entry);
+                    entries.push(to_entry(&project, item));
                 }
                 if let Some(next) = page["nextCursor"].as_str() {
                     next_cursors.insert(key, json!(next));
@@ -685,25 +750,15 @@ async fn list(state: &SharedState, input: ListRequest) -> IssueResult {
             }
         }
     }
-    let viewers: Map<String, Value> = {
-        let mut keys: Vec<&String> = Vec::new();
-        for (_, project) in &scopes {
-            let key = viewer_cells
-                .get_key_value(&viewer_key(project))
-                .map(|(k, _)| k);
-            if let Some(key) = key
-                && !keys.contains(&key)
-            {
-                keys.push(key);
-            }
-        }
-        keys.into_iter()
-            .filter_map(|key| match viewer_cells[key].get() {
-                Some(Ok(viewer)) => Some((key.clone(), json!(viewer))),
-                _ => None,
-            })
-            .collect()
-    };
+    let viewers: Map<String, Value> = viewer_order
+        .into_inner()
+        .expect("viewer order")
+        .into_iter()
+        .filter_map(|key| match viewer_cells.get(&key).and_then(|c| c.get()) {
+            Some(Ok(viewer)) => Some((key, json!(viewer))),
+            _ => None,
+        })
+        .collect();
     for (host, accounts) in &host_accounts {
         let details: Vec<Option<&String>> = accounts.iter().map(|a| unusable.get(a)).collect();
         let Some((_, summary)) = trackers.iter_mut().find(|(h, _)| h == host) else {
