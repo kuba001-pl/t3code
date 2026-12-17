@@ -2508,6 +2508,8 @@ async fn run_turn(
         for request in pending {
             events.extend(turn.cancel_events(&request));
         }
+    } else if matches!(outcome, Err(acp::AcpError::Rpc { .. })) && !turn.interrupted {
+        events.extend(turn.fail_unstarted_tools());
     }
     events.extend(turn.close_all_text());
     if status == "interrupted" {
