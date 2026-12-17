@@ -741,6 +741,74 @@ fn map_view(view: &SettingsView) -> Option<MapView> {
     })
 }
 
+const MAP_DRAG: &str = "environments-map-drag";
+
+/// A pan in progress: where the press was (window px), the view then, and whether it has moved
+/// past the web's 4px slop.
+#[derive(Clone, Copy)]
+struct MapDrag {
+    x: f32,
+    y: f32,
+    origin: MapView,
+    moved: bool,
+}
+
+fn map_drag(view: &SettingsView) -> Option<MapDrag> {
+    let drag = view.scratch.get(MAP_DRAG)?;
+    let number = |key: &str| drag[key].as_f64().map(|value| value as f32);
+    Some(MapDrag {
+        x: number("x")?,
+        y: number("y")?,
+        origin: MapView {
+            scale: number("scale")?,
+            x: number("ox")?,
+            y: number("oy")?,
+        },
+        moved: drag["moved"].as_bool()?,
+    })
+}
+
+fn put_drag(view: &mut SettingsView, drag: MapDrag) {
+    view.scratch.insert(
+        MAP_DRAG.into(),
+        json!({
+            "x": drag.x, "y": drag.y, "scale": drag.origin.scale,
+            "ox": drag.origin.x, "oy": drag.origin.y, "moved": drag.moved,
+        }),
+    );
+}
+
+/// `onPointerMove` while panning: nothing until the pointer leaves the 4px slop, then the view
+/// follows it. No bounds, like the web.
+fn drag_to(view: &mut SettingsView, x: f32, y: f32, cx: &mut Context<SettingsView>) {
+    let Some(mut drag) = map_drag(view) else {
+        return;
+    };
+    let (dx, dy) = (x - drag.x, y - drag.y);
+    if !drag.moved && dx.hypot(dy) < 4. {
+        return;
+    }
+    if !drag.moved {
+        drag.moved = true;
+        put_drag(view, drag);
+    }
+    view.scratch.insert(
+        MAP_VIEW.into(),
+        json!({
+            "scale": drag.origin.scale,
+            "x": drag.origin.x + dx,
+            "y": drag.origin.y + dy,
+        }),
+    );
+    cx.notify();
+}
+
+fn end_drag(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
+    if view.scratch.remove(MAP_DRAG).is_some() {
+        cx.notify();
+    }
+}
+
 /// `zoomFleetView` about the canvas center, within the web's 0.3x to 2x.
 fn zoom_map(view: &mut SettingsView, factor: f32, cx: &mut Context<SettingsView>) {
     let shown = map_view(view).unwrap_or(MapView {
@@ -769,6 +837,10 @@ fn map_canvas(
     theme: &Theme,
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
+    let (session_settings, session_config) = {
+        let session = view.session.read(cx);
+        (session.server_settings.clone(), session.server_config.clone())
+    };
     let shown = map_view(view).unwrap_or(MapView {
         scale: 1.,
         x: 0.,
@@ -791,9 +863,34 @@ fn map_canvas(
             .child(text)
     };
     let dot = widgets::fade(theme.border, 0.7);
+    let drag = map_drag(view);
+    let dragging = drag.is_some_and(|drag| drag.moved);
+    let entity = cx.entity();
     let dots = gpui_kit::canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
+            // Pointer capture: while a pan is held, moves and the release anywhere in the window
+            // belong to it. Registered only then, so an idle map adds no listeners.
+            if drag.is_some() {
+                let mover = entity.clone();
+                window.on_mouse_event(move |event: &gpui_kit::MouseMoveEvent, phase, _, cx| {
+                    if phase != gpui_kit::DispatchPhase::Capture {
+                        return;
+                    }
+                    if event.pressed_button != Some(gpui_kit::MouseButton::Left) {
+                        mover.update(cx, end_drag);
+                        return;
+                    }
+                    let (x, y) = (f32::from(event.position.x), f32::from(event.position.y));
+                    mover.update(cx, |view, cx| drag_to(view, x, y, cx));
+                });
+                let ender = entity.clone();
+                window.on_mouse_event(move |_: &gpui_kit::MouseUpEvent, phase, _, cx| {
+                    if phase == gpui_kit::DispatchPhase::Capture {
+                        ender.update(cx, end_drag);
+                    }
+                });
+            }
             let step = 27.6 * s;
             if step < 4. {
                 return;
@@ -830,7 +927,15 @@ fn map_canvas(
     )
     .absolute()
     .inset_0();
-    let machine = place(520., 75.)
+    // A node (`data-fleet-item`) is a button: a press there never starts a pan.
+    let node = |element: gpui_kit::Div| {
+        element
+            .cursor_pointer()
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+    };
+    let machine = node(place(520., 75.))
         .flex()
         .items_center()
         .gap(n(8.))
@@ -851,7 +956,11 @@ fn map_canvas(
                 .size(n(28.))
                 .rounded(n(6.))
                 .bg(theme.foreground.opacity(0.031))
-                .child(icon("monitor", n(16.), theme.foreground))
+                .child(icon(
+                    crate::settings::machine_icon(&session_settings, &session_config),
+                    n(16.),
+                    theme.foreground,
+                ))
                 .child(
                     div()
                         .absolute()
@@ -914,7 +1023,7 @@ fn map_canvas(
                 .child("This device"),
         )
         .child(
-            place(89., 82.)
+            node(place(89., 82.))
                 .flex()
                 .items_center()
                 .gap(n(9.))
@@ -935,6 +1044,32 @@ fn map_canvas(
                 ),
         )
         .child(machine)
+        // `cursor-grab`, `cursor-grabbing` while panning; a press on empty canvas starts a pan.
+        .cursor(if dragging {
+            gpui_kit::CursorStyle::ClosedHand
+        } else {
+            gpui_kit::CursorStyle::OpenHand
+        })
+        .on_mouse_down(
+            gpui_kit::MouseButton::Left,
+            cx.listener(|this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                let origin = map_view(this).unwrap_or(MapView {
+                    scale: 1.,
+                    x: 0.,
+                    y: 0.,
+                });
+                put_drag(
+                    this,
+                    MapDrag {
+                        x: f32::from(event.position.x),
+                        y: f32::from(event.position.y),
+                        origin,
+                        moved: false,
+                    },
+                );
+                cx.notify();
+            }),
+        )
         // A pinch or Ctrl + wheel zooms the map; plain scrolling stays the page's.
         .on_scroll(cx.listener(|this, event: &gpui_kit::ScrollEvent, _, cx| {
             if !event.modifiers.control {

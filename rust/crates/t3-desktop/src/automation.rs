@@ -500,51 +500,52 @@ fn run(
             let [x0, y0, x1, y1] = points[..] else {
                 return Err("expected <x0> <y0> <x1> <y1>".into());
             };
-            window.defer(cx, move |window, cx| {
-                use gpui_kit::{
-                    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-                    PlatformInput, point, px,
-                };
-                let at = |t: f32| point(px(x0 + (x1 - x0) * t), px(y0 + (y1 - y0) * t));
-                window.dispatch_event(
-                    PlatformInput::MouseMove(MouseMoveEvent {
-                        position: at(0.),
-                        pressed_button: None,
-                        modifiers: Modifiers::default(),
-                    }),
-                    cx,
-                );
-                window.dispatch_event(
-                    PlatformInput::MouseDown(MouseDownEvent {
-                        button: MouseButton::Left,
-                        position: at(0.),
-                        modifiers: Modifiers::default(),
-                        click_count: 1,
-                        first_mouse: false,
-                    }),
-                    cx,
-                );
-                for step in 1..=10 {
-                    window.dispatch_event(
-                        PlatformInput::MouseMove(MouseMoveEvent {
-                            position: at(step as f32 / 10.),
-                            pressed_button: Some(MouseButton::Left),
-                            modifiers: Modifiers::default(),
-                        }),
-                        cx,
-                    );
+            use gpui_kit::{
+                Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+                PlatformInput, point, px,
+            };
+            let at = move |t: f32| point(px(x0 + (x1 - x0) * t), px(y0 + (y1 - y0) * t));
+            // One event per frame, like a real pointer: a press can arm listeners that only the
+            // next paint registers.
+            let mut events = vec![
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: at(0.),
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                }),
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: at(0.),
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+            ];
+            events.extend((1..=10).map(|step| {
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: at(step as f32 / 10.),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Modifiers::default(),
+                })
+            }));
+            events.push(PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: at(1.),
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }));
+            cx.spawn_in(window, async move |_, cx| {
+                for event in events {
+                    let _ = cx.update(|window, cx| {
+                        window.dispatch_event(event, cx);
+                        window.refresh();
+                    });
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(40))
+                        .await;
                 }
-                window.dispatch_event(
-                    PlatformInput::MouseUp(MouseUpEvent {
-                        button: MouseButton::Left,
-                        position: at(1.),
-                        modifiers: Modifiers::default(),
-                        click_count: 1,
-                    }),
-                    cx,
-                );
-                window.refresh();
-            });
+            })
+            .detach();
         }
         "settings-search" => {
             let settings = workspace.settings.clone().ok_or("settings closed")?;

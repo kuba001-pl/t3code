@@ -31,6 +31,7 @@ pub fn router(state: SharedState) -> Router {
             post(websocket_ticket_for_use),
         )
         .route("/api/auth/pairing-token", post(pairing_token))
+        .route("/api/auth/pairing-links/revoke", post(revoke_pairing_link))
         .route("/api/orchestration/shell", get(orchestration_shell))
         .route("/ws", get(crate::ws::upgrade))
         .merge(crate::device::http::routes())
@@ -505,6 +506,49 @@ async fn pairing_token(
             no_store(json_response(StatusCode::OK, body))
         }
         Err(error) => internal_error("pairing_link_creation_failed", error),
+    }
+}
+
+/// `POST /api/auth/pairing-links/revoke` (`revokePairingLink`, `AuthPairingLinks.revoke`):
+/// `{revoked}` is false for a link already spent, revoked or answered.
+async fn revoke_pairing_link(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let session = match authenticate(&state, &headers).await {
+        Ok(session) => session,
+        Err(failure) => return auth_failure(failure),
+    };
+    if !session.has_scope("access:write") {
+        return scope_required("access:write");
+    }
+    let Some(id) = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|input| input.get("id")?.as_str().map(str::to_owned))
+    else {
+        return schema_error("Expected AuthRevokePairingLinkInput");
+    };
+    let inner = state.clone();
+    let result = state
+        .write(move |connection| {
+            let revoked = connection.execute(
+                "UPDATE auth_pairing_links
+                 SET revoked_at = ?1, connect_denied = requires_connect_approval
+                 WHERE id = ?2 AND revoked_at IS NULL AND consumed_at IS NULL
+                   AND NOT (requires_connect_approval = 1
+                     AND proof_key_thumbprint IN (SELECT proof_key_thumbprint FROM auth_connect_devices))",
+                rusqlite::params![time::now_iso(), id],
+            )? > 0;
+            if revoked {
+                inner.auth.notify_access_changed();
+            }
+            Ok(revoked)
+        })
+        .await;
+    match result {
+        Ok(revoked) => json_response(StatusCode::OK, json!({ "revoked": revoked })),
+        Err(error) => internal_error("pairing_link_revoke_failed", error),
     }
 }
 
