@@ -18,7 +18,7 @@ fn setup_error(instance_id: &str, operation: &str, detail: &str) -> Value {
 }
 
 /// The instance's driver and settings entry, `None` when the registry has no such instance.
-fn instance(providers: &Providers, instance_id: &str) -> Option<(String, Value)> {
+pub(crate) fn instance(providers: &Providers, instance_id: &str) -> Option<(String, Value)> {
     let settings = read_settings(&providers.engine().config.settings_path());
     let placeholders =
         crate::server_config::read_providers(std::path::Path::new("/nonexistent"), &settings);
@@ -153,40 +153,5 @@ pub(crate) fn install(providers: &Providers, tag: &str, input: &Value) -> Result
             )),
             Route::Managed => Err(not_ported(instance_id, "remove-install")),
         },
-    }
-}
-
-/// `ProviderAuthService.getController`: drivers without a sign-in controller refuse every auth
-/// request.
-pub(crate) fn auth(providers: &Providers, tag: &str, input: &Value) -> Value {
-    let instance_id = str_field(input, "instanceId").unwrap_or_default();
-    let operation = match tag {
-        "provider.auth.start" => "start",
-        "provider.auth.respond" => "respond",
-        "provider.auth.complete" => "complete",
-        "provider.auth.cancel" => "cancel",
-        "provider.auth.removeMethod" => "removeMethod",
-        "provider.auth.logout" => "logout",
-        _ => "subscribe",
-    };
-    match instance(providers, instance_id) {
-        None => setup_error(
-            instance_id,
-            operation,
-            "This provider instance is no longer available.",
-        ),
-        Some((driver, _))
-            if matches!(
-                driver.as_str(),
-                "codex" | "claudeAgent" | "cursor" | "antigravity" | "acpRegistry"
-            ) =>
-        {
-            not_ported(instance_id, operation)
-        }
-        Some(_) => setup_error(
-            instance_id,
-            operation,
-            "This provider does not support sign-in in T3 Code.",
-        ),
     }
 }

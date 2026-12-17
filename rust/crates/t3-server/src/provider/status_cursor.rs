@@ -4,6 +4,8 @@
 
 use std::time::Duration;
 
+use std::path::Path;
+
 use serde_json::{Value, json};
 
 use super::cursor::instance_env_value;
@@ -329,25 +331,28 @@ fn snapshot(
     fields
 }
 
-/// `checkCursorProviderStatus` and the usage limits a signed-in account adds.
-pub async fn probe_cursor(instance_id: &str, instance: &Value) -> Value {
-    let uses_api_key =
-        instance_env_value(instance, "CURSOR_API_KEY").is_some_and(|key| !key.trim().is_empty());
-    let mut fields = probe_fields(instance_id, instance).await;
+/// `checkCursorProviderStatus` and the usage limits a signed-in account adds, with the
+/// instance's `CURSOR_API_KEY` or else its Grok Build sign-in (`auth.readApiKey`).
+pub async fn probe_cursor(instance_id: &str, instance: &Value, secrets_dir: &Path) -> Value {
+    let uses_api_key = super::cursor_auth::configured_key(instance).is_some();
+    let key = super::cursor_auth::api_key(secrets_dir, instance_id, instance);
+    let mut fields = probe_fields(instance_id, instance, key.as_deref(), !uses_api_key).await;
     if fields["auth"]["status"] == "authenticated" {
-        fields["usageLimits"] = usage_limits(instance).await;
+        fields["usageLimits"] = usage_limits(instance, key.as_deref()).await;
     }
     fields["setup"] = json!({"canAuthenticate": !uses_api_key, "canInstall": false});
     fields["auth"]["canLogout"] = json!(!uses_api_key);
     fields
 }
 
-async fn probe_fields(instance_id: &str, instance: &Value) -> Value {
+async fn probe_fields(
+    instance_id: &str,
+    instance: &Value,
+    key: Option<&str>,
+    browser: bool,
+) -> Value {
     let config = &instance["config"];
-    let Some(key) = instance_env_value(instance, "CURSOR_API_KEY")
-        .map(|key| key.trim().to_owned())
-        .filter(|key| !key.is_empty())
-    else {
+    let Some(key) = key.map(str::to_owned) else {
         let mut fields = snapshot(
             config,
             None,
@@ -385,8 +390,12 @@ async fn probe_fields(instance_id: &str, instance: &Value) -> Value {
         }
         Some(Err(error)) => {
             eprintln!("cursor: Cursor SDK catalog probe failed");
-            let message = if error.authentication() {
+            let message = if error.authentication() && browser {
+                "Grok Build sign-in expired or was rejected. Sign in again in provider settings."
+            } else if error.authentication() {
                 "Cursor SDK authentication failed. Check CURSOR_API_KEY."
+            } else if error.plan_required() && browser {
+                "Grok Build needs a paid plan to run in T3 Code. Upgrade this account or sign in with a different one."
             } else if error.plan_required() {
                 "Grok Build needs a paid plan to run in T3 Code. Upgrade the account that owns CURSOR_API_KEY or use a key from a paid account."
             } else {
@@ -410,9 +419,15 @@ async fn probe_fields(instance_id: &str, instance: &Value) -> Value {
                 .and_then(|user| user["apiKeyName"].as_str())
                 .map(str::trim)
                 .unwrap_or_default();
-            let mut auth = json!({"status": "authenticated", "type": "api-key",
-                "label": if key_name.is_empty() { "Grok Build API key".to_owned() }
-                    else { format!("Grok Build API key ({key_name})") }});
+            let label = if browser {
+                "Grok Build account".to_owned()
+            } else if key_name.is_empty() {
+                "Grok Build API key".to_owned()
+            } else {
+                format!("Grok Build API key ({key_name})")
+            };
+            let mut auth = json!({"status": "authenticated",
+                "type": if browser { "browser" } else { "api-key" }, "label": label});
             if let Some(email) = email {
                 auth["email"] = json!(email);
             }
@@ -506,8 +521,8 @@ fn clamp_percent(value: f64) -> Value {
     }
 }
 
-/// `readCursorUsageLimits`.
-pub(super) async fn usage_limits(instance: &Value) -> Value {
+/// `readCursorUsageLimits` (`key` is the configured key or the sign-in's).
+pub(super) async fn usage_limits(instance: &Value, key: Option<&str>) -> Value {
     let checked_at = now_iso();
     let read = async {
         let endpoint = str_field(&instance["config"], "apiEndpoint")
@@ -525,9 +540,7 @@ pub(super) async fn usage_limits(instance: &Value) -> Value {
         let mut token = instance_env_value(instance, "CURSOR_AUTH_TOKEN")
             .map(|token| token.trim().to_owned())
             .filter(|token| !token.is_empty());
-        let key = instance_env_value(instance, "CURSOR_API_KEY")
-            .map(|key| key.trim().to_owned())
-            .filter(|key| !key.is_empty());
+        let key = key.map(str::to_owned);
         if token.is_none()
             && let Some(key) = key
         {

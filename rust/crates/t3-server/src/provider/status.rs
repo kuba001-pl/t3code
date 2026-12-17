@@ -280,7 +280,9 @@ impl Status {
             .and_then(|instances| instances.get(instance_id))
             .cloned()
             .unwrap_or(Value::Null);
-        snapshot["usageLimits"] = super::status_cursor::usage_limits(&instance).await;
+        let key = super::cursor_auth::api_key(&self.config.secrets_dir(), instance_id, &instance);
+        snapshot["usageLimits"] =
+            super::status_cursor::usage_limits(&instance, key.as_deref()).await;
         if let Ok(text) = serde_json::to_string_pretty(&snapshot) {
             let _ = std::fs::write(caches.join(format!("{instance_id}.json")), text);
         }
@@ -348,6 +350,7 @@ impl Status {
             } else {
                 self.config.cwd.clone()
             };
+            let secrets_dir = self.config.secrets_dir();
             // The snapshot this probe updates: the last one written, else the pending one.
             let previous = cached_snapshot(&caches, &instance_id)
                 .filter(|cached| {
@@ -356,7 +359,7 @@ impl Status {
                 })
                 .unwrap_or_else(|| placeholder.clone());
             async move {
-                let mut snapshot = probe_instance(placeholder, &instance, &cwd).await;
+                let mut snapshot = probe_instance(placeholder, &instance, &cwd, &secrets_dir).await;
                 let driver = str_field(&snapshot, "driver")
                     .unwrap_or_default()
                     .to_owned();
@@ -390,7 +393,12 @@ impl Status {
     }
 }
 
-async fn probe_instance(placeholder: Value, instance: &Value, cwd: &Path) -> Value {
+async fn probe_instance(
+    placeholder: Value,
+    instance: &Value,
+    cwd: &Path,
+    secrets_dir: &Path,
+) -> Value {
     let config = &instance["config"];
     let driver = str_field(&placeholder, "driver")
         .unwrap_or_default()
@@ -411,7 +419,9 @@ async fn probe_instance(placeholder: Value, instance: &Value, cwd: &Path) -> Val
             "kiro" => super::status_flavors::probe_kiro(instance, cwd).await,
             "pi" => super::status_pi::probe_pi(instance, cwd).await,
             "muse" => super::status_muse::probe_muse(instance, cwd).await,
-            "cursor" => super::status_cursor::probe_cursor(&instance_id, instance).await,
+            "cursor" => {
+                super::status_cursor::probe_cursor(&instance_id, instance, secrets_dir).await
+            }
             "opencode" => super::status_opencode::probe_opencode(&instance_id, instance, cwd).await,
             _ => probe_binary_only(&driver, config, cwd).await,
         }
@@ -920,6 +930,14 @@ async fn probe_codex_client(client: &AcpClient, cwd: &Path) -> Value {
             return fields;
         }
     };
+    let account_info = &account["account"];
+    let authenticated = !account_info.is_null() || account["requiresOpenaiAuth"] == false;
+    if !authenticated {
+        // `probeCodexAppServerProvider` stops at a missing login, before any discovery.
+        return json!({"installed": true, "version": version, "status": "error",
+            "auth": {"status": "unauthenticated"},
+            "message": "Codex is not signed in. Run `codex login`, then try again."});
+    }
     let cwd_text = cwd.display().to_string();
     let (skills, models, config) = tokio::join!(
         client.request("skills/list", json!({"cwds": [cwd_text]})),
@@ -943,10 +961,12 @@ async fn probe_codex_client(client: &AcpClient, cwd: &Path) -> Value {
         },
         client.request("config/read", json!({"includeLayers": false})),
     );
+    // Only a confirmed native route reads the login's quota (`codexRoutesSpendNativeQuota`); an
+    // unread config confirms nothing.
+    let native_usage =
+        config.is_ok() && account["requiresOpenaiAuth"] == true && account_info["type"] != "apiKey";
     let config = config.map(|c| c["config"].clone()).unwrap_or(Value::Null);
-    let account_info = &account["account"];
-    let authenticated = !account_info.is_null() || account["requiresOpenaiAuth"] == false;
-    let rate_limits = if account_info["type"] == "chatgpt" {
+    let rate_limits = if native_usage && account_info["type"] == "chatgpt" {
         client
             .request("account/rateLimits/read", Value::Null)
             .await
@@ -958,15 +978,6 @@ async fn probe_codex_client(client: &AcpClient, cwd: &Path) -> Value {
     fields.insert("installed".into(), json!(true));
     fields.insert("version".into(), json!(version));
     let compat = compatibility_advisory("codex", version.as_deref());
-    if !authenticated {
-        fields.insert("status".into(), json!("error"));
-        fields.insert("auth".into(), json!({"status": "unauthenticated"}));
-        fields.insert(
-            "message".into(),
-            json!("Codex is not signed in. Run `codex login`, then try again."),
-        );
-        return Value::Object(fields);
-    }
     let mut auth = json!({"status": "authenticated"});
     match account_info["type"].as_str() {
         Some("chatgpt") => {
@@ -1341,7 +1352,11 @@ fn claude_reported_models(catalog: &[Value], reported: &[Value]) -> Vec<Value> {
 
 async fn probe_claude(config: &Value, cwd: &Path) -> Value {
     let launch = claude::launch_base(config);
-    let version = match run_version(&launch.binary, cwd, &launch.env).await {
+    // `mergeClaudeProcessEnvironment`: every Claude process carries T3's entrypoint unless the
+    // user's Claude settings name another (already in `launch.env`, which wins).
+    let mut version_env = vec![("CLAUDE_CODE_ENTRYPOINT".to_owned(), "t3-code".to_owned())];
+    version_env.extend(launch.env.iter().cloned());
+    let version = match run_version(&launch.binary, cwd, &version_env).await {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return json!({"installed": false, "version": null, "status": "error",
                 "auth": {"status": "unknown"},
@@ -1658,8 +1673,8 @@ fn acp_discovered_models(setup: &Value) -> Vec<Value> {
     models
 }
 
-/// A local ACP Registry agent's status (`checkAcpRegistryProviderStatus`): the auth-method
-/// discovery `initialize`, then a test session in the server's folder.
+/// A local ACP Registry agent's status (`checkAcpRegistryProviderStatus`): a test session in the
+/// server's folder.
 async fn probe_acp(config: &Value, cwd: &Path) -> Value {
     let command = str_field(config, "commandPath").unwrap_or_default();
     let args: Vec<String> = config["commandArgs"]
@@ -1668,16 +1683,6 @@ async fn probe_acp(config: &Value, cwd: &Path) -> Value {
         .flatten()
         .filter_map(|arg| arg.as_str().map(str::to_owned))
         .collect();
-    let Ok((auth_client, _inbound)) = AcpClient::spawn(command, &args, cwd) else {
-        return json!({"installed": false, "version": null, "status": "error",
-            "auth": {"status": "unknown", "canLogout": false},
-            "setup": {"canInstall": false, "canAuthenticate": false},
-            "message": format!("{command} could not be started.")});
-    };
-    let _ = auth_client
-        .request("initialize", acp_probe_initialize("t3-code-provider-auth"))
-        .await;
-    auth_client.kill().await;
     let Ok((client, _inbound)) = AcpClient::spawn_with(&Spawn {
         command,
         args: &args,

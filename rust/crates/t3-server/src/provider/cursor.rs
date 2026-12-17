@@ -1,7 +1,7 @@
 //! Grok Build sessions over the Cursor Agent SDK (`packages/provider-cursor/src/server/adapter.ts`
 //! `makeCursorAdapterV2` with `CursorAgentSdkProcessRunner`): one Cursor agent per thread, held by
 //! the shared SDK worker (`cursor_worker.rs`); a turn is one SDK run whose interaction updates
-//! `cursor_adapter.rs` maps. The API key is the instance's `CURSOR_API_KEY`.
+//! `cursor_adapter.rs` maps. The API key is the instance's `CURSOR_API_KEY` or its sign-in.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -375,12 +375,20 @@ pub(crate) fn instance_env_value(instance: &Value, name: &str) -> Option<String>
         .or_else(|| std::env::var(name).ok())
 }
 
-/// `auth.requireApiKey` for a configured key (T3's own Grok Build sign-in is not read here).
-fn api_key(instance: &Value) -> Result<String, String> {
-    instance_env_value(instance, "CURSOR_API_KEY")
-        .map(|key| key.trim().to_owned())
-        .filter(|key| !key.is_empty())
-        .ok_or_else(|| "Sign in with Grok Build or add CURSOR_API_KEY in provider settings.".into())
+/// `auth.requireApiKey`: the configured key, else the instance's Grok Build sign-in, and neither
+/// while a sign-in or sign-out is changing it (`withAccess`).
+fn api_key(providers: &Providers, instance_id: &str) -> Result<String, String> {
+    if super::auth::is_changing(providers, instance_id) {
+        return Err(
+            "Grok Build sign-in or sign-out is in progress. Try again after it finishes.".into(),
+        );
+    }
+    super::cursor_auth::api_key(
+        &providers.engine().config.secrets_dir(),
+        instance_id,
+        &instance(providers, instance_id),
+    )
+    .ok_or_else(|| "Sign in with Grok Build or add CURSOR_API_KEY in provider settings.".into())
 }
 
 /// The instance's model catalog: the models its last status probe found.
@@ -666,7 +674,7 @@ async fn open_agent(
     }
     emitted.extend(session.startup_phase_event(Some("launch")));
     let opened = async {
-        let key = api_key(&instance(providers, start.instance_id()))?;
+        let key = api_key(providers, start.instance_id())?;
         let options = agent_options(
             start,
             &catalog(providers, start.instance_id()),

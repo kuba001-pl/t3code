@@ -33,10 +33,9 @@ pub struct Launched {
 impl Orchestrator {
     pub fn new(db: Arc<Db>, config: ServerConfig) -> Arc<Self> {
         let engine = Arc::new(Engine::new(db, config));
-        Arc::new(Self {
-            providers: Arc::new(Providers::new(engine.clone())),
-            engine,
-        })
+        let providers = Arc::new(Providers::new(engine.clone()));
+        crate::provider::auth::warm(&providers);
+        Arc::new(Self { providers, engine })
     }
 
     /// Retires work the previous process left mid-flight, then starts the effect worker.

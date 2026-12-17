@@ -102,6 +102,7 @@ fn unsupported(method: &str) -> AcpError {
     AcpError::Rpc {
         code: -32601,
         message: format!("ACP agent does not advertise {method} support"),
+        data: Value::Null,
     }
 }
 

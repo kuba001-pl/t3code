@@ -1280,7 +1280,7 @@ fn provider_failure(message: &str, code: Option<String>) -> Value {
 /// its cause): the agent process is gone, or it answered with a JSON-RPC error.
 pub fn prompt_failure(kind: FlavorKind, error: &AcpError, exit_status: &str) -> Value {
     match error {
-        AcpError::Rpc { code, message } => request_failure(kind, *code, message),
+        AcpError::Rpc { code, message, .. } => request_failure(kind, *code, message),
         AcpError::Closed | AcpError::Spawn(_) => provider_failure(
             &format!(
                 "The provider process exited{exit_status}. Check the server logs for the provider's output, then retry the turn."
