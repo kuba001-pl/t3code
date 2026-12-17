@@ -569,7 +569,11 @@ fn codex_input(
     use super::attachments as files;
     let dir = providers.engine().config.attachments_dir();
     let mut items = Vec::new();
-    let text = files::text_with_paths(text, &start.attachments, &dir);
+    let text = files::text_with_paths(
+        &super::cursor_skills::codex_skill_mention_text(text),
+        &start.attachments,
+        &dir,
+    );
     if !text.is_empty() {
         items.push(json!({"text": text, "type": "text"}));
     }
