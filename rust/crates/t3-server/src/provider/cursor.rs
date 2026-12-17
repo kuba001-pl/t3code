@@ -277,12 +277,8 @@ impl Sessions {
                 .filter_map(|id| sessions.remove(&id).map(|session| (id, session)))
                 .collect()
         };
-        futures_util::future::join_all(
-            taken
-                .iter()
-                .map(|(_, session)| session.close(&self.pool)),
-        )
-        .await;
+        futures_util::future::join_all(taken.iter().map(|(_, session)| session.close(&self.pool)))
+            .await;
         taken.into_iter().map(|(id, _)| id).collect()
     }
 

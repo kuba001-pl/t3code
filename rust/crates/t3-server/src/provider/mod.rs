@@ -47,6 +47,7 @@ pub mod pi_adapter;
 pub mod pi_launch;
 pub mod pi_rpc;
 mod prompt_commands;
+pub mod reconfigure;
 mod registry_auth;
 pub(crate) mod setup;
 pub mod status;
@@ -276,7 +277,12 @@ pub(crate) struct RunStartContext {
     pub provider_thread: Value,
     pub session_payload: Option<Value>,
     pub cwd: String,
+    /// What the provider reads: the message with its context projected, its sender noted and
+    /// any output instructions.
     pub text: String,
+    /// The message as typed, for slash-command checks.
+    pub raw_text: String,
+    pub context_records: Vec<Value>,
     /// The user message's attachments (`message.attachments`).
     pub attachments: Vec<Value>,
     pub runtime_mode: String,
@@ -385,11 +391,19 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
         .and_then(|payload| parse_payload(&payload).ok())
         .unwrap_or(Value::Null);
     let attachments = attachments::of_message(&message);
-    let text = str_field(&message, "text").unwrap_or_default().to_owned();
+    let raw_text = str_field(&message, "text").unwrap_or_default().to_owned();
+    let context_records = message["context"]["records"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let text = crate::orchestration::handoff::with_sender_note(
+        &message,
+        &crate::orchestration::composer_context::project_for_provider(&raw_text, &context_records),
+    );
     // A turn asked for a result is told its shape and how to hand it back.
     let text = match run.get("outputSchema").filter(|schema| schema.is_object()) {
         Some(schema)
-            if !crate::orchestration::output::is_provider_command(&text, attachments.len()) =>
+            if !crate::orchestration::output::is_provider_command(&raw_text, attachments.len()) =>
         {
             format!(
                 "{text}\n\n{}",
@@ -422,6 +436,8 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
         session_payload,
         cwd,
         text,
+        raw_text,
+        context_records,
         attachments,
         provider_turn_ordinal,
         project_id: str_field(&thread, "projectId")

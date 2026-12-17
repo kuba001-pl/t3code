@@ -7634,6 +7634,7 @@ dependencies = [
  "image",
  "jiff 0.2.46",
  "jpeg-encoder",
+ "markdown",
  "notify",
  "portable-pty",
  "regex",

@@ -65,6 +65,8 @@ impl Providers {
                     session_payload: target.session_payload.clone(),
                     cwd: target.cwd.to_owned(),
                     text: String::new(),
+                    raw_text: String::new(),
+                    context_records: Vec::new(),
                     attachments: Vec::new(),
                     runtime_mode: String::new(),
                     interaction_mode: String::new(),

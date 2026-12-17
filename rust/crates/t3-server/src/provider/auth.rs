@@ -146,7 +146,8 @@ fn lookup(providers: &Providers, instance_id: &str) -> Lookup {
     let Some((driver, entry)) = instance_entry(providers, instance_id) else {
         return Lookup::Missing;
     };
-    let fingerprint = serde_json::json!({"driver": driver, "entry": entry});
+    let fingerprint = serde_json::json!({"driver": driver,
+        "entry": super::reconfigure::runtime_entry(&entry)});
     let controllers = &providers.auth;
     if let Some((built, flow)) = lock(&controllers.by_instance).get(instance_id)
         && *built == fingerprint
@@ -208,6 +209,16 @@ fn lookup(providers: &Providers, instance_id: &str) -> Lookup {
         previous.close();
     }
     Lookup::Controller(built)
+}
+
+/// A reconfigured instance's sign-in controller is closed (ending its flow) and, while the
+/// instance remains, rebuilt.
+pub(crate) fn rebuild(providers: &Arc<Providers>, instance_id: &str) {
+    if let Lookup::Missing = lookup(providers, instance_id)
+        && let Some((_, previous)) = lock(&providers.auth.by_instance).remove(instance_id)
+    {
+        previous.close();
+    }
 }
 
 /// Builds every instance's sign-in controller, as Node's registry does at startup: an ACP agent's
@@ -451,17 +462,86 @@ pub(crate) async fn try_handle_prompt_command(
     Ok(true)
 }
 
-/// `provider.auth.subscribe`.
+impl Controller {
+    fn subscribe(&self, owner: &str) -> tokio::sync::mpsc::Receiver<Vec<Value>> {
+        match self {
+            Self::Flow(flow) => flow.subscribe(owner),
+            Self::Cursor(auth) => auth.subscribe(owner),
+        }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Flow(a), Self::Flow(b)) => Arc::ptr_eq(a, b),
+            (Self::Cursor(a), Self::Cursor(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+/// `provider.auth.subscribe`: the controller's states, moving to the rebuilt controller when a
+/// settings change replaces it, and failing once the instance has none (removed, or a driver
+/// without sign-in). The second receiver carries that failure.
 pub(crate) fn subscribe(
     providers: &Arc<Providers>,
     input: &Value,
     owner: &str,
-) -> Result<tokio::sync::mpsc::Receiver<Vec<Value>>, Value> {
-    let instance_id = text(input, "instanceId").unwrap_or_default();
-    Ok(
-        match controller(providers, instance_id, "subscribe").map_err(|e| e.wire(instance_id))? {
-            Controller::Flow(flow) => flow.subscribe(owner),
-            Controller::Cursor(auth) => auth.subscribe(owner),
-        },
-    )
+    mut settings_changes: tokio::sync::broadcast::Receiver<serde_json::Map<String, Value>>,
+) -> Result<
+    (
+        tokio::sync::mpsc::Receiver<Vec<Value>>,
+        tokio::sync::oneshot::Receiver<Value>,
+    ),
+    Value,
+> {
+    use tokio::sync::broadcast::error::RecvError;
+    let instance_id = text(input, "instanceId").unwrap_or_default().to_owned();
+    let mut current =
+        controller(providers, &instance_id, "subscribe").map_err(|e| e.wire(&instance_id))?;
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    let (failed_tx, failed_rx) = tokio::sync::oneshot::channel();
+    let providers = providers.clone();
+    let owner = owner.to_owned();
+    tokio::spawn(async move {
+        let mut watching = true;
+        loop {
+            let mut states = current.subscribe(&owner);
+            let next = loop {
+                let change = async {
+                    if watching {
+                        settings_changes.recv().await
+                    } else {
+                        std::future::pending().await
+                    }
+                };
+                tokio::select! {
+                    state = states.recv() => match state {
+                        Some(state) => {
+                            if tx.send(state).await.is_err() {
+                                return;
+                            }
+                        }
+                        None => return,
+                    },
+                    change = change => {
+                        if matches!(change, Err(RecvError::Closed)) {
+                            watching = false;
+                            continue;
+                        }
+                        match controller(&providers, &instance_id, "subscribe") {
+                            Ok(next) if !next.same(&current) => break next,
+                            Ok(_) => {}
+                            Err(error) => {
+                                let _ = failed_tx.send(error.wire(&instance_id));
+                                return;
+                            }
+                        }
+                    }
+                    () = tx.closed() => return,
+                }
+            };
+            current = next;
+        }
+    });
+    Ok((rx, failed_rx))
 }

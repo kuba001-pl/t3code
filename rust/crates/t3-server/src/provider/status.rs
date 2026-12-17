@@ -389,6 +389,11 @@ impl Status {
         self.probe(only, true).await
     }
 
+    /// A rebuilt instance's first check: published before its version lookup ends.
+    pub async fn recheck(&self, instance_id: &str) {
+        self.probe(Some(instance_id), false).await;
+    }
+
     async fn probe(&self, only: Option<&str>, requested: bool) -> Vec<Value> {
         let settings = read_settings(&self.config.settings_path());
         let caches = self.config.caches_dir();
@@ -484,8 +489,7 @@ impl Status {
                     &id, &driver, &instance, &npm_cache, None, requested,
                 )
                 .await;
-                super::maintenance::enrich(&mut snapshot, &capabilities, enable_checks, true)
-                    .await;
+                super::maintenance::enrich(&mut snapshot, &capabilities, enable_checks, true).await;
                 shared.finish_enrichment(&id, generation, &snapshot);
             });
             generation

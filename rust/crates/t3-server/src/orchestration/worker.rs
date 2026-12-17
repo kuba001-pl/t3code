@@ -1033,7 +1033,10 @@ async fn execute_steer(orchestrator: &Arc<Orchestrator>, effect: &Claimed) -> Re
             &provider_turn_id,
             &crate::provider::SteerMessage {
                 message_id: message_id.clone(),
-                text: str_field(&message, "text").unwrap_or_default().to_owned(),
+                text: super::handoff::with_sender_note(
+                    &message,
+                    &super::composer_context::message_for_provider(&message),
+                ),
                 attachments: crate::provider::attachments::of_message(&message),
                 model_selection: payload.get("modelSelection").cloned(),
             },
