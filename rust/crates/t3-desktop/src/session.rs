@@ -1386,6 +1386,81 @@ impl Session {
         .detach();
     }
 
+    /// `useOpenInPreferredEditor`: opens a host path (with an optional `:line:col`) in the
+    /// editor last used here, else the first available one in `EDITORS` order.
+    pub fn open_in_editor(&mut self, target: String, cx: &mut Context<Self>) {
+        /// `EDITORS` (`packages/contracts/src/editor.ts`), in order.
+        const EDITORS: [&str; 22] = [
+            "cursor",
+            "trae",
+            "kiro",
+            "vscode",
+            "vscode-insiders",
+            "vscodium",
+            "zed",
+            "antigravity",
+            "idea",
+            "aqua",
+            "clion",
+            "datagrip",
+            "dataspell",
+            "goland",
+            "phpstorm",
+            "pycharm",
+            "rider",
+            "rubymine",
+            "rustrover",
+            "webstorm",
+            "file-manager",
+            "devin",
+        ];
+        let available: Vec<String> = self.server_config["availableEditors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|editor| editor.as_str().map(str::to_owned))
+            .collect();
+        let stored = crate::settings::store::client_value("lastEditor", cx);
+        let editor = stored
+            .as_str()
+            .filter(|editor| available.iter().any(|a| a == editor))
+            .map(str::to_owned)
+            .or_else(|| {
+                EDITORS
+                    .iter()
+                    .find(|editor| available.iter().any(|a| a == *editor))
+                    .map(|editor| (*editor).to_owned())
+            });
+        let Some(editor) = editor else {
+            crate::toast::show(
+                crate::toast::Toast::new(crate::toast::Kind::Error, "Unable to open path")
+                    .description("No available editors found."),
+                cx,
+            );
+            return;
+        };
+        if stored.as_str() != Some(editor.as_str()) {
+            crate::settings::store::set_client(
+                vec![("lastEditor".into(), Value::from(editor.clone()))],
+                cx,
+            );
+        }
+        self.rpc(
+            "shell.openInEditor",
+            serde_json::json!({"cwd": target, "editor": editor}),
+            cx,
+            |_, result, cx| {
+                if let Err(error) = result {
+                    crate::toast::show(
+                        crate::toast::Toast::new(crate::toast::Kind::Error, "Unable to open path")
+                            .description(error),
+                        cx,
+                    );
+                }
+            },
+        );
+    }
+
     /// The first item of a stream (a subscription's snapshot), then unsubscribes.
     pub fn stream_first(
         &mut self,
