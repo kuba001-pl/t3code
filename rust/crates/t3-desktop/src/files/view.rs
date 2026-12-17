@@ -547,6 +547,8 @@ impl FilesPanel {
         let previewing = !is_folder;
         let wrap = self.word_wrap(cx);
         let markdown = name_of(&path).to_ascii_lowercase().ends_with(".md");
+        // `showsRawText`: word wrap only applies to the source view.
+        let raw = text.is_some() && !(markdown && render_markdown(cx));
         let copyable = text
             .as_ref()
             .is_some_and(|text| !text.contents.is_empty() && !text.truncated);
@@ -571,7 +573,7 @@ impl FilesPanel {
                     .children(crumb_elements),
             )
             .child(self.open_in(&path, is_folder, theme, cx))
-            .when(text.is_some(), |row| {
+            .when(raw, |row| {
                 row.child(
                     action(
                         "files-wrap",
@@ -591,13 +593,27 @@ impl FilesPanel {
                 )
             })
             .when(markdown && text.is_some(), |row| {
-                row.child(action(
-                    "files-render",
-                    "eye",
-                    "Show rendered markdown",
-                    Some(false),
-                    theme,
-                ))
+                let rendered = render_markdown(cx);
+                row.child(
+                    action(
+                        "files-render",
+                        if rendered { "code-xml" } else { "eye" },
+                        if rendered {
+                            "Show markdown source"
+                        } else {
+                            "Show rendered markdown"
+                        },
+                        Some(rendered),
+                        theme,
+                    )
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        crate::settings::store::set_client(
+                            vec![("renderMarkdown".into(), serde_json::Value::from(!rendered))],
+                            cx,
+                        );
+                        cx.notify();
+                    })),
+                )
             })
             .when(copyable, |row| {
                 row.child(
@@ -1277,7 +1293,15 @@ impl FilesPanel {
             }
         });
         let _ = window;
+        let markdown = self
+            .target
+            .path
+            .as_deref()
+            .is_some_and(|path| name_of(path).to_ascii_lowercase().ends_with(".md"));
         match state {
+            Some(Body::Text(text)) if markdown && render_markdown(cx) => {
+                rendered_markdown(&text, &theme)
+            }
             Some(Body::Text(text)) => self.code(&text, &theme, window, cx),
             Some(Body::Image(picture)) => self.image(&picture, &theme, cx),
             Some(Body::Error(message, attempted)) => {
@@ -1426,6 +1450,43 @@ struct RowState {
     hovered: bool,
     /// The 1-based guide level drawn solid.
     solid: Option<usize>,
+}
+
+/// `t3code.renderMarkdown`: markdown files open rendered instead of as source.
+fn render_markdown(cx: &mut gpui_kit::App) -> bool {
+    crate::settings::store::client_value("renderMarkdown", cx)
+        .as_bool()
+        .unwrap_or(false)
+}
+
+/// `ChunkedMarkdown`: the chat's markdown in a `max-w-4xl px-6` column, 6px gutters each side.
+fn rendered_markdown(text: &Text, theme: &Theme) -> AnyElement {
+    div()
+        .id("files-markdown")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .px(px(6.))
+        .py_5()
+        .child(
+            div()
+                .mx_auto()
+                .max_w(px(896.))
+                .px_6()
+                .pb_5()
+                .text_sm()
+                .text_color(theme.foreground)
+                .child(
+                    gpui_kit::component::text::TextView::markdown(
+                        "files-markdown-text",
+                        text.contents.clone(),
+                    )
+                    .style(crate::thread_view::chat_markdown_style(theme))
+                    .inline_code_style(crate::thread_view::inline_code_style(theme))
+                    .markdown_extensions(crate::code_block::extensions()),
+                ),
+        )
+        .into_any_element()
 }
 
 /// CSS `break-all`: a zero-width space after each character lets the wrap fall anywhere.

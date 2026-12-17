@@ -806,7 +806,7 @@ fn user_message(item: &TurnItem, session: &Session, theme: &Theme) -> AnyElement
 
 /// `ChatMarkdown` typography: 14px body with 10.4px paragraph gaps, 18px semibold `h2`,
 /// borderless tables with a semibold header, 13px code blocks.
-fn chat_markdown_style(theme: &Theme) -> TextViewStyle {
+pub fn chat_markdown_style(theme: &Theme) -> TextViewStyle {
     // Cells pad 12px on both sides but the web's first and last columns sit flush with the text
     // column (`th:first-child { padding-left: 0 }`): the table hangs 12px out on each side.
     let mut table = StyleRefinement::default()
@@ -856,7 +856,7 @@ pub fn table_rule(theme: &Theme) -> gpui_kit::Hsla {
     theme.border.opacity(0.6)
 }
 
-fn inline_code_style(theme: &Theme) -> StyleRefinement {
+pub fn inline_code_style(theme: &Theme) -> StyleRefinement {
     StyleRefinement::default()
         .bg(theme.foreground.opacity(0.1))
         .rounded(px(4.))
