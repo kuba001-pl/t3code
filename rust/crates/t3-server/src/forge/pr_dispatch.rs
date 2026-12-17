@@ -78,7 +78,7 @@ fn diff_file_input(payload: &Value) -> Result<(), Reply> {
 }
 
 /// `pullRequestsReviewGuide`: the stored guide and the current head (`PullRequestReviewGuideService.get`).
-async fn review_guide(state: &SharedState, reference: &Ref) -> Result<Value, Value> {
+pub(crate) async fn review_guide(state: &SharedState, reference: &Ref) -> Result<Value, Value> {
     let key = guide_key(state, reference).await?;
     let (guide, detail) = tokio::join!(
         stored_guide(state, &key),

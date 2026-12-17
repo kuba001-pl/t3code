@@ -1136,6 +1136,158 @@ pub async fn pull_request_list(state: &SharedState, caller: &Caller, args: &Valu
     }))
 }
 
+/// The `message` of a `resolveTarget` failure.
+fn target_error_message(error: &Value) -> String {
+    match error["_tag"].as_str().unwrap_or_default() {
+        "PullRequestUrlInvalidError" => "This is not a recognised pull request URL. For other HTTP(S) URLs, also pass repository and number.".into(),
+        "PullRequestTargetIncompleteError" => "Pass either url, or both repository and number.".into(),
+        "PullRequestHostRequiredError" => "This thread's project has no recognised remote. Pass host or url.".into(),
+        "PullRequestUrlUnavailableError" => "This thread's project is on a host with no known pull request URL shape. Pass url.".into(),
+        _ => "Pass repository as owner/repo, without the host.".into(),
+    }
+}
+
+/// A project as `projectForPullRequest` reads it.
+struct Project {
+    id: String,
+    identity: Option<Value>,
+}
+
+/// `ownPullRequestRepositories` keys: the primary repository, then an `origin` fork on its host.
+fn own_repositories(identity: &Value) -> Vec<Key> {
+    let (host, _) = project_host(Some(identity));
+    let Some(host) = host else {
+        return Vec::new();
+    };
+    let path_of = |key: &str| key.split_once('/').map(|(_, path)| path.to_owned());
+    let mut keys = Vec::new();
+    if let Some(path) = identity["canonicalKey"].as_str().and_then(path_of) {
+        keys.push(normalize_key(&host, &path, 1, None, None));
+    }
+    let primary_host = identity["canonicalKey"]
+        .as_str()
+        .and_then(|key| key.split('/').next());
+    if let Some(origin) = identity["origin"].as_object()
+        && origin.get("remoteUrl").is_some_and(Value::is_string)
+        && let Some(key) = origin.get("canonicalKey").and_then(Value::as_str)
+        && key.split('/').next() == primary_host
+        && let Some(path) = path_of(key).filter(|path| !path.is_empty())
+    {
+        keys.push(normalize_key(&host, &path, 1, None, None));
+    }
+    keys
+}
+
+/// `projectForPullRequest`.
+fn project_for<'a>(
+    projects: &'a [Project],
+    host: &str,
+    repository: &str,
+    preferred: Option<&'a Project>,
+) -> Option<&'a Project> {
+    let wanted = normalize_key(host, repository, 1, None, None);
+    let matches = |project: &Project| {
+        project.identity.as_ref().is_some_and(|identity| {
+            own_repositories(identity)
+                .iter()
+                .any(|key| key.host == wanted.host && key.repository == wanted.repository)
+        })
+    };
+    if let Some(preferred) = preferred
+        && matches(preferred)
+    {
+        return Some(preferred);
+    }
+    projects.iter().find(|project| matches(project))
+}
+
+async fn known_projects(state: &SharedState) -> Vec<Project> {
+    let rows = crate::forge::pull_requests::project_rows(state, None).await;
+    let mut projects = Vec::with_capacity(rows.len());
+    for row in rows {
+        projects.push(Project {
+            identity: crate::forge::identity::resolve(&row.workspace_root).await,
+            id: row.project_id,
+        });
+    }
+    projects
+}
+
+pub async fn read_pull_request_guide(
+    state: &SharedState,
+    caller: &Caller,
+    args: &Value,
+) -> ToolResult {
+    require_capability(state, caller)?;
+    let caller_thread = match &caller.thread {
+        Some(thread) => access::shell(state, &thread.thread_id).await.ok().flatten(),
+        None => None,
+    };
+    let known = known_projects(state).await;
+    let caller_project = caller_thread
+        .as_ref()
+        .and_then(|thread| thread["projectId"].as_str())
+        .and_then(|id| known.iter().find(|project| project.id == id));
+    let url_project = match (
+        text(args, "url"),
+        text(args, "host"),
+        text(args, "repository"),
+    ) {
+        (None, Some(host), Some(repository)) => {
+            project_for(&known, host, repository, caller_project).or(caller_project)
+        }
+        _ => caller_project,
+    };
+    let target = resolve_target(args, url_project.and_then(|p| p.identity.as_ref())).map_err(
+        |error| json!({"_tag": "PullRequestGuideFailedError", "detail": target_error_message(&error)}),
+    )?;
+    let own = project_for(
+        &known,
+        &target.key.host,
+        &target.key.repository,
+        caller_project,
+    );
+    let Some(project) = own.or(caller_project) else {
+        return Err(json!({
+            "_tag": "PullRequestProjectNotFoundError",
+            "repository": target.key.repository,
+        }));
+    };
+    let reference = crate::forge::pr_reads::Ref {
+        project_id: project.id.clone(),
+        host: Some(target.key.host.clone()),
+        repository: target.key.repository.clone(),
+        number: target.key.number,
+        expected_account_id: None,
+    };
+    let result = crate::forge::pr_dispatch::review_guide(state, &reference)
+        .await
+        .map_err(|error| {
+            let unreadable = error["_tag"] == "PullRequestUnavailableError"
+                && matches!(
+                    error["reason"].as_str(),
+                    Some("provider-unsupported" | "repository-without-project")
+                );
+            if own.is_none() && unreadable {
+                json!({"_tag": "PullRequestProjectNotFoundError", "repository": target.key.repository})
+            } else {
+                let detail = error["detail"]
+                    .as_str()
+                    .map_or_else(|| service_error_message(&error), str::to_owned);
+                json!({"_tag": "PullRequestGuideFailedError", "detail": detail})
+            }
+        })?;
+    let stale = !result["guide"].is_null()
+        && !result["currentHeadSha"].is_null()
+        && result["guide"]["headSha"] != result["currentHeadSha"];
+    let mut out = target.identity();
+    out["guide"] = result["guide"].clone();
+    out["run"] = result["run"].clone();
+    out["currentHeadSha"] = result["currentHeadSha"].clone();
+    out["stale"] = json!(stale);
+    ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

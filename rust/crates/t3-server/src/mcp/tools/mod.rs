@@ -111,6 +111,9 @@ fn call<'a>(
                 pull_requests::list_thread_pull_requests(state, caller, &args).await
             }
             "pull_request_list" => pull_requests::pull_request_list(state, caller, &args).await,
+            "read_pull_request_guide" => {
+                pull_requests::read_pull_request_guide(state, caller, &args).await
+            }
             _ => return environment_tools(state, caller, name, &args).await,
         })
     }
