@@ -37,6 +37,13 @@ pub fn extensions() -> MarkdownExtensions {
     EXTENSIONS.clone()
 }
 
+/// [`extensions`] plus the chips a sent message shows for its files, threads, models and skills.
+pub fn message_extensions() -> MarkdownExtensions {
+    static EXTENSIONS: std::sync::LazyLock<MarkdownExtensions> =
+        std::sync::LazyLock::new(|| build().plugin(crate::chips::ChipLinks));
+    EXTENSIONS.clone()
+}
+
 fn build() -> MarkdownExtensions {
     MarkdownExtensions::default()
         .block_parser(|node, _| {

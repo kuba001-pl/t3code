@@ -13,16 +13,21 @@ pub mod acp_flavor;
 pub(crate) mod acp_registry;
 pub(crate) mod acp_registry_manage;
 pub mod attachments;
+pub(crate) mod auth;
+pub(crate) mod auth_flow;
 pub mod child;
 mod rollback;
 pub use rollback::RollbackTarget;
 pub mod claude;
 pub mod claude_adapter;
 mod claude_attachments;
+mod claude_auth;
 pub mod codex;
 pub mod codex_adapter;
+mod codex_auth;
 pub mod cursor;
 pub mod cursor_adapter;
+mod cursor_auth;
 mod cursor_skills;
 pub mod cursor_worker;
 mod handoffs;
@@ -41,6 +46,8 @@ pub mod pi;
 pub mod pi_adapter;
 pub mod pi_launch;
 pub mod pi_rpc;
+mod prompt_commands;
+mod registry_auth;
 pub(crate) mod setup;
 pub mod status;
 mod status_advisory;
@@ -244,6 +251,8 @@ pub struct Providers {
     closing: AtomicBool,
     /// The latest predicted next message per thread.
     pub suggestions: Arc<suggestions::PromptSuggestions>,
+    /// Sign-in controllers by instance (`ProviderAuthService`).
+    pub(crate) auth: auth::AuthControllers,
 }
 
 /// The steering message `providerTurnControl.steer` hands an adapter
@@ -613,6 +622,7 @@ impl Providers {
             mcp: Arc::default(),
             closing: AtomicBool::new(false),
             suggestions: Arc::default(),
+            auth: auth::AuthControllers::default(),
         }
     }
 
@@ -646,6 +656,9 @@ impl Providers {
         let driver = str_field(&start.provider_thread, "driver")
             .unwrap_or("acpRegistry")
             .to_owned();
+        if prompt_commands::handle(self, &start, run_id).await? {
+            return Ok(());
+        }
         // A provider turn keeps the thread's MCP credential alive however long it goes unused.
         self.mcp.touch(&start.thread_id);
         // The baseline lands before the prompt, so the turn's own edits are what it diffs.

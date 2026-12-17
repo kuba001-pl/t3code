@@ -306,6 +306,7 @@ pub fn decide_switch_dispatch(
         status: "starting",
         checkpoint_scope_id: Some(&scope_id),
         now: &now,
+        context: command.extra.get("context").filter(|c| c.is_object()),
     };
     let RunIds { run, node } = start.ids();
     let cwd = match str_field(thread, "worktreePath") {

@@ -7,6 +7,7 @@ mod assets;
 mod automation;
 mod branch_toolbar;
 mod bridge;
+mod chips;
 mod code_block;
 mod composer;
 mod credentials;

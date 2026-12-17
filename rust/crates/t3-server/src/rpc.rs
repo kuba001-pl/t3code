@@ -241,17 +241,32 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
                 Err(error) => Reply::Exit(fail(error)),
             }
         }
-        "provider.auth.subscribe"
-        | "provider.auth.start"
+        "provider.auth.subscribe" => match crate::provider::auth::subscribe(
+            &state.orchestrator.providers,
+            &payload,
+            &session.session_id,
+        ) {
+            Ok(feed) => Reply::Feed(feed),
+            Err(error) => Reply::Exit(fail(error)),
+        },
+        "provider.auth.start"
         | "provider.auth.respond"
         | "provider.auth.complete"
         | "provider.auth.cancel"
         | "provider.auth.removeMethod"
-        | "provider.auth.logout" => Reply::Exit(fail(crate::provider::setup::auth(
-            &state.orchestrator.providers,
-            tag,
-            &payload,
-        ))),
+        | "provider.auth.logout" => {
+            match crate::provider::auth::handle(
+                &state.orchestrator.providers,
+                tag,
+                &payload,
+                &session.session_id,
+            )
+            .await
+            {
+                Ok(value) => success(value),
+                Err(error) => Reply::Exit(fail(error)),
+            }
+        }
         "server.refreshProviders" => {
             let providers = state.orchestrator.providers.status.refresh().await;
             success(json!({"providers": providers}))

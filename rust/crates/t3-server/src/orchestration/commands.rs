@@ -163,6 +163,8 @@ pub(super) struct RunStart<'a> {
     pub status: &'a str,
     pub checkpoint_scope_id: Option<&'a str>,
     pub now: &'a str,
+    /// The message's `OrchestrationMessageContext`, kept on the message and its turn item.
+    pub context: Option<&'a Value>,
 }
 
 pub(super) struct RunIds {
@@ -273,7 +275,7 @@ impl RunStart<'_> {
                 .node(Some(&node))
                 .instance(Some(self.instance_id))
         };
-        vec![
+        let mut events = vec![
             tag(Event::new(
                 self.thread_id,
                 "message.updated",
@@ -321,7 +323,13 @@ impl RunStart<'_> {
                     "attachments": self.attachments,
                 }),
             )),
-        ]
+        ];
+        if let Some(context) = self.context {
+            for event in &mut events {
+                event.payload["context"] = context.clone();
+            }
+        }
+        events
     }
 }
 
@@ -517,6 +525,7 @@ pub fn decide_launch(
         status: "preparing",
         checkpoint_scope_id: None,
         now: &now,
+        context: initial.extra.get("context").filter(|c| c.is_object()),
     };
     let mut run_events = start.events(Some(&strategy));
     if let Some(schema) = initial.extra.get("outputSchema").filter(|s| s.is_object())
@@ -1435,6 +1444,7 @@ pub fn decide_message_dispatch(
         status: "starting",
         checkpoint_scope_id: scope.as_ref().map(|_| scope_id.as_str()),
         now: &now,
+        context: command.extra.get("context").filter(|c| c.is_object()),
     };
     let RunIds { run, node } = start.ids();
     let (mut events, mut effects) = dispatch_preamble(connection, &thread, command, &now)?;

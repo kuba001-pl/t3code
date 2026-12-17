@@ -499,7 +499,10 @@ fn render_row(
     );
     let root = &model.workspace_root;
     let (content, bottom): (AnyElement, gpui_kit::Pixels) = match row {
-        Row::User(item) => (user_message(&detail.rows[*item].item, &theme), px(16.)),
+        Row::User(item) => (
+            user_message(&detail.rows[*item].item, session.read(cx), &theme),
+            px(16.),
+        ),
         Row::Assistant(item) => {
             // Only a finished run's last reply carries the (hover) footer row.
             let item_ref = &detail.rows[*item].item;
@@ -742,7 +745,7 @@ fn render_row(
         .into_any_element()
 }
 
-fn user_message(item: &TurnItem, theme: &Theme) -> AnyElement {
+fn user_message(item: &TurnItem, session: &Session, theme: &Theme) -> AnyElement {
     let TurnItemBody::UserMessage { text, .. } = &item.body else {
         return div().into_any_element();
     };
@@ -760,7 +763,15 @@ fn user_message(item: &TurnItem, theme: &Theme) -> AnyElement {
                 .text_sm()
                 .line_height(BODY_LINE)
                 .text_color(theme.foreground)
-                .child(text.clone()),
+                .child(
+                    TextView::markdown(
+                        ElementId::Name(format!("user-{}", item.base.id).into()),
+                        crate::chips::message_markdown(text, session),
+                    )
+                    .style(chat_markdown_style(theme))
+                    .inline_code_style(inline_code_style(theme))
+                    .markdown_extensions(crate::code_block::message_extensions()),
+                ),
         )
         // The hover-only time and actions row still takes its space (`TimelineUserMessageRow`).
         .child(div().h(px(24.)))

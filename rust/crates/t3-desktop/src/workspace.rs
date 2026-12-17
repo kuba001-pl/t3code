@@ -70,6 +70,7 @@ struct PendingConfirm {
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let session = cx.new(Session::new);
+        cx.set_global(crate::session::SessionHandle(session.clone()));
         let composer = cx.new(|cx| Composer::new(session.clone(), window, cx));
         let sidebar = cx.new(|cx| Sidebar::new(session.clone(), window, cx));
         let branch_toolbar =
