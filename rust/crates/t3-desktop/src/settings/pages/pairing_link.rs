@@ -280,7 +280,10 @@ pub fn render(
                 )
         });
     let note = if chosen.is_empty() {
-        Some(xs_text("Select at least one permission.", theme.destructive))
+        Some(xs_text(
+            "Select at least one permission.",
+            theme.destructive,
+        ))
     } else if chosen.iter().any(|scope| scope == "access:write") {
         Some(xs_text(
             "This client can create or revoke access for other devices.",
@@ -303,7 +306,10 @@ pub fn render(
                     div()
                         .flex()
                         .flex_col()
-                        .child(xs_text("Permissions", theme.foreground).font_weight(FontWeight::MEDIUM))
+                        .child(
+                            xs_text("Permissions", theme.foreground)
+                                .font_weight(FontWeight::MEDIUM),
+                        )
                         .child(xs_text(
                             "Limit what the paired client can do.",
                             theme.muted_foreground,
@@ -419,7 +425,11 @@ mod tests {
             owned(&["access:read"])
         );
         assert_eq!(
-            toggle(&owned(&["terminal:read", "terminal:operate"]), "terminal:operate", false),
+            toggle(
+                &owned(&["terminal:read", "terminal:operate"]),
+                "terminal:operate",
+                false
+            ),
             owned(&["terminal:read"])
         );
     }

@@ -1230,17 +1230,18 @@ impl SettingsView {
                     .mr(px(-2.))
                     .into_any_element()
             });
-            let trigger = widgets::outline_button_with(menu_id.clone(), leading, label, false, theme)
-                .gap_1()
-                .child(icon(
-                    "chevron-down",
-                    px(14.),
-                    fade(theme.muted_foreground, 0.7),
-                ))
-                .on_click(cx.listener({
-                    let menu_id = menu_id.clone();
-                    move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
-                }));
+            let trigger =
+                widgets::outline_button_with(menu_id.clone(), leading, label, false, theme)
+                    .gap_1()
+                    .child(icon(
+                        "chevron-down",
+                        px(14.),
+                        fade(theme.muted_foreground, 0.7),
+                    ))
+                    .on_click(cx.listener({
+                        let menu_id = menu_id.clone();
+                        move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
+                    }));
             let popup = open.then(|| {
                 let rows: Vec<AnyElement> = options
                     .into_iter()

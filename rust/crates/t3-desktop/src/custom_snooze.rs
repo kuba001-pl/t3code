@@ -6,9 +6,10 @@
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, BoxShadow, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    Hsla, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, deferred, div, point, px,
+    AnyElement, App, AppContext as _, BoxShadow, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Render,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, deferred, div, point,
+    px,
 };
 use t3_client::t3_protocol::common::ThreadId;
 
@@ -117,9 +118,8 @@ fn resolve_date(date: (i64, i64, i64), time_text: &str, now_ms: i64) -> Option<S
     if !bytes[..2].iter().chain(&bytes[3..]).all(u8::is_ascii_digit) || hour > 23 || minute > 59 {
         return None;
     }
-    let local = time::days_from_civil(date.0, date.1, date.2) * DAY_MS
-        + hour * 3_600_000
-        + minute * 60_000;
+    let local =
+        time::days_from_civil(date.0, date.1, date.2) * DAY_MS + hour * 3_600_000 + minute * 60_000;
     let wake = local - time::local_offset() * 1000;
     (wake > now_ms).then(|| time::iso_from_ms(wake))
 }
@@ -147,21 +147,22 @@ impl CustomSnooze {
         let clock = format!("{:02}:{:02}", minutes / 60, minutes % 60);
         let time = cx.new(|cx| InputState::new(window, cx).default_value(clock));
         let amount = cx.new(|cx| InputState::new(window, cx).default_value("2"));
-        let subscriptions = [&time, &amount]
-            .into_iter()
-            .map(|input| {
-                cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
-                    match event {
-                        InputEvent::Change => {
-                            this.error = None;
-                            cx.notify();
+        let subscriptions =
+            [&time, &amount]
+                .into_iter()
+                .map(|input| {
+                    cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
+                        match event {
+                            InputEvent::Change => {
+                                this.error = None;
+                                cx.notify();
+                            }
+                            InputEvent::PressEnter { .. } => this.submit(window, cx),
+                            _ => {}
                         }
-                        InputEvent::PressEnter { .. } => this.submit(window, cx),
-                        _ => {}
-                    }
+                    })
                 })
-            })
-            .collect();
+                .collect();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         Self {
@@ -299,7 +300,12 @@ impl CustomSnooze {
             .into_any_element()
     }
 
-    fn date_fields(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn date_fields(
+        &self,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let hover = if theme.is_dark() {
             fade(theme.input, 0.64)
         } else {
@@ -463,7 +469,7 @@ impl CustomSnooze {
                         .text_sm()
                         .line_height(px(20.))
                         .text_color(color)
-                        .when(disabled, |day| day.line_through())
+                        .when(disabled, Styled::line_through)
                         .when(is_selected, |day| day.bg(theme.primary))
                         .when(!is_selected && !disabled, |day| {
                             day.cursor_pointer().hover(move |style| style.bg(accent))
@@ -572,42 +578,46 @@ impl CustomSnooze {
             .unwrap_or(1) as f32;
         let popup = self.unit_open.then(|| {
             deferred(
-                div().absolute().top(px(-3. - 28. * chosen)).left(px(-1.)).child(
-                    crate::ui::popup(theme)
-                        .id("custom-snooze-units")
-                        .w(px(223.))
-                        .p_1()
-                        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.unit_open = false;
-                            cx.notify();
-                        }))
-                        .children(UNITS.iter().map(|(unit, label)| {
-                            let unit = *unit;
-                            div()
-                                .id(SharedString::from(format!("snooze-unit-{label}")))
-                                .flex()
-                                .items_center()
-                                .h(px(28.))
-                                .px_2()
-                                .rounded(px(4.))
-                                .text_sm()
-                                .line_height(px(20.))
-                                .text_color(theme.foreground)
-                                .cursor_pointer()
-                                .when(unit == self.unit, |item| item.bg(accent))
-                                .hover(move |style| style.bg(accent))
-                                .child(*label)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                this.unit = unit;
+                div()
+                    .absolute()
+                    .top(px(-3. - 28. * chosen))
+                    .left(px(-1.))
+                    .child(
+                        crate::ui::popup(theme)
+                            .id("custom-snooze-units")
+                            .w(px(223.))
+                            .p_1()
+                            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                                 this.unit_open = false;
-                                this.error = None;
                                 cx.notify();
                             }))
-                        })),
-                ),
+                            .children(UNITS.iter().map(|(unit, label)| {
+                                let unit = *unit;
+                                div()
+                                    .id(SharedString::from(format!("snooze-unit-{label}")))
+                                    .flex()
+                                    .items_center()
+                                    .h(px(28.))
+                                    .px_2()
+                                    .rounded(px(4.))
+                                    .text_sm()
+                                    .line_height(px(20.))
+                                    .text_color(theme.foreground)
+                                    .cursor_pointer()
+                                    .when(unit == self.unit, |item| item.bg(accent))
+                                    .hover(move |style| style.bg(accent))
+                                    .child(*label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.unit = unit;
+                                        this.unit_open = false;
+                                        this.error = None;
+                                        cx.notify();
+                                    }))
+                            })),
+                    ),
             )
             .with_priority(2)
         });
@@ -778,19 +788,21 @@ impl Render for CustomSnooze {
                 gpui_kit::MouseButton::Left,
                 cx.listener(|_, _, _, cx| cx.emit(CustomSnoozeEvent::Close)),
             )
-            .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
-                match event.keystroke.key.as_str() {
-                    "escape" if this.calendar_open || this.unit_open => {
-                        this.calendar_open = false;
-                        this.unit_open = false;
-                        cx.notify();
+            .on_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    match event.keystroke.key.as_str() {
+                        "escape" if this.calendar_open || this.unit_open => {
+                            this.calendar_open = false;
+                            this.unit_open = false;
+                            cx.notify();
+                        }
+                        "escape" => cx.emit(CustomSnoozeEvent::Close),
+                        "enter" => this.submit(window, cx),
+                        _ => return,
                     }
-                    "escape" => cx.emit(CustomSnoozeEvent::Close),
-                    "enter" => this.submit(window, cx),
-                    _ => return,
-                }
-                cx.stop_propagation();
-            }))
+                    cx.stop_propagation();
+                }),
+            )
             .child(
                 div()
                     .id("custom-snooze-card")

@@ -919,7 +919,10 @@ fn map_canvas(
 ) -> AnyElement {
     let (session_settings, session_config) = {
         let session = view.session.read(cx);
-        (session.server_settings.clone(), session.server_config.clone())
+        (
+            session.server_settings.clone(),
+            session.server_config.clone(),
+        )
     };
     let shown = map_view(view).unwrap_or(MapView {
         scale: 1.,
