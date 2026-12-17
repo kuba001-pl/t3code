@@ -452,7 +452,7 @@ impl TerminalPane {
         cx.notify();
     }
 
-    fn find_bar(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+    fn find_bar(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
         let find = self.find.as_ref()?;
         let theme = theme(cx).clone();
         let query = find.input.read(cx).value();
@@ -465,6 +465,13 @@ impl TerminalPane {
         let no_results = !query.is_empty() && total == 0;
         let nav_disabled = total == 0;
         let hover = theme.accent;
+        // The focused input lifts the border to 18% of the contrast colour.
+        let focused = find.input.read(cx).focus_handle(cx).is_focused(window);
+        let contrast = if theme.is_dark() {
+            gpui_kit::white()
+        } else {
+            gpui_kit::black()
+        };
         let button = |id: &'static str, glyph: &'static str, disabled: bool| {
             div()
                 .id(id)
@@ -488,6 +495,10 @@ impl TerminalPane {
                 div().absolute().top(px(8.)).right(px(8.)).w(width).child(
                     crate::ui::popup(&theme)
                         .id("terminal-find")
+                        .occlude()
+                        // `dropdown-glass` over the terminal: the surface at 18% + 82% × 80%.
+                        .bg(theme.popover.opacity(0.836))
+                        .when(focused, |bar| bar.border_color(contrast.opacity(0.18)))
                         .rounded(px(16.))
                         .flex()
                         .items_center()
@@ -981,7 +992,7 @@ impl Render for TerminalPane {
                 },
             )
         });
-        let find = self.find_bar(cx);
+        let find = self.find_bar(window, cx);
         div()
             .id(gpui_kit::ElementId::Name(
                 format!("terminal-{}", self.key.terminal_id).into(),

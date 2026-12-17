@@ -158,6 +158,7 @@ pub fn render(
             .child(
                 popup(theme)
                     .id("context-menu")
+                    .occlude()
                     .min_w(px(128.))
                     .max_w(px(384.))
                     .p_1()
