@@ -2125,7 +2125,12 @@ mod tests {
         };
         let restored = PanelTerminals::from_json(&panel.to_json()).expect("panel");
         assert_eq!(
-            (restored.id, restored.terminals, restored.active, restored.split),
+            (
+                restored.id,
+                restored.terminals,
+                restored.active,
+                restored.split
+            ),
             (panel.id, panel.terminals, panel.active, panel.split)
         );
     }
