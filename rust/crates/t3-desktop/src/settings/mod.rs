@@ -1314,6 +1314,7 @@ impl SettingsView {
             .child(menu(
                 self,
                 "scope-project",
+                None,
                 selected_project.unwrap_or_else(|| "All projects".into()),
                 project_options,
                 cx,
@@ -1322,6 +1323,7 @@ impl SettingsView {
             .child(menu(
                 self,
                 "scope-environment",
+                on.then_some(machine),
                 if on {
                     environment
                 } else {
@@ -1331,6 +1333,24 @@ impl SettingsView {
                 cx,
             ))
             .into_any_element()
+    }
+}
+
+/// `EnvironmentMachineIcon` for `resolveEnvironmentMachineKind`: the user's
+/// `settings.environmentIcon`, else the detected `environment.platform.machine`, else a server.
+pub fn machine_icon(settings: &Value, config: &Value) -> &'static str {
+    let kind = settings["environmentIcon"]
+        .as_str()
+        .or_else(|| config["environment"]["platform"]["machine"].as_str())
+        .unwrap_or("server");
+    match kind {
+        "cloud" => "cloud",
+        "linux" => "machine-linux",
+        "desktop" => "monitor",
+        "laptop" => "laptop",
+        "mac-mini" => "machine-mac-mini",
+        "mac-studio" => "machine-mac-studio",
+        _ => "server",
     }
 }
 

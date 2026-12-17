@@ -193,6 +193,12 @@ impl Row {
         self
     }
 
+    /// The `status` slot under the description (`pt-0.5 text-xs`, 16px lines).
+    pub fn status(mut self, element: impl IntoElement) -> Self {
+        self.status = Some(element.into_any_element());
+        self
+    }
+
     pub fn reset(mut self, element: Option<AnyElement>) -> Self {
         self.reset = element;
         self
