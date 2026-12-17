@@ -157,7 +157,7 @@ fn project_local(local: &Value, omit_files: bool) -> Value {
     if !files.is_empty() {
         tree["filesDigest"] = json!(files_digest(&files));
     }
-    local
+    status::in_status_order(local)
 }
 
 fn project_event(event: &Value, omit_files: bool) -> Value {

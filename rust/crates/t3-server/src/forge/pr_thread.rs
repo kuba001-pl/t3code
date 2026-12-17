@@ -1012,7 +1012,8 @@ pub async fn prepare(state: &SharedState, input: &Input<'_>) -> Result<Value, Va
             );
         }
     }
-    crate::vcs::broadcaster::get().refresh_in_background(input.cwd);
+    // `Effect.ensuring(invalidateStatus)`: only the handler's success tap refreshes.
+    crate::vcs::status_pr::bump_epoch(input.cwd);
     result
 }
 
