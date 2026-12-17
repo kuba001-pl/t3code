@@ -1,6 +1,7 @@
 //! The diff panel's header row (`headerRow` in `DiffPanel.tsx`): the scope menu with its Turn and
 //! Commits submenus, the base ref picker, the totals, and the view toggles.
 
+use gpui_kit::AnimationExt as _;
 use gpui_kit::Focusable as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -103,6 +104,38 @@ fn ghost_button(
     theme: &Theme,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     tool_colored(id, glyph, false, theme.muted_foreground, theme)
+}
+
+/// `RefreshIcon`: spins (`animate-spin`, 1s linear) only while a refresh is in flight, so an
+/// idle panel schedules no frames.
+fn refresh_button(refreshing: bool, theme: &Theme) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let glyph = icon("refresh-cw", px(14.), theme.muted_foreground);
+    let hover = theme.accent;
+    div()
+        .id("diff-refresh")
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(28.))
+        .rounded(px(8.))
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .map(|button| {
+            if refreshing {
+                button.child(glyph.with_animation(
+                    "diff-refresh-spin",
+                    gpui_kit::Animation::new(std::time::Duration::from_secs(1)).repeat(),
+                    |glyph, delta| {
+                        glyph.with_transformation(gpui_kit::Transformation::rotate(
+                            gpui_kit::percentage(delta),
+                        ))
+                    },
+                ))
+            } else {
+                button.child(glyph)
+            }
+        })
 }
 
 fn tool_colored(
@@ -994,7 +1027,7 @@ pub fn render(
     }
     if is_git {
         right = right.child(
-            ghost_button("diff-refresh", "refresh-cw", theme)
+            refresh_button(refreshing, theme)
                 .tooltip(tip(if refreshing {
                     "Refreshing diff…"
                 } else {
