@@ -10,8 +10,8 @@ use gpui_kit::{
 
 use crate::assets::UI_FONT;
 use crate::composer::Composer;
-use crate::device_panel::DevicePanel;
 use crate::palette::{Palette, PaletteEvent};
+use crate::right_panel::RightPanel;
 use crate::session::{Connection, Selection, Session};
 use crate::sidebar::Sidebar;
 use crate::terminal::drawer::{ConfirmClose, TerminalDrawer, ToggleTerminal};
@@ -19,8 +19,8 @@ use crate::theme::{RADIUS, RADIUS_2XL, RADIUS_XL, SIDEBAR_WIDTH};
 use crate::thread_view::ThreadView;
 use crate::ui::{ButtonKind, button, icon, theme};
 use crate::{
-    NewLocalThread, OpenSettings, PinThread, SettleThread, TogglePalette, ToggleRightPanel,
-    ToggleSidebar, UndoThreadAction,
+    CloseRightPanelSurface, NewLocalThread, OpenSettings, PinThread, SettleThread, ToggleDiff,
+    TogglePalette, ToggleRightPanel, ToggleRightPanelMaximized, ToggleSidebar, UndoThreadAction,
 };
 
 pub struct Workspace {
@@ -34,8 +34,7 @@ pub struct Workspace {
     pub server_input: Entity<InputState>,
     pub pairing_input: Entity<InputState>,
     pub sidebar_open: bool,
-    pub device_panel: Entity<DevicePanel>,
-    pub right_panel_open: bool,
+    pub right_panel: Entity<RightPanel>,
     pub terminal: Entity<TerminalDrawer>,
     /// Driven by the debug automation hook.
     #[cfg_attr(not(automation), allow(dead_code))]
@@ -75,7 +74,18 @@ impl Workspace {
             composer.context_strip = Some(branch_toolbar.clone().into());
         });
         let thread_view = cx.new(|cx| ThreadView::new(session.clone(), composer.clone(), cx));
-        let device_panel = cx.new(|cx| DevicePanel::new(session.clone(), cx));
+        let right_panel = cx.new(|cx| RightPanel::new(session.clone(), window, cx));
+        cx.observe(&right_panel, |this, panel, cx| {
+            let open = panel.read(cx).is_open(cx);
+            this.thread_view_entity.update(cx, |view, cx| {
+                if view.right_panel_open != open {
+                    view.right_panel_open = open;
+                    cx.notify();
+                }
+            });
+            cx.notify();
+        })
+        .detach();
         let server_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:3773"));
         let pairing_input = cx.new(|cx| {
@@ -108,6 +118,13 @@ impl Workspace {
                 if view.terminal_open != open || view.terminal_available != available {
                     view.terminal_open = open;
                     view.terminal_available = available;
+                    cx.notify();
+                }
+            });
+            this.right_panel.update(cx, |panel, cx| {
+                if panel.terminal_open != open || panel.terminal_available != available {
+                    panel.terminal_open = open;
+                    panel.terminal_available = available;
                     cx.notify();
                 }
             });
@@ -147,8 +164,7 @@ impl Workspace {
             server_input,
             pairing_input,
             sidebar_open: true,
-            device_panel,
-            right_panel_open: false,
+            right_panel,
             terminal,
             branch_toolbar,
             confirm: None,
@@ -372,11 +388,7 @@ impl Workspace {
 
     /// The header's right-panel toggle.
     pub fn toggle_right_panel(&mut self, cx: &mut Context<Self>) {
-        self.right_panel_open = !self.right_panel_open;
-        let open = self.right_panel_open;
-        self.device_panel
-            .update(cx, |panel, cx| panel.set_visible(open, cx));
-        cx.notify();
+        self.right_panel.update(cx, RightPanel::toggle);
     }
 
     pub fn pair(&mut self, cx: &mut Context<Self>) {
@@ -566,8 +578,13 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::frames::frame_started();
+        let panel_open = self.right_panel.read(cx).is_open(cx);
+        let panel_maximized = self.right_panel.read(cx).is_maximized(cx);
+        let panel_width = self
+            .right_panel
+            .update(cx, |panel, cx| panel.width(window, cx));
         let connection = self.session.read(cx).connection.clone();
         let theme = theme(cx).clone();
         let root = div()
@@ -612,6 +629,15 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &ToggleRightPanel, _, cx| {
                 this.toggle_right_panel(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDiff, _, cx| {
+                this.right_panel.update(cx, RightPanel::toggle_diff);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleRightPanelMaximized, _, cx| {
+                this.right_panel.update(cx, RightPanel::toggle_maximized);
+            }))
+            .on_action(cx.listener(|this, _: &CloseRightPanelSurface, _, cx| {
+                this.right_panel.update(cx, RightPanel::close_active);
             }))
             .on_action(cx.listener(|this, _: &ToggleTerminal, window, cx| {
                 this.toggle_terminal(window, cx);
@@ -679,7 +705,8 @@ impl Render for Workspace {
                             ),
                         )
                     })
-                    // The chat column: thread, then the terminal drawer across its width.
+                    // The chat column: thread, then the terminal drawer across its width. A
+                    // maximized panel covers it.
                     .child(
                         div()
                             .flex()
@@ -687,6 +714,7 @@ impl Render for Workspace {
                             .flex_1()
                             .h_full()
                             .min_w_0()
+                            .when(panel_open && panel_maximized, Styled::hidden)
                             .child(
                                 self.thread_view
                                     .clone()
@@ -694,16 +722,21 @@ impl Render for Workspace {
                             )
                             .child(self.terminal.clone()),
                     )
-                    .when(self.right_panel_open, |row| {
+                    .when(panel_open, |row| {
                         row.child(
                             div()
-                                .flex_none()
-                                .w(gpui_kit::relative(0.4))
-                                .min_w(px(360.))
                                 .h_full()
+                                .min_w_0()
                                 .border_l_1()
                                 .border_color(theme.border)
-                                .child(self.device_panel.clone()),
+                                .map(|panel| {
+                                    if panel_maximized {
+                                        panel.flex_1()
+                                    } else {
+                                        panel.flex_none().w(panel_width)
+                                    }
+                                })
+                                .child(self.right_panel.clone()),
                         )
                     }),
             ),

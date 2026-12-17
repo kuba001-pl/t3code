@@ -21,6 +21,18 @@ const BY_NAME: &[(&str, &str, &str)] = &[
     ("vite.config.ts", "pierre-vite", "vite"),
 ];
 
+/// Test files (`byFileExtension` in `pierre-icons.ts`): two-part extensions, checked first.
+const TEST_EXT: &[(&str, &str)] = &[
+    ("test.js", "pierre-javascript-test"),
+    ("spec.js", "pierre-javascript-test"),
+    ("test.jsx", "pierre-javascript-test"),
+    ("spec.jsx", "pierre-javascript-test"),
+    ("test.ts", "pierre-typescript-test"),
+    ("spec.ts", "pierre-typescript-test"),
+    ("test.tsx", "pierre-typescript-test"),
+    ("spec.tsx", "pierre-typescript-test"),
+];
+
 /// `(extension, icon, token)`.
 const BY_EXT: &[(&str, &str, &str)] = &[
     ("astro", "pierre-astro", "astro"),
@@ -130,6 +142,12 @@ const COLORS: &[(&str, u32, u32)] = &[
 /// The icon asset and `(light, dark)` colour for a workspace file path.
 pub fn file_icon(path: &str) -> (&'static str, u32, u32) {
     let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    if let Some((_, icon)) = TEST_EXT
+        .iter()
+        .find(|(ext, _)| name.ends_with(&format!(".{ext}")))
+    {
+        return (icon, 0xd5_2c_36, 0xff_67_62);
+    }
     let found = BY_NAME
         .iter()
         .find(|(file, _, _)| *file == name)

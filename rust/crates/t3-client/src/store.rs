@@ -324,6 +324,9 @@ pub struct ThreadDetail {
     pub runs: Vec<Run>,
     pub attempts: Vec<Value>,
     pub runtime_requests: Vec<RuntimeRequest>,
+    /// `projection.checkpoints` and `checkpointScopes`, for turn diffs (the diff panel).
+    pub checkpoints: Vec<Value>,
+    pub checkpoint_scopes: Vec<Value>,
     /// Every turn item received, in arrival order.
     pub items: Vec<TurnItem>,
     /// What the timeline shows, in order.
@@ -343,6 +346,8 @@ impl ThreadDetail {
             runs: projection.runs,
             attempts: projection.attempts,
             runtime_requests: projection.runtime_requests,
+            checkpoints: projection.checkpoints,
+            checkpoint_scopes: projection.checkpoint_scopes,
             items: projection.turn_items,
             rows: projection.visible_turn_items,
             cursor: snapshot.snapshot_sequence,
@@ -425,6 +430,25 @@ impl ThreadDetail {
                     held.id == new.id
                 });
                 ThreadChange { rows, meta: true }
+            }
+            DomainEventBody::Other {
+                event_type,
+                payload,
+            } if event_type == "checkpoint.captured"
+                || event_type == "checkpoint-scope.created" =>
+            {
+                let list = if event_type == "checkpoint.captured" {
+                    &mut self.checkpoints
+                } else {
+                    &mut self.checkpoint_scopes
+                };
+                upsert_by(list, payload, |held, new| {
+                    held.get("id").is_some() && held.get("id") == new.get("id")
+                });
+                ThreadChange {
+                    rows: RowsChange::None,
+                    meta: true,
+                }
             }
             DomainEventBody::Other {
                 event_type,
