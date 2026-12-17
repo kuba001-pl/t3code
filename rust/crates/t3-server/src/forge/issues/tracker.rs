@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 
-use super::{github, gitlab, jira, linear};
+use super::{forgejo, github, gitlab, jira, linear};
 use crate::SharedState;
 
 /// `IssueTrackerError`.
@@ -106,6 +106,7 @@ pub type TrackerResult<T = Value> = Result<T, TrackerError>;
 pub enum Kind {
     GitHub,
     GitLab,
+    Forgejo,
     Linear,
     Jira,
 }
@@ -116,6 +117,7 @@ impl Kind {
         Some(match tracker {
             "github" => Kind::GitHub,
             "gitlab" => Kind::GitLab,
+            "forgejo" => Kind::Forgejo,
             "linear" => Kind::Linear,
             "jira" => Kind::Jira,
             _ => return None,
@@ -139,6 +141,7 @@ impl Kind {
         match self {
             Kind::GitHub => github::capabilities(),
             Kind::GitLab => gitlab::capabilities(),
+            Kind::Forgejo => forgejo::capabilities(),
             Kind::Linear => linear::capabilities(),
             Kind::Jira => jira::capabilities(),
         }
@@ -202,6 +205,7 @@ impl Api {
         match self.kind {
             Kind::GitHub => github::get_viewer(self, target).await,
             Kind::GitLab => gitlab::get_viewer(self, target).await,
+            Kind::Forgejo => forgejo::get_viewer(self, target).await,
             Kind::Linear => linear::get_viewer(self).await,
             Kind::Jira => jira::get_viewer(self).await,
         }
@@ -212,6 +216,7 @@ impl Api {
         match self.kind {
             Kind::GitHub => github::list_issues(self, target, input).await,
             Kind::GitLab => gitlab::list_issues(self, target, input).await,
+            Kind::Forgejo => forgejo::list_issues(self, target, input).await,
             Kind::Linear => linear::list_issues(self, target, input).await,
             Kind::Jira => jira::list_issues(self, target, input).await,
         }
@@ -221,6 +226,7 @@ impl Api {
         match self.kind {
             Kind::GitHub => github::get_issue(self, target).await,
             Kind::GitLab => gitlab::get_issue(self, target).await,
+            Kind::Forgejo => forgejo::get_issue(self, target).await,
             Kind::Linear => linear::get_issue(self, target).await,
             Kind::Jira => jira::get_issue(self, target).await,
         }
@@ -239,6 +245,7 @@ impl Api {
         match self.kind {
             Kind::GitHub => github::get_comments(self, target, cursor).await,
             Kind::GitLab => gitlab::get_comments(self, target, cursor).await,
+            Kind::Forgejo => forgejo::get_comments(self, target, cursor).await,
             Kind::Linear => linear::get_comments(self, target, cursor).await,
             Kind::Jira => jira::get_comments(self, target, cursor).await,
         }
@@ -255,6 +262,7 @@ impl Api {
         match self.kind {
             Kind::GitHub => github::create(self, target, title, body, labels, assignees).await,
             Kind::GitLab => gitlab::create(self, target, title, body, labels, assignees).await,
+            Kind::Forgejo => forgejo::create(self, target, title, body, labels, assignees).await,
             Kind::Linear => linear::create(self, target, title, body, labels, assignees).await,
             Kind::Jira => jira::create(self, target, title, body, labels, assignees).await,
         }
@@ -269,6 +277,7 @@ impl Api {
         match self.kind {
             Kind::GitHub => github::comment(self, target, body).await,
             Kind::GitLab => gitlab::comment(self, target, body).await,
+            Kind::Forgejo => forgejo::comment(self, target, body).await,
             Kind::Linear => linear::comment(self, target, body).await,
             Kind::Jira => jira::comment(self, target, body, audience).await,
         }
@@ -278,6 +287,7 @@ impl Api {
         match self.kind {
             Kind::GitHub => github::update(self, target, input).await,
             Kind::GitLab => gitlab::update(self, target, input).await,
+            Kind::Forgejo => forgejo::update(self, target, input).await,
             Kind::Linear => linear::update(self, target, input).await,
             Kind::Jira => jira::update(self, target, input).await,
         }
@@ -287,6 +297,7 @@ impl Api {
         match self.kind {
             Kind::GitHub => github::set_state(self, target, state).await,
             Kind::GitLab => gitlab::set_state(self, target, state).await,
+            Kind::Forgejo => forgejo::set_state(self, target, state).await,
             Kind::Linear => linear::set_state(self, target, state).await,
             Kind::Jira => jira::set_state(self, target, state).await,
         }
@@ -303,6 +314,9 @@ impl Api {
         match self.kind {
             Kind::GitHub => github::set_reaction(self, target, subject_id, content, reacted).await,
             Kind::GitLab => gitlab::set_reaction(self, target, subject_id, content, reacted).await,
+            Kind::Forgejo => {
+                forgejo::set_reaction(self, target, subject_id, content, reacted).await
+            }
             Kind::Linear => linear::set_reaction(self, target, subject_id, content, reacted).await,
             Kind::Jira => Err(TrackerError::new("jira", "setReaction", "failed", "")),
         }
@@ -312,6 +326,7 @@ impl Api {
         match self.kind {
             Kind::GitHub => github::list_templates(self, target).await,
             Kind::GitLab => gitlab::list_templates(self, target).await,
+            Kind::Forgejo => forgejo::list_templates(self, target).await,
             Kind::Linear => linear::list_templates(self, target).await,
             Kind::Jira => Err(TrackerError::new("jira", "listTemplates", "failed", "")),
         }
@@ -321,6 +336,7 @@ impl Api {
         match self.kind {
             Kind::GitHub => github::list_candidates(self, target).await,
             Kind::GitLab => gitlab::list_candidates(self, target).await,
+            Kind::Forgejo => forgejo::list_candidates(self, target).await,
             Kind::Linear => linear::list_candidates(self, target).await,
             Kind::Jira => jira::list_candidates(self, target, query).await,
         }

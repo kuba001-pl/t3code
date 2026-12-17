@@ -3,6 +3,7 @@
 //! outside a project's own scopes may be read, but every write passes `require_writable`.
 
 mod adf;
+mod forgejo;
 mod github;
 mod gitlab;
 mod jira;
@@ -1135,7 +1136,7 @@ fn canonical_workspace(kind: Kind, issue_url: &Value) -> Option<String> {
     match kind {
         Kind::Linear => linear::parse_issue_url(&url).map(|l| l.workspace),
         Kind::Jira => jira::parse_issue_url(&url).map(|l| l.workspace),
-        Kind::GitHub | Kind::GitLab => None,
+        Kind::GitHub | Kind::GitLab | Kind::Forgejo => None,
     }
 }
 
