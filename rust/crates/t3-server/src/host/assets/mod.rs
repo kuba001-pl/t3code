@@ -4,7 +4,6 @@
 //! Scopes follow `RpcAuthorization.ts`.
 
 pub(crate) mod claim;
-pub mod claims;
 mod decode;
 pub mod favicon;
 mod files;

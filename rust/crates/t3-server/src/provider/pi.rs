@@ -1368,8 +1368,7 @@ async fn interrupt(
 
 /// A request that failed because the Pi process is gone.
 fn pi_exited(error: &str) -> bool {
-    error.ends_with("the process exited.")
-        || error.starts_with("Pi RPC write failed: Broken pipe")
+    error.ends_with("the process exited.") || error.starts_with("Pi RPC write failed: Broken pipe")
 }
 
 /// `scheduleSettleProbe` answered inline: Pi is idle when it is neither streaming, compacting

@@ -1845,7 +1845,7 @@ fn claude_update_channel() -> String {
                 .filter(|channel| *channel == "latest" || *channel == "stable")
                 .map(str::to_owned)
         })
-        .last()
+        .next_back()
         .unwrap_or_else(|| "latest".to_owned())
 }
 
@@ -1940,7 +1940,7 @@ pub(crate) async fn resolve_instance(
             .as_str()
             .map(str::trim)
             .filter(|path| !path.is_empty())
-            .map(|path| super::codex::expand_home(path))
+            .map(super::codex::expand_home)
             .unwrap_or_else(|| default.to_owned())
     };
     let env = super::acp_flavor::instance_env(instance);
@@ -2023,7 +2023,7 @@ pub(crate) async fn instance_capabilities(
     opencode_v2: Option<bool>,
     fresh: bool,
 ) -> Capabilities {
-    let key = format!("{driver}\0{}\0{:?}", instance, opencode_v2);
+    let key = format!("{driver}\0{instance}\0{opencode_v2:?}");
     if !fresh {
         let cache = lock(resolutions());
         if let Some(cached) = cache.get(instance_id)
@@ -2125,7 +2125,7 @@ mod tests {
 
     #[test]
     fn bun_table() {
-        let table = "| Package | Current | Update | Latest | Workspace |\n| pkg | 1.0.0 | 1.0.0 | 2.0.0 * | x |\n";
+        let table = "| Package | Current | Update | Latest |\n| pkg | 1.0.0 | 1.0.0 | 2.0.0 * |\n";
         assert_eq!(bun_outdated_latest(table, "pkg").as_deref(), Some("2.0.0"));
         assert_eq!(
             npm_pack_version("scope-name-1.2.3.tgz\n", "@scope/name").as_deref(),

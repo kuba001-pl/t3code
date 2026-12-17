@@ -101,9 +101,16 @@ pub(super) fn latest_root_provider_thread(
     thread_id: &str,
     instance: &str,
 ) -> Result<Option<Value>, Refusal> {
-    let boundary = Records::load(connection, thread_id).map_err(sql)?.context_boundary();
+    let boundary = Records::load(connection, thread_id)
+        .map_err(sql)?
+        .context_boundary();
     let candidates = provider_threads(connection, thread_id)?;
-    Ok(target_provider_thread(&candidates, thread_id, instance, boundary))
+    Ok(target_provider_thread(
+        &candidates,
+        thread_id,
+        instance,
+        boundary,
+    ))
 }
 
 /// `rootProviderThreadsForProvider(...)[0]`: the instance's latest root provider thread.

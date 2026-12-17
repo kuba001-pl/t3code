@@ -25,9 +25,12 @@ const OPENCODE_SERVER_RESTART_MESSAGE: &str =
     "OpenCode CLI updated. Restart the configured local OpenCode server to use the new version.";
 const CHANGED: &str = "Provider installation changed. Refresh and try again.";
 
-/// Per-instance `updateState` and the version a targeted update asked for.
-fn states() -> &'static Mutex<HashMap<String, (Value, Option<String>)>> {
-    static STATES: OnceLock<Mutex<HashMap<String, (Value, Option<String>)>>> = OnceLock::new();
+/// An instance's `updateState` and the version a targeted update asked for.
+type UpdateStates = HashMap<String, (Value, Option<String>)>;
+
+/// Per-instance update states.
+fn states() -> &'static Mutex<UpdateStates> {
+    static STATES: OnceLock<Mutex<UpdateStates>> = OnceLock::new();
     STATES.get_or_init(Mutex::default)
 }
 
@@ -630,7 +633,7 @@ async fn run_update(
             None,
             Some(message),
             None,
-        ))
+        ));
     };
     let finish = |status: &str, message: &str, output: Option<String>| {
         set(update_state(

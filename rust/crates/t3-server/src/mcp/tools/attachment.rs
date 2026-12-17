@@ -91,7 +91,7 @@ fn resolve_references(requested: &[Value], stored: &[Value]) -> Result<Vec<Value
     requested
         .iter()
         .map(|attachment| {
-            if crate::host::assets::claims::is_pending_upload(attachment) {
+            if crate::host::assets::claim::is_pending(attachment) {
                 return Ok(attachment.clone());
             }
             stored
@@ -112,7 +112,7 @@ fn resolve_references(requested: &[Value], stored: &[Value]) -> Result<Vec<Value
 #[allow(clippy::too_many_lines)]
 pub async fn send(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
     use super::access;
-    use crate::host::assets::claims;
+    use crate::host::assets::claim;
     let named = str_field(args, "threadId");
     access::writes_threads(state, caller, &[named]).await?;
     let context = access::read_caller(state, caller).await?;
@@ -152,7 +152,7 @@ pub async fn send(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
     }
     let requested: Vec<Value> = args["attachments"].as_array().cloned().unwrap_or_default();
     let stored: Vec<Value> =
-        if requested.iter().all(claims::is_pending_upload) {
+        if requested.iter().all(claim::is_pending) {
             Vec::new()
         } else {
             super::send::rows(
@@ -171,10 +171,10 @@ pub async fn send(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
     let dir = state.config.attachments_dir();
     let claimed = {
         let (dir, thread, attachments) = (dir.clone(), thread_id.clone(), attachments.clone());
-        tokio::task::spawn_blocking(move || claims::claim_pending(&dir, &thread, &attachments))
+        tokio::task::spawn_blocking(move || claim::claim_pending(&dir, &thread, &attachments))
             .await
             .map_err(|_| access::unavailable())?
-            .map_err(|message| failure("orchestration_error", &message))?
+            .map_err(|error| failure("orchestration_error", &error.0))?
     };
     let steerable = super::send::steerable_run(state, &thread_id).await?;
     let dispatch_mode = match &steerable {
@@ -199,7 +199,7 @@ pub async fn send(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
     if let Err(error) = state.orchestrator.dispatch_json(command).await {
         return Err(match error {
             crate::orchestration::engine::CommitError::Refused(refusal) => {
-                claims::release(&claimed.paths);
+                claim::release(&claimed.claimed_paths);
                 if refusal.0.is_empty() {
                     access::unavailable()
                 } else {
@@ -220,22 +220,11 @@ pub async fn send(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
     .await?
     .pop()
     .unwrap_or_default();
-    let mut kept: Vec<std::path::PathBuf> = Vec::new();
-    for attachment in message["attachments"].as_array().into_iter().flatten() {
-        if let Some(path) = claims::resolve_path(&dir, attachment) {
-            let mut extract = path.as_os_str().to_owned();
-            extract.push(".txt");
-            kept.push(std::path::PathBuf::from(extract));
-            kept.push(path);
-        }
-    }
-    let unused: Vec<std::path::PathBuf> = claimed
-        .paths
-        .iter()
-        .filter(|path| !kept.contains(path))
+    let accepted = message["attachments"]
+        .as_array()
         .cloned()
-        .collect();
-    claims::release(&unused);
+        .unwrap_or_default();
+    claim::release_unused(&dir, &claimed.claimed_paths, &accepted);
     let run_id = str_field(&message, "runId").unwrap_or_default().to_owned();
     let run = super::send::rows(
         state,
