@@ -81,6 +81,11 @@ pub struct DraftRestored {
     pub text: String,
 }
 
+/// The app's session, for renderers that have only `App` (message chips).
+pub struct SessionHandle(pub Entity<Session>);
+
+impl gpui_kit::Global for SessionHandle {}
+
 pub struct Session {
     pub connection: Connection,
     pub server_url: Option<SharedString>,
@@ -710,6 +715,7 @@ impl Session {
         &mut self,
         text: String,
         model: Option<ModelSelection>,
+        context: Option<Value>,
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.can_send() {
@@ -727,15 +733,19 @@ impl Session {
         let selection = self.selection.clone();
         match selection.clone() {
             Selection::Thread(thread_id) => {
+                // `useComposerSend`: the model the composer shows, the title seed and the
+                // context records the prompt still references ride on every send.
                 let mut dispatch = MessageDispatch::new(thread_id, text.clone());
-                let current = self
-                    .thread
-                    .read(cx)
-                    .detail
-                    .as_ref()
-                    .map(|detail| detail.thread.model_selection.clone());
-                if model.is_some() && model != current {
-                    dispatch.model_selection = model;
+                dispatch.model_selection = model.or_else(|| {
+                    self.thread
+                        .read(cx)
+                        .detail
+                        .as_ref()
+                        .map(|detail| detail.thread.model_selection.clone())
+                });
+                dispatch.title_seed = Some(crate::chips::title_seed(&text));
+                if let Some(context) = context {
+                    dispatch.extra.insert("context".into(), context);
                 }
                 self.dispatch(Command::MessageDispatch(dispatch), cx, move |_, cx| {
                     cx.emit(DraftRestored { selection, text });
@@ -751,7 +761,7 @@ impl Session {
                 if self.thread.read(cx).busy {
                     return false;
                 }
-                self.launch(project_id, text, model, cx);
+                self.launch(project_id, text, model, context, cx);
                 true
             }
             Selection::None => false,
@@ -763,19 +773,18 @@ impl Session {
         project_id: ProjectId,
         text: String,
         model: ModelSelection,
+        context: Option<Value>,
         cx: &mut Context<Self>,
     ) {
         let Some(client) = self.client.clone() else {
             return;
         };
         let thread_id = new_id();
-        let title: String = text
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .take(60)
-            .collect();
+        let title = crate::chips::title_seed(&text);
+        let mut message_extra = Extra::new();
+        if let Some(context) = context {
+            message_extra.insert("context".into(), context);
+        }
         let draft = Selection::Draft(project_id.clone());
         let launch = ThreadLaunch {
             command_id: new_id(),
@@ -792,7 +801,7 @@ impl Session {
                 message_id: Some(new_id()),
                 text: text.clone(),
                 attachments: Vec::new(),
-                extra: Extra::new(),
+                extra: message_extra,
             }),
             extra: Extra::new(),
         };

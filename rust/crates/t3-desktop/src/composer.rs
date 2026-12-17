@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use gpui_kit::Focusable as _;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    InlineToken, Input, InputContent, InputEvent, InputState, Textarea, TextareaState,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
@@ -47,8 +49,10 @@ pub struct Composer {
     picker_open: bool,
     /// The draft's branch toolbar (`ComposerSurface.ContextStrip`), set by the workspace.
     pub context_strip: Option<gpui_kit::AnyView>,
-    /// The `@` file menu above the card.
+    /// The trigger menu above the card.
     mentions: Mentions,
+    /// Scrolls the menu's highlighted row into view.
+    mention_list: gpui_kit::ScrollHandle,
     /// The provider tab the picker shows.
     pub picker_provider: Option<String>,
     /// The pending question's request, its draft answers by question id, and the question the
@@ -79,6 +83,7 @@ impl Composer {
                         InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
                         InputEvent::Change => {
                             this.typed_answer(cx);
+                            this.sync_chips(cx);
                             this.follow_mentions(cx);
                             cx.notify();
                         }
@@ -130,6 +135,7 @@ impl Composer {
             picker_open: false,
             context_strip: None,
             mentions: Mentions::default(),
+            mention_list: gpui_kit::ScrollHandle::new(),
             picker_provider: None,
             question_request: None,
             drafts: HashMap::new(),
@@ -143,14 +149,350 @@ impl Composer {
         self.input.update(cx, |input, cx| input.focus(window, cx));
     }
 
-    /// Opens, narrows or closes the `@` menu as the text changes.
+    /// Opens, narrows or closes the trigger menu as the text or caret changes.
     fn follow_mentions(&mut self, cx: &mut Context<Self>) {
         let input = self.input.read(cx);
         let text = input.value().to_string();
         let cursor = input.cursor();
+        let before = self.mentions.trigger.clone();
         if let Some(query) = self.mentions.follow(&text, cursor) {
             self.search_mentions(query, cx);
         }
+        if self.mentions.trigger != before {
+            self.rebuild_items(false, cx);
+        }
+    }
+
+    /// The selected provider's user-invocable skills, as `(name, description)`.
+    fn provider_skills(&self, cx: &App) -> Vec<(String, String)> {
+        let session = self.session.read(cx);
+        self.effective_model(cx)
+            .and_then(|model| {
+                session
+                    .providers
+                    .iter()
+                    .find(|provider| provider.instance_id == model.instance_id)
+            })
+            .map(|provider| {
+                provider
+                    .skills
+                    .iter()
+                    .filter(|skill| {
+                        skill["enabled"].as_bool() != Some(false)
+                            && skill["userInvocable"].as_bool() != Some(false)
+                    })
+                    .filter_map(|skill| {
+                        let name = skill["name"].as_str()?.to_owned();
+                        let description = skill["shortDescription"]
+                            .as_str()
+                            .or(skill["description"].as_str())
+                            .unwrap_or("Run provider skill")
+                            .to_owned();
+                        Some((name, description))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The rows for the open trigger (`useComposerMenuItems`): for `@`, threads, models and
+    /// projects ahead of the workspace's files; `/` commands; `$` skills; `#` pull requests.
+    /// Recomputes the menu rows. The highlight follows its row only while the query is the same
+    /// (results arriving for it); a new query starts again at the top, as the web's does.
+    fn rebuild_items(&mut self, same_query: bool, cx: &mut Context<Self>) {
+        let Some(trigger) = self.mentions.trigger.clone() else {
+            self.mentions.items.clear();
+            return;
+        };
+        let items = match trigger.kind {
+            mentions::Kind::Path => self.path_items(&trigger.query, cx),
+            mentions::Kind::Slash => self.command_items(&trigger, cx),
+            mentions::Kind::Skill => {
+                let query = trigger.query.to_lowercase();
+                let mut matched: Vec<(i64, mentions::Item)> = self
+                    .provider_skills(cx)
+                    .into_iter()
+                    .filter_map(|(name, description)| {
+                        let score = if query.is_empty() {
+                            Some(0)
+                        } else {
+                            mentions::score_query(
+                                &name.to_lowercase(),
+                                &query,
+                                0,
+                                Some(2),
+                                Some(4),
+                                Some(6),
+                                Some(100),
+                                &["-", "_", ":"],
+                                false,
+                            )
+                        }?;
+                        Some((
+                            score,
+                            mentions::Item {
+                                id: format!("skill:{name}"),
+                                label: name.clone(),
+                                kind: mentions::ItemKind::Skill { name, slash: false },
+                                description,
+                            },
+                        ))
+                    })
+                    .collect();
+                matched.sort_by_key(|(score, _)| *score);
+                matched.into_iter().map(|(_, item)| item).collect()
+            }
+            // Needs `pullRequests.list` for a project with a repository; this server's projects
+            // report none, so the menu says pull requests are unavailable, as the web's does.
+            mentions::Kind::PullRequest => Vec::new(),
+        };
+        let keep = same_query
+            .then(|| self.mentions.items.get(self.mentions.highlight))
+            .flatten()
+            .map(|item| item.id.clone());
+        self.mentions.items = items;
+        self.mentions.highlight = keep
+            .and_then(|id| self.mentions.items.iter().position(|item| item.id == id))
+            .unwrap_or(0);
+        mentions::reveal(
+            &self.mention_list,
+            self.mentions.highlight,
+            self.mentions.items.len(),
+        );
+    }
+
+    /// `@`: `matchComposerThreadItems`, `matchComposerModelItems`, `matchComposerProjectItems`,
+    /// then the workspace search's files and folders in server order.
+    fn path_items(&self, raw_query: &str, cx: &App) -> Vec<mentions::Item> {
+        let session = self.session.read(cx);
+        let query = mentions::fold(raw_query);
+        let (thread_limit, project_limit) = mentions::limits();
+        let mut items = Vec::new();
+        if !query.is_empty() {
+            let current = match &session.selection {
+                Selection::Thread(id) => Some(id.clone()),
+                _ => None,
+            };
+            let mut threads: Vec<(f32, i64, &t3_client::t3_protocol::shell::ThreadShell)> = session
+                .shell
+                .threads
+                .values()
+                .filter(|thread| {
+                    crate::palette::searchable(thread) && Some(&thread.id) != current.as_ref()
+                })
+                .filter_map(|thread| {
+                    mentions::score_title(&thread.title, &query)
+                        .map(|score| (score, crate::palette::recent_use(thread), thread))
+                })
+                .collect();
+            threads.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
+            items.extend(
+                threads
+                    .into_iter()
+                    .take(thread_limit)
+                    .map(|(_, _, thread)| mentions::Item {
+                        id: format!("thread:{}", thread.id),
+                        kind: mentions::ItemKind::Thread {
+                            thread_id: thread.id.to_string(),
+                            project_id: thread.project_id.to_string(),
+                            title: thread.title.clone(),
+                        },
+                        label: thread.title.clone(),
+                        description: "Thread".into(),
+                    }),
+            );
+        }
+        let flag = |extra: &serde_json::Map<String, serde_json::Value>, key: &str| {
+            extra.get(key).and_then(serde_json::Value::as_bool) == Some(true)
+        };
+        let candidates: Vec<mentions::ModelCandidate> = session
+            .usable_providers()
+            .flat_map(|provider| {
+                let provider_name = provider
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| provider.instance_id.to_string());
+                provider
+                    .models
+                    .iter()
+                    .filter(move |model| {
+                        !flag(&model.extra, "isLegacy") && !flag(&model.extra, "isUnavailable")
+                    })
+                    .map(move |model| mentions::ModelCandidate {
+                        instance_id: provider.instance_id.to_string(),
+                        slug: model.slug.clone(),
+                        name: model.name.clone(),
+                        short_name: model.short_name.clone(),
+                        sub_provider: model
+                            .extra
+                            .get("subProvider")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                        driver: provider.driver.clone(),
+                        provider_name: provider_name.clone(),
+                    })
+            })
+            .collect();
+        for index in mentions::rank_models(&candidates, raw_query) {
+            let model = &candidates[index];
+            items.push(mentions::Item {
+                id: format!("model:{}:{}", model.instance_id, model.slug),
+                kind: mentions::ItemKind::Model {
+                    instance_id: model.instance_id.clone(),
+                    model: model.slug.clone(),
+                },
+                label: model.name.clone(),
+                description: model
+                    .sub_provider
+                    .clone()
+                    .unwrap_or_else(|| model.provider_name.clone()),
+            });
+        }
+        if !query.is_empty() {
+            let mut projects: Vec<_> = session
+                .shell
+                .projects
+                .iter()
+                .filter(|project| {
+                    let folder = project
+                        .workspace_root
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or_default();
+                    project
+                        .extra
+                        .get("archivedAt")
+                        .is_none_or(serde_json::Value::is_null)
+                        && !flag(&project.extra, "isScratch")
+                        && (mentions::fold(&project.title).contains(&query)
+                            || mentions::fold(folder).contains(&query))
+                })
+                .collect();
+            projects.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+            items.extend(
+                projects
+                    .into_iter()
+                    .take(project_limit)
+                    .map(|project| mentions::Item {
+                        id: format!("project:{}", project.id),
+                        kind: mentions::ItemKind::Path {
+                            path: project.workspace_root.clone(),
+                            directory: true,
+                        },
+                        label: project.title.clone(),
+                        description: project.workspace_root.clone(),
+                    }),
+            );
+        }
+        items.extend(self.mentions.entries.iter().map(mentions::Item::path));
+        items
+    }
+
+    /// `/`: `/model`, then the provider's own commands at the prompt's start
+    /// (`slashCommandItemsForPromptPosition`), ranked by `searchSlashCommandItems`.
+    fn command_items(&self, trigger: &mentions::Trigger, cx: &App) -> Vec<mentions::Item> {
+        let session = self.session.read(cx);
+        let mut items = vec![mentions::Item {
+            id: "slash:model".into(),
+            kind: mentions::ItemKind::Command("model"),
+            label: "/model".into(),
+            description: "Switch response model for this thread".into(),
+        }];
+        let provider = self.effective_model(cx).and_then(|model| {
+            session
+                .providers
+                .iter()
+                .find(|provider| provider.instance_id == model.instance_id)
+        });
+        if let Some(provider) = provider
+            && trigger.start == 0
+        {
+            items.extend(provider.slash_commands.iter().filter_map(|command| {
+                let name = command["name"].as_str()?.to_owned();
+                // T3's own `/clear` replaces the provider's; `/compact` needs the server's say.
+                if name == "clear" || name == "compact" {
+                    return None;
+                }
+                let description = command["description"]
+                    .as_str()
+                    .or(command["input"]["hint"].as_str())
+                    .unwrap_or("Run provider command")
+                    .to_owned();
+                Some(mentions::Item {
+                    id: format!("provider-slash-command:{name}"),
+                    label: format!("/{name}"),
+                    kind: mentions::ItemKind::ProviderCommand(name),
+                    description,
+                })
+            }));
+        }
+        mentions::rank_commands(items, &trigger.query)
+    }
+
+    /// Re-derives the prompt's chips from its text (`collectComposerInlineTokens`), so the
+    /// editor shows each reference as one atomic chip while the text keeps its source.
+    fn sync_chips(&mut self, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().to_string();
+        let skills: Vec<String> = self
+            .provider_skills(cx)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let session = self.session.read(cx);
+        let model_label = |instance: &str, slug: &str| {
+            session
+                .usable_providers()
+                .find(|provider| provider.instance_id == instance)?
+                .models
+                .iter()
+                .find(|model| model.slug == slug)
+                .map(|model| model.name.clone())
+        };
+        let chips = crate::chips::composer_chips(&text, model_label, |name| {
+            skills
+                .iter()
+                .any(|skill| skill == name)
+                .then(|| name.to_owned())
+        });
+        let mut content = InputContent::new(text.clone());
+        for (range, chip, label) in chips {
+            let token =
+                InlineToken::new(chip.id(), text[range.clone()].to_owned()).with_label(label);
+            if let Ok(next) = content.clone().with_token(range, token) {
+                content = next;
+            }
+        }
+        self.input.update(cx, |input, cx| {
+            let _ = input.set_tokens(content, cx);
+        });
+    }
+
+    /// The thread references the prompt still holds, as message context records
+    /// (`referencedThreadContexts` + `buildMessageContext`).
+    fn message_context(&self, text: &str, cx: &App) -> Option<serde_json::Value> {
+        let session = self.session.read(cx);
+        let environment = session.environment_id.clone()?;
+        let mut seen = std::collections::HashSet::new();
+        let records: Vec<serde_json::Value> =
+            crate::chips::composer_chips(&format!("{text} "), |_, _| None, |_| None)
+                .into_iter()
+                .filter_map(|(_, chip, label)| match chip {
+                    crate::chips::Chip::Thread { thread_id } if seen.insert(thread_id.clone()) => {
+                        let label = mentions::context_label(&label, "thread");
+                        Some(serde_json::json!({
+                            "version": 1,
+                            "contextId": format!("thread_{thread_id}"),
+                            "label": label,
+                            "kind": "thread",
+                            "environmentId": environment,
+                            "threadId": thread_id,
+                            "title": label,
+                        }))
+                    }
+                    _ => None,
+                })
+                .collect();
+        (!records.is_empty()).then(|| serde_json::json!({"version": 1, "records": records}))
     }
 
     /// The checkout the thread works in: its worktree, else its project.
@@ -218,32 +560,62 @@ impl Composer {
                         })
                     })
                     .collect();
-                this.mentions.highlight = 0;
+                this.rebuild_items(true, cx);
                 cx.notify();
             });
         }));
     }
 
-    /// Replaces the `@query` with the entry's markdown link and a space.
+    /// Each row's leading icon (`ComposerCommandMenuItem`): file or folder, the speech bubbles
+    /// for threads, the provider's mark for models; commands and skills have none.
+    fn menu_icons(&self, theme: &Theme, cx: &App) -> Vec<Option<AnyElement>> {
+        let session = self.session.read(cx);
+        self.mentions
+            .items
+            .iter()
+            .map(|item| match &item.kind {
+                mentions::ItemKind::Model { instance_id, .. } => {
+                    Some(provider_icon(instance_id, session, px(16.), theme))
+                }
+                _ => mentions::plain_icon(item, theme),
+            })
+            .collect()
+    }
+
+    /// Replaces the trigger with the row's text and a space (`onSelectComposerItem`); `/model`
+    /// clears the trigger and opens the model picker instead.
     fn pick_mention(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(trigger), Some(entry)) = (
+        let (Some(trigger), Some(item)) = (
             self.mentions.trigger.clone(),
-            self.mentions.entries.get(index).cloned(),
+            self.mentions.items.get(index).cloned(),
         ) else {
             return;
         };
         let text = self.input.read(cx).value().to_string();
+        self.mentions.close();
+        let Some(replacement) = item.replacement() else {
+            self.input.update(cx, |input, cx| {
+                input.set_selected_range(trigger.start..trigger.end, cx);
+                input.replace(String::new(), window, cx);
+            });
+            self.rebuild_items(false, cx);
+            if item.kind == mentions::ItemKind::Command("model") {
+                self.set_picker_open(true, window, cx);
+            }
+            cx.notify();
+            return;
+        };
+        // `extendReplacementRangeForTrailingSpace`: a space already after the token is reused.
         let end = if text[trigger.end..].starts_with(' ') {
             trigger.end + 1
         } else {
             trigger.end
         };
-        let replacement = format!("{} ", mentions::file_link(&entry.path));
-        self.mentions.close();
         self.input.update(cx, |input, cx| {
             input.set_selected_range(trigger.start..end, cx);
             input.replace(replacement, window, cx);
         });
+        self.sync_chips(cx);
         self.follow_mentions(cx);
         cx.notify();
     }
@@ -280,10 +652,16 @@ impl Composer {
             return false;
         }
         match key {
-            "up" | "down" if plain => self.mentions.move_highlight(key == "down"),
+            "up" | "down" if plain => {
+                self.mentions.move_highlight(key == "down");
+                mentions::reveal(
+                    &self.mention_list,
+                    self.mentions.highlight,
+                    self.mentions.items.len(),
+                );
+            }
             "enter" | "tab" if plain && !shift => {
-                if self.mentions.highlighted().is_some() {
-                    let index = self.mentions.highlight.min(self.mentions.entries.len() - 1);
+                if let Some(index) = self.mentions.highlighted() {
                     self.pick_mention(index, window, cx);
                 }
             }
@@ -300,6 +678,7 @@ impl Composer {
         self.input
             .update(cx, |input, cx| input.insert(text.to_owned(), window, cx));
         self.typed_answer(cx);
+        self.sync_chips(cx);
         self.follow_mentions(cx);
         cx.notify();
     }
@@ -307,6 +686,9 @@ impl Composer {
     pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.input
             .update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
+        // `set_value` emits no change event: follow the new text's trigger and chips here.
+        self.follow_mentions(cx);
+        self.sync_chips(cx);
     }
 
     /// The model the next send uses: the user's pick, else the open thread's, else the first
@@ -551,9 +933,10 @@ impl Composer {
             return;
         }
         let model = self.effective_model(cx);
+        let context = self.message_context(&text, cx);
         let sent = self
             .session
-            .update(cx, |session, cx| session.send(text, model, cx));
+            .update(cx, |session, cx| session.send(text, model, context, cx));
         if sent {
             self.set_text("", window, cx);
         }
@@ -1495,6 +1878,19 @@ impl Render for Composer {
                     // smallest size) is taken out of the horizontal padding.
                     div().px(px(12.)).pt_4().pb_2().text_sm().child(
                         Textarea::new(&self.input)
+                            .token({
+                                let session = self.session.clone();
+                                move |token, _, cx| {
+                                    let label = token.token().label().to_string();
+                                    let Some(chip) =
+                                        crate::chips::Chip::from_id(token.token().id())
+                                    else {
+                                        return div().child(label).into_any_element();
+                                    };
+                                    let palette = crate::ui::theme(cx).clone();
+                                    crate::chips::render(&chip, &label, session.read(cx), &palette)
+                                }
+                            })
                             .appearance(false)
                             .bordered(false)
                             .xsmall()
@@ -1586,7 +1982,10 @@ impl Render for Composer {
                                     .right_0()
                                     .child(mentions::drawer(
                                         &self.mentions,
+                                        self.menu_icons(&theme, cx),
+                                        self.mentions.empty_text(false),
                                         &theme,
+                                        &self.mention_list,
                                         move |index, window, cx| {
                                             let _ = picker.update(cx, |this, cx| {
                                                 this.pick_mention(index, window, cx);
