@@ -242,8 +242,12 @@ impl DiffPanel {
             Some(menu)
         };
         self.menu_highlight = None;
+        self.sub_highlight = None;
         match self.menu {
-            Some(Menu::Scope) => self.load_commits(cx),
+            Some(Menu::Scope) => {
+                self.focus_menu = true;
+                self.load_commits(cx);
+            }
             Some(Menu::Base) => {
                 self.refs = super::Refs::default();
                 self.load_refs(cx);
@@ -408,29 +412,105 @@ impl DiffPanel {
         choices
     }
 
-    fn on_menu_key(&mut self, event: &KeyDownEvent, count: usize, cx: &mut Context<Self>) {
-        match event.keystroke.key.as_str() {
-            "escape" => {
-                self.menu = None;
-                cx.notify();
-            }
-            "down" if count > 0 => {
-                self.menu_highlight = Some(self.menu_highlight.map_or(0, |h| (h + 1) % count));
-                cx.notify();
-            }
-            "up" if count > 0 => {
-                self.menu_highlight = Some(
-                    self.menu_highlight
-                        .map_or(count - 1, |h| (h + count - 1) % count),
-                );
-                cx.notify();
-            }
-            _ => {}
+    /// The scope menu's rows: Changes, Uncommitted, Latest turn, then the submenus.
+    fn scope_rows(&self) -> Vec<ScopeRow> {
+        let mut rows = vec![
+            ScopeRow::Pick(Choice::Branch),
+            ScopeRow::Pick(Choice::Unstaged),
+            ScopeRow::Pick(Choice::LatestTurn),
+        ];
+        if !self.turns().is_empty() {
+            rows.push(ScopeRow::Sub(Menu::Turns));
         }
+        rows.push(ScopeRow::Sub(Menu::Commits));
+        rows
+    }
+
+    /// `Menu` keys: arrows move the highlight (wrapping), Enter picks or opens, ArrowRight opens
+    /// a submenu on its first row, ArrowLeft returns to the parent row, Escape closes.
+    fn on_menu_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let step = |at: Option<usize>, count: usize, down: bool| {
+            (count > 0).then(|| match (at, down) {
+                (None, true) => 0,
+                (None, false) => count - 1,
+                (Some(at), true) => (at + 1) % count,
+                (Some(at), false) => (at + count - 1) % count,
+            })
+        };
+        let rows = self.scope_rows();
+        let key = event.keystroke.key.as_str();
+        let in_sub =
+            matches!(self.menu, Some(Menu::Turns | Menu::Commits)) && self.sub_highlight.is_some();
+        if in_sub {
+            let count = match self.menu {
+                Some(Menu::Turns) => self.turns().len(),
+                _ => self.commits.list.len(),
+            };
+            match key {
+                "down" | "up" => {
+                    self.sub_highlight = step(self.sub_highlight, count, key == "down")
+                }
+                "left" => self.sub_highlight = None,
+                "enter" | "space" => {
+                    let choice = match (self.menu, self.sub_highlight) {
+                        (Some(Menu::Turns), Some(at)) => self
+                            .turns()
+                            .get(at)
+                            .map(|turn| Choice::Turn(turn.run.clone())),
+                        (_, Some(at)) => self
+                            .commits
+                            .list
+                            .get(at)
+                            .map(|(sha, ..)| Choice::Commit(sha.clone())),
+                        _ => None,
+                    };
+                    if let Some(choice) = choice {
+                        self.select(choice, cx);
+                    }
+                }
+                "escape" => self.menu = None,
+                _ => return,
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        match key {
+            "down" | "up" => {
+                // A submenu row opens on ArrowRight or Enter, not on arrival; moving closes one.
+                self.menu_highlight = step(self.menu_highlight, rows.len(), key == "down");
+                self.menu = Some(Menu::Scope);
+            }
+            "enter" | "space" | "right" => match self.menu_highlight.and_then(|at| rows.get(at)) {
+                Some(ScopeRow::Pick(choice)) if key != "right" => self.select(choice.clone(), cx),
+                Some(ScopeRow::Sub(menu)) => {
+                    self.menu = Some(*menu);
+                    self.sub_highlight = Some(0);
+                }
+                _ => return,
+            },
+            "left" if matches!(self.menu, Some(Menu::Turns | Menu::Commits)) => {
+                self.menu = Some(Menu::Scope);
+            }
+            "escape" => self.menu = None,
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
     }
 }
 
-fn scope_menu(panel: &DiffPanel, theme: &Theme, cx: &mut Context<DiffPanel>) -> AnyElement {
+enum ScopeRow {
+    Pick(Choice),
+    Sub(Menu),
+}
+
+fn scope_menu(
+    panel: &DiffPanel,
+    theme: &Theme,
+    window: &Window,
+    cx: &mut Context<DiffPanel>,
+) -> AnyElement {
     let resolved = panel.resolved(cx);
     let value = match (&resolved, panel.choice(cx)) {
         (Resolved::Turn { latest: true, .. }, _) => "latest",
@@ -439,15 +519,23 @@ fn scope_menu(panel: &DiffPanel, theme: &Theme, cx: &mut Context<DiffPanel>) -> 
         (_, Choice::Commit(_)) => "",
         _ => "branch",
     };
-    let item =
-        |id: &'static str, label: &'static str, choice: Choice, cx: &mut Context<DiffPanel>| {
-            radio_item(id, value == id, false, theme)
-                .child(div().flex_1().child(label))
-                .on_click(cx.listener(move |this, _, _, cx| this.select(choice.clone(), cx)))
-        };
-    let sub = |id: &'static str, label: &'static str, menu: Menu, cx: &mut Context<DiffPanel>| {
+    let highlight = |row: usize| panel.menu_highlight == Some(row);
+    let item = |id: &'static str,
+                label: &'static str,
+                row: usize,
+                choice: Choice,
+                cx: &mut Context<DiffPanel>| {
+        radio_item(id, value == id, highlight(row), theme)
+            .child(div().flex_1().child(label))
+            .on_click(cx.listener(move |this, _, _, cx| this.select(choice.clone(), cx)))
+    };
+    let sub = |id: &'static str,
+               label: &'static str,
+               row: usize,
+               menu: Menu,
+               cx: &mut Context<DiffPanel>| {
         let open = panel.menu == Some(menu);
-        radio_item(id, false, open, theme)
+        radio_item(id, false, open || highlight(row), theme)
             .child(div().flex_1().child(label))
             .child(icon("chevron-right", px(16.), theme.muted_foreground).opacity(0.8))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
@@ -472,7 +560,7 @@ fn scope_menu(panel: &DiffPanel, theme: &Theme, cx: &mut Context<DiffPanel>) -> 
             }
         }))
         .child(
-            item("branch", "Changes", Choice::Branch, cx).on_hover(cx.listener(
+            item("branch", "Changes", 0, Choice::Branch, cx).on_hover(cx.listener(
                 |this, hovered: &bool, _, cx| {
                     if *hovered && this.menu != Some(Menu::Scope) {
                         this.menu = Some(Menu::Scope);
@@ -481,12 +569,19 @@ fn scope_menu(panel: &DiffPanel, theme: &Theme, cx: &mut Context<DiffPanel>) -> 
                 },
             )),
         )
-        .child(item("unstaged", "Uncommitted", Choice::Unstaged, cx))
-        .child(item("latest", "Latest turn", Choice::LatestTurn, cx));
+        .child(item("unstaged", "Uncommitted", 1, Choice::Unstaged, cx))
+        .child(item("latest", "Latest turn", 2, Choice::LatestTurn, cx));
     if !panel.turns().is_empty() {
-        menu = menu.child(sub("turn-sub", "Turn", Menu::Turns, cx));
+        menu = menu.child(sub("turn-sub", "Turn", 3, Menu::Turns, cx));
     }
-    menu = menu.child(sub("commits-sub", "Commits", Menu::Commits, cx));
+    let commits_row = if panel.turns().is_empty() { 3 } else { 4 };
+    menu = menu.child(sub(
+        "commits-sub",
+        "Commits",
+        commits_row,
+        Menu::Commits,
+        cx,
+    ));
     let submenu: Option<AnyElement> = match panel.menu {
         Some(Menu::Turns) => {
             let selected = match &resolved {
@@ -502,7 +597,7 @@ fn scope_menu(panel: &DiffPanel, theme: &Theme, cx: &mut Context<DiffPanel>) -> 
                     radio_item(
                         ("turn", index),
                         selected.as_deref() == Some(turn.run.as_str()),
-                        false,
+                        panel.sub_highlight == Some(index),
                         theme,
                     )
                     .child(div().child(format!("Turn {}", turn.count)))
@@ -548,7 +643,7 @@ fn scope_menu(panel: &DiffPanel, theme: &Theme, cx: &mut Context<DiffPanel>) -> 
                     radio_item(
                         ("commit", index),
                         selected.as_deref() == Some(sha.as_str()),
-                        false,
+                        panel.sub_highlight == Some(index),
                         theme,
                     )
                     .child(
@@ -614,18 +709,24 @@ fn scope_menu(panel: &DiffPanel, theme: &Theme, cx: &mut Context<DiffPanel>) -> 
         .relative()
         .child(menu)
         .children(submenu.map(|submenu| {
-            // Beside its row, aligned to it; the wide Commits list opens to the left, where the
-            // web's flips it for lack of room beside a right-hand panel.
+            // Beside its row, aligned to it: on the right when it fits in the window (with the
+            // popup's 8px collision padding), else flipped to the left, as the web's does.
             let top = match panel.menu {
                 Some(Menu::Turns) => 84.,
                 _ => 84. + turns_offset,
             };
-            let commits = panel.menu == Some(Menu::Commits);
+            let width = if panel.menu == Some(Menu::Commits) {
+                384.
+            } else {
+                160.
+            };
+            let room = f32::from(window.viewport_size().width) - panel.scope_left.get() - 156.;
+            let right = room >= width + 8.;
             div()
                 .absolute()
                 .top(px(top))
-                .when(commits, |anchor| anchor.right(px(156.)))
-                .when(!commits, |anchor| anchor.left(px(156.)))
+                .when(!right, |anchor| anchor.right(px(156.)))
+                .when(right, |anchor| anchor.left(px(156.)))
                 .child(submenu)
         }))
         .into_any_element()
@@ -853,6 +954,10 @@ pub fn render(
         .unwrap_or_else(|| "Automatic".into())
         .into();
     let menu = panel.menu;
+    if panel.focus_menu && matches!(menu, Some(Menu::Scope | Menu::Turns | Menu::Commits)) {
+        panel.focus_menu = false;
+        panel.menu_focus.focus(window, cx);
+    }
     let track = cx.listener(|this, hovered: &bool, _, cx| {
         this.over_trigger = *hovered;
         cx.notify();
@@ -872,6 +977,15 @@ pub fn render(
             .on_hover(track)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::Scope, cx))),
         )
+        .child({
+            let left = panel.scope_left.clone();
+            gpui_kit::canvas(
+                move |bounds, _, _| left.set(f32::from(bounds.left())),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full()
+        })
         .children(
             matches!(menu, Some(Menu::Scope | Menu::Turns | Menu::Commits)).then(|| {
                 deferred(
@@ -879,10 +993,11 @@ pub fn render(
                         .absolute()
                         .top(px(28.))
                         .left_0()
+                        .track_focus(&panel.menu_focus)
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                            this.on_menu_key(event, 0, cx);
+                            this.on_menu_key(event, cx);
                         }))
-                        .child(scope_menu(panel, theme, cx)),
+                        .child(scope_menu(panel, theme, window, cx)),
                 )
                 .with_priority(1)
             }),
