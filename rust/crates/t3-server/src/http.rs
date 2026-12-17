@@ -434,13 +434,17 @@ async fn pairing_token(
     if !session.has_scope("access:write") {
         return scope_required("access:write");
     }
-    let input: Value = if body.is_empty() {
-        json!({})
-    } else {
-        match serde_json::from_slice(&body) {
-            Ok(input) => input,
-            Err(_) => return schema_error("Expected AuthCreatePairingCredentialInput"),
+    // The payload is required and `label` is a `TrimmedNonEmptyString` when present.
+    let input: Value = match serde_json::from_slice::<Value>(&body) {
+        Ok(input)
+            if input.is_object()
+                && input.get("label").is_none_or(|label| {
+                    label.as_str().is_some_and(|label| !label.trim().is_empty())
+                }) =>
+        {
+            input
         }
+        _ => return schema_error("Expected AuthCreatePairingCredentialInput"),
     };
     if input.get("access").is_some()
         || input.get("purpose").is_some()
@@ -472,9 +476,12 @@ async fn pairing_token(
                     .enumerate()
                     .all(|(i, scope)| !scopes[..i].contains(scope))
             };
+            // An unknown scope fails the `AuthGrantScopes` schema; an empty or repeated list
+            // decodes and is refused after.
             match scopes {
+                None => return schema_error("Expected AuthCreatePairingCredentialInput"),
                 Some(scopes) if !scopes.is_empty() && unique(&scopes) => scopes,
-                _ => return request_invalid("invalid_scope"),
+                Some(_) => return request_invalid("invalid_scope"),
             }
         }
         Some(_) => return schema_error("scopes must be an array"),
