@@ -4,7 +4,7 @@
 //! starts the run's new attempt with the steering message.
 
 use rusqlite::{Connection, OptionalExtension};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use t3_protocol::commands::{DeliveryIntent, DispatchMode, MessageDispatch};
 
 use super::engine::Refusal;
@@ -45,6 +45,26 @@ pub struct SteerInput<'a> {
     pub created_by: Value,
     pub creation_source: Value,
     pub model_selection: Value,
+    /// `scheduledTaskId`, `senderThreadId`, `linkedSender` and `idleCompaction` when set.
+    pub sender: Map<String, Value>,
+}
+
+/// The sender fields a steered message keeps from its command or queued message.
+pub fn sender_fields(source: &Value) -> Map<String, Value> {
+    [
+        "scheduledTaskId",
+        "senderThreadId",
+        "linkedSender",
+        "idleCompaction",
+    ]
+    .into_iter()
+    .filter_map(|key| {
+        source
+            .get(key)
+            .filter(|value| !value.is_null())
+            .map(|value| (key.to_owned(), value.clone()))
+    })
+    .collect()
 }
 
 fn payload(
@@ -70,6 +90,13 @@ fn run_by_id(
         "run_id",
         run_id,
     )
+}
+
+pub(super) fn queued_message(
+    connection: &Connection,
+    message_id: &str,
+) -> Result<Option<Value>, Refusal> {
+    message(connection, message_id)
 }
 
 fn message(connection: &Connection, message_id: &str) -> Result<Option<Value>, Refusal> {
@@ -777,6 +804,9 @@ fn steering_message(
 ) -> [Event; 2] {
     let mut message =
         json!({"createdBy": input.created_by, "creationSource": input.creation_source});
+    for (key, value) in &input.sender {
+        message[key] = value.clone();
+    }
     for (key, value) in [
         ("id", json!(input.message_id)),
         ("threadId", json!(input.thread_id)),
@@ -830,9 +860,17 @@ fn steering_message(
     if let Some(context) = &input.context {
         item["context"] = context.clone();
     }
+    for (key, value) in &input.sender {
+        item[key] = value.clone();
+    }
     [
         Event::new(input.thread_id, "message.updated", now, message),
-        Event::new(input.thread_id, "turn-item.updated", now, item),
+        Event::new(
+            input.thread_id,
+            "turn-item.updated",
+            now,
+            commands::canonical_user_item(item),
+        ),
     ]
 }
 
@@ -1047,6 +1085,7 @@ pub fn decide_promote(
         created_by: queued_message["createdBy"].clone(),
         creation_source: queued_message["creationSource"].clone(),
         model_selection,
+        sender: sender_fields(&queued_message),
     };
     let (steer_events, effects) =
         steer_into_run(connection, &input, target_run_id, false, live_sessions)?;

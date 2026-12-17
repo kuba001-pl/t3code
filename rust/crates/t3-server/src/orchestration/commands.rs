@@ -1605,6 +1605,7 @@ fn decide_steer(
         created_by: json!(message_actor(command)),
         creation_source: json!(enum_text(&command.creation_source).unwrap_or_else(|| "web".into())),
         model_selection,
+        sender: super::steer::sender_fields(&json!(command.extra)),
     };
     let (steer_events, steer_effects) =
         super::steer::steer_into_run(connection, &input, target, force_restart, live_sessions)?;
@@ -1692,6 +1693,37 @@ fn dispatch_prefix(thread: &Value, thread_id: &str, now: &str) -> (Vec<Event>, V
     (events, current)
 }
 
+/// `queueTailModelSelection`: the selection the thread will be on once every queued run has
+/// started.
+fn queue_tail_model_selection(
+    connection: &Connection,
+    queued: &[Value],
+    thread: &Value,
+) -> Result<Value, Refusal> {
+    for run in queued.iter().rev() {
+        let message = super::steer::queued_message(
+            connection,
+            str_field(run, "userMessageId").unwrap_or_default(),
+        )?;
+        if !message.as_ref().is_some_and(follows_current_conversation) {
+            return Ok(super::or_null(run, "modelSelection"));
+        }
+    }
+    Ok(super::or_null(thread, "modelSelection"))
+}
+
+/// `followsCurrentConversation` for a stored message.
+fn follows_current_conversation(message: &Value) -> bool {
+    let present = |key: &str| message.get(key).is_some_and(|v| !v.is_null());
+    let buffered = str_field(message, "createdBy") == Some("agent")
+        && str_field(message, "creationSource") == Some("provider")
+        && present("notification")
+        && !present("delegatedCompletion");
+    present("delegatedCompletion")
+        || message.get("followsThreadSelection") == Some(&json!(true))
+        || (message.pointer("/notification/source/kind") == Some(&json!("monitor")) && !buffered)
+}
+
 fn decide_queue_message(
     connection: &Connection,
     command: &MessageDispatch,
@@ -1740,9 +1772,32 @@ fn decide_queue_message(
             released = true;
         }
     }
-    let follows_thread = command.model_selection.is_none();
+    let notification = command.extra.get("notification").filter(|n| n.is_object());
+    let buffered = message_actor(command) == "agent"
+        && enum_text(&command.creation_source).as_deref() == Some("provider")
+        && notification.is_some()
+        && delegated_completion(command).is_none();
+    let follows_current = delegated_completion(command).is_some()
+        || (notification.is_some_and(|n| n.pointer("/source/kind") == Some(&json!("monitor")))
+            && !buffered);
+    // `followsThreadSelection`: a message that names no model runs on the thread's pick when it
+    // starts, not a copy from now.
+    let follows_thread = command.model_selection.is_none()
+        && (scheduled.is_some() || (!follows_current && !buffered));
+    let steer_follow_up_of_active = command
+        .extra
+        .get("steerFollowUpOfRunId")
+        .and_then(Value::as_str)
+        == str_field(active, "id");
     let model_selection = match &command.model_selection {
         Some(selection) => serde_json::to_value(selection).map_err(json_error)?,
+        None if steer_when_ready.is_none()
+            && !steer_follow_up_of_active
+            && !follows_current
+            && !buffered =>
+        {
+            queue_tail_model_selection(connection, &queued, &thread)?
+        }
         None => super::or_null(&thread, "modelSelection"),
     };
     let instance_id = str_field(&model_selection, "instanceId")
