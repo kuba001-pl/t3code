@@ -810,6 +810,10 @@ impl SettingsView {
                 cx.stop_propagation();
                 if self.open_menu.take().is_some() {
                     cx.notify();
+                } else if pages::wizard::kind(self).is_some() {
+                    // Esc closes the topmost dialog only, as Base UI's nested dialogs do.
+                    pages::wizard::close(self, cx);
+                    window.focus(&self.focus, cx);
                 } else if self.scratch.remove(pages::LICENSES_SEARCH_OPEN).is_some() {
                     // The licenses search closes and clears; Settings stays open.
                     if let Some(input) = self.inputs.get("licenses-search").cloned() {

@@ -28,6 +28,7 @@ pub fn render(
         "text-generator-models" => generator_models(view, theme, window, cx),
         "device-host-ssh" => Some(super::device_host_editor::ssh(view, theme, window, cx)),
         "device-host-eas" => Some(super::device_host_editor::eas(view, theme, window, cx)),
+        "create-pairing-link" => Some(super::pairing_link::render(view, theme, window, cx)),
         _ => None,
     }
 }

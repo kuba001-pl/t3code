@@ -13,25 +13,93 @@ use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
 use crate::ui::icon;
 
-/// `AUTH_SCOPE_OPTIONS`.
-const SCOPES: [(&str, &str); 17] = [
-    ("orchestration:read", "View environment"),
-    ("orchestration:operate", "Operate tasks"),
-    ("settings:write", "Change environment settings"),
-    ("providers:manage", "Manage providers"),
-    ("environment:maintain", "Maintain environment"),
-    ("preview:operate", "Control previews"),
-    ("diagnostics:read", "View diagnostics and usage"),
-    ("terminal:read", "View terminals"),
-    ("terminal:operate", "Use terminals"),
-    ("source-control:write", "Change source control"),
-    ("filesystem:read", "Read files"),
-    ("filesystem:write", "Write files"),
-    ("access:read", "View access"),
-    ("access:write", "Manage access"),
-    ("relay:read", "View relay"),
-    ("relay:write", "Manage relay"),
-    ("relay:configure", "Configure relay (admin)"),
+/// `AUTH_SCOPE_OPTIONS`: scope, title, description.
+pub(super) const SCOPES: [(&str, &str, &str); 17] = [
+    (
+        "orchestration:read",
+        "View environment",
+        "Read threads, status, checkpoints, and configuration.",
+    ),
+    (
+        "orchestration:operate",
+        "Operate tasks",
+        "Start, update, and stop tasks.",
+    ),
+    (
+        "settings:write",
+        "Change environment settings",
+        "Edit environment preferences and keybindings.",
+    ),
+    (
+        "providers:manage",
+        "Manage providers",
+        "Configure, install, sign in to, and update providers and usage sources.",
+    ),
+    (
+        "environment:maintain",
+        "Maintain environment",
+        "Update the server and control environment processes.",
+    ),
+    (
+        "preview:operate",
+        "Control previews",
+        "Open browser previews and host browser automation.",
+    ),
+    (
+        "diagnostics:read",
+        "View diagnostics and usage",
+        "Read process diagnostics, resource history, and usage totals.",
+    ),
+    (
+        "terminal:read",
+        "View terminals",
+        "Read existing terminal output and status.",
+    ),
+    (
+        "terminal:operate",
+        "Use terminals",
+        "Create terminals and send input to running shells.",
+    ),
+    (
+        "source-control:write",
+        "Change source control",
+        "Commit, push, manage branches and repositories, and change pull requests.",
+    ),
+    (
+        "filesystem:read",
+        "Read files",
+        "Browse host files, search workspaces, and inspect local changes.",
+    ),
+    (
+        "filesystem:write",
+        "Write files",
+        "Edit workspace files and save plans to disk.",
+    ),
+    (
+        "access:read",
+        "View access",
+        "Inspect pairing links and authorized clients.",
+    ),
+    (
+        "access:write",
+        "Manage access",
+        "Issue and revoke credentials for other clients.",
+    ),
+    (
+        "relay:read",
+        "View relay",
+        "Inspect managed relay connectivity.",
+    ),
+    (
+        "relay:write",
+        "Manage relay",
+        "Update relay preferences or unlink T3 Connect.",
+    ),
+    (
+        "relay:configure",
+        "Configure relay (admin)",
+        "Set up or replace T3 Connect, including its trusted pairing credential issuer.",
+    ),
 ];
 
 fn base_url(view: &SettingsView, cx: &gpui_kit::App) -> String {
@@ -212,6 +280,21 @@ pub fn environments(
     ]
 }
 
+/// What this client's credential holds (`GET /api/auth/session`), once known.
+pub(super) fn session_permissions(view: &SettingsView) -> Option<Vec<String>> {
+    match view.loaded("auth-session") {
+        Some(Load::Ready(value)) => value["permissions"]
+            .as_array()
+            .or_else(|| value["scopes"].as_array())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|s| s.as_str().map(str::to_owned))
+                    .collect()
+            }),
+        _ => None,
+    }
+}
+
 pub fn access(
     view: &mut SettingsView,
     theme: &Theme,
@@ -226,17 +309,7 @@ pub fn access(
         .to_owned();
     let base = base_url(view, cx);
     let mcp_url = format!("{base}mcp");
-    let permissions: Option<Vec<String>> = match view.loaded("auth-session") {
-        Some(Load::Ready(value)) => value["permissions"]
-            .as_array()
-            .or_else(|| value["scopes"].as_array())
-            .map(|list| {
-                list.iter()
-                    .filter_map(|s| s.as_str().map(str::to_owned))
-                    .collect()
-            }),
-        _ => None,
-    };
+    let permissions = session_permissions(view);
     let copy = |id: &'static str, label: &'static str, text: String| {
         widgets::outline_button(id, None, label, false, theme).on_click(move |_, _, cx| {
             cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
@@ -254,7 +327,7 @@ pub fn access(
         .gap_y_2()
         .px_4()
         .pb_3()
-        .children(SCOPES.iter().map(|(scope, title)| {
+        .children(SCOPES.iter().map(|(scope, title, _)| {
             let allowed = permissions
                 .as_ref()
                 .is_none_or(|granted| granted.iter().any(|granted| granted == scope));
@@ -423,8 +496,10 @@ pub fn access(
                 );
             })),
         )
-        .child(
+        .child({
+            let hover = theme.primary_hover;
             div()
+                .id("access-create-link")
                 .flex()
                 .items_center()
                 .gap_1()
@@ -435,10 +510,15 @@ pub fn access(
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.primary_foreground)
-                .opacity(0.64)
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
                 .child(icon("plus", px(12.), theme.primary_foreground))
-                .child("Create link"),
-        );
+                .child("Create link")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    super::wizard::open(this, "create-pairing-link", cx);
+                }))
+        });
     let rows = if clients_open {
         access_rows(view, theme, cx)
     } else {

@@ -18,6 +18,7 @@ mod keybinding_when;
 mod keybindings;
 mod maintenance;
 mod more;
+mod pairing_link;
 pub use more::LICENSES_SEARCH_OPEN;
 mod provider_models;
 mod provider_sections;
