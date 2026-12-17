@@ -1248,7 +1248,18 @@ async fn run_turn(
             None => session.status_event("ready", None),
         }
     };
-    finished.insert(at, session_event);
+    // A turn Stop ended as Pi exited finishes first, then the gone session stops (Node's exit
+    // handler finalizes the interrupted turn, then finds no turn running).
+    if exited && turn.interrupted && !stop_requested {
+        finished.insert(at, session.status_event("ready", None));
+        let stopped_at = finished
+            .iter()
+            .position(|event| event.kind == "provider-turn.updated")
+            .map_or(finished.len(), |at| at + 1);
+        finished.insert(stopped_at, session.status_event("stopped", None));
+    } else {
+        finished.insert(at, session_event);
+    }
     terminal.extend(finished);
     started.provider_thread["providerSessionId"] = json!(provider_session_id);
     started.provider_thread["nativeThreadRef"] = native_ref(&native_id, "strong");
@@ -1343,14 +1354,21 @@ async fn interrupt(
             writer.emit(turn.notice("queue-cleared", &message, None));
         }
     }
-    if session
+    // An abort that fails because Pi exited still stopped the turn: Node's exit handler sees the
+    // interrupt while the abort is in flight.
+    if let Err(error) = session
         .request(json!({"type": "abort"}), REQUEST_TIMEOUT)
         .await
-        .is_err()
+        && !pi_exited(&error)
     {
         turn.interrupted = false;
     }
     None
+}
+
+/// A request that failed because the Pi process is gone.
+fn pi_exited(error: &str) -> bool {
+    error.ends_with("the process exited.") || error.starts_with("Pi RPC write failed: Broken pipe")
 }
 
 /// `scheduleSettleProbe` answered inline: Pi is idle when it is neither streaming, compacting

@@ -404,19 +404,9 @@ async fn describe_unavailable(
     }
 }
 
+/// The version advisory is added by [`super::maintenance::enrich`].
 pub async fn probe_pi(instance: &Value, probe_cwd: &Path) -> Value {
-    let mut fields = probe_pi_fields(instance, probe_cwd).await;
-    let binary = str_field(&instance["config"], "binaryPath")
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-        .unwrap_or("pi");
-    fields["versionAdvisory"] = super::status_advisory::pi(
-        binary,
-        fields["version"].as_str(),
-        fields["installed"] == true,
-    )
-    .await;
-    fields
+    probe_pi_fields(instance, probe_cwd).await
 }
 
 async fn probe_pi_fields(instance: &Value, probe_cwd: &Path) -> Value {

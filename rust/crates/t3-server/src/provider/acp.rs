@@ -216,6 +216,14 @@ impl AcpClient {
             .unwrap_or_default()
     }
 
+    /// Whether the agent process has exited.
+    pub fn exited(&self) -> bool {
+        self.exit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
     /// Numbers the next request `first` (the Muse SDK counts from 1).
     pub fn number_requests_from(&self, first: i64) {
         self.next_id.store(first, Ordering::Relaxed);

@@ -819,11 +819,16 @@ impl PiTurn {
 
     /// `emitSystemNotice` inside the turn.
     pub fn notice(&mut self, prefix: &str, message: &str, level: Option<&str>) -> Vec<Event> {
-        let native = format!(
-            "{prefix}:{}:{}",
-            self.provider_turn_id(),
-            self.next_item_ordinal
-        );
+        // Stop's queue notice is one per turn; extension notices are numbered.
+        let native = if prefix == "queue-cleared" {
+            format!("{prefix}:{}", self.provider_turn_id())
+        } else {
+            format!(
+                "{prefix}:{}:{}",
+                self.provider_turn_id(),
+                self.next_item_ordinal
+            )
+        };
         self.take_ordinal();
         let now = now_iso();
         let node = self.item_node(&native, "system", "completed", &now, Some(&now));

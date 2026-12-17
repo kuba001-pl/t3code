@@ -18,7 +18,8 @@ use super::muse_adapter::{self, DRIVER, MuseContext, MuseTurn, native_ref};
 use super::muse_rpc::{self, MuseHost};
 use super::{
     ProviderError, Providers, RunStartContext, Started, SteerMessage, Writer, begin_run,
-    canonical_session, checkpoint_effects, failed, finalize, lock, run_settled, session_events,
+    canonical_session, checkpoint_captured, checkpoint_effects, failed, failed_start_terminal,
+    finalize, lock, run_settled, session_events,
 };
 use crate::orchestration::sink::Event;
 use crate::orchestration::{ids, str_field};
@@ -269,9 +270,10 @@ impl MuseSession {
             }
         };
         let params = muse_rpc::params(Some(&self.native_session_id), params, Some(command_id));
+        let closed_before = self.client.exited();
         match tokio::time::timeout(REQUEST_TIMEOUT, self.client.request(method, params)).await {
             Ok(Ok(result)) => Ok(result),
-            Ok(Err(error)) => Err(muse_rpc::failure(method, &error)),
+            Ok(Err(error)) => Err(muse_rpc::failure(method, &error, closed_before)),
             Err(_) => Err(format!("Muse {method} timed out; its host was closed")),
         }
     }
@@ -625,7 +627,9 @@ pub(crate) async fn start_turn(
         Value::Null => run_ordinal.clone(),
         first => first.clone(),
     };
-    opening.push(session.status_event("running", None));
+    // The turn's own events reach the run only once Muse admits the turn: a failed `startTurn`
+    // leaves the run to `startRootRun`'s failed terminal.
+    let running = session.status_event("running", None);
     opening.push(turn.turn_event());
     opening.push(turn.update_thread(json!({"status": "active",
         "firstRunOrdinal": first, "lastRunOrdinal": run_ordinal})));
@@ -644,7 +648,7 @@ pub(crate) async fn start_turn(
     }
     providers
         .engine()
-        .write(opening, Vec::new())
+        .write(vec![running], Vec::new())
         .await
         .map_err(|error| failed(error.to_string()))?;
     let admitted = if compact {
@@ -663,6 +667,11 @@ pub(crate) async fn start_turn(
                     status.unwrap_or("undefined")
                 )),
             },
+            // Only a broken host fails the compaction command itself.
+            Err(error) if session.client.exited() || error.ends_with(muse_rpc::HOST_EOF) => {
+                return fail_start(providers, session, &started, &provider_session_id, &error)
+                    .await;
+            }
             Err(error) => Err(error),
         }
     } else {
@@ -692,12 +701,35 @@ pub(crate) async fn start_turn(
                     .await
                 {
                     Ok(result) if result["turnId"] == native_id.as_str() => Ok(()),
-                    Ok(_) => Err("Muse admitted the turn under an unexpected identity".to_owned()),
-                    Err(error) => Err(error),
+                    Ok(_) => {
+                        return fail_start(
+                            providers,
+                            session,
+                            &started,
+                            &provider_session_id,
+                            "Muse admitted the turn under an unexpected identity",
+                        )
+                        .await;
+                    }
+                    Err(error) => {
+                        return fail_start(
+                            providers,
+                            session,
+                            &started,
+                            &provider_session_id,
+                            &error,
+                        )
+                        .await;
+                    }
                 }
             }
         }
     };
+    providers
+        .engine()
+        .write(opening, Vec::new())
+        .await
+        .map_err(|error| failed(error.to_string()))?;
     let opening_failure = admitted.err();
     tokio::spawn(run_turn(
         providers.clone(),
@@ -710,6 +742,58 @@ pub(crate) async fn start_turn(
         generation,
         opening_failure,
     ));
+    Ok(())
+}
+
+/// A turn Muse did not admit (`startTurn` failed after the run started): the run settles with
+/// `startRootRun`'s failed terminal and the session keeps the failure as its last error. A host
+/// that died under the request is failed (`failHost`) and released once the checkpoint is in.
+async fn fail_start(
+    providers: &Arc<Providers>,
+    session: Arc<MuseSession>,
+    started: &Started,
+    provider_session_id: &str,
+    detail: &str,
+) -> Result<(), ProviderError> {
+    *lock(&session.active) = None;
+    let engine = providers.engine().clone();
+    let dead = session.client.exited() || detail.ends_with(muse_rpc::HOST_EOF);
+    let mut events = failed_start_terminal(&engine, started).await;
+    events.push(session.status_event("ready", Some(detail)));
+    if dead {
+        events.push(session.status_event("error", Some("Muse connection closed unexpectedly")));
+        let mut sessions = providers.muse.by_session.lock().await;
+        if sessions
+            .get(provider_session_id)
+            .is_some_and(|live| Arc::ptr_eq(live, &session))
+        {
+            sessions.remove(provider_session_id);
+        }
+    }
+    let checkpointed = checkpoint_captured(&engine, &started.run_id);
+    engine
+        .write(events, checkpoint_effects(started))
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+    if dead {
+        // The capture waits for this start to let go of the thread.
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(10), checkpointed).await;
+            session.close().await;
+            let event = session.status_event("stopped", None);
+            if let Err(error) = engine.write(vec![event], Vec::new()).await {
+                eprintln!("muse: failed to record the released host: {error}");
+            }
+        });
+    } else {
+        let generation = session.turns.load(Ordering::SeqCst);
+        schedule_idle_stop(
+            providers.clone(),
+            session,
+            provider_session_id.to_owned(),
+            generation,
+        );
+    }
     Ok(())
 }
 

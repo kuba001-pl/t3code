@@ -458,6 +458,9 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
             snapshot.insert("settings".into(), Value::Object(last_sent.clone()));
         }
     }
+    // Provider lists already sent are not sent again (`Stream.changesWith`), and a burst of
+    // changes sends only its last list (`PROVIDER_STATUS_DEBOUNCE_MS`).
+    let mut last_providers = first["config"]["providers"].clone();
     tokio::spawn(async move {
         if tx.send(vec![first]).await.is_err() {
             return;
@@ -468,8 +471,18 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
                     if changed.is_err() {
                         return;
                     }
+                    loop {
+                        tokio::select! {
+                            again = rounds.changed() => if again.is_err() { return },
+                            () = tokio::time::sleep(std::time::Duration::from_millis(200)) => break,
+                        }
+                    }
                     let settings = server_config::read_settings(&config.settings_path());
-                    let providers = server_config::read_providers(&config.caches_dir(), &settings);
+                    let providers = Value::Array(server_config::read_providers(&config.caches_dir(), &settings));
+                    if providers == last_providers {
+                        continue;
+                    }
+                    last_providers = providers.clone();
                     json!({"version": 1, "type": "providerStatuses",
                         "payload": {"providers": providers}})
                 }

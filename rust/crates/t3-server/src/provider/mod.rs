@@ -10,6 +10,8 @@
 pub mod acp;
 pub mod acp_adapter;
 pub mod acp_flavor;
+pub(crate) mod acp_registry;
+pub(crate) mod acp_registry_manage;
 pub mod attachments;
 pub mod child;
 mod rollback;
@@ -25,6 +27,8 @@ mod cursor_skills;
 pub mod cursor_worker;
 mod handoffs;
 pub mod instructions;
+pub(crate) mod maintenance;
+pub(crate) mod maintenance_runner;
 pub mod mcp;
 pub mod mcp_bridge;
 pub mod muse;
@@ -37,6 +41,7 @@ pub mod pi;
 pub mod pi_adapter;
 pub mod pi_launch;
 pub mod pi_rpc;
+pub(crate) mod setup;
 pub mod status;
 mod status_advisory;
 mod status_cursor;
@@ -222,6 +227,9 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub struct Providers {
     engine: Arc<Engine>,
     sessions: tokio::sync::Mutex<HashMap<String, Arc<Session>>>,
+    /// Sessions whose agent exited on its own (`runtimeRestartRequired`): still recorded, and the
+    /// next turn launches a new agent inside its start.
+    gone: tokio::sync::Mutex<HashMap<String, Arc<Session>>>,
     codex: codex::Sessions,
     claude: claude::Sessions,
     pi: pi::Sessions,
@@ -588,12 +596,13 @@ impl Providers {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let probing = status.clone();
             runtime.spawn(async move {
-                probing.refresh().await;
+                probing.refresh_initial().await;
             });
         }
         Self {
             engine,
             sessions: tokio::sync::Mutex::new(HashMap::new()),
+            gone: tokio::sync::Mutex::new(HashMap::new()),
             codex: codex::Sessions::default(),
             claude: claude::Sessions::default(),
             pi: pi::Sessions::default(),
@@ -675,7 +684,17 @@ impl Providers {
             }
             sessions.get(&provider_session_id).cloned()
         };
-        let session = match existing {
+        // The agent exited since the last turn: this turn launches its replacement after the run
+        // starts (`restartRuntimeAfterTeardownIfRequired`), so a failed launch fails the turn.
+        let relaunch = match existing {
+            Some(_) => None,
+            None => self.gone.lock().await.remove(&provider_session_id),
+        };
+        if let Some(dead) = &relaunch {
+            // The record still names the exit's `launch` phase.
+            lock(&dead.payload)["startupPhase"] = json!("launch");
+        }
+        let mut session = match existing.or_else(|| relaunch.clone()) {
             Some(session) => {
                 // The live session's own snapshot, not the projection row with its defaults.
                 if start.session_payload.is_some() {
@@ -711,24 +730,7 @@ impl Providers {
                 session
             }
         };
-        {
-            let mut current = session.model.lock().await;
-            if *current != model {
-                let cwd = lock(&session.payload)["cwd"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned();
-                acp_flavor::Configurer {
-                    client: &session.client,
-                    session_id: &session.native_id(),
-                    state: &session.config,
-                    cwd: &cwd,
-                }
-                .switch_model(&session.flavor, &model)
-                .await?;
-                *current = model.clone();
-            }
-        }
+
         // ACP agents cannot truncate: a rollback left a fresh session the summary must refill.
         let handoffs = self
             .prepare_handoffs(&start, &session.native_id(), false, false)
@@ -760,6 +762,65 @@ impl Providers {
                 .write(vec![event], Vec::new())
                 .await
                 .map_err(|error| failed(error.to_string()))?;
+        }
+        // `configureSession` + `validateModelSelection` run inside the started turn, so a model
+        // the agent does not take fails the turn.
+        if relaunch.is_none() && *session.model.lock().await != model {
+            let rejected =
+                acp_flavor::model_not_offered(&session.flavor, &lock(&session.config), &model);
+            let cwd = lock(&session.payload)["cwd"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let switched = if rejected {
+                Err(None)
+            } else {
+                acp_flavor::Configurer {
+                    client: &session.client,
+                    session_id: &session.native_id(),
+                    state: &session.config,
+                    cwd: &cwd,
+                }
+                .switch_model(&session.flavor, &model)
+                .await
+                .map_err(Some)
+            };
+            match switched {
+                Ok(()) => *session.model.lock().await = model.clone(),
+                Err(error) => {
+                    let message = match error {
+                        None | Some(acp::AcpError::Rpc { code: -32602, .. }) => format!(
+                            "The agent did not accept the model \"{model}\". Choose another model for this provider, then retry."
+                        ),
+                        Some(_) => START_FAILED.to_owned(),
+                    };
+                    let events = failed_start_terminal_with(&self.engine, &started, &message).await;
+                    self.engine
+                        .write(events, checkpoint_effects(&started))
+                        .await
+                        .map_err(|error| failed(error.to_string()))?;
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(dead) = relaunch {
+            match self
+                .relaunch_session(
+                    &start,
+                    &instance_id,
+                    driver,
+                    &provider_session_id,
+                    &model,
+                    &dead,
+                )
+                .await
+            {
+                Some(replacement) => session = replacement,
+                None => {
+                    self.fail_relaunched_turn(&started, dead).await;
+                    return Ok(());
+                }
+            }
         }
 
         // The prompt resolves before the turn is installed, so a bad attachment cannot strand it.
@@ -858,6 +919,75 @@ impl Providers {
             prompt,
         ));
         Ok(())
+    }
+
+    /// The replacement agent for a session whose agent exited (`restartAcpRuntime` and the
+    /// session's `resume`): `None` when it could not start or reload the session.
+    async fn relaunch_session(
+        self: &Arc<Self>,
+        start: &RunStartContext,
+        instance_id: &str,
+        driver: &str,
+        provider_session_id: &str,
+        model: &str,
+        dead: &Session,
+    ) -> Option<Arc<Session>> {
+        let resume = session_update(dead, |payload| payload["startupPhase"] = json!("resume"));
+        *lock(&dead.payload) = resume.payload.clone();
+        let _ = self.engine.write(vec![resume], Vec::new()).await;
+        let opened = self
+            .open_session(start, instance_id, driver, provider_session_id, model)
+            .await;
+        // The phase clears whether or not the agent came back.
+        let cleared = session_update(dead, |payload| {
+            if let Value::Object(payload) = payload {
+                payload.remove("startupPhase");
+            }
+        });
+        *lock(&dead.payload) = cleared.payload.clone();
+        match opened {
+            Ok((session, _)) => {
+                *lock(&session.payload) = cleared.payload.clone();
+                let _ = self.engine.write(vec![cleared], Vec::new()).await;
+                Some(session)
+            }
+            Err(error) => {
+                // The failed turn's settlement carries the cleared phase.
+                eprintln!("provider: {driver} agent failed to relaunch: {error}");
+                None
+            }
+        }
+    }
+
+    /// `startRootRun`'s failed terminal for a turn whose agent could not be relaunched: the run
+    /// fails with "The provider could not start this turn", its checkpoint is captured, and the
+    /// session it no longer has an agent for is released.
+    async fn fail_relaunched_turn(self: &Arc<Self>, started: &Started, dead: Arc<Session>) {
+        let mut events = failed_start_terminal(&self.engine, started).await;
+        let payload = lock(&dead.payload).clone();
+        let driver = str_field(&payload, "driver").map(str::to_owned);
+        events.push(
+            Event::new(
+                &started.thread_id,
+                "provider-session.updated",
+                &now_iso(),
+                payload,
+            )
+            .driver(driver.as_deref())
+            .instance(Some(&started.instance_id)),
+        );
+        let checkpointed = checkpoint_captured(&self.engine, &started.run_id);
+        if let Err(error) = self.engine.write(events, checkpoint_effects(started)).await {
+            eprintln!("provider: failed to record the failed relaunch: {error}");
+            return;
+        }
+        // The session is released once the run's checkpoint is in; the capture waits for this
+        // start to let go of the thread.
+        let providers = self.clone();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(10), checkpointed).await;
+            providers.record_stopped(&dead).await;
+        });
     }
 
     /// `resolvePromptParts`: the user's text (with attachment paths) wrapped in T3's instructions
@@ -1144,8 +1274,15 @@ impl Providers {
                     // A force stop releases the session itself once it settled the run.
                     if !session.force_stopped.load(Ordering::SeqCst) {
                         sessions.remove(&routed_session_id);
+                        drop(sessions);
+                        providers
+                            .gone
+                            .lock()
+                            .await
+                            .insert(routed_session_id.clone(), session.clone());
+                    } else {
+                        drop(sessions);
                     }
-                    drop(sessions);
                     if let Some(bridge) = &session.mcp_over_acp {
                         bridge.dispose().await;
                     }
@@ -1428,6 +1565,14 @@ impl Providers {
             .get(&id)
             .is_some_and(|live| Arc::ptr_eq(live, session))
         {
+            drop(sessions);
+            // A session whose agent exited is still released when it idles out.
+            let mut gone = self.gone.lock().await;
+            if gone.get(&id).is_some_and(|dead| Arc::ptr_eq(dead, session)) {
+                gone.remove(&id);
+                drop(gone);
+                self.record_stopped(session).await;
+            }
             return;
         }
         sessions.remove(&id);
@@ -1463,6 +1608,10 @@ impl Providers {
             && !self.opencode.detach(provider_session_id, thread_id).await
         {
             let session = self.sessions.lock().await.remove(provider_session_id);
+            let dead = self.gone.lock().await.remove(provider_session_id);
+            if let Some(dead) = dead {
+                self.record_stopped(&dead).await;
+            }
             if let Some(session) = session {
                 session.close().await;
                 // Force stop's release (`releaseEntry`, `manual_shutdown`).
@@ -1477,6 +1626,39 @@ impl Providers {
         }
     }
 
+    /// `providerSessionManager.closeInstance`: every ACP session of the instance stops (manual
+    /// shutdown) before its agent's configuration or sign-in changes.
+    pub(crate) async fn close_instance_sessions(&self, instance_id: &str) {
+        let belongs = |session: &Arc<Session>| {
+            lock(&session.payload)["providerInstanceId"].as_str() == Some(instance_id)
+        };
+        let live: Vec<Arc<Session>> = {
+            let mut sessions = self.sessions.lock().await;
+            let ids: Vec<String> = sessions
+                .iter()
+                .filter(|(_, session)| belongs(session))
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.iter().filter_map(|id| sessions.remove(id)).collect()
+        };
+        let dead: Vec<Arc<Session>> = {
+            let mut gone = self.gone.lock().await;
+            let ids: Vec<String> = gone
+                .iter()
+                .filter(|(_, session)| belongs(session))
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.iter().filter_map(|id| gone.remove(id)).collect()
+        };
+        for session in live {
+            session.close().await;
+            self.record_stopped(&session).await;
+        }
+        for session in dead {
+            self.record_stopped(&session).await;
+        }
+    }
+
     /// Stops every agent process (server shutdown).
     pub async fn shutdown(&self) {
         // The stopped sessions are recorded by `Orchestrator::shutdown` (`shutdown_session_events`).
@@ -1488,6 +1670,7 @@ impl Providers {
             .drain()
             .map(|(_, session)| session)
             .collect();
+        self.gone.lock().await.clear();
         // Each runtime's scope closes like an idle stop: `session/close` when advertised, then
         // the process group.
         futures_util::future::join_all(sessions.iter().map(|session| async move {
@@ -1889,6 +2072,86 @@ pub(crate) fn settled_by_command(
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                     std::future::pending::<()>().await;
                 }
+            }
+        }
+    }
+}
+
+/// `startRootRun`'s failed terminal when the adapter's `startTurn` failed after the run started:
+/// the attempt fails, "The provider could not start this turn" is recorded under a provider turn
+/// named for the attempt, and the run, its root node and the provider thread settle.
+pub(crate) async fn failed_start_terminal(engine: &Engine, started: &Started) -> Vec<Event> {
+    failed_start_terminal_with(engine, started, START_FAILED).await
+}
+
+const START_FAILED: &str = "The provider could not start this turn. Retry the turn; if it keeps failing, check the provider setup and server logs.";
+
+/// [`failed_start_terminal`] with the failure's own message.
+pub(crate) async fn failed_start_terminal_with(
+    engine: &Engine,
+    started: &Started,
+    message: &str,
+) -> Vec<Event> {
+    let attempt_id = str_field(&started.attempt, "id").unwrap_or_default();
+    let failed_turn_id = ids::provider_turn(&started.driver, &format!("failed:{attempt_id}"));
+    let now = now_iso();
+    let item = started.tag(Event::new(
+        &started.thread_id,
+        "turn-item.updated",
+        &now,
+        json!({
+            "id": ids::provider_turn_item(
+                &started.driver,
+                &format!("terminal-failure:{failed_turn_id}"),
+            ),
+            "threadId": started.thread_id,
+            "runId": started.run_id,
+            "nodeId": started.root_node_id,
+            "providerThreadId": started.provider_thread_id,
+            "providerTurnId": failed_turn_id,
+            "nativeItemRef": null,
+            "parentItemId": null,
+            "ordinal": 0,
+            "status": "failed",
+            "title": "Provider error",
+            "startedAt": now,
+            "completedAt": now,
+            "updatedAt": now,
+            "type": "error",
+            "failure": {"class": "provider_error", "code": null, "message": message,
+                "retryable": null},
+        }),
+    ));
+    let mut events = finalize(engine, started, "failed", Vec::new()).await;
+    events.insert(1, item);
+    events
+}
+
+/// Resolves once the run records its settled checkpoint. Subscribes before it is awaited, so a
+/// commit in between is not missed.
+pub(crate) fn checkpoint_captured(
+    engine: &Arc<Engine>,
+    run_id: &str,
+) -> impl Future<Output = ()> + Send + 'static {
+    let mut commits = engine.subscribe();
+    let run_id = run_id.to_owned();
+    async move {
+        loop {
+            match commits.recv().await {
+                Ok(published) => {
+                    let Published::Thread { events, .. } = &*published else {
+                        continue;
+                    };
+                    if events.iter().any(|stored| {
+                        stored.event.kind == "run.updated"
+                            && str_field(&stored.event.payload, "id") == Some(run_id.as_str())
+                            && !stored.event.payload["checkpointId"].is_null()
+                    }) {
+                        return;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             }
         }
     }
