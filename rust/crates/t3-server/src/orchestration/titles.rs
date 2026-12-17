@@ -22,7 +22,7 @@ fn is_attachment_only_bootstrap(text: &str) -> bool {
 }
 
 /// `isNativeMaintenanceCommand`.
-fn is_maintenance(text: &str, attachments: usize) -> bool {
+pub(super) fn is_maintenance(text: &str, attachments: usize) -> bool {
     attachments == 0 && matches!(text.trim().to_lowercase().as_str(), "/compact" | "/logout")
 }
 
