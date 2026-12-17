@@ -736,6 +736,43 @@ impl Orchestrator {
         }
     }
 
+    /// `handleRunUpdate`: a run that ended without a checkpoint capture to wait for (failed,
+    /// interrupted, cancelled, or completed with its checkpoint) starts the queue at once; a
+    /// completed one waits for its capture to settle (the worker starts it then).
+    pub fn start_run_end_reactions(self: &Arc<Self>) {
+        let mut published = self.engine.subscribe();
+        let orchestrator = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let batch = match published.recv().await {
+                    Ok(batch) => batch,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                };
+                let Published::Thread { thread_id, events } = &*batch else {
+                    continue;
+                };
+                let ended = events.iter().any(|stored| {
+                    let payload = &stored.event.payload;
+                    stored.event.kind == "run.updated"
+                        && match str_field(payload, "status") {
+                            Some("failed" | "interrupted" | "cancelled") => true,
+                            Some("completed") => !payload["checkpointId"].is_null(),
+                            _ => false,
+                        }
+                });
+                if !ended {
+                    continue;
+                }
+                let Some(orchestrator) = orchestrator.upgrade() else {
+                    return;
+                };
+                let thread_id = thread_id.clone();
+                tokio::spawn(async move { orchestrator.start_next_queued_run(&thread_id).await });
+            }
+        });
+    }
+
     /// The run-end reaction: once the thread is idle, its next queued run starts.
     pub async fn start_next_queued_run(&self, thread_id: &str) {
         self.start_queued_run(thread_id, None).await;
