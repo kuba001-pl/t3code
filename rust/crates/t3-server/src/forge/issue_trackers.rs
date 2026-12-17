@@ -54,12 +54,12 @@ fn descriptors() -> Vec<Value> {
     ]
 }
 
-fn descriptor(tracker: &str) -> Option<Value> {
+pub(crate) fn descriptor(tracker: &str) -> Option<Value> {
     descriptors().into_iter().find(|d| d["tracker"] == tracker)
 }
 
 /// `issueTrackerSecretName`.
-fn secret_name(tracker: &str, account_id: Option<&str>) -> String {
+pub(crate) fn secret_name(tracker: &str, account_id: Option<&str>) -> String {
     let kind = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tracker);
     match account_id {
         None => format!("issue-tracker-{kind}-token"),
@@ -69,9 +69,9 @@ fn secret_name(tracker: &str, account_id: Option<&str>) -> String {
 
 /// A stored credential (`IssueTrackerCredential`).
 #[derive(Clone)]
-struct Credential {
-    token: String,
-    fields: Map<String, Value>,
+pub(crate) struct Credential {
+    pub(crate) token: String,
+    pub(crate) fields: Map<String, Value>,
 }
 
 /// `encodeIssueTrackerCredential`: the bare token, or `{token, fields}` JSON with fields.
@@ -83,7 +83,7 @@ fn encode_credential(credential: &Credential) -> String {
     }
 }
 
-fn decode_credential(bytes: &[u8]) -> Credential {
+pub(crate) fn decode_credential(bytes: &[u8]) -> Credential {
     let text = String::from_utf8_lossy(bytes).into_owned();
     match serde_json::from_str::<Value>(&text) {
         Ok(Value::Object(stored))
@@ -153,7 +153,7 @@ struct Probe {
     scopes: Vec<Value>,
 }
 
-fn http() -> &'static reqwest::Client {
+pub(crate) fn http() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
@@ -173,7 +173,11 @@ async fn probe_linear(token: &str) -> Result<Probe, TrackerError> {
     let response = http()
         .post(url)
         .header("authorization", token)
-        .json(&json!({"query": LINEAR_VIEWER, "variables": {}}))
+        .header(
+            "accept",
+            "application/graphql-response+json, application/json",
+        )
+        .json(&json!({"query": LINEAR_VIEWER, "operationName": "T3Viewer", "variables": {}}))
         .send()
         .await
         .map_err(|_| fail("failed", "Linear could not be reached."))?;
@@ -227,7 +231,7 @@ async fn probe_linear(token: &str) -> Result<Probe, TrackerError> {
 }
 
 /// `siteOrigin`: a bare team name is an Atlassian Cloud site; only HTTPS origins pass.
-fn jira_site_origin(site: &str) -> Option<String> {
+pub(crate) fn jira_site_origin(site: &str) -> Option<String> {
     let trimmed = site.trim();
     let named = if !trimmed.is_empty()
         && trimmed
@@ -454,7 +458,7 @@ async fn current(state: &SharedState, descriptor: &Value, account_id: Option<&st
     }
 }
 
-type Binding = (String, String, Option<String>, String, String);
+pub(crate) type Binding = (String, String, Option<String>, String, String);
 
 async fn saved_accounts(state: &SharedState) -> Vec<(String, String)> {
     state
@@ -472,7 +476,7 @@ async fn saved_accounts(state: &SharedState) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-async fn bindings(state: &SharedState, project_id: Option<&str>) -> Vec<Binding> {
+pub(crate) async fn bindings(state: &SharedState, project_id: Option<&str>) -> Vec<Binding> {
     let project_id = project_id.map(str::to_owned);
     state
         .read(move |conn| {
