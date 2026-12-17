@@ -210,7 +210,8 @@ async fn fetch_remote_branch(
             "GitVcsDriver.fetchRemote",
             "git",
             cwd,
-            format!("git fetch {remote} failed"),
+            crate::vcs::refs::fetch_failure_detail(&result.stderr)
+                .map_or_else(|| format!("git fetch {remote} failed"), str::to_owned),
         )
     })
 }
