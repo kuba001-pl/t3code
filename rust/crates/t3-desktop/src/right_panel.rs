@@ -116,7 +116,7 @@ pub struct RightPanel {
     pub device: Entity<DevicePanel>,
     pub diff: Entity<DiffPanel>,
     threads: HashMap<String, PanelState>,
-    add_menu: bool,
+    pub add_menu_open: bool,
     over_add_trigger: bool,
     /// The launcher's keyboard highlight (`highlightIndex`).
     highlight: Option<usize>,
@@ -163,7 +163,7 @@ impl RightPanel {
             device,
             diff,
             threads: HashMap::new(),
-            add_menu: false,
+            add_menu_open: false,
             over_add_trigger: false,
             highlight: None,
             focus: cx.focus_handle(),
@@ -200,7 +200,7 @@ impl RightPanel {
             return;
         };
         update(self.threads.entry(key).or_default());
-        self.add_menu = false;
+        self.add_menu_open = false;
         self.sync(cx);
     }
 
@@ -502,7 +502,7 @@ impl RightPanel {
             .p_1()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 if !this.over_add_trigger {
-                    this.add_menu = false;
+                    this.add_menu_open = false;
                     cx.notify();
                 }
             }))
@@ -717,10 +717,10 @@ impl Render for RightPanel {
                     .size(px(24.))
                     .rounded(RADIUS)
                     .cursor_pointer()
-                    .when(self.add_menu, |button| button.bg(theme.accent))
+                    .when(self.add_menu_open, |button| button.bg(theme.accent))
                     .hover(|style| style.bg(theme.accent))
                     .child(icon("plus", px(14.), theme.muted_foreground))
-                    .when(!self.add_menu, |button| {
+                    .when(!self.add_menu_open, |button| {
                         button.tooltip(tip(match crate::keybindings::shortcut("rightPanel.new", "mod+t", cx) {
                             Some(spec) => format!("Add panel surface ({})", crate::keybindings::label(&spec)),
                             None => "Add panel surface".to_owned(),
@@ -731,11 +731,11 @@ impl Render for RightPanel {
                         cx.notify();
                     }))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.add_menu = !this.add_menu;
+                        this.add_menu_open = !this.add_menu_open;
                         cx.notify();
                     })),
             )
-            .children(self.add_menu.then(|| {
+            .children(self.add_menu_open.then(|| {
                 deferred(
                     div()
                         .absolute()

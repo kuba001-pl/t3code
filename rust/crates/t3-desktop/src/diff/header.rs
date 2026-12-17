@@ -56,7 +56,7 @@ fn xs_button(
     } else {
         (None, theme.muted_foreground)
     };
-    let secondary_light = theme.muted;
+    let secondary_light: Hsla = gpui_kit::rgb(0xfa_fa_fa).into();
     div()
         .id(id)
         .flex()
@@ -73,6 +73,7 @@ fn xs_button(
         .cursor_pointer()
         .map(|button| match (secondary, theme.is_dark()) {
             (true, true) => button.when_some(bg, |button, bg| button.bg(bg)),
+            // `bg-secondary` (zinc-50).
             (true, false) => button.bg(secondary_light),
             _ => button,
         })

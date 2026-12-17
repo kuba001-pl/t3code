@@ -527,6 +527,13 @@ fn run(
                 "maximize" => workspace
                     .right_panel
                     .update(cx, crate::right_panel::RightPanel::toggle_maximized),
+                "close-tab" => workspace
+                    .right_panel
+                    .update(cx, crate::right_panel::RightPanel::close_active),
+                "add-menu" => workspace.right_panel.update(cx, |panel, cx| {
+                    panel.add_menu_open = true;
+                    cx.notify();
+                }),
                 _ if open != (rest != "close") => workspace.toggle_right_panel(cx),
                 _ => {}
             }
