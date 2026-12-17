@@ -175,12 +175,7 @@ impl FilesPanel {
         let theme = theme(cx).clone();
         let rows = Arc::new(self.rows());
         let searching = self.searching();
-        let no_matches = searching
-            && !self.search_pending
-            && self
-                .search_result
-                .as_ref()
-                .is_some_and(|(_, entries, _)| entries.is_empty());
+        let no_matches = self.no_matches();
         let truncated = searching
             && !self.search_pending
             && self
@@ -324,16 +319,18 @@ impl FilesPanel {
             body = body.child(status("Loading files…".into(), theme.muted_foreground));
         }
         if no_matches {
-            body = body.child(
+            body = body.when(ready && !self.search_pending, |body| body.child(
                 div()
                     .px_3()
                     .py_4()
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child("No matching files."),
-            );
+            ));
         } else {
-            body = body.child(self.tree(rows, focused, &theme, cx));
+            // A search shows its first match focused while typing goes on (`focusCandidate`).
+            let ring = focused || (searching && search_focused);
+            body = body.child(self.tree(rows, ring, &theme, cx));
         }
         div()
             .flex()
@@ -357,6 +354,7 @@ impl FilesPanel {
         let selected = self.selected.clone();
         let cursor = self.cursor.clone();
         let loading = self.loading.clone();
+        let menu_row = self.row_menu.as_ref().map(|(_, row)| row.path.clone());
         // The open guide marks the selected row's siblings (`data-item-parent-selected`).
         let guide_parent = selected.as_ref().and_then(|path| {
             rows.iter()
@@ -411,7 +409,9 @@ impl FilesPanel {
                                 RowState {
                                     selected: selected.as_deref() == Some(row.path.as_str()),
                                     focused: focused
+                                        && menu_row.is_none()
                                         && cursor.as_deref() == Some(row.path.as_str()),
+                                    menu: menu_row.as_deref() == Some(row.path.as_str()),
                                     loading: row.dir && row.expanded && loading.contains(&row.path),
                                     guide: guide_parent.as_ref().is_some_and(
                                         |(parent, depth)| {
@@ -800,27 +800,22 @@ impl FilesPanel {
         let (_, project) = self.workspace(cx).unwrap_or_default();
         let hover = theme.accent;
         let current = self.target.path.clone().unwrap_or_default();
-        let parent = (!menu.dir.is_empty()).then(|| super::model::parent_of(&menu.dir).to_owned());
-        let can_back = menu.dir != menu.crumb
-            && parent.as_ref().is_some_and(|parent| {
-                menu.crumb.is_empty()
-                    || *parent == menu.crumb
-                    || parent.starts_with(&format!("{}/", menu.crumb))
-            });
+        let parent = self.crumb_parent();
+        let highlight = menu.highlight;
         let item = |id: SharedString| {
             div()
                 .id(id)
                 .flex()
                 .items_center()
                 .gap_2()
-                .h(px(32.))
+                .h(px(28.))
                 .px_2()
                 .rounded(px(4.))
                 .text_sm()
                 .text_color(theme.foreground)
         };
         let mut rows: Vec<AnyElement> = Vec::new();
-        if can_back && let Some(parent) = parent.clone() {
+        if let Some(parent) = parent {
             let label = if parent.is_empty() {
                 project.clone()
             } else {
@@ -885,6 +880,7 @@ impl FilesPanel {
                     rows.push(
                         item(SharedString::from(format!("crumb-entry-{index}")))
                             .cursor_pointer()
+                            .when(highlight == Some(index), |row| row.bg(hover))
                             .hover(move |style| style.bg(hover))
                             .child(entry_icon)
                             .child(
@@ -917,7 +913,13 @@ impl FilesPanel {
         }
         popup(theme)
             .id("crumb-menu")
-            .min_w(px(180.))
+            .track_focus(&self.crumb_focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.crumb_key(event.keystroke.key.as_str(), window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .min_w(px(160.))
             .max_h(px(360.))
             .p_1()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -929,7 +931,13 @@ impl FilesPanel {
     }
 
     /// Pierre's editor, read-only: numbers, the caret line, wrapped or scrolled sideways.
-    fn code(&mut self, text: &Arc<Text>, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn code(
+        &mut self,
+        text: &Arc<Text>,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let colors = CodeColors::of(theme);
         let wrap = self.word_wrap(cx);
         let digits = text.lines.len().max(1).to_string().len() as f32;
@@ -940,7 +948,12 @@ impl FilesPanel {
         };
         let text = text.clone();
         let last = text.lines.len().saturating_sub(1);
-        let active = self.active_line;
+        // The caret line shows while the editor has focus, as Pierre's editor draws it.
+        let active = if self.code_focus.is_focused(window) {
+            self.active_line
+        } else {
+            0
+        };
         let panel = cx.entity().downgrade();
         let scroll_x = self.scroll_x;
         let widest = text.lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as f32 * CH;
@@ -1179,7 +1192,7 @@ impl FilesPanel {
         });
         let _ = window;
         match state {
-            Some(Body::Text(text)) => self.code(&text, &theme, cx),
+            Some(Body::Text(text)) => self.code(&text, &theme, window, cx),
             Some(Body::Image(picture)) => self.image(&picture, &theme, cx),
             Some(Body::Error(message, attempted)) => {
                 let cwd = self.absolute("").unwrap_or_default();
@@ -1318,6 +1331,8 @@ enum Body {
 
 struct RowState {
     selected: bool,
+    /// The row's context menu is open: it keeps the focus tint without the ring.
+    menu: bool,
     focused: bool,
     loading: bool,
     guide: bool,
@@ -1382,10 +1397,11 @@ fn row_element(
         })
         .cursor_pointer()
         .when(state.focused, |r| {
-            r.border_1().border_color(ring).bg(ring.opacity(0.1)).pl(px(indent - 1.))
+            r.border_1().border_color(ring).pl(px(indent - 1.))
         })
+        .when(state.menu, |r| r.bg(ring.opacity(0.08)))
         .when(state.selected, |r| r.bg(fg.opacity(0.12)))
-        .when(!state.selected && !state.focused, |r| r.hover(move |s| s.bg(hover)))
+        .when(!state.selected && !state.focused && !state.menu, |r| r.hover(move |s| s.bg(hover)))
         .when(state.guide, |r| {
             r.child(
                 div()
@@ -1398,7 +1414,22 @@ fn row_element(
             )
         })
         .child(glyph)
-        .child(div().flex_1().min_w_0().truncate().child(row.label.clone()))
+        .child(
+            // A merged chain's segments, `" / "` apart with Pierre's 2px gaps.
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
+                .children(row.label.split('/').enumerate().map(|(index, segment)| {
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .when(index > 0, |part| part.child(div().flex_none().child("/")))
+                        .child(div().min_w_0().truncate().child(segment.to_owned()))
+                })),
+        )
         .on_mouse_down(MouseButton::Right, {
             let row = row.clone();
             let panel = panel.clone();
@@ -1445,6 +1476,9 @@ impl Render for FilesPanel {
         }
         if std::mem::take(&mut self.focus_code) {
             window.focus(&self.code_focus, cx);
+        }
+        if std::mem::take(&mut self.focus_crumb) {
+            window.focus(&self.crumb_focus, cx);
         }
         if let Some((start_x, start_width)) = self.explorer_drag {
             let entity = cx.entity();

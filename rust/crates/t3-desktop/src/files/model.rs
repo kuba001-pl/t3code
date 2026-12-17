@@ -183,39 +183,82 @@ impl Listings {
     }
 }
 
-/// The rows of a search: the matches, their folders open, nothing else.
-pub fn search_rows(matches: &[Entry]) -> Vec<Row> {
-    let mut listings = Listings::default();
-    let mut dirs: HashMap<String, Vec<Entry>> = HashMap::new();
-    let mut seen = HashSet::new();
-    for entry in matches {
-        let mut add = |entry: Entry| {
-            if seen.insert(entry.path.clone()) {
-                dirs.entry(parent_of(&entry.path).to_owned())
-                    .or_default()
-                    .push(entry);
-            }
-        };
+/// Pierre's `hide-non-matches` search over the listed tree plus the server's matches: rows
+/// whose path holds `query` (case-insensitive), their folders open, nothing else. `None`
+/// when nothing matches (Pierre then shows the whole tree). The second value is the first
+/// match, which takes the tree's focus.
+pub fn search_rows(
+    listings: &Listings,
+    extra: &[Entry],
+    query: &str,
+) -> Option<(Vec<Row>, String)> {
+    let query = query.trim().to_lowercase();
+    let mut known: HashMap<String, Entry> = listings
+        .children
+        .values()
+        .flatten()
+        .map(|entry| (entry.path.clone(), entry.clone()))
+        .collect();
+    for entry in extra {
         let segments: Vec<&str> = entry.path.split('/').collect();
         for index in 1..segments.len() {
-            add(Entry {
-                path: segments[..index].join("/"),
+            let path = segments[..index].join("/");
+            known.entry(path.clone()).or_insert(Entry {
+                path,
                 dir: true,
                 ignored: false,
             });
         }
-        add(entry.clone());
+        known
+            .entry(entry.path.clone())
+            .or_insert_with(|| entry.clone());
     }
-    let expanded: HashSet<String> = dirs.keys().cloned().collect();
-    for (dir, entries) in dirs {
-        listings.set(&dir, entries);
+    let matches: HashSet<&str> = known
+        .values()
+        .filter(|entry| {
+            let path = entry.path.to_lowercase();
+            if entry.dir {
+                format!("{path}/").contains(&query)
+            } else {
+                path.contains(&query)
+            }
+        })
+        .map(|entry| entry.path.as_str())
+        .collect();
+    if matches.is_empty() {
+        return None;
     }
-    // Merged chains open at their deepest folder.
-    let mut open = expanded.clone();
-    for dir in &expanded {
-        open.insert(dir.clone());
+    let mut visible: HashSet<&str> = HashSet::new();
+    let mut expanded: HashSet<String> = HashSet::new();
+    for path in &matches {
+        visible.insert(path);
+        if known[*path].dir {
+            expanded.insert((*path).to_owned());
+        }
+        let mut parent = parent_of(path);
+        while !parent.is_empty() {
+            visible.insert(parent);
+            expanded.insert(parent.to_owned());
+            parent = parent_of(parent);
+        }
     }
-    listings.rows(&open)
+    let mut shown = Listings::default();
+    for entry in known.values().filter(|entry| visible.contains(entry.path.as_str())) {
+        shown
+            .children
+            .entry(parent_of(&entry.path).to_owned())
+            .or_default()
+            .push(entry.clone());
+    }
+    for entries in shown.children.values_mut() {
+        entries.sort_by(compare);
+    }
+    let rows = shown.rows(&expanded);
+    let first = rows
+        .iter()
+        .find(|row| matches.contains(row.path.as_str()))
+        .map_or_else(|| rows[0].path.clone(), |row| row.path.clone());
+    Some((rows, first))
 }
 
 /// `fileBreadcrumbs`: the project, then each segment of a workspace path.
@@ -293,10 +336,19 @@ mod tests {
     }
 
     #[test]
-    fn search_rows_open_the_match_folders() {
-        let rows = search_rows(&[file("src/lib/math.ts"), file("README.md")]);
+    fn search_keeps_matches_and_their_folders() {
+        let mut listings = Listings::default();
+        listings.set("", vec![dir("src"), dir("tests"), file("README.md")]);
+        let extra = [
+            file("src/lib/math.ts"),
+            file("src/lib/format.ts"),
+            file("tests/math.test.ts"),
+        ];
+        let (rows, first) = search_rows(&listings, &extra, " Math").expect("matches");
         let labels: Vec<_> = rows.iter().map(|row| row.label.as_str()).collect();
-        assert_eq!(labels, ["src/lib", "math.ts", "README.md"]);
+        assert_eq!(labels, ["src/lib", "math.ts", "tests", "math.test.ts"]);
+        assert_eq!(first, "src/lib/math.ts");
+        assert!(search_rows(&listings, &extra, "zzz").is_none());
     }
 
     #[test]

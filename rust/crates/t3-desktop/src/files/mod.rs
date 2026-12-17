@@ -153,6 +153,9 @@ pub struct FilesPanel {
     /// A file opened by a click takes focus from the tree (the web focuses its editor).
     pub code_focus: FocusHandle,
     pub focus_code: bool,
+    /// The breadcrumb menu takes the keyboard while it is open.
+    pub crumb_focus: FocusHandle,
+    pub focus_crumb: bool,
     /// A tree row's right-click menu and the row it acts on.
     pub row_menu: Option<(crate::context_menu::MenuState, Row)>,
     tasks: Vec<Task<()>>,
@@ -173,6 +176,7 @@ impl FilesPanel {
                 if matches!(event, InputEvent::Change) {
                     this.query = input.read(cx).value().to_string();
                     this.run_search(cx);
+                    this.focus_first_match();
                     cx.notify();
                 }
             }),
@@ -225,6 +229,8 @@ impl FilesPanel {
             focus_search: false,
             code_focus: cx.focus_handle(),
             focus_code: false,
+            crumb_focus: cx.focus_handle(),
+            focus_crumb: false,
             row_menu: None,
             tasks: Vec::new(),
             _subscriptions: subscriptions,
@@ -485,11 +491,35 @@ impl FilesPanel {
     /// The tree's visible rows: the search's matches while it has an answer, else the open
     /// folders.
     pub fn rows(&self) -> Vec<Row> {
-        match &self.search_result {
-            Some((query, matches, _)) if !self.query.trim().is_empty() && *query == self.query.trim() => {
-                model::search_rows(matches)
+        self.search_view()
+            .map(|(rows, _)| rows)
+            .unwrap_or_else(|| self.listings.rows(&self.expanded))
+    }
+
+    /// The search's rows and first match: the listed tree, plus the server's answer once in.
+    fn search_view(&self) -> Option<(Vec<Row>, String)> {
+        let query = self.query.trim();
+        if query.is_empty() {
+            return None;
+        }
+        let extra = match &self.search_result {
+            Some((answered, entries, _)) if answered == query && !self.search_pending => {
+                entries.as_slice()
             }
-            _ => self.listings.rows(&self.expanded),
+            _ => &[],
+        };
+        model::search_rows(&self.listings, extra, query)
+    }
+
+    /// `hasNoSearchMatches`: a query that matches nothing hides the tree.
+    pub fn no_matches(&self) -> bool {
+        self.searching() && self.search_view().is_none()
+    }
+
+    /// A search moves the tree's focus to its first match.
+    fn focus_first_match(&mut self) {
+        if let Some((_, first)) = self.search_view() {
+            self.cursor = Some(first);
         }
     }
 
@@ -524,6 +554,7 @@ impl FilesPanel {
                         .collect();
                     let truncated = value["truncated"].as_bool().unwrap_or(false);
                     this.search_result = Some((query, entries, truncated));
+                    this.focus_first_match();
                 }
                 Err(error) => this.list_error = Some(error_message(&error)),
             }
@@ -906,8 +937,65 @@ impl FilesPanel {
             entries: None,
             highlight: None,
         });
+        self.focus_crumb = true;
         self.load_crumb_dir(crumb.to_owned(), cx);
         cx.notify();
+    }
+
+    /// The folder "Back to …" opens: the shown folder's parent, while it stays inside the crumb.
+    pub fn crumb_parent(&self) -> Option<String> {
+        let menu = self.crumb_menu.as_ref()?;
+        if menu.dir.is_empty() || menu.dir == menu.crumb {
+            return None;
+        }
+        let parent = model::parent_of(&menu.dir).to_owned();
+        (menu.crumb.is_empty() || parent == menu.crumb || parent.starts_with(&format!("{}/", menu.crumb)))
+            .then_some(parent)
+    }
+
+    /// The menu's keys (`Menu`): arrows, Home/End, Enter/Space, Escape, and Left to go back.
+    pub fn crumb_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(menu) = self.crumb_menu.as_mut() else {
+            return false;
+        };
+        let entries: Vec<Entry> = match &menu.entries {
+            Some(Ok(entries)) => entries.clone(),
+            _ => Vec::new(),
+        };
+        let count = entries.len();
+        match key {
+            "down" | "up" | "home" | "end" if count > 0 => {
+                menu.highlight = Some(match (key, menu.highlight) {
+                    ("down", Some(at)) => (at + 1) % count,
+                    ("up", Some(at)) => (at + count - 1) % count,
+                    ("up" | "end", _) => count - 1,
+                    _ => 0,
+                });
+            }
+            "enter" | "space" => {
+                let Some(entry) = menu.highlight.and_then(|at| entries.get(at)) else {
+                    return true;
+                };
+                if entry.dir {
+                    self.crumb_menu_dir(&entry.path, cx);
+                } else {
+                    self.open_path(&entry.path, cx);
+                    window.focus(&self.code_focus, cx);
+                }
+            }
+            "left" => {
+                if let Some(parent) = self.crumb_parent() {
+                    self.crumb_menu_dir(&parent, cx);
+                }
+            }
+            "escape" | "tab" => {
+                self.crumb_menu = None;
+                window.focus(&self.code_focus, cx);
+            }
+            _ => return false,
+        }
+        cx.notify();
+        true
     }
 
     pub fn crumb_menu_dir(&mut self, dir: &str, cx: &mut Context<Self>) {
@@ -1057,7 +1145,7 @@ impl FilesPanel {
             .is_some_and(|editors| editors.iter().any(|e| e == "file-manager"));
         let mut items = Vec::new();
         if file_manager {
-            items.push(Item::new("open", "Open"));
+            items.push(Item::new("open", "Open").icon("pencil"));
             if config["shellRevealInFileManager"] == true {
                 let label = match config["shellRevealInFileManagerKind"].as_str() {
                     Some("finder") => "Reveal in Finder",
@@ -1069,7 +1157,7 @@ impl FilesPanel {
                         _ => "Reveal in Files",
                     },
                 };
-                items.push(Item::new("reveal-in-folder", label));
+                items.push(Item::new("reveal-in-folder", label).icon("folder-tree"));
             }
         }
         if !row.dir {
@@ -1148,9 +1236,14 @@ impl FilesPanel {
                 self.focus.focus(window, cx);
                 self.tree_key(arg, cx);
             }
-            "search" => self
-                .search
-                .update(cx, |input, cx| input.set_value(arg.to_owned(), window, cx)),
+            "search" => {
+                self.search
+                    .update(cx, |input, cx| input.set_value(arg.to_owned(), window, cx));
+                self.query = arg.to_owned();
+                self.run_search(cx);
+                self.focus_first_match();
+                self.search.update(cx, |input, cx| input.focus(window, cx));
+            }
             "explorer" => self.toggle_explorer(cx),
             "toggle-all" => self.toggle_all(cx),
             "collapse" => {
@@ -1163,16 +1256,24 @@ impl FilesPanel {
             "wrap" => self.wrap_override = Some(arg != "off"),
             "crumb" => self.open_crumb_menu(arg, cx),
             "refresh" => self.refresh(cx),
-            // `menu PATH [ID]`: the row's menu at the window's middle, picking ID if given.
+            // `menu PATH [ID|-] [X,Y]`: the row's menu (at X,Y, else the window's middle),
+            // picking ID if given.
             "menu" => {
-                let (path, id) = arg.split_once(' ').unwrap_or((arg, ""));
+                let mut words = arg.split_whitespace();
+                let path = words.next().unwrap_or_default();
+                let id = words.next().unwrap_or_default();
+                let at = words.next().and_then(|at| {
+                    let (x, y) = at.split_once(',')?;
+                    Some(Point::new(px(x.parse().ok()?), px(y.parse().ok()?)))
+                });
                 let row = self
                     .rows()
                     .into_iter()
                     .find(|row| row.path == path)
                     .ok_or("no such row")?;
                 let middle = window.viewport_size().map(|side| side / 2.);
-                self.open_row_menu(row, Point::new(middle.width, middle.height), cx);
+                let at = at.unwrap_or(Point::new(middle.width, middle.height));
+                self.open_row_menu(row, at, cx);
                 let picked = self.row_menu.as_ref().and_then(|(menu, _)| {
                     menu.items.iter().find(|item| item.id == id).map(|item| item.id)
                 });
