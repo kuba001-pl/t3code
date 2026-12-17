@@ -22,10 +22,23 @@ use crate::ui::{icon, theme};
 /// What a chip stands for. Its token id in the composer is `kind \u{1f} value`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Chip {
-    File { path: String },
-    Thread { thread_id: String },
-    Model { instance_id: String, model: String },
-    Skill { name: String },
+    File {
+        path: String,
+    },
+    Thread {
+        thread_id: String,
+    },
+    Model {
+        instance_id: String,
+        model: String,
+    },
+    Skill {
+        name: String,
+    },
+    /// A terminal excerpt (`terminal_<id>`); the composer holds its record.
+    Terminal {
+        context_id: String,
+    },
 }
 
 const SEPARATOR: char = '\u{1f}';
@@ -39,6 +52,7 @@ impl Chip {
                 format!("model{SEPARATOR}{instance_id}{SEPARATOR}{model}")
             }
             Chip::Skill { name } => format!("skill{SEPARATOR}{name}"),
+            Chip::Terminal { context_id } => format!("terminal{SEPARATOR}{context_id}"),
         }
     }
 
@@ -54,6 +68,7 @@ impl Chip {
                 model: parts.next()?.to_owned(),
             },
             "skill" => Chip::Skill { name: value },
+            "terminal" => Chip::Terminal { context_id: value },
             _ => return None,
         })
     }
@@ -66,6 +81,8 @@ fn accent(kind: &str, dark: bool) -> Hsla {
         ("mention", false) => 0x00_6d_80,
         ("thread", true) => 0x00_9e_97,
         ("thread", false) => 0x00_6f_6b,
+        ("terminal", true) => 0x00_a1_72,
+        ("terminal", false) => 0x00_71_4f,
         ("skill", true) => 0xbf_6e_cc,
         (_, false) => 0x92_43_9f,
         _ => 0xbf_6e_cc,
@@ -113,6 +130,10 @@ pub fn render(chip: &Chip, label: &str, session: &Session, theme: &Theme) -> Any
         Chip::Skill { .. } => (
             icon("zap", size, accent("skill", dark)).into_any_element(),
             accent("skill", dark),
+        ),
+        Chip::Terminal { .. } => (
+            icon("terminal", size, accent("terminal", dark)).into_any_element(),
+            accent("terminal", dark),
         ),
     };
     div()
@@ -285,20 +306,10 @@ pub fn composer_chips(
         let (Some(whole), Some(label), Some(href)) = (link.get(0), link.get(2), link.get(3)) else {
             continue;
         };
-        let mut parts = href.as_str()["t3-context://v1/".len()..].split('/');
-        let (Some("thread"), Some(id), None) = (parts.next(), parts.next(), parts.next()) else {
+        let Some(chip) = context_chip(&href.as_str()["t3-context://v1/".len()..]) else {
             continue;
         };
-        let Some(thread_id) = id.strip_prefix("thread_") else {
-            continue;
-        };
-        found.push((
-            whole.start()..whole.end(),
-            Chip::Thread {
-                thread_id: thread_id.to_owned(),
-            },
-            label.as_str().to_owned(),
-        ));
+        found.push((whole.start()..whole.end(), chip, label.as_str().to_owned()));
     }
     for mention in MODEL_MENTION.captures_iter(text) {
         let (Some(whole), Some(instance), Some(slug)) =
@@ -412,6 +423,23 @@ pub fn title_seed(text: &str) -> String {
 }
 
 /// Where a matched file link's `[` is (the match also holds its leading boundary and marks).
+/// A `t3-context://v1/<kind>/<kind>_<id>` reference the chips draw.
+fn context_chip(path: &str) -> Option<Chip> {
+    let mut parts = path.split('/');
+    let (Some(kind), Some(id), None) = (parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    match kind {
+        "thread" => Some(Chip::Thread {
+            thread_id: id.strip_prefix("thread_")?.to_owned(),
+        }),
+        "terminal" => Some(Chip::Terminal {
+            context_id: id.strip_prefix("terminal_")?.to_owned(),
+        }),
+        _ => None,
+    }
+}
+
 fn label_start(text: &str, start: usize, end: usize) -> usize {
     text[start..end].find('[').map_or(start, |at| start + at)
 }
@@ -518,10 +546,8 @@ impl MarkdownPlugin for ChipLinks {
             .collect();
         let chip = if let Some(id) = link.url.strip_prefix(CHIP_SCHEME) {
             Chip::from_id(&percent_decode(id))?
-        } else if let Some(rest) = link.url.strip_prefix("t3-context://v1/thread/") {
-            Chip::Thread {
-                thread_id: rest.strip_prefix("thread_")?.to_owned(),
-            }
+        } else if let Some(rest) = link.url.strip_prefix("t3-context://v1/") {
+            context_chip(rest)?
         } else {
             let path = link_file(&link.url)?;
             if basename(&path) != label {

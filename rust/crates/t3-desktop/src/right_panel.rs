@@ -1,5 +1,5 @@
 //! The right panel (`RightPanelTabs.tsx`, `rightPanelStore.ts`): each thread's own tabs of
-//! surfaces (Diff, Device), the "Open a surface" launcher, the add-surface menu, the window's
+//! surfaces (Diff, Device, Terminal), the "Open a surface" launcher, the add-surface menu, the window's
 //! top-right layout controls while it is open, and its resizable width.
 
 use std::collections::HashMap;
@@ -17,6 +17,7 @@ use crate::device_panel::DevicePanel;
 use crate::diff::DiffPanel;
 use crate::session::{Selection, Session};
 use crate::settings::widgets::kbd;
+use crate::terminal::drawer::{PanelChange, TerminalDrawer};
 use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
 use crate::ui::{icon, popup, theme, tip};
 
@@ -28,10 +29,20 @@ const SIBLING_MIN_WIDTH: f32 = 360.;
 /// Per-thread widths (`t3code:preview-panel-width:<thread>`).
 const WIDTHS_KEY: &str = "previewPanelWidths";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Surface {
     Diff,
     Device,
+    /// A Terminal tab (`terminal:<first id>`); its terminals live in the drawer.
+    Terminal(SharedString),
+}
+
+/// What a launcher row opens: a surface as is, or a new Terminal tab.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Launch {
+    Diff,
+    Device,
+    Terminal,
 }
 
 /// One thread's panel (`ThreadRightPanelState`).
@@ -48,7 +59,7 @@ struct Action {
     label: &'static str,
     icon: &'static str,
     shortcut: &'static str,
-    surface: Option<Surface>,
+    surface: Option<Launch>,
     reason: &'static str,
 }
 
@@ -64,8 +75,8 @@ const ACTIONS: [Action; 8] = [
         label: "Terminal",
         icon: "square-terminal",
         shortcut: "T",
-        surface: None,
-        reason: "Not available in this client yet.",
+        surface: Some(Launch::Terminal),
+        reason: "Not available in this environment.",
     },
     Action {
         label: "Files",
@@ -78,7 +89,7 @@ const ACTIONS: [Action; 8] = [
         label: "Diff",
         icon: "file-diff",
         shortcut: "D",
-        surface: Some(Surface::Diff),
+        surface: Some(Launch::Diff),
         reason: "Available for Git repositories.",
     },
     Action {
@@ -99,7 +110,7 @@ const ACTIONS: [Action; 8] = [
         label: "Device",
         icon: "smartphone",
         shortcut: "M",
-        surface: Some(Surface::Device),
+        surface: Some(Launch::Device),
         reason: "Available from a thread.",
     },
     Action {
@@ -115,6 +126,7 @@ pub struct RightPanel {
     session: Entity<Session>,
     pub device: Entity<DevicePanel>,
     pub diff: Entity<DiffPanel>,
+    terminal: Entity<TerminalDrawer>,
     threads: HashMap<String, PanelState>,
     pub add_menu_open: bool,
     over_add_trigger: bool,
@@ -136,7 +148,12 @@ impl Focusable for RightPanel {
 }
 
 impl RightPanel {
-    pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        session: Entity<Session>,
+        terminal: Entity<TerminalDrawer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let device = cx.new(|cx| DevicePanel::new(session.clone(), cx));
         let diff = cx.new(|cx| DiffPanel::new(session.clone(), window, cx));
         // An agent opening a device in this thread shows its surface (`openDevice` automatic).
@@ -159,10 +176,18 @@ impl RightPanel {
         })
         .detach();
         cx.observe(&session, |this, _, cx| this.sync(cx)).detach();
+        // Terminal tab titles follow the running program.
+        cx.observe(&terminal, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&terminal, |this, _, event: &PanelChange, cx| match event {
+            PanelChange::Opened(id) => this.open(Surface::Terminal(id.clone()), cx),
+            PanelChange::Emptied(id) => this.remove_surface(&Surface::Terminal(id.clone()), cx),
+        })
+        .detach();
         Self {
             session,
             device,
             diff,
+            terminal,
             threads: HashMap::new(),
             add_menu_open: false,
             over_add_trigger: false,
@@ -210,7 +235,7 @@ impl RightPanel {
     fn sync(&mut self, cx: &mut Context<Self>) {
         let (open, active) = self
             .state(cx)
-            .map_or((false, None), |state| (state.open, state.active));
+            .map_or((false, None), |state| (state.open, state.active.clone()));
         let device = open && active == Some(Surface::Device);
         let diff = open && active == Some(Surface::Diff);
         if self.device.read(cx).surface != device {
@@ -226,7 +251,7 @@ impl RightPanel {
         self.update_state(cx, |state| {
             state.open = !state.open;
             if state.open && state.active.is_none() {
-                state.active = state.surfaces.first().copied();
+                state.active = state.surfaces.first().cloned();
             }
         });
     }
@@ -243,11 +268,31 @@ impl RightPanel {
     pub fn open(&mut self, surface: Surface, cx: &mut Context<Self>) {
         self.update_state(cx, |state| {
             if !state.surfaces.contains(&surface) {
-                state.surfaces.push(surface);
+                state.surfaces.push(surface.clone());
             }
             state.active = Some(surface);
             state.open = true;
         });
+    }
+
+    fn launch(&mut self, launch: Launch, window: &mut Window, cx: &mut Context<Self>) {
+        match launch {
+            Launch::Diff => self.open(Surface::Diff, cx),
+            Launch::Device => self.open(Surface::Device, cx),
+            // `addTerminalSurface`: the drawer starts the shell and reports the new tab.
+            Launch::Terminal => self
+                .terminal
+                .update(cx, |drawer, cx| drawer.open_panel_terminal(window, cx)),
+        }
+    }
+
+    /// Activates a tab; a Terminal tab's active terminal takes focus.
+    fn activate(&mut self, surface: Surface, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_state(cx, |state| state.active = Some(surface.clone()));
+        if let Surface::Terminal(id) = surface {
+            self.terminal
+                .update(cx, |drawer, cx| drawer.focus_panel(&id, window, cx));
+        }
     }
 
     /// `diff.toggle`: closes the panel when Diff is showing, else opens Diff.
@@ -262,12 +307,23 @@ impl RightPanel {
         }
     }
 
-    /// Closing the last tab closes the panel (`isOpen: surfaces.length > 0 && isOpen`).
+    /// A Terminal tab is confirmed first and leaves once its terminals have closed.
     pub fn close_surface(&mut self, surface: Surface, cx: &mut Context<Self>) {
+        if let Surface::Terminal(id) = &surface {
+            self.terminal
+                .update(cx, |drawer, cx| drawer.request_close_surface(id, cx));
+            return;
+        }
+        self.remove_surface(&surface, cx);
+    }
+
+    /// Closing the last tab closes the panel (`isOpen: surfaces.length > 0 && isOpen`).
+    fn remove_surface(&mut self, surface: &Surface, cx: &mut Context<Self>) {
+        let surface = surface.clone();
         self.update_state(cx, |state| {
             let index = state.surfaces.iter().position(|s| *s == surface);
             state.surfaces.retain(|s| *s != surface);
-            if state.active == Some(surface) {
+            if state.active.as_ref() == Some(&surface) {
                 state.active = index
                     .and_then(|index| {
                         state
@@ -275,7 +331,7 @@ impl RightPanel {
                             .get(index)
                             .or_else(|| state.surfaces.get(index.saturating_sub(1)))
                     })
-                    .copied();
+                    .cloned();
             }
             state.open = state.open && !state.surfaces.is_empty();
         });
@@ -283,7 +339,11 @@ impl RightPanel {
 
     /// `rightPanel.close`: closes the active tab.
     pub fn close_active(&mut self, cx: &mut Context<Self>) {
-        if let Some(active) = self.state(cx).filter(|s| s.open).and_then(|s| s.active) {
+        if let Some(active) = self
+            .state(cx)
+            .filter(|s| s.open)
+            .and_then(|s| s.active.clone())
+        {
             self.close_surface(active, cx);
         }
     }
@@ -337,7 +397,12 @@ impl RightPanel {
         crate::settings::store::set_client(vec![(WIDTHS_KEY.into(), Value::Object(widths))], cx);
     }
 
-    fn on_launcher_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn on_launcher_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let keys = &event.keystroke;
         if keys.modifiers.control || keys.modifiers.alt || keys.modifiers.platform {
             return;
@@ -360,8 +425,8 @@ impl RightPanel {
                 cx.notify();
             }
             "enter" | "space" => {
-                if let Some(surface) = self.highlight.and_then(|index| ACTIONS[index].surface) {
-                    self.open(surface, cx);
+                if let Some(launch) = self.highlight.and_then(|index| ACTIONS[index].surface) {
+                    self.launch(launch, window, cx);
                 }
             }
             key => {
@@ -369,9 +434,9 @@ impl RightPanel {
                     .iter()
                     .find(|action| action.shortcut.eq_ignore_ascii_case(key))
                     .filter(|action| self.available(action, cx))
-                    && let Some(surface) = action.surface
+                    && let Some(launch) = action.surface
                 {
-                    self.open(surface, cx);
+                    self.launch(launch, window, cx);
                 }
             }
         }
@@ -379,10 +444,11 @@ impl RightPanel {
 
     fn available(&self, action: &Action, cx: &App) -> bool {
         match action.surface {
-            Some(Surface::Device) => {
+            Some(Launch::Device) => {
                 matches!(self.session.read(cx).selection, Selection::Thread(_))
             }
-            Some(Surface::Diff) => true,
+            Some(Launch::Diff) => true,
+            Some(Launch::Terminal) => self.terminal.read(cx).available(cx),
             None => false,
         }
     }
@@ -396,7 +462,7 @@ impl RightPanel {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (glyph, title): (&str, SharedString) = match surface {
+        let (glyph, title): (&str, SharedString) = match &surface {
             Surface::Diff => ("file-diff", "Diff".into()),
             Surface::Device => (
                 "smartphone",
@@ -404,6 +470,10 @@ impl RightPanel {
                     .read(cx)
                     .tab_title(cx)
                     .unwrap_or_else(|| "Device".into()),
+            ),
+            Surface::Terminal(id) => (
+                "square-terminal",
+                self.terminal.read(cx).panel_title(id, cx),
             ),
         };
         let group: SharedString = format!("right-panel-tab-{surface:?}").into();
@@ -433,8 +503,9 @@ impl RightPanel {
                         .hover(move |style| style.bg(hover).text_color(foreground))
                 }
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.update_state(cx, |state| state.active = Some(surface));
+            .on_click(cx.listener({
+                let surface = surface.clone();
+                move |this, _, window, cx| this.activate(surface.clone(), window, cx)
             }))
             .child(
                 div()
@@ -466,7 +537,7 @@ impl RightPanel {
                     .tooltip(tip(close_label))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.close_surface(surface, cx);
+                        this.close_surface(surface.clone(), cx);
                     })),
             )
             .child(div().min_w_0().truncate().child(title))
@@ -493,9 +564,9 @@ impl RightPanel {
                 .when(available, |row| {
                     row.cursor_pointer()
                         .hover(move |style| style.bg(hover))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(surface) = surface {
-                                this.open(surface, cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(launch) = surface {
+                                this.launch(launch, window, cx);
                             }
                         }))
                 })
@@ -562,9 +633,9 @@ impl RightPanel {
                             }
                             cx.notify();
                         }))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(surface) = surface {
-                                this.open(surface, cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(launch) = surface {
+                                this.launch(launch, window, cx);
                             }
                         }))
                 })
@@ -575,8 +646,8 @@ impl RightPanel {
         div()
             .id("surface-launcher")
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                this.on_launcher_key(event, cx);
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.on_launcher_key(event, window, cx);
             }))
             .flex()
             .flex_1()
@@ -794,14 +865,20 @@ impl Render for RightPanel {
                 state
                     .surfaces
                     .iter()
-                    .map(|surface| self.tab(*surface, state.active == Some(*surface), &theme, cx))
+                    .map(|surface| {
+                        let active = state.active.as_ref() == Some(surface);
+                        self.tab(surface.clone(), active, &theme, cx)
+                    })
                     .collect::<Vec<_>>(),
             )
             .child(add_trigger)
             .child(self.controls(state.maximized, &theme, cx));
-        let body = match state.active {
+        let body = match &state.active {
             Some(Surface::Diff) => self.diff.clone().into_any_element(),
             Some(Surface::Device) => self.device.clone().into_any_element(),
+            Some(Surface::Terminal(id)) => self
+                .terminal
+                .update(cx, |drawer, cx| drawer.render_panel(id, window, cx)),
             None => self.launcher(&theme, cx),
         };
         div()

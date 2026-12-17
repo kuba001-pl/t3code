@@ -113,7 +113,9 @@ pub fn extract(line: &str) -> Vec<Link> {
         let end = start + text.len();
         if text.is_empty()
             || matches!(text, "/" | "./" | "../" | "~/")
-            || taken.iter().any(|range| range.start < end && start < range.end)
+            || taken
+                .iter()
+                .any(|range| range.start < end && start < range.end)
         {
             continue;
         }
@@ -226,8 +228,14 @@ mod tests {
 
     #[test]
     fn targets_resolve_against_the_cwd() {
-        assert_eq!(resolve("./src/a.ts:3:1", "/repo", None), "/repo/src/a.ts:3:1");
-        assert_eq!(resolve("~/x.md", "/repo", Some("/home/me")), "/home/me/x.md");
+        assert_eq!(
+            resolve("./src/a.ts:3:1", "/repo", None),
+            "/repo/src/a.ts:3:1"
+        );
+        assert_eq!(
+            resolve("~/x.md", "/repo", Some("/home/me")),
+            "/home/me/x.md"
+        );
         assert_eq!(resolve("/etc/hosts", "/repo", None), "/etc/hosts");
     }
 }

@@ -206,6 +206,7 @@ struct Style {
 /// A cell to draw: row, column, glyph, zero-width extras, style and whether it is wide.
 type TextCell = (i32, usize, char, Option<Vec<char>>, Style, bool);
 
+#[allow(clippy::too_many_arguments)]
 pub fn paint(
     emulator: &Emulator,
     bounds: Bounds<Pixels>,

@@ -108,10 +108,6 @@ impl ThreadTerminals {
         self.ids().any(|existing| existing == id)
     }
 
-    fn count(&self) -> usize {
-        self.ids().count()
-    }
-
     fn active_group(&self) -> Option<usize> {
         self.groups
             .iter()
@@ -276,7 +272,10 @@ impl ThreadTerminals {
                 .as_f64()
                 .map_or(DEFAULT_HEIGHT, |height| height as f32),
             groups: Vec::new(),
-            active: value["activeTerminalId"].as_str().unwrap_or_default().to_owned(),
+            active: value["activeTerminalId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
         };
         let mut assigned = HashSet::new();
         for group in value["terminalGroups"].as_array().into_iter().flatten() {
@@ -319,7 +318,8 @@ impl ThreadTerminals {
             return None;
         }
         if !state.contains(&state.active) {
-            state.active = state.ids().next().cloned().unwrap_or_default();
+            let first = state.ids().next().cloned().unwrap_or_default();
+            state.active = first;
         }
         Some(state)
     }
@@ -434,7 +434,9 @@ impl TerminalDrawer {
             .as_object()
             .into_iter()
             .flatten()
-            .filter_map(|(thread, value)| Some((thread.clone(), ThreadTerminals::from_json(value)?)))
+            .filter_map(|(thread, value)| {
+                Some((thread.clone(), ThreadTerminals::from_json(value)?))
+            })
             .collect();
         let observations = saved["serverObservationsByThreadKey"]
             .as_object()
@@ -446,7 +448,10 @@ impl TerminalDrawer {
                     .iter()
                     .filter_map(|id| id.as_str().map(str::to_owned))
                     .collect();
-                Some((thread.clone(), (ids, value["snapshotId"].as_str()?.to_owned())))
+                Some((
+                    thread.clone(),
+                    (ids, value["snapshotId"].as_str()?.to_owned()),
+                ))
             })
             .collect();
         Self {
@@ -755,7 +760,9 @@ impl TerminalDrawer {
                 .metadata
                 .iter()
                 .filter(|((thread, terminal), _)| {
-                    *thread == thread_id && !panel.contains(terminal) && !suppressed.contains(terminal)
+                    *thread == thread_id
+                        && !panel.contains(terminal)
+                        && !suppressed.contains(terminal)
                 })
                 .collect();
             listed.sort_by_key(|(_, summary)| summary.seq);
@@ -792,12 +799,15 @@ impl TerminalDrawer {
             // `addTerminalSurface`: a new tab of its own.
             Owner::Panel(_) => {
                 let surface: SharedString = format!("terminal:{id}").into();
-                self.panels.entry(thread_id).or_default().push(PanelTerminals {
-                    id: surface.clone(),
-                    terminals: vec![id.clone()],
-                    active: id,
-                    split: Split::Horizontal,
-                });
+                self.panels
+                    .entry(thread_id)
+                    .or_default()
+                    .push(PanelTerminals {
+                        id: surface.clone(),
+                        terminals: vec![id.clone()],
+                        active: id,
+                        split: Split::Horizontal,
+                    });
                 cx.emit(PanelChange::Opened(surface));
             }
         }
@@ -847,12 +857,11 @@ impl TerminalDrawer {
         };
         let id = self.allocate_id(&thread_id);
         let placed = match &owner {
-            Owner::Drawer => {
-                self.threads
-                    .entry(thread_id.clone())
-                    .or_default()
-                    .split(id.clone(), split)
-            }
+            Owner::Drawer => self
+                .threads
+                .entry(thread_id.clone())
+                .or_default()
+                .split(id.clone(), split),
             Owner::Panel(surface) => match self.panel_mut(surface, cx) {
                 Some(panel) if panel.terminals.len() < MAX_PER_GROUP => {
                     panel.terminals.push(id.clone());
@@ -871,7 +880,13 @@ impl TerminalDrawer {
         }
     }
 
-    pub fn cycle(&mut self, owner: Owner, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn cycle(
+        &mut self,
+        owner: Owner,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match &owner {
             Owner::Drawer => {
                 let Some((_, state)) = self.state_mut(cx) else {
@@ -891,7 +906,11 @@ impl TerminalDrawer {
                     return;
                 };
                 let count = panel.terminals.len();
-                let next = if forward { (at + 1) % count } else { (at + count - 1) % count };
+                let next = if forward {
+                    (at + 1) % count
+                } else {
+                    (at + count - 1) % count
+                };
                 panel.active = panel.terminals[next].clone();
             }
         }
@@ -1133,21 +1152,24 @@ impl TerminalDrawer {
                 .iter()
                 .find(|panel| {
                     panel.terminals.iter().any(|id| {
-                        self.panes
-                            .get(id)
-                            .is_some_and(|(pane, _)| pane.read(cx).focus_handle(cx).contains_focused(window, cx))
+                        self.panes.get(id).is_some_and(|(pane, _)| {
+                            pane.read(cx).focus_handle(cx).contains_focused(window, cx)
+                        })
                     })
                 })
                 .or(panels.last())
                 .map(|panel| panel.active.clone())
         });
-        let drawer_focused = self.threads.get(&self.thread_id(cx).unwrap_or_default()).is_some_and(|state| {
-            state.ids().any(|id| {
-                self.panes
-                    .get(id)
-                    .is_some_and(|(pane, _)| pane.read(cx).focus_handle(cx).contains_focused(window, cx))
-            })
-        });
+        let drawer_focused = self
+            .threads
+            .get(&self.thread_id(cx).unwrap_or_default())
+            .is_some_and(|state| {
+                state.ids().any(|id| {
+                    self.panes.get(id).is_some_and(|(pane, _)| {
+                        pane.read(cx).focus_handle(cx).contains_focused(window, cx)
+                    })
+                })
+            });
         match focused_panel {
             Some(active) if !drawer_focused => self.focus_terminal(&active, window, cx),
             _ => self.focus_active(window, cx),
@@ -1243,7 +1265,10 @@ impl TerminalDrawer {
     #[cfg_attr(not(automation), allow(dead_code))]
     pub fn active_pane(&self, cx: &App) -> Option<Entity<TerminalPane>> {
         let thread_id = self.thread_id(cx)?;
-        let active = self.threads.get(&thread_id).map(|state| state.active.clone());
+        let active = self
+            .threads
+            .get(&thread_id)
+            .map(|state| state.active.clone());
         let panel = self
             .panels
             .get(&thread_id)
@@ -1338,7 +1363,7 @@ impl TerminalDrawer {
         div()
             .relative()
             .flex()
-            .when(sidebar, |slot| slot.h_full())
+            .when(sidebar, Styled::h_full)
             .child(
                 div()
                     .id(id)
@@ -1353,7 +1378,9 @@ impl TerminalDrawer {
                         button
                             .cursor_pointer()
                             .hover(move |style| style.bg(hover))
-                            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+                            .on_click(
+                                cx.listener(move |this, _, window, cx| on_click(this, window, cx)),
+                            )
                     })
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         this.hover_tip(hover_id.clone(), *hovered, cx);
@@ -1603,7 +1630,11 @@ impl TerminalDrawer {
                                 .tooltip(tip(close_label))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.request_close(close_owner.clone(), Some(close.clone()), cx);
+                                    this.request_close(
+                                        close_owner.clone(),
+                                        Some(close.clone()),
+                                        cx,
+                                    );
                                 })),
                         )
                         .child(
@@ -1752,9 +1783,11 @@ impl TerminalDrawer {
             .on_action(cx.listener(move |this, _: &SplitTerminal, window, cx| {
                 this.split(o1.clone(), Split::Horizontal, window, cx);
             }))
-            .on_action(cx.listener(move |this, _: &SplitTerminalVertical, window, cx| {
-                this.split(o2.clone(), Split::Vertical, window, cx);
-            }))
+            .on_action(
+                cx.listener(move |this, _: &SplitTerminalVertical, window, cx| {
+                    this.split(o2.clone(), Split::Vertical, window, cx);
+                }),
+            )
             .on_action(cx.listener(move |this, _: &NewTerminal, window, cx| {
                 this.new_terminal(o3.clone(), window, cx);
             }))
@@ -1789,7 +1822,14 @@ impl TerminalDrawer {
             split: panel.split,
         }];
         let theme = theme(cx).clone();
-        let (content, floating) = self.body(owner.clone(), &thread_id, &groups, &panel.active, window, cx);
+        let (content, floating) = self.body(
+            owner.clone(),
+            &thread_id,
+            &groups,
+            &panel.active,
+            window,
+            cx,
+        );
         let root = div()
             .id(SharedString::from(format!("panel-{}", panel.id)))
             .relative()
@@ -1860,8 +1900,14 @@ impl Render for TerminalDrawer {
             });
         }
 
-        let (content, floating) =
-            self.body(Owner::Drawer, &thread_id, &state.groups, &state.active, window, cx);
+        let (content, floating) = self.body(
+            Owner::Drawer,
+            &thread_id,
+            &state.groups,
+            &state.active,
+            window,
+            cx,
+        );
         let root = div()
             .id("terminal-drawer")
             .relative()
@@ -1920,7 +1966,10 @@ mod tests {
         assert_eq!(state.groups[0].terminals, ["term-1", "term-2"]);
         assert!(state.split("term-3".into(), Split::Vertical));
         assert!(state.split("term-4".into(), Split::Vertical));
-        assert!(!state.split("term-9".into(), Split::Vertical), "max 4 per group");
+        assert!(
+            !state.split("term-9".into(), Split::Vertical),
+            "max 4 per group"
+        );
         state.add_group("term-5".into());
         assert_eq!(state.groups.len(), 2);
         assert_eq!(state.cycle(true).as_deref(), Some("term-1"));
@@ -1957,11 +2006,14 @@ mod tests {
         state.add_group("term-2".into());
         state.active = "term-1".into();
         // term-2 was listed before and is gone; term-3 is new.
-        state.reconcile(&["term-1".into(), "term-3".into()], &["term-1".into(), "term-2".into()]);
+        state.reconcile(
+            &["term-1".into(), "term-3".into()],
+            &["term-1".into(), "term-2".into()],
+        );
         let ids: Vec<&String> = state.ids().collect();
         assert_eq!(ids, ["term-1", "term-3"]);
         // A fresh manager (no previous ids) drops nothing.
         state.reconcile(&[], &[]);
-        assert_eq!(state.count(), 2);
+        assert_eq!(state.ids().count(), 2);
     }
 }

@@ -111,10 +111,7 @@ impl Emulator {
             Point::new(Line(found.line), Column(found.start)),
             Side::Left,
         );
-        selection.update(
-            Point::new(Line(found.line), Column(found.end)),
-            Side::Right,
-        );
+        selection.update(Point::new(Line(found.line), Column(found.end)), Side::Right);
         self.term.selection = Some(selection);
         self.version += 1;
     }
@@ -201,7 +198,10 @@ fn match_words(haystack: &[char], start: usize, words: &[Vec<char>]) -> Option<u
     let mut at = start;
     for (index, word) in words.iter().enumerate() {
         if index > 0 {
-            let run = haystack[at..].iter().take_while(|c| c.is_whitespace()).count();
+            let run = haystack[at..]
+                .iter()
+                .take_while(|c| c.is_whitespace())
+                .count();
             if run == 0 {
                 return None;
             }
@@ -231,7 +231,10 @@ mod tests {
 
     #[test]
     fn occurrences_fold_case_and_whitespace() {
-        assert_eq!(occurrences("Foo foo FOO", "foo"), vec![(0, 3), (4, 7), (8, 11)]);
+        assert_eq!(
+            occurrences("Foo foo FOO", "foo"),
+            vec![(0, 3), (4, 7), (8, 11)]
+        );
         assert_eq!(occurrences("a   b ab", "a b"), vec![(0, 5)]);
         assert_eq!(occurrences("it’s", "it's"), vec![(0, 4)]);
         assert!(occurrences("abc", "").is_empty());

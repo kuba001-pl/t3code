@@ -220,17 +220,21 @@ fn run(
         }
         // `mouse <x> <y>` moves the pointer; `click <x> <y>` also presses and releases the left
         // button there (window coordinates), for hover states and menus.
-        "mouse" | "click" => {
+        "mouse" | "click" | "rclick" => {
             let mut parts = rest.split_whitespace().map(str::parse::<f32>);
             let (Some(Ok(x)), Some(Ok(y))) = (parts.next(), parts.next()) else {
                 return Err("expected <x> <y>".into());
             };
             let position = gpui_kit::point(gpui_kit::px(x), gpui_kit::px(y));
-            let click = command == "click";
+            let click = command != "mouse";
+            let button = if command == "rclick" {
+                gpui_kit::MouseButton::Right
+            } else {
+                gpui_kit::MouseButton::Left
+            };
             window.defer(cx, move |window, cx| {
                 use gpui_kit::{
-                    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-                    PlatformInput,
+                    Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
                 };
                 window.dispatch_event(
                     PlatformInput::MouseMove(MouseMoveEvent {
@@ -243,7 +247,7 @@ fn run(
                 if click {
                     window.dispatch_event(
                         PlatformInput::MouseDown(MouseDownEvent {
-                            button: MouseButton::Left,
+                            button,
                             position,
                             modifiers: Modifiers::default(),
                             click_count: 1,
@@ -253,7 +257,7 @@ fn run(
                     );
                     window.dispatch_event(
                         PlatformInput::MouseUp(MouseUpEvent {
-                            button: MouseButton::Left,
+                            button,
                             position,
                             modifiers: Modifiers::default(),
                             click_count: 1,
@@ -440,18 +444,21 @@ fn run(
         }
         // The terminal drawer, through the same handlers as its buttons and keys.
         "terminal" => workspace.toggle_terminal(window, cx),
-        "terminal-new" => workspace
+        "terminal-new" => workspace.terminal.update(cx, |drawer, cx| {
+            drawer.new_terminal(crate::terminal::drawer::Owner::Drawer, window, cx);
+        }),
+        "terminal-panel" => workspace
             .terminal
-            .update(cx, |drawer, cx| drawer.new_terminal(window, cx)),
+            .update(cx, |drawer, cx| drawer.open_panel_terminal(window, cx)),
         "terminal-split" => {
             let split = if rest == "vertical" {
                 crate::terminal::drawer::Split::Vertical
             } else {
                 crate::terminal::drawer::Split::Horizontal
             };
-            workspace
-                .terminal
-                .update(cx, |drawer, cx| drawer.split(split, window, cx));
+            workspace.terminal.update(cx, |drawer, cx| {
+                drawer.split(crate::terminal::drawer::Owner::Drawer, split, window, cx);
+            });
         }
         "terminal-height" => {
             let height: f32 = rest.parse().map_err(|_| "terminal-height PX")?;
@@ -459,9 +466,9 @@ fn run(
                 .terminal
                 .update(cx, |drawer, cx| drawer.set_height(height, cx));
         }
-        "terminal-close" => workspace
-            .terminal
-            .update(cx, |drawer, cx| drawer.request_close(None, cx)),
+        "terminal-close" => workspace.terminal.update(cx, |drawer, cx| {
+            drawer.request_close(crate::terminal::drawer::Owner::Drawer, None, cx);
+        }),
         // `frames`: logs terminal frame intervals and paint times since the last call.
         "frames" => eprintln!("[frames] {}", crate::frames::summary()),
         // The draft's branch toolbar: `branch-menu`, `branch-mode local|worktree`,

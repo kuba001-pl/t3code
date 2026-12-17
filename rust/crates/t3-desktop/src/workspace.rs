@@ -79,7 +79,9 @@ impl Workspace {
             composer.context_strip = Some(branch_toolbar.clone().into());
         });
         let thread_view = cx.new(|cx| ThreadView::new(session.clone(), composer.clone(), cx));
-        let right_panel = cx.new(|cx| RightPanel::new(session.clone(), window, cx));
+        let terminal = cx.new(|cx| TerminalDrawer::new(session.clone(), cx));
+        let right_panel =
+            cx.new(|cx| RightPanel::new(session.clone(), terminal.clone(), window, cx));
         cx.observe(&right_panel, |this, panel, cx| {
             let open = panel.read(cx).is_open(cx);
             this.thread_view_entity.update(cx, |view, cx| {
@@ -96,25 +98,42 @@ impl Workspace {
         let pairing_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Paste a one-time token or pairing secret")
         });
-        let terminal = cx.new(|cx| TerminalDrawer::new(session.clone(), cx));
-        cx.subscribe(&terminal, |this, _, event: &ConfirmClose, cx| {
-            let thread_id = event.thread_id.clone();
-            let terminal_id = event.terminal_id.clone();
-            this.confirm = Some(PendingConfirm {
-                dialog: crate::dialog::Confirm {
-                    title: format!("Close terminal \"{}\"?", event.label).into(),
-                    description: Some(
-                        "This stops the running process and clears its history.".into(),
-                    ),
-                },
-                on_confirm: Box::new(move |this, window, cx| {
+        cx.subscribe_in(
+            &terminal,
+            window,
+            |this, _, event: &ConfirmClose, window, cx| {
+                let thread_id = event.thread_id.clone();
+                let target = event.target.clone();
+                // `confirmTerminalClose` defaults on.
+                if crate::settings::store::client_value("confirmTerminalClose", cx)
+                    == serde_json::Value::Bool(false)
+                {
                     this.terminal.update(cx, |drawer, cx| {
-                        drawer.close(&thread_id, &terminal_id, window, cx);
+                        drawer.close_target(&thread_id, &target, window, cx);
                     });
-                }),
-            });
-            cx.notify();
-        })
+                    return;
+                }
+                this.confirm = Some(PendingConfirm {
+                    dialog: terminal_close_dialog(&event.labels),
+                    on_confirm: Box::new(move |this, window, cx| {
+                        this.terminal.update(cx, |drawer, cx| {
+                            drawer.close_target(&thread_id, &target, window, cx);
+                        });
+                    }),
+                });
+                cx.notify();
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &terminal,
+            window,
+            |this, _, event: &crate::terminal::drawer::AddTerminalContext, window, cx| {
+                this.composer.update(cx, |composer, cx| {
+                    composer.add_terminal_context(event, window, cx);
+                });
+            },
+        )
         .detach();
         cx.observe(&terminal, |this, terminal, cx| {
             let open = terminal.read(cx).is_open(cx);
@@ -816,5 +835,27 @@ impl Render for Workspace {
                 .absolute()
                 .size_0(),
         )
+    }
+}
+
+/// `confirmTerminalClose`: one terminal by name, or a count with every name listed.
+fn terminal_close_dialog(labels: &[String]) -> crate::dialog::Confirm {
+    if let [label] = labels {
+        return crate::dialog::Confirm {
+            title: format!("Close terminal \"{label}\"?").into(),
+            description: Some("This stops the running process and clears its history.".into()),
+        };
+    }
+    let names = labels
+        .iter()
+        .map(|label| format!("\"{label}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    crate::dialog::Confirm {
+        title: format!("Close {} terminals?", labels.len()).into(),
+        description: Some(
+            format!("This stops their running processes and clears their histories: {names}.")
+                .into(),
+        ),
     }
 }

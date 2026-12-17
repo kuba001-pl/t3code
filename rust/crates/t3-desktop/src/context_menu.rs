@@ -143,7 +143,13 @@ pub fn render(
                 })
                 .on_click(move |_, window, cx| pick(id, window, cx))
             })
-            .child(div().min_w_0().flex_1().truncate().child(item.label.clone()))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .child(item.label.clone()),
+            )
     });
     deferred(
         anchored()

@@ -15,8 +15,7 @@ use gpui_kit::{
     App, AppContext, Bounds, ClipboardItem, Context, DispatchPhase, Entity, EventEmitter,
     FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, ScrollEvent,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, deferred,
-    div, px,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, deferred, div, px,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -410,7 +409,9 @@ impl TerminalPane {
         if query.is_empty() {
             return;
         }
-        let current = find.active.and_then(|index| find.matches.get(index).copied());
+        let current = find
+            .active
+            .and_then(|index| find.matches.get(index).copied());
         let mut emulator = lock(&self.connection.handle.emulator);
         let matches = emulator.find(&query);
         let at = current.and_then(|current| {
@@ -427,8 +428,8 @@ impl TerminalPane {
         } else {
             after - 1
         };
-        let active = (!matches.is_empty())
-            .then(|| next.rem_euclid(matches.len() as isize) as usize);
+        let active =
+            (!matches.is_empty()).then(|| next.rem_euclid(matches.len() as isize) as usize);
         if let Some(index) = active {
             emulator.reveal(matches[index]);
         }
@@ -479,78 +480,70 @@ impl TerminalPane {
                     button.cursor_pointer().hover(move |style| style.bg(hover))
                 })
         };
-        let width = self
-            .layout
-            .get()
-            .map_or(px(352.), |layout| {
-                px(352.).min(layout.bounds.size.width - px(24.))
-            });
+        let width = self.layout.get().map_or(px(352.), |layout| {
+            px(352.).min(layout.bounds.size.width - px(24.))
+        });
         Some(
             deferred(
-                div()
-                    .absolute()
-                    .top(px(8.))
-                    .right(px(8.))
-                    .w(width)
-                    .child(
-                        crate::ui::popup(&theme)
-                            .id("terminal-find")
-                            .rounded(px(16.))
-                            .flex()
-                            .items_center()
-                            .h(px(36.))
-                            .w_full()
-                            .text_sm()
-                            .child(
-                                div().flex_1().min_w_0().pl(px(15.)).pr(px(8.)).child(
-                                    Input::new(&find.input)
-                                        .appearance(false)
-                                        .px_0()
-                                        .h(px(26.)),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .gap(px(2.))
-                                    .pr_1()
-                                    .child(
-                                        div()
-                                            .min_w(px(40.))
-                                            .text_center()
-                                            .text_xs()
-                                            .text_color(if no_results {
-                                                theme.error_foreground
-                                            } else {
-                                                theme.muted_foreground
-                                            })
-                                            .child(count),
-                                    )
-                                    .child(
-                                        button("find-previous", "chevron-up", nav_disabled)
-                                            .when(!nav_disabled, |b| {
-                                                b.on_click(cx.listener(|this, _, _, cx| {
-                                                    this.step_find(false, cx);
-                                                }))
-                                            }),
-                                    )
-                                    .child(
-                                        button("find-next", "chevron-down", nav_disabled)
-                                            .when(!nav_disabled, |b| {
-                                                b.on_click(cx.listener(|this, _, _, cx| {
-                                                    this.step_find(true, cx);
-                                                }))
-                                            }),
-                                    )
-                                    .child(button("find-close", "x", false).on_click(
-                                        cx.listener(|this, _, window, cx| {
-                                            this.close_find(window, cx);
-                                        }),
-                                    )),
-                            ),
-                    ),
+                div().absolute().top(px(8.)).right(px(8.)).w(width).child(
+                    crate::ui::popup(&theme)
+                        .id("terminal-find")
+                        .rounded(px(16.))
+                        .flex()
+                        .items_center()
+                        .h(px(36.))
+                        .w_full()
+                        .text_sm()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .pl(px(15.))
+                                .pr(px(8.))
+                                .child(Input::new(&find.input).appearance(false).px_0().h(px(26.))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(2.))
+                                .pr_1()
+                                .child(
+                                    div()
+                                        .min_w(px(40.))
+                                        .text_center()
+                                        .text_xs()
+                                        .text_color(if no_results {
+                                            theme.error_foreground
+                                        } else {
+                                            theme.muted_foreground
+                                        })
+                                        .child(count),
+                                )
+                                .child(button("find-previous", "chevron-up", nav_disabled).when(
+                                    !nav_disabled,
+                                    |b| {
+                                        b.on_click(cx.listener(|this, _, _, cx| {
+                                            this.step_find(false, cx);
+                                        }))
+                                    },
+                                ))
+                                .child(button("find-next", "chevron-down", nav_disabled).when(
+                                    !nav_disabled,
+                                    |b| {
+                                        b.on_click(cx.listener(|this, _, _, cx| {
+                                            this.step_find(true, cx);
+                                        }))
+                                    },
+                                ))
+                                .child(button("find-close", "x", false).on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.close_find(window, cx);
+                                    },
+                                ))),
+                        ),
+                ),
             )
             .with_priority(1)
             .into_any_element(),
@@ -633,7 +626,11 @@ impl TerminalPane {
     }
 
     /// The openable link under `position`: URLs always, paths once the server confirms them.
-    fn link_at(&mut self, position: gpui_kit::Point<Pixels>, cx: &mut Context<Self>) -> Option<HoverLink> {
+    fn link_at(
+        &mut self,
+        position: gpui_kit::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Option<HoverLink> {
         let layout = self.layout.get()?;
         let inside = position.x >= layout.bounds.origin.x + PADDING
             && position.y >= layout.bounds.origin.y + layout.origin_y;
@@ -710,10 +707,16 @@ impl TerminalPane {
         self.hover = hover;
     }
 
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.pointer = Some(event.position);
         if let Some((link, origin, point, side)) = self.link_press.clone() {
-            let moved = (f32::from(event.position.x - origin.x)).hypot(f32::from(event.position.y - origin.y));
+            let moved = (f32::from(event.position.x - origin.x))
+                .hypot(f32::from(event.position.y - origin.y));
             if moved > LINK_DRAG_THRESHOLD {
                 // A drag from a link selects, starting where it was pressed.
                 let _ = link;
@@ -871,11 +874,7 @@ impl TerminalPane {
 }
 
 /// Window-wide drag and release while selecting, so a drag can leave the pane.
-fn register_drag(
-    selecting: Rc<Cell<bool>>,
-    entity: Entity<TerminalPane>,
-    window: &mut Window,
-) {
+fn register_drag(selecting: Rc<Cell<bool>>, entity: Entity<TerminalPane>, window: &mut Window) {
     {
         let moving = entity.clone();
         let selecting = selecting.clone();
@@ -1008,45 +1007,36 @@ impl Render for TerminalPane {
             }))
             .on_scroll(cx.listener(Self::on_scroll))
             .child(
-                div()
-                    .id("terminal-grid")
-                    .size_full()
-                    .cursor(cursor)
-                    .child(
-                        canvas(
-                            move |bounds, window, _| {
-                                let metrics = paint::metrics(window);
-                                let (cols, rows) = paint::fit(bounds, metrics);
-                                handle.resize(GridSize { cols, rows });
-                                (handle, metrics)
-                            },
-                            move |bounds, (handle, metrics), window, cx| {
-                                let started = crate::frames::start();
-                                let emulator = lock(&handle.emulator);
-                                let anchor = emulator.history_len() > 0;
-                                let origin_y = paint::origin_y(
-                                    bounds,
-                                    emulator.size().rows,
-                                    metrics,
-                                    anchor,
-                                );
-                                layout.set(Some(Layout {
-                                    bounds,
-                                    metrics,
-                                    origin_y,
-                                }));
-                                paint::paint(
-                                    &emulator, bounds, metrics, &colors, focused, link, window,
-                                    cx,
-                                );
-                                paint::paint_scrollbar(&emulator, bounds, theme(cx), window);
-                                drop(emulator);
-                                crate::frames::TERMINAL.record(started);
-                                register_drag(selecting, entity, window);
-                            },
-                        )
-                        .size_full(),
-                    ),
+                div().id("terminal-grid").size_full().cursor(cursor).child(
+                    canvas(
+                        move |bounds, window, _| {
+                            let metrics = paint::metrics(window);
+                            let (cols, rows) = paint::fit(bounds, metrics);
+                            handle.resize(GridSize { cols, rows });
+                            (handle, metrics)
+                        },
+                        move |bounds, (handle, metrics), window, cx| {
+                            let started = crate::frames::start();
+                            let emulator = lock(&handle.emulator);
+                            let anchor = emulator.history_len() > 0;
+                            let origin_y =
+                                paint::origin_y(bounds, emulator.size().rows, metrics, anchor);
+                            layout.set(Some(Layout {
+                                bounds,
+                                metrics,
+                                origin_y,
+                            }));
+                            paint::paint(
+                                &emulator, bounds, metrics, &colors, focused, link, window, cx,
+                            );
+                            paint::paint_scrollbar(&emulator, bounds, theme(cx), window);
+                            drop(emulator);
+                            crate::frames::TERMINAL.record(started);
+                            register_drag(selecting, entity, window);
+                        },
+                    )
+                    .size_full(),
+                ),
             )
             .children(find)
             .children(menu)
