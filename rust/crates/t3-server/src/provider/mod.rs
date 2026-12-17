@@ -1670,6 +1670,46 @@ impl Providers {
         for session in dead {
             self.record_stopped(&session).await;
         }
+        let mut released = self.codex.release_instance(instance_id).await;
+        released.extend(self.claude.release_instance(instance_id).await);
+        released.extend(self.pi.release_instance(instance_id).await);
+        released.extend(self.muse.release_instance(instance_id).await);
+        released.extend(self.cursor.release_instance(instance_id).await);
+        released.extend(self.opencode.release_instance(instance_id).await);
+        if released.is_empty() {
+            return;
+        }
+        let events = match self
+            .engine
+            .read(move |connection| {
+                crate::orchestration::worker::manual_release_events(connection, &released)
+            })
+            .await
+        {
+            Ok(events) => events,
+            Err(error) => {
+                eprintln!("provider: failed to read the released sessions: {error}");
+                return;
+            }
+        };
+        // One commit per thread: each is published to that thread's subscribers.
+        let mut batch: Vec<Event> = Vec::new();
+        for event in events {
+            if batch
+                .last()
+                .is_some_and(|last| last.thread_id != event.thread_id)
+                && let Err(error) = self
+                    .engine
+                    .write(std::mem::take(&mut batch), Vec::new())
+                    .await
+            {
+                eprintln!("provider: failed to record the released sessions: {error}");
+            }
+            batch.push(event);
+        }
+        if let Err(error) = self.engine.write(batch, Vec::new()).await {
+            eprintln!("provider: failed to record the released sessions: {error}");
+        }
     }
 
     /// Stops every agent process (server shutdown).

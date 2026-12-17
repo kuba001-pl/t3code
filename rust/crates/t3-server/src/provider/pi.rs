@@ -305,6 +305,23 @@ impl Sessions {
         futures_util::future::join_all(sessions.iter().map(|session| session.close())).await;
     }
 
+    /// `closeInstance`: the instance's Pi processes exit; their ids, for the release records.
+    pub async fn release_instance(&self, instance_id: &str) -> Vec<String> {
+        let taken: Vec<(String, Arc<PiSession>)> = {
+            let mut sessions = self.by_session.lock().await;
+            let ids: Vec<String> = sessions
+                .iter()
+                .filter(|(_, session)| lock(&session.payload)["providerInstanceId"] == instance_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| sessions.remove(&id).map(|session| (id, session)))
+                .collect()
+        };
+        futures_util::future::join_all(taken.iter().map(|(_, session)| session.close())).await;
+        taken.into_iter().map(|(id, _)| id).collect()
+    }
+
     /// `provider-session.detach`: a Pi session serves one thread.
     pub async fn detach(&self, provider_session_id: &str) -> bool {
         let Some(session) = self.by_session.lock().await.remove(provider_session_id) else {

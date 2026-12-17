@@ -535,6 +535,23 @@ pub fn reconcile(connection: &Connection, trigger: Trigger) -> rusqlite::Result<
 /// session as the process held it (its last recorded state), then cancels the approvals it was
 /// waiting on (`writeReleasedRuntimeRequestEvents`; questions stay for the reconcile).
 pub fn shutdown_session_events(connection: &Connection) -> rusqlite::Result<Vec<Event>> {
+    release_session_events(connection, None, false)
+}
+
+/// The release records of the given live sessions (`releaseEntry`, reason `manual_shutdown`):
+/// stopped on every attached thread, and every request they were waiting on cancelled.
+pub fn manual_release_events(
+    connection: &Connection,
+    session_ids: &[String],
+) -> rusqlite::Result<Vec<Event>> {
+    release_session_events(connection, Some(session_ids), true)
+}
+
+fn release_session_events(
+    connection: &Connection,
+    only: Option<&[String]>,
+    include_questions: bool,
+) -> rusqlite::Result<Vec<Event>> {
     let now = now_iso();
     let mut statement = connection.prepare(
         "SELECT s.provider_session_id, s.payload_json, COALESCE(b.thread_id, s.thread_id)
@@ -555,6 +572,9 @@ pub fn shutdown_session_events(connection: &Connection) -> rusqlite::Result<Vec<
     for row in rows {
         let (session_id, projected, thread) = row?;
         let Some(thread) = thread else { continue };
+        if only.is_some_and(|ids| !ids.contains(&session_id)) {
+            continue;
+        }
         let recorded: Option<String> = connection
             .query_row(
                 "SELECT payload_json FROM orchestration_events
@@ -590,6 +610,7 @@ pub fn shutdown_session_events(connection: &Connection) -> rusqlite::Result<Vec<
             &session_id,
             driver.as_deref(),
             &now,
+            include_questions,
         )?);
     }
     Ok(events)
@@ -614,25 +635,29 @@ fn question_item(
     text.map(|text| parse_payload(&text)).transpose()
 }
 
-/// `writeReleasedRuntimeRequestEvents` for `server_shutdown`: the session's pending live
-/// approvals are cancelled with their nodes and cards.
+/// `writeReleasedRuntimeRequestEvents` for a manual or server shutdown: the session's pending
+/// live approvals (and, outside a server shutdown, questions) are cancelled with their nodes and
+/// cards.
 fn released_request_events(
     connection: &Connection,
     thread: &str,
     session_id: &str,
     driver: Option<&str>,
     now: &str,
+    include_questions: bool,
 ) -> rusqlite::Result<Vec<Event>> {
     const REASON: &str = "Provider session was closed before this runtime request was resolved.";
     let mut statement = connection.prepare(
         "SELECT payload_json FROM orchestration_v2_projection_runtime_requests
-         WHERE thread_id = ?1 AND status = 'pending' AND kind != 'user_input'
+         WHERE thread_id = ?1 AND status = 'pending' AND (?3 OR kind != 'user_input')
            AND json_extract(payload_json, '$.responseCapability.type') = 'live'
            AND json_extract(payload_json, '$.responseCapability.providerSessionId') = ?2
          ORDER BY created_at, rowid",
     )?;
     let requests: Vec<String> = statement
-        .query_map(params![thread, session_id], |row| row.get(0))?
+        .query_map(params![thread, session_id, include_questions], |row| {
+            row.get(0)
+        })?
         .collect::<rusqlite::Result<_>>()?;
     let mut events = Vec::new();
     for request in requests {
