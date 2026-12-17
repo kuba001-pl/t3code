@@ -143,7 +143,9 @@ pub fn render(
     rows(&tree, 0, "", &panel.tree_folds, &mut list);
     let has_folders = list.iter().any(|row| row.folder.is_some());
     let all_expanded = panel.tree_folds.is_empty();
-    let hover = theme.accent.opacity(0.6);
+    // `--trees-hover-bg` and `--trees-selected-bg`: the text colour at 7% and 12%.
+    let hover = theme.foreground.opacity(0.07);
+    let selected_bg = theme.foreground.opacity(0.12);
     let selected = panel.selected_tree_path.clone();
     let rows: Vec<AnyElement> = list
         .into_iter()
@@ -157,12 +159,15 @@ pub fn render(
                 .h(px(24.))
                 .pl(indent)
                 .pr(px(16.))
-                .text_size(px(13.))
+                .text_size(px(12.))
+                .rounded(px(6.))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover));
             if let Some((path, label)) = row.folder {
                 let open = !panel.tree_folds.contains(&path);
-                let dot = folder_change(entries, &path).map(|change| status_color(change, theme).opacity(0.5));
+                // Folders carry the modified colour whatever changed inside.
+                let dot = folder_change(entries, &path)
+                    .map(|_| status_color(Change::Modified, theme).opacity(0.5));
                 let toggle = path.clone();
                 base.gap(px(5.))
                     .child(icon(
@@ -193,7 +198,7 @@ pub fn render(
                 let path = entry.path.clone();
                 let is_selected = selected.as_deref() == Some(entry.path.as_str());
                 base.gap(px(4.))
-                    .when(is_selected, |row| row.bg(theme.accent))
+                    .when(is_selected, |row| row.bg(selected_bg))
                     .child(icon(
                         glyph,
                         px(16.),

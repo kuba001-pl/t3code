@@ -1458,7 +1458,13 @@ impl DiffPanel {
 
     /// The debug automation hook's `diff-do` verbs, through the same handlers as the UI.
     #[cfg(automation)]
-    pub fn automate(&mut self, verb: &str, arg: &str, cx: &mut Context<Self>) -> Result<(), String> {
+    pub fn automate(
+        &mut self,
+        verb: &str,
+        arg: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         match verb {
             "expand-all" | "collapse-all" => {
                 let collapsed = self.all_collapsed(cx);
@@ -1477,6 +1483,14 @@ impl DiffPanel {
                 self.toggle_file(index, cx);
             }
             "reveal" => self.reveal(arg, cx),
+            // `gap FILE GAP`: a separator's content, revealing both ends.
+            "gap" => {
+                let mut numbers = arg.split_whitespace().map(str::parse::<usize>);
+                let (Some(Ok(file)), Some(Ok(gap))) = (numbers.next(), numbers.next()) else {
+                    return Err("gap FILE GAP".into());
+                };
+                self.reveal_lines(file, gap, Reveal::Both, cx);
+            }
             "menu" => {
                 self.menu = match arg {
                     "scope" => Some(Menu::Scope),
@@ -1487,7 +1501,11 @@ impl DiffPanel {
                 };
                 match self.menu {
                     Some(Menu::Scope | Menu::Turns | Menu::Commits) => self.load_commits(cx),
-                    Some(Menu::Base) => self.load_refs(cx),
+                    Some(Menu::Base) => {
+                        self.refs = Refs::default();
+                        self.load_refs(cx);
+                        self.ref_query.update(cx, |input, cx| input.focus(window, cx));
+                    }
                     None => {}
                 }
                 cx.notify();

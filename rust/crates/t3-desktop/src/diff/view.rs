@@ -490,8 +490,11 @@ impl Snapshot {
             );
         let toggle_panel = panel.clone();
         let hover_panel = panel.clone();
+        // The header's own hover: a 3px inset edge (`[data-diffs-header]:hover`).
+        let group: SharedString = format!("diff-header-{file}-{sticky}").into();
         div()
             .id(("file-header", file))
+            .group(group.clone())
             .relative()
             .w_full()
             .flex()
@@ -527,7 +530,8 @@ impl Snapshot {
                     .bottom_0()
                     .left_0()
                     .w(px(3.))
-                    .when(!hovered, |edge| edge.invisible())
+                    .invisible()
+                    .group_hover(group.clone(), |edge| edge.visible())
                     .bg(colors.hover_edge),
             )
             .child(

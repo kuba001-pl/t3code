@@ -68,6 +68,8 @@ pub fn parse(syntax: &SyntaxReference, text: &str) -> Names {
     let mut names = HashMap::<Scope, Option<&'static str>>::new();
     let mut highlights = Names::new();
     let mut offset = 0;
+    // Python's grammar leaves names bare; the web's Highlights colour them as variables.
+    let bare_names = syntax.name == "Python";
     let mut push = |range: Range<usize>, scopes: &ScopeStack, highlights: &mut Names| {
         if range.is_empty() {
             return;
@@ -78,13 +80,20 @@ pub fn parse(syntax: &SyntaxReference, text: &str) -> Names {
             .iter()
             .rev()
             .find_map(|scope| *names.entry(*scope).or_insert_with(|| semantic_name(*scope)));
-        if let Some(name) = name {
-            match highlights.last_mut() {
-                Some((last, last_name)) if last.end == range.start && *last_name == name => {
-                    last.end = range.end;
-                }
-                _ => highlights.push((range, name)),
+        let mut add = |range: Range<usize>, name: &'static str| match highlights.last_mut() {
+            Some((last, last_name)) if last.end == range.start && *last_name == name => {
+                last.end = range.end;
             }
+            _ => highlights.push((range, name)),
+        };
+        match name {
+            Some(name) => add(range, name),
+            None if bare_names && !scopes.scopes.iter().any(|scope| is_parameter(*scope)) => {
+                for word in identifiers(&text[range.clone()]) {
+                    add(range.start + word.start..range.start + word.end, "variable");
+                }
+            }
+            None => {}
         }
     };
     for line in LinesWithEndings::from(text) {
@@ -133,6 +142,31 @@ pub fn resolve(
     runs
 }
 
+/// Identifier runs (`[A-Za-z_][A-Za-z0-9_]*`) in `text`.
+fn identifiers(text: &str) -> Vec<Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let c = bytes[index];
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = index;
+            while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            out.push(start..index);
+        } else {
+            index += 1;
+        }
+    }
+    out
+}
+
+fn is_parameter(scope: Scope) -> bool {
+    scope.build_string().starts_with("variable.parameter")
+}
+
 /// Points every text view's fenced code at this module (after each theme change, which
 /// reinstalls gpui-component's defaults with its own highlighter).
 pub fn install(cx: &mut App) {
@@ -168,6 +202,9 @@ fn semantic_name(scope: Scope) -> Option<&'static str> {
     } else if is("variable.parameter") {
         // The web leaves a parameter's declaration in the text colour.
         return None;
+    } else if is("punctuation.separator.annotation.result") {
+        // Python's `->`.
+        "operator"
     } else if is("keyword.operator.expression") || is("keyword.operator.new") {
         // `typeof`, `new`, `in`: keywords in the web's palette, not operators.
         "keyword"
@@ -297,6 +334,13 @@ mod tests {
         let names = named("ts", "foo(1);\n");
         assert!(names.contains(&("(".to_owned(), "punctuation.bracket")));
         assert!(names.contains(&("1".to_owned(), "number")));
+    }
+
+    #[test]
+    fn python_names_are_variables() {
+        let names = named("python", "with open(path) as handle:\n");
+        assert!(names.contains(&("handle".to_owned(), "variable")));
+        assert!(names.contains(&("with".to_owned(), "keyword")));
     }
 
     #[test]

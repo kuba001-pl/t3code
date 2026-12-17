@@ -132,11 +132,11 @@ fn radio_item(
         .flex()
         .items_center()
         .gap_2()
-        .min_h(px(28.))
+        .h(px(28.))
         .px_2()
-        .py_1()
         .rounded(px(4.))
         .text_sm()
+        .line_height(px(20.))
         .text_color(theme.foreground)
         .cursor_pointer()
         .when(checked, |row| row.bg(theme.foreground.opacity(0.08)))
@@ -156,6 +156,15 @@ fn disabled_item(text: impl Into<SharedString>, theme: &Theme) -> AnyElement {
         .opacity(0.64)
         .child(text.into())
         .into_any_element()
+}
+
+/// `formatShortTimestamp`: `hour: numeric, minute: 2-digit` ("9:40", "9:40 AM").
+fn short_time(iso: &str) -> String {
+    let clock = crate::time::clock(iso);
+    match clock.strip_prefix('0') {
+        Some(rest) if rest.len() == 4 => rest.to_owned(),
+        _ => clock,
+    }
 }
 
 /// The scope trigger's label (`selectedScopeLabel`).
@@ -449,7 +458,7 @@ fn scope_menu(panel: &DiffPanel, theme: &Theme, cx: &mut Context<DiffPanel>) -> 
                             .ml_auto()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(crate::time::clock(&turn.completed)),
+                            .child(short_time(&turn.completed)),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select(Choice::Turn(run.clone()), cx);
@@ -552,14 +561,18 @@ fn scope_menu(panel: &DiffPanel, theme: &Theme, cx: &mut Context<DiffPanel>) -> 
         .relative()
         .child(menu)
         .children(submenu.map(|submenu| {
+            // Beside its row, aligned to it; the wide Commits list opens to the left, where the
+            // web's flips it for lack of room beside a right-hand panel.
             let top = match panel.menu {
                 Some(Menu::Turns) => 84.,
                 _ => 84. + turns_offset,
             };
+            let commits = panel.menu == Some(Menu::Commits);
             div()
                 .absolute()
-                .top(px(top - 4.))
-                .left(px(156.))
+                .top(px(top))
+                .when(commits, |anchor| anchor.right(px(156.)))
+                .when(!commits, |anchor| anchor.left(px(156.)))
                 .child(submenu)
         }))
         .into_any_element()
@@ -665,6 +678,8 @@ fn base_picker(
         .w(px(288.))
         .flex()
         .flex_col()
+        .text_sm()
+        .text_color(theme.foreground)
         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
             if !this.over_trigger {
                 this.menu = None;
@@ -678,7 +693,7 @@ fn base_picker(
             }
         }))
         .child(
-            div().flex_none().px_3().pt(px(10.)).child(
+            div().flex_none().px_3().pt(px(8.)).child(
                 div()
                     .relative()
                     .top(px(-1.))

@@ -564,7 +564,7 @@ fn run(
         "diff-do" => {
             let diff = workspace.right_panel.read(cx).diff.clone();
             let (verb, arg) = rest.split_once(' ').unwrap_or((rest, ""));
-            diff.update(cx, |diff, cx| diff.automate(verb, arg, cx))?;
+            diff.update(cx, |diff, cx| diff.automate(verb, arg, window, cx))?;
         }
         "device-refresh" => workspace
             .right_panel
