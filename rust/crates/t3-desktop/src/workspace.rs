@@ -19,7 +19,7 @@ use crate::theme::{RADIUS, RADIUS_2XL, RADIUS_XL, SIDEBAR_WIDTH};
 use crate::thread_view::ThreadView;
 use crate::ui::{ButtonKind, button, icon, theme};
 use crate::{
-    CloseRightPanelSurface, NewLocalThread, OpenSettings, PinThread, SettleThread, ToggleDiff,
+    CloseRightPanelSurface, NewLocalThread, OpenFavoriteEditor, OpenSettings, PinThread, SettleThread, ToggleDiff,
     TogglePalette, ToggleRightPanel, ToggleRightPanelMaximized, ToggleSidebar, UndoThreadAction,
 };
 
@@ -481,6 +481,20 @@ impl Workspace {
     }
 
     /// The header's right-panel toggle.
+    /// `editor.openFavorite`: what the Files header's open button opens, else the thread's folder.
+    fn open_favorite_editor(&mut self, cx: &mut Context<Self>) {
+        let files = self.right_panel.read(cx).files.clone();
+        if self.right_panel.read(cx).shows_files(cx)
+            && files.update(cx, |files, cx| files.open_favorite(cx))
+        {
+            return;
+        }
+        if let Some((cwd, _)) = files.read(cx).workspace(cx) {
+            self.session
+                .update(cx, |session, cx| session.open_in_editor(cwd, cx));
+        }
+    }
+
     pub fn toggle_right_panel(&mut self, cx: &mut Context<Self>) {
         self.right_panel.update(cx, RightPanel::toggle);
     }
@@ -730,6 +744,9 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &ToggleRightPanel, _, cx| {
                 this.toggle_right_panel(cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenFavoriteEditor, _, cx| {
+                this.open_favorite_editor(cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleDiff, _, cx| {
                 this.right_panel.update(cx, RightPanel::toggle_diff);

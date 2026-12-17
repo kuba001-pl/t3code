@@ -157,6 +157,8 @@ pub struct FilesPanel {
     pub focus_code: bool,
     /// The breadcrumb menu takes the keyboard while it is open.
     pub crumb_focus: FocusHandle,
+    /// The editor menu holds focus while open, as the web's menu popup does.
+    pub editor_focus: FocusHandle,
     pub focus_crumb: bool,
     /// A tree row's right-click menu and the row it acts on.
     pub row_menu: Option<(crate::context_menu::MenuState, Row)>,
@@ -233,6 +235,7 @@ impl FilesPanel {
             code_focus: cx.focus_handle(),
             focus_code: false,
             crumb_focus: cx.focus_handle(),
+            editor_focus: cx.focus_handle(),
             focus_crumb: false,
             row_menu: None,
             tasks: Vec::new(),
@@ -938,6 +941,15 @@ impl FilesPanel {
         if let Some(absolute) = self.absolute(path) {
             cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(absolute));
         }
+    }
+
+    /// Presses the header's open button when it shows; false when it doesn't.
+    pub fn open_favorite(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(path) = self.target.path.clone() else {
+            return false;
+        };
+        self.open_in_editor(&path, cx);
+        true
     }
 
     pub fn open_in_editor(&self, path: &str, cx: &mut Context<Self>) {

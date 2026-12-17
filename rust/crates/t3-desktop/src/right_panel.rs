@@ -354,6 +354,13 @@ impl RightPanel {
         self.threads.get(&self.thread_key(cx)?)
     }
 
+    /// The open panel's active tab is Files or a file.
+    pub fn shows_files(&self, cx: &App) -> bool {
+        self.state(cx).is_some_and(|state| {
+            state.open && matches!(state.active, Some(Surface::Files | Surface::File(_)))
+        })
+    }
+
     pub fn is_open(&self, cx: &App) -> bool {
         self.state(cx).is_some_and(|state| state.open)
     }

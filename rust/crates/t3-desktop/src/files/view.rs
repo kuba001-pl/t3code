@@ -673,6 +673,8 @@ impl FilesPanel {
         };
         let target = path.to_owned();
         let menu_open = self.editor_menu;
+        let chord = crate::keybindings::shortcut("editor.openFavorite", "mod+o", cx)
+            .map(|spec| crate::keybindings::label(&spec));
         let _ = folder;
         div()
             .relative()
@@ -716,8 +718,11 @@ impl FilesPanel {
                     .hover(move |style| style.bg(hover))
                     .child(icon("chevron-down", px(16.), theme.muted_foreground))
                     .when(!menu_open, |button| button.tooltip(tip("Choose editor")))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.editor_menu = !this.editor_menu;
+                        if this.editor_menu {
+                            this.editor_focus.focus(window, cx);
+                        }
                         cx.notify();
                     })),
             )
@@ -745,20 +750,38 @@ impl FilesPanel {
                             } else {
                                 "square-arrow-out-up-right"
                             };
+                            // `MenuItem`: `sm:min-h-7`, and its icon's `-mx-0.5` at 80%.
                             div()
                                 .id(("editor", index))
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .h(px(32.))
+                                .h(px(28.))
                                 .px_2()
                                 .rounded(px(4.))
                                 .text_sm()
                                 .text_color(theme.foreground)
                                 .cursor_pointer()
                                 .hover(move |style| style.bg(hover))
-                                .child(icon(glyph, px(16.), theme.muted_foreground))
+                                .child(div().mx(px(-2.)).child(icon(
+                                    glyph,
+                                    px(16.),
+                                    theme.muted_foreground.opacity(0.8),
+                                )))
                                 .child(editor_label(&editor))
+                                .when_some(
+                                    chord.clone().filter(|_| preferred.as_deref() == Some(editor.as_str())),
+                                    |row, chord| {
+                                        row.child(
+                                            div()
+                                                .ml_auto()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.muted_foreground)
+                                                .child(chord),
+                                        )
+                                    },
+                                )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     crate::settings::store::set_client(
                                         vec![(
@@ -779,6 +802,15 @@ impl FilesPanel {
                         div().absolute().top(px(28.)).right_0().child(
                             popup(theme)
                                 .id("files-editor-menu")
+                                .track_focus(&self.editor_focus)
+                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                                    if event.keystroke.key == "escape" {
+                                        this.editor_menu = false;
+                                        this.code_focus.focus(window, cx);
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                }))
                                 .min_w(px(160.))
                                 .p_1()
                                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
