@@ -41,6 +41,7 @@ pub mod pi;
 pub mod pi_adapter;
 pub mod pi_launch;
 pub mod pi_rpc;
+pub(crate) mod setup;
 pub mod status;
 mod status_advisory;
 mod status_cursor;
