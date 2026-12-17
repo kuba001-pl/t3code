@@ -3,8 +3,8 @@
 //! agent per request, gated by what the instance's last probe advertised.
 
 use std::future::Future;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -279,6 +279,43 @@ async fn owner_thread(providers: &Providers, instance_id: &str, session_id: &str
     })
 }
 
+const MAX_LISTED_SESSIONS: usize = 256;
+const MAX_CONTINUATIONS: usize = 16;
+const CONTINUATION_TTL: Duration = Duration::from_secs(10 * 60);
+const CONTINUATION_PREFIX: &str = "t3-sessions-";
+
+/// The rest of one agent page, behind a short-lived cursor (`AcpRegistrySessionPages`).
+struct Continuation {
+    instance_id: String,
+    token: String,
+    cwd: String,
+    listed: Value,
+    expires_at: Instant,
+}
+
+fn continuations() -> &'static std::sync::Mutex<Vec<Continuation>> {
+    static PAGES: OnceLock<std::sync::Mutex<Vec<Continuation>>> = OnceLock::new();
+    PAGES.get_or_init(Default::default)
+}
+
+fn pages() -> std::sync::MutexGuard<'static, Vec<Continuation>> {
+    continuations()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `forgetSession`: a deleted session leaves every page kept for its instance.
+fn forget_session(instance_id: &str, session_id: &str) {
+    for entry in pages().iter_mut() {
+        if entry.instance_id != instance_id {
+            continue;
+        }
+        if let Some(sessions) = entry.listed["sessions"].as_array_mut() {
+            sessions.retain(|session| session["sessionId"] != session_id);
+        }
+    }
+}
+
 async fn list_sessions(providers: &Providers, input: &Value) -> Result<Value, Value> {
     let instance_id = str_field(input, "instanceId").unwrap_or_default();
     let cwd = project_root(providers, str_field(input, "projectId").unwrap_or_default()).await?;
@@ -289,12 +326,86 @@ async fn list_sessions(providers: &Providers, input: &Value) -> Result<Value, Va
             "The ACP agent does not advertise session listing.",
         ));
     }
-    let cursor = input.get("cursor").cloned();
-    let request_cwd = cwd.clone();
+    // Agents may return more sessions in one page than a result carries: the rest stays behind
+    // a short-lived cursor, so a list that changes between pages can neither repeat nor hide one.
+    let cursor = str_field(input, "cursor").map(str::to_owned);
+    let now = Instant::now();
+    let stored = cursor.as_ref().and_then(|cursor| {
+        pages()
+            .iter()
+            .find(|entry| entry.instance_id == instance_id && entry.token == *cursor)
+            .map(|entry| (entry.cwd.clone(), entry.listed.clone(), entry.expires_at))
+    });
+    let listed = match stored {
+        Some((stored_cwd, _, expires_at)) if stored_cwd != cwd || expires_at <= now => {
+            return Err(operation_error(
+                "probe_failed",
+                "The ACP session list expired. List sessions again.",
+            ));
+        }
+        Some((_, listed, _)) => listed,
+        None => list_agent_sessions(instance_id, &instance, &cwd, input.get("cursor").cloned()).await?,
+    };
+    let mut listed = listed;
+    let total = listed["sessions"].as_array().map_or(0, Vec::len);
+    if total > MAX_LISTED_SESSIONS {
+        let token = format!("{CONTINUATION_PREFIX}{}", uuid::Uuid::new_v4());
+        let mut rest = listed.clone();
+        if let Some(sessions) = rest["sessions"].as_array_mut() {
+            sessions.drain(..MAX_LISTED_SESSIONS);
+        }
+        {
+            let mut pages = pages();
+            pages.retain(|entry| entry.instance_id != instance_id || entry.expires_at > now);
+            let kept = pages
+                .iter()
+                .filter(|entry| entry.instance_id == instance_id)
+                .count();
+            let mut excess = kept.saturating_sub(MAX_CONTINUATIONS - 1);
+            pages.retain(|entry| {
+                if excess > 0 && entry.instance_id == instance_id {
+                    excess -= 1;
+                    return false;
+                }
+                true
+            });
+            pages.push(Continuation {
+                instance_id: instance_id.to_owned(),
+                token: token.clone(),
+                cwd: cwd.clone(),
+                listed: rest,
+                expires_at: now + CONTINUATION_TTL,
+            });
+        }
+        if let Some(sessions) = listed["sessions"].as_array_mut() {
+            sessions.truncate(MAX_LISTED_SESSIONS);
+        }
+        if let Some(fields) = listed.as_object_mut() {
+            fields.remove("longNextCursor");
+        }
+        listed["nextCursor"] = json!(token);
+    }
+    for session in listed["sessions"].as_array_mut().into_iter().flatten() {
+        let session_id = str_field(session, "sessionId").unwrap_or_default().to_owned();
+        let thread_id = owner_thread(providers, instance_id, &session_id).await;
+        let imported = thread_exists(providers, &thread_id).await;
+        session["importedThreadId"] = if imported { json!(thread_id) } else { Value::Null };
+    }
+    Ok(listed)
+}
+
+/// `listAcpRegistrySessions` (the probe): one `session/list` page from the agent.
+async fn list_agent_sessions(
+    instance_id: &str,
+    instance: &Value,
+    cwd: &str,
+    cursor: Option<Value>,
+) -> Result<Value, Value> {
+    let request_cwd = cwd.to_owned();
     let listed = with_agent(
         instance_id,
-        &instance,
-        &cwd,
+        instance,
+        cwd,
         Operation::List,
         ("probe_failed", "The ACP session list request timed out."),
         |client, initialized| async move {
@@ -350,15 +461,12 @@ async fn list_sessions(providers: &Providers, input: &Value) -> Result<Value, Va
                 .map(|t| bounded_text(t, max))
                 .filter(|t| !t.is_empty())
         };
-        let thread_id = owner_thread(providers, instance_id, &session_id).await;
-        let imported = thread_exists(providers, &thread_id).await;
         sessions.push(json!({
             "sessionId": session_id,
             "cwd": cwd,
             "additionalDirectories": directories,
             "title": text(&session["title"], 1_024),
             "updatedAt": text(&session["updatedAt"], 128),
-            "importedThreadId": if imported { json!(thread_id) } else { Value::Null },
         }));
     }
     let long = next
@@ -380,6 +488,7 @@ async fn list_sessions(providers: &Providers, input: &Value) -> Result<Value, Va
 async fn delete_session(providers: &Providers, input: &Value) -> Result<Value, Value> {
     let instance_id = str_field(input, "instanceId").unwrap_or_default();
     let session_id = str_field(input, "sessionId").unwrap_or_default().to_owned();
+    let session_id_for_pages = session_id.clone();
     let cwd = project_root(providers, str_field(input, "projectId").unwrap_or_default()).await?;
     let (instance, snapshot) = session_manager(providers, instance_id)?;
     if snapshot["nativeSessions"]["canDelete"] != true {
@@ -414,6 +523,7 @@ async fn delete_session(providers: &Providers, input: &Value) -> Result<Value, V
         },
     )
     .await?;
+    forget_session(instance_id, &session_id_for_pages);
     Ok(json!({"deleted": true}))
 }
 
