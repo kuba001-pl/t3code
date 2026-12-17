@@ -16,7 +16,7 @@ pub struct TrackerError {
     pub detail: String,
     pub retry_at: Option<i64>,
     /// `Schema.Defect` of what went wrong underneath.
-    pub cause: Option<Value>,
+    pub cause: Option<Box<Value>>,
 }
 
 impl TrackerError {
@@ -37,7 +37,7 @@ impl TrackerError {
     }
 
     pub fn with_cause(mut self, cause: Value) -> Self {
-        self.cause = Some(cause);
+        self.cause = Some(Box::new(cause));
         self
     }
 
@@ -68,7 +68,7 @@ impl TrackerError {
             "message": format!("{} failed in {}: {}", self.tracker, self.operation, self.detail),
         });
         if let Some(cause) = &self.cause {
-            defect["cause"] = cause.clone();
+            defect["cause"] = (**cause).clone();
         }
         defect
     }

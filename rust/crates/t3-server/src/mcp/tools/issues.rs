@@ -44,11 +44,17 @@ async fn caller_thread(state: &SharedState, caller: &Caller) -> Result<Option<Va
     require_capability(state, caller)?;
     match &caller.thread {
         None => Ok(None),
-        Some(thread) => Ok(access::shell(state, &thread.thread_id).await.unwrap_or(None)),
+        Some(thread) => Ok(access::shell(state, &thread.thread_id)
+            .await
+            .unwrap_or(None)),
     }
 }
 
-async fn require_thread(state: &SharedState, caller: &Caller, requested: Option<&str>) -> Result<Value, Value> {
+async fn require_thread(
+    state: &SharedState,
+    caller: &Caller,
+    requested: Option<&str>,
+) -> Result<Value, Value> {
     require_capability(state, caller)?;
     let Some(thread_id) = requested.or(caller.thread.as_ref().map(|t| t.thread_id.as_str())) else {
         return Err(json!({"_tag": "IssueThreadRequiredError"}));
@@ -201,7 +207,11 @@ fn names(labels: &Value) -> Vec<Value> {
 }
 
 fn login_or_null(actor: &Value) -> Value {
-    if actor.is_object() { actor["login"].clone() } else { Value::Null }
+    if actor.is_object() {
+        actor["login"].clone()
+    } else {
+        Value::Null
+    }
 }
 
 pub async fn list_issues(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
@@ -295,7 +305,14 @@ pub async fn read_issue(state: &SharedState, caller: &Caller, args: &Value) -> T
 
 pub async fn create_issue(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
     access::writing_caller(state, caller).await?;
-    let scope = require_project_scope(state, caller, text(args, "projectId"), None, text(args, "scope")).await?;
+    let scope = require_project_scope(
+        state,
+        caller,
+        text(args, "projectId"),
+        None,
+        text(args, "scope"),
+    )
+    .await?;
     let reference = ScopeRef {
         project_id: str_of(&scope, "projectId"),
         tracker: str_of(&scope, "tracker"),
@@ -357,18 +374,25 @@ fn key_of(tracker: &str, host: &str, scope: &str, key: &str) -> String {
 
 fn linked_issue<'a>(thread: &'a Value, target: &Resolved) -> Option<&'a Value> {
     let wanted = key_of(&target.tracker, &target.host, &target.scope, &target.key);
-    thread["issues"].as_array().into_iter().flatten().find(|link| {
-        key_of(
-            link["tracker"].as_str().unwrap_or_default(),
-            link["host"].as_str().unwrap_or_default(),
-            link["scope"].as_str().unwrap_or_default(),
-            link["key"].as_str().unwrap_or_default(),
-        ) == wanted
-    })
+    thread["issues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|link| {
+            key_of(
+                link["tracker"].as_str().unwrap_or_default(),
+                link["host"].as_str().unwrap_or_default(),
+                link["scope"].as_str().unwrap_or_default(),
+                link["key"].as_str().unwrap_or_default(),
+            ) == wanted
+        })
 }
 
 fn command_id(tag: &str, thread_id: &str) -> String {
-    format!("server:thread-issue-{tag}:{thread_id}:{}", uuid::Uuid::new_v4())
+    format!(
+        "server:thread-issue-{tag}:{thread_id}:{}",
+        uuid::Uuid::new_v4()
+    )
 }
 
 async fn dispatch(state: &SharedState, command: Value) -> Result<(), Value> {
@@ -402,7 +426,9 @@ pub async fn link_issue(state: &SharedState, caller: &Caller, args: &Value) -> T
     let url = target.url.clone().unwrap_or_else(|| str_of(&issue, "url"));
     let id = str_of(&thread, "id");
     let current = access::shell(state, &id).await.ok().flatten();
-    let already_linked = current.as_ref().is_some_and(|t| linked_issue(t, &target).is_some());
+    let already_linked = current
+        .as_ref()
+        .is_some_and(|t| linked_issue(t, &target).is_some());
     if !already_linked {
         dispatch(
             state,
@@ -444,7 +470,9 @@ pub async fn unlink_issue(state: &SharedState, caller: &Caller, args: &Value) ->
     };
     let id = str_of(&thread, "id");
     let current = access::shell(state, &id).await.ok().flatten();
-    let was_linked = current.as_ref().is_some_and(|t| linked_issue(t, &target).is_some());
+    let was_linked = current
+        .as_ref()
+        .is_some_and(|t| linked_issue(t, &target).is_some());
     if was_linked {
         dispatch(
             state,

@@ -151,7 +151,7 @@ fn field_markdown(field: &Value) -> Result<String, ()> {
             }
             items
                 .iter()
-                .filter_map(|i| i.as_f64())
+                .filter_map(Value::as_f64)
                 .map(|f| f as i64)
                 .collect()
         }

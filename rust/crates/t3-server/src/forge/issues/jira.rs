@@ -619,10 +619,8 @@ fn to_events(histories: &Value) -> Vec<Value> {
                         add("assigned", to, format!("assigned{index}"));
                     }
                 }
-                Some("summary") => {
-                    if to.is_string() {
-                        add("renamed", to, format!("summary{index}"));
-                    }
+                Some("summary") if to.is_string() => {
+                    add("renamed", to, format!("summary{index}"));
                 }
                 _ => {}
             }
