@@ -29,8 +29,8 @@ pub const CLIENT_NAME: &str = "T3 Code";
 /// The T3 Code version the TS server reports in `clientInfo`.
 pub const CLIENT_VERSION: &str = "0.1.15";
 
-/// `CodexProviderCapabilitiesV2`, reduced to what this port implements: no fork, rollback,
-/// steering or native subagent handling yet.
+/// `CodexProviderCapabilitiesV2`, reduced to what this port implements: no fork, rollback
+/// or native subagent handling yet.
 pub fn capabilities() -> Value {
     json!({
         "sessions": {"supportsMultipleProviderThreadsPerSession": true, "supportsModelSwitchInSession": true,
@@ -40,8 +40,8 @@ pub fn capabilities() -> Value {
             "canForkThread": false, "canForkFromTurn": false, "canForkWhileSourceRunning": false,
             "canForkFromSubagentThread": false, "exposesNativeThreadId": true},
         "turns": {"exposesNativeTurnId": true, "emitsTurnStarted": true, "emitsTurnCompleted": true,
-            "supportsInterrupt": true, "supportsNativeResume": true, "supportsActiveSteering": false,
-            "activeSteeringDuringCompaction": false, "supportsSteeringByInterruptRestart": true,
+            "supportsInterrupt": true, "supportsNativeResume": true, "supportsActiveSteering": true,
+            "activeSteeringDuringCompaction": true, "supportsSteeringByInterruptRestart": true,
             "supportsQueuedMessages": true, "terminalStatusQuality": "strong"},
         "streaming": {"streamsAssistantText": true, "streamsReasoning": true, "streamsToolOutput": false,
             "streamsPlanText": false, "emitsMessageCompleted": true},
@@ -239,6 +239,34 @@ impl PhaseState {
 struct ActiveTurn {
     interrupt: mpsc::UnboundedSender<()>,
     pending: Mutex<HashMap<String, Pending>>,
+    native_thread_id: String,
+    native_turn_id: String,
+    instance_id: String,
+    model: String,
+    /// Steers Codex acknowledged but has not recorded, by the client id sent with each.
+    steers: Mutex<HashSet<String>>,
+    /// Steer status changes, written in order with the turn's own events.
+    steer_updates: mpsc::UnboundedSender<SteerUpdate>,
+}
+
+struct SteerUpdate {
+    message_id: String,
+    status: &'static str,
+    written: tokio::sync::oneshot::Sender<()>,
+}
+
+impl ActiveTurn {
+    async fn steer_status(&self, message_id: &str, status: &'static str) {
+        let (written, done) = tokio::sync::oneshot::channel();
+        let update = SteerUpdate {
+            message_id: message_id.to_owned(),
+            status,
+            written,
+        };
+        if self.steer_updates.send(update).is_ok() {
+            let _ = done.await;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -258,6 +286,79 @@ impl Sessions {
 
     pub async fn is_live(&self, provider_session_id: &str) -> bool {
         self.find(provider_session_id).await.is_some()
+    }
+
+    pub async fn live_ids(&self) -> Vec<String> {
+        self.by_instance
+            .lock()
+            .await
+            .values()
+            .map(|session| session.provider_session_id.clone())
+            .collect()
+    }
+
+    /// `steerTurn`: `turn/steer` into the running turn; `None` when the session is not Codex's.
+    pub async fn steer(
+        &self,
+        providers: &Providers,
+        provider_session_id: &str,
+        provider_turn_id: &str,
+        message: &super::SteerMessage,
+    ) -> Option<Result<(), String>> {
+        let session = self.find(provider_session_id).await?;
+        let failure = || {
+            format!(
+                "Failed to steer active run {provider_turn_id} on codex provider thread {}.",
+                message.provider_thread_id
+            )
+        };
+        let active = lock(&session.turns).get(provider_turn_id).cloned();
+        let Some(active) = active else {
+            return Some(Err(failure()));
+        };
+        if let Some(tier) = service_tier(message.model_selection.as_ref()) {
+            // A tier Codex refuses leaves the turn on its current one.
+            let _ = session
+                .client
+                .request(
+                    "thread/settings/update",
+                    json!({"threadId": active.native_thread_id, "serviceTier": tier}),
+                )
+                .await;
+        }
+        let Ok(input) = codex_input(
+            providers,
+            &message.attachments,
+            &active.instance_id,
+            &active.model,
+            &message.text,
+        ) else {
+            return Some(Err(failure()));
+        };
+        // Register before sending: Codex can record the steer before it answers the request.
+        let client_id = message.message_id.clone();
+        lock(&active.steers).insert(client_id.clone());
+        active.steer_status(&client_id, "pending").await;
+        let sent = session
+            .client
+            .request(
+                "turn/steer",
+                json!({
+                    "clientUserMessageId": client_id,
+                    "expectedTurnId": active.native_turn_id,
+                    "input": input,
+                    "threadId": active.native_thread_id,
+                }),
+            )
+            .await;
+        if sent.is_err() {
+            // A steer Codex did not take is not waiting to be read; the caller handles the failure.
+            if lock(&active.steers).remove(&client_id) {
+                active.steer_status(&client_id, "completed").await;
+            }
+            return Some(Err(failure()));
+        }
+        Some(Ok(()))
     }
 
     /// Delivers an answer; `false` when the session is not a Codex session.
@@ -560,9 +661,25 @@ fn wav_bytes(path: &std::path::Path) -> u64 {
 
 /// `toCodexInput`: the text with attachment paths, each native image as a data URL, and WAV
 /// files as local audio when the model takes audio (all of it only within 50 MiB).
+/// `getCodexServiceTierOptionValue`.
+fn service_tier(selection: Option<&Value>) -> Option<String> {
+    let options = selection?["options"].as_array()?;
+    let option = |id: &str| {
+        options
+            .iter()
+            .find(|option| option["id"] == id)
+            .map(|option| &option["value"])
+    };
+    if let Some(tier) = option("serviceTier").and_then(Value::as_str) {
+        return Some(tier.to_owned());
+    }
+    (option("fastMode").and_then(Value::as_bool) == Some(true)).then(|| "fast".to_owned())
+}
+
 fn codex_input(
     providers: &Providers,
-    start: &RunStartContext,
+    attachments: &[Value],
+    instance_id: &str,
     model: &str,
     text: &str,
 ) -> Result<Value, String> {
@@ -571,7 +688,7 @@ fn codex_input(
     let mut items = Vec::new();
     let text = files::text_with_paths(
         &super::cursor_skills::codex_skill_mention_text(text),
-        &start.attachments,
+        attachments,
         &dir,
     );
     if !text.is_empty() {
@@ -579,7 +696,7 @@ fn codex_input(
     }
     let mut send_audio: Option<bool> = None;
     let mut audio_bytes = 0u64;
-    for attachment in &start.attachments {
+    for attachment in attachments {
         if files::is_native_image(attachment) {
             let image = files::read_image(&dir, attachment).map_err(|error| error.detail(true))?;
             items.push(json!({
@@ -597,7 +714,7 @@ fn codex_input(
         let audio = *send_audio.get_or_insert_with(|| {
             super::status::cached_snapshot(
                 &providers.engine().config.caches_dir(),
-                start.instance_id(),
+                instance_id,
             )
             .and_then(|snapshot| snapshot["models"].as_array().cloned())
             .is_some_and(|models| {
@@ -827,7 +944,13 @@ pub(crate) async fn start_turn(
         params["effort"] = json!(effort);
         settings["reasoning_effort"] = json!(effort);
     }
-    let input = codex_input(providers, &start, &model, &prompt);
+    let input = codex_input(
+        providers,
+        &start.attachments,
+        start.instance_id(),
+        &model,
+        &prompt,
+    );
     let input = match input {
         Ok(input) => input,
         Err(error) => {
@@ -856,10 +979,15 @@ pub(crate) async fn start_turn(
     let response = match response {
         Ok(response) => response,
         Err(error) => {
-            // The run is already marked running: settle it as failed.
-            let events = finalize(providers.engine(), &started, "failed", Vec::new()).await;
-            let _ = providers.engine().write(events, Vec::new()).await;
-            return Err(error.into());
+            // The run is already running: `startRootRun`'s failed terminal settles it.
+            eprintln!("provider: codex turn/start failed: {error}");
+            let events = super::failed_start_terminal(providers.engine(), &started).await;
+            providers
+                .engine()
+                .write(events, checkpoint_effects(&started))
+                .await
+                .map_err(|error| failed(error.to_string()))?;
+            return Ok(());
         }
     };
     if inline {
@@ -885,9 +1013,16 @@ pub(crate) async fn start_turn(
         model,
     };
     let (interrupt_tx, interrupt_rx) = mpsc::unbounded_channel();
+    let (steer_tx, steer_rx) = mpsc::unbounded_channel();
     let active = Arc::new(ActiveTurn {
         interrupt: interrupt_tx,
         pending: Mutex::new(HashMap::new()),
+        native_thread_id: native_thread_id.clone(),
+        native_turn_id: ctx.native_turn_id.clone(),
+        instance_id: ctx.instance_id.clone(),
+        model: ctx.model.clone(),
+        steers: Mutex::new(HashSet::new()),
+        steer_updates: steer_tx,
     });
     lock(&session.turns).insert(provider_turn_id, active.clone());
     // Messages for the thread that arrived before the turn id was known stay queued in order.
@@ -911,6 +1046,7 @@ pub(crate) async fn start_turn(
         active,
         turn_rx,
         interrupt_rx,
+        steer_rx,
         CodexTurn::new(ctx),
         started,
         native_thread_id,
@@ -926,6 +1062,7 @@ async fn run_turn(
     active: Arc<ActiveTurn>,
     mut inbound: mpsc::UnboundedReceiver<Inbound>,
     mut interrupts: mpsc::UnboundedReceiver<()>,
+    mut steer_updates: mpsc::UnboundedReceiver<SteerUpdate>,
     mut turn: CodexTurn,
     started: super::Started,
     native_thread_id: String,
@@ -979,6 +1116,19 @@ async fn run_turn(
                         };
                         break (status, codex_adapter::codex_timestamp(params["turn"]["completedAt"].as_i64()));
                     }
+                    if let Some(client_id) = recorded_steer(&method, &params)
+                        && lock(&active.steers).remove(client_id)
+                    {
+                        writer.flush().await;
+                        let ctx = &turn.ctx;
+                        if let Some(event) = super::steer_item_update(
+                            &engine, &ctx.thread_id, &ctx.run_id, client_id, "completed", true, "codex", &ctx.instance_id,
+                        )
+                        .await
+                        {
+                            writer.emit(vec![event]);
+                        }
+                    }
                     writer.emit(turn.on_notification(&method, &params));
                 }
                 Some(Inbound::Request { id, method, params }) => {
@@ -997,6 +1147,18 @@ async fn run_turn(
                 Some(Inbound::Exited) | None => break ("failed", now_iso()),
                 Some(Inbound::Response { .. }) => {}
             },
+            Some(update) = steer_updates.recv() => {
+                writer.flush().await;
+                let ctx = &turn.ctx;
+                if let Some(event) = super::steer_item_update(
+                    &engine, &ctx.thread_id, &ctx.run_id, &update.message_id, update.status, false, "codex", &ctx.instance_id,
+                )
+                .await
+                {
+                    writer.emit(vec![event]);
+                }
+                let _ = update.written.send(());
+            }
             Some(()) = interrupts.recv() => {
                 interrupting = true;
                 turn.interrupted = true;
@@ -1065,6 +1227,14 @@ async fn run_turn(
         )
         .await;
     });
+}
+
+/// The client id of a user message Codex recorded (`markSteerRecorded`).
+fn recorded_steer<'a>(method: &str, params: &'a Value) -> Option<&'a str> {
+    matches!(method, "item/started" | "item/completed")
+        .then_some(&params["item"])
+        .filter(|item| item["type"] == "userMessage")
+        .and_then(|item| item["clientId"].as_str())
 }
 
 /// `buildCodexAdditionalContext`: T3's orchestration, runtime and tool notes for a thread that

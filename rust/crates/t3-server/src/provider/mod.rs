@@ -260,6 +260,7 @@ pub struct Providers {
 /// (`ProviderAdapterV2SteerInput`): its text, attachments and the model it asks for.
 pub struct SteerMessage {
     pub message_id: String,
+    pub provider_thread_id: String,
     pub text: String,
     pub attachments: Vec<Value>,
     pub model_selection: Option<Value>,
@@ -1481,6 +1482,13 @@ impl Providers {
         message: &SteerMessage,
     ) -> Result<(), String> {
         if let Some(result) = self
+            .codex
+            .steer(self, provider_session_id, provider_turn_id, message)
+            .await
+        {
+            return result;
+        }
+        if let Some(result) = self
             .opencode
             .steer(provider_session_id, provider_turn_id, message)
             .await
@@ -1533,6 +1541,7 @@ impl Providers {
     /// Live sessions (the ones `providerSessions.get` finds).
     pub async fn live_session_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.sessions.lock().await.keys().cloned().collect();
+        ids.extend(self.codex.live_ids().await);
         ids.extend(self.cursor.live_ids().await);
         ids.extend(self.opencode.live_ids().await);
         ids.extend(self.pi.live_ids().await);

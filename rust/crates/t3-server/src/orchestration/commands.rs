@@ -2062,6 +2062,27 @@ fn decide_queue_message(
         )),
         tag(Event::new(thread_id, "message.updated", &now, message)),
     ]);
+    // A message that already has a timeline item (a steer turned follow-up) waits in the queue.
+    if let Some(mut item) = read_payload(
+        connection,
+        "orchestration_v2_projection_turn_items",
+        "turn_item_id",
+        &ids::user_turn_item(&command.message_id),
+    )
+    .map_err(sql)?
+    .filter(|item| str_field(item, "type") == Some("user_message"))
+    {
+        item["runId"] = json!(run_id);
+        item["nodeId"] = json!(node_id);
+        item["providerThreadId"] = json!(provider_thread_id);
+        item["providerTurnId"] = Value::Null;
+        item["inputIntent"] = json!("queued_turn");
+        item["status"] = json!("pending");
+        item["startedAt"] = Value::Null;
+        item["completedAt"] = Value::Null;
+        item["updatedAt"] = json!(now);
+        events.push(tag(Event::new(thread_id, "turn-item.updated", &now, item)));
+    }
     Ok(Plan {
         events,
         effects: preamble_effects,
