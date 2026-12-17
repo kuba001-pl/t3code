@@ -751,9 +751,7 @@ impl Mentions {
                 self.answered = None;
             }
         }
-        if self.trigger.is_none() {
-            return None;
-        }
+        self.trigger.as_ref()?;
         if changed || reopened {
             self.highlight = 0;
             if self.kind() == Some(Kind::Path) {

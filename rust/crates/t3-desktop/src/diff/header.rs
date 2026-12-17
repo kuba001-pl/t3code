@@ -448,7 +448,7 @@ impl DiffPanel {
             };
             match key {
                 "down" | "up" => {
-                    self.sub_highlight = step(self.sub_highlight, count, key == "down")
+                    self.sub_highlight = step(self.sub_highlight, count, key == "down");
                 }
                 "left" => self.sub_highlight = None,
                 "enter" | "space" => {

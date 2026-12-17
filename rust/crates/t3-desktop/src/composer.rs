@@ -293,8 +293,8 @@ impl Composer {
                     .map(|(_, _, thread)| mentions::Item {
                         id: format!("thread:{}", thread.id),
                         kind: mentions::ItemKind::Thread {
-                            thread_id: thread.id.to_string(),
-                            project_id: thread.project_id.to_string(),
+                            thread_id: thread.id.clone(),
+                            project_id: thread.project_id.clone(),
                             title: thread.title.clone(),
                         },
                         label: thread.title.clone(),
@@ -311,7 +311,7 @@ impl Composer {
                 let provider_name = provider
                     .display_name
                     .clone()
-                    .unwrap_or_else(|| provider.instance_id.to_string());
+                    .unwrap_or_else(|| provider.instance_id.clone());
                 provider
                     .models
                     .iter()
@@ -319,7 +319,7 @@ impl Composer {
                         !flag(&model.extra, "isLegacy") && !flag(&model.extra, "isUnavailable")
                     })
                     .map(move |model| mentions::ModelCandidate {
-                        instance_id: provider.instance_id.to_string(),
+                        instance_id: provider.instance_id.clone(),
                         slug: model.slug.clone(),
                         name: model.name.clone(),
                         short_name: model.short_name.clone(),
