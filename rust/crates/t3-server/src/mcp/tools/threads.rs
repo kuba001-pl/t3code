@@ -1094,6 +1094,50 @@ pub async fn workflow_stop(state: &SharedState, caller: &Caller, args: &Value) -
     }
 }
 
+/// `t3_background_wait`. Claude can start a turn by itself before T3 starts its run, so a
+/// live-run check would refuse the mark.
+pub async fn background_wait(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
+    super::worktree::require_thread_caller(caller, "This tool")?;
+    access::read_caller(state, caller).await?;
+    let thread_id = super::worktree::require_thread_caller(caller, "t3_background_wait")?;
+    let task_ids: Vec<String> = args["taskIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .collect();
+    let awaited = args["waiting"].as_bool().unwrap_or(true);
+    let needs_user_action = args["needsUserAction"] == true;
+    match state
+        .orchestrator
+        .providers
+        .await_background_tasks(&thread_id, &task_ids, awaited, needs_user_action)
+        .await
+    {
+        Ok(result) => ok(result),
+        Err((reason, _unmatched_kind)) => {
+            let code = match reason {
+                "unmatched" => "task_not_found",
+                "unsupported" | "user_action_unsupported" => "invalid_request",
+                _ => "orchestration_error",
+            };
+            let message = match reason {
+                "unsupported" => "This provider cannot mark background work as awaited.",
+                "user_action_unsupported" => {
+                    "This provider keeps the thread Working while it waits, so it cannot show that the wait needs the user. Nothing was marked. Tell the user in your message what they must do, then call again without `needsUserAction`."
+                }
+                "unavailable" => "This thread has no live provider session.",
+                "unmatched" => {
+                    "None of these IDs is running background work on this thread, so this request registers no wait for them. If the task already finished, read its output now. Otherwise pass the task ID of a background command or Monitor you started. Subagent, Agent tool, and Workflow runs already keep the thread working until they finish, and delegate_task IDs don't go here either."
+                }
+                _ => "Failed to update the awaited background work.",
+            };
+            // Node also tells analytics whether the id was ever a task (`unmatchedKind`).
+            Err(failure(code, message))
+        }
+    }
+}
+
 async fn latest_sequence(state: &SharedState) -> i64 {
     state
         .read(|connection| {

@@ -607,6 +607,11 @@ impl ClaudeTurn {
         if !changed {
             return Vec::new();
         }
+        self.roster_update()
+    }
+
+    /// `emitRosterUpdate`: the provider thread with the roster as it is now.
+    pub(crate) fn roster_update(&mut self) -> Vec<Event> {
         let mut thread = self.provider_thread.clone();
         // With no turn running the thread is idle (`emitRosterUpdate`).
         if self.settled {

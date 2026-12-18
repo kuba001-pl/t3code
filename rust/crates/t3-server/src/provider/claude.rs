@@ -44,7 +44,7 @@ pub fn capabilities() -> Value {
             "streamsPlanText": false, "emitsMessageCompleted": true},
         "tools": {"exposesToolItemIds": true, "emitsToolStarted": true, "emitsToolCompleted": true,
             "emitsToolOutput": true, "supportsMcpTools": true, "supportsDynamicToolCallbacks": false,
-            "supportsBackgroundWait": false},
+            "supportsBackgroundWait": true},
         "approvals": {"supportsCommandApproval": true, "supportsFileReadApproval": true,
             "supportsFileChangeApproval": true, "supportsApplyPatchApproval": false,
             "approvalsHaveNativeRequestIds": true, "approvalCallbacksAreLiveOnly": true,
@@ -347,6 +347,36 @@ pub struct ClaudeSession {
     settled: Mutex<Option<ClaudeTurn>>,
     /// Checkpoints of ended runs whose background subagents still run, by run.
     held_checkpoints: Mutex<HashMap<String, Vec<crate::orchestration::sink::Effect>>>,
+    /// `awaitBackgroundTasks` calls for whichever reader holds the roster: the running turn,
+    /// or the between-turns reader.
+    waits: Mutex<Vec<WaitRequest>>,
+    wait_ready: tokio::sync::Notify,
+}
+
+/// One `t3_background_wait` call on this session's roster.
+pub struct WaitRequest {
+    pub task_ids: Vec<String>,
+    pub awaited: bool,
+    pub needs_user_action: bool,
+    /// The matched task ids and, when none matched, whether one was ever listed.
+    pub reply: tokio::sync::oneshot::Sender<(Vec<String>, Option<&'static str>)>,
+}
+
+/// Applies the waits queued for this roster; the provider thread is republished when one matched.
+fn apply_waits(session: &ClaudeSession, turn: &mut ClaudeTurn) -> Vec<Event> {
+    let waits = std::mem::take(&mut *lock(&session.waits));
+    let mut events = Vec::new();
+    for wait in waits {
+        let (matched, unmatched) =
+            turn.subagents
+                .roster
+                .await_tasks(&wait.task_ids, wait.awaited, wait.needs_user_action);
+        if !matched.is_empty() {
+            events.extend(turn.roster_update());
+        }
+        let _ = wait.reply.send((matched, unmatched));
+    }
+    events
 }
 
 impl ClaudeSession {
@@ -393,6 +423,26 @@ pub struct Sessions {
 }
 
 impl Sessions {
+    /// `awaitBackgroundTasks` on a live session; `None` when this adapter has no such session.
+    pub async fn await_background_tasks(
+        &self,
+        provider_session_id: &str,
+        task_ids: Vec<String>,
+        awaited: bool,
+        needs_user_action: bool,
+    ) -> Option<tokio::sync::oneshot::Receiver<(Vec<String>, Option<&'static str>)>> {
+        let session = self.by_session.lock().await.get(provider_session_id).cloned()?;
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        lock(&session.waits).push(WaitRequest {
+            task_ids,
+            awaited,
+            needs_user_action,
+            reply,
+        });
+        session.wait_ready.notify_one();
+        Some(answer)
+    }
+
     pub async fn respond(
         &self,
         provider_session_id: &str,
@@ -690,7 +740,7 @@ async fn open_session(
     }
     // `prepareMcpSession` before the process opens; an issued credential that no process
     // ends up holding is revoked with the failed open.
-    let prepared = start.prepare_mcp(providers, false);
+    let prepared = start.prepare_mcp(providers, true);
     let lease = prepared
         .as_ref()
         .map(|(credential, _)| providers.mcp.hold(credential));
@@ -835,6 +885,8 @@ async fn open_session(
         subagents: Mutex::new(super::claude_subagents::Registry::default()),
         settled: Mutex::new(None),
         held_checkpoints: Mutex::new(HashMap::new()),
+        waits: Mutex::new(Vec::new()),
+        wait_ready: tokio::sync::Notify::new(),
     }))
 }
 
@@ -1408,6 +1460,9 @@ async fn run_turn(
                 flush_at = None;
                 writer.emit(turn.flush_text());
             }
+            () = session.wait_ready.notified() => {
+                writer.emit(apply_waits(&session, &mut turn));
+            }
         }
         if flush_at.is_none() && turn.has_dirty_text() {
             flush_at = Some(
@@ -1624,6 +1679,37 @@ fn read_between_turns(
             let message = tokio::select! {
                 message = inbound.recv() => message,
                 () = &mut wanted => break,
+                () = session.wait_ready.notified() => {
+                    let events = {
+                        let mut registry = lock(&session.subagents);
+                        let mut settled = lock(&session.settled);
+                        match settled.as_mut() {
+                            Some(turn) => {
+                                turn.subagents = std::mem::take(&mut *registry);
+                                let events = apply_waits(&session, turn);
+                                *registry = std::mem::take(&mut turn.subagents);
+                                events
+                            }
+                            None => {
+                                for wait in std::mem::take(&mut *lock(&session.waits)) {
+                                    let answer = registry.roster.await_tasks(
+                                        &wait.task_ids,
+                                        wait.awaited,
+                                        wait.needs_user_action,
+                                    );
+                                    let _ = wait.reply.send(answer);
+                                }
+                                Vec::new()
+                            }
+                        }
+                    };
+                    if !events.is_empty()
+                        && let Err(error) = providers.engine().write(events, Vec::new()).await
+                    {
+                        eprintln!("claude background wait: {error}");
+                    }
+                    continue;
+                }
             };
             let Some(message) = message else {
                 break;
