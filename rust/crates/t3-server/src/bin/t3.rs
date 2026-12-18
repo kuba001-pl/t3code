@@ -138,6 +138,19 @@ fn main() {
                 Err(error) => fail(error, 2),
             }
         }
+        // Node's isolated extractor entry point: exit 2 rejects the document.
+        Some("__document-text") => {
+            let path = args.get(1).map(String::as_str).unwrap_or_default();
+            let extension = args.get(2).map(String::as_str).unwrap_or_default();
+            match t3_server::provider::document_text::extract(std::path::Path::new(path), extension) {
+                Ok(text) => {
+                    use std::io::Write;
+                    let _ = std::io::stdout().write_all(text.as_bytes());
+                }
+                Err(t3_server::provider::document_text::Stop::Io(error)) => fail(error, 1),
+                Err(_) => std::process::exit(2),
+            }
+        }
         Some("help" | "--help" | "-h") | None => println!("{USAGE}"),
         Some(other) => fail(format!("unknown command {other:?}\n{USAGE}"), 2),
     }

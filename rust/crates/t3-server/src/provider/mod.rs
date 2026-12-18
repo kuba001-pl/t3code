@@ -15,6 +15,7 @@ pub(crate) mod acp_registry_manage;
 pub mod attachments;
 pub(crate) mod auth;
 pub(crate) mod auth_flow;
+pub mod document_text;
 pub mod child;
 mod rollback;
 pub use rollback::RollbackTarget;
