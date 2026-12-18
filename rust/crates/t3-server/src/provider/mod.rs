@@ -24,6 +24,7 @@ pub mod claude;
 pub mod claude_adapter;
 mod claude_attachments;
 mod claude_auth;
+mod claude_fork;
 mod claude_roster;
 mod claude_subagents;
 mod claude_wake;
@@ -1777,6 +1778,46 @@ impl Providers {
         }
         let unmatched: Vec<&String> = task_ids.iter().filter(|id| !matched.contains(id)).collect();
         Ok(json!({"matched": matched, "unmatched": unmatched}))
+    }
+
+    /// `ProviderTurnControlService.applyThreadTitle`: best effort, for the thread's active provider
+    /// thread's live session.
+    pub async fn apply_thread_title(&self, thread_id: &str, title: &str) {
+        let id = thread_id.to_owned();
+        let target = self
+            .engine
+            .read(move |connection| -> rusqlite::Result<Option<(String, String)>> {
+                let Some(thread) = read_payload(
+                    connection,
+                    "orchestration_v2_projection_threads",
+                    "thread_id",
+                    &id,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let Some(active) = str_field(&thread, "activeProviderThreadId") else {
+                    return Ok(None);
+                };
+                let provider_thread = read_payload(
+                    connection,
+                    "orchestration_v2_projection_provider_threads",
+                    "provider_thread_id",
+                    active,
+                )?;
+                Ok(provider_thread.and_then(|candidate| {
+                    Some((
+                        str_field(&candidate, "providerSessionId")?.to_owned(),
+                        str_field(&candidate["nativeThreadRef"], "nativeId")?.to_owned(),
+                    ))
+                }))
+            })
+            .await
+            .ok()
+            .flatten();
+        if let Some((session, native)) = target {
+            self.claude.apply_thread_title(&session, &native, title).await;
+        }
     }
 
     pub async fn is_live(&self, provider_session_id: &str) -> bool {
