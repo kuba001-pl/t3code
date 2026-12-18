@@ -341,6 +341,8 @@ pub struct ClaudeSession {
     stash: Mutex<std::collections::VecDeque<Value>>,
     /// Tells the between-turns reader a turn needs the stream back.
     turn_wanted: tokio::sync::Notify,
+    /// The session's subagents (`sessionSubagentsByTaskId`), lent to each turn while it runs.
+    subagents: Mutex<super::claude_subagents::Registry>,
 }
 
 impl ClaudeSession {
@@ -708,6 +710,7 @@ async fn open_session(
         suggests,
         stash: Mutex::new(std::collections::VecDeque::new()),
         turn_wanted: tokio::sync::Notify::new(),
+        subagents: Mutex::new(super::claude_subagents::Registry::default()),
     }))
 }
 
@@ -881,7 +884,21 @@ pub(crate) async fn start_turn(
         ),
         latest_plans: providers.claude.latest_plans.clone(),
     };
-    let turn = ClaudeTurn::new(ctx);
+    let mut turn = ClaudeTurn::new(ctx);
+    turn.subagents = std::mem::take(&mut *lock(&session.subagents));
+    turn.run_model_selection = start.run["modelSelection"].clone();
+    turn.app_thread = {
+        let thread_id = start.thread_id.clone();
+        providers
+            .engine()
+            .read(move |connection| {
+                Ok(crate::orchestration::mutations::load_thread(connection, &thread_id).ok())
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(Value::Null)
+    };
     // Claude answers the prompt at once (command lifecycle frames), so T3 records the cleared
     // phase before the turn it opened.
     if clears_phase {
@@ -1171,6 +1188,7 @@ async fn run_turn(
     }
     let cursor_recorded = turn.native_message_cursor.is_some();
     let mut finished = turn.finish(status, result.as_ref(), ledger);
+    *lock(&session.subagents) = std::mem::take(&mut turn.subagents);
     if session.process_gone.load(Ordering::Relaxed) {
         // With no CLI left, the session shows the next turn's launch (`nextTurnLaunches`).
         let at = finished

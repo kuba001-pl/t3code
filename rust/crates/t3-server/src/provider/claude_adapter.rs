@@ -68,15 +68,26 @@ struct Segment {
     completed: bool,
 }
 
-struct Tool {
-    name: String,
-    input: Value,
-    started_at: String,
-    completed: bool,
+#[derive(Clone)]
+pub(crate) struct Tool {
+    pub(crate) name: String,
+    pub(crate) input: Value,
+    pub(crate) started_at: String,
+    pub(crate) completed: bool,
     /// `mcpToolPresentation`: `title`, `toolIcon` and `toolSource` for an MCP tool.
-    presentation: Value,
+    pub(crate) presentation: Value,
     /// `claudeNativeToolOutputValue` for a dynamic tool's result.
-    output_value: Option<Value>,
+    pub(crate) output_value: Option<Value>,
+    /// The child thread and its root node, for a subagent's call (no run of its own).
+    pub(crate) child: Option<(String, String)>,
+}
+
+/// `jsonStringifyForTool`.
+pub(crate) fn json_for_tool(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
 }
 
 #[derive(Clone)]
@@ -119,6 +130,16 @@ pub struct ClaudeTurn {
     /// The last root assistant message's uuid (`nativeMessageCursor`): where a rewind or fork
     /// resumes the session.
     pub native_message_cursor: Option<String>,
+    /// The session's subagents, lent to the turn while it runs.
+    pub subagents: super::claude_subagents::Registry,
+    /// Subagents this turn registered (`context.subagentsByTaskId` / `subagentsByToolUseId`).
+    pub(crate) turn_subagent_tasks: std::collections::HashSet<String>,
+    pub(crate) turn_subagent_tool_uses: HashMap<String, String>,
+    /// Background command tasks, which are not subagents (`ignoredTaskIds`).
+    pub(crate) ignored_tasks: std::collections::HashSet<String>,
+    /// The thread the turn runs on (`input.appThread`) and the run's model selection.
+    pub app_thread: Value,
+    pub run_model_selection: Value,
 }
 
 struct StreamUsage {
@@ -229,6 +250,7 @@ pub fn turn_token_usage(
     status: &str,
     root_models: &[String],
     ledger: Option<(i64, i64)>,
+    has_subagents: bool,
 ) -> Value {
     let mut observed = Map::new();
     if !root_models.is_empty() {
@@ -269,7 +291,7 @@ pub fn turn_token_usage(
         let mut unavailable = Map::new();
         unavailable.insert("usageStatus".into(), json!("unavailable"));
         unavailable.insert("usageScope".into(), json!("main_agent"));
-        unavailable.insert("hasSubagents".into(), json!(false));
+        unavailable.insert("hasSubagents".into(), json!(has_subagents));
         unavailable.extend(observed);
         return schema_order(Value::Object(unavailable));
     }
@@ -294,7 +316,7 @@ pub fn turn_token_usage(
     if let (Some(thinking), Some(output)) = (thinking, output) {
         usage_out.insert("reasoningTokens".into(), json!(output.min(thinking)));
     }
-    usage_out.insert("hasSubagents".into(), json!(false));
+    usage_out.insert("hasSubagents".into(), json!(has_subagents));
     let billed_valid = [
         "input_tokens",
         "cache_read_input_tokens",
@@ -553,6 +575,12 @@ impl ClaudeTurn {
             reported_window: None,
             interrupted: false,
             native_message_cursor: None,
+            subagents: super::claude_subagents::Registry::default(),
+            turn_subagent_tasks: std::collections::HashSet::new(),
+            turn_subagent_tool_uses: HashMap::new(),
+            ignored_tasks: std::collections::HashSet::new(),
+            app_thread: Value::Null,
+            run_model_selection: Value::Null,
         }
     }
 
@@ -631,11 +659,48 @@ impl ClaudeTurn {
         key
     }
 
-    /// Routes one stream-json message.
+    /// Routes one stream-json message, replaying the subagent frames its task releases
+    /// (`routeSdkMessage`).
     pub fn on_message(&mut self, message: &Value) -> Vec<Event> {
         // Stop cuts the stream off: frames the CLI sends while closing are not the turn's.
         if self.interrupted {
             return Vec::new();
+        }
+        self.subagents.note_nested(message);
+        let mut events = Vec::new();
+        if message["subtype"] != "task_started" {
+            for held in self.subagents.take_releasable(message) {
+                events.extend(self.on_frame(&held, true));
+            }
+        }
+        events.extend(self.on_frame(message, false));
+        for held in self.subagents.take_releasable(message) {
+            events.extend(self.on_frame(&held, true));
+        }
+        events
+    }
+
+    fn on_frame(&mut self, message: &Value, replayed: bool) -> Vec<Event> {
+        if message["type"] == "system"
+            && matches!(
+                message["subtype"].as_str(),
+                Some("task_started" | "task_progress" | "task_notification")
+            )
+        {
+            return self.on_task_frame(message);
+        }
+        if let Some(parent) = message["parent_tool_use_id"].as_str()
+            && matches!(message["type"].as_str(), Some("assistant" | "user"))
+        {
+            let mut events = Vec::new();
+            if message["type"] == "assistant" && !replayed {
+                events.extend(self.on_subagent_model(parent, message["message"]["model"].as_str()));
+            }
+            if self.hold_subagent_frame(parent, message) {
+                return events;
+            }
+            events.extend(self.on_subagent_frame(parent, message));
+            return events;
         }
         match message["type"].as_str() {
             Some("stream_event") if message["parent_tool_use_id"].is_null() => {
@@ -658,6 +723,89 @@ impl ClaudeTurn {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// A frame a subagent streamed: its tool calls, their results, its thinking and reply.
+    fn on_subagent_frame(&mut self, parent: &str, message: &Value) -> Vec<Event> {
+        let mut events = Vec::new();
+        let content = message["message"]["content"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if message["type"] == "assistant" {
+            let presentations = tool_presentations(message);
+            for block in content.iter().filter(|block| block["type"] == "tool_use") {
+                let id = block["id"].as_str().unwrap_or_default().to_owned();
+                let name = block["name"].as_str().unwrap_or_default().to_owned();
+                if name == "Agent" {
+                    self.remember_launch(&id, &block["input"], Some(parent));
+                    continue;
+                }
+                let presentation = presentations.get(&id).cloned().unwrap_or_else(|| {
+                    mcp_tool_presentation(
+                        Some(&name.replacen("mcp__claude_ai_", "mcp__", 1)),
+                        &Value::Null,
+                    )
+                });
+                let tool = Tool {
+                    name,
+                    input: block["input"].clone(),
+                    started_at: now_iso(),
+                    completed: false,
+                    presentation,
+                    output_value: None,
+                    child: None,
+                };
+                events.extend(self.start_child_tool(parent, &id, tool));
+            }
+        }
+        let results: Vec<&Value> = content
+            .iter()
+            .filter(|block| block["tool_use_id"].is_string())
+            .collect();
+        let structured = (message["type"] == "user"
+            && results.len() == 1
+            && !message["tool_use_result"].is_null())
+        .then_some(&message["tool_use_result"]);
+        for block in results {
+            let id = block["tool_use_id"].as_str().unwrap_or_default();
+            // A foreground fork's stream opens with a placeholder result for its own launch.
+            if id == parent {
+                continue;
+            }
+            let output_value = native_output_value(structured, &block["content"]);
+            let is_error = block["is_error"] == true;
+            if !self.subagents.tool_calls.contains_key(id) {
+                if let Some(settled) =
+                    self.settle_subagent_call(id, is_error, output_value.as_ref())
+                {
+                    events.extend(settled);
+                    continue;
+                }
+                let tool = Tool {
+                    name: "tool".into(),
+                    input: json!({}),
+                    started_at: now_iso(),
+                    completed: false,
+                    presentation: json!({}),
+                    output_value: None,
+                    child: None,
+                };
+                events.extend(self.start_child_tool(parent, id, tool));
+            }
+            let Some(mut tool) = self.subagents.tool_calls.remove(id) else {
+                continue;
+            };
+            tool.completed = true;
+            tool.output_value = output_value;
+            let status = if is_error { "failed" } else { "completed" };
+            let output = tool_result_text(&block["content"]);
+            events.extend(self.tool_artifacts(id, &tool, status, Some(output)));
+        }
+        if message["type"] == "assistant" {
+            events.extend(self.on_subagent_assistant(parent, message));
+        }
+        events
     }
 
     fn on_stream_event(&mut self, event: &Value) -> Vec<Event> {
@@ -877,6 +1025,11 @@ impl ClaudeTurn {
                     events.extend(self.close_text_segments());
                     let id = block["id"].as_str().unwrap_or_default().to_owned();
                     let name = block["name"].as_str().unwrap_or_default().to_owned();
+                    // `Agent` calls project as subagent rows, never as tool calls.
+                    if name == "Agent" {
+                        self.remember_launch(&id, &block["input"], None);
+                        continue;
+                    }
                     let presentation = presentations.get(&id).cloned().unwrap_or_else(|| {
                         mcp_tool_presentation(
                             Some(&name.replacen("mcp__claude_ai_", "mcp__", 1)),
@@ -894,6 +1047,7 @@ impl ClaudeTurn {
                         completed: false,
                         presentation,
                         output_value: None,
+                        child: None,
                     };
                     self.tools.insert(id.clone(), tool);
                     events.extend(self.tool_events(&id, "running", None));
@@ -949,6 +1103,12 @@ impl ClaudeTurn {
                 continue;
             };
             if !self.tools.contains_key(id) {
+                let output = native_output_value(structured, &block["content"]);
+                if let Some(settled) =
+                    self.settle_subagent_call(id, block["is_error"] == true, output.as_ref())
+                {
+                    events.extend(settled);
+                }
                 continue;
             }
             let status = if block["is_error"] == true {
@@ -969,23 +1129,52 @@ impl ClaudeTurn {
         let Some(tool) = self.tools.get_mut(id) else {
             return Vec::new();
         };
+        tool.completed = status != "running";
+        let tool = tool.clone();
+        self.tool_artifacts(id, &tool, status, output)
+    }
+
+    /// `buildToolCallArtifacts`: a root call runs on the turn; a subagent's on its child thread.
+    pub(crate) fn tool_artifacts(
+        &self,
+        id: &str,
+        tool: &Tool,
+        status: &str,
+        output: Option<String>,
+    ) -> Vec<Event> {
         let done = status != "running";
-        tool.completed = done;
         let (item_type, _) = classify(&tool.name);
         let now = now_iso();
         let completed_at = if done { json!(now) } else { Value::Null };
         let node_id = node_id(id);
+        let (thread_id, run_id, root_node_id, provider_thread_id, provider_turn_id) =
+            match &tool.child {
+                Some((thread, root)) => (
+                    thread.clone(),
+                    Value::Null,
+                    root.clone(),
+                    Value::Null,
+                    Value::Null,
+                ),
+                None => (
+                    self.ctx.thread_id.clone(),
+                    json!(self.ctx.run_id),
+                    self.ctx.root_node_id.clone(),
+                    json!(self.ctx.provider_thread_id),
+                    json!(self.ctx.provider_turn_id()),
+                ),
+            };
         let node = json!({
             "id": node_id,
-            "threadId": self.ctx.thread_id,
-            "runId": self.ctx.run_id,
-            "parentNodeId": self.ctx.root_node_id,
-            "rootNodeId": self.ctx.root_node_id,
+            "threadId": thread_id,
+            "runId": run_id,
+            "parentNodeId": root_node_id,
+            "rootNodeId": root_node_id,
             "kind": "tool_call",
             "status": status,
             "countsForRun": false,
-            "providerThreadId": self.ctx.provider_thread_id,
-            "providerTurnId": self.ctx.provider_turn_id(),
+            "providerThreadId": provider_thread_id,
+            "providerTurnId": provider_turn_id,
             "nativeItemRef": native_ref(id, "strong"),
             "runtimeRequestId": null,
             "checkpointScopeId": null,
@@ -1004,11 +1193,11 @@ impl ClaudeTurn {
         };
         let mut item = json!({
             "id": turn_item_id(id),
-            "threadId": self.ctx.thread_id,
-            "runId": self.ctx.run_id,
+            "threadId": thread_id,
+            "runId": run_id,
             "nodeId": node_id,
-            "providerThreadId": self.ctx.provider_thread_id,
-            "providerTurnId": self.ctx.provider_turn_id(),
+            "providerThreadId": provider_thread_id,
+            "providerTurnId": provider_turn_id,
             "nativeItemRef": native_ref(id, "strong"),
             "parentItemId": null,
             "ordinal": 0,
@@ -1057,9 +1246,13 @@ impl ClaudeTurn {
                 }
             }
         }
+        let on_thread = |mut event: Event| {
+            event.thread_id.clone_from(&thread_id);
+            event
+        };
         vec![
-            self.event("node.updated", Some(&node_id), node),
-            self.event("turn-item.updated", Some(&node_id), item),
+            on_thread(self.event("node.updated", Some(&node_id), node)),
+            on_thread(self.event("turn-item.updated", Some(&node_id), item)),
         ]
     }
 
@@ -1564,7 +1757,13 @@ impl ClaudeTurn {
             .clone()
             .unwrap_or_else(|| self.ctx.native_turn_id());
         turn["nativeTurnRef"] = native_ref(&cursor, "weak");
-        turn["turnTokenUsage"] = turn_token_usage(result, status, &self.root_models, ledger);
+        turn["turnTokenUsage"] = turn_token_usage(
+            result,
+            status,
+            &self.root_models,
+            ledger,
+            self.has_subagents(),
+        );
         events.push(self.turn_event(turn));
         events
     }
@@ -1714,6 +1913,7 @@ mod tests {
             "completed",
             &["claude-haiku-5-5".into()],
             growth,
+            false,
         );
         assert_eq!(
             serde_json::to_string(&usage).unwrap(),

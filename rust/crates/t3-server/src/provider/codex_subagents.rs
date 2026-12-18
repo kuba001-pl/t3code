@@ -1145,6 +1145,30 @@ fn child_thread(
     title: &str,
     now: &str,
 ) -> Value {
+    subagent_child_thread(
+        parent,
+        child_id,
+        parent_node_id,
+        Some(provider_thread_id),
+        instance_id,
+        model_selection,
+        title,
+        now,
+    )
+}
+
+/// `makeSubagentChildThread`, shared by every provider with native subagents.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn subagent_child_thread(
+    parent: &Value,
+    child_id: &str,
+    parent_node_id: &str,
+    provider_thread_id: Option<&str>,
+    instance_id: &str,
+    model_selection: Value,
+    title: &str,
+    now: &str,
+) -> Value {
     let mut child = parent.clone();
     if let Value::Object(fields) = &mut child {
         fields.remove("delegatedFrom");

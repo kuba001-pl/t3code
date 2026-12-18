@@ -24,6 +24,7 @@ pub mod claude;
 pub mod claude_adapter;
 mod claude_attachments;
 mod claude_auth;
+mod claude_subagents;
 pub mod codex;
 pub mod codex_adapter;
 mod codex_auth;

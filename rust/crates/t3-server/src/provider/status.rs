@@ -1377,6 +1377,43 @@ pub fn claude_in_catalog(model: &str) -> bool {
     claude_catalog_entry(model).is_some()
 }
 
+/// `resolveClaudeCatalogModel(...).model.slug`: exact slugs first, then aliases ignoring case.
+pub fn claude_model_slug(model: &str) -> Option<String> {
+    let value = model.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let models = manifest()["providers"]["claudeAgent"]["models"].as_array()?;
+    models
+        .iter()
+        .find(|m| m["slug"] == value)
+        .or_else(|| {
+            models.iter().find(|m| {
+                m["aliases"].as_array().is_some_and(|aliases| {
+                    aliases
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|alias| alias.eq_ignore_ascii_case(value))
+                })
+            })
+        })
+        .and_then(|m| m["slug"].as_str())
+        .map(str::to_owned)
+}
+
+/// Whether the model's select option `id` offers `value` (`claudeSubagentModelSelection`).
+pub fn claude_offers_option(model: &str, id: &str, value: &str) -> bool {
+    let Some((_, profile)) = claude_catalog_entry(model) else {
+        return false;
+    };
+    profile["capabilities"]["optionDescriptors"]
+        .as_array()
+        .and_then(|descriptors| descriptors.iter().find(|d| d["id"] == id))
+        .filter(|descriptor| descriptor["type"] == "select")
+        .and_then(|descriptor| descriptor["options"].as_array())
+        .is_some_and(|options| options.iter().any(|option| option["id"] == value))
+}
+
 /// A select option's current value: the selection when the model offers it, else its default.
 fn claude_option_value(profile: &Value, id: &str, options: &Value) -> Option<String> {
     let descriptor = profile["capabilities"]["optionDescriptors"]
