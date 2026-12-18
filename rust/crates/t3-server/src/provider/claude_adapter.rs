@@ -1084,40 +1084,38 @@ impl ClaudeTurn {
             }
         }
         for block in message["content"].as_array().into_iter().flatten() {
-            match block["type"].as_str() {
-                Some("tool_use") => {
-                    events.extend(self.close_text_segments());
-                    let id = block["id"].as_str().unwrap_or_default().to_owned();
-                    let name = block["name"].as_str().unwrap_or_default().to_owned();
-                    // `Agent` calls project as subagent rows, never as tool calls.
-                    if name == "Agent" {
-                        self.remember_launch(&id, &block["input"], None);
-                        continue;
-                    }
-                    let presentation = presentations.get(&id).cloned().unwrap_or_else(|| {
-                        mcp_tool_presentation(
-                            Some(&name.replacen("mcp__claude_ai_", "mcp__", 1)),
-                            &Value::Null,
-                        )
-                    });
-                    if name == "TodoWrite" {
-                        let steps = todo_steps(&block["input"]);
-                        events.extend(self.plan_projection(&id, "todo_list", steps, ""));
-                    }
-                    let tool = Tool {
-                        name,
-                        input: block["input"].clone(),
-                        started_at: now_iso(),
-                        completed: false,
-                        presentation,
-                        output_value: None,
-                        child: None,
-                    };
-                    self.tools.insert(id.clone(), tool);
-                    events.extend(self.tool_events(&id, "running", None));
-                }
-                _ => {}
+            if block["type"] != "tool_use" {
+                continue;
             }
+            events.extend(self.close_text_segments());
+            let id = block["id"].as_str().unwrap_or_default().to_owned();
+            let name = block["name"].as_str().unwrap_or_default().to_owned();
+            // `Agent` calls project as subagent rows, never as tool calls.
+            if name == "Agent" {
+                self.remember_launch(&id, &block["input"], None);
+                continue;
+            }
+            let presentation = presentations.get(&id).cloned().unwrap_or_else(|| {
+                mcp_tool_presentation(
+                    Some(&name.replacen("mcp__claude_ai_", "mcp__", 1)),
+                    &Value::Null,
+                )
+            });
+            if name == "TodoWrite" {
+                let steps = todo_steps(&block["input"]);
+                events.extend(self.plan_projection(&id, "todo_list", steps, ""));
+            }
+            let tool = Tool {
+                name,
+                input: block["input"].clone(),
+                started_at: now_iso(),
+                completed: false,
+                presentation,
+                output_value: None,
+                child: None,
+            };
+            self.tools.insert(id.clone(), tool);
+            events.extend(self.tool_events(&id, "running", None));
         }
         let text = if streamed_any {
             unstreamed.concat()
@@ -1317,7 +1315,9 @@ impl ClaudeTurn {
                     tool.name.eq_ignore_ascii_case("webfetch") || status == "failed";
                 if !results.is_empty() {
                     item["results"] = json!(results);
-                } else if let Some(text) = output.filter(|text| fetch_or_failed && !text.trim().is_empty()) {
+                } else if let Some(text) =
+                    output.filter(|text| fetch_or_failed && !text.trim().is_empty())
+                {
                     let mut result = Map::new();
                     if let Some(url) = first_field(&["url"]) {
                         result.insert("url".into(), json!(url.trim()));

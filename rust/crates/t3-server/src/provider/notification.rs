@@ -77,7 +77,11 @@ fn exit_suffix(report: &Report) -> String {
 
 fn named_report(report: &Report, capitalize: bool, verb: Option<&str>) -> String {
     let noun = noun(report.kind).0;
-    let noun = if capitalize { noun.to_owned() } else { noun.to_lowercase() };
+    let noun = if capitalize {
+        noun.to_owned()
+    } else {
+        noun.to_lowercase()
+    };
     let named = match report_label(report.label.as_deref()) {
         Some(label) => format!("{noun} \"{label}\""),
         None => noun,
@@ -125,7 +129,11 @@ fn reports_summary(reports: &[Report]) -> String {
             let count = reports
                 .iter()
                 .filter(|report| {
-                    let outcome = if report.outcome == "unknown" { "completed" } else { report.outcome };
+                    let outcome = if report.outcome == "unknown" {
+                        "completed"
+                    } else {
+                        report.outcome
+                    };
                     outcome == *group
                 })
                 .count();
@@ -138,7 +146,11 @@ fn reports_summary(reports: &[Report]) -> String {
             .all(|report| report_label(report.label.as_deref()).is_none())
     {
         let same_kind = reports.iter().all(|report| report.kind == first.kind);
-        let (single, plural) = noun(if same_kind { first.kind } else { "background_task" });
+        let (single, plural) = noun(if same_kind {
+            first.kind
+        } else {
+            "background_task"
+        });
         let names: Vec<String> = groups
             .iter()
             .enumerate()
@@ -160,7 +172,11 @@ fn reports_summary(reports: &[Report]) -> String {
             .iter()
             .enumerate()
             .map(|(index, report)| {
-                named_report(report, index == 0, Some(outcome_verb(report.kind, report.outcome)))
+                named_report(
+                    report,
+                    index == 0,
+                    Some(outcome_verb(report.kind, report.outcome)),
+                )
             })
             .collect();
         return join_names(&names);
@@ -170,7 +186,11 @@ fn reports_summary(reports: &[Report]) -> String {
         .enumerate()
         .map(|(index, report)| named_report(report, index == 0, None))
         .collect();
-    format!("{} {}", join_names(&names), group_verb(groups[0].0, reports.len()))
+    format!(
+        "{} {}",
+        join_names(&names),
+        group_verb(groups[0].0, reports.len())
+    )
 }
 
 /// `reportsSource`, encoded as the wire schema stores it (a subagent is the legacy
@@ -181,8 +201,14 @@ fn reports_source(reports: &[Report]) -> Value {
         return json!({"kind": "background_task"});
     }
     match first.kind {
-        "subagent" => match first.child_thread_id.as_deref().filter(|_| reports.len() == 1) {
-            Some(child) => json!({"kind": "background_task", "work": "subagent", "childThreadId": child}),
+        "subagent" => match first
+            .child_thread_id
+            .as_deref()
+            .filter(|_| reports.len() == 1)
+        {
+            Some(child) => {
+                json!({"kind": "background_task", "work": "subagent", "childThreadId": child})
+            }
             None => json!({"kind": "background_task", "work": "subagent"}),
         },
         "command" => json!({"kind": "background_command"}),
@@ -232,17 +258,21 @@ mod tests {
             one["source"],
             json!({"kind": "background_task", "work": "subagent", "childThreadId": "thread:subagent:x"})
         );
-        let two = background_work_notification(&[
-            subagent("A", "completed"),
-            subagent("B", "completed"),
-        ])
-        .unwrap();
+        let two =
+            background_work_notification(&[subagent("A", "completed"), subagent("B", "completed")])
+                .unwrap();
         assert_eq!(two["summary"], "Subagent \"A\" and subagent \"B\" finished");
-        assert_eq!(two["source"], json!({"kind": "background_task", "work": "subagent"}));
+        assert_eq!(
+            two["source"],
+            json!({"kind": "background_task", "work": "subagent"})
+        );
         let mixed =
             background_work_notification(&[subagent("A", "failed"), subagent("B", "completed")])
                 .unwrap();
-        assert_eq!(mixed["summary"], "Subagent \"A\" failed and subagent \"B\" finished");
+        assert_eq!(
+            mixed["summary"],
+            "Subagent \"A\" failed and subagent \"B\" finished"
+        );
         assert_eq!(mixed["outcome"], "failed");
     }
 }

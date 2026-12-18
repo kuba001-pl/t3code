@@ -221,8 +221,7 @@ pub fn result_text(output: Option<&Value>) -> String {
         }
     }
     // `CLAUDE_HAND_BACK_FRAME`.
-    const FRAME: &str =
-        "[Subagent hand-back] The text below is the final report of a subagent ";
+    const FRAME: &str = "[Subagent hand-back] The text below is the final report of a subagent ";
     if let Some(rest) = text.strip_prefix(FRAME)
         && let Some(newline) = rest.find('\n')
         && rest[..newline].ends_with(" The report follows:")
@@ -243,7 +242,8 @@ fn is_async_launch_ack(output: Option<&Value>) -> bool {
     {
         return true;
     }
-    strip_tools_used_note(&raw_result_text(output)).starts_with("Async agent launched successfully.")
+    strip_tools_used_note(&raw_result_text(output))
+        .starts_with("Async agent launched successfully.")
 }
 
 /// `claudeToolResultSettlesSubagent`: a background launch only acknowledges the start.
@@ -328,10 +328,9 @@ impl Registry {
         {
             return Vec::new();
         }
-        let (Some(tool_use_id), Some(task_id)) = (
-            message["tool_use_id"].as_str(),
-            message["task_id"].as_str(),
-        ) else {
+        let (Some(tool_use_id), Some(task_id)) =
+            (message["tool_use_id"].as_str(), message["task_id"].as_str())
+        else {
             return Vec::new();
         };
         if !self.by_task.contains_key(task_id) {
@@ -357,7 +356,9 @@ impl Registry {
         let task = message["task_id"].as_str().unwrap_or_default();
         let notification = system("task_notification");
         let started_held = held.iter().any(|frame| {
-            frame["type"] == "system" && frame["subtype"] == "task_started" && frame["task_id"] == task
+            frame["type"] == "system"
+                && frame["subtype"] == "task_started"
+                && frame["task_id"] == task
         });
         let nested_notification = notification && self.nested.contains(task);
         let pending_subagent = notification
@@ -379,7 +380,8 @@ impl Registry {
         if !evidence {
             return (false, false);
         }
-        if notification && let Some(summary) = message["summary"].as_str().filter(|s| !s.is_empty()) {
+        if notification && let Some(summary) = message["summary"].as_str().filter(|s| !s.is_empty())
+        {
             self.wake.detail = Some(summary.to_owned());
         }
         if pending_subagent {
@@ -388,7 +390,9 @@ impl Registry {
                 .and_then(|subagent| subagent.task["title"].as_str())
                 .or_else(|| {
                     held.iter()
-                        .find(|frame| frame["subtype"] == "task_started" && frame["task_id"] == task)
+                        .find(|frame| {
+                            frame["subtype"] == "task_started" && frame["task_id"] == task
+                        })
                         .and_then(|frame| frame["description"].as_str())
                 })
                 .map(str::to_owned);
@@ -402,7 +406,9 @@ impl Registry {
             self.wake.record(task, report);
         }
         let held_notification = notification
-            || held.iter().any(|frame| frame["type"] == "system" && frame["subtype"] == "task_notification");
+            || held
+                .iter()
+                .any(|frame| frame["type"] == "system" && frame["subtype"] == "task_notification");
         let native_wake_frame = held_notification
             && matches!(message["type"].as_str(), Some("assistant" | "user"))
             && message["parent_tool_use_id"].is_null();
@@ -470,10 +476,15 @@ impl Registry {
     /// current run), else the subagent that streams the frame (`by_parent`).
     pub fn owner_run(&self, message: &Value, by_parent: Option<String>) -> Option<String> {
         if message["type"] == "system"
-            && matches!(message["subtype"].as_str(), Some("task_progress" | "task_notification"))
+            && matches!(
+                message["subtype"].as_str(),
+                Some("task_progress" | "task_notification")
+            )
         {
             let task = message["task_id"].as_str()?;
-            return self.by_task.get(task)?.task["runId"].as_str().map(str::to_owned);
+            return self.by_task.get(task)?.task["runId"]
+                .as_str()
+                .map(str::to_owned);
         }
         by_parent
     }
@@ -513,7 +524,12 @@ impl ClaudeTurn {
     }
 
     /// `rememberClaudeSubagentLaunch` for an `Agent` call.
-    pub(crate) fn remember_launch(&mut self, tool_use_id: &str, input: &Value, owner: Option<&str>) {
+    pub(crate) fn remember_launch(
+        &mut self,
+        tool_use_id: &str,
+        input: &Value,
+        owner: Option<&str>,
+    ) {
         if self.turn_subagent_tool_uses.contains_key(tool_use_id) {
             return;
         }
@@ -613,7 +629,8 @@ impl ClaudeTurn {
                             .and_then(|subagent| subagent.task["title"].as_str())
                             .map(str::to_owned),
                         outcome: status,
-                        child_thread_id: registered.map(|subagent| subagent.child_thread_id.clone()),
+                        child_thread_id: registered
+                            .map(|subagent| subagent.child_thread_id.clone()),
                         exit_code: None,
                     };
                     self.subagents.wake.record(&task_id, report);
@@ -673,7 +690,12 @@ impl ClaudeTurn {
     }
 
     /// A tool call a subagent made (`startSubagentToolCall`).
-    pub(crate) fn start_child_tool(&mut self, parent: &str, id: &str, mut tool: Tool) -> Vec<Event> {
+    pub(crate) fn start_child_tool(
+        &mut self,
+        parent: &str,
+        id: &str,
+        mut tool: Tool,
+    ) -> Vec<Event> {
         if self.subagents.tool_calls.contains_key(id) {
             return Vec::new();
         }
@@ -696,7 +718,10 @@ impl ClaudeTurn {
         };
         let task_id = subagent.task_id();
         let uuid = message["uuid"].as_str().unwrap_or_default().to_owned();
-        let content = message["message"]["content"].as_array().cloned().unwrap_or_default();
+        let content = message["message"]["content"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         let now = now_iso();
         let mut events = Vec::new();
         let thinking: Vec<&str> = content
@@ -917,7 +942,11 @@ impl ClaudeTurn {
         let native_item_id = format!("task:{}", input.task_id);
         let node_id = existing.as_ref().map_or_else(
             || ids::provider_node(DRIVER, &native_item_id),
-            |existing| str_field(&existing.task, "id").unwrap_or_default().to_owned(),
+            |existing| {
+                str_field(&existing.task, "id")
+                    .unwrap_or_default()
+                    .to_owned()
+            },
         );
         let child_root_node_id = existing.as_ref().map_or_else(
             || ids::provider_node(DRIVER, &format!("{native_item_id}:thread-root")),
@@ -990,7 +1019,10 @@ impl ClaudeTurn {
             .as_ref()
             .is_none_or(|existing| existing.task.get("modelSelection").is_some())
         {
-            let model = model.as_str().filter(|m| !m.is_empty()).unwrap_or(&self.ctx.model);
+            let model = model
+                .as_str()
+                .filter(|m| !m.is_empty())
+                .unwrap_or(&self.ctx.model);
             task["modelSelection"] =
                 model_selection(&self.ctx.instance_id, model, effort.as_deref());
         }
@@ -1049,7 +1081,9 @@ impl ClaudeTurn {
             last_assistant_text: if input.reopen {
                 None
             } else {
-                existing.as_ref().and_then(|e| e.last_assistant_text.clone())
+                existing
+                    .as_ref()
+                    .and_then(|e| e.last_assistant_text.clone())
             },
             last_assistant_message_id: if input.reopen {
                 None
@@ -1277,13 +1311,17 @@ impl ClaudeTurn {
             return Vec::new();
         }
         let current = thread["modelSelection"].clone();
-        let reported = subagent.task.get("modelSelection").cloned().unwrap_or_else(|| {
-            if model.is_null() || *model == current["model"] {
-                current.clone()
-            } else {
-                json!({"instanceId": current["instanceId"], "model": model})
-            }
-        });
+        let reported = subagent
+            .task
+            .get("modelSelection")
+            .cloned()
+            .unwrap_or_else(|| {
+                if model.is_null() || *model == current["model"] {
+                    current.clone()
+                } else {
+                    json!({"instanceId": current["instanceId"], "model": model})
+                }
+            });
         if reported == current {
             return Vec::new();
         }
@@ -1308,7 +1346,9 @@ mod tests {
         let output = json!({"content": [{"type": "text", "text":
             "NESTED_LEAF_OK\nagentId: a1b2 (use SendMessage with to: 'a1b2' to continue this agent)"}]});
         assert_eq!(result_text(Some(&output)), "NESTED_LEAF_OK");
-        let framed = json!("[Subagent hand-back] The text below is the final report of a subagent you launched. The report follows:\n  line one\n  line two");
+        let framed = json!(
+            "[Subagent hand-back] The text below is the final report of a subagent you launched. The report follows:\n  line one\n  line two"
+        );
         assert_eq!(result_text(Some(&framed)), "line one\nline two");
         assert!(!result_settles(
             false,

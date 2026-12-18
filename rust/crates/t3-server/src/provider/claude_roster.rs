@@ -32,7 +32,8 @@ impl Roster {
 
     fn remember(&mut self, task_id: &str, tool_use_id: &str) {
         self.tool_use_ids.retain(|(task, _)| task != task_id);
-        self.tool_use_ids.push((task_id.to_owned(), tool_use_id.to_owned()));
+        self.tool_use_ids
+            .push((task_id.to_owned(), tool_use_id.to_owned()));
         if self.tool_use_ids.len() > TOOL_USE_IDS_KEPT {
             self.tool_use_ids.remove(0);
         }
@@ -49,7 +50,10 @@ fn pending_task(
 ) -> Map<String, Value> {
     let mut task = Map::new();
     task.insert("taskId".into(), json!(task_id));
-    task.insert("kind".into(), json!(if monitor { "monitor" } else { "command" }));
+    task.insert(
+        "kind".into(),
+        json!(if monitor { "monitor" } else { "command" }),
+    );
     if let Some(description) = description.filter(|d| !d.trim().is_empty()) {
         task.insert("description".into(), json!(description));
     }
@@ -83,7 +87,10 @@ impl ClaudeTurn {
         if let Some(command) = command {
             fields.insert("command".into(), json!(command));
             fields.insert("itemId".into(), json!(turn_item_id(id)));
-            let source = tool.child.as_ref().map_or(&self.ctx.thread_id, |(thread, _)| thread);
+            let source = tool
+                .child
+                .as_ref()
+                .map_or(&self.ctx.thread_id, |(thread, _)| thread);
             fields.insert("sourceThreadId".into(), json!(source));
         }
         (fields, monitor)
@@ -105,11 +112,24 @@ impl ClaudeTurn {
                     if entry["task_type"] != "local_bash" {
                         continue;
                     }
-                    let tool_use_id = self.subagents.roster.tool_use_id(id).map(str::to_owned).or_else(|| {
-                        self.subagents.roster.tasks.iter().find(|task| task["taskId"] == id)
-                            .and_then(|task| task["nativeItemId"].as_str().map(str::to_owned))
-                    });
-                    let was_monitor = self.subagents.roster.tasks.iter()
+                    let tool_use_id = self
+                        .subagents
+                        .roster
+                        .tool_use_id(id)
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            self.subagents
+                                .roster
+                                .tasks
+                                .iter()
+                                .find(|task| task["taskId"] == id)
+                                .and_then(|task| task["nativeItemId"].as_str().map(str::to_owned))
+                        });
+                    let was_monitor = self
+                        .subagents
+                        .roster
+                        .tasks
+                        .iter()
                         .any(|task| task["taskId"] == id && task["kind"] == "monitor");
                     let (mut fields, monitor) = self.task_launch(tool_use_id.as_deref());
                     fields.extend(pending_task(
@@ -125,7 +145,10 @@ impl ClaudeTurn {
                 true
             }
             Some("task_started") if is_non_subagent_task(message) => {
-                let tool_use_id = message["tool_use_id"].as_str().map(str::trim).filter(|id| !id.is_empty());
+                let tool_use_id = message["tool_use_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty());
                 if let Some(tool_use_id) = tool_use_id {
                     self.subagents.roster.remember(task_id, tool_use_id);
                 }
@@ -142,7 +165,10 @@ impl ClaudeTurn {
                 ));
                 let task = Value::Object(fields);
                 let tasks = &mut self.subagents.roster.tasks;
-                match tasks.iter_mut().find(|existing| existing["taskId"] == task_id) {
+                match tasks
+                    .iter_mut()
+                    .find(|existing| existing["taskId"] == task_id)
+                {
                     Some(existing) => *existing = task,
                     None => tasks.push(task),
                 }

@@ -50,7 +50,11 @@ impl Wake {
 
     /// The continuation run for the held wake (`ProviderContinuationService.dispatchContinuation`).
     pub fn continuation(&mut self, thread_id: &str, message_id: &str) -> Value {
-        let reports: Vec<Report> = self.reports.drain(..).map(|(_, report, _)| report).collect();
+        let reports: Vec<Report> = self
+            .reports
+            .drain(..)
+            .map(|(_, report, _)| report)
+            .collect();
         let notification = background_work_notification(&reports).unwrap_or_else(|| {
             json!({"source": {"kind": "background_task"}, "outcome": "updated",
                 "summary": "Background activity updated"})

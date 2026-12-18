@@ -354,7 +354,10 @@ impl ClaudeSession {
     /// The held checkpoints of runs whose last subagent just settled.
     fn release_checkpoints(&self, runs: Vec<String>) -> Vec<crate::orchestration::sink::Effect> {
         let mut held = lock(&self.held_checkpoints);
-        runs.iter().filter_map(|run| held.remove(run)).flatten().collect()
+        runs.iter()
+            .filter_map(|run| held.remove(run))
+            .flatten()
+            .collect()
     }
 
     async fn close(&self) {
@@ -899,7 +902,10 @@ pub(crate) async fn start_turn(
     let mut turn = ClaudeTurn::new(ctx);
     // A newer run takes the provider thread over, so the ended runs it still held stop
     // ingesting and capture their checkpoints (`providerThreadOwnerLost`).
-    let released: Vec<_> = lock(&session.held_checkpoints).drain().flat_map(|(_, effects)| effects).collect();
+    let released: Vec<_> = lock(&session.held_checkpoints)
+        .drain()
+        .flat_map(|(_, effects)| effects)
+        .collect();
     if !released.is_empty() {
         providers
             .engine()
@@ -1324,7 +1330,11 @@ async fn run_turn(
 }
 
 /// `settledTurnForSubagentFrame` and the idle roster: frames the finished turn still owns.
-fn settled_frame(registry: &super::claude_subagents::Registry, held: &[Value], message: &Value) -> bool {
+fn settled_frame(
+    registry: &super::claude_subagents::Registry,
+    held: &[Value],
+    message: &Value,
+) -> bool {
     if message["type"] == "system" && message["subtype"] == "background_tasks_changed" {
         return true;
     }
