@@ -33,6 +33,8 @@ use crate::ui::{icon, provider_icon, theme};
 /// `text-sm leading-relaxed`.
 const BODY_LINE: gpui_kit::Pixels = px(22.75);
 const PLACEHOLDER: &str = "Ask anything. @ files, $ skills, / commands";
+/// `pt-4` plus the editor's own top inset at its smallest size.
+const PLACEHOLDER_TOP: gpui_kit::Pixels = px(16.);
 const APPROVAL_PLACEHOLDER: &str = "Send a message to decline and redirect the agent";
 const QUESTION_PLACEHOLDER: &str = "Type your answer";
 /// `COMPOSER_CONTEXT_TERMINAL_TEXT_MAX_CHARS`.
@@ -78,7 +80,6 @@ impl Composer {
             TextareaState::new(window, cx)
                 .auto_grow(2, 9)
                 .submit_on_enter(true)
-                .placeholder(PLACEHOLDER)
         });
         let picker_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search models..."));
@@ -1806,12 +1807,7 @@ impl Render for Composer {
         } else {
             PLACEHOLDER
         };
-        if placeholder != self.placeholder {
-            self.placeholder = placeholder;
-            self.input.update(cx, |input, cx| {
-                input.set_placeholder(placeholder, window, cx);
-            });
-        }
+        self.placeholder = placeholder;
         let session = self.session.read(cx);
         if session.selection == Selection::None {
             return div().into_any_element();
@@ -1983,25 +1979,44 @@ impl Render for Composer {
                         })),
                 );
 
-        let card =
-            div()
-                .flex()
-                .flex_col()
-                .rounded(RADIUS_2XL)
-                .border_1()
-                .border_color(if theme.is_dark() {
-                    theme.foreground.opacity(0.05)
-                } else {
-                    theme.foreground.opacity(0.08)
-                })
-                // The web card is `--chat-composer-glass-surface` at 80% over a blurred
-                // backdrop; without backdrop blur, the same tone mixed over the canvas.
-                .bg(mix(theme.card, theme.background, 0.8))
-                .when(theme.shadow, Styled::shadow_sm)
-                .child(
-                    // `px-4 pt-4 pb-2` around the editor; the textarea's own inset (4px at its
-                    // smallest size) is taken out of the horizontal padding.
-                    div().px(px(12.)).pt_4().pb_2().text_sm().child(
+        let card = div()
+            .flex()
+            .flex_col()
+            .rounded(RADIUS_2XL)
+            .border_1()
+            .border_color(if theme.is_dark() {
+                theme.foreground.opacity(0.05)
+            } else {
+                theme.foreground.opacity(0.08)
+            })
+            // The web card is `--chat-composer-glass-surface` at 80% over a blurred
+            // backdrop; without backdrop blur, the same tone mixed over the canvas.
+            .bg(mix(theme.card, theme.background, 0.8))
+            .when(theme.shadow, Styled::shadow_sm)
+            .child(
+                // `px-4 pt-4 pb-2` around the editor; the textarea's own inset (4px at its
+                // smallest size) is taken out of the horizontal padding.
+                // The editor lays its placeholder out on one line; the web's wraps, so it is
+                // drawn here, under the empty editor.
+                div()
+                    .relative()
+                    .px(px(12.))
+                    .pt_4()
+                    .pb_2()
+                    .text_sm()
+                    .when(self.input.read(cx).value().is_empty(), |editor| {
+                        editor.child(
+                            div()
+                                .absolute()
+                                .top(PLACEHOLDER_TOP)
+                                .left(px(16.))
+                                .right(px(16.))
+                                .line_height(BODY_LINE)
+                                .text_color(theme.muted_foreground)
+                                .child(self.placeholder),
+                        )
+                    })
+                    .child(
                         Textarea::new(&self.input)
                             .token({
                                 let session = self.session.clone();
@@ -2022,18 +2037,21 @@ impl Render for Composer {
                             .text_sm()
                             .line_height(BODY_LINE),
                     ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .px_2()
-                        .pb_2()
-                        // No attach button: the server advertises no file attachments, and the
-                        // web composer hides it then too (`showComposerAttachAction`).
-                        .child(div().flex_1())
-                        .child(div().relative().child(picker_trigger).children(
-                            self.picker_open.then(|| {
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .pb_2()
+                    // No attach button: the server advertises no file attachments, and the
+                    // web composer hides it then too (`showComposerAttachAction`).
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .relative()
+                            .child(picker_trigger)
+                            .children(self.picker_open.then(|| {
                                 deferred(
                                     div()
                                         .absolute()
@@ -2042,30 +2060,30 @@ impl Render for Composer {
                                         .child(self.model_picker(&theme, window, cx)),
                                 )
                                 .with_priority(1)
-                            }),
-                        ))
-                        .when(supervised, |row| {
-                            row.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .h(px(28.))
-                                    .px_2()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.foreground.opacity(0.8))
-                                    .child(icon("lock", px(16.), theme.muted_foreground))
-                                    .child("Supervised"),
-                            )
-                        })
-                        .child(div().w(px(8.)))
-                        .child(ghost_icon_button("voice", "mic", &theme))
-                        .child(div().w(px(8.)))
-                        .children(previous)
-                        .child(primary)
-                        .children(stop.map(|stop| div().ml(px(6.)).child(stop))),
-                );
+                            })),
+                    )
+                    .when(supervised, |row| {
+                        row.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .h(px(28.))
+                                .px_2()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground.opacity(0.8))
+                                .child(icon("lock", px(16.), theme.muted_foreground))
+                                .child("Supervised"),
+                        )
+                    })
+                    .child(div().w(px(8.)))
+                    .child(ghost_icon_button("voice", "mic", &theme))
+                    .child(div().w(px(8.)))
+                    .children(previous)
+                    .child(primary)
+                    .children(stop.map(|stop| div().ml(px(6.)).child(stop))),
+            );
 
         div()
             .relative()

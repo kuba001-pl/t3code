@@ -46,6 +46,9 @@ pub struct Workspace {
     palette_leaving: Option<Entity<Palette>>,
     /// Where focus returns when the palette closes (`finalFocus`).
     palette_return: Option<gpui_kit::FocusHandle>,
+    /// Holds focus when nothing else does: GPUI dispatches actions along the focused path, so
+    /// with no focus at all the header buttons and shortcuts would reach nothing.
+    focus: gpui_kit::FocusHandle,
     _palette_events: Option<gpui_kit::Subscription>,
     pub activity: Entity<crate::activity::Activity>,
     pub toasts: Entity<crate::toast::Toasts>,
@@ -260,6 +263,7 @@ impl Workspace {
         let activity = cx.new(|cx| crate::activity::Activity::new(session.clone(), window, cx));
         let toasts = crate::toast::stack(cx);
         Self {
+            focus: cx.focus_handle(),
             session,
             composer,
             sidebar: AnyView::from(sidebar),
@@ -810,9 +814,18 @@ impl Render for Workspace {
             crate::session::Page::PullRequests => self.pull_requests.clone().map(Into::into),
             crate::session::Page::Chat => None,
         };
+        if window.focused(cx).is_none() {
+            let focus = self.focus.clone();
+            window.defer(cx, move |window, cx| {
+                if window.focused(cx).is_none() {
+                    window.focus(&focus, cx);
+                }
+            });
+        }
         let theme = theme(cx).clone();
         let root = crate::assets::emoji_fallbacks(div())
             .id("workspace")
+            .track_focus(&self.focus)
             .relative()
             .size_full()
             .bg(theme.background)

@@ -46,6 +46,9 @@ pub struct ThreadView {
     pub right_panel_open: bool,
     /// What this view reads from the session; other session changes don't redraw it.
     seen: SessionView,
+    /// The draft hero lane's last laid-out width (0 before the first layout).
+    hero_width: std::rc::Rc<std::cell::Cell<f32>>,
+    view: gpui_kit::WeakEntity<Self>,
 }
 
 /// The session state the thread view shows: the selection, its header and the approvals being
@@ -111,6 +114,8 @@ impl ThreadView {
             model,
             composer: AnyView::from(composer),
             sidebar_open: true,
+            hero_width: std::rc::Rc::new(std::cell::Cell::new(0.)),
+            view: cx.entity().downgrade(),
             terminal_open: false,
             terminal_available: false,
             right_panel_open: false,
@@ -335,15 +340,21 @@ impl ThreadView {
         } else {
             px(0.)
         };
-        let lane = (viewport - sidebar - GUTTER * 2.).min(CONTENT_MAX_WIDTH);
-        let inline = viewport >= px(1024.)
-            && project.is_none_or(|project| {
-                crate::ui::text_width(
-                    &format!("What should we build in {}?", project.title),
-                    px(30.),
-                    window,
-                ) <= lane
-            });
+        // The lane's laid-out width once known (a right panel narrows it), else the estimate.
+        let column = match self.hero_width.get() {
+            width if width > 0. => px(width),
+            _ => viewport - sidebar,
+        };
+        let lane = (column - GUTTER * 2.).min(CONTENT_MAX_WIDTH);
+        let heading_width = project.map(|project| {
+            f32::from(crate::ui::text_width(
+                &format!("What should we build in {}?", project.title),
+                px(30.),
+                window,
+            ))
+        });
+        let inline =
+            viewport >= px(1024.) && heading_width.is_none_or(|width| width <= f32::from(lane));
         let headline_size = if viewport >= px(640.) {
             px(30.)
         } else {
@@ -363,11 +374,20 @@ impl ThreadView {
         } else if !inline {
             headline
                 .flex_col()
-                .items_center()
                 .gap_2()
-                .child("What should we build?")
+                // No letter-spacing here (the web's `tracking-tight`), so the line runs ~5% wider:
+                // kept on one line rather than wrapping a few pixels early.
+                .child(
+                    div()
+                        .w_full()
+                        .text_center()
+                        .whitespace_nowrap()
+                        .child("What should we build?"),
+                )
                 .children(project.map(|project| {
                     div()
+                        .w_full()
+                        .text_center()
                         .text_base()
                         .line_height(px(24.))
                         .font_weight(FontWeight::MEDIUM)
@@ -414,6 +434,8 @@ impl ThreadView {
                     }),
             )
         });
+        let measured = self.hero_width.clone();
+        let view = self.view.clone();
         let hero = content_lane(
             div()
                 .flex()
@@ -422,6 +444,27 @@ impl ThreadView {
                 .child(headline)
                 .children(subline),
         );
+        // The chat column's width (a right panel narrows it); only a change in the fit repaints.
+        let probe = gpui_kit::canvas(
+            move |bounds, window, cx| {
+                let width = f32::from(bounds.size.width);
+                let lane = |column: f32| {
+                    (column - f32::from(GUTTER) * 2.).min(f32::from(CONTENT_MAX_WIDTH))
+                };
+                let fits = |column: f32| heading_width.is_none_or(|w| w <= lane(column));
+                let before = measured.replace(width);
+                // A notify mid-draw is dropped; the next turn of the loop takes it.
+                if before <= 0. || fits(before) != fits(width) {
+                    let view = view.clone();
+                    window.defer(cx, move |_, cx| {
+                        let _ = view.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
         div()
             .flex()
             .flex_col()
@@ -431,6 +474,7 @@ impl ThreadView {
                 div()
                     .relative()
                     .mt(px(-80.))
+                    .child(probe)
                     .child(
                         div()
                             .absolute()
