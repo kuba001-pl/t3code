@@ -1,8 +1,7 @@
 //! `pull_request_create` over T3's `GitManager.createPullRequest`: push the thread's branch, or
 //! `head` in its own worktree, open its pull request with the agent's title and body, make it a
-//! draft when the host opened it as none, add labels, and link it. This server has no MCP
-//! elicitation, so where T3 would ask the person to approve the repository's push hooks it answers
-//! as for a client that cannot ask: the push runs with no hooks and the result says so.
+//! draft when the host opened it as none, add labels, and link it. Below Full access the
+//! repository's push hooks run only once the person approves them through the calling client.
 
 use serde_json::{Value, json};
 
@@ -12,13 +11,21 @@ use super::pull_requests::{
     require_thread, resolve_target, text,
 };
 use crate::SharedState;
+use crate::mcp::client_input::{self, Approval};
 use crate::mcp::{Caller, ToolResult};
 use crate::vcs::driver::{self, Opts};
+use crate::vcs::push::{HOOKS, HookPolicy};
 
 const LABELS_NOT_ADDED: &str =
     "Its labels could not be added. Add them with pull_request_update, which says why if it fails.";
 const PUSH_HOOKS_SKIPPED: &str = "The repository's push hooks were not run, because this client cannot ask a person to approve them.";
-const PUSH_HOOK_NAMES: [&str; 2] = ["pre-push", "reference-transaction"];
+const PUSH_HOOKS_DECLINED: &str = "The person declined to run this repository's push hooks. Nothing was pushed and no PR was opened.";
+const PUSH_HOOKS_UNCONFIRMED: &str = "T3 Code has no approval from the person for this repository's push hooks. Nothing was pushed and no PR was opened. Call again to ask.";
+const PUSH_HOOKS_KEPT_CHANGING: &str =
+    "This repository's push hooks kept changing while approval was asked. Nothing was pushed.";
+/// Each request is followed by one push, so the last approval is tried too.
+const PUSH_HOOKS_MAX_REQUESTS: u64 = 3;
+const UNAPPROVED: &str = "GitPushHooksUnapprovedError";
 
 fn forge_error(detail: &str) -> Value {
     json!({"_tag": "PullRequestForgeError", "detail": detail})
@@ -85,29 +92,79 @@ async fn worktree_of_branch(cwd: &str, branch: &str) -> Result<String, Value> {
     Ok(worktree)
 }
 
-/// Whether a push from `cwd` would run a hook: an executable `pre-push` or
-/// `reference-transaction`, or a configured hook on either.
-async fn has_push_hooks(cwd: &str) -> bool {
-    if let Some(dir) = git_stdout(cwd, &["rev-parse", "--git-path", "hooks"]).await {
-        let dir = std::path::Path::new(cwd).join(dir.trim_end_matches(['\r', '\n']));
-        for name in PUSH_HOOK_NAMES {
-            if let Ok(meta) = std::fs::metadata(dir.join(name)) {
-                use std::os::unix::fs::PermissionsExt as _;
-                if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
-                    return true;
-                }
-            }
-        }
+fn push_hooks_refused(answer: Approval) -> Value {
+    let (local, detail) = if answer == Approval::Declined {
+        ("push-hooks-declined", PUSH_HOOKS_DECLINED)
+    } else {
+        ("push-hooks-unconfirmed", PUSH_HOOKS_UNCONFIRMED)
+    };
+    json!({"_tag": "PullRequestForgeError", "local": local, "detail": detail})
+}
+
+/// `pushHooksRequestOf`: the digest and request count a request's state carries.
+fn push_hooks_request_of(state: &str) -> Option<(String, u64)> {
+    let (digest, count) = state.rsplit_once(' ')?;
+    if digest.is_empty() || count.starts_with('0') || !count.chars().all(|c| c.is_ascii_digit()) {
+        return None;
     }
-    git_stdout(cwd, &["config", "--get-regexp", r"^hook\..*\.event$"])
-        .await
-        .is_some_and(|out| {
-            out.lines().any(|line| {
-                PUSH_HOOK_NAMES
-                    .iter()
-                    .any(|name| line.ends_with(&format!(" {name}")))
-            })
+    Some((digest.to_owned(), count.parse().ok()?))
+}
+
+/// `pushHooksNamed`: hooks kept in the checkout read as the person knows them.
+fn push_hooks_named(cwd: &str, hooks: &Value) -> Value {
+    let files: Vec<String> = hooks["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|file| match file.strip_prefix(cwd) {
+            Some(rest) if rest.starts_with(['/', '\\']) => rest[1..].to_owned(),
+            _ => file.to_owned(),
         })
+        .collect();
+    json!({"branch": hooks["branch"], "files": files, "commands": hooks["commands"]})
+}
+
+/// `pushHooksQuestion`: the push, the hooks named, and the start of the approval's key.
+fn push_hooks_question(named: &Value, digest: &str) -> String {
+    let list = |one: &str, many: &str, items: &[String]| match items {
+        [] => None,
+        [item] => Some(format!("{one} {item}")),
+        [rest @ .., last] => Some(format!("{many} {} and {last}", rest.join(", "))),
+    };
+    let files: Vec<String> = named["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    // A command is quoted whole on one line, so it cannot read as part of the question.
+    let commands: Vec<String> = named["commands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|hook| {
+            format!(
+                "{} ({})",
+                hook["name"].as_str().unwrap_or_default(),
+                Value::String(hook["command"].as_str().unwrap_or_default().to_owned())
+            )
+        })
+        .collect();
+    let named_hooks: Vec<String> = [
+        list("hook file", "hook files", &files),
+        list("configured hook", "configured hooks", &commands),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let key: String = digest.chars().take(8).collect();
+    format!(
+        "Push {} and run this repository's {} (contents {key})?",
+        named["branch"].as_str().unwrap_or_default(),
+        named_hooks.join(" and its ")
+    )
 }
 
 fn not_opened(branch: &str, push: &Value, cause: &str) -> String {
@@ -128,6 +185,7 @@ async fn open(
     cwd: &str,
     args: &Value,
     head: Option<&str>,
+    hooks: Option<HookPolicy>,
 ) -> Result<Value, Value> {
     let details = crate::vcs::stacked::status_details(cwd, true)
         .await
@@ -145,11 +203,26 @@ async fn open(
         crate::vcs::pr_step::ensure_head_is_not_base(state, cwd, &details, branch)
             .await
             .map_err(|f| forge_error(&f.message))?;
-        push = crate::vcs::push::push_current_branch(cwd, Some(branch), head, None)
-            .await
-            .map_err(|cause| {
-                manager_error(&format!("Could not push {branch}: {}", cause.detail))
+        if let Some(HookPolicy::ApprovedPush(digest)) = &hooks {
+            let read = crate::vcs::push_hooks::read(cwd).await.map_err(|_| {
+                manager_error("Could not read the repository's push hooks. Nothing was pushed.")
             })?;
+            if let Some(run) = read.run.filter(|run| Some(&run.digest) != digest.as_ref()) {
+                return Err(run.unapproved(branch));
+            }
+        }
+        let pushing = crate::vcs::push::push_current_branch(cwd, Some(branch), head, None);
+        let pushed = match hooks {
+            Some(policy) => HOOKS.scope(policy, pushing).await,
+            None => pushing.await,
+        };
+        push = pushed.map_err(|cause| match cause.cause {
+            Some(mut unapproved) if unapproved["_tag"] == UNAPPROVED => {
+                unapproved["branch"] = json!(branch);
+                unapproved
+            }
+            _ => manager_error(&format!("Could not push {branch}: {}", cause.detail)),
+        })?;
         if push["status"] == "pushed" {
             crate::vcs::pr_step::share_branch_base(state, cwd, branch).await;
         }
@@ -217,6 +290,77 @@ async fn open(
                 &push_state,
                 &failure.message,
             )))
+        }
+    }
+}
+
+/// An unapproved push where none can be asked about fails as any other (`createFailure`).
+fn unapproved_failure(error: Value) -> Value {
+    if error["_tag"] == UNAPPROVED {
+        return forge_error("The repository's push hooks are not approved.");
+    }
+    error
+}
+
+/// `createOnceApproved`: pushes once the person approved the hooks it would run, asking again
+/// when they change while asked.
+async fn create_once_approved(
+    state: &SharedState,
+    caller: &Caller,
+    cwd: &str,
+    args: &Value,
+    head: Option<&str>,
+    hooks_skipped: &mut bool,
+) -> Result<Value, Value> {
+    // A client asked by the last call's answer is back with the reply. It is read before any
+    // push: a decline pushes nothing, whatever the hooks are by now.
+    let reply = client_input::answered(state, caller, "push-hooks");
+    if let Some((_, answer)) = &reply
+        && *answer != Approval::Accepted
+    {
+        return Err(push_hooks_refused(*answer));
+    }
+    let approved = reply.and_then(|(state, _)| push_hooks_request_of(&state));
+    let mut requests = approved.as_ref().map_or(0, |(_, n)| *n);
+    let mut approved_digest = approved.map(|(digest, _)| digest);
+    loop {
+        let policy = HookPolicy::ApprovedPush(approved_digest.clone());
+        let outcome = match Box::pin(open(state, cwd, args, head, Some(policy))).await {
+            Err(error) if error["_tag"] == UNAPPROVED => error,
+            done => return done,
+        };
+        if requests >= PUSH_HOOKS_MAX_REQUESTS {
+            return Err(json!({
+                "_tag": "PullRequestForgeError",
+                "local": "push-hooks-changing",
+                "detail": PUSH_HOOKS_KEPT_CHANGING,
+            }));
+        }
+        let digest = outcome["digest"].as_str().unwrap_or_default().to_owned();
+        let named = push_hooks_named(cwd, &outcome);
+        let answer = client_input::ask_approval(
+            state,
+            caller,
+            "push-hooks",
+            &format!("{digest} {}", requests + 1),
+            &push_hooks_question(&named, &digest),
+            Some(named),
+        )
+        .await;
+        match answer {
+            Approval::Accepted => {
+                approved_digest = Some(digest);
+                requests += 1;
+            }
+            Approval::Unavailable => {
+                *hooks_skipped = true;
+                return Box::pin(open(state, cwd, args, head, Some(HookPolicy::None)))
+                    .await
+                    .map_err(unapproved_failure);
+            }
+            // Never read: the question is this call's answer.
+            Approval::Asked => return Err(forge_error("Waiting for approval.")),
+            refused => return Err(push_hooks_refused(refused)),
         }
     }
 }
@@ -391,13 +535,13 @@ pub async fn pull_request_create(state: &SharedState, caller: &Caller, args: &Va
     }
     // Below Full access the agent's own commands wait for a person, so the hooks do too.
     let full_access = super::handoff::project_commands(&thread) == "permitted";
-    let hooks_skipped = !full_access && has_push_hooks(&cwd).await;
+    let mut hooks_skipped = false;
     let opened = if full_access {
-        open(state, &cwd, args, head).await?
+        open(state, &cwd, args, head, None)
+            .await
+            .map_err(unapproved_failure)?
     } else {
-        crate::vcs::push::WITHOUT_HOOKS
-            .scope(true, open(state, &cwd, args, head))
-            .await?
+        create_once_approved(state, caller, &cwd, args, head, &mut hooks_skipped).await?
     };
     let Some(url) = opened["url"].as_str() else {
         let not_drafted = if args["draft"] == true && opened["status"] != "created" {
