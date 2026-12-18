@@ -21,11 +21,14 @@ pub mod pr_list;
 pub mod pr_reads;
 pub mod pr_sync;
 pub mod pr_thread;
+pub mod pr_watch_eval;
+pub mod pr_watch_reactor;
 pub mod pr_writes;
 pub mod project_clone;
 pub mod pull_requests;
 pub mod remote;
 pub mod repository;
+pub mod shell_commands;
 pub mod sign_in;
 pub mod source_control;
 

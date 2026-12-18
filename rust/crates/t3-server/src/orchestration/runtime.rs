@@ -337,7 +337,9 @@ impl Orchestrator {
         let continuation = (kind == "thread.metadata.update")
             .then(|| metadata_update_continuation(&payload))
             .flatten();
-        let live = if kind == "queued-message.promote-to-steer" || continuation.is_some() {
+        let watch_wake = kind == "thread.pull-request-watch.sync" && payload.get("wake").is_some();
+        let live = if kind == "queued-message.promote-to-steer" || continuation.is_some() || watch_wake
+        {
             self.providers.live_session_ids().await
         } else {
             Vec::new()
@@ -459,6 +461,9 @@ impl Orchestrator {
                             plan.effects.extend(queued.effects);
                         }
                         Ok(plan)
+                    }
+                    "thread.pull-request-watch.sync" => {
+                        super::pr_watch::decide_sync(connection, &cmd, &now, &live, &settings)
                     }
                     kind if super::pr_watch::COMMANDS.contains(&kind) => {
                         super::pr_watch::decide(connection, &cmd, &now)

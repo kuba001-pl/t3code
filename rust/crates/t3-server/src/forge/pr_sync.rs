@@ -46,7 +46,7 @@ struct Entry {
     link: Value,
 }
 
-fn link_key(link: &Value) -> String {
+pub(super) fn link_key(link: &Value) -> String {
     format!(
         "{}/{}#{}",
         link["host"]
@@ -63,7 +63,7 @@ fn link_key(link: &Value) -> String {
     )
 }
 
-fn visible(thread: &Value) -> Vec<Value> {
+pub(super) fn visible(thread: &Value) -> Vec<Value> {
     thread["pullRequests"]
         .as_array()
         .map(|links| {
@@ -143,7 +143,7 @@ pub fn start(state: &SharedState) {
     });
 }
 
-async fn threads_with_pull_requests(state: &SharedState) -> Vec<Value> {
+pub(super) async fn threads_with_pull_requests(state: &SharedState) -> Vec<Value> {
     state
         .read(|conn| {
             let mut statement = conn.prepare(
