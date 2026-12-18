@@ -10,6 +10,118 @@ use futures_util::StreamExt as _;
 use serde_json::{Map, Value, json};
 
 const GATEWAY_STATUS_WAIT: Duration = Duration::from_secs(10);
+/// `REFERENCE`: `${NAME}` and `${NAME:-default}` as in Claude Code's .mcp.json, `${env:NAME}` as in
+/// Cursor's.
+static REFERENCE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"\$\{(?:env:)?([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}").expect("pattern")
+});
+
+/// The string values of a transport that may name variables, as paths into it.
+fn reference_sites(transport: &Value) -> Vec<Vec<Value>> {
+    let mut sites: Vec<Vec<Value>> = Vec::new();
+    let list = |key: &str| {
+        transport[key]
+            .as_array()
+            .map_or(0, Vec::len)
+    };
+    if transport["type"] == "stdio" {
+        sites.push(vec![json!("command")]);
+        for at in 0..list("args") {
+            sites.push(vec![json!("args"), json!(at)]);
+        }
+        for at in 0..list("env") {
+            sites.push(vec![json!("env"), json!(at), json!("value")]);
+        }
+    } else {
+        sites.push(vec![json!("url")]);
+        for at in 0..list("headers") {
+            sites.push(vec![json!("headers"), json!(at), json!("value")]);
+        }
+        if transport["oauth"].is_object() {
+            sites.push(vec![json!("oauth"), json!("clientId")]);
+            if transport["oauth"]["clientSecret"].is_object() {
+                sites.push(vec![json!("oauth"), json!("clientSecret"), json!("value")]);
+            }
+        }
+    }
+    sites
+}
+
+fn site_mut<'a>(value: &'a mut Value, site: &[Value]) -> Option<&'a mut Value> {
+    site.iter().try_fold(value, |at, key| match key {
+        Value::String(key) => at.get_mut(key.as_str()),
+        Value::Number(index) => at.get_mut(usize::try_from(index.as_u64()?).ok()?),
+        _ => None,
+    })
+}
+
+/// `expandEnvironmentReferences` for one server: its transport with each reference replaced, or
+/// `None` when it names a variable that isn't set and has no default.
+fn expand_references(transport: &Value, lookup: &dyn Fn(&str) -> Option<String>) -> Option<Value> {
+    let mut expanded = transport.clone();
+    let mut unset = false;
+    for site in reference_sites(transport) {
+        let Some(Value::String(text)) = site_mut(&mut expanded, &site) else {
+            continue;
+        };
+        let replaced = REFERENCE
+            .replace_all(text, |captures: &regex::Captures<'_>| {
+                let variable = lookup(&captures[1]);
+                if let Some(fallback) = captures.get(2) {
+                    // As in a shell, a default also stands in for an empty variable.
+                    return match variable {
+                        Some(value) if !value.is_empty() => value,
+                        _ => fallback.as_str().to_owned(),
+                    };
+                }
+                if variable.is_none() {
+                    unset = true;
+                }
+                variable.unwrap_or_default()
+            })
+            .into_owned();
+        *text = replaced;
+    }
+    (!unset).then_some(expanded)
+}
+
+/// `McpSignIn.expanded`: servers as agents' sessions expand them, so T3 probes the address agents
+/// reach; one whose variable isn't set keeps its references.
+async fn expanded(saved: &[(String, Value)]) -> Vec<Value> {
+    let mut names: Vec<String> = Vec::new();
+    for (_, server) in saved {
+        let transport = &server["transport"];
+        for site in reference_sites(transport) {
+            let mut probe = transport.clone();
+            if let Some(Value::String(text)) = site_mut(&mut probe, &site) {
+                for captures in REFERENCE.captures_iter(text) {
+                    if !names.iter().any(|name| name == &captures[1]) {
+                        names.push(captures[1].to_owned());
+                    }
+                }
+            }
+        }
+    }
+    let transports = saved.iter().map(|(_, server)| server["transport"].clone());
+    if names.is_empty() {
+        return transports.collect();
+    }
+    let unset: Vec<String> = names
+        .iter()
+        .filter(|name| std::env::var_os(name).is_none())
+        .cloned()
+        .collect();
+    let shell = super::login_shell::read_variables(&unset).await;
+    let lookup = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .or_else(|| shell.get(name).cloned())
+    };
+    transports
+        .map(|transport| expand_references(&transport, &lookup).unwrap_or(transport))
+        .collect()
+}
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const DISCOVERY_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
@@ -235,12 +347,14 @@ pub async fn servers(settings: &Map<String, Value>) -> Value {
         })
         .unwrap_or_default();
     saved.sort_by(|(left, _), (right, _)| crate::workspace::entries::locale_compare(left, right));
-    let listed: Vec<Value> = futures_util::stream::iter(saved)
-        .map(|(name, server)| async move {
+    let transports = expanded(&saved).await;
+    let listed: Vec<Value> = futures_util::stream::iter(saved.into_iter().zip(transports))
+        .map(|((name, server), expanded)| async move {
+            // Summaries come from the saved config: an expanded one can hold a secret value.
             let transport = &server["transport"];
             let switched_on = server.get("enabled").and_then(Value::as_bool) != Some(false);
-            let url = transport["url"].as_str().unwrap_or_default();
-            let unavailable = if transport["type"] != "http" {
+            let url = expanded["url"].as_str().unwrap_or_default();
+            let unavailable = if expanded["type"] != "http" {
                 Some("runs-locally")
             } else if !switched_on {
                 Some("turned-off")

@@ -11,6 +11,7 @@ pub mod host_resources;
 pub mod keybindings;
 pub mod lifecycle;
 pub mod local_servers;
+pub mod login_shell;
 pub mod mcp_gateway;
 pub mod relay_client;
 pub mod settings;
