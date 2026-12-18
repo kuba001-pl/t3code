@@ -144,6 +144,125 @@ async fn revert_after_turn(
     }
 }
 
+/// `revertCodexThread`: reverts the newest `count` turns.
+async fn revert_count(
+    client: &AcpClient,
+    thread_id: &str,
+    count: usize,
+) -> Result<Value, ProviderError> {
+    let mut remaining = count;
+    let mut before: Option<String> = None;
+    let mut cursor = Value::Null;
+    let mut visited = HashSet::new();
+    while remaining > 0 {
+        if !visited.insert(cursor.to_string()) {
+            return Err(repeated_cursor());
+        }
+        let page = turns_page(client, thread_id, &cursor, remaining.min(100)).await?;
+        for turn in page["data"].as_array().into_iter().flatten() {
+            before = str_field(turn, "id").map(str::to_owned);
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+        cursor = page["nextCursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
+    revert_before(client, thread_id, before).await
+}
+
+/// What `CodexAdapterV2.forkThread` needs besides the request's runtime params.
+pub(crate) struct Fork<'a> {
+    pub source_provider_thread: &'a Value,
+    pub source_provider_turns: &'a [Value],
+    pub provider_turn_id: Option<&'a str>,
+}
+
+/// `resolveCodexForkBoundary`: `lastTurnId` when the boundary turn has a native id, else how
+/// many later turns the fork must revert.
+pub(crate) fn fork_boundary(fork: &Fork<'_>) -> Result<(Option<String>, usize), ProviderError> {
+    let Some(turn_id) = fork.provider_turn_id else {
+        return Ok((None, 0));
+    };
+    let source_id = str_field(fork.source_provider_thread, "id").unwrap_or_default();
+    let turns: Vec<&Value> = fork
+        .source_provider_turns
+        .iter()
+        .filter(|turn| str_field(turn, "providerThreadId") == Some(source_id))
+        .collect();
+    let Some(boundary) = turns
+        .iter()
+        .find(|turn| str_field(turn, "id") == Some(turn_id))
+    else {
+        return Err(failed(format!(
+            "Cannot fork Codex thread from provider turn {turn_id}: source turn was not found in provider thread {source_id}."
+        )));
+    };
+    let ordinal = boundary["ordinal"].as_i64().unwrap_or_default();
+    let rollback = turns
+        .iter()
+        .filter(|turn| turn["ordinal"].as_i64().unwrap_or_default() > ordinal && terminal(turn))
+        .count();
+    Ok(match str_field(&boundary["nativeTurnRef"], "nativeId") {
+        Some(native) => (Some(native.to_owned()), 0),
+        None => (None, rollback),
+    })
+}
+
+/// `thread/fork` (unarchiving the source when Codex archived it), then the revert a boundary
+/// without a native turn id needs. Returns the forked thread.
+pub(crate) async fn fork_thread(
+    client: &AcpClient,
+    params: Value,
+    rollback: usize,
+    provider_turn_id: Option<&str>,
+) -> Result<Value, ProviderError> {
+    let source = str_field(&params, "threadId").unwrap_or_default().to_owned();
+    let forked = match client.request("thread/fork", params.clone()).await {
+        Err(super::acp::AcpError::Rpc { message, .. })
+            if is_archived_error(&message) =>
+        {
+            client
+                .request("thread/unarchive", json!({"threadId": source}))
+                .await?;
+            client.request("thread/fork", params).await?
+        }
+        other => other?,
+    };
+    if rollback == 0 {
+        return Ok(forked["thread"].clone());
+    }
+    let fork_id = str_field(&forked["thread"], "id").unwrap_or_default().to_owned();
+    let read = client
+        .request(
+            "thread/read",
+            json!({"threadId": fork_id, "includeTurns": false}),
+        )
+        .await?;
+    if read["thread"]["historyMode"] != "paginated" {
+        return Err(failed(format!(
+            "Cannot fork Codex thread {source} at provider turn {}: the source turn has no native Codex turn reference, and the forked thread uses legacy history which Codex 0.156 cannot revert.",
+            provider_turn_id.unwrap_or_default()
+        )));
+    }
+    Ok(revert_count(client, &fork_id, rollback).await?["thread"].clone())
+}
+
+/// `/\bsession \S+ is archived\b|\bcodex unarchive\b/i`.
+fn is_archived_error(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    if lower.contains("codex unarchive") {
+        return true;
+    }
+    lower.split("session ").skip(1).any(|rest| {
+        let mut words = rest.split_whitespace();
+        words.next().is_some() && words.next() == Some("is") && words.next().is_some_and(|w| w.starts_with("archived"))
+    })
+}
+
 /// `revertCodexThreadFromKnownTurns`: rewinds from the oldest recorded turn Codex still has.
 async fn revert_from_known_turns(
     client: &AcpClient,

@@ -42,6 +42,7 @@ pub mod mcp_bridge;
 pub mod muse;
 pub mod muse_adapter;
 pub(crate) mod muse_rpc;
+mod native_fork;
 pub mod opencode;
 pub mod opencode_adapter;
 pub mod opencode_server;
@@ -305,6 +306,8 @@ pub(crate) struct RunStartContext {
     pub subagent: bool,
     /// `isDelegatedAppThread`: a subagent, or a thread another agent delegated.
     pub delegated: bool,
+    /// The fork transfer this run resolves by forking the source's native conversation.
+    pub native_fork: Option<native_fork::NativeFork>,
 }
 
 impl RunStartContext {
@@ -444,6 +447,7 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
         [provider_thread_id],
         |row| row.get(0),
     )?;
+    let native_fork = native_fork::NativeFork::load(connection, &thread_id, &run)?;
     Ok(RunStartContext {
         thread_id,
         thread_title: str_field(&thread, "title").unwrap_or_default().to_owned(),
@@ -473,6 +477,7 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
         subagent: thread["lineage"]["relationshipToParent"] == "subagent",
         delegated: thread["lineage"]["relationshipToParent"] == "subagent"
             || !thread["delegatedFrom"].is_null(),
+        native_fork,
     })
 }
 

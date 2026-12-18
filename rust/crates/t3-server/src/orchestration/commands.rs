@@ -1342,6 +1342,21 @@ pub fn decide_message_dispatch(
             } => decide_steer(connection, command, &target, force_restart, live_sessions),
         };
     }
+    // A scheduled fresh run is a side conversation, so it does not drop the fork's context.
+    let fresh_supersedes = command.extra.get("freshContext") == Some(&json!(true))
+        && command.extra.get("scheduledTaskId").is_none_or(Value::is_null);
+    if thread["lineage"]["sideChat"] != json!(true)
+        && let Some(transfer) = super::fork_dispatch::pending_fork_transfer(connection, thread_id)?
+    {
+        if fresh_supersedes {
+            return Err(Refusal(
+                "A fresh session can't start while a fork or merge is still being applied.".into(),
+            ));
+        }
+        return super::fork_dispatch::decide_fork_dispatch(
+            connection, command, &thread, &transfer, settings,
+        );
+    }
     // A thread created without a first message has no provider thread until its first send.
     if thread["activeProviderThreadId"].is_null()
         && super::mutations::runs(connection, thread_id)?.is_empty()
