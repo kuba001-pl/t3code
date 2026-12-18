@@ -116,6 +116,9 @@ pub struct ClaudeTurn {
     /// The window Claude Code reported for this model, when the catalog has none.
     pub reported_window: Option<i64>,
     pub interrupted: bool,
+    /// The last root assistant message's uuid (`nativeMessageCursor`): where a rewind or fork
+    /// resumes the session.
+    pub native_message_cursor: Option<String>,
 }
 
 struct StreamUsage {
@@ -549,6 +552,7 @@ impl ClaudeTurn {
             root_models: Vec::new(),
             reported_window: None,
             interrupted: false,
+            native_message_cursor: None,
         }
     }
 
@@ -638,6 +642,10 @@ impl ClaudeTurn {
                 self.on_stream_event(&message["event"])
             }
             Some("assistant") if message["parent_tool_use_id"].is_null() => {
+                // Subagent uuids exist only in the sidechain transcript, so resume cannot target them.
+                if let Some(uuid) = message["uuid"].as_str() {
+                    self.native_message_cursor = Some(uuid.to_owned());
+                }
                 let presentations = tool_presentations(message);
                 self.on_assistant(
                     &message["message"],
@@ -1551,7 +1559,11 @@ impl ClaudeTurn {
         }
         turn["status"] = json!(status);
         turn["completedAt"] = json!(completed_at);
-        turn["nativeTurnRef"] = native_ref(&ids::uuid(), "weak");
+        let cursor = self
+            .native_message_cursor
+            .clone()
+            .unwrap_or_else(|| self.ctx.native_turn_id());
+        turn["nativeTurnRef"] = native_ref(&cursor, "weak");
         turn["turnTokenUsage"] = turn_token_usage(result, status, &self.root_models, ledger);
         events.push(self.turn_event(turn));
         events

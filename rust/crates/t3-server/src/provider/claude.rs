@@ -32,7 +32,7 @@ pub fn capabilities() -> Value {
         "sessions": {"supportsMultipleProviderThreadsPerSession": false, "supportsModelSwitchInSession": true,
             "supportsProviderSwitchingViaHandoff": true, "supportsRuntimeModeSwitchInSession": false,
             "pendingRequestsSurviveRestart": false},
-        "threads": {"canCreateEmptyThread": true, "canReadThreadSnapshot": false, "canRollbackThread": false,
+        "threads": {"canCreateEmptyThread": true, "canReadThreadSnapshot": false, "canRollbackThread": true,
             "canForkThread": false, "canForkFromTurn": false, "canForkWhileSourceRunning": false,
             "canForkFromSubagentThread": false, "exposesNativeThreadId": true},
         "turns": {"exposesNativeTurnId": false, "emitsTurnStarted": true, "emitsTurnCompleted": true,
@@ -59,7 +59,7 @@ pub fn capabilities() -> Value {
             "canConsumeHandoffSummaries": true, "supportsDeltaHandoff": true,
             "supportsFullThreadHandoff": true, "maxRecommendedHandoffChars": null},
         "checkpointing": {"appCanCheckpointFilesystem": true, "supportsNestedCheckpointScopes": true,
-            "providerCanRollbackConversation": false, "providerRollbackReturnsSnapshot": false,
+            "providerCanRollbackConversation": true, "providerRollbackReturnsSnapshot": true,
             "providerCanReadConversationSnapshot": false},
         "identity": {"nativeThreadIds": "strong", "nativeTurnIds": "weak", "nativeItemIds": "strong",
             "nativeRequestIds": "strong"},
@@ -291,6 +291,9 @@ fn session_args(
     args.push("--include-partial-messages".into());
     args.push(format!("--add-dir={}", start.cwd));
     args.push(format!("--add-dir={attachments}"));
+    if let Some(head) = conversation_head(start) {
+        args.push(format!("--resume-session-at={head}"));
+    }
     if !resume {
         args.push(format!("--session-id={native_id}"));
     }
@@ -300,6 +303,15 @@ fn session_args(
         r#"{"showThinkingSummaries":true}"#.into(),
     ]);
     args
+}
+
+/// `getNativeConversationHeadId`: the message a rewound conversation resumes at.
+fn conversation_head(start: &RunStartContext) -> Option<&str> {
+    let head = &start.provider_thread["nativeConversationHeadRef"];
+    if head["driver"] != claude_adapter::DRIVER {
+        return None;
+    }
+    head["nativeId"].as_str()
 }
 
 pub struct ClaudeSession {
@@ -444,6 +456,41 @@ impl Sessions {
         taken.into_iter().map(|(id, _)| id).collect()
     }
 
+    /// A rewind closes the thread's CLI (`closeLiveQueryForNativeThread`); the next turn resumes
+    /// the session in a new process at the kept head. Refused while a turn runs.
+    pub async fn close_for_rewind(
+        &self,
+        provider_session_id: &str,
+        provider_thread_id: &str,
+    ) -> Result<Vec<Event>, ProviderError> {
+        let Some(session) = self
+            .by_session
+            .lock()
+            .await
+            .get(provider_session_id)
+            .cloned()
+        else {
+            return Ok(Vec::new());
+        };
+        if let Some(active) = lock(&session.active).clone() {
+            return Err(failed(format!(
+                "Cannot roll back Claude provider thread {provider_thread_id} while provider turn {} is active.",
+                active.provider_turn_id
+            )));
+        }
+        if session.process_gone.swap(true, Ordering::Relaxed) {
+            return Ok(Vec::new());
+        }
+        session.close().await;
+        *lock(&session.phase) = Some("launch");
+        // The session shows the next turn's launch (`nextTurnLaunches`).
+        Ok(vec![phase_event(
+            &session.thread_id,
+            &session.payload,
+            Some("launch"),
+        )])
+    }
+
     /// `provider-session.detach`: a Claude session serves one thread, so detaching releases its
     /// CLI. `false` when the session is not a Claude session.
     pub async fn detach(&self, provider_session_id: &str) -> bool {
@@ -501,6 +548,7 @@ async fn open_session(
     payload: Value,
     native_id: String,
     resume: bool,
+    reported: Option<&'static str>,
 ) -> Result<Arc<ClaudeSession>, ProviderError> {
     let base = launch_base(&instance_config(providers.engine(), start.instance_id()));
     let open_phase = if resume { "resume" } else { "launch" };
@@ -510,9 +558,12 @@ async fn open_session(
             Vec::new(),
         )
     };
-    write(open_phase)
-        .await
-        .map_err(|error| failed(error.to_string()))?;
+    // `reportStartupPhase` skips the phase the session already shows.
+    if reported != Some(open_phase) {
+        write(open_phase)
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+    }
     // `prepareMcpSession` before the process opens; an issued credential that no process
     // ends up holding is revoked with the failed open.
     let prepared = start.prepare_mcp(providers, false);
@@ -677,18 +728,34 @@ pub(crate) async fn start_turn(
         .await
         .get(&provider_session_id)
         .cloned();
-    let live = previous
-        .clone()
-        .filter(|session| !session.process_gone.load(Ordering::Relaxed));
-    let recorded = previous
+    let thread_native = start.provider_thread["nativeThreadRef"]["nativeId"].as_str();
+    // A rewind to the thread start gives the thread a new, empty native session.
+    let reset = previous
         .as_ref()
-        .map(|session| session.native_id.clone())
-        .or_else(|| {
-            start.provider_thread["nativeThreadRef"]["nativeId"]
-                .as_str()
-                .map(str::to_owned)
-        });
-    let resume = live.is_none() && recorded.is_some();
+        .is_some_and(|session| thread_native.is_some_and(|native| native != session.native_id));
+    let head = conversation_head(&start);
+    // A pinned head decides where a fresh process resumes.
+    let live = previous.clone().filter(|session| {
+        !reset && head.is_none() && !session.process_gone.load(Ordering::Relaxed)
+    });
+    if let Some(stale) = previous
+        .as_ref()
+        .filter(|session| live.is_none() && !session.process_gone.load(Ordering::Relaxed))
+    {
+        stale.process_gone.store(true, Ordering::Relaxed);
+        stale.close().await;
+    }
+    let recorded = if reset {
+        thread_native.map(str::to_owned)
+    } else {
+        previous
+            .as_ref()
+            .map(|session| session.native_id.clone())
+            .or_else(|| thread_native.map(str::to_owned))
+    };
+    let resume = live.is_none()
+        && recorded.is_some()
+        && (!reset || head.is_some() || start.provider_turn_ordinal > 1);
     let native_id = recorded.unwrap_or_else(ids::uuid);
     let payload = previous.as_ref().map_or_else(
         || session_payload(&start, &provider_session_id),
@@ -756,7 +823,9 @@ pub(crate) async fn start_turn(
     let session = match live {
         Some(session) => session,
         None => {
-            let session = open_session(providers, &start, payload, native_id, resume).await?;
+            let reported = previous.as_ref().and_then(|session| *lock(&session.phase));
+            let session =
+                open_session(providers, &start, payload, native_id, resume, reported).await?;
             providers
                 .claude
                 .by_session
@@ -964,7 +1033,7 @@ async fn run_turn(
     active: Arc<ActiveTurn>,
     mut interrupts: mpsc::UnboundedReceiver<()>,
     mut turn: ClaudeTurn,
-    started: Started,
+    mut started: Started,
     provider_session_id: String,
     generation: u64,
 ) {
@@ -1100,6 +1169,7 @@ async fn run_turn(
     for request in pending {
         terminal.extend(turn.cancel_events(&request));
     }
+    let cursor_recorded = turn.native_message_cursor.is_some();
     let mut finished = turn.finish(status, result.as_ref(), ledger);
     if session.process_gone.load(Ordering::Relaxed) {
         // With no CLI left, the session shows the next turn's launch (`nextTurnLaunches`).
@@ -1113,6 +1183,13 @@ async fn run_turn(
         );
     }
     terminal.extend(finished);
+    // A stopped turn that wrote to the transcript moved past the pinned head.
+    if status == "completed" || cursor_recorded {
+        let head = &mut started.provider_thread["nativeConversationHeadRef"];
+        if !head.is_null() {
+            *head = Value::Null;
+        }
+    }
     let mut thread = started.provider_thread.clone();
     thread["updatedAt"] = json!(crate::time::now_iso());
     // A closed query leaves no active turn on the thread.

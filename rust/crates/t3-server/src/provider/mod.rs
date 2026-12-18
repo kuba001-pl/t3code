@@ -520,6 +520,12 @@ pub(crate) fn begin_run(
     provider_thread["nativeThreadRef"] =
         json!({"driver": driver, "nativeId": native_thread_id, "strength": "strong"});
     provider_thread["status"] = json!("active");
+    if let Some(ordinal) = start.run["ordinal"].as_i64() {
+        if provider_thread["firstRunOrdinal"].is_null() {
+            provider_thread["firstRunOrdinal"] = json!(ordinal);
+        }
+        provider_thread["lastRunOrdinal"] = json!(ordinal);
+    }
     if provider_thread.get("contextUsage").is_none() {
         provider_thread["contextUsage"] = Value::Null;
     }

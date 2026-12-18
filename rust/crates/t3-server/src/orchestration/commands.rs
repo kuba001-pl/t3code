@@ -1499,6 +1499,8 @@ pub fn decide_message_dispatch(
     }
     events.extend(run_events);
     if let Some(scope) = scope.as_mut() {
+        // `prepareRootRunScope`: a rewind to the thread start may have moved to a new thread.
+        scope["providerThreadId"] = json!(provider_thread_id);
         scope["runId"] = json!(run);
         scope["nodeId"] = json!(node);
         scope["createdAt"] = json!(now);
