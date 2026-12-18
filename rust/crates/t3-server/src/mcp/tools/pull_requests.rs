@@ -22,11 +22,11 @@ fn regex(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
 }
 
 /// `ParsedChangeRequestUrl`.
-pub(super) struct Parsed {
-    pub(super) host: String,
-    pub(super) repository: String,
-    pub(super) number: u64,
-    pub(super) authority: Option<String>,
+pub(crate) struct Parsed {
+    pub(crate) host: String,
+    pub(crate) repository: String,
+    pub(crate) number: u64,
+    pub(crate) authority: Option<String>,
 }
 
 fn parse_path(url: &url::Url, route: &Regex) -> Option<Parsed> {
@@ -66,7 +66,7 @@ fn http_url(value: &str) -> Option<url::Url> {
 
 /// `parseChangeRequestUrl` over the registry's claim order (Azure DevOps and GitLab before
 /// GitHub, then Forgejo and Bitbucket).
-pub(super) fn parse_change_request_url(value: &str) -> Option<Parsed> {
+pub(crate) fn parse_change_request_url(value: &str) -> Option<Parsed> {
     static AZURE: OnceLock<Regex> = OnceLock::new();
     static GITLAB: OnceLock<Regex> = OnceLock::new();
     static GITHUB: OnceLock<Regex> = OnceLock::new();
