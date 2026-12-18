@@ -16,6 +16,7 @@ pub mod host;
 pub mod http;
 pub mod http_compression;
 pub mod mcp;
+pub mod mcp_oauth;
 pub mod orchestration;
 pub mod ownership;
 pub mod pair;
@@ -64,6 +65,7 @@ pub struct AppState {
     pub orchestrator: Arc<orchestration::runtime::Orchestrator>,
     pub host: host::HostState,
     pub mcp: mcp::McpState,
+    pub mcp_oauth: mcp_oauth::McpOAuth,
 }
 
 pub type SharedState = Arc<AppState>;
