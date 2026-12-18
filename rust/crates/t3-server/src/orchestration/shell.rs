@@ -1395,7 +1395,7 @@ fn shell_state(
 }
 
 /// `threadPullRequestsOf`: the stored list, else one entry synthesized from the legacy link.
-fn thread_pull_requests(thread: &Value) -> Value {
+pub(crate) fn thread_pull_requests(thread: &Value) -> Value {
     if let Some(list) = thread.get("pullRequests") {
         return list.clone();
     }
@@ -1420,7 +1420,7 @@ fn thread_pull_requests(thread: &Value) -> Value {
 
 /// `legacyThreadPullRequestKey`'s common path: the URL's host name and the stored repository,
 /// both lowercased. (The TS code also canonicalizes Azure DevOps and custom-port GitLab URLs.)
-fn legacy_pull_request_key(linked: &Value, url: &str) -> (String, String) {
+pub(crate) fn legacy_pull_request_key(linked: &Value, url: &str) -> (String, String) {
     let host = url
         .split_once("://")
         .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())

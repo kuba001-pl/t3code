@@ -382,6 +382,100 @@ fn known_states() -> &'static Mutex<HashMap<String, String>> {
     STATES.get_or_init(Default::default)
 }
 
+/// `noteDetailReading`: a detail read whose state or draft flag differs from the last reading
+/// it supersedes asks the sync reactor to reread the pull request.
+pub fn note_detail_reading(scope: &str, reference: &Ref, detail: &Value) {
+    type Reading = (Value, Value, Value, i64);
+    type Readings = (HashMap<String, Reading>, Vec<String>);
+    static READINGS: OnceLock<Mutex<Readings>> = OnceLock::new();
+    let next: Reading = (
+        detail["state"].clone(),
+        detail.get("isDraft").cloned().unwrap_or(Value::Null),
+        detail["updatedAt"].clone(),
+        detail["observedAt"].as_i64().unwrap_or(i64::MIN),
+    );
+    let changed = {
+        let mut held = READINGS
+            .get_or_init(Default::default)
+            .lock()
+            .expect("detail readings");
+        let (readings, order) = &mut *held;
+        let current = readings.get(scope).cloned();
+        let supersedes = match &current {
+            None => true,
+            Some(current) if current.0 == "merged" && next.0 != "merged" => false,
+            Some(current) if current.2 != next.2 => {
+                next.2.as_str().unwrap_or_default() > current.2.as_str().unwrap_or_default()
+            }
+            Some(current) => next.3 >= current.3,
+        };
+        if !supersedes {
+            return;
+        }
+        order.retain(|k| k != scope);
+        if order.len() >= 2_048 {
+            let oldest = order.remove(0);
+            readings.remove(&oldest);
+        }
+        order.push(scope.to_owned());
+        readings.insert(scope.to_owned(), next.clone());
+        current.is_none_or(|c| c.0 != next.0 || c.1 != next.1)
+    };
+    if changed && let Some(host) = &reference.host {
+        super::pr_sync::request_sync(super::pr_sync::link_key(&json!({
+            "host": host,
+            "repository": reference.repository,
+            "number": reference.number,
+        })));
+    }
+}
+
+/// `noteLookupState`: a branch lookup whose pull request changed state or draft flag since the
+/// last one (a first one counts as open) asks the sync reactor to reread it.
+pub fn note_lookup_state(pull_request: &Value) {
+    type States = (HashMap<String, (String, bool)>, Vec<String>);
+    static STATES: OnceLock<Mutex<States>> = OnceLock::new();
+    let url = pull_request["url"].as_str().unwrap_or_default();
+    let Some(parsed) = crate::mcp::tools::pull_requests::parse_change_request_url(url) else {
+        return;
+    };
+    if Some(parsed.number) != pull_request["number"].as_u64() {
+        return;
+    }
+    let authority = parsed.authority.as_deref().unwrap_or(&parsed.host);
+    let canonical = crate::mcp::tools::pull_requests::canonical_repository_key(&format!(
+        "{}/{}",
+        authority.trim().to_lowercase(),
+        parsed.repository.trim().to_lowercase()
+    ));
+    let id = format!("{canonical}#{}", parsed.number);
+    let state = pull_request["state"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let draft = pull_request["isDraft"] == true;
+    let changed = {
+        let mut held = STATES
+            .get_or_init(Default::default)
+            .lock()
+            .expect("lookup states");
+        let (states, order) = &mut *held;
+        let previous = states.remove(&id);
+        order.retain(|k| k != &id);
+        if order.len() >= 2_048 {
+            let oldest = order.remove(0);
+            states.remove(&oldest);
+        }
+        order.push(id.clone());
+        states.insert(id.clone(), (state.clone(), draft));
+        previous.as_ref().map_or("open", |(s, _)| s.as_str()) != state
+            || previous.is_some_and(|(_, d)| d) != draft
+    };
+    if changed {
+        super::pr_sync::request_sync(id);
+    }
+}
+
 pub fn note_state(key: &str, state: &Value) {
     if let Some(state) = state.as_str() {
         let mut held = known_states().lock().expect("known states");
@@ -400,7 +494,93 @@ pub fn detail_ttl_for(key: &str) -> i64 {
     }
 }
 
+/// How `summary` may answer (`PullRequestService.summary`'s input and options).
+#[derive(Clone, Copy)]
+pub struct SummaryOptions {
+    /// Serve the last good summary instead of reading; only a merged one when false.
+    pub recover_transient_failure: bool,
+    /// Read the host past the minute-long read cache and the held summary.
+    pub bypass_cache: bool,
+    pub allow_stale: bool,
+}
+
+impl Default for SummaryOptions {
+    fn default() -> Self {
+        Self {
+            recover_transient_failure: true,
+            bypass_cache: false,
+            allow_stale: true,
+        }
+    }
+}
+
+const SUMMARY_READ_TTL_MS: i64 = 60_000;
+const HELD_CAPACITY: usize = 2_048;
+
+#[derive(Default)]
+struct SummaryCaches {
+    /// `refEpoch`: bumped by `invalidate`, so held and cached reads of the old epoch miss.
+    epochs: HashMap<String, u64>,
+    /// `readCache`: summaries read in the last minute, by epoch and reference.
+    reads: HashMap<String, (i64, Value)>,
+    /// `lastGoodSummary`: the newest summary read, by epoch and reference, oldest first.
+    held: Vec<(String, Value)>,
+}
+
+fn summary_caches() -> &'static Mutex<SummaryCaches> {
+    static CACHES: OnceLock<Mutex<SummaryCaches>> = OnceLock::new();
+    CACHES.get_or_init(Default::default)
+}
+
+/// `invalidate({ reference })`: the reference's held and cached reads are read again.
+pub fn invalidate(key: &str) {
+    let mut caches = summary_caches().lock().expect("summaries");
+    *caches.epochs.entry(key.to_owned()).or_default() += 1;
+    let now = crate::time::now_ms();
+    caches
+        .reads
+        .retain(|_, (at, _)| now - *at < SUMMARY_READ_TTL_MS);
+    drop(caches);
+    forget_stacks(Some(key));
+    super::pr_detail::forget(Some(key));
+}
+
+/// The reference's current epoch, for caches keyed like `refCacheKey`.
+pub fn ref_epoch(key: &str) -> u64 {
+    summary_caches()
+        .lock()
+        .expect("summaries")
+        .epochs
+        .get(key)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// `supersedesReading`.
+fn supersedes(current: Option<&Value>, next: &Value) -> bool {
+    let Some(current) = current else {
+        return true;
+    };
+    if current["state"] == "merged" && next["state"] != "merged" {
+        return false;
+    }
+    if current["updatedAt"] != next["updatedAt"] {
+        return next["updatedAt"].as_str().unwrap_or_default()
+            > current["updatedAt"].as_str().unwrap_or_default();
+    }
+    next["observedAt"].as_i64().unwrap_or(i64::MIN)
+        >= current["observedAt"].as_i64().unwrap_or(i64::MIN)
+}
+
 pub async fn summary(state: &SharedState, reference: &Ref) -> Result<Value, Value> {
+    summary_with(state, reference, SummaryOptions::default()).await
+}
+
+pub async fn summary_with(
+    state: &SharedState,
+    reference: &Ref,
+    options: SummaryOptions,
+) -> Result<Value, Value> {
     let project = require_project(state, reference).await?;
     let held_key = ref_key(
         &project.project_id,
@@ -408,8 +588,56 @@ pub async fn summary(state: &SharedState, reference: &Ref) -> Result<Value, Valu
         &project.repository,
         reference.number,
     );
-    let read = summary_read(state, reference, &project).await?;
+    let key = format!("{}:{held_key}", ref_epoch(&held_key));
+    let now = crate::time::now_ms();
+    let (held, cached) = {
+        let caches = summary_caches().lock().expect("summaries");
+        (
+            caches
+                .held
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.clone()),
+            caches
+                .reads
+                .get(&key)
+                .filter(|(at, _)| now - at < SUMMARY_READ_TTL_MS)
+                .map(|(_, v)| v.clone()),
+        )
+    };
+    if !options.bypass_cache
+        && options.allow_stale
+        && let Some(held) = held
+        && (options.recover_transient_failure || held["state"] == "merged")
+    {
+        return Ok(held);
+    }
+    let read = match cached.filter(|_| !options.bypass_cache) {
+        Some(cached) => cached,
+        None => {
+            let read = summary_read(state, reference, &project).await?;
+            if !options.bypass_cache {
+                summary_caches()
+                    .lock()
+                    .expect("summaries")
+                    .reads
+                    .insert(key.clone(), (crate::time::now_ms(), read.clone()));
+            }
+            read
+        }
+    };
     note_state(&held_key, &read["state"]);
+    let mut caches = summary_caches().lock().expect("summaries");
+    let position = caches.held.iter().position(|(k, _)| *k == key);
+    if supersedes(position.map(|i| &caches.held[i].1), &read) {
+        if let Some(i) = position {
+            caches.held.remove(i);
+        }
+        if caches.held.len() >= HELD_CAPACITY {
+            caches.held.remove(0);
+        }
+        caches.held.push((key, read.clone()));
+    }
     Ok(read)
 }
 

@@ -72,6 +72,120 @@ fn with_watch(link: &Value, watch: Option<Value>) -> Value {
     link
 }
 
+/// `thread.pull-request.sync`: discovery's branch pull request, refused when the thread, its
+/// project or (for a replacement) anything about it changed after the snapshot discovery read.
+pub fn decide_branch_sync(
+    connection: &Connection,
+    cmd: &Cmd<'_>,
+    now: &str,
+) -> Result<Plan, Refusal> {
+    use rusqlite::OptionalExtension;
+    let tid = cmd.thread_id;
+    let thread = load_thread(connection, tid)?;
+    if !is_null(&thread, "deletedAt") {
+        return refuse(format!("Thread {tid} is deleted."));
+    }
+    if !is_null(&thread, "archivedAt") {
+        return refuse(format!("Thread {tid} is archived."));
+    }
+    let project_id = cmd.str("projectId").unwrap_or_default();
+    let workspace_root: Option<String> = connection
+        .query_row(
+            "SELECT workspace_root FROM projection_projects
+             WHERE project_id = ?1 AND deleted_at IS NULL",
+            [project_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| Refusal(error.to_string()))?;
+    let expected = cmd.value.get("expected").cloned().unwrap_or(Value::Null);
+    let replaces = cmd.value.get("linkedPullRequest").is_some();
+    let current_sequence = if replaces {
+        super::sink::latest_thread_sequence(connection, tid)
+            .map_err(|error| Refusal(error.to_string()))?
+    } else {
+        0
+    };
+    let field = |value: &Value, key: &str| value.get(key).cloned().unwrap_or(Value::Null);
+    if workspace_root.as_deref() != expected["workspaceRoot"].as_str()
+        || (replaces && current_sequence > cmd.value["snapshotSequence"].as_i64().unwrap_or(0))
+        || str_field(&thread, "projectId") != Some(project_id)
+        || field(&thread, "branch") != expected["branch"]
+        || field(&thread, "worktreePath") != expected["worktreePath"]
+        || field(&thread, "linkedPullRequest") != expected["linkedPullRequest"]
+        || field(&thread, "branchPullRequest") != expected["branchPullRequest"]
+    {
+        return refuse(format!(
+            "Thread {tid} changed before pull request discovery."
+        ));
+    }
+    let mut next = thread.clone();
+    next["branchPullRequest"] = cmd
+        .value
+        .get("branchPullRequest")
+        .cloned()
+        .unwrap_or(Value::Null);
+    if let Some(replacement) = cmd.value.get("linkedPullRequest") {
+        let existing = crate::orchestration::shell::thread_pull_requests(&thread);
+        let existing = existing.as_array().cloned().unwrap_or_default();
+        let legacy_key = |linked: &Value| {
+            let url = str_field(linked, "url").unwrap_or_default();
+            let (host, repository) =
+                crate::orchestration::shell::legacy_pull_request_key(linked, url);
+            (
+                host,
+                repository,
+                linked["number"].as_i64().unwrap_or_default(),
+            )
+        };
+        let previous = thread
+            .get("linkedPullRequest")
+            .filter(|l| !l.is_null())
+            .map(legacy_key);
+        let added = (!replacement.is_null()).then(|| legacy_key(replacement));
+        let mut links: Vec<Value> = existing
+            .iter()
+            .filter(|link| {
+                let key = key_of(link);
+                previous.as_ref() != Some(&key) && added.as_ref() != Some(&key)
+            })
+            .cloned()
+            .collect();
+        if let Some(key) = added {
+            let prior = existing.iter().find(|link| key_of(link) == key);
+            let mut link = json!({
+                "host": key.0,
+                "repository": key.1,
+                "number": key.2,
+                "url": str_field(replacement, "url").unwrap_or_default(),
+                "source": "manual",
+                "linkedAt": now,
+                "snapshot": null,
+                "stack": null,
+            });
+            if let Some(web) = prior.and_then(|p| p.get("repositoryWebUrl")) {
+                link["repositoryWebUrl"] = web.clone();
+            }
+            if let Some(ended) = prior
+                .and_then(|p| p.get("endedWatch"))
+                .filter(|e| !e.is_null())
+            {
+                link["endedWatch"] = ended.clone();
+            }
+            links.push(with_watch(
+                &link,
+                prior.and_then(|p| p.get("watch")).cloned(),
+            ));
+        }
+        next["linkedPullRequest"] = replacement.clone();
+        next["pullRequests"] = Value::Array(links);
+    }
+    Ok(Plan {
+        events: vec![thread_event(tid, "thread.pull-request-synced", now, next)],
+        ..Plan::default()
+    })
+}
+
 /// `withUntil`.
 fn with_until(mut watch: Value, until: Option<&str>) -> Value {
     let current = str_field(&watch, "until").unwrap_or("checks").to_owned();
@@ -396,6 +510,190 @@ pub fn decide(connection: &Connection, cmd: &Cmd<'_>, now: &str) -> Result<Plan,
             Ok(plan)
         }
     }
+}
+
+/// `pullRequestSnapshotEndsWatch`: merged, or closed since the watch began.
+fn snapshot_ends_watch(snapshot: &Value, started_at: &Value) -> bool {
+    let ms = |value: &Value| value.as_str().and_then(crate::time::parse_iso);
+    match str_field(snapshot, "state") {
+        Some("merged") => true,
+        Some("closed") => matches!(
+            (ms(&snapshot["syncedAt"]), ms(started_at)),
+            (Some(synced), Some(started)) if synced >= started
+        ),
+        _ => false,
+    }
+}
+
+/// `dispatchPullRequestWatchSync`: the watch reactor's record of what one read saw, for one or
+/// more of a thread's pull requests, with the wake it sends. Rechecked under the thread's lock;
+/// the watch is recorded first so the wake's events carry it.
+pub fn decide_sync(
+    connection: &Connection,
+    cmd: &Cmd<'_>,
+    now: &str,
+    live: &[String],
+    settings: &serde_json::Map<String, Value>,
+) -> Result<Plan, Refusal> {
+    let tid = cmd.thread_id;
+    let thread = load_thread(connection, tid)?;
+    let wake = cmd.value.get("wake").filter(|w| w.is_object());
+    let mut primary = cmd.value.clone();
+    if let Value::Object(object) = &mut primary {
+        object.remove("others");
+        object.remove("wake");
+    }
+    let mut entries = vec![(
+        primary,
+        wake.and_then(|w| w.get("includesRemarks")).cloned(),
+    )];
+    for other in cmd
+        .value
+        .get("others")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let mut entry = json!({
+            "type": cmd.kind,
+            "commandId": cmd.value["commandId"],
+            "threadId": tid,
+        });
+        let mut includes = None;
+        if let (Some(target), Some(fields)) = (entry.as_object_mut(), other.as_object()) {
+            for (key, value) in fields {
+                if key == "includesRemarks" {
+                    includes = Some(value.clone());
+                } else {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        entries.push((entry, includes));
+    }
+    let linked = links_of(&thread);
+    let link_of = |entry: &Value| {
+        let key = key_of(entry);
+        linked
+            .iter()
+            .find(|link| !dismissed(link) && key_of(link) == key)
+            .cloned()
+    };
+    let subagent = str_field(&thread["lineage"], "relationshipToParent") == Some("subagent");
+    let inactive = !is_null(&thread, "archivedAt")
+        || str_field(&thread, "settledOverride") == Some("settled")
+        || !is_null(&thread, "settledAt")
+        || matches!(
+            str_field(&thread["handoff"], "state"),
+            Some("departing" | "departed")
+        )
+        || (subagent && str_field(&thread, "creationSource") == Some("provider"));
+    let monitor = wake.is_some_and(|w| w["notification"]["source"]["kind"] == "monitor");
+    let outdated: Vec<bool> = entries
+        .iter()
+        .map(|(entry, _)| {
+            monitor
+                && !is_null(entry, "watch")
+                && snapshot_ends_watch(
+                    &link_of(entry).map_or(Value::Null, |l| l["snapshot"].clone()),
+                    &entry["startedAt"],
+                )
+        })
+        .collect();
+    let moved = entries.iter().any(|(entry, _)| {
+        link_of(entry).and_then(|link| link["watch"].get("startedAt").cloned())
+            != Some(entry["startedAt"].clone())
+    });
+    if moved || (wake.is_some() && inactive) || (entries.len() > 1 && outdated.iter().any(|o| *o)) {
+        return refuse("The pull request watch ended or its thread settled while it was read.");
+    }
+    let mut plan = Plan::default();
+    let mut updated_links = Vec::new();
+    for (entry, _) in &entries {
+        let decided = decide(connection, &Cmd::new(entry, tid), now)?;
+        for event in &decided.events {
+            if event.kind == "thread.pull-request-link-updated" {
+                updated_links.push(event.payload.clone());
+            }
+        }
+        plan.events.extend(decided.events);
+        plan.effects.extend(decided.effects);
+    }
+    let Some(wake) = wake else {
+        return Ok(plan);
+    };
+    if outdated[0] {
+        return Ok(plan);
+    }
+    let sections = wake.get("sections").and_then(Value::as_array);
+    let stamps: Vec<Value> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, (entry, includes))| {
+            let key = key_of(entry);
+            let mut stamp = serde_json::Map::new();
+            stamp.insert("host".into(), json!(key.0));
+            stamp.insert("repository".into(), json!(key.1));
+            stamp.insert("number".into(), json!(key.2));
+            stamp.insert("watchStartedAt".into(), entry["startedAt"].clone());
+            stamp.insert(
+                "headSha".into(),
+                if includes.as_ref() == Some(&json!(true)) {
+                    Value::Null
+                } else {
+                    entry["watch"]
+                        .get("headSha")
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                },
+            );
+            if is_null(entry, "watch") {
+                stamp.insert("watchEnded".into(), json!(true));
+            }
+            if entries.len() > 1
+                && let Some(section) = sections.and_then(|s| s.get(index))
+            {
+                stamp.insert("section".into(), section.clone());
+            }
+            Value::Object(stamp)
+        })
+        .collect();
+    let mut notification = wake["notification"].clone();
+    if monitor {
+        let mut source = json!({"kind": "monitor", "pullRequest": stamps[0]});
+        if stamps.len() > 1 {
+            source["otherPullRequests"] = json!(stamps[1..]);
+        }
+        notification["source"] = source;
+    }
+    let message: t3_protocol::commands::MessageDispatch = serde_json::from_value(json!({
+        "type": "message.dispatch",
+        "commandId": cmd.value["commandId"],
+        "threadId": tid,
+        "messageId": wake["messageId"],
+        "text": wake["text"],
+        "notification": notification,
+        "attachments": [],
+        "dispatchMode": {"type": "queue_after_active"},
+        "createdBy": "agent",
+        "creationSource": "server",
+    }))
+    .map_err(|error| Refusal(error.to_string()))?;
+    let queued = super::commands::decide_message_dispatch(connection, &message, live, settings)?;
+    // The message's thread events were read before the watch was recorded; carry it.
+    for mut event in queued.events {
+        if event.kind.starts_with("thread.")
+            && event.payload["id"] == thread["id"]
+            && event.payload.get("pullRequests").is_some()
+        {
+            for link in &updated_links {
+                apply_link_update(&mut event.payload, link);
+            }
+        }
+        plan.events.push(event);
+    }
+    plan.effects.extend(queued.effects);
+    Ok(plan)
 }
 
 /// An unchanged `thread.pull-request.watch` still reports the thread.

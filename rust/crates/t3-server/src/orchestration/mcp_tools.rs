@@ -6,7 +6,12 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 /// T3 tools the read side asks about. All of them are in `T3_MCP_TOOLS`.
-const KNOWN_TOOLS: [&str; 3] = ["t3_thread_read", "t3_thread_wait", "delegate_task"];
+const KNOWN_TOOLS: [&str; 4] = [
+    "t3_thread_read",
+    "t3_thread_wait",
+    "delegate_task",
+    "pull_request_merge",
+];
 
 const SERVER_ALIASES: [&str; 5] = [
     "t3-code",

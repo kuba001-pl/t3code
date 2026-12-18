@@ -38,7 +38,7 @@ fn non_null(value: &Value) -> Value {
 }
 
 /// `sourceControlDefinitions.repositorySelector`: how the project's forge names its repository.
-fn repository_selector(identity: &Value) -> Option<String> {
+pub(crate) fn repository_selector(identity: &Value) -> Option<String> {
     let display = identity["displayName"].as_str().filter(|d| !d.is_empty());
     let owner = identity["owner"].as_str().filter(|o| !o.is_empty());
     let name = identity["name"].as_str().filter(|n| !n.is_empty());
@@ -972,7 +972,16 @@ pub async fn pull_request_merge(state: &SharedState, caller: &Caller, args: &Val
     }
     run_action(state, reference, extra).await?;
     let mut out = located.target.identity();
-    match crate::forge::pr_reads::summary(state, reference).await {
+    match crate::forge::pr_reads::summary_with(
+        state,
+        reference,
+        crate::forge::pr_reads::SummaryOptions {
+            allow_stale: false,
+            ..Default::default()
+        },
+    )
+    .await
+    {
         Ok(after) => out["state"] = after["state"].clone(),
         Err(error) => {
             let message = forge_failure(&error)["detail"]

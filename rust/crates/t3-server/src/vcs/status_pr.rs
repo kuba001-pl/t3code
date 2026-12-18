@@ -445,6 +445,228 @@ fn resolve_last_known(last: &LastKnown, current: &Lookup, upstream_ref: Option<&
     true
 }
 
+/// `getPrLookup`: the cached lookup for a key, else a fresh read, cached by its outcome.
+async fn cached_read(
+    settings: &Value,
+    cwd: &str,
+    details: &Details,
+    cache_key: String,
+) -> Option<Lookup> {
+    let cached = || {
+        let caches = lock();
+        caches
+            .lookups
+            .get(&cache_key)
+            .filter(|(expires, _)| Instant::now() < *expires)
+            .map(|(_, result)| result.clone())
+    };
+    if let Some(result) = cached() {
+        return result;
+    }
+    // Like the Effect cache it ports, concurrent misses for one key share a single read.
+    let key_lock = {
+        static IN_FLIGHT: OnceLock<Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> =
+            OnceLock::new();
+        let mut in_flight = IN_FLIGHT
+            .get_or_init(Default::default)
+            .lock()
+            .expect("pr lookup in flight");
+        in_flight.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+        in_flight.entry(cache_key.clone()).or_default().clone()
+    };
+    let _reading = key_lock.lock().await;
+    if let Some(result) = cached() {
+        return result;
+    }
+    let read = read_lookup(settings, cwd, details).await.ok();
+    if let Some(latest) = read.as_ref().and_then(|found| found.latest.as_ref()) {
+        crate::forge::pr_reads::note_lookup_state(latest);
+    }
+    let mut caches = lock();
+    let ttl = match &read {
+        Some(found) => {
+            caches.failure_streaks.remove(&cache_key);
+            if found
+                .latest
+                .as_ref()
+                .is_some_and(|pr| pr["state"] == "open")
+            {
+                PR_LOOKUP_CACHE_TTL
+            } else {
+                PR_LOOKUP_NO_OPEN_PR_CACHE_TTL
+            }
+        }
+        None => {
+            let streak = caches.failure_streaks.get(&cache_key).copied().unwrap_or(0) + 1;
+            bounded_insert(&mut caches.failure_streaks, cache_key.clone(), streak);
+            failure_ttl(streak)
+        }
+    };
+    bounded_insert(
+        &mut caches.lookups,
+        cache_key,
+        (Instant::now() + ttl, read.clone()),
+    );
+    read
+}
+
+fn cache_key_of(
+    cwd: &str,
+    branch: &str,
+    upstream_ref: Option<&str>,
+    default_branch: Option<&str>,
+    local_branch_exists: bool,
+    remote_name: Option<&str>,
+) -> String {
+    let epoch = lock().epochs.get(cwd).copied().unwrap_or(0);
+    [
+        cwd,
+        branch,
+        upstream_ref.unwrap_or_default(),
+        default_branch.unwrap_or_default(),
+        if local_branch_exists { "1" } else { "0" },
+        if local_branch_exists {
+            ""
+        } else {
+            remote_name.unwrap_or_default()
+        },
+        &epoch.to_string(),
+    ]
+    .join("\0")
+}
+
+/// `pullRequestRepositoryKey`: the repository a change request URL names.
+fn repository_key_of(url: &str) -> Option<String> {
+    let parsed = crate::mcp::tools::pull_requests::parse_change_request_url(url)?;
+    let authority = parsed.authority.as_deref().unwrap_or(&parsed.host);
+    Some(crate::forge::identity::repository_key_from_remote(
+        &format!("https://{authority}/{}", parsed.repository),
+    ))
+}
+
+/// `GitManager.branchPullRequest` (`lookupBranchPullRequest`): the change request a branch's
+/// head names, read through the status lookup's cache. `refresh` asks the host again.
+pub async fn branch_pull_request(
+    settings: &Value,
+    cwd: &str,
+    branch: &str,
+    refresh: bool,
+) -> Result<Option<Value>, String> {
+    let remotes = driver::list_remote_names(cwd, &[]).await;
+    let Some(first_remote) = remotes.first().cloned() else {
+        return Ok(None);
+    };
+    let expected = format!("refs/heads/{branch}");
+    let branch_ref = driver::stdout(
+        "GitManager.branchPullRequest.branchRef",
+        cwd,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(upstream:short)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(objectname)",
+            &expected,
+        ],
+        false,
+    )
+    .await
+    .unwrap_or_default();
+    let exact = branch_ref
+        .split('\n')
+        .find(|line| line.split('\0').next() == Some(expected.as_str()));
+    let parts: Vec<&str> = exact.map(|l| l.split('\0').collect()).unwrap_or_default();
+    let part = |i: usize| parts.get(i).copied().unwrap_or_default();
+    let local_branch_exists = !part(0).is_empty();
+    let mut upstream_ref = None;
+    let mut remote_name: Option<String> = None;
+    if !part(1).is_empty() {
+        if part(2).is_empty() || part(3).is_empty() {
+            return Err(format!("Saved upstream for {branch} is incomplete."));
+        }
+        if part(2) != "." {
+            remote_name = Some(part(2).to_owned());
+            upstream_ref = Some(format!(
+                "{}/{}",
+                part(2),
+                part(3).strip_prefix("refs/heads/").unwrap_or(part(3))
+            ));
+        }
+    } else if !local_branch_exists {
+        let tracking = driver::stdout(
+            "GitManager.branchPullRequest.remoteTrackingRefs",
+            cwd,
+            &["for-each-ref", "--format=%(refname)", "refs/remotes"],
+            false,
+        )
+        .await
+        .unwrap_or_default();
+        let refs: Vec<&str> = tracking.split('\n').map(driver::trim_ascii).collect();
+        let matching: Vec<&String> = remotes
+            .iter()
+            .filter(|r| refs.contains(&format!("refs/remotes/{r}/{branch}").as_str()))
+            .collect();
+        if matching.len() > 1 {
+            return Err(format!(
+                "Multiple remotes track {branch}. Its pull request is ambiguous."
+            ));
+        }
+        if let Some(remote) = matching.first() {
+            remote_name = Some((*remote).clone());
+            upstream_ref = Some(format!("{remote}/{branch}"));
+        }
+    }
+    let default_remote = if remotes.iter().any(|r| r == "origin") {
+        "origin".to_owned()
+    } else {
+        first_remote
+    };
+    let default_branch = driver::resolve_default_branch_name(cwd, &default_remote, &[]).await;
+    let cache_key = cache_key_of(
+        cwd,
+        branch,
+        upstream_ref.as_deref(),
+        default_branch.as_deref(),
+        local_branch_exists,
+        // Only a branch read from its remote-tracking ref is keyed by that remote.
+        remote_name.as_deref().filter(|_| !local_branch_exists),
+    );
+    if refresh {
+        let mut caches = lock();
+        if caches
+            .lookups
+            .get(&cache_key)
+            .is_some_and(|(expires, found)| Instant::now() < *expires && found.is_some())
+        {
+            caches.lookups.remove(&cache_key);
+        }
+    }
+    let details = Details {
+        branch: branch.to_owned(),
+        upstream_ref,
+        default_branch: default_branch.clone(),
+    };
+    let Some(found) = cached_read(settings, cwd, &details, cache_key).await else {
+        return Err(format!("The pull request lookup for {branch} failed."));
+    };
+    let Some(latest) = found.latest else {
+        return Ok(None);
+    };
+    let on_default = match &default_branch {
+        Some(default) => branch == default,
+        None => branch == "main" || branch == "master",
+    };
+    if on_default && latest["state"] != "open" {
+        return Ok(None);
+    }
+    let mut pr = to_status_pr(&latest);
+    pr["closedAt"] = latest.get("closedAt").cloned().unwrap_or(Value::Null);
+    pr["mergedAt"] = latest.get("mergedAt").cloned().unwrap_or(Value::Null);
+    pr["headSha"] = latest.get("headSha").cloned().unwrap_or(Value::Null);
+    pr["repositoryKey"] = latest["url"]
+        .as_str()
+        .and_then(repository_key_of)
+        .map_or(Value::Null, Value::String);
+    Ok(Some(pr))
+}
+
 /// `lookupStatusPr`: the status's `pr` and the head commit it was read at.
 pub async fn lookup(
     settings: &Value,
@@ -465,57 +687,15 @@ pub async fn lookup(
     };
     // Upstream changes must not orphan the same branch's fallback value.
     let branch_key = format!("{cwd}\0{branch}");
-    let epoch = lock().epochs.get(cwd).copied().unwrap_or(0);
-    let cache_key = [
+    let cache_key = cache_key_of(
         cwd,
         &branch,
-        details.upstream_ref.as_deref().unwrap_or_default(),
-        details.default_branch.as_deref().unwrap_or_default(),
-        "1",
-        "",
-        &epoch.to_string(),
-    ]
-    .join("\0");
-    let cached = {
-        let caches = lock();
-        caches
-            .lookups
-            .get(&cache_key)
-            .filter(|(expires, _)| Instant::now() < *expires)
-            .map(|(_, result)| result.clone())
-    };
-    let result = match cached {
-        Some(result) => result,
-        None => {
-            let read = read_lookup(settings, cwd, &lookup_details).await.ok();
-            let mut caches = lock();
-            let ttl = match &read {
-                Some(found) => {
-                    caches.failure_streaks.remove(&cache_key);
-                    if found
-                        .latest
-                        .as_ref()
-                        .is_some_and(|pr| pr["state"] == "open")
-                    {
-                        PR_LOOKUP_CACHE_TTL
-                    } else {
-                        PR_LOOKUP_NO_OPEN_PR_CACHE_TTL
-                    }
-                }
-                None => {
-                    let streak = caches.failure_streaks.get(&cache_key).copied().unwrap_or(0) + 1;
-                    bounded_insert(&mut caches.failure_streaks, cache_key.clone(), streak);
-                    failure_ttl(streak)
-                }
-            };
-            bounded_insert(
-                &mut caches.lookups,
-                cache_key,
-                (Instant::now() + ttl, read.clone()),
-            );
-            read
-        }
-    };
+        details.upstream_ref.as_deref(),
+        details.default_branch.as_deref(),
+        true,
+        None,
+    );
+    let result = cached_read(settings, cwd, &lookup_details, cache_key).await;
     match result {
         Some(found) => {
             // Merged/closed matches are usually reverse-merge history, not the thread's PR.

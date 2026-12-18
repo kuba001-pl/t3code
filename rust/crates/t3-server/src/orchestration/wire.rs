@@ -156,7 +156,7 @@ fn utf16_slice(text: &str, start: usize, end: usize) -> String {
     String::from_utf16_lossy(&units[start.min(end)..end])
 }
 
-fn command_indicates_failure(item: &Value) -> bool {
+pub(crate) fn command_indicates_failure(item: &Value) -> bool {
     if let Some(exit_code) = item.get("exitCode").filter(|code| !code.is_null()) {
         return exit_code.as_i64() != Some(0);
     }
@@ -477,7 +477,10 @@ fn read_mcp_app(value: Option<&Value>) -> Option<Value> {
 
 /// `compactDynamicToolOutput`: the few result fields clients render inline.
 #[allow(clippy::too_many_lines)]
-fn compact_dynamic_tool_output(value: Option<&Value>, tool_name: Option<&str>) -> Option<Value> {
+pub(crate) fn compact_dynamic_tool_output(
+    value: Option<&Value>,
+    tool_name: Option<&str>,
+) -> Option<Value> {
     let reads_thread = resolve_t3_tool(tool_name) == Some("t3_thread_read");
     let mut budget = ReadBudget {
         remaining_bytes: if reads_thread {

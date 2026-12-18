@@ -895,6 +895,7 @@ pub async fn detail(state: &SharedState, reference: &Ref) -> Result<Value, Value
     if let Some((at, value)) = details().lock().expect("details").get(&key).cloned()
         && now - at < ttl(&value)
     {
+        super::pr_reads::note_detail_reading(&key, reference, &value);
         return Ok(value);
     }
     let settings = crate::forge::settings(state);
@@ -926,6 +927,7 @@ pub async fn detail(state: &SharedState, reference: &Ref) -> Result<Value, Value
         .entry(key.clone())
         .or_insert((observed_at, checks));
     super::pr_reads::note_state(&key, &value["state"]);
+    super::pr_reads::note_detail_reading(&key, reference, &value);
     details()
         .lock()
         .expect("details")

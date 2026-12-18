@@ -1075,6 +1075,25 @@ pub async fn force_stop(state: &SharedState, caller: &Caller, args: &Value) -> T
     }
 }
 
+/// `t3_workflow_stop`.
+pub async fn workflow_stop(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
+    use crate::orchestration::force_stop::{StopWorkflowError, stop_workflow};
+    let thread_id = str_field(args, "threadId").unwrap_or_default().to_owned();
+    access::writes_threads(state, caller, &[Some(&thread_id)]).await?;
+    let subagent_id = str_field(args, "subagentId").unwrap_or_default();
+    match stop_workflow(&state.orchestrator, &thread_id, subagent_id).await {
+        Ok(()) => ok(json!({})),
+        Err(error) => Err(failure(
+            if error == StopWorkflowError::Unavailable {
+                "orchestration_error"
+            } else {
+                "invalid_request"
+            },
+            error.message(),
+        )),
+    }
+}
+
 async fn latest_sequence(state: &SharedState) -> i64 {
     state
         .read(|connection| {

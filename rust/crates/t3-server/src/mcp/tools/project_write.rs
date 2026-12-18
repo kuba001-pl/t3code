@@ -55,7 +55,7 @@ fn real_path(path: &str) -> String {
 }
 
 /// `discoverFolders`: the repositories found inside the project's folder.
-fn discover_folders(root: &str) -> Vec<Value> {
+pub(crate) fn discover_folders(root: &str) -> Vec<Value> {
     let Ok(scan) = crate::workspace::projects::scan_folders(root, usize::MAX) else {
         return Vec::new();
     };
@@ -75,7 +75,7 @@ fn discover_folders(root: &str) -> Vec<Value> {
 }
 
 /// `mergeProjectFolders`.
-fn merge_folders(discovered: Vec<Value>, tracked: &[Value]) -> Vec<Value> {
+pub(crate) fn merge_folders(discovered: Vec<Value>, tracked: &[Value]) -> Vec<Value> {
     let added: Vec<Value> = tracked
         .iter()
         .filter(|folder| {

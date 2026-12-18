@@ -550,6 +550,18 @@ fn pauses() -> &'static Mutex<HashMap<String, i64>> {
     PAUSES.get_or_init(Default::default)
 }
 
+/// The latest rate-limit reset any credential on `host` waits for.
+pub fn paused_until(host: &str) -> Option<i64> {
+    let prefix = format!("{}\u{0}", normalize_host(host));
+    pauses()
+        .lock()
+        .expect("pauses")
+        .iter()
+        .filter(|(key, _)| key.starts_with(&prefix))
+        .map(|(_, until)| *until)
+        .max()
+}
+
 fn names_limit(text: &str) -> bool {
     let lower = text.to_lowercase();
     lower.contains("rate limit") || lower.contains("abuse detection mechanism")

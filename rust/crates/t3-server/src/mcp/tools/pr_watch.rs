@@ -137,7 +137,17 @@ async fn set_watching(
             number: target.key.number,
             expected_account_id: None,
         };
-        let read = match crate::forge::pr_reads::summary(state, &reference).await {
+        let read = match crate::forge::pr_reads::summary_with(
+            state,
+            &reference,
+            crate::forge::pr_reads::SummaryOptions {
+                recover_transient_failure: false,
+                bypass_cache: true,
+                allow_stale: false,
+            },
+        )
+        .await
+        {
             Ok(read) => Some(read),
             // Host and transport errors can recover while the watch is active.
             Err(error) if error["_tag"] == "PullRequestOperationError" => None,

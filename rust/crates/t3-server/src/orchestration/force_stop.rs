@@ -511,6 +511,115 @@ struct Target {
     provider_turn: Option<Value>,
 }
 
+/// `OrchestrationV2StopWorkflowError.reason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopWorkflowError {
+    NotRunning,
+    Unsupported,
+    Unavailable,
+}
+
+impl StopWorkflowError {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::NotRunning => "not-running",
+            Self::Unsupported => "unsupported",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NotRunning => "This workflow is no longer running.",
+            Self::Unsupported => "This provider cannot stop a workflow.",
+            Self::Unavailable => "This workflow has no live provider task.",
+        }
+    }
+}
+
+/// `ThreadManagementService.stopWorkflow`. The Claude adapter here has no task stop, so a live
+/// workflow ends as `unsupported`, as a Node runtime without `stopTask` does.
+pub async fn stop_workflow(
+    orchestrator: &Orchestrator,
+    thread_id: &str,
+    subagent_id: &str,
+) -> Result<(), StopWorkflowError> {
+    type Records = (Value, Vec<Value>, Vec<Value>, Vec<Value>);
+    let lock = orchestrator.engine.thread_lock(thread_id);
+    let _guard = lock.lock().await;
+    let id = thread_id.to_owned();
+    let (thread, subagents, runs, provider_threads): Records = orchestrator
+        .engine
+        .read(move |connection| -> rusqlite::Result<Option<Records>> {
+            let Some(thread) = read_payload(
+                connection,
+                "orchestration_v2_projection_threads",
+                "thread_id",
+                &id,
+            )?
+            else {
+                return Ok(None);
+            };
+            let load = |table: &str| {
+                thread_rows(connection, table, &id)
+                    .map_err(|error| rusqlite::Error::InvalidParameterName(error.0))
+            };
+            Ok(Some((
+                thread,
+                load("orchestration_v2_projection_subagents")?,
+                load("orchestration_v2_projection_runs")?,
+                load("orchestration_v2_projection_provider_threads")?,
+            )))
+        })
+        .await
+        .ok()
+        .flatten()
+        .ok_or(StopWorkflowError::Unavailable)?;
+    if !thread["deletedAt"].is_null() {
+        return Err(StopWorkflowError::Unavailable);
+    }
+    let task = subagents
+        .iter()
+        .find(|task| str_field(task, "id") == Some(subagent_id))
+        .filter(|task| {
+            str_field(task, "threadId") == Some(thread_id)
+                && !task["workflow"].is_null()
+                && status(task) == "running"
+        })
+        .ok_or(StopWorkflowError::NotRunning)?;
+    if str_field(task, "origin") != Some("provider_native")
+        || str_field(task, "driver") != Some("claudeAgent")
+    {
+        return Err(StopWorkflowError::Unsupported);
+    }
+    let provider_thread_id = str_field(task, "providerThreadId").or_else(|| {
+        runs.iter()
+            .find(|run| str_field(run, "id") == str_field(task, "runId"))
+            .and_then(|run| str_field(run, "providerThreadId"))
+    });
+    let session = provider_threads
+        .iter()
+        .find(|candidate| {
+            provider_thread_id.is_some()
+                && str_field(candidate, "id") == provider_thread_id
+                && str_field(candidate, "appThreadId") == Some(thread_id)
+                && str_field(candidate, "providerInstanceId")
+                    == str_field(task, "providerInstanceId")
+                && str_field(candidate, "driver") == str_field(task, "driver")
+        })
+        .and_then(|candidate| str_field(candidate, "providerSessionId"));
+    let task_id = task["nativeTaskRef"]["nativeId"]
+        .as_str()
+        .unwrap_or_default();
+    let Some(session) = session.filter(|_| !task_id.is_empty()) else {
+        return Err(StopWorkflowError::Unavailable);
+    };
+    if !orchestrator.providers.is_live(session).await {
+        return Err(StopWorkflowError::Unavailable);
+    }
+    Err(StopWorkflowError::Unsupported)
+}
+
 /// `ThreadManagementService.forceStopThread`. The settlement is committed before the kill, so the
 /// killed turn finds its run already settled and only writes its terminal update.
 pub async fn force_stop(

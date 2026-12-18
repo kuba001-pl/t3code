@@ -411,6 +411,12 @@ async fn resolve_root(root: &str, bare: bool) -> Option<Value> {
     Some(build_identity(&name, &url, origin.as_deref(), root))
 }
 
+/// `resolve(cwd, { refresh: true })`: reads the remotes again instead of the cached identity.
+pub async fn resolve_fresh(cwd: &str) -> Option<Value> {
+    cache().lock().expect("identity cache").remove(cwd);
+    resolve(cwd).await
+}
+
 /// `resolve(cwd)`: cached 15 minutes when found, a minute when not.
 pub async fn resolve(cwd: &str) -> Option<Value> {
     let now = crate::time::now_ms();

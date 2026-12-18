@@ -304,6 +304,19 @@ async fn invalidate(state: &SharedState, payload: &Value) {
     invalidate_reference(state, reference, "invalidate").await;
 }
 
+/// `PullRequestService.invalidate({ reference })` for one reference.
+pub(crate) async fn invalidate_ref(state: &SharedState, reference: &super::pr_reads::Ref) {
+    let mut payload = json!({
+        "projectId": reference.project_id,
+        "repository": reference.repository,
+        "number": reference.number,
+    });
+    if let Some(host) = &reference.host {
+        payload["host"] = json!(host);
+    }
+    invalidate_reference(state, &payload, "invalidate").await;
+}
+
 /// `invalidateRefAndEmit(ref, "mutation", { bumpListings: true })` after a write that may have
 /// reached the host.
 pub async fn refresh_after_mutation(state: &SharedState, reference: &Value) {
@@ -349,8 +362,8 @@ async fn invalidate_reference(state: &SharedState, reference: &Value, reason: &s
             if let Some(number) = reference["number"].as_u64() {
                 let key =
                     super::pr_reads::ref_key(project_id, Some(&project.host), &repository, number);
-                super::pr_reads::forget_stacks(Some(&key));
-                super::pr_detail::forget(Some(&key));
+                // Bumps the reference's epoch, so held and cached summaries are read again.
+                super::pr_reads::invalidate(&key);
                 super::pr_activity::forget(Some(&key));
                 super::pr_checks::forget_diffs(Some(&key));
             }
@@ -479,7 +492,17 @@ pub async fn dispatch(
                     "pullRequests.routing" => super::pr_reads::routing(state, &reference).await,
                     "pullRequests.preview" => super::pr_reads::preview(state, &reference).await,
                     "pullRequests.stack" => super::pr_reads::stack(state, &reference).await,
-                    _ => super::pr_reads::summary(state, &reference).await,
+                    _ => {
+                        super::pr_reads::summary_with(
+                            state,
+                            &reference,
+                            super::pr_reads::SummaryOptions {
+                                allow_stale: payload["allowStale"] != false,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                    }
                 }
             }
             .await;
