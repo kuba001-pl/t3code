@@ -143,12 +143,11 @@ fn new_watch(existing: &Value, cmd: &Cmd<'_>, started_at: &str) -> Value {
         }
     }
     match ended {
-        Some(ended) => match ended.get("awaitingBaseline") {
-            Some(value) => {
+        Some(ended) => {
+            if let Some(value) = ended.get("awaitingBaseline") {
                 watch.insert("awaitingBaseline".into(), value.clone());
             }
-            None => {}
-        },
+        }
         None => {
             watch.insert("awaitingBaseline".into(), json!("all"));
         }
@@ -255,12 +254,8 @@ pub fn decide(connection: &Connection, cmd: &Cmd<'_>, now: &str) -> Result<Plan,
                     })
                     .collect(),
             );
-            plan.events.push(thread_event(
-                tid,
-                "thread.pull-request-synced",
-                now,
-                next,
-            ));
+            plan.events
+                .push(thread_event(tid, "thread.pull-request-synced", now, next));
             Ok(plan)
         }
         "thread.pull-request-link.sync" => {
@@ -338,7 +333,7 @@ pub fn decide(connection: &Connection, cmd: &Cmd<'_>, now: &str) -> Result<Plan,
             } else {
                 linked.clone()
             };
-            let Some(index) = links.iter().position(|link| visible(link)) else {
+            let Some(index) = links.iter().position(visible) else {
                 return if is_watch {
                     Ok(thread_plan(tid, now, thread))
                 } else {
@@ -389,12 +384,8 @@ pub fn decide(connection: &Connection, cmd: &Cmd<'_>, now: &str) -> Result<Plan,
             next["pullRequests"] = Value::Array(next_links);
             if is_watch {
                 next["updatedAt"] = json!(now);
-                plan.events.push(thread_event(
-                    tid,
-                    "thread.pull-request-synced",
-                    now,
-                    next,
-                ));
+                plan.events
+                    .push(thread_event(tid, "thread.pull-request-synced", now, next));
             } else {
                 let instance = str_field(&thread, "providerInstanceId").map(str::to_owned);
                 plan.events.push(
@@ -424,18 +415,18 @@ fn fold_duplicates(links: &[Value], index: usize) -> (Vec<Value>, usize) {
     if duplicates.is_empty() {
         return (links.to_vec(), index);
     }
-    let group: Vec<usize> = std::iter::once(index).chain(duplicates.iter().copied()).collect();
+    let group: Vec<usize> = std::iter::once(index)
+        .chain(duplicates.iter().copied())
+        .collect();
     let kept = group
         .iter()
         .copied()
         .find(|i| !dismissed(&links[*i]))
         .unwrap_or(index);
     let kept_watch = links[kept].get("watch").cloned();
-    let watch = kept_watch.clone().or_else(|| {
-        group
-            .iter()
-            .find_map(|i| links[*i].get("watch").cloned())
-    });
+    let watch = kept_watch
+        .clone()
+        .or_else(|| group.iter().find_map(|i| links[*i].get("watch").cloned()));
     let survivor = if watch == kept_watch {
         links[kept].clone()
     } else {

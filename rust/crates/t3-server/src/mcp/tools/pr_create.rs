@@ -6,11 +6,11 @@
 
 use serde_json::{Value, json};
 
+use super::ok;
 use super::pull_requests::{
     CHILD_PULL_REQUEST_REPORT_NEXT, Target, dispatch, is_linked, links, project_identity,
     require_thread, resolve_target, text,
 };
-use super::ok;
 use crate::SharedState;
 use crate::mcp::{Caller, ToolResult};
 use crate::vcs::driver::{self, Opts};
@@ -26,7 +26,9 @@ fn forge_error(detail: &str) -> Value {
 
 /// A `GitManagerError` from `createPullRequest`, as its message reads.
 fn manager_error(detail: &str) -> Value {
-    forge_error(&format!("Git manager failed in createPullRequest: {detail}"))
+    forge_error(&format!(
+        "Git manager failed in createPullRequest: {detail}"
+    ))
 }
 
 async fn git_stdout(cwd: &str, args: &[&str]) -> Option<String> {
@@ -42,7 +44,11 @@ async fn worktree_of_branch(cwd: &str, branch: &str) -> Result<String, Value> {
     let ref_name = format!("refs/heads/{branch}");
     let listed = git_stdout(
         cwd,
-        &["for-each-ref", "--format=%(refname)%00%(worktreepath)%00", &ref_name],
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(worktreepath)%00",
+            &ref_name,
+        ],
     )
     .await
     .unwrap_or_default();
@@ -96,8 +102,11 @@ async fn has_push_hooks(cwd: &str) -> bool {
     git_stdout(cwd, &["config", "--get-regexp", r"^hook\..*\.event$"])
         .await
         .is_some_and(|out| {
-            out.lines()
-                .any(|line| PUSH_HOOK_NAMES.iter().any(|name| line.ends_with(&format!(" {name}"))))
+            out.lines().any(|line| {
+                PUSH_HOOK_NAMES
+                    .iter()
+                    .any(|name| line.ends_with(&format!(" {name}")))
+            })
         })
 }
 
@@ -138,7 +147,9 @@ async fn open(
             .map_err(|f| forge_error(&f.message))?;
         push = crate::vcs::push::push_current_branch(cwd, Some(branch), head, None)
             .await
-            .map_err(|cause| manager_error(&format!("Could not push {branch}: {}", cause.detail)))?;
+            .map_err(|cause| {
+                manager_error(&format!("Could not push {branch}: {}", cause.detail))
+            })?;
         if push["status"] == "pushed" {
             crate::vcs::pr_step::share_branch_base(state, cwd, branch).await;
         }
@@ -191,7 +202,9 @@ async fn open(
             if details.branch.is_none() || (push.is_null() && !details.has_upstream) {
                 return Err(forge_error(&failure.message));
             }
-            let named = push["branch"].as_str().filter(|_| push["status"] == "pushed");
+            let named = push["branch"]
+                .as_str()
+                .filter(|_| push["status"] == "pushed");
             let push_state = if push.is_null() {
                 Value::Null
             } else if push["status"] == "pushed" {
@@ -212,10 +225,11 @@ pub async fn pull_request_create(state: &SharedState, caller: &Caller, args: &Va
     super::access::writing_caller(state, caller).await?;
     let thread = require_thread(state, caller, None, "PullRequestForgeError").await?;
     let project_id = thread["projectId"].as_str().unwrap_or_default().to_owned();
-    let Some(row) = crate::forge::pull_requests::project_rows(state, Some(&[project_id.clone()]))
-        .await
-        .into_iter()
-        .next()
+    let Some(row) =
+        crate::forge::pull_requests::project_rows(state, Some(std::slice::from_ref(&project_id)))
+            .await
+            .into_iter()
+            .next()
     else {
         return Err(json!({"_tag": "PullRequestProjectNotFoundError", "repository": ""}));
     };

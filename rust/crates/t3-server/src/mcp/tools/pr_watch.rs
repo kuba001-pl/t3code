@@ -30,7 +30,11 @@ fn watch_failed() -> Value {
 
 /// `requireThread`: a missing or deleted thread is `PullRequestWatchThreadNotFoundError`, which
 /// the toolkit answers as the thread tools do.
-async fn require_thread(state: &SharedState, caller: &Caller, thread_id: &str) -> Result<Value, Value> {
+async fn require_thread(
+    state: &SharedState,
+    caller: &Caller,
+    thread_id: &str,
+) -> Result<Value, Value> {
     match access::shell(state, thread_id).await {
         Ok(Some(shell)) if shell["deletedAt"].is_null() => Ok(shell),
         Ok(_) => Err(access::thread_not_found(
@@ -51,7 +55,11 @@ pub async fn watch_pull_request(state: &SharedState, caller: &Caller, args: &Val
     set_watching(state, caller, args, true).await
 }
 
-pub async fn unwatch_pull_request(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
+pub async fn unwatch_pull_request(
+    state: &SharedState,
+    caller: &Caller,
+    args: &Value,
+) -> ToolResult {
     set_watching(state, caller, args, false).await
 }
 
@@ -112,7 +120,11 @@ async fn set_watching(
         out["next"] = json!(already_ended_next(ended));
         ok(out)
     };
-    if watching && before.as_ref().is_some_and(|b| b["snapshot"]["state"] == "merged") {
+    if watching
+        && before
+            .as_ref()
+            .is_some_and(|b| b["snapshot"]["state"] == "merged")
+    {
         return already_ended("merged");
     }
     let mut checks_pending_at_start = None;
@@ -189,7 +201,10 @@ async fn set_watching(
     if let Some(until) = &snoozed_until {
         out["snoozedUntil"] = json!(until);
     }
-    if checks_state_at_start.as_ref().is_some_and(|s| s == "passing") {
+    if checks_state_at_start
+        .as_ref()
+        .is_some_and(|s| s == "passing")
+    {
         out["next"] = json!(CHECKS_ALREADY_PASSED_WATCH_NEXT);
     } else if let Some(until) = &snoozed_until {
         out["next"] = json!(snoozed_unwatch_next(until));

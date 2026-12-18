@@ -49,7 +49,11 @@ struct Entry {
 fn link_key(link: &Value) -> String {
     format!(
         "{}/{}#{}",
-        link["host"].as_str().unwrap_or_default().trim().to_lowercase(),
+        link["host"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase(),
         link["repository"]
             .as_str()
             .unwrap_or_default()
@@ -261,10 +265,14 @@ async fn sweep(state: &SharedState, requested_only: bool) {
         async move {
             if sync_group(state, key, entries, now).await.is_err() {
                 let mut held = held().lock().expect("pr sync");
-                let backoff = held.failed_reads.get(key).map_or(FAILED_READ_BACKOFF_MS, |(_, b)| {
-                    (b * 2).min(SLOW_SYNC_INTERVAL_MS)
-                });
-                held.failed_reads.insert(key.clone(), (now + backoff, backoff));
+                let backoff = held
+                    .failed_reads
+                    .get(key)
+                    .map_or(FAILED_READ_BACKOFF_MS, |(_, b)| {
+                        (b * 2).min(SLOW_SYNC_INTERVAL_MS)
+                    });
+                held.failed_reads
+                    .insert(key.clone(), (now + backoff, backoff));
             }
         }
     });
@@ -355,17 +363,30 @@ fn avatar_identity(avatar: &Value) -> Value {
 fn fields_equal(left: &Value, right: &Map<String, Value>) -> bool {
     let r = |key: &str| right.get(key).cloned().unwrap_or(Value::Null);
     let l = |key: &str| left.get(key).cloned().unwrap_or(Value::Null);
-    ["state", "title", "headBranch", "baseBranch", "isDraft", "updatedAt"]
-        .iter()
-        .all(|k| left.get(*k) == right.get(*k))
+    [
+        "state",
+        "title",
+        "headBranch",
+        "baseBranch",
+        "isDraft",
+        "updatedAt",
+    ]
+    .iter()
+    .all(|k| left.get(*k) == right.get(*k))
         && ["closedAt", "mergedAt", "reviewDecision", "checksState"]
             .iter()
             .all(|k| l(k) == r(k))
         && l("author")["login"] == r("author")["login"]
         && avatar_identity(&l("author")["avatarUrl"]) == avatar_identity(&r("author")["avatarUrl"])
-        && ["additions", "deletions", "changedFiles", "mergeability", "rebaseRequired"]
-            .iter()
-            .all(|k| left.get(*k) == right.get(*k))
+        && [
+            "additions",
+            "deletions",
+            "changedFiles",
+            "mergeability",
+            "rebaseRequired",
+        ]
+        .iter()
+        .all(|k| left.get(*k) == right.get(*k))
 }
 
 /// `stacksEqual`.
@@ -380,7 +401,9 @@ fn stacks_equal(left: &Value, right: &Value) -> bool {
         .all(|k| left.get(*k) == right.get(*k))
         && a.len() == b.len()
         && a.iter().zip(&b).all(|(x, y)| {
-            x["number"] == y["number"] && x["headBranch"] == y["headBranch"] && x["state"] == y["state"]
+            x["number"] == y["number"]
+                && x["headBranch"] == y["headBranch"]
+                && x["state"] == y["state"]
         })
 }
 
@@ -440,7 +463,10 @@ async fn sync_group(
     };
     let (refresh_requested, retry) = {
         let held = held().lock().expect("pr sync");
-        (held.requested.contains(key), held.retry_stacks.contains(key))
+        (
+            held.requested.contains(key),
+            held.retry_stacks.contains(key),
+        )
     };
     let missing_merged_at = entries.iter().any(|e| {
         e.link["snapshot"]["state"] == "merged" && e.link["snapshot"]["mergedAt"].is_null()
@@ -484,8 +510,8 @@ async fn sync_group(
                         && !(e.link["stack"].is_null() && stack.is_null())
                 })
         });
-    let known_unstacked =
-        summary_stack.is_some_and(Value::is_null) && entries.iter().all(|e| e.link["stack"].is_null());
+    let known_unstacked = summary_stack.is_some_and(Value::is_null)
+        && entries.iter().all(|e| e.link["stack"].is_null());
     if needs_stack {
         held().lock().expect("pr sync").retry_stacks.remove(key);
     }
@@ -509,7 +535,11 @@ async fn sync_group(
         }
     };
     if needs_stack && fetched.is_none() {
-        held().lock().expect("pr sync").retry_stacks.insert(key.to_owned());
+        held()
+            .lock()
+            .expect("pr sync")
+            .retry_stacks
+            .insert(key.to_owned());
         return Ok(());
     }
     {
@@ -520,11 +550,22 @@ async fn sync_group(
     }
     let synced_at = crate::time::format_iso(crate::time::now_ms());
     for entry in entries {
-        if sync_entry(state, entry, &fields, fetched.as_ref(), &summary, &synced_at)
-            .await
-            .is_err()
+        if sync_entry(
+            state,
+            entry,
+            &fields,
+            fetched.as_ref(),
+            &summary,
+            &synced_at,
+        )
+        .await
+        .is_err()
         {
-            held().lock().expect("pr sync").retry_stacks.insert(key.to_owned());
+            held()
+                .lock()
+                .expect("pr sync")
+                .retry_stacks
+                .insert(key.to_owned());
         }
     }
     Ok(())
@@ -540,14 +581,19 @@ async fn sync_entry(
 ) -> Result<(), ()> {
     let thread_id = entry.thread["id"].as_str().unwrap_or_default();
     let link = &entry.link;
-    let fields = with_known_mergeability(&link["snapshot"], host_fields.clone(), &summary["provider"]);
+    let fields =
+        with_known_mergeability(&link["snapshot"], host_fields.clone(), &summary["provider"]);
     let next_stack = fetched.cloned().unwrap_or_else(|| link["stack"].clone());
     let url = host_url_for(link, summary);
     let changed = url.is_some()
         || link["snapshot"].is_null()
         || !fields_equal(&link["snapshot"], &fields)
         || !stacks_equal(&link["stack"], &next_stack);
-    let host = link["host"].as_str().unwrap_or_default().trim().to_lowercase();
+    let host = link["host"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
     let number = link["number"].as_u64().unwrap_or_default();
     if unsettled(&entry.thread)
         && let Some(layers) = fetched.and_then(|s| s["layers"].as_array())
@@ -560,7 +606,8 @@ async fn sync_entry(
             let Some(layer_number) = layer["number"].as_u64() else {
                 continue;
             };
-            let layer_key = json!({"host": host, "repository": link["repository"], "number": layer_number});
+            let layer_key =
+                json!({"host": host, "repository": link["repository"], "number": layer_number});
             if present.iter().any(|p| link_key(p) == link_key(&layer_key)) {
                 continue;
             }
@@ -578,7 +625,11 @@ async fn sync_entry(
                 "url": layer_url,
                 "source": "stack",
             });
-            state.orchestrator.dispatch_json(command).await.map_err(drop)?;
+            state
+                .orchestrator
+                .dispatch_json(command)
+                .await
+                .map_err(drop)?;
         }
     }
     if changed {
@@ -597,7 +648,11 @@ async fn sync_entry(
         }
         command["snapshot"] = Value::Object(snapshot);
         command["stack"] = next_stack;
-        state.orchestrator.dispatch_json(command).await.map_err(drop)?;
+        state
+            .orchestrator
+            .dispatch_json(command)
+            .await
+            .map_err(drop)?;
     }
     Ok(())
 }

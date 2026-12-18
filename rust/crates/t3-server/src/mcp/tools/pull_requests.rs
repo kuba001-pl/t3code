@@ -490,7 +490,11 @@ pub(super) fn command_id(tag: &str, thread_id: &str) -> String {
     format!("server:{tag}:{thread_id}:{}", uuid::Uuid::new_v4())
 }
 
-pub(super) async fn dispatch(state: &SharedState, command: Value, failure: &str) -> Result<(), Value> {
+pub(super) async fn dispatch(
+    state: &SharedState,
+    command: Value,
+    failure: &str,
+) -> Result<(), Value> {
     state
         .orchestrator
         .dispatch_json(command)

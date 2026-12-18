@@ -29,7 +29,6 @@ fn list_document() -> String {
     )
 }
 
-
 /// Search rejects `first` > 100 with EXCESSIVE_PAGINATION.
 pub const SEARCH_MAX_ROWS: u64 = 100;
 const FALLBACK_MAX_ROWS: u64 = 1_000;

@@ -194,7 +194,11 @@ pub fn forget_diffs(key: Option<&str>) {
 
 /// `PullRequestService.diff` over `getPullRequestDiff`: the whole diff, or the changed files a
 /// page at a time when GitHub refuses or it is too large.
-pub async fn diff(state: &SharedState, reference: &Ref, cursor: Option<&str>) -> Result<Value, Value> {
+pub async fn diff(
+    state: &SharedState,
+    reference: &Ref,
+    cursor: Option<&str>,
+) -> Result<Value, Value> {
     let project = github_project(state, reference).await?;
     let key = format!(
         "{}\u{0}{}",
@@ -265,11 +269,9 @@ async fn diff_uncached(
         Ok(_) => files_page(&settings, &project, number, 1)
             .await
             .map_err(|e| fail(&e)),
-        Err(error @ GitHubError::Response { .. }) => {
-            files_page(&settings, &project, number, 1)
-                .await
-                .map_err(|_| fail(&error))
-        }
+        Err(error @ GitHubError::Response { .. }) => files_page(&settings, &project, number, 1)
+            .await
+            .map_err(|_| fail(&error)),
         Err(error) => Err(fail(&error)),
     }
 }
@@ -314,7 +316,12 @@ fn hunk_starts(line: &str) -> Option<(u64, u64)> {
 
 /// `reviewPositionInPatch`: where a line of `path` sits in a unified patch, with the base path
 /// when the file was renamed.
-pub fn review_position(patch: &str, path: &str, line: u64, side: &str) -> Option<(Value, Option<String>)> {
+pub fn review_position(
+    patch: &str,
+    path: &str,
+    line: u64,
+    side: &str,
+) -> Option<(Value, Option<String>)> {
     let mut old_path: Option<String> = None;
     let mut renamed_from: Option<String> = None;
     let mut in_file = false;
@@ -331,10 +338,11 @@ pub fn review_position(patch: &str, path: &str, line: u64, side: &str) -> Option
         } else if !in_hunks && text.starts_with("--- ") {
             old_path = header_path(text, "a/");
         } else if !in_hunks && text.starts_with("+++ ") {
-            in_file = header_path(text, "b/").or_else(|| old_path.clone()).as_deref() == Some(path);
-            renamed_from = old_path
-                .clone()
-                .filter(|old| in_file && old != path);
+            in_file = header_path(text, "b/")
+                .or_else(|| old_path.clone())
+                .as_deref()
+                == Some(path);
+            renamed_from = old_path.clone().filter(|old| in_file && old != path);
         } else if text.starts_with("@@") {
             let Some((old, new)) = hunk_starts(text) else {
                 continue;
@@ -350,7 +358,10 @@ pub fn review_position(patch: &str, path: &str, line: u64, side: &str) -> Option
                 new_line += 1;
             } else if text.starts_with('-') {
                 if side == "old" && old_line == line {
-                    return Some((json!({"kind": "deleted", "oldLine": old_line}), renamed_from));
+                    return Some((
+                        json!({"kind": "deleted", "oldLine": old_line}),
+                        renamed_from,
+                    ));
                 }
                 old_line += 1;
             } else if text.starts_with(' ') {
@@ -421,7 +432,8 @@ pub fn actions_job_id(url: Option<&str>) -> Option<String> {
     let url = url?;
     static JOB: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static RUN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let job = JOB.get_or_init(|| regex::Regex::new(r"/runs/\d+/jobs?/(\d+)(?:[/?#]|$)").expect("valid"));
+    let job =
+        JOB.get_or_init(|| regex::Regex::new(r"/runs/\d+/jobs?/(\d+)(?:[/?#]|$)").expect("valid"));
     let run = RUN.get_or_init(|| {
         regex::Regex::new(r"^https://[^/]+/[^/]+/[^/]+/runs/(\d+)(?:[/?#]|$)").expect("valid")
     });
@@ -440,7 +452,10 @@ fn tail_log_lines(text: &str, lines: usize) -> (String, bool) {
         return (log, all.len() > lines);
     }
     let mut start = units.len() - LOG_TAIL_MAX_CHARS;
-    if (0xDC00..0xE000).contains(&units[start]) && start > 0 && (0xD800..0xDC00).contains(&units[start - 1]) {
+    if (0xDC00..0xE000).contains(&units[start])
+        && start > 0
+        && (0xD800..0xDC00).contains(&units[start - 1])
+    {
         start += 1;
     }
     (String::from_utf16_lossy(&units[start..]), true)
@@ -490,10 +505,22 @@ async fn rest(
 }
 
 /// A job without a log: its check run's conclusion, output and annotations say why.
-async fn missing_log(settings: &Value, host: &str, root: &str, job: &str, fallback: String) -> String {
+async fn missing_log(
+    settings: &Value,
+    host: &str,
+    root: &str,
+    job: &str,
+    fallback: String,
+) -> String {
     let run_path = format!("{root}/check-runs/{job}");
     let annotations_path = format!("{root}/check-runs/{job}/annotations?per_page=50");
-    let run = rest(settings, host, "readCheckRun", reqwest::Method::GET, &run_path);
+    let run = rest(
+        settings,
+        host,
+        "readCheckRun",
+        reqwest::Method::GET,
+        &run_path,
+    );
     let annotations = rest(
         settings,
         host,
@@ -669,12 +696,35 @@ pub async fn rerun_checks(
             let job = actions_job_id(check["url"].as_str());
             let name = check["name"].clone();
             let Some(job) = job else {
-                return Located { name, job: None, run: None, detail: Some(NOT_A_JOB.into()) };
+                return Located {
+                    name,
+                    job: None,
+                    run: None,
+                    detail: Some(NOT_A_JOB.into()),
+                };
             };
-            match rest(settings, host, "readCheckJob", reqwest::Method::GET, &format!("{root}/jobs/{job}")).await {
+            match rest(
+                settings,
+                host,
+                "readCheckJob",
+                reqwest::Method::GET,
+                &format!("{root}/jobs/{job}"),
+            )
+            .await
+            {
                 Ok(answer) => match answer.body["run_id"].as_f64() {
-                    Some(run) => Located { name, job: Some(job), run: Some(run as u64), detail: None },
-                    None => Located { name, job: Some(job), run: None, detail: Some(NOT_A_JOB.into()) },
+                    Some(run) => Located {
+                        name,
+                        job: Some(job),
+                        run: Some(run as u64),
+                        detail: None,
+                    },
+                    None => Located {
+                        name,
+                        job: Some(job),
+                        run: None,
+                        detail: Some(NOT_A_JOB.into()),
+                    },
                 },
                 Err(error) => Located {
                     name,
@@ -733,7 +783,8 @@ pub async fn rerun_checks(
                         listed
                             .iter()
                             .filter(|job| {
-                                FAILED_CONCLUSIONS.contains(&job["conclusion"].as_str().unwrap_or_default())
+                                FAILED_CONCLUSIONS
+                                    .contains(&job["conclusion"].as_str().unwrap_or_default())
                             })
                             .filter_map(|job| job["id"].as_f64().map(|id| (id as u64).to_string()))
                             .collect()
@@ -742,7 +793,9 @@ pub async fn rerun_checks(
                 Err(_) => HashSet::new(),
             };
             if failed.len() == jobs.len()
-                && jobs.iter().all(|job| failed.contains(job.job.as_deref().unwrap_or_default()))
+                && jobs
+                    .iter()
+                    .all(|job| failed.contains(job.job.as_deref().unwrap_or_default()))
             {
                 match post(format!("{root}/runs/{run}/rerun-failed-jobs")).await {
                     Ok(detail) => {
@@ -755,7 +808,12 @@ pub async fn rerun_checks(
                 continue;
             }
         }
-        match post(format!("{root}/jobs/{}/rerun", first.job.as_deref().unwrap_or_default())).await {
+        match post(format!(
+            "{root}/jobs/{}/rerun",
+            first.job.as_deref().unwrap_or_default()
+        ))
+        .await
+        {
             Ok(detail) => {
                 outcomes.insert(first.job.clone(), detail);
             }

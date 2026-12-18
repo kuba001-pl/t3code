@@ -6,8 +6,7 @@ use base64::Engine as _;
 use serde_json::{Map, Value, json};
 
 use super::pull_requests::{
-    Target, forge_failure, links, project_identity, require_thread, resolve_target,
-    text,
+    Target, forge_failure, links, project_identity, require_thread, resolve_target, text,
 };
 use super::{access, ok};
 use crate::SharedState;
@@ -51,7 +50,9 @@ fn repository_selector(identity: &Value) -> Option<String> {
                 .filter(|part| *part != "_git")
                 .collect();
             name.or_else(|| segments.last().copied().filter(|s| !s.is_empty()))
-                .map(|n| crate::forge::remote::decode_uri_component(n).unwrap_or_else(|| n.to_owned()))
+                .map(|n| {
+                    crate::forge::remote::decode_uri_component(n).unwrap_or_else(|| n.to_owned())
+                })
         }
         _ => display
             .map(str::to_owned)
@@ -77,7 +78,11 @@ async fn workspace_root(state: &SharedState, project_id: &str) -> Option<String>
 
 /// `locate`: the thread's checkout, its project, and the PR the input names (default: the
 /// branch's).
-pub(super) async fn locate(state: &SharedState, caller: &Caller, args: &Value) -> Result<Located, Value> {
+pub(super) async fn locate(
+    state: &SharedState,
+    caller: &Caller,
+    args: &Value,
+) -> Result<Located, Value> {
     let thread = require_thread(state, caller, None, "PullRequestForgeError").await?;
     let project_id = thread["projectId"].as_str().unwrap_or_default().to_owned();
     let Some(workspace_root) = workspace_root(state, &project_id).await else {
@@ -201,7 +206,10 @@ fn conversation_page(
     start_comments: Option<usize>,
     include_resolved: bool,
 ) -> (Vec<Value>, Vec<Value>, Value) {
-    let threads = activity["reviewThreads"].as_array().cloned().unwrap_or_default();
+    let threads = activity["reviewThreads"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     let comments = activity["comments"].as_array().cloned().unwrap_or_default();
     let mut page_threads = Vec::new();
     let mut page_comments = Vec::new();
@@ -296,7 +304,10 @@ async fn remote_branch_left_commit(cwd: &str, branch: &str, commit: &str) -> boo
     if refs.is_empty() {
         return false;
     }
-    let mut args = vec!["for-each-ref".to_owned(), "--format=%(refname)%00%(objectname)".to_owned()];
+    let mut args = vec![
+        "for-each-ref".to_owned(),
+        "--format=%(refname)%00%(objectname)".to_owned(),
+    ];
     args.extend(refs.iter().cloned());
     let Some(listed) = git_output(cwd, args).await else {
         return false;
@@ -312,13 +323,25 @@ async fn remote_branch_left_commit(cwd: &str, branch: &str, commit: &str) -> boo
     if tracked.is_empty() || tracked.iter().any(|oid| oid.starts_with(&lower)) {
         return false;
     }
-    git_output(cwd, vec!["rev-parse".into(), "--verify".into(), "--quiet".into(), format!("{commit}^{{commit}}")])
-        .await
-        .is_some()
+    git_output(
+        cwd,
+        vec![
+            "rev-parse".into(),
+            "--verify".into(),
+            "--quiet".into(),
+            format!("{commit}^{{commit}}"),
+        ],
+    )
+    .await
+    .is_some()
 }
 
 /// `GitManager.pullRequestDetail`: re-read once when the checkout's push left the held head behind.
-async fn pull_request_detail(state: &SharedState, cwd: &str, reference: &Ref) -> Result<Value, Value> {
+async fn pull_request_detail(
+    state: &SharedState,
+    cwd: &str,
+    reference: &Ref,
+) -> Result<Value, Value> {
     let started = crate::time::now_ms();
     let detail = crate::forge::pr_detail::detail(state, reference).await?;
     let observed = detail["observedAt"].as_i64();
@@ -327,7 +350,8 @@ async fn pull_request_detail(state: &SharedState, cwd: &str, reference: &Ref) ->
     };
     if detail["state"] != "open"
         || observed >= started
-        || !remote_branch_left_commit(cwd, detail["headBranch"].as_str().unwrap_or_default(), head).await
+        || !remote_branch_left_commit(cwd, detail["headBranch"].as_str().unwrap_or_default(), head)
+            .await
     {
         return Ok(detail);
     }
@@ -337,7 +361,11 @@ async fn pull_request_detail(state: &SharedState, cwd: &str, reference: &Ref) ->
 }
 
 /// `restOfThread`: a review thread's comments past its first page, four pages at most.
-async fn rest_of_thread(state: &SharedState, reference: &Ref, thread: &Value) -> (Vec<Value>, bool) {
+async fn rest_of_thread(
+    state: &SharedState,
+    reference: &Ref,
+    thread: &Value,
+) -> (Vec<Value>, bool) {
     let mut comments = Vec::new();
     let mut cursor = thread["nextCommentsCursor"].as_str().map(str::to_owned);
     let mut page = 0;
@@ -417,13 +445,18 @@ async fn read_sections(
     let rests: Vec<(Vec<Value>, bool)> = match &page {
         Some((threads, _, _)) => {
             futures_util::future::join_all(
-                threads.iter().map(|thread| rest_of_thread(state, reference, thread)),
+                threads
+                    .iter()
+                    .map(|thread| rest_of_thread(state, reference, thread)),
             )
             .await
         }
         None => Vec::new(),
     };
-    let review_threads = activity["reviewThreads"].as_array().cloned().unwrap_or_default();
+    let review_threads = activity["reviewThreads"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     let mut out = Map::new();
     let mut put = |key: &str, value: Value| {
         out.insert(key.to_owned(), value);
@@ -445,7 +478,12 @@ async fn read_sections(
     put("checks", checks_summary(&checks));
     put(
         "unresolvedThreads",
-        json!(review_threads.iter().filter(|t| t["isResolved"] != json!(true)).count()),
+        json!(
+            review_threads
+                .iter()
+                .filter(|t| t["isResolved"] != json!(true))
+                .count()
+        ),
     );
     if activity["reviewThreadsTruncated"] == json!(true) {
         put("unresolvedThreadsTruncated", json!(true));
@@ -461,39 +499,50 @@ async fn read_sections(
         if wants_threads {
             conversation.insert(
                 "reviewThreads".into(),
-                json!(threads.iter().zip(rests.iter()).map(|(thread, (more, more_comments))| {
-                    let all: Vec<Value> = thread["comments"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .chain(more.iter())
-                        .map(read_comment)
-                        .collect();
-                    json!({
-                        "id": thread["id"],
-                        "path": thread["path"],
-                        "line": non_null(&thread["line"]),
-                        "isResolved": thread["isResolved"],
-                        "isOutdated": thread["isOutdated"],
-                        "comments": all,
-                        "moreComments": more_comments,
-                    })
-                }).collect::<Vec<_>>()),
+                json!(
+                    threads
+                        .iter()
+                        .zip(rests.iter())
+                        .map(|(thread, (more, more_comments))| {
+                            let all: Vec<Value> = thread["comments"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .chain(more.iter())
+                                .map(read_comment)
+                                .collect();
+                            json!({
+                                "id": thread["id"],
+                                "path": thread["path"],
+                                "line": non_null(&thread["line"]),
+                                "isResolved": thread["isResolved"],
+                                "isOutdated": thread["isOutdated"],
+                                "comments": all,
+                                "moreComments": more_comments,
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                ),
             );
         }
         if wants_comments {
             conversation.insert(
                 "comments".into(),
                 // The schema's field order: ReadComment's fields first.
-                json!(comments.iter().map(|comment| json!({
-                    "author": non_null(&comment["author"]["login"]),
-                    "body": comment["body"],
-                    "createdAt": comment["createdAt"],
-                    "id": comment["id"],
-                    "kind": comment["kind"],
-                    "path": non_null(&comment["path"]),
-                    "reviewState": non_null(&comment["reviewState"]),
-                })).collect::<Vec<_>>()),
+                json!(
+                    comments
+                        .iter()
+                        .map(|comment| json!({
+                            "author": non_null(&comment["author"]["login"]),
+                            "body": comment["body"],
+                            "createdAt": comment["createdAt"],
+                            "id": comment["id"],
+                            "kind": comment["kind"],
+                            "path": non_null(&comment["path"]),
+                            "reviewState": non_null(&comment["reviewState"]),
+                        }))
+                        .collect::<Vec<_>>()
+                ),
             );
         }
         let truncated = (wants_comments && activity["commentsTruncated"] == json!(true))
@@ -501,7 +550,11 @@ async fn read_sections(
         conversation.insert("truncated".into(), json!(truncated));
         conversation.insert(
             "nextCursor".into(),
-            if next.is_null() { Value::Null } else { json!(encode_cursor(&next)) },
+            if next.is_null() {
+                Value::Null
+            } else {
+                json!(encode_cursor(&next))
+            },
         );
         put("conversation", Value::Object(conversation));
     }
@@ -539,7 +592,9 @@ pub async fn pull_request_read(state: &SharedState, caller: &Caller, args: &Valu
             .map(str::to_owned)
             .collect(),
         Some(ReadCursor::Diff(_)) => vec!["diff".into()],
-        Some(ReadCursor::Conversation { threads, comments, .. }) => {
+        Some(ReadCursor::Conversation {
+            threads, comments, ..
+        }) => {
             let mut sections = Vec::new();
             if threads.is_some() {
                 sections.push("threads".into());
@@ -551,7 +606,9 @@ pub async fn pull_request_read(state: &SharedState, caller: &Caller, args: &Valu
         }
     };
     let include_resolved = match &cursor {
-        Some(ReadCursor::Conversation { include_resolved, .. }) => *include_resolved,
+        Some(ReadCursor::Conversation {
+            include_resolved, ..
+        }) => *include_resolved,
         _ => args["includeResolved"] == json!(true),
     };
     let rest = read_sections(
@@ -604,19 +661,35 @@ async fn reviewer_named(state: &SharedState, reference: &Ref, name: &str) -> Res
         .into_iter()
         .flatten()
         .find(|candidate| {
-            candidate["login"].as_str().unwrap_or_default().to_lowercase() == wanted
+            candidate["login"]
+                .as_str()
+                .unwrap_or_default()
+                .to_lowercase()
+                == wanted
                 || candidate["id"].as_str().unwrap_or_default().to_lowercase() == wanted
         })
         .map(|candidate| json!({"id": candidate["id"], "kind": candidate["kind"]}))
-        .ok_or_else(|| forge_error(format!("No reviewer named {name} can be requested on this PR.")))
+        .ok_or_else(|| {
+            forge_error(format!(
+                "No reviewer named {name} can be requested on this PR."
+            ))
+        })
 }
 
 pub async fn pull_request_update(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
     access::writing_caller(state, caller).await?;
     let has = |key: &str| args.get(key).is_some();
-    if !["title", "body", "ready", "state", "addLabels", "removeLabels", "requestReviewers"]
-        .iter()
-        .any(|key| has(key))
+    if ![
+        "title",
+        "body",
+        "ready",
+        "state",
+        "addLabels",
+        "removeLabels",
+        "requestReviewers",
+    ]
+    .iter()
+    .any(|key| has(key))
     {
         return Err(nothing_to_do(
             "Pass title, body, ready, state, addLabels, removeLabels, or requestReviewers.",
@@ -635,7 +708,13 @@ pub async fn pull_request_update(state: &SharedState, caller: &Caller, args: &Va
     }
     for (key, applied) in [("addLabels", true), ("removeLabels", false)] {
         if let Some(labels) = args.get(key) {
-            write(state, "setLabels", reference, json!({"labels": labels, "applied": applied})).await?;
+            write(
+                state,
+                "setLabels",
+                reference,
+                json!({"labels": labels, "applied": applied}),
+            )
+            .await?;
         }
     }
     if let Some(names) = args["requestReviewers"].as_array() {
@@ -652,7 +731,12 @@ pub async fn pull_request_update(state: &SharedState, caller: &Caller, args: &Va
         .await?;
     }
     if let Some(ready) = args["ready"].as_bool() {
-        run_action(state, reference, json!({"action": if ready { "ready" } else { "draft" }})).await?;
+        run_action(
+            state,
+            reference,
+            json!({"action": if ready { "ready" } else { "draft" }}),
+        )
+        .await?;
     }
     if let Some(wanted) = text(args, "state") {
         run_action(
@@ -665,7 +749,11 @@ pub async fn pull_request_update(state: &SharedState, caller: &Caller, args: &Va
     ok(located.target.identity())
 }
 
-pub async fn pull_request_respond(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
+pub async fn pull_request_respond(
+    state: &SharedState,
+    caller: &Caller,
+    args: &Value,
+) -> ToolResult {
     access::writing_caller(state, caller).await?;
     let body = text(args, "body");
     let thread_id = text(args, "reviewThreadId");
@@ -718,7 +806,11 @@ pub async fn pull_request_respond(state: &SharedState, caller: &Caller, args: &V
 }
 
 /// `reviewComments`: line comments placed by the PR's diff, ten pages searched at most.
-async fn review_comments(state: &SharedState, reference: &Ref, comments: &[Value]) -> Result<Vec<Value>, Value> {
+async fn review_comments(
+    state: &SharedState,
+    reference: &Ref,
+    comments: &[Value],
+) -> Result<Vec<Value>, Value> {
     let mut placed: Vec<Option<Value>> = vec![None; comments.len()];
     let mut line_shown = vec![false; comments.len()];
     let mut cursor: Option<String> = None;
@@ -807,7 +899,11 @@ pub async fn pull_request_review(state: &SharedState, caller: &Caller, args: &Va
 }
 
 /// `stackMergeScope`: the layers below the target, pinned to the heads read now.
-async fn stack_merge_scope(state: &SharedState, reference: &Ref, expected: &str) -> Result<Value, Value> {
+async fn stack_merge_scope(
+    state: &SharedState,
+    reference: &Ref,
+    expected: &str,
+) -> Result<Value, Value> {
     crate::forge::pr_reads::forget_stacks(Some(&reference.key()));
     let stack = crate::forge::pr_reads::stack(state, reference)
         .await
@@ -879,11 +975,18 @@ pub async fn pull_request_merge(state: &SharedState, caller: &Caller, args: &Val
     match crate::forge::pr_reads::summary(state, reference).await {
         Ok(after) => out["state"] = after["state"].clone(),
         Err(error) => {
-            let message = forge_failure(&error)["detail"].as_str().unwrap_or_default().to_owned();
+            let message = forge_failure(&error)["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
             out["state"] = Value::Null;
             out["note"] = json!(format!(
                 "{}, but reading the PR afterwards failed: {message} Do not {} again. pull_request_read shows its state.",
-                if auto { "Auto-merge is on" } else { "The host accepted the merge" },
+                if auto {
+                    "Auto-merge is on"
+                } else {
+                    "The host accepted the merge"
+                },
                 if auto { "enable it" } else { "merge" }
             ));
         }
@@ -894,9 +997,10 @@ pub async fn pull_request_merge(state: &SharedState, caller: &Caller, args: &Val
 pub async fn ci_logs(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
     let located = locate(state, caller, args).await?;
     let tail = args["tailLines"].as_u64().unwrap_or(200) as usize;
-    let checks = crate::forge::pr_checks::check_logs(state, &located.reference, text(args, "check"), tail)
-        .await
-        .map_err(|e| forge_failure(&e))?;
+    let checks =
+        crate::forge::pr_checks::check_logs(state, &located.reference, text(args, "check"), tail)
+            .await
+            .map_err(|e| forge_failure(&e))?;
     let mut out = located.target.identity();
     out["checks"] = checks;
     ok(out)
@@ -905,9 +1009,10 @@ pub async fn ci_logs(state: &SharedState, caller: &Caller, args: &Value) -> Tool
 pub async fn ci_rerun(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
     access::writing_caller(state, caller).await?;
     let located = locate(state, caller, args).await?;
-    let checks = crate::forge::pr_checks::rerun_checks(state, &located.reference, text(args, "check"))
-        .await
-        .map_err(|e| forge_failure(&e))?;
+    let checks =
+        crate::forge::pr_checks::rerun_checks(state, &located.reference, text(args, "check"))
+            .await
+            .map_err(|e| forge_failure(&e))?;
     let rerun_any = checks
         .as_array()
         .is_some_and(|checks| checks.iter().any(|c| c["rerun"] == json!(true)));
@@ -922,7 +1027,12 @@ pub async fn ci_rerun(state: &SharedState, caller: &Caller, args: &Value) -> Too
             "threadId": thread_id,
         });
         // The rerun already happened, so a failed reopen only logs.
-        if state.orchestrator.dispatch_server_json(command).await.is_err() {
+        if state
+            .orchestrator
+            .dispatch_server_json(command)
+            .await
+            .is_err()
+        {
             eprintln!("reopening a watch's checks after a rerun failed");
         }
     }
@@ -955,9 +1065,14 @@ mod tests {
 
     #[test]
     fn round_trips_read_cursors() {
-        let cursor = encode_cursor(&json!({"threads": 2, "comments": null, "includeResolved": true}));
+        let cursor =
+            encode_cursor(&json!({"threads": 2, "comments": null, "includeResolved": true}));
         match decode_read_cursor(&cursor) {
-            Some(ReadCursor::Conversation { threads, comments, include_resolved }) => {
+            Some(ReadCursor::Conversation {
+                threads,
+                comments,
+                include_resolved,
+            }) => {
                 assert_eq!((threads, comments, include_resolved), (Some(2), None, true));
             }
             _ => panic!("conversation cursor"),

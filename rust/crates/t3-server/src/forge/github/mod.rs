@@ -905,7 +905,7 @@ pub(crate) fn graphql_failure(
             host: normalize_host(host),
             operation: operation.to_owned(),
             github_errors: described,
-            credential: Some(answer.credential.clone()),
+            credential: Some(answer.credential),
             account: answer.account.clone(),
             repository_visible,
         };

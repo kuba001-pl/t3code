@@ -1165,7 +1165,20 @@ pub async fn open_from_branch(
     };
     let (title, body) = match &opening.content {
         Some(content) => content.clone(),
-        None => generated_content(state, settings, progress, cwd, &forge, &terms, &base_branch, &base_ref, &head.head_branch).await?,
+        None => {
+            generated_content(
+                state,
+                settings,
+                progress,
+                cwd,
+                &forge,
+                &terms,
+                &base_branch,
+                &base_ref,
+                &head.head_branch,
+            )
+            .await?
+        }
     };
     progress
         .emit(

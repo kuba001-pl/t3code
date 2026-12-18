@@ -180,13 +180,7 @@ pub async fn request(
     })
 }
 
-async fn run(
-    settings: &Value,
-    host: &str,
-    operation: &str,
-    template: &Template,
-    batch: Pending,
-) {
+async fn run(settings: &Value, host: &str, operation: &str, template: &Template, batch: Pending) {
     let mut variables = Map::new();
     for (i, slice) in batch.slices.iter().enumerate() {
         if let Some(fields) = slice.variables.as_object() {
@@ -227,7 +221,10 @@ async fn run(
     let prefixes: Vec<String> = (0..batch.slices.len()).map(|i| format!("_{i}_")).collect();
     let mut slice_errors: Vec<Vec<Value>> = vec![Vec::new(); prefixes.len()];
     let mut whole: Option<GitHubError> = None;
-    let errors = answer.body["errors"].as_array().cloned().unwrap_or_default();
+    let errors = answer.body["errors"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     for error in &errors {
         let index = error["path"][0]
             .as_str()
@@ -268,8 +265,11 @@ async fn run(
 
 pub const SUMMARY_FIELDS: &str = "fragment PullRequestSummaryFields on PullRequest{number title url state isDraft mergeable reviewDecision additions deletions changedFiles updatedAt mergedAt closedAt headRefName baseRefName author{__typename login avatarUrl...on User{name}}latestReviews(first:20){nodes{state isMinimized author{__typename login}}}commits(last:1){nodes{commit{statusCheckRollup{state}}}}}";
 
-const PULL_REQUEST_LOOKUP: &[(&str, &str)] =
-    &[("owner", "String!"), ("name", "String!"), ("number", "Int!")];
+const PULL_REQUEST_LOOKUP: &[(&str, &str)] = &[
+    ("owner", "String!"),
+    ("name", "String!"),
+    ("number", "Int!"),
+];
 
 pub static SUMMARY: Template = Template {
     kind: "query",
