@@ -1452,7 +1452,16 @@ async fn run_turn(
     let stopped = super::settled_by_command(&engine, &started.run_id);
     tokio::pin!(stopped);
     let mut settled_by_stop = false;
+    // A stopped root that ended before its subagents waits for them (`settleInterruptedLineage`).
+    let mut ended: Option<(&'static str, String)> = None;
+    let mut lineage_deadline: Option<tokio::time::Instant> = None;
     let (status, completed_at) = loop {
+        let lineage_wait = async {
+            match lineage_deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
         let flush = async {
             match flush_at {
                 Some(at) => tokio::time::sleep_until(at).await,
@@ -1475,6 +1484,11 @@ async fn run_turn(
                     for native in unknown {
                         spawn_model_lookup(&engine, &session, native, tag.clone());
                     }
+                    if let Some(end) = ended.as_ref()
+                        && lock(&session.subagents).lineage_turns(&native_thread_id).is_empty()
+                    {
+                        break end.clone();
+                    }
                 }
                 Some(Inbound::Notification { method, params }) => {
                     let (events, unknown) = session.subagent_items(&root, &method, &params, &tag);
@@ -1492,7 +1506,15 @@ async fn run_turn(
                             "interrupted" => "interrupted",
                             _ => "failed",
                         };
-                        break (status, codex_adapter::codex_timestamp(params["turn"]["completedAt"].as_i64()));
+                        let end = (status, codex_adapter::codex_timestamp(params["turn"]["completedAt"].as_i64()));
+                        if interrupting && !lock(&session.subagents).lineage_turns(&native_thread_id).is_empty() {
+                            // The root's provider turn ends now; its run waits for the lineage.
+                            writer.emit(finish_root_turn(&session, &mut turn, &native_thread_id, end.0, &end.1));
+                            ended = Some(end);
+                            lineage_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(10));
+                            continue;
+                        }
+                        break end;
                     }
                     if let Some(client_id) = recorded_steer(&method, &params)
                         && lock(&active.steers).remove(client_id)
@@ -1549,6 +1571,7 @@ async fn run_turn(
                 let _ = client
                     .request("turn/interrupt", json!({"threadId": native_thread_id, "turnId": turn.ctx.native_turn_id}))
                     .await;
+                interrupt_lineage(&session, &native_thread_id).await;
                 let pending: Vec<Pending> = lock(&active.pending).drain().map(|(_, p)| p).collect();
                 for request in pending {
                     let _ = client.respond(request.transport_id.clone(), codex_adapter::cancelled_result(&request)).await;
@@ -1563,7 +1586,14 @@ async fn run_turn(
                     let _ = client
                         .request("turn/interrupt", json!({"threadId": native_thread_id, "turnId": turn.ctx.native_turn_id}))
                         .await;
+                    interrupt_lineage(&session, &native_thread_id).await;
                 }
+            }
+            () = lineage_wait => {
+                if let Some(end) = ended.clone() {
+                    break end;
+                }
+                lineage_deadline = None;
             }
             () = flush => {
                 flush_at = None;
@@ -1599,17 +1629,9 @@ async fn run_turn(
     for request in pending {
         events.extend(turn.cancel_events(&request));
     }
-    turn.executed_model =
-        lock(&session.reported).turn_model(&native_thread_id, &turn.ctx.native_turn_id);
-    turn.turn_token_usage = lock(&session.usage)
-        .entry(native_thread_id.clone())
-        .or_default()
-        .complete(
-            &turn.ctx.native_turn_id,
-            status == "completed",
-            turn.executed_model.as_deref(),
-        );
-    events.extend(turn.finish(status, &completed_at));
+    if ended.is_none() {
+        events.extend(finish_root_turn(&session, &mut turn, &native_thread_id, status, &completed_at));
+    }
     if settled_by_stop || run_settled(&engine, &started.run_id).await {
         // The command that stopped the run already settled it and captured its checkpoint.
         writer.finish(events, Vec::new()).await;
@@ -1636,6 +1658,39 @@ async fn run_turn(
         )
         .await;
     });
+}
+
+/// The root's provider turn completion with its reported model and usage.
+fn finish_root_turn(
+    session: &CodexSession,
+    turn: &mut CodexTurn,
+    native_thread_id: &str,
+    status: &str,
+    completed_at: &str,
+) -> Vec<Event> {
+    turn.executed_model =
+        lock(&session.reported).turn_model(native_thread_id, &turn.ctx.native_turn_id);
+    turn.turn_token_usage = lock(&session.usage)
+        .entry(native_thread_id.to_owned())
+        .or_default()
+        .complete(
+            &turn.ctx.native_turn_id,
+            status == "completed",
+            turn.executed_model.as_deref(),
+        );
+    turn.finish(status, completed_at)
+}
+
+/// Stop reaches the root's live subagent turns too, one at a time after the root's
+/// (`interruptTurn`'s lineage targets).
+async fn interrupt_lineage(session: &Arc<CodexSession>, root_native_thread_id: &str) {
+    let targets = lock(&session.subagents).lineage_turns(root_native_thread_id);
+    for (thread, turn) in targets {
+        let _ = session
+            .client
+            .request("turn/interrupt", json!({"threadId": thread, "turnId": turn}))
+            .await;
+    }
 }
 
 /// A native subagent's model, when no report named it yet (`registerSubagentThread`'s

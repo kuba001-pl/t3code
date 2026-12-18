@@ -77,6 +77,8 @@ pub struct ChildTurn {
     pub node_started_at: String,
     /// Final answers already completed (`completedFinalAnswerTextsByTurn`).
     final_texts: HashSet<String>,
+    /// Registration order (`activeTurns` insertion order).
+    order: u64,
 }
 
 /// What a child selection Codex reported holds (`subagentSelections`).
@@ -98,6 +100,7 @@ pub struct Registry {
     selections: HashMap<String, Selection>,
     /// The live root turn by native thread, the parent a child's new turn reports to.
     roots: HashMap<String, Parent>,
+    next_turn_order: u64,
 }
 
 fn native_ref(native_id: &str) -> Value {
@@ -601,6 +604,19 @@ impl Registry {
         events
     }
 
+    /// Live child turns descending from the root on `root_native_thread_id`, oldest first
+    /// (`interruptTurn`'s lineage targets).
+    pub fn lineage_turns(&self, root_native_thread_id: &str) -> Vec<(String, String)> {
+        let mut turns: Vec<(u64, String, String)> = self
+            .turns
+            .iter()
+            .filter(|(_, child)| self.root_native_thread(&child.native_thread_id) == root_native_thread_id)
+            .map(|(turn, child)| (child.order, child.native_thread_id.clone(), turn.clone()))
+            .collect();
+        turns.sort();
+        turns.into_iter().map(|(_, thread, turn)| (thread, turn)).collect()
+    }
+
     /// The root native thread a native thread belongs to.
     pub fn root_native_thread(&self, native_thread_id: &str) -> String {
         let mut native = native_thread_id.to_owned();
@@ -821,6 +837,7 @@ impl Registry {
                 "completedAt": null,
             }),
         ));
+        self.next_turn_order += 1;
         self.turns.insert(
             native_turn_id.to_owned(),
             ChildTurn {
@@ -828,6 +845,7 @@ impl Registry {
                 turn,
                 node_started_at: started_at.to_owned(),
                 final_texts: HashSet::new(),
+                order: self.next_turn_order,
             },
         );
         events
