@@ -19,6 +19,10 @@ pub struct Prepared {
     pub provider_thread: Value,
     pub cwd: String,
     pub target_ordinal: i64,
+    /// The provider turn the conversation is kept up to; none rewinds to the thread start.
+    pub target_turn: Option<Value>,
+    /// The provider thread's turns still in its conversation (rolled-back attempts left out).
+    pub provider_thread_turns: Vec<Value>,
     pub runs_to_rollback: Vec<Value>,
     root_nodes: Vec<Value>,
     stale_checkpoints: Vec<Value>,
@@ -484,6 +488,7 @@ pub fn prepare(
         rusqlite::params![thread_id, rolled_back_runs],
     )
     .map_err(sql_error)?;
+    let mut kept_target_turn = None;
     if target_ordinal != 0 && !intermediate_baseline {
         // `latestProviderTurnForAttempt`, then the attempt's recorded turn.
         let target_turn = target_attempt_id.as_deref().and_then(|attempt| {
@@ -502,7 +507,17 @@ pub fn prepare(
         {
             return Err(Invalid("provider-turn-unavailable"));
         }
+        kept_target_turn = target_turn.cloned();
     }
+    let provider_thread_turns: Vec<Value> = provider_turns
+        .iter()
+        .filter(|turn| {
+            str_field(turn, "providerThreadId") == Some(provider_thread_id)
+                && str_field(turn, "runAttemptId")
+                    .is_none_or(|attempt| !rolled_back_attempts.iter().any(|id| id == attempt))
+        })
+        .cloned()
+        .collect();
     let kept_turns = provider_turns.iter().any(|turn| {
         str_field(turn, "providerThreadId") == Some(provider_thread_id)
             && str_field(turn, "runAttemptId")
@@ -521,6 +536,8 @@ pub fn prepare(
         provider_thread,
         cwd,
         target_ordinal,
+        target_turn: kept_target_turn,
+        provider_thread_turns,
         runs_to_rollback,
         root_nodes,
         stale_checkpoints,

@@ -1566,7 +1566,10 @@ pub fn user_input_questions(input: &Value) -> Value {
             .iter()
             .enumerate()
             .filter_map(|(index, record)| {
-                let question = record["question"].as_str().map(str::trim).unwrap_or_default();
+                let question = record["question"]
+                    .as_str()
+                    .map(str::trim)
+                    .unwrap_or_default();
                 if question.is_empty() || !record.is_object() {
                     return None;
                 }
@@ -1596,8 +1599,10 @@ pub fn user_input_questions(input: &Value) -> Value {
                         Some(out)
                     })
                     .collect();
-                Some(json!({"id": question, "header": header, "question": question,
-                    "options": options, "multiSelect": record["multiSelect"] == true}))
+                Some(
+                    json!({"id": question, "header": header, "question": question,
+                    "options": options, "multiSelect": record["multiSelect"] == true}),
+                )
             })
             .collect(),
     )

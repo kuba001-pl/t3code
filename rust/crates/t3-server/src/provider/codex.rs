@@ -36,7 +36,7 @@ pub fn capabilities() -> Value {
         "sessions": {"supportsMultipleProviderThreadsPerSession": true, "supportsModelSwitchInSession": true,
             "supportsProviderSwitchingViaHandoff": true, "supportsRuntimeModeSwitchInSession": true,
             "pendingRequestsSurviveRestart": false},
-        "threads": {"canCreateEmptyThread": true, "canReadThreadSnapshot": false, "canRollbackThread": false,
+        "threads": {"canCreateEmptyThread": true, "canReadThreadSnapshot": false, "canRollbackThread": true,
             "canForkThread": false, "canForkFromTurn": false, "canForkWhileSourceRunning": false,
             "canForkFromSubagentThread": false, "exposesNativeThreadId": true},
         "turns": {"exposesNativeTurnId": true, "emitsTurnStarted": true, "emitsTurnCompleted": true,
@@ -61,7 +61,7 @@ pub fn capabilities() -> Value {
             "canConsumeHandoffSummaries": true, "supportsDeltaHandoff": true,
             "supportsFullThreadHandoff": true, "maxRecommendedHandoffChars": null},
         "checkpointing": {"appCanCheckpointFilesystem": true, "supportsNestedCheckpointScopes": true,
-            "providerCanRollbackConversation": false, "providerRollbackReturnsSnapshot": false,
+            "providerCanRollbackConversation": true, "providerRollbackReturnsSnapshot": true,
             "providerCanReadConversationSnapshot": false},
         "identity": {"nativeThreadIds": "strong", "nativeTurnIds": "strong", "nativeItemIds": "strong",
             "nativeRequestIds": "strong"},
@@ -199,6 +199,8 @@ pub struct CodexSession {
     phase: Mutex<PhaseState>,
     /// Native threads loaded in this app-server.
     loaded: Mutex<HashSet<String>>,
+    /// The title each native thread was last named (`appliedThreadNames`).
+    names: Mutex<HashMap<String, String>>,
     turns: Mutex<HashMap<String, Arc<ActiveTurn>>>,
     /// Turns started per app thread; the idle detach only fires if none started since.
     thread_turns: Mutex<HashMap<String, u64>>,
@@ -326,6 +328,69 @@ impl ActiveTurn {
 #[derive(Default)]
 pub struct Sessions {
     by_instance: tokio::sync::Mutex<HashMap<String, Arc<CodexSession>>>,
+}
+
+impl CodexSession {
+    pub(crate) fn client(&self) -> Arc<AcpClient> {
+        self.client.clone()
+    }
+
+    /// `applyThreadName`: names the native thread unless it already has this name. A failed
+    /// rename is forgotten so the next turn sends it again.
+    async fn apply_thread_name(&self, native_thread_id: &str, name: &str) {
+        if lock(&self.names).get(native_thread_id).map(String::as_str) == Some(name) {
+            return;
+        }
+        let renamed = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.client.request(
+                "thread/name/set",
+                json!({"name": name, "threadId": native_thread_id}),
+            ),
+        )
+        .await;
+        let mut names = lock(&self.names);
+        if matches!(renamed, Ok(Ok(_))) {
+            names.insert(native_thread_id.to_owned(), name.to_owned());
+        } else {
+            names.remove(native_thread_id);
+        }
+    }
+
+    /// The resume a rewind does when the thread is not loaded (`resumeNativeThread` with
+    /// `excludeTurns`): no cwd or model, so Codex keeps the thread's saved ones; the user's MCP
+    /// servers come from the saved cwd. It does not count as a load for the next turn, which
+    /// resumes again with the run's settings.
+    pub(crate) async fn resume_for_rewind(
+        &self,
+        providers: &Providers,
+        thread_id: &str,
+        native_thread_id: &str,
+        saved_cwd: Option<&str>,
+    ) -> Result<(), ProviderError> {
+        let mut params = json!({"includeLayers": false});
+        if let Some(cwd) = saved_cwd {
+            params["cwd"] = json!(cwd);
+        }
+        let codex_config = self
+            .client
+            .request("config/read", params)
+            .await
+            .map(|result| result["config"].clone())
+            .unwrap_or(Value::Null);
+        let mcp = providers.mcp.read(thread_id);
+        self.client
+            .request(
+                "thread/resume",
+                json!({
+                    "threadId": native_thread_id,
+                    "config": thread_config(thread_id, None, &codex_config, mcp.as_ref()),
+                    "excludeTurns": true,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
 }
 
 impl Sessions {
@@ -530,7 +595,7 @@ fn reasoning_effort(start: &RunStartContext, models: &[Value]) -> Option<String>
         .or_else(|| model.contains("astra").then(|| "medium".to_owned()))
 }
 
-async fn open_session(
+pub(crate) async fn open_session(
     providers: &Arc<Providers>,
     instance_id: &str,
     cwd: &str,
@@ -579,6 +644,7 @@ async fn open_session(
         bound: Mutex::new(Vec::new()),
         phase: Mutex::new(PhaseState::default()),
         loaded: Mutex::new(HashSet::new()),
+        names: Mutex::new(HashMap::new()),
         turns: Mutex::new(HashMap::new()),
         thread_turns: Mutex::new(HashMap::new()),
         mcp: Mutex::new(HashMap::new()),
@@ -862,21 +928,26 @@ pub(crate) async fn start_turn(
         Some(native) if lock(&session.loaded).contains(&native) => native,
         Some(native) => {
             let codex_config = config_read(&client, &start.cwd).await;
-            let (approval, reviewer, sandbox) = turn_permissions(&start.runtime_mode);
             let mut params = json!({
                 "threadId": native,
+                "excludeTurns": true,
                 "config": thread_config(&start.thread_id, effort.as_deref(), &codex_config, mcp.as_ref()),
                 "cwd": start.cwd,
                 "model": model,
-                "approvalsReviewer": reviewer,
-                "approvalPolicy": approval,
             });
-            // A load takes a sandbox mode only; anything short of full access loads read-only.
-            params["sandbox"] = json!(if sandbox["type"] == "dangerFullAccess" {
-                "danger-full-access"
-            } else {
-                "read-only"
-            });
+            // Codex continues an active goal on load with the thread's last permissions, so a
+            // restart continuation loads with the run's (`codexLoadPermissions`).
+            if start.run.get("restartContinuationOfRunId").is_some() {
+                let (approval, reviewer, sandbox) = turn_permissions(&start.runtime_mode);
+                params["approvalsReviewer"] = json!(reviewer);
+                params["approvalPolicy"] = approval;
+                // A load takes a sandbox mode only; anything short of full access loads read-only.
+                params["sandbox"] = json!(if sandbox["type"] == "dangerFullAccess" {
+                    "danger-full-access"
+                } else {
+                    "read-only"
+                });
+            }
             {
                 let mut phase = lock(&session.phase);
                 phase
@@ -917,17 +988,14 @@ pub(crate) async fn start_turn(
                 .app_by_native
                 .insert(native.clone(), start.thread_id.clone());
             write(session.report_phase()).await?;
-            if !start.thread_title.is_empty() {
-                let _ = client
-                    .request(
-                        "thread/name/set",
-                        json!({"name": start.thread_title, "threadId": native}),
-                    )
-                    .await;
-            }
             native
         }
     };
+    if !start.thread_title.is_empty() {
+        session
+            .apply_thread_name(&native_thread_id, &start.thread_title)
+            .await;
+    }
     lock(&session.loaded).insert(native_thread_id.clone());
     lock(&session.routes).insert(native_thread_id.clone(), route_tx);
     *lock(&session.thread_turns)

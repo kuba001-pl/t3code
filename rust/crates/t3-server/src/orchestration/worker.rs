@@ -1264,7 +1264,7 @@ async fn execute_rollback(
             .unwrap_or_default()
             .to_owned(),
     );
-    let (session_payload, model, subagent) = orchestrator
+    let (session_payload, model, subagent, project_id) = orchestrator
         .engine
         .read(move |connection| {
             let session = super::sink::read_payload(
@@ -1287,7 +1287,12 @@ async fn execute_rollback(
             let subagent = thread
                 .as_ref()
                 .is_some_and(|thread| thread["lineage"]["relationshipToParent"] == "subagent");
-            Ok((session, model, subagent))
+            let project_id = thread
+                .as_ref()
+                .and_then(|thread| str_field(thread, "projectId"))
+                .unwrap_or_default()
+                .to_owned();
+            Ok((session, model, subagent, project_id))
         })
         .await
         .map_err(|error| generic(error.to_string()))?;
@@ -1295,12 +1300,15 @@ async fn execute_rollback(
         .providers
         .rollback_thread(crate::provider::RollbackTarget {
             thread_id,
+            project_id: &project_id,
             cwd: &prepared.cwd,
             model: &model,
             provider_thread: &prepared.provider_thread,
             session_payload,
             subagent,
             rewind: prepared.rewinds_provider(),
+            target_turn: prepared.target_turn.as_ref(),
+            provider_thread_turns: &prepared.provider_thread_turns,
         })
         .await
         .map_err(|error| generic(error.to_string()))?;

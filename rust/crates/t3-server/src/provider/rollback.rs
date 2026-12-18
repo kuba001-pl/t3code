@@ -15,6 +15,7 @@ use crate::time::now_iso;
 /// What the rewind needs from the thread.
 pub struct RollbackTarget<'a> {
     pub thread_id: &'a str,
+    pub project_id: &'a str,
     pub cwd: &'a str,
     pub model: &'a str,
     pub provider_thread: &'a Value,
@@ -23,6 +24,10 @@ pub struct RollbackTarget<'a> {
     pub subagent: bool,
     /// Whether the conversation moves (some runs are discarded and the provider ever started).
     pub rewind: bool,
+    /// The provider turn kept as the conversation head; none rewinds to the thread start.
+    pub target_turn: Option<&'a Value>,
+    /// The provider thread's turns still in its conversation.
+    pub provider_thread_turns: &'a [Value],
 }
 
 impl Providers {
@@ -34,7 +39,43 @@ impl Providers {
     ) -> Result<(Vec<Event>, Value), ProviderError> {
         let provider_thread = target.provider_thread;
         let driver = str_field(provider_thread, "driver").unwrap_or("acpRegistry");
-        if matches!(driver, "codex" | "claudeAgent" | "cursor") {
+        if driver == "codex" {
+            if !target.rewind {
+                // `sessions.open` only: the shared app-server serves the thread's next turn.
+                let instance_id =
+                    str_field(provider_thread, "providerInstanceId").unwrap_or_default();
+                super::codex::open_session(self, instance_id, target.cwd, target.model).await?;
+                return Ok((Vec::new(), provider_thread.clone()));
+            }
+            // Opening the session for the thread prepares its MCP credential (`ensureThreadAttached`).
+            let access = super::mcp::access(
+                &crate::server_config::read_settings(&self.engine.config.settings_path()),
+                target.project_id,
+            );
+            self.mcp.prepare(&crate::mcp::sessions::CredentialRequest {
+                thread_id: target.thread_id,
+                provider_instance_id: str_field(provider_thread, "providerInstanceId")
+                    .unwrap_or_default(),
+                browser_tools: access.browser,
+                device_tools: access.device,
+                background_wait: false,
+                subagent: target.subagent,
+            });
+            let snapshot = super::codex_rewind::rollback_thread(
+                self,
+                super::codex_rewind::Rewind {
+                    thread_id: target.thread_id,
+                    cwd: target.cwd,
+                    model: target.model,
+                    provider_thread,
+                    target_turn: target.target_turn,
+                    provider_thread_turns: target.provider_thread_turns,
+                },
+            )
+            .await?;
+            return Ok((Vec::new(), snapshot));
+        }
+        if matches!(driver, "claudeAgent" | "cursor") {
             return Err(failed(format!(
                 "Rewinding a {driver} conversation is not supported by this server yet"
             )));
