@@ -487,10 +487,10 @@ fn run(
                 session.open_page(crate::session::Page::Issues, cx);
             });
             let (verb, arg) = rest.split_once(' ').unwrap_or((rest, ""));
-            if !verb.is_empty() {
-                if let Some(issues) = workspace.issues.clone() {
-                    issues.update(cx, |issues, cx| issues.automation(verb, arg, window, cx));
-                }
+            if !verb.is_empty()
+                && let Some(issues) = workspace.issues.clone()
+            {
+                issues.update(cx, |issues, cx| issues.automation(verb, arg, window, cx));
             }
         }
         // `prs [select <n> | menu <sort|filters|views|host> | search <text> | more]`.
@@ -499,10 +499,10 @@ fn run(
                 session.open_page(crate::session::Page::PullRequests, cx);
             });
             let (verb, arg) = rest.split_once(' ').unwrap_or((rest, ""));
-            if !verb.is_empty() {
-                if let Some(view) = workspace.pull_requests.clone() {
-                    view.update(cx, |view, cx| view.automation(verb, arg, window, cx));
-                }
+            if !verb.is_empty()
+                && let Some(view) = workspace.pull_requests.clone()
+            {
+                view.update(cx, |view, cx| view.automation(verb, arg, window, cx));
             }
         }
         "branch-permissions" => workspace

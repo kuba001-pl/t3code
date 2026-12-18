@@ -67,6 +67,9 @@ impl IssueRef {
     }
 }
 
+/// What a menu row does when picked.
+type Pick = Box<dyn Fn(&mut IssuesView, &mut Context<IssuesView>)>;
+
 #[derive(Clone, Copy, PartialEq)]
 enum Menu {
     Sort,
@@ -474,11 +477,11 @@ impl IssuesView {
                     .projects
                     .iter()
                     .find(|project| project.id == thread.project_id)
-                    .map(|project| project.title.to_string())
+                    .map(|project| project.title.clone())
                     .unwrap_or_default();
                 (
-                    thread.id.to_string(),
-                    thread.title.to_string(),
+                    thread.id.clone(),
+                    thread.title.clone(),
                     project,
                     thread.updated_at.clone(),
                 )
@@ -1010,7 +1013,7 @@ impl IssuesView {
                     label: String,
                     checked: bool,
                     cx: &mut Context<Self>,
-                    on_pick: Box<dyn Fn(&mut Self, &mut Context<Self>)>| {
+                    on_pick: Pick| {
             let hover = theme.accent;
             div()
                 .id(ElementId::Name(id.into()))
@@ -2281,7 +2284,7 @@ impl IssuesView {
                     .w(px(448.))
                     .rounded(RADIUS_2XL)
                     .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation()
+                        cx.stop_propagation();
                     })
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                         if event.keystroke.key == "escape" {
