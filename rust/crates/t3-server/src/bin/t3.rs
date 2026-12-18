@@ -61,7 +61,13 @@ fn main() {
                 }
             }
             let config = ServerConfig::resolve(flags).unwrap_or_else(|error| fail(error, 2));
-            let runtime = tokio::runtime::Runtime::new().unwrap_or_else(|error| fail(error, 1));
+            // Large async state machines (nested tracker/provider dispatch) overflowed tokio's
+            // 2 MiB default worker stack in debug builds; 8 MiB is reserved virtual memory only.
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(8 * 1024 * 1024)
+                .build()
+                .unwrap_or_else(|error| fail(error, 1));
             if let Err(error) = runtime.block_on(t3_server::server::run(config)) {
                 let code = match error {
                     ServeError::Ownership(OwnershipError::AlreadyRunning(_)) => {
