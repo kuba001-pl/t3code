@@ -111,11 +111,17 @@ mod tests {
     #[test]
     fn pasted_secret_keeps_its_first_file() {
         let dir = std::env::temp_dir().join(format!("t3-secret-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("secret-request-salt.bin"), [1u8; 32]).unwrap();
         let first = save_pasted(&dir, "thread-1", "pasted\0ns\0k", "one").unwrap();
         let again = save_pasted(&dir, "thread-1", "pasted\0ns\0k", "two").unwrap();
         assert_eq!(first, again);
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "one");
-        assert_eq!(first.file_name().unwrap().len(), 32);
+        // HMAC-SHA256 keyed by the salt's hex text, as Node's `refFor`.
+        assert_eq!(
+            first.file_name().unwrap(),
+            "bdb10cdefd08e92dc46a9627ae267a2a"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

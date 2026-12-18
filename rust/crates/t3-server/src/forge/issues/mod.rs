@@ -1083,6 +1083,8 @@ struct ParsedLink {
     key: String,
     /// The standalone tracker's workspace, which the issue's canonical URL must name.
     standalone: Option<(Kind, String)>,
+    /// Another spelling of `scope` a binding may use (Azure's optional default collection).
+    scope_alias: Option<String>,
 }
 
 /// GitHub's `parseIssueUrl`: `/<owner>/<repo>/issues/<n>` on a GitHub host, or a vouched one.
@@ -1115,7 +1117,150 @@ fn parse_github_issue_url(url: &url::Url, known: bool) -> Option<ParsedLink> {
         scope: format!("{owner}/{repo}").to_lowercase(),
         key: (value as u64).to_string(),
         standalone: None,
+        scope_alias: None,
     })
+}
+
+/// `sourceControlDefinitions.parseIssueUrl`: every forge in claim order (GitCafe, TanStack
+/// Source, Azure DevOps, GitLab, GitHub, Forgejo), or only `kind`'s, which then trusts the host.
+fn parse_forge_issue_url(url: &url::Url, kind: Option<&str>) -> Option<ParsedLink> {
+    const CLAIM_ORDER: [&str; 6] = [
+        "gitcafe",
+        "tanstack-source",
+        "azure-devops",
+        "gitlab",
+        "github",
+        "forgejo",
+    ];
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let known = kind.is_some();
+    let only = kind.map(|kind| [kind]);
+    only.as_ref()
+        .map_or(&CLAIM_ORDER[..], |only| &only[..])
+        .iter()
+        .find_map(|kind| match *kind {
+            "github" => parse_github_issue_url(url, known),
+            "gitcafe" => parse_gitcafe_issue_url(url),
+            "tanstack-source" => (url.host_str()?.eq_ignore_ascii_case("source.tanstack.com"))
+                .then(|| issue_path(url, "tanstack-source", &TANSTACK_ISSUE_PATH))
+                .flatten(),
+            "azure-devops" => parse_azure_issue_url(url),
+            "gitlab" => issue_path(url, "gitlab", &GITLAB_ISSUE_PATH),
+            "forgejo" => (known || is_forgejo_host(url.host_str()?))
+                .then(|| issue_path(url, "forgejo", &FORGEJO_ISSUE_PATH))
+                .flatten(),
+            _ => None,
+        })
+}
+
+static GITLAB_ISSUE_PATH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    // `(?!groups/)`, which the regex crate lacks, is checked in `issue_path`.
+    regex::Regex::new(
+        r"^/([^/]+(?:/[^/]+)+)/-/(?:issues(?:/incident)?|work_items)/(\d+)(?:/|$)",
+    )
+    .expect("valid")
+});
+static FORGEJO_ISSUE_PATH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"^/([^/]+(?:/[^/]+)+)/issues/(\d+)(?:/|$)").expect("valid")
+});
+static OWNER_REPO_ISSUE_PATH: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^/([^/]+/[^/]+)/issues/(\d+)(?:/|$)").expect("valid")
+    });
+static TANSTACK_ISSUE_PATH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"^/(?:@|%40)?([^/@%]+/[^/]+)/issues/(\d+)(?:/|$)").expect("valid")
+});
+static AZURE_WORK_ITEM_PATH: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^/([^/]+/[^/]+)/_workitems/edit/(\d+)(?:/|$)").expect("valid")
+    });
+static AZURE_LEGACY_WORK_ITEM_PATH: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^/([^/]+)/_workitems/edit/(\d+)(?:/|$)").expect("valid")
+    });
+
+/// `parseIssuePath`: the route's scope and a positive safe-integer number, on the URL's host.
+fn issue_path(url: &url::Url, tracker: &str, route: &regex::Regex) -> Option<ParsedLink> {
+    let path = url.path();
+    if tracker == "gitlab" && path.starts_with("/groups/") {
+        return None;
+    }
+    let captures = route.captures(path)?;
+    let scope = captures.get(1)?.as_str();
+    let number: f64 = captures.get(2)?.as_str().parse().ok()?;
+    if scope.is_empty() || number <= 0.0 || number > 9_007_199_254_740_991.0 {
+        return None;
+    }
+    Some(ParsedLink {
+        tracker: tracker.into(),
+        host: url.host_str()?.to_lowercase(),
+        scope: scope.to_lowercase(),
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        key: (number as u64).to_string(),
+        standalone: None,
+        scope_alias: None,
+    })
+}
+
+/// Forgejo's `isForgejoHost`: Codeberg, or a host named after Forgejo or Gitea.
+fn is_forgejo_host(host: &str) -> bool {
+    let host = host.to_lowercase();
+    host == "codeberg.org" || host.split('.').any(|label| label == "forgejo" || label == "gitea")
+}
+
+/// GitCafe's `parseIssueUrl`: only its own hosts, with a decoded path that has no blanks.
+fn parse_gitcafe_issue_url(url: &url::Url) -> Option<ParsedLink> {
+    let host = url.host_str()?.to_lowercase();
+    if host != "git.cafe" && host != "staging.git.cafe" {
+        return None;
+    }
+    let mut link = issue_path(url, "gitcafe", &OWNER_REPO_ISSUE_PATH)?;
+    let segments = link
+        .scope
+        .split('/')
+        .map(crate::forge::remote::decode_uri_component)
+        .collect::<Option<Vec<_>>>()?;
+    if segments
+        .iter()
+        .any(|segment| segment.chars().any(|c| c.is_whitespace() || c == '/'))
+    {
+        return None;
+    }
+    link.scope = segments.join("/").to_lowercase();
+    (!link.scope.is_empty()).then_some(link)
+}
+
+/// Azure DevOps' `parseIssueUrl`: a work item, its project decoded; on a legacy
+/// `*.visualstudio.com` host the default collection is optional, so the other spelling is kept.
+fn parse_azure_issue_url(url: &url::Url) -> Option<ParsedLink> {
+    let legacy = url
+        .host_str()?
+        .to_lowercase()
+        .ends_with(".visualstudio.com");
+    let mut link = issue_path(url, "azure-devops", &AZURE_WORK_ITEM_PATH).or_else(|| {
+        legacy
+            .then(|| issue_path(url, "azure-devops", &AZURE_LEGACY_WORK_ITEM_PATH))
+            .flatten()
+    })?;
+    link.scope = link
+        .scope
+        .split('/')
+        .map(|segment| {
+            crate::forge::remote::decode_uri_component(segment).unwrap_or_else(|| segment.into())
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+        .to_lowercase();
+    if legacy {
+        link.scope_alias = match link.scope.strip_prefix("defaultcollection/") {
+            Some(project) if !project.contains('/') => Some(project.to_owned()),
+            _ if !link.scope.contains('/') => Some(format!("defaultcollection/{}", link.scope)),
+            _ => None,
+        };
+    }
+    Some(link)
 }
 
 fn parse_standalone_url(url: &url::Url) -> Option<ParsedLink> {
@@ -1126,6 +1271,7 @@ fn parse_standalone_url(url: &url::Url) -> Option<ParsedLink> {
             scope: link.scope,
             key: link.key,
             standalone: Some((Kind::Linear, link.workspace)),
+            scope_alias: None,
         });
     }
     jira::parse_issue_url(url).map(|link| ParsedLink {
@@ -1134,6 +1280,7 @@ fn parse_standalone_url(url: &url::Url) -> Option<ParsedLink> {
         scope: link.scope,
         key: link.key,
         standalone: Some((Kind::Jira, link.workspace)),
+        scope_alias: None,
     })
 }
 
@@ -1155,7 +1302,7 @@ pub(crate) async fn resolve_url(
     let url = url::Url::parse(value)
         .ok()
         .filter(|u| matches!(u.scheme(), "http" | "https"));
-    let recognized = url.as_ref().and_then(|u| parse_github_issue_url(u, false));
+    let recognized = url.as_ref().and_then(|u| parse_forge_issue_url(u, None));
     let standalone = match (&recognized, &url) {
         (None, Some(u)) => parse_standalone_url(u),
         _ => None,
@@ -1178,8 +1325,7 @@ pub(crate) async fn resolve_url(
             projects
                 .supported
                 .iter()
-                .filter(|p| p.tracker == "github")
-                .find_map(|_| parse_github_issue_url(u, true))
+                .find_map(|p| parse_forge_issue_url(u, Some(&p.tracker)))
         }
         _ => None,
     };
@@ -1224,13 +1370,16 @@ pub(crate) async fn resolve_url(
             .map(|p| (*p).clone())
     };
     let serve = |candidates: Vec<&Project>| -> Option<(Project, Value)> {
-        let own = prefer_first(
-            candidates
-                .iter()
-                .copied()
-                .filter(|p| p.scope.to_lowercase() == scope)
-                .collect(),
-        );
+        let named = |name: Option<&str>| {
+            prefer_first(
+                candidates
+                    .iter()
+                    .copied()
+                    .filter(|p| Some(p.scope.to_lowercase().as_str()) == name)
+                    .collect(),
+            )
+        };
+        let own = named(Some(&scope)).or_else(|| named(parsed.scope_alias.as_deref()));
         let lender = own.clone().or_else(|| prefer_first(candidates.clone()))?;
         let mut served = lender.clone();
         served.scope = if own.is_none() {
@@ -1675,5 +1824,61 @@ mod tests {
             (link.scope.as_str(), link.key.as_str()),
             ("octo/repo", "12")
         );
+    }
+
+    #[test]
+    fn forge_issue_urls() {
+        let parse = |value: &str, kind: Option<&str>| {
+            parse_forge_issue_url(&url::Url::parse(value).unwrap(), kind)
+                .map(|l| (l.tracker, l.host, l.scope, l.key, l.scope_alias))
+        };
+        let link = |tracker: &str, host: &str, scope: &str, key: &str| {
+            Some((tracker.into(), host.into(), scope.into(), key.into(), None))
+        };
+        assert_eq!(
+            parse("https://gitlab.com/G/Sub/P/-/issues/incident/07", None),
+            link("gitlab", "gitlab.com", "g/sub/p", "7")
+        );
+        assert_eq!(parse("https://gitlab.com/groups/g/-/issues/7", None), None);
+        assert_eq!(
+            parse("https://codeberg.org/a/b/issues/3", None),
+            link("forgejo", "codeberg.org", "a/b", "3")
+        );
+        assert_eq!(
+            parse("https://git.example.com/a/b/issues/3", None),
+            link("github", "git.example.com", "a/b", "3").filter(|_| false)
+        );
+        assert_eq!(
+            parse("https://git.example.com/a/b/issues/3", Some("forgejo")),
+            link("forgejo", "git.example.com", "a/b", "3")
+        );
+        assert_eq!(
+            parse("https://dev.azure.com/Org/My%20Proj/_workitems/edit/9", None),
+            link("azure-devops", "dev.azure.com", "org/my proj", "9")
+        );
+        assert_eq!(
+            parse("https://org.visualstudio.com/Proj/_workitems/edit/9/", None),
+            Some((
+                "azure-devops".into(),
+                "org.visualstudio.com".into(),
+                "proj".into(),
+                "9".into(),
+                Some("defaultcollection/proj".into())
+            ))
+        );
+        assert_eq!(
+            parse("https://git.cafe/O/R%20x/issues/2", None),
+            None,
+            "a blank in a GitCafe path is refused"
+        );
+        assert_eq!(
+            parse("https://git.cafe/O/R/issues/2", None),
+            link("gitcafe", "git.cafe", "o/r", "2")
+        );
+        assert_eq!(
+            parse("https://source.tanstack.com/@O/R/issues/5", None),
+            link("tanstack-source", "source.tanstack.com", "o/r", "5")
+        );
+        assert_eq!(parse("https://github.com/a/b/issues/0", None), None);
     }
 }
