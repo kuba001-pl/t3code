@@ -1595,6 +1595,36 @@ impl Session {
         );
     }
 
+    /// `config.scratchWorkspaceRoot`: absent while threads without a project are off.
+    pub fn scratch_root(&self) -> Option<&str> {
+        self.server_config["scratchWorkspaceRoot"].as_str()
+    }
+
+    /// `useScratchProject`: `projects.ensureScratch` finds or creates the "No project" project,
+    /// then the draft moves to it.
+    pub fn start_scratch(&mut self, cx: &mut Context<Self>) {
+        self.rpc(
+            "projects.ensureScratch",
+            json!({}),
+            cx,
+            |this, result, cx| match result {
+                Ok(value) => {
+                    if let Some(project) = value["projectId"].as_str() {
+                        this.start_draft(ProjectId::from(project.to_owned()), cx);
+                    }
+                }
+                Err(error) => crate::toast::show(
+                    crate::toast::Toast::new(
+                        crate::toast::Kind::Error,
+                        "Could not start without a project",
+                    )
+                    .description(error),
+                    cx,
+                ),
+            },
+        );
+    }
+
     /// `useNewProject`: `projects.createNew` makes the folder, its repository and first
     /// commit; then a new thread opens in it.
     pub fn create_new_project(

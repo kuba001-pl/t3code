@@ -19,9 +19,9 @@ use crate::theme::SIDEBAR_WIDTH;
 use crate::thread_view::ThreadView;
 use crate::ui::{ButtonKind, button, icon, theme};
 use crate::{
-    CloseRightPanelSurface, NewLocalThread, OpenFavoriteEditor, OpenSettings, PinThread,
-    SettleThread, ToggleDiff, TogglePalette, ToggleRightPanel, ToggleRightPanelMaximized,
-    ToggleSidebar, UndoThreadAction,
+    CloseRightPanelSurface, NewLocalThread, NewScratchThread, OpenFavoriteEditor, OpenSettings,
+    PinThread, SettleThread, ToggleDiff, TogglePalette, ToggleRightPanel,
+    ToggleRightPanelMaximized, ToggleSidebar, UndoThreadAction,
 };
 
 pub struct Workspace {
@@ -543,6 +543,17 @@ impl Workspace {
         }
     }
 
+    /// `chat.newWithoutProject`: a new thread in "No project", while the server offers it.
+    fn new_scratch_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.read(cx).scratch_root().is_none() {
+            return;
+        }
+        self.session
+            .update(cx, |session, cx| session.start_scratch(cx));
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
+    }
+
     pub fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let was_open = self.terminal.read(cx).is_open(cx);
         self.terminal
@@ -867,6 +878,9 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &NewLocalThread, window, cx| {
                 this.new_local_thread(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewScratchThread, window, cx| {
+                this.new_scratch_thread(window, cx);
             }))
             .on_action(cx.listener(|this, _: &SettleThread, _, cx| {
                 this.session.update(cx, |session, cx| {

@@ -15,8 +15,8 @@ use crate::terminal::drawer::{
     SplitTerminalVertical, ToggleTerminal,
 };
 use crate::{
-    CycleAppearance, NewLocalThread, PinThread, SettleThread, TogglePalette, ToggleRightPanel,
-    ToggleSidebar, UndoThreadAction,
+    CycleAppearance, NewLocalThread, NewScratchThread, PinThread, SettleThread, TogglePalette,
+    ToggleRightPanel, ToggleSidebar, UndoThreadAction,
 };
 
 /// One bound rule, kept so the next list can unbind it.
@@ -48,6 +48,7 @@ fn action_name(command: &str) -> Option<&'static str> {
         "diff.toggle" => "t3::ToggleDiff",
         "commandPalette.toggle" => "t3::TogglePalette",
         "chat.newLocal" => "t3::NewLocalThread",
+        "chat.newWithoutProject" => "t3::NewScratchThread",
         "appearance.cycle" => "t3::CycleAppearance",
         "thread.settle" => "t3::SettleThread",
         "thread.pin" => "t3::PinThread",
@@ -73,6 +74,7 @@ fn action(command: &str) -> Option<Box<dyn Action>> {
         "diff.toggle" => Box::new(crate::ToggleDiff),
         "commandPalette.toggle" => Box::new(TogglePalette),
         "chat.newLocal" => Box::new(NewLocalThread),
+        "chat.newWithoutProject" => Box::new(NewScratchThread),
         "appearance.cycle" => Box::new(CycleAppearance),
         "thread.settle" => Box::new(SettleThread),
         "thread.pin" => Box::new(PinThread),

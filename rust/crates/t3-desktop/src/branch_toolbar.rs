@@ -1587,7 +1587,20 @@ impl Render for BranchToolbar {
                 )
                 .with_priority(1)
             }));
-        let _ = session;
+        // `isGitRepo` assumes a repository until the status says otherwise; "No project" never
+        // offers workspace modes (`offersWorkspaceModes`).
+        let is_repo = self
+            .status
+            .local
+            .as_ref()
+            .and_then(|local| local["isRepo"].as_bool())
+            .unwrap_or(true);
+        let is_scratch = self.cwd.as_deref().is_some_and(|cwd| {
+            session
+                .read(cx)
+                .scratch_root()
+                .is_some_and(|root| cwd.trim_end_matches('/') == root.trim_end_matches('/'))
+        });
         let pr_badge = self
             .displayed_pr()
             .cloned()
@@ -1623,10 +1636,10 @@ impl Render for BranchToolbar {
             .px_2()
             .pt_2()
             .gap_1()
-            .child(workspace)
+            .when(is_repo && !is_scratch, |strip| strip.child(workspace))
             .child(div().flex_1())
             .children(pr_badge)
-            .when(self.cwd.is_some(), |strip| strip.child(branch))
+            .when(self.cwd.is_some() && is_repo, |strip| strip.child(branch))
             .child(permissions)
     }
 }

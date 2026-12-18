@@ -317,33 +317,94 @@ impl ThreadView {
             .into_any_element()
     }
 
-    fn draft(&self, project_title: Option<SharedString>, cx: &App) -> AnyElement {
+    /// `DraftHeroHeadline` above the composer. The overlay puts the composer's top at
+    /// `max(0, 50% - 5rem)` and hangs the headline off it, so the subline doesn't move it.
+    fn draft(
+        &self,
+        project: Option<&ProjectShell>,
+        scratch_root: Option<&str>,
+        cx: &App,
+    ) -> AnyElement {
         let theme = theme(cx);
+        let is_scratch = project
+            .zip(scratch_root)
+            .is_some_and(|(project, root)| same_path(&project.workspace_root, root));
         let headline = div()
             .flex()
             .justify_center()
-            .mb(px(16.))
             .text_3xl()
             .line_height(px(36.))
-            .text_color(theme.foreground)
-            .child("What should we build")
-            .children(project_title.map(|project| {
-                div().flex().child(div().ml(px(8.)).child("in")).child(
-                    div()
-                        .ml(px(8.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(project),
-                )
-            }))
-            .child("?");
+            .text_color(theme.foreground);
+        let headline = if is_scratch {
+            headline.child("What should we work on?")
+        } else {
+            headline
+                .child("What should we build")
+                .children(project.map(|project| {
+                    div().flex().child(div().ml(px(8.)).child("in")).child(
+                        div()
+                            .ml(px(8.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(SharedString::from(project.title.clone())),
+                    )
+                }))
+                .child("?")
+        };
+        let subline = scratch_root.map(|_| {
+            let row = div()
+                .mt_2()
+                .flex()
+                .h(px(24.))
+                .w_full()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .line_height(px(20.))
+                .font_weight(FontWeight::MEDIUM);
+            if is_scratch {
+                return row.text_color(theme.foreground).child("No project");
+            }
+            let session = self.session.clone();
+            let foreground = theme.foreground;
+            row.child(
+                div()
+                    .id("draft-start-scratch")
+                    .text_color(theme.muted_foreground)
+                    .cursor_pointer()
+                    .hover(move |style| style.text_color(foreground).underline())
+                    .child("or start without a project")
+                    .on_click(move |_, _, cx| {
+                        session.update(cx, |session, cx| session.start_scratch(cx));
+                    }),
+            )
+        });
+        let hero = content_lane(
+            div()
+                .flex()
+                .flex_col()
+                .pb(px(16.))
+                .child(headline)
+                .children(subline),
+        );
         div()
             .flex()
             .flex_col()
             .flex_1()
-            .justify_center()
-            .pb(px(48.))
-            .child(content_lane(headline))
-            .child(self.composer.clone())
+            .child(div().flex_shrink_0().h(gpui_kit::relative(0.5)))
+            .child(
+                div()
+                    .relative()
+                    .mt(px(-80.))
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom_full()
+                            .left_0()
+                            .right_0()
+                            .child(hero),
+                    )
+                    .child(self.composer.clone()),
+            )
             .into_any_element()
     }
 
@@ -360,10 +421,10 @@ impl ThreadView {
 }
 
 /// `NoProjectsHero`: "What should we work on?" with an Add project button that opens the
-/// palette's Add project view. "Start without a project" needs `scratchWorkspaceRoot`, which the
-/// Rust server doesn't advertise, so it isn't offered.
-fn no_projects_hero(session: &Entity<Session>, theme: &Theme) -> AnyElement {
-    let session = session.clone();
+/// palette's Add project view, and "Start without a project" while the server offers scratch.
+fn no_projects_hero(session: &Entity<Session>, scratch: bool, theme: &Theme) -> AnyElement {
+    let add_session = session.clone();
+    let scratch_session = session.clone();
     let hover = theme.primary_hover;
     div()
         .flex()
@@ -396,32 +457,58 @@ fn no_projects_hero(session: &Entity<Session>, theme: &Theme) -> AnyElement {
                         .text_sm()
                         .line_height(px(20.))
                         .text_color(theme.muted_foreground)
-                        .child("Add a project to start your first thread."),
+                        .child(if scratch {
+                            "Add a project, or start without one."
+                        } else {
+                            "Add a project to start your first thread."
+                        }),
                 )
                 .child(
-                    div().mt_6().flex().justify_center().child(
-                        div()
-                            .id("hero-add-project")
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .h(px(28.))
-                            .px(px(9.))
-                            .rounded(RADIUS)
-                            .border_1()
-                            .border_color(theme.primary)
-                            .bg(theme.primary)
-                            .text_color(theme.primary_foreground)
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(hover))
-                            .child(icon("plus", px(16.), theme.primary_foreground))
-                            .child("Add project")
-                            .on_click(move |_, _, cx| {
-                                session.update(cx, |_, cx| cx.emit(crate::session::OpenAddProject));
-                            }),
-                    ),
+                    div()
+                        .mt_6()
+                        .flex()
+                        .justify_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("hero-add-project")
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .h(px(28.))
+                                .px(px(9.))
+                                .rounded(RADIUS)
+                                .border_1()
+                                .border_color(theme.primary)
+                                .bg(theme.primary)
+                                .text_color(theme.primary_foreground)
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(hover))
+                                .child(icon("plus", px(16.), theme.primary_foreground))
+                                .child("Add project")
+                                .on_click(move |_, _, cx| {
+                                    add_session.update(cx, |_, cx| {
+                                        cx.emit(crate::session::OpenAddProject)
+                                    });
+                                }),
+                        )
+                        .when(scratch, |row| {
+                            row.child(
+                                crate::settings::widgets::outline_button(
+                                    "hero-start-scratch",
+                                    Some("message-square-dashed"),
+                                    "Start without a project",
+                                    false,
+                                    theme,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    scratch_session
+                                        .update(cx, |session, cx| session.start_scratch(cx));
+                                }),
+                            )
+                        }),
                 ),
         )
         .into_any_element()
@@ -432,13 +519,12 @@ impl Render for ThreadView {
         let theme = theme(cx).clone();
         let session = self.session.read(cx);
         let model = self.model.read(cx);
-        let project_title = |project_id: &str| {
+        let project = |project_id: &str| {
             session
                 .shell
                 .projects
                 .iter()
                 .find(|project| project.id == project_id)
-                .map(|project| SharedString::from(project.title.clone()))
         };
         let root = div()
             .flex()
@@ -450,14 +536,18 @@ impl Render for ThreadView {
             (Selection::None, _)
                 if session.shell.projects.is_empty() && session.shell.synchronized =>
             {
-                root.child(no_projects_hero(&self.session, &theme))
+                root.child(no_projects_hero(
+                    &self.session,
+                    session.scratch_root().is_some(),
+                    &theme,
+                ))
             }
             (Selection::None, _) => root
                 .child(self.header("No active thread".into(), None, cx))
                 .child(self.no_messages(cx)),
             (Selection::Draft(project_id), _) => root
                 .child(self.header("New thread".into(), Some(project_id), cx))
-                .child(self.draft(project_title(project_id), cx)),
+                .child(self.draft(project(project_id), session.scratch_root(), cx)),
             (Selection::Thread(_), Some(detail)) => {
                 let title = if detail.thread.title.trim().is_empty() {
                     "New thread".into()
@@ -498,6 +588,11 @@ impl Render for ThreadView {
 }
 
 /// Centers `child` in the chat column (`.chat-content-lane`, 46rem, 3rem gutters).
+/// `findProjectByPath` for one root: trailing separators don't count.
+fn same_path(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/') == b.trim_end_matches('/')
+}
+
 pub fn content_lane(child: impl IntoElement) -> gpui_kit::Div {
     div()
         .flex()

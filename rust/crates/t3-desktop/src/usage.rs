@@ -107,7 +107,11 @@ fn group_thousands(value: i64) -> String {
 /// `formatUsd`: en-US currency with two decimals.
 fn format_usd(value: f64) -> String {
     let cents = (value * 100.).round() as i64;
-    format!("${}.{:02}", group_thousands(cents / 100), (cents % 100).abs())
+    format!(
+        "${}.{:02}",
+        group_thousands(cents / 100),
+        (cents % 100).abs()
+    )
 }
 
 /// The IANA zone this machine runs in, for the server's day buckets.
@@ -116,7 +120,8 @@ fn time_zone() -> String {
         .ok()
         .and_then(|path| {
             let path = path.to_string_lossy().into_owned();
-            path.split_once("zoneinfo/").map(|(_, zone)| zone.to_owned())
+            path.split_once("zoneinfo/")
+                .map(|(_, zone)| zone.to_owned())
         })
         .unwrap_or_else(|| "UTC".into())
 }
@@ -169,7 +174,11 @@ impl Totals {
 }
 
 impl UsageView {
-    pub fn new(session: gpui_kit::Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        session: gpui_kit::Entity<Session>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let mut view = Self {
@@ -235,8 +244,17 @@ impl UsageView {
                 .child(label)
                 .child(icon("chevron-down", px(14.), muted))
         };
-        let windows = [(1, "Past 24h"), (7, "7 days"), (30, "30 days"), (90, "90 days")];
-        let metrics = [(Metric::Cost, "Cost"), (Metric::Tokens, "Tokens"), (Metric::Limits, "Limits")];
+        let windows = [
+            (1, "Past 24h"),
+            (7, "7 days"),
+            (30, "30 days"),
+            (90, "90 days"),
+        ];
+        let metrics = [
+            (Metric::Cost, "Cost"),
+            (Metric::Tokens, "Tokens"),
+            (Metric::Limits, "Limits"),
+        ];
         div()
             .flex()
             .flex_none()
@@ -253,7 +271,12 @@ impl UsageView {
                     .flex()
                     .items_center()
                     .gap(px(12.))
-                    .child(div().text_color(muted).font_weight(FontWeight::MEDIUM).child("Usage"))
+                    .child(
+                        div()
+                            .text_color(muted)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Usage"),
+                    )
                     .child(div().text_color(muted).child("/"))
                     .child(crumb("All environments"))
                     .child(div().text_color(muted).child("/"))
@@ -342,7 +365,12 @@ impl UsageView {
             let model = bucket["model"].as_str().unwrap_or_default().to_owned();
             models.entry((kind.clone(), model)).or_default().add(bucket);
             let day = bucket["day"].as_str().unwrap_or_default().to_owned();
-            daily.entry(day).or_default().entry(kind).or_default().add(bucket);
+            daily
+                .entry(day)
+                .or_default()
+                .entry(kind)
+                .or_default()
+                .add(bucket);
         }
         let sessions: i64 = summary["sources"]
             .as_array()
@@ -352,22 +380,39 @@ impl UsageView {
             .sum();
         let cost = self.metric == Metric::Cost;
         let value_of = |t: &Totals| if cost { t.cost } else { t.tokens };
-        let headline = if cost { format_usd(totals.cost) } else { format_tokens(totals.tokens) };
-        let mut subline = if sessions == 1 { "1 session".to_owned() } else { format!("{} sessions", group_thousands(sessions)) };
+        let headline = if cost {
+            format_usd(totals.cost)
+        } else {
+            format_tokens(totals.tokens)
+        };
+        let mut subline = if sessions == 1 {
+            "1 session".to_owned()
+        } else {
+            format!("{} sessions", group_thousands(sessions))
+        };
         if cost {
             subline.push_str(" · API estimate");
         }
 
         // The chart's days: the window's local calendar days, oldest first.
         let span = i64::from(self.window_days.max(2));
-        let days: Vec<String> = (0..span).rev().map(|back| day_key(local_day(-back))).collect();
+        let days: Vec<String> = (0..span)
+            .rev()
+            .map(|back| day_key(local_day(-back)))
+            .collect();
         let peak = days
             .iter()
-            .map(|day| daily.get(day).map_or(0., |kinds| kinds.values().map(value_of).sum()))
+            .map(|day| {
+                daily
+                    .get(day)
+                    .map_or(0., |kinds| kinds.values().map(value_of).sum())
+            })
             .fold(0., f64::max);
         let foreground = theme.foreground;
         let bar_color = move |kind: &str| -> Hsla {
-            provider(kind).1.map_or(foreground, |color| rgb(color).into())
+            provider(kind)
+                .1
+                .map_or(foreground, |color| rgb(color).into())
         };
         let bars = div()
             .absolute()
@@ -377,20 +422,27 @@ impl UsageView {
             .gap(px(2.))
             .children(days.iter().map(|day| {
                 let kinds = daily.get(day).cloned().unwrap_or_default();
-                div()
-                    .flex()
-                    .flex_col_reverse()
-                    .flex_1()
-                    .h_full()
-                    .children(kinds.iter().filter(|(_, t)| value_of(t) > 0.).map(|(kind, t)| {
-                        div()
-                            .w_full()
-                            .h(gpui_kit::relative(if peak > 0. { (value_of(t) / peak) as f32 } else { 0. }))
-                            .bg(bar_color(kind))
-                    }))
+                div().flex().flex_col_reverse().flex_1().h_full().children(
+                    kinds
+                        .iter()
+                        .filter(|(_, t)| value_of(t) > 0.)
+                        .map(|(kind, t)| {
+                            div()
+                                .w_full()
+                                .h(gpui_kit::relative(if peak > 0. {
+                                    (value_of(t) / peak) as f32
+                                } else {
+                                    0.
+                                }))
+                                .bg(bar_color(kind))
+                        }),
+                )
             }));
         let first = days.first().map(|day| day_label(day)).unwrap_or_default();
-        let middle = days.get(days.len() / 2).map(|day| day_label(day)).unwrap_or_default();
+        let middle = days
+            .get(days.len() / 2)
+            .map(|day| day_label(day))
+            .unwrap_or_default();
         let last = days.last().map(|day| day_label(day)).unwrap_or_default();
         let tick = |text: String| {
             div()
@@ -410,7 +462,11 @@ impl UsageView {
                     .text_sm()
                     .line_height(px(20.))
                     .font_weight(FontWeight::MEDIUM)
-                    .child(if cost { "Daily cost" } else { "Daily processed tokens" }),
+                    .child(if cost {
+                        "Daily cost"
+                    } else {
+                        "Daily processed tokens"
+                    }),
             )
             .child(
                 div()
@@ -424,11 +480,18 @@ impl UsageView {
                             .w(px(56.))
                             .h(px(224.))
                             .items_end()
-                            .child(tick(if peak > 0. {
-                                if cost { format_usd(peak) } else { format_tokens(peak) }
-                            } else {
-                                "0".into()
-                            }).mb(px(-7.))),
+                            .child(
+                                tick(if peak > 0. {
+                                    if cost {
+                                        format_usd(peak)
+                                    } else {
+                                        format_tokens(peak)
+                                    }
+                                } else {
+                                    "0".into()
+                                })
+                                .mb(px(-7.)),
+                            ),
                     )
                     .child(
                         div()
@@ -460,7 +523,13 @@ impl UsageView {
                 .flex_col()
                 .gap(px(2.))
                 .flex_1()
-                .child(div().text_xs().line_height(px(16.)).text_color(muted).child(label))
+                .child(
+                    div()
+                        .text_xs()
+                        .line_height(px(16.))
+                        .text_color(muted)
+                        .child(label),
+                )
                 .child(
                     div()
                         .text_base()
@@ -515,7 +584,14 @@ impl UsageView {
                         .text_sm()
                         .line_height(px(20.))
                         .child(div().pl_2().flex_1().child(day_label(day)))
-                        .child(div().pl_4().w(px(120.)).flex().justify_end().child(format_usd(sum.cost)))
+                        .child(
+                            div()
+                                .pl_4()
+                                .w(px(120.))
+                                .flex()
+                                .justify_end()
+                                .child(format_usd(sum.cost)),
+                        )
                         .child(
                             div()
                                 .pl_4()
@@ -549,7 +625,11 @@ impl UsageView {
             }
             for (index, ((kind, model), t)) in ranked.into_iter().enumerate() {
                 let value = value_of(t);
-                let share = if whole > 0. { format!("{:.0}%", value / whole * 100.) } else { String::new() };
+                let share = if whole > 0. {
+                    format!("{:.0}%", value / whole * 100.)
+                } else {
+                    String::new()
+                };
                 table = table.child(
                     div()
                         .flex()
@@ -560,7 +640,14 @@ impl UsageView {
                         .text_sm()
                         .line_height(px(20.))
                         .text_color(muted)
-                        .child(div().pl_2().pr_3().w(px(28.)).text_xs().child((index + 1).to_string()))
+                        .child(
+                            div()
+                                .pl_2()
+                                .pr_3()
+                                .w(px(28.))
+                                .text_xs()
+                                .child((index + 1).to_string()),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -581,7 +668,12 @@ impl UsageView {
                                     )
                                 }),
                         )
-                        .child(div().pl_6().text_color(theme.foreground).child(format_usd(t.cost)))
+                        .child(
+                            div()
+                                .pl_6()
+                                .text_color(theme.foreground)
+                                .child(format_usd(t.cost)),
+                        )
                         .child(div().pl_6().child(share))
                         .child(div().pl_6().pr_2().child(format_tokens(t.tokens))),
                 );
@@ -614,7 +706,9 @@ impl UsageView {
             .flex()
             .flex_col()
             .gap_6()
-            .when(self.loading && self.summary.is_none(), |body| body.opacity(0.5))
+            .when(self.loading && self.summary.is_none(), |body| {
+                body.opacity(0.5)
+            })
             .child(
                 div()
                     .flex()
@@ -633,7 +727,13 @@ impl UsageView {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(headline),
                             )
-                            .child(div().text_xs().line_height(px(16.)).text_color(muted).child(subline)),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .line_height(px(16.))
+                                    .text_color(muted)
+                                    .child(subline),
+                            ),
                     )
                     .child(chart),
             )
@@ -685,7 +785,12 @@ fn empty_row(muted: Hsla) -> gpui_kit::Div {
         .child("No activity in this window.")
 }
 
-fn icon_button(id: &'static str, name: &'static str, size: f32, theme: &Theme) -> gpui_kit::Stateful<gpui_kit::Div> {
+fn icon_button(
+    id: &'static str,
+    name: &'static str,
+    size: f32,
+    theme: &Theme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
     let hover = theme.accent;
     div()
         .id(id)
@@ -703,9 +808,16 @@ fn icon_button(id: &'static str, name: &'static str, size: f32, theme: &Theme) -
 /// `ToggleGroup variant="segmented"`: a 28px `bg-input/40` track, the pressed item lifted.
 type Click = Box<dyn Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App)>;
 
-fn segmented(items: Vec<(SharedString, &'static str, bool, Click)>, theme: &Theme) -> gpui_kit::Div {
+fn segmented(
+    items: Vec<(SharedString, &'static str, bool, Click)>,
+    theme: &Theme,
+) -> gpui_kit::Div {
     let dark = theme.is_dark();
-    let active = if dark { fade(theme.input, 0.72) } else { theme.background };
+    let active = if dark {
+        fade(theme.input, 0.72)
+    } else {
+        theme.background
+    };
     let hover = theme.foreground;
     div()
         .flex()
@@ -727,12 +839,19 @@ fn segmented(items: Vec<(SharedString, &'static str, bool, Click)>, theme: &Them
                 .text_sm()
                 .line_height(px(20.))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(if pressed { theme.foreground } else { theme.muted_foreground })
+                .text_color(if pressed {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                })
                 .cursor_pointer()
                 .when(pressed, |item| {
-                    item.bg(active).when(!dark, |item| item.shadow(shadow_xs(theme)))
+                    item.bg(active)
+                        .when(!dark, |item| item.shadow(shadow_xs(theme)))
                 })
-                .when(!pressed, |item| item.hover(move |style| style.text_color(hover)))
+                .when(!pressed, |item| {
+                    item.hover(move |style| style.text_color(hover))
+                })
                 .child(label)
                 .on_click(on_click)
         }))
@@ -784,11 +903,16 @@ impl Render for UsageView {
                     .overflow_hidden()
                     .rounded(if inset > px(0.) { px(16.) } else { px(0.) })
                     .when(inset > px(0.), |popup| {
-                        popup.border_1().border_color(theme.border).shadow(vec![shadow])
+                        popup
+                            .border_1()
+                            .border_color(theme.border)
+                            .shadow(vec![shadow])
                     })
                     .bg(theme.background)
                     .text_color(theme.foreground)
-                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation()
+                    })
                     .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         this.on_key(event, window, cx);
                     }))

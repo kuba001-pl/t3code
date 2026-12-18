@@ -73,6 +73,7 @@ actions!(
         ToggleDiff,
         TogglePalette,
         NewLocalThread,
+        NewScratchThread,
         SettleThread,
         PinThread,
         UndoThreadAction,
@@ -147,6 +148,11 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
         (
             pick("cmd-shift-n", "ctrl-shift-n"),
             "chat.newLocal",
+            not_terminal,
+        ),
+        (
+            pick("cmd-alt-n", "ctrl-alt-n"),
+            "chat.newWithoutProject",
             not_terminal,
         ),
         (
