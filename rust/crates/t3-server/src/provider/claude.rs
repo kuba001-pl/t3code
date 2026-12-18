@@ -449,7 +449,12 @@ impl Sessions {
         provider_turn_id: &str,
         message: &super::SteerMessage,
     ) -> Option<Result<(), String>> {
-        let session = self.by_session.lock().await.get(provider_session_id).cloned()?;
+        let session = self
+            .by_session
+            .lock()
+            .await
+            .get(provider_session_id)
+            .cloned()?;
         let Some(active) = lock(&session.active)
             .clone()
             .filter(|active| active.provider_turn_id == provider_turn_id)
@@ -461,7 +466,10 @@ impl Sessions {
         let (used_bytes, used_pages) = {
             let thread = lock(&active.provider_thread);
             let used = &thread["nativeMetadata"]["claudeAttachmentBudget"];
-            (used["bytesUsed"].as_i64().unwrap_or(0), used["pagesUsed"].as_i64().unwrap_or(0))
+            (
+                used["bytesUsed"].as_i64().unwrap_or(0),
+                used["pagesUsed"].as_i64().unwrap_or(0),
+            )
         };
         let user_content = match super::claude_attachments::user_content(
             &providers.engine().config.attachments_dir(),
@@ -477,7 +485,14 @@ impl Sessions {
         let uuid = ids::uuid();
         lock(&active.steers).push((uuid.clone(), message.message_id.clone()));
         active.steered.store(true, Ordering::Relaxed);
-        steer_status(providers.engine(), &active, &message.message_id, "pending", false).await;
+        steer_status(
+            providers.engine(),
+            &active,
+            &message.message_id,
+            "pending",
+            false,
+        )
+        .await;
         // The steer's bytes count against the session's attachment budget (`persistAttachmentBudget`).
         let thread = {
             let mut thread = lock(&active.provider_thread);
@@ -488,18 +503,25 @@ impl Sessions {
             thread["updatedAt"] = json!(crate::time::now_iso());
             thread.clone()
         };
-        let event = Event::new(&active.thread_id, "provider-thread.updated", &crate::time::now_iso(), thread)
-            .run(Some(&active.run_id))
-            .node(Some(&active.root_node_id))
-            .instance(Some(&active.instance_id))
-            .driver(Some("claudeAgent"));
+        let event = Event::new(
+            &active.thread_id,
+            "provider-thread.updated",
+            &crate::time::now_iso(),
+            thread,
+        )
+        .run(Some(&active.run_id))
+        .node(Some(&active.root_node_id))
+        .instance(Some(&active.instance_id))
+        .driver(Some("claudeAgent"));
         if let Err(error) = providers.engine().write(vec![event], Vec::new()).await {
             eprintln!("claude steer budget: {error}");
         }
         let sent = session
             .client
-            .send(&json!({"type": "user", "message": {"role": "user", "content": content},
-                "parent_tool_use_id": null, "priority": "next", "uuid": uuid}))
+            .send(
+                &json!({"type": "user", "message": {"role": "user", "content": content},
+                "parent_tool_use_id": null, "priority": "next", "uuid": uuid}),
+            )
             .await;
         Some(sent.map_err(|error| {
             lock(&active.steers).retain(|(id, _)| *id != uuid);
@@ -1396,7 +1418,9 @@ async fn run_turn(
     };
     drop(inbound);
     let (status, result, ledger) = match (result, held_result) {
-        (None, Some((held, held_ledger))) if status != "interrupted" => ("completed", Some(held), held_ledger),
+        (None, Some((held, held_ledger))) if status != "interrupted" => {
+            ("completed", Some(held), held_ledger)
+        }
         (result, _) => (status, result, ledger),
     };
     *lock(&session.active) = None;
@@ -1405,7 +1429,11 @@ async fn run_turn(
     if !unread.is_empty() {
         writer.flush().await;
         for (_, message_id) in unread {
-            let status = if status == "completed" { "completed" } else { "cancelled" };
+            let status = if status == "completed" {
+                "completed"
+            } else {
+                "cancelled"
+            };
             steer_status(&engine, &active, &message_id, status, false).await;
         }
     }
@@ -1419,7 +1447,8 @@ async fn run_turn(
     // Node captures a run's checkpoint when its ingestion ends, after its subagents settle.
     let held = turn.subagents.holds_run(&started.run_id);
     started.provider_thread["pendingBackgroundTasks"] = turn.subagents.roster.published();
-    started.provider_thread["nativeMetadata"] = lock(&active.provider_thread)["nativeMetadata"].clone();
+    started.provider_thread["nativeMetadata"] =
+        lock(&active.provider_thread)["nativeMetadata"].clone();
     *lock(&session.subagents) = std::mem::take(&mut turn.subagents);
     if session.process_gone.load(Ordering::Relaxed) {
         // With no CLI left, the session shows the next turn's launch (`nextTurnLaunches`).
@@ -1532,8 +1561,15 @@ fn steer_acceptance(message: &Value) -> (Vec<String>, Option<String>) {
         };
     }
     let echoed = match message["user_message_uuids"].as_array() {
-        Some(uuids) => uuids.iter().filter_map(|uuid| uuid.as_str().map(str::to_owned)).collect(),
-        None => message["user_message_uuid"].as_str().map(str::to_owned).into_iter().collect(),
+        Some(uuids) => uuids
+            .iter()
+            .filter_map(|uuid| uuid.as_str().map(str::to_owned))
+            .collect(),
+        None => message["user_message_uuid"]
+            .as_str()
+            .map(str::to_owned)
+            .into_iter()
+            .collect(),
     };
     (echoed, None)
 }
