@@ -286,7 +286,27 @@ impl PrDetail {
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = request.await;
             let _ = this.update(cx, |this, cx| {
-                if let Some((detail, activity, threads, guide)) = result {
+                if let Some((mut detail, mut activity, threads, guide)) = result {
+                    // `usePullRequestDetail`: the activity's author and reviewers win, since
+                    // hosts drop reviewed actors from the requests the detail lists.
+                    if let Ok(detail) = detail.as_mut() {
+                        let url = (detail["provider"].as_str() == Some("github"))
+                            .then(|| detail["url"].as_str().map(str::to_owned))
+                            .flatten();
+                        if let Some(url) = url {
+                            logic::autolink_bodies(detail, &url);
+                            if let Ok(activity) = activity.as_mut() {
+                                logic::autolink_bodies(activity, &url);
+                            }
+                        }
+                        if let Ok(activity) = activity.as_ref() {
+                            for key in ["author", "reviewers"] {
+                                if !activity[key].is_null() {
+                                    detail[key] = activity[key].clone();
+                                }
+                            }
+                        }
+                    }
                     match detail {
                         Ok(detail) => {
                             this.detail = Some(detail);

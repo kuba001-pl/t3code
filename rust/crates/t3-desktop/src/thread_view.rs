@@ -804,6 +804,15 @@ fn user_message(item: &TurnItem, session: &Session, theme: &Theme) -> AnyElement
         .into_any_element()
 }
 
+/// `.chat-markdown blockquote`: `border-inline-start: 2px solid color-mix(currentcolor 35%)` and
+/// `color: inherit` (the kit's quotes are muted).
+pub fn blockquote_style(theme: &Theme) -> StyleRefinement {
+    let ink = theme.foreground.opacity(0.9);
+    StyleRefinement::default()
+        .border_color(ink.opacity(0.35))
+        .text_color(ink)
+}
+
 /// `ChatMarkdown` typography: 14px body with 10.4px paragraph gaps, 18px semibold `h2`,
 /// borderless tables with a semibold header, 13px code blocks.
 pub fn chat_markdown_style(theme: &Theme) -> TextViewStyle {
@@ -880,10 +889,7 @@ fn assistant_message(item: &TurnItem, terminal: bool, theme: &Theme) -> AnyEleme
             TextView::markdown(ElementId::Name(item.base.id.clone().into()), text.clone())
                 .style(chat_markdown_style(theme))
                 .inline_code_style(inline_code_style(theme))
-                // `border-inline-start: 2px solid color-mix(currentcolor 35%)`.
-                .blockquote_style(
-                    StyleRefinement::default().border_color(theme.foreground.opacity(0.9 * 0.35)),
-                )
+                .blockquote_style(blockquote_style(theme))
                 .markdown_extensions(crate::code_block::extensions())
                 .table_actions(crate::table_copy::actions),
         )

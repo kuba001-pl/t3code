@@ -708,6 +708,8 @@ pub(crate) fn actor(login: &str, theme: &Theme) -> gpui_kit::Div {
         )
 }
 
+/// `PullRequestMarkdown` renders through the chat's `ChatMarkdown`: the same code cards, file
+/// chips and quotes.
 pub(crate) fn markdown(id: impl Into<ElementId>, text: &str, theme: &Theme) -> AnyElement {
     div()
         .w_full()
@@ -718,7 +720,10 @@ pub(crate) fn markdown(id: impl Into<ElementId>, text: &str, theme: &Theme) -> A
         .child(
             TextView::markdown(id.into(), text.to_owned())
                 .style(crate::thread_view::chat_markdown_style(theme))
-                .inline_code_style(crate::thread_view::inline_code_style(theme)),
+                .inline_code_style(crate::thread_view::inline_code_style(theme))
+                .blockquote_style(crate::thread_view::blockquote_style(theme))
+                .markdown_extensions(crate::code_block::extensions())
+                .table_actions(crate::table_copy::actions),
         )
         .into_any_element()
 }

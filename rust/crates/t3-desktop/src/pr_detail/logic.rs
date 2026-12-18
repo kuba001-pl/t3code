@@ -457,10 +457,165 @@ pub fn timeline(detail: &Value, activity: &Value, newest_first: bool) -> Vec<Row
     rows
 }
 
+/// `gitHubReferenceAutolinks` without its lookarounds (the `regex` crate has none); `autolink`
+/// checks those by hand.
+static REFERENCE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)(?:([\w.-]+/[\w.-]+|[\w-]+)?#([1-9]\d*)|(?:([\w.-]+/[\w.-]+|[\w-]+)@)?([a-f\d]{7,40})|@([a-z\d](?:[a-z\d-]*[a-z\d])?(?:/[a-z\d][a-z\d-]*)?))",
+    )
+    .expect("reference pattern")
+});
+
+/// GitHub's autolinked references (`#12`, `owner/repo#12`, a commit SHA, `@user`) as Markdown
+/// links, outside code. `url` is the pull request's; other forges are left as written.
+pub fn autolink(text: &str, url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    let mut segments = parsed.path_segments()?;
+    let (owner, repo) = (segments.next()?, segments.next()?);
+    let origin = parsed.origin().ascii_serialization();
+    let repository = |qualifier: Option<&str>| match qualifier {
+        Some(q) if q.contains('/') => q.to_owned(),
+        Some(q) => format!("{q}/{repo}"),
+        None => format!("{owner}/{repo}"),
+    };
+    let link = |prose: &str, out: &mut String| {
+        let mut at = 0;
+        while let Some(found) = REFERENCE.captures_at(prose, at) {
+            let whole = found.get(0).expect("match");
+            let before = prose[..whole.start()].chars().next_back();
+            let after = prose[whole.end()..].chars().next();
+            let blocked_before =
+                before.is_some_and(|c| c.is_alphanumeric() || "_./\\-[".contains(c));
+            let blocked_after = after.is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let target = if blocked_before || blocked_after {
+                None
+            } else if let Some(number) = found.get(2) {
+                Some((
+                    whole.as_str().to_owned(),
+                    format!(
+                        "{origin}/{}/issues/{}",
+                        repository(found.get(1).map(|m| m.as_str())),
+                        number.as_str()
+                    ),
+                ))
+            } else if let Some(sha) = found.get(4) {
+                let sha = sha.as_str();
+                sha.chars().any(|c| c.is_ascii_alphabetic()).then(|| {
+                    let qualifier = found.get(3).map(|m| m.as_str());
+                    (
+                        format!(
+                            "{}{}",
+                            qualifier.map(|q| format!("{q}@")).unwrap_or_default(),
+                            &sha[..7]
+                        ),
+                        format!("{origin}/{}/commit/{sha}", repository(qualifier)),
+                    )
+                })
+            } else {
+                found.get(5).map(|mention| {
+                    let mention = mention.as_str();
+                    let path = match mention.split_once('/') {
+                        Some((org, team)) => format!("orgs/{org}/teams/{team}"),
+                        None => mention.to_owned(),
+                    };
+                    (whole.as_str().to_owned(), format!("{origin}/{path}"))
+                })
+            };
+            match target {
+                Some((label, href)) => {
+                    out.push_str(&prose[at..whole.start()]);
+                    out.push_str(&format!("[{label}]({href})"));
+                    at = whole.end();
+                }
+                None => {
+                    // Retry one character in, as the lookbehind would.
+                    let next = whole.start()
+                        + prose[whole.start()..]
+                            .chars()
+                            .next()
+                            .map_or(1, char::len_utf8);
+                    out.push_str(&prose[at..next]);
+                    at = next;
+                }
+            }
+        }
+        out.push_str(&prose[at..]);
+    };
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut fence: Option<&str> = None;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let marker = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m));
+        if let Some(open) = fence {
+            out.push_str(line);
+            if marker == Some(open) {
+                fence = None;
+            }
+            continue;
+        }
+        if marker.is_some() {
+            fence = marker;
+            out.push_str(line);
+            continue;
+        }
+        // Inline code: a run of backticks opens a span that the next equal run closes.
+        let mut rest = line;
+        while let Some(start) = rest.find('`') {
+            let run = rest[start..].chars().take_while(|&c| c == '`').count();
+            let ticks = &rest[start..start + run];
+            let Some(close) = rest[start + run..].find(ticks) else {
+                break;
+            };
+            link(&rest[..start], &mut out);
+            let end = start + run + close + run;
+            out.push_str(&rest[start..end]);
+            rest = &rest[end..];
+        }
+        link(rest, &mut out);
+    }
+    (out != text).then_some(out)
+}
+
+/// [`autolink`] over every `body` in a detail or activity answer.
+pub fn autolink_bodies(value: &mut Value, url: &str) {
+    match value {
+        Value::Object(map) => {
+            for (key, field) in map.iter_mut() {
+                if key == "body"
+                    && let Value::String(body) = field
+                {
+                    if let Some(linked) = autolink(body, url) {
+                        *body = linked;
+                    }
+                } else {
+                    autolink_bodies(field, url);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| autolink_bodies(item, url)),
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn references_link_outside_code() {
+        let url = "https://github.com/acme/widgets/pull/7";
+        let linked = autolink(
+            "Closes #12, see other/lib#3 and @octo.\nNot `#4`, a.b#5 or me@example.com.\n```\n#6\n```\nFix deadbeef12",
+            url,
+        )
+        .unwrap();
+        assert_eq!(
+            linked,
+            "Closes [#12](https://github.com/acme/widgets/issues/12), see [other/lib#3](https://github.com/other/lib/issues/3) and [@octo](https://github.com/octo).\nNot `#4`, a.b#5 or me@example.com.\n```\n#6\n```\nFix [deadbee](https://github.com/acme/widgets/commit/deadbeef12)"
+        );
+        assert_eq!(autolink("1234567 and plain words", url), None);
+    }
 
     #[test]
     fn checks_summaries_follow_the_web() {

@@ -4,8 +4,8 @@
 //!
 //! A picked row opens the detail panel (`crate::pr_detail`) beside the list.
 //!
-//! Not ported: the stack menu, row actions, the filter chips beyond state, saved views, and the
-//! stats batch (`pullRequests.listStats`).
+//! Not ported: the stack menu, row actions, the Server and Host filters (one environment), the
+//! seven-way sort, and the stats batch (`pullRequests.listStats`).
 
 use std::time::Duration;
 
@@ -24,6 +24,8 @@ use gpui_kit::Focusable as _;
 use crate::assets::MONO_FONT;
 use crate::bridge;
 use crate::issues::{avatar, label_chip, page_button};
+use crate::menu;
+use crate::saved_views::SavedViewsHost as _;
 use crate::session::Session;
 use crate::settings::widgets::{field_bg, shadow_xs};
 use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
@@ -53,6 +55,22 @@ pub struct PullRequestsView {
     debounce: Option<Task<()>>,
     /// `state`: open, closed, merged or all.
     state: &'static str,
+    /// all, reviewing or authored.
+    involvement: &'static str,
+    draft: Option<&'static str>,
+    review: Option<&'static str>,
+    checks: Option<&'static str>,
+    author: Option<String>,
+    labels: Vec<String>,
+    project: Option<String>,
+    submenus: menu::Submenus,
+    saved: crate::saved_views::SavedViews,
+    /// The Author and Labels pickers' search, and the host's answer for it.
+    facet_query: Entity<InputState>,
+    hosted: Option<Result<Value, ()>>,
+    hosted_pending: bool,
+    hosted_task: Option<Task<()>>,
+    facet_debounce: Option<Task<()>>,
     order: &'static str,
     /// One listing per inbox group (`involvement`), as the web reads them.
     answers: [Option<Value>; 3],
@@ -75,7 +93,8 @@ impl PullRequestsView {
         let search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search pull requests, or label:bug")
         });
-        let subscriptions = vec![cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
+        let facet_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let mut subscriptions = vec![cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.debounce = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor()
@@ -91,12 +110,43 @@ impl PullRequestsView {
                 }));
             }
         })];
+        subscriptions.push(
+            cx.subscribe(&facet_query, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                    this.facet_debounce = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(250))
+                            .await;
+                        let _ = this.update(cx, |this, cx| this.search_hosted(cx));
+                    }));
+                }
+            }),
+        );
         let mut this = Self {
             session,
             search,
             query: String::new(),
             debounce: None,
             state: "open",
+            involvement: "all",
+            draft: None,
+            review: None,
+            checks: None,
+            author: None,
+            labels: Vec::new(),
+            project: None,
+            submenus: menu::Submenus::default(),
+            saved: crate::saved_views::SavedViews::new(
+                &crate::saved_views::PULL_REQUESTS,
+                window,
+                cx,
+            ),
+            facet_query,
+            hosted: None,
+            hosted_pending: false,
+            hosted_task: None,
+            facet_debounce: None,
             order: "ready",
             answers: [None, None, None],
             loading: false,
@@ -124,7 +174,18 @@ impl PullRequestsView {
         if !self.query.is_empty() {
             input["query"] = json!(self.query);
         }
+        if let Some(filters) = self.list_filters() {
+            input["filters"] = filters;
+        }
+        if let Some(project) = &self.project {
+            input["projectId"] = json!(project);
+        }
         input
+    }
+
+    /// The listings to read: the inbox partitions, or only the picked involvement.
+    fn wanted(&self, involvement: &str) -> bool {
+        self.involvement == "all" || self.involvement == involvement
     }
 
     /// `pullRequests.list` once per group.
@@ -135,6 +196,10 @@ impl PullRequestsView {
         self.loading = true;
         self.tasks.clear();
         for (index, (involvement, _, _)) in GROUPS.iter().enumerate() {
+            if !self.wanted(involvement) {
+                self.answers[index] = None;
+                continue;
+            }
             let input = self.input(involvement);
             let client = client.clone();
             let request =
@@ -166,6 +231,9 @@ impl PullRequestsView {
             return;
         };
         for (index, (involvement, _, _)) in GROUPS.iter().enumerate() {
+            if !self.wanted(involvement) {
+                continue;
+            }
             let Some(cursors) = self.answers[index]
                 .as_ref()
                 .map(|answer| answer["nextCursors"].clone())
@@ -346,6 +414,25 @@ impl PullRequestsView {
                 search.set_value(rest.to_owned(), window, cx);
             }),
             "more" => self.load_more(cx),
+            // `submenu <key>`: opens a Filters submenu as a hover would.
+            "submenu" => {
+                let key: &'static str = match rest {
+                    "state" => "state",
+                    "involvement" => "involvement",
+                    "author" => "author",
+                    "labels" => "labels",
+                    "draft" => "draft",
+                    "review" => "review",
+                    "checks" => "checks",
+                    _ => "project",
+                };
+                self.submenus.open = Some(key.into());
+                menu::HasSubmenus::submenu_opened(self, key, window, cx);
+                cx.notify();
+            }
+            "facet" => self.facet_query.update(cx, |input, cx| {
+                input.set_value(rest.to_owned(), window, cx);
+            }),
             _ => {}
         }
     }
@@ -391,6 +478,7 @@ impl PullRequestsView {
 
     fn toggle_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = (self.menu != Some(menu)).then_some(menu);
+        self.submenus.close();
         if self.menu.is_some() {
             window.focus(&self.menu_focus, cx);
         }
@@ -435,17 +523,6 @@ impl PullRequestsView {
                 })
                 .into_any_element()
         };
-        let group = |label: &'static str| {
-            div()
-                .px_2()
-                .py(px(6.))
-                .text_xs()
-                .line_height(px(16.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.muted_foreground)
-                .child(label)
-                .into_any_element()
-        };
         let rows = match menu {
             Menu::Sort => vec![
                 item(
@@ -473,50 +550,8 @@ impl PullRequestsView {
                     |this| this.order = "updated",
                 ),
             ],
-            Menu::Filters => vec![
-                group("State"),
-                item(
-                    "pr-state-open",
-                    "git-pull-request-arrow",
-                    "Open",
-                    self.state == "open",
-                    cx,
-                    |this| this.state = "open",
-                ),
-                item(
-                    "pr-state-closed",
-                    "git-pull-request-closed",
-                    "Closed",
-                    self.state == "closed",
-                    cx,
-                    |this| this.state = "closed",
-                ),
-                item(
-                    "pr-state-merged",
-                    "git-merge",
-                    "Merged",
-                    self.state == "merged",
-                    cx,
-                    |this| this.state = "merged",
-                ),
-                item(
-                    "pr-state-all",
-                    "layers",
-                    "All",
-                    self.state == "all",
-                    cx,
-                    |this| this.state = "all",
-                ),
-            ],
-            Menu::Views => vec![
-                div()
-                    .px_2()
-                    .py_2()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("No saved views")
-                    .into_any_element(),
-            ],
+            Menu::Filters => self.filters_menu(theme, cx),
+            Menu::Views => crate::saved_views::menu_rows(self, theme, cx),
             Menu::Host => vec![item("pr-host-all", "plug-2", "All", true, cx, |_| {})],
         };
         popup(theme)
@@ -524,13 +559,13 @@ impl PullRequestsView {
             .track_focus(&self.menu_focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {
-                    this.menu = None;
+                    this.close_menu();
                     cx.notify();
                 }
             }))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                if !this.over_trigger {
-                    this.menu = None;
+                if !this.over_trigger && !this.submenus.pointer_inside() {
+                    this.close_menu();
                     cx.notify();
                 }
             }))
@@ -540,11 +575,18 @@ impl PullRequestsView {
             .into_any_element()
     }
 
-    fn toolbar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn toolbar(&self, theme: &Theme, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let filter_count = self.filter_count();
+        let (views_name, modified) = self.saved.trigger(&self.view_preferences());
+        let views_label: SharedString = if modified {
+            format!("{views_name} *").into()
+        } else {
+            views_name
+        };
         let menu_button = |menu: Menu,
                            id: &'static str,
                            icon_name: &'static str,
-                           label: &'static str,
+                           label: SharedString,
                            chevron: bool,
                            cx: &mut Context<Self>| {
             let open = self.menu == Some(menu);
@@ -552,8 +594,21 @@ impl PullRequestsView {
                 .relative()
                 .flex_none()
                 .child(
-                    page_button(id, icon_name, Some(label), theme)
+                    page_button(id, icon_name, Some(&label), theme)
                         .when(open, |button| button.bg(theme.accent))
+                        .when(menu == Menu::Filters && filter_count > 0, |button| {
+                            button.child(
+                                div()
+                                    .px(px(6.))
+                                    .rounded_full()
+                                    .bg(theme.muted)
+                                    .text_xs()
+                                    .line_height(px(16.))
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_color(theme.muted_foreground)
+                                    .child(filter_count.to_string()),
+                            )
+                        })
                         .when(chevron, |button| {
                             button.child(
                                 icon("chevron-down", px(14.), theme.muted_foreground).mx(px(-2.)),
@@ -572,7 +627,9 @@ impl PullRequestsView {
                         div()
                             .absolute()
                             .top(px(36.))
-                            .left_0()
+                            // `align="end"` for Filters.
+                            .when(menu == Menu::Filters, |slot| slot.right_0())
+                            .when(menu != Menu::Filters, |slot| slot.left_0())
                             .child(self.menu_popup(menu, theme, cx)),
                     )
                     .with_priority(1)
@@ -586,8 +643,10 @@ impl PullRequestsView {
             .child(
                 div()
                     .flex()
-                    .flex_1()
-                    .min_w(px(192.))
+                    .when(narrow, |search| search.w_full())
+                    .when(!narrow, |search| {
+                        search.flex_1().flex_basis(px(0.)).min_w_0()
+                    })
                     .items_center()
                     .h(px(34.))
                     .pl(px(12.))
@@ -612,7 +671,7 @@ impl PullRequestsView {
                 Menu::Sort,
                 "pr-sort",
                 "arrow-down-up",
-                "Sort",
+                "Sort".into(),
                 false,
                 cx,
             ))
@@ -620,7 +679,7 @@ impl PullRequestsView {
                 Menu::Filters,
                 "pr-filters",
                 "list-filter",
-                "Filters",
+                "Filters".into(),
                 false,
                 cx,
             ))
@@ -628,7 +687,7 @@ impl PullRequestsView {
                 Menu::Views,
                 "pr-views",
                 "bookmark",
-                "Views",
+                views_label,
                 true,
                 cx,
             ))
@@ -636,7 +695,7 @@ impl PullRequestsView {
                 Menu::Host,
                 "pr-host",
                 "plug-2",
-                "All",
+                "All".into(),
                 false,
                 cx,
             ))
@@ -835,7 +894,15 @@ impl Render for PullRequestsView {
             .as_ref()
             .is_some_and(|detail| detail.read(cx).maximized);
         let panel_width = self.panel_width(window);
+        // `@lg/pr-list`: the search takes its own row while the column is under 32rem.
+        let narrow = window.viewport_size().width
+            - crate::theme::SIDEBAR_WIDTH
+            - if panel.is_some() { panel_width } else { px(0.) }
+            < px(512.);
         let now = crate::time::now();
+        let preferences = self.view_preferences();
+        self.saved.sync(&preferences);
+        let saved_dialog = crate::saved_views::dialog(self, &theme, window, cx);
         let groups = self.groups();
         let loaded = self.answers.iter().any(Option::is_some);
         let sections: Vec<AnyElement> = groups
@@ -953,7 +1020,7 @@ impl Render for PullRequestsView {
                             .px(px(30.))
                             .pt(px(24.))
                             .pb_8()
-                            .child(self.toolbar(&theme, cx))
+                            .child(self.toolbar(&theme, narrow, cx))
                             .child(div().flex().flex_col().gap_3().children(sections))
                             .when(!loaded, |list| {
                                 list.child(
@@ -997,6 +1064,7 @@ impl Render for PullRequestsView {
             .flex()
             .size_full()
             .bg(theme.background)
+            .children(saved_dialog)
             .when(!maximized, |page| page.child(list))
             .when_some(panel, |page, panel| {
                 page.child(
@@ -1011,4 +1079,764 @@ impl Render for PullRequestsView {
                 )
             })
     }
+}
+
+/// `PullRequestFilterOption`: value, label, glyph.
+type FilterOption = (&'static str, &'static str, &'static str);
+
+/// `STATE_TABS`.
+const STATE_OPTIONS: [FilterOption; 4] = [
+    ("all", "All", "layers"),
+    ("open", "Open", "git-pull-request-arrow"),
+    ("closed", "Closed", "git-pull-request-closed"),
+    ("merged", "Merged", "git-merge"),
+];
+/// `INVOLVEMENT_TABS`.
+const INVOLVEMENT_OPTIONS: [FilterOption; 3] = [
+    ("all", "All", "layers"),
+    ("reviewing", "Reviewing", "eye"),
+    ("authored", "Authored", "pen-line"),
+];
+const DRAFT_OPTIONS: [FilterOption; 3] = [
+    ("all", "All", "layers"),
+    ("only", "Drafts only", "git-pull-request-draft"),
+    ("hide", "Hide drafts", "eye-off"),
+];
+const REVIEW_OPTIONS: [FilterOption; 5] = [
+    ("all", "All", "layers"),
+    ("approved", "Approved", "circle-check"),
+    ("changes-requested", "Changes requested", "circle-x"),
+    ("review-required", "Review required", "circle-dashed"),
+    ("none", "No reviews", "circle-slash"),
+];
+const CHECKS_OPTIONS: [FilterOption; 3] = [
+    ("all", "All", "layers"),
+    ("passing", "Passing", "circle-check"),
+    ("failing", "Failing", "circle-x"),
+];
+
+/// How many loaded matches come before the host's answers (`HOSTED_CHOICE_ROOM`).
+const HOSTED_CHOICE_ROOM: usize = 15;
+
+impl crate::saved_views::SavedViewsHost for PullRequestsView {
+    fn saved_views(&mut self) -> &mut crate::saved_views::SavedViews {
+        &mut self.saved
+    }
+
+    fn saved_views_ref(&self) -> &crate::saved_views::SavedViews {
+        &self.saved
+    }
+
+    /// `PullRequestListPreferences`: what a view keeps.
+    fn view_preferences(&self) -> Value {
+        json!({
+            "state": self.state,
+            "involvement": self.involvement,
+            "sort": self.order,
+            "query": self.query,
+            "draft": self.draft,
+            "review": self.review,
+            "checks": self.checks,
+            "author": self.author,
+            "labels": self.labels,
+            "projectId": self.project,
+        })
+    }
+
+    fn apply_view(&mut self, preferences: Value, window: &mut Window, cx: &mut Context<Self>) {
+        let pick = |options: &[FilterOption], key: &str| {
+            options
+                .iter()
+                .map(|option| option.0)
+                .find(|value| preferences[key].as_str() == Some(*value))
+        };
+        self.state = pick(&STATE_OPTIONS, "state").unwrap_or("open");
+        self.involvement = pick(&INVOLVEMENT_OPTIONS, "involvement").unwrap_or("all");
+        self.order = ["ready", "blocked", "updated"]
+            .into_iter()
+            .find(|value| preferences["sort"].as_str() == Some(*value))
+            .unwrap_or("ready");
+        self.draft = pick(&DRAFT_OPTIONS, "draft");
+        self.review = pick(&REVIEW_OPTIONS, "review");
+        self.checks = pick(&CHECKS_OPTIONS, "checks");
+        self.author = preferences["author"].as_str().map(str::to_owned);
+        self.labels = preferences["labels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|label| label.as_str().map(str::to_owned))
+            .collect();
+        self.project = preferences["projectId"].as_str().map(str::to_owned);
+        let query = preferences["query"].as_str().unwrap_or_default().to_owned();
+        self.query = query.clone();
+        self.search
+            .update(cx, |search, cx| search.set_value(query, window, cx));
+        self.load(cx);
+    }
+
+    fn close_views_menu(&mut self) {
+        self.close_menu();
+    }
+}
+
+impl menu::HasSubmenus for PullRequestsView {
+    fn submenus(&mut self) -> &mut menu::Submenus {
+        &mut self.submenus
+    }
+
+    fn submenu_opened(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(key, "author" | "labels") {
+            self.facet_query.update(cx, |input, cx| {
+                input.set_value(String::new(), window, cx);
+            });
+            let handle = self.facet_query.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+            self.search_hosted(cx);
+        }
+    }
+}
+
+impl PullRequestsView {
+    /// `PullRequestListFilters` as `pullRequests.list` takes them, `None` when nothing is set.
+    fn list_filters(&self) -> Option<Value> {
+        let mut filters = serde_json::Map::new();
+        for (key, value) in [
+            ("draft", self.draft),
+            ("review", self.review),
+            ("checks", self.checks),
+        ] {
+            if let Some(value) = value {
+                filters.insert(key.into(), json!(value));
+            }
+        }
+        if let Some(author) = &self.author {
+            filters.insert("author".into(), json!(author));
+        }
+        if !self.labels.is_empty() {
+            let groups: Vec<Value> = self.labels.iter().take(10).map(|l| json!([l])).collect();
+            filters.insert("labels".into(), json!(groups));
+        }
+        (!filters.is_empty()).then(|| Value::Object(filters))
+    }
+
+    /// The Filters button's count.
+    fn filter_count(&self) -> usize {
+        [
+            self.state != "open",
+            self.involvement != "all",
+            self.project.is_some(),
+            self.draft.is_some(),
+            self.review.is_some(),
+            self.checks.is_some(),
+            self.author.is_some(),
+        ]
+        .into_iter()
+        .filter(|set| *set)
+        .count()
+            + self.labels.len()
+    }
+
+    /// `collectPullRequestListFacets` over every loaded row.
+    fn facets(&self) -> (Vec<(Value, usize, usize)>, Vec<(Value, usize)>) {
+        let mut authors: Vec<(Value, usize, usize)> = Vec::new();
+        let mut labels: Vec<(Value, usize)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let entries = self
+            .answers
+            .iter()
+            .flatten()
+            .filter_map(|answer| answer["entries"].as_array())
+            .flatten()
+            .filter(|entry| seen.insert(entry_key(entry)));
+        for entry in entries {
+            let state = entry["state"].as_str().unwrap_or("open");
+            let in_state = self.state == "all" || state == self.state;
+            if let Some(login) = entry["author"]["login"].as_str() {
+                let key = login.to_lowercase();
+                match authors.iter_mut().find(|(actor, _, _)| {
+                    actor["login"].as_str().map(str::to_lowercase) == Some(key.clone())
+                }) {
+                    Some(held) => {
+                        held.1 += usize::from(in_state);
+                        held.2 += usize::from(state == "merged");
+                    }
+                    None => authors.push((
+                        entry["author"].clone(),
+                        usize::from(in_state),
+                        usize::from(state == "merged"),
+                    )),
+                }
+            }
+            if !in_state {
+                continue;
+            }
+            for label in entry["labels"].as_array().into_iter().flatten() {
+                let Some(name) = label["name"].as_str() else {
+                    continue;
+                };
+                let key = name.to_lowercase();
+                match labels.iter_mut().find(|(held, _)| {
+                    held["name"].as_str().map(str::to_lowercase) == Some(key.clone())
+                }) {
+                    Some(held) => held.1 += 1,
+                    None => labels.push((label.clone(), 1)),
+                }
+            }
+        }
+        let login = |actor: &Value| actor["login"].as_str().unwrap_or_default().to_owned();
+        authors.retain(|(_, count, _)| *count > 0);
+        authors.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then(b.1.cmp(&a.1))
+                .then_with(|| login(&a.0).cmp(&login(&b.0)))
+        });
+        let name = |label: &Value| label["name"].as_str().unwrap_or_default().to_owned();
+        labels.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| name(&a.0).cmp(&name(&b.0))));
+        (authors, labels)
+    }
+
+    /// `pullRequests.filterOptions` for the open picker and its typed text.
+    fn search_hosted(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.session.read(cx).client().cloned() else {
+            return;
+        };
+        let kind = match self.submenus.open.as_deref() {
+            Some("author") => "authors",
+            Some("labels") => "labels",
+            _ => return,
+        };
+        let query: String = self
+            .facet_query
+            .read(cx)
+            .value()
+            .trim()
+            .chars()
+            .take(100)
+            .collect();
+        let mut input = json!({ "kind": kind });
+        if !query.is_empty() {
+            input["query"] = json!(query);
+        }
+        if let Some(project) = &self.project {
+            input["projectId"] = json!(project);
+        }
+        self.hosted = None;
+        self.hosted_pending = true;
+        let request = bridge::spawn(async move {
+            client
+                .call::<Value>("pullRequests.filterOptions", input)
+                .await
+        });
+        self.hosted_task = Some(cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |this, cx| {
+                this.hosted_pending = false;
+                this.hosted = Some(match result {
+                    Some(Ok(answer)) => Ok(answer),
+                    _ => Err(()),
+                });
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn close_menu(&mut self) {
+        self.menu = None;
+        self.submenus.close();
+    }
+
+    /// `PullRequestFilterRadioSubmenu`.
+    #[allow(clippy::too_many_arguments)]
+    fn radio_submenu(
+        &self,
+        key: &'static str,
+        label: &'static str,
+        options: &'static [FilterOption],
+        value: &str,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+        pick: fn(&mut Self, &'static str),
+    ) -> AnyElement {
+        let current = options
+            .iter()
+            .find(|option| option.0 == value)
+            .unwrap_or(&options[0]);
+        let open = self.submenus.open.as_deref() == Some(key);
+        let lead = menu::glyph(current.2, theme.muted_foreground.opacity(0.8));
+        let value = current.0;
+        menu::sub(
+            key,
+            lead,
+            label,
+            Some(menu::value(current.1, theme)),
+            theme,
+            cx,
+            open,
+            |cx| {
+                let mut rows = vec![menu::group_label(label, theme).into_any_element()];
+                for &(option, text, glyph) in options {
+                    rows.push(
+                        menu::radio(
+                            SharedString::from(format!("pr-filter-{key}-{option}")),
+                            Some(menu::glyph(glyph, theme.foreground)),
+                            text,
+                            option == value,
+                            theme,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if option != value {
+                                pick(this, option);
+                                this.load(cx);
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    );
+                }
+                rows
+            },
+        )
+    }
+
+    /// `MenuSearchInput`.
+    fn facet_search(&self, theme: &Theme) -> AnyElement {
+        div()
+            .px_2()
+            .pt(px(6.))
+            .pb_1()
+            .child(
+                div()
+                    .relative()
+                    .pb(px(6.))
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.7))
+                    .child(div().absolute().top(px(5.)).left_0().child(icon(
+                        "search",
+                        px(16.),
+                        theme.muted_foreground.opacity(0.55),
+                    )))
+                    .child(
+                        Input::new(&self.facet_query)
+                            .appearance(false)
+                            .h(px(26.))
+                            .pl(px(20.))
+                            .pr_0()
+                            .text_sm(),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn hosted_list(&self, key: &str) -> Vec<Value> {
+        match &self.hosted {
+            Some(Ok(answer)) => answer[key].as_array().cloned().unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn hosted_failed(&self) -> bool {
+        matches!(self.hosted, Some(Err(())))
+    }
+
+    /// `PullRequestAuthorFilter`.
+    fn author_submenu(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.submenus.open.as_deref() == Some("author");
+        let trailing = menu::value(
+            self.author.clone().unwrap_or_else(|| "Anyone".into()),
+            theme,
+        );
+        menu::sub(
+            "author",
+            menu::glyph("user-round", theme.muted_foreground.opacity(0.8)),
+            "Author",
+            Some(trailing),
+            theme,
+            cx,
+            open,
+            |cx| {
+                let query = self.facet_query.read(cx).value().trim().to_lowercase();
+                let (facets, _) = self.facets();
+                let matches = |actor: &Value| {
+                    [actor["login"].as_str(), actor["name"].as_str()]
+                        .into_iter()
+                        .flatten()
+                        .any(|text| text.to_lowercase().contains(&query))
+                };
+                let loaded: Vec<(Value, usize)> = facets
+                    .iter()
+                    .filter(|(actor, _, _)| matches(actor))
+                    .map(|(actor, _, merged)| (actor.clone(), *merged))
+                    .collect();
+                let key =
+                    |actor: &Value| actor["login"].as_str().unwrap_or_default().to_lowercase();
+                let mut seen: std::collections::HashSet<String> =
+                    loaded.iter().map(|(actor, _)| key(actor)).collect();
+                let added: Vec<(Value, usize)> = self
+                    .hosted_list("authors")
+                    .into_iter()
+                    .filter(|actor| seen.insert(key(actor)))
+                    .map(|actor| (actor, 0))
+                    .collect();
+                let selected = self.author.as_deref().map(str::to_lowercase);
+                let mut visible: Vec<(Value, usize)> = Vec::new();
+                if let Some(login) = &self.author {
+                    visible.push((json!({ "login": login }), 0));
+                }
+                visible.extend(
+                    loaded
+                        .iter()
+                        .take(HOSTED_CHOICE_ROOM)
+                        .cloned()
+                        .chain(added)
+                        .chain(loaded.iter().skip(HOSTED_CHOICE_ROOM).cloned())
+                        .filter(|(actor, _)| Some(key(actor)) != selected),
+                );
+                visible.truncate(30);
+                let mut rows = vec![self.facet_search(theme)];
+                rows.push(
+                    menu::radio(
+                        "pr-author-anyone",
+                        Some(menu::glyph("layers", theme.foreground)),
+                        "Anyone",
+                        self.author.is_none(),
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.author.take().is_some() {
+                            this.load(cx);
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                );
+                for (actor, merged) in &visible {
+                    let login = actor["login"].as_str().unwrap_or_default().to_owned();
+                    let checked = Some(login.to_lowercase()) == selected;
+                    let pick = login.clone();
+                    rows.push(
+                        menu::row(SharedString::from(format!("pr-author-{login}")), theme)
+                            .when(checked, |row| row.bg(theme.foreground.opacity(0.08)))
+                            .child(avatar(&login, 16., theme))
+                            .child(div().flex_1().min_w_0().truncate().child(login.clone()))
+                            .when(*merged > 0, |row| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(if *merged == 1 {
+                                            "1 merge loaded".to_owned()
+                                        } else {
+                                            format!("{merged} merges loaded")
+                                        }),
+                                )
+                            })
+                            .when(checked, |row| {
+                                row.child(icon("check", px(14.), theme.foreground))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.author.as_deref().map(str::to_lowercase)
+                                    != Some(pick.to_lowercase())
+                                {
+                                    this.author = Some(pick.clone());
+                                    this.load(cx);
+                                }
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                    );
+                }
+                if visible.is_empty() && !self.hosted_pending {
+                    rows.push(disabled_row(
+                        if self.hosted_failed() {
+                            "Couldn't search authors on the host"
+                        } else {
+                            "No authors found"
+                        },
+                        theme,
+                    ));
+                }
+                rows
+            },
+        )
+    }
+
+    /// `PullRequestLabelFilter`.
+    fn labels_submenu(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.submenus.open.as_deref() == Some("labels");
+        let trailing = if self.labels.is_empty() {
+            "Any".to_owned()
+        } else {
+            format!("{} selected", self.labels.len())
+        };
+        menu::sub(
+            "labels",
+            menu::glyph("tag", theme.muted_foreground.opacity(0.8)),
+            "Labels",
+            Some(menu::value(trailing, theme)),
+            theme,
+            cx,
+            open,
+            |cx| {
+                let query = self.facet_query.read(cx).value().trim().to_lowercase();
+                let (_, facets) = self.facets();
+                let name = |label: &Value| label["name"].as_str().unwrap_or_default().to_owned();
+                let loaded: Vec<(Value, usize)> = facets
+                    .into_iter()
+                    .filter(|(label, _)| name(label).to_lowercase().contains(&query))
+                    .collect();
+                let mut seen: std::collections::HashSet<String> = loaded
+                    .iter()
+                    .map(|(label, _)| name(label).to_lowercase())
+                    .collect();
+                let mut choices = loaded;
+                choices.extend(
+                    self.hosted_list("labels")
+                        .into_iter()
+                        .filter(|label| seen.insert(name(label).to_lowercase()))
+                        .map(|label| (label, 0)),
+                );
+                // Picked labels no loaded row or answer carries stay listed first.
+                let mut visible: Vec<(Value, usize)> = self
+                    .labels
+                    .iter()
+                    .filter(|picked| {
+                        !choices
+                            .iter()
+                            .any(|(label, _)| name(label).eq_ignore_ascii_case(picked))
+                    })
+                    .map(|picked| (json!({ "name": picked }), 0))
+                    .collect();
+                visible.extend(choices);
+                let mut rows = vec![self.facet_search(theme)];
+                if visible.is_empty() && !self.hosted_pending {
+                    rows.push(disabled_row(
+                        if self.hosted_failed() {
+                            "Couldn't search labels on the host"
+                        } else {
+                            "No labels found"
+                        },
+                        theme,
+                    ));
+                }
+                for (label, count) in visible {
+                    let text = name(&label);
+                    let checked = self.labels.iter().any(|l| l.eq_ignore_ascii_case(&text));
+                    let dot = label["color"]
+                        .as_str()
+                        .and_then(label_color)
+                        .unwrap_or(theme.muted_foreground);
+                    let content = div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(div().flex_none().size(px(10.)).rounded_full().bg(dot))
+                        .child(div().flex_1().min_w_0().truncate().child(text.clone()))
+                        .when(count > 0, |row| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(count.to_string()),
+                            )
+                        });
+                    rows.push(
+                        menu::checkbox(
+                            SharedString::from(format!("pr-label-{text}")),
+                            checked,
+                            content,
+                            theme,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if checked {
+                                this.labels.retain(|l| !l.eq_ignore_ascii_case(&text));
+                            } else {
+                                this.labels.push(text.clone());
+                            }
+                            this.load(cx);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    );
+                }
+                rows
+            },
+        )
+    }
+
+    /// The Project submenu: every project of this environment, then "All projects".
+    fn project_submenu(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.submenus.open.as_deref() == Some("project");
+        let projects: Vec<(String, String)> = self
+            .session
+            .read(cx)
+            .shell
+            .projects
+            .iter()
+            .map(|project| (project.id.to_string(), project.title.clone()))
+            .collect();
+        let current = self
+            .project
+            .as_ref()
+            .and_then(|id| projects.iter().find(|(pid, _)| pid == id));
+        let lead = match current {
+            Some((id, title)) => {
+                let session = self.session.read(cx);
+                let shell = session
+                    .shell
+                    .projects
+                    .iter()
+                    .find(|p| p.id.to_string() == *id);
+                crate::project_icon::project_icon(shell, title, px(14.), theme)
+            }
+            None => menu::glyph("layers", theme.muted_foreground.opacity(0.8)),
+        };
+        let trailing = current
+            .map(|(_, title)| title.clone())
+            .unwrap_or_else(|| "All projects".into());
+        menu::sub(
+            "project",
+            lead,
+            "Project",
+            Some(menu::value(trailing, theme)),
+            theme,
+            cx,
+            open,
+            |cx| {
+                let mut rows = vec![
+                    menu::group_label("Project", theme).into_any_element(),
+                    menu::radio(
+                        "pr-project-all",
+                        Some(menu::glyph("layers", theme.foreground)),
+                        "All projects",
+                        self.project.is_none(),
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.project.take().is_some() {
+                            this.load(cx);
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                ];
+                for (id, title) in projects {
+                    let checked = self.project.as_deref() == Some(id.as_str());
+                    let glyph = {
+                        let session = self.session.read(cx);
+                        let shell = session
+                            .shell
+                            .projects
+                            .iter()
+                            .find(|p| p.id.to_string() == id);
+                        crate::project_icon::project_icon(shell, &title, px(14.), theme)
+                    };
+                    rows.push(
+                        menu::radio(
+                            SharedString::from(format!("pr-project-{id}")),
+                            Some(glyph),
+                            title,
+                            checked,
+                            theme,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.project.as_deref() != Some(id.as_str()) {
+                                this.project = Some(id.clone());
+                                this.load(cx);
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    );
+                }
+                rows
+            },
+        )
+    }
+
+    /// `PullRequestFiltersMenu`.
+    fn filters_menu(&self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let state = self.state;
+        let involvement = self.involvement;
+        vec![
+            self.radio_submenu(
+                "state",
+                "State",
+                &STATE_OPTIONS,
+                state,
+                theme,
+                cx,
+                |this, v| {
+                    this.state = v;
+                },
+            ),
+            self.radio_submenu(
+                "involvement",
+                "Involvement",
+                &INVOLVEMENT_OPTIONS,
+                involvement,
+                theme,
+                cx,
+                |this, v| this.involvement = v,
+            ),
+            menu::separator(theme).into_any_element(),
+            self.author_submenu(theme, cx),
+            self.labels_submenu(theme, cx),
+            self.radio_submenu(
+                "draft",
+                "Draft",
+                &DRAFT_OPTIONS,
+                self.draft.unwrap_or("all"),
+                theme,
+                cx,
+                |this, v| this.draft = (v != "all").then_some(v),
+            ),
+            self.radio_submenu(
+                "review",
+                "Review",
+                &REVIEW_OPTIONS,
+                self.review.unwrap_or("all"),
+                theme,
+                cx,
+                |this, v| this.review = (v != "all").then_some(v),
+            ),
+            self.radio_submenu(
+                "checks",
+                "Checks",
+                &CHECKS_OPTIONS,
+                self.checks.unwrap_or("all"),
+                theme,
+                cx,
+                |this, v| this.checks = (v != "all").then_some(v),
+            ),
+            menu::separator(theme).into_any_element(),
+            self.project_submenu(theme, cx),
+        ]
+    }
+}
+
+/// A disabled `MenuItem` (`opacity-64`).
+fn disabled_row(text: &'static str, theme: &Theme) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .min_h(px(28.))
+        .px_2()
+        .py_1()
+        .opacity(0.64)
+        .text_color(theme.foreground)
+        .child(text)
+        .into_any_element()
+}
+
+/// `pullRequestLabelColor`: a host's `rrggbb`.
+fn label_color(color: &str) -> Option<gpui_kit::Hsla> {
+    let hex = color.trim().trim_start_matches('#');
+    (hex.len() == 6)
+        .then(|| u32::from_str_radix(hex, 16).ok())
+        .flatten()
+        .map(|rgb| gpui_kit::rgb(rgb).into())
 }
