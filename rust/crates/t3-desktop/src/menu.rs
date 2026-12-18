@@ -16,9 +16,9 @@ use std::rc::Rc;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{
-    Anchor, AnyElement, Bounds, Context, Div, ElementId, Hsla, InteractiveElement, IntoElement,
-    ParentElement, Pixels, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
-    Entity, anchored, canvas, deferred, div, point, px,
+    Anchor, AnyElement, Bounds, Context, Div, ElementId, Entity, Hsla, InteractiveElement,
+    IntoElement, ParentElement, Pixels, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    Window, anchored, canvas, deferred, div, point, px,
 };
 
 use crate::theme::Theme;
@@ -85,21 +85,6 @@ pub fn row(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
         .hover(move |style| style.bg(hover))
 }
 
-/// A row in a menu that has submenus: hovering it closes the open one.
-pub fn item<T: HasSubmenus>(
-    id: impl Into<ElementId>,
-    theme: &Theme,
-    cx: &mut Context<T>,
-) -> Stateful<Div> {
-    row(id, theme).on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-        let menus = this.submenus();
-        if *hovered && menus.open.is_some() {
-            menus.close();
-            cx.notify();
-        }
-    }))
-}
-
 /// A 14px row glyph (`size-3.5`), nudged out like the web's `[&_svg]:-mx-0.5`.
 pub fn glyph(name: &'static str, color: Hsla) -> AnyElement {
     icon(name, px(14.), color).mx(px(-2.)).into_any_element()
@@ -118,6 +103,29 @@ pub fn radio(
         .when(checked, |row| row.bg(theme.foreground.opacity(0.08)))
         .children(lead)
         .child(div().flex_1().min_w_0().truncate().child(label.into()))
+        .when(checked, |row| {
+            row.child(icon("check", px(14.), theme.foreground))
+        })
+}
+
+/// `MenuRadioItem` around richer content than a glyph and a label.
+pub fn radio_row(
+    id: impl Into<ElementId>,
+    content: impl IntoElement,
+    checked: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    row(id, theme)
+        .when(checked, |row| row.bg(theme.foreground.opacity(0.08)))
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .child(content),
+        )
         .when(checked, |row| {
             row.child(icon("check", px(14.), theme.foreground))
         })
@@ -249,6 +257,62 @@ pub fn sub<T: HasSubmenus>(
         .child(probe)
         .children(popup)
         .into_any_element()
+}
+
+/// A filter option: value, label and glyph.
+pub type Choice = (&'static str, &'static str, &'static str);
+
+/// `PullRequestFilterRadioSubmenu`: radio choices under a group label; the trigger leads with
+/// the current choice's glyph and trails its label.
+#[allow(clippy::too_many_arguments)]
+pub fn radio_sub<T: HasSubmenus>(
+    key: &'static str,
+    menus: &Submenus,
+    label: &'static str,
+    options: &'static [Choice],
+    value: &str,
+    theme: &Theme,
+    cx: &mut Context<T>,
+    pick: impl Fn(&mut T, &'static str, &mut Context<T>) + Clone + 'static,
+) -> AnyElement {
+    let current = options
+        .iter()
+        .find(|option| option.0 == value)
+        .unwrap_or(&options[0]);
+    let lead = glyph(current.2, theme.muted_foreground.opacity(0.8));
+    let value = current.0;
+    sub(
+        key,
+        menus,
+        lead,
+        label,
+        Some(self::value(current.1, theme)),
+        theme,
+        cx,
+        |cx| {
+            let mut rows = vec![group_label(label, theme).into_any_element()];
+            for &(option, text, name) in options {
+                let pick = pick.clone();
+                rows.push(
+                    radio(
+                        SharedString::from(format!("filter-{key}-{option}")),
+                        Some(glyph(name, theme.foreground)),
+                        text,
+                        option == value,
+                        theme,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if option != value {
+                            pick(this, option, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                );
+            }
+            rows
+        },
+    )
 }
 
 /// `MenuSearchInput`: the field atop a searchable submenu; its rule takes the ring color while

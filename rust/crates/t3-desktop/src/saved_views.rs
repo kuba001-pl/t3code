@@ -50,7 +50,7 @@ pub const ISSUES: Kind = Kind {
     noun: "issue",
     placeholder: "Issues Assigned to Me",
     suggested_name: |preferences| {
-        if preferences["involvement"] == "assigned" {
+        if preferences["who"] == "assigned" {
             "Issues Assigned to Me"
         } else {
             ""

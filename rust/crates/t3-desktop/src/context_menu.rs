@@ -2,13 +2,18 @@
 //! Electron): `dropdown-glass rounded-lg p-1`, rows `min-h-7 px-2 py-1 gap-2 text-sm rounded-sm`,
 //! disabled rows at 64% in the muted colour, kept 4px inside the window.
 //!
-//! The owner keeps a [`MenuState`], routes its key presses through [`MenuState::key`] and renders
-//! [`render`] while it is open.
+//! The owner keeps a [`MenuState`], routes its key presses through [`MenuState::key`] and its
+//! hovers through [`MenuState::hover`], and renders [`render`] while it is open. An item with
+//! children opens them beside itself on hover, Right or Enter (`openSubmenu`).
+
+use std::cell::Cell;
+use std::rc::Rc;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, InteractiveElement, IntoElement, ParentElement, Pixels, Point, SharedString,
-    StatefulInteractiveElement, Styled, Window, anchored, deferred, div, px,
+    Anchor, AnyElement, App, Bounds, InteractiveElement, IntoElement, ParentElement, Pixels, Point,
+    SharedString, StatefulInteractiveElement, Styled, Window, anchored, canvas, deferred, div,
+    point, px,
 };
 
 use crate::theme::Theme;
@@ -21,6 +26,8 @@ pub struct Item {
     pub disabled: bool,
     /// A 16px muted glyph before the label (`item.icon`).
     pub icon: Option<&'static str>,
+    /// A submenu (`item.children`); the item itself is then not picked.
+    pub children: Vec<Item>,
 }
 
 impl Item {
@@ -30,7 +37,13 @@ impl Item {
             label: label.into(),
             disabled: false,
             icon: None,
+            children: Vec::new(),
         }
+    }
+
+    pub fn submenu(mut self, children: Vec<Item>) -> Self {
+        self.children = children;
+        self
     }
 
     pub fn icon(mut self, icon: &'static str) -> Self {
@@ -49,6 +62,21 @@ pub struct MenuState {
     pub position: Point<Pixels>,
     /// The keyboard (or pointer) highlight.
     pub highlight: Option<usize>,
+    /// The item whose submenu is open.
+    pub open: Option<usize>,
+    /// The highlight inside the open submenu, while the keyboard is there.
+    pub child_highlight: Option<usize>,
+    /// The open submenu's trigger row from its last paint, which the submenu attaches to.
+    trigger: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Whether the pointer is over the submenu, so a press there is not outside the menu.
+    over_child: Rc<Cell<bool>>,
+}
+
+/// A row the pointer entered.
+#[derive(Clone, Copy)]
+pub enum Hover {
+    Row(usize),
+    Child(usize),
 }
 
 /// What a key press did to an open menu.
@@ -67,32 +95,89 @@ impl MenuState {
             items,
             position,
             highlight: None,
+            open: None,
+            child_highlight: None,
+            trigger: Rc::default(),
+            over_child: Rc::default(),
         }
     }
 
-    fn enabled(&self) -> Vec<usize> {
-        (0..self.items.len())
-            .filter(|index| !self.items[*index].disabled)
-            .collect()
+    /// The pointer entered a row; `true` when that changed anything.
+    pub fn hover(&mut self, target: Hover) -> bool {
+        let before = (self.highlight, self.open, self.child_highlight);
+        match target {
+            Hover::Row(index) => {
+                self.highlight = Some(index);
+                if self.open != Some(index) {
+                    self.close_child();
+                    if !self.items[index].children.is_empty() {
+                        self.open = Some(index);
+                    }
+                }
+                self.child_highlight = None;
+            }
+            Hover::Child(index) => self.child_highlight = Some(index),
+        }
+        before != (self.highlight, self.open, self.child_highlight)
     }
 
-    /// Arrows, Home/End, Enter/Space and Escape/Tab, as the fallback menu's `onKeyDown`.
+    fn close_child(&mut self) {
+        self.open = None;
+        self.child_highlight = None;
+        self.over_child.set(false);
+    }
+
+    /// Opens the highlighted item's submenu with its first enabled child highlighted.
+    fn enter_child(&mut self) -> bool {
+        let Some(index) = self.highlight else {
+            return false;
+        };
+        let first = enabled(&self.items[index].children).first().copied();
+        if first.is_none() {
+            return false;
+        }
+        self.open = Some(index);
+        self.child_highlight = first;
+        true
+    }
+
+    /// Arrows, Home/End, Enter/Space and Escape/Tab, as the fallback menu's `onKeyDown`; Right
+    /// enters a submenu and Left (or Escape) leaves it.
     pub fn key(&mut self, key: &str) -> KeyOutcome {
-        let enabled = self.enabled();
-        let at = self
-            .highlight
-            .and_then(|current| enabled.iter().position(|index| *index == current));
-        let target = match key {
-            "down" if !enabled.is_empty() => {
-                Some(enabled[at.map_or(0, |at| (at + 1) % enabled.len())])
+        if let (Some(open), Some(current)) = (self.open, self.child_highlight) {
+            let children = &self.items[open].children;
+            match key {
+                "enter" | "space" => {
+                    return match children.get(current) {
+                        Some(child) if !child.disabled => KeyOutcome::Pick(child.id),
+                        _ => KeyOutcome::Moved,
+                    };
+                }
+                "left" | "escape" => {
+                    self.close_child();
+                    return KeyOutcome::Moved;
+                }
+                "tab" => return KeyOutcome::Dismiss,
+                _ => {}
             }
-            "up" if !enabled.is_empty() => Some(
-                enabled[at.map_or(enabled.len() - 1, |at| {
-                    (at + enabled.len() - 1) % enabled.len()
-                })],
-            ),
-            "home" => enabled.first().copied(),
-            "end" => enabled.last().copied(),
+            return match step(&enabled(children), Some(current), key) {
+                Step::To(target) => {
+                    self.child_highlight = Some(target);
+                    KeyOutcome::Moved
+                }
+                Step::Stay => KeyOutcome::Moved,
+                Step::NotAMove => KeyOutcome::Ignored,
+            };
+        }
+        match key {
+            "enter" | "space" | "right"
+                if self
+                    .highlight
+                    .is_some_and(|index| !self.items[index].children.is_empty()) =>
+            {
+                self.enter_child();
+                return KeyOutcome::Moved;
+            }
             "enter" | "space" => {
                 return match self.highlight {
                     Some(index) if !self.items[index].disabled => {
@@ -102,67 +187,191 @@ impl MenuState {
                 };
             }
             "escape" | "tab" => return KeyOutcome::Dismiss,
-            "down" | "up" => None,
-            _ => return KeyOutcome::Ignored,
-        };
-        if target.is_some() {
-            self.highlight = target;
+            _ => {}
         }
-        KeyOutcome::Moved
+        match step(&enabled(&self.items), self.highlight, key) {
+            Step::To(target) => {
+                if self.highlight != Some(target) {
+                    self.close_child();
+                }
+                self.highlight = Some(target);
+                KeyOutcome::Moved
+            }
+            Step::Stay => KeyOutcome::Moved,
+            Step::NotAMove => KeyOutcome::Ignored,
+        }
     }
 }
 
+fn enabled(items: &[Item]) -> Vec<usize> {
+    (0..items.len())
+        .filter(|index| !items[*index].disabled)
+        .collect()
+}
+
+enum Step {
+    To(usize),
+    Stay,
+    NotAMove,
+}
+
+/// Arrows wrap over the enabled rows; Home and End jump to the ends.
+fn step(enabled: &[usize], current: Option<usize>, key: &str) -> Step {
+    let at = current.and_then(|current| enabled.iter().position(|index| *index == current));
+    let target = match key {
+        "down" if !enabled.is_empty() => Some(enabled[at.map_or(0, |at| (at + 1) % enabled.len())]),
+        "up" if !enabled.is_empty() => Some(
+            enabled[at.map_or(enabled.len() - 1, |at| {
+                (at + enabled.len() - 1) % enabled.len()
+            })],
+        ),
+        "home" => enabled.first().copied(),
+        "end" => enabled.last().copied(),
+        "down" | "up" => None,
+        _ => return Step::NotAMove,
+    };
+    target.map_or(Step::Stay, Step::To)
+}
+
+/// One menu row (`contextMenuFallback`'s button): `min-h-7 px-2 py-1 gap-2 text-sm rounded-sm`.
+fn row(
+    id: (&'static str, usize),
+    item: &Item,
+    highlighted: bool,
+    theme: &Theme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .flex()
+        .w_full()
+        .min_h(px(28.))
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .rounded(px(4.))
+        .text_sm()
+        .line_height(px(20.))
+        .text_color(theme.foreground)
+        .when(item.disabled, |row| {
+            row.text_color(theme.muted_foreground).opacity(0.64)
+        })
+        .when(highlighted, |row| row.bg(theme.accent))
+        .children(
+            item.icon
+                .map(|glyph| icon(glyph, px(16.), theme.muted_foreground)),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .child(item.label.clone()),
+        )
+}
+
 /// The open menu, painted above everything. `on_pick` gets the item's id; `on_hover` the row
-/// the pointer entered (or left, as `None`); `on_dismiss` a press outside the menu.
+/// the pointer entered (for [`MenuState::hover`]); `on_dismiss` a press outside the menu.
 pub fn render(
     state: &MenuState,
     theme: &Theme,
     on_pick: impl Fn(&'static str, &mut Window, &mut App) + 'static,
-    on_hover: impl Fn(Option<usize>, &mut Window, &mut App) + 'static,
+    on_hover: impl Fn(Hover, &mut Window, &mut App) + 'static,
     on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let on_pick = std::rc::Rc::new(on_pick);
-    let on_hover = std::rc::Rc::new(on_hover);
+    let on_pick = Rc::new(on_pick);
+    let on_hover = Rc::new(on_hover);
     let rows = state.items.iter().enumerate().map(|(index, item)| {
         let highlighted = state.highlight == Some(index) && !item.disabled;
         let pick = on_pick.clone();
         let hover = on_hover.clone();
+        let open = hover.clone();
         let id = item.id;
-        div()
-            .id(("context-menu-item", index))
-            .flex()
-            .w_full()
-            .min_h(px(28.))
-            .items_center()
-            .gap_2()
-            .px_2()
-            .py_1()
-            .rounded(px(4.))
-            .text_sm()
-            .line_height(px(20.))
-            .text_color(theme.foreground)
-            .when(item.disabled, |row| {
-                row.text_color(theme.muted_foreground).opacity(0.64)
-            })
-            .when(highlighted, |row| row.bg(theme.accent))
+        let parent = !item.children.is_empty();
+        let trigger = state.trigger.clone();
+        row(("context-menu-item", index), item, highlighted, theme)
             .when(!item.disabled, |row| {
                 row.on_hover(move |hovered, window, cx| {
-                    hover(hovered.then_some(index), window, cx);
+                    if *hovered {
+                        hover(Hover::Row(index), window, cx);
+                    }
                 })
-                .on_click(move |_, window, cx| pick(id, window, cx))
+                .on_click(move |_, window, cx| {
+                    if parent {
+                        open(Hover::Row(index), window, cx);
+                    } else {
+                        pick(id, window, cx);
+                    }
+                })
             })
-            .children(
-                item.icon
-                    .map(|glyph| icon(glyph, px(16.), theme.muted_foreground)),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .child(item.label.clone()),
-            )
+            .when(parent, |row| {
+                row.relative()
+                    .child(
+                        icon(
+                            "chevron-right",
+                            px(16.),
+                            theme.muted_foreground.opacity(0.8),
+                        )
+                        .mr(px(-2.))
+                        .ml_auto(),
+                    )
+                    .when(state.open == Some(index), |row| {
+                        row.child(
+                            canvas(
+                                move |bounds, _, _| trigger.set(Some(bounds)),
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                        )
+                    })
+            })
     });
+    let submenu = state.open.zip(state.trigger.get()).map(|(open, bounds)| {
+        let over = state.over_child.clone();
+        let children = state.items[open]
+            .children
+            .iter()
+            .enumerate()
+            .map(|(index, child)| {
+                let highlighted = state.child_highlight == Some(index) && !child.disabled;
+                let pick = on_pick.clone();
+                let hover = on_hover.clone();
+                let id = child.id;
+                row(("context-menu-child", index), child, highlighted, theme).when(
+                    !child.disabled,
+                    |row| {
+                        row.on_hover(move |hovered, window, cx| {
+                            if *hovered {
+                                hover(Hover::Child(index), window, cx);
+                            }
+                        })
+                        .on_click(move |_, window, cx| pick(id, window, cx))
+                    },
+                )
+            });
+        // `openMenu(children, rect.right + 4, rect.top)`, beside the trigger.
+        deferred(
+            anchored()
+                .attach(bounds, Anchor::TopRight)
+                .anchor(Anchor::TopLeft)
+                .offset(point(px(4.), px(0.)))
+                .child(
+                    popup(theme)
+                        .id("context-submenu")
+                        .occlude()
+                        .min_w(px(128.))
+                        .max_w(px(384.))
+                        .p_1()
+                        .on_hover(move |hovered, _, _| over.set(*hovered))
+                        .children(children),
+                ),
+        )
+        .with_priority(3)
+    });
+    let over_child = state.over_child.clone();
     deferred(
         anchored()
             .position(state.position)
@@ -174,8 +383,13 @@ pub fn render(
                     .min_w(px(128.))
                     .max_w(px(384.))
                     .p_1()
-                    .on_mouse_down_out(move |_, window, cx| on_dismiss(window, cx))
-                    .children(rows),
+                    .on_mouse_down_out(move |_, window, cx| {
+                        if !over_child.get() {
+                            on_dismiss(window, cx);
+                        }
+                    })
+                    .children(rows)
+                    .children(submenu),
             ),
     )
     .with_priority(2)
@@ -206,5 +420,34 @@ mod tests {
         assert!(matches!(menu.key("enter"), KeyOutcome::Pick("c")));
         assert!(matches!(menu.key("escape"), KeyOutcome::Dismiss));
         assert!(matches!(menu.key("x"), KeyOutcome::Ignored));
+    }
+
+    #[test]
+    fn submenus_open_on_right_and_close_on_left() {
+        let mut menu = MenuState::new(
+            vec![
+                Item::new("copy", "Copy"),
+                Item::new("open-with", "Open with").submenu(vec![
+                    Item::new("editor:zed", "Zed"),
+                    Item::new("editor:vscode", "VS Code"),
+                ]),
+            ],
+            Point::default(),
+        );
+        menu.key("down");
+        menu.key("down");
+        assert!(matches!(menu.key("right"), KeyOutcome::Moved));
+        assert_eq!((menu.open, menu.child_highlight), (Some(1), Some(0)));
+        menu.key("down");
+        assert!(matches!(
+            menu.key("enter"),
+            KeyOutcome::Pick("editor:vscode")
+        ));
+        menu.key("left");
+        assert_eq!((menu.open, menu.child_highlight), (None, None));
+        assert!(menu.hover(Hover::Row(1)));
+        assert_eq!(menu.open, Some(1));
+        assert!(menu.hover(Hover::Row(0)));
+        assert_eq!(menu.open, None);
     }
 }

@@ -34,7 +34,7 @@ const CODE_SIZE: f32 = 13.;
 const CH: f32 = 7.8;
 
 /// `EDITORS` labels (`packages/contracts/src/editor.ts`); the file manager is "Files" on Linux.
-fn editor_label(id: &str) -> &'static str {
+pub(crate) fn editor_label(id: &str) -> &'static str {
     match id {
         "cursor" => "Cursor",
         "trae" => "Trae",
@@ -1405,12 +1405,11 @@ impl FilesPanel {
             menu,
             theme,
             move |id, window, cx| pick.update(cx, |this, cx| this.run_row_menu(id, window, cx)),
-            move |row, _, cx| {
+            move |target, _, cx| {
                 hover.update(cx, |this, cx| {
                     if let Some((menu, _)) = this.row_menu.as_mut()
-                        && row.is_some()
+                        && menu.hover(target)
                     {
-                        menu.highlight = row;
                         cx.notify();
                     }
                 });

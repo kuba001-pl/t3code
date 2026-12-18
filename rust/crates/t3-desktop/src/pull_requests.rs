@@ -1105,7 +1105,7 @@ impl Render for PullRequestsView {
 }
 
 /// `PullRequestFilterOption`: value, label, glyph.
-type FilterOption = (&'static str, &'static str, &'static str);
+type FilterOption = menu::Choice;
 
 /// `STATE_TABS`.
 const STATE_OPTIONS: [FilterOption; 4] = [
@@ -1390,42 +1390,17 @@ impl PullRequestsView {
         cx: &mut Context<Self>,
         pick: fn(&mut Self, &'static str),
     ) -> AnyElement {
-        let current = options
-            .iter()
-            .find(|option| option.0 == value)
-            .unwrap_or(&options[0]);
-        let lead = menu::glyph(current.2, theme.muted_foreground.opacity(0.8));
-        let value = current.0;
-        menu::sub(
+        menu::radio_sub(
             key,
             &self.submenus,
-            lead,
             label,
-            Some(menu::value(current.1, theme)),
+            options,
+            value,
             theme,
             cx,
-            |cx| {
-                let mut rows = vec![menu::group_label(label, theme).into_any_element()];
-                for &(option, text, glyph) in options {
-                    rows.push(
-                        menu::radio(
-                            SharedString::from(format!("pr-filter-{key}-{option}")),
-                            Some(menu::glyph(glyph, theme.foreground)),
-                            text,
-                            option == value,
-                            theme,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if option != value {
-                                pick(this, option);
-                                this.load(cx);
-                            }
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                    );
-                }
-                rows
+            move |this: &mut Self, option, cx| {
+                pick(this, option);
+                this.load(cx);
             },
         )
     }
@@ -1507,13 +1482,13 @@ impl PullRequestsView {
                         })
                         .child(menu::glyph("layers", theme.foreground))
                         .child("Anyone")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.author.take().is_some() {
-                            this.load(cx);
-                        }
-                        cx.notify();
-                    }))
-                    .into_any_element(),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.author.take().is_some() {
+                                this.load(cx);
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element(),
                 );
                 for (actor, merged) in &visible {
                     let login = actor["login"].as_str().unwrap_or_default().to_owned();

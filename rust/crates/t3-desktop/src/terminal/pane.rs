@@ -974,14 +974,11 @@ impl Render for TerminalPane {
                 menu,
                 &theme_ref,
                 move |id, window, cx| pick.update(cx, |this, cx| this.run_menu(id, window, cx)),
-                move |row, _, cx| {
+                move |target, _, cx| {
                     hover.update(cx, |this, cx| {
                         if let Some(menu) = this.menu.as_mut()
-                            && (row.is_some() || menu.highlight.is_some())
+                            && menu.hover(target)
                         {
-                            if row.is_some() {
-                                menu.highlight = row;
-                            }
                             cx.notify();
                         }
                     });
