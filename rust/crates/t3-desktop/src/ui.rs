@@ -293,3 +293,148 @@ pub fn backdrop(theme: &Theme) -> Hsla {
         .background
         .opacity(if theme.is_dark() { 0.69 } else { 0.6 })
 }
+
+/// `splitForMiddleTruncate`: the head that gives way and the tail kept whole (the last path
+/// segment when short, else ten characters snapped to a word start). `None` truncates at the end.
+pub fn split_for_middle_truncate(value: &str) -> Option<(String, String)> {
+    const DEFAULT_TAIL: usize = 10;
+    const MAX_SEGMENT_TAIL: usize = 16;
+    const MIN_WORD_TAIL: usize = 4;
+    let chars: Vec<char> = value.chars().collect();
+    let breaks = |c: char| matches!(c, '-' | '_' | '.' | '/');
+    let mut keep = DEFAULT_TAIL;
+    if let Some(slash) = chars.iter().rposition(|&c| c == '/')
+        && slash > 0
+        && slash < chars.len() - 1
+    {
+        let segment = chars.len() - slash - 1;
+        keep = if segment <= MAX_SEGMENT_TAIL {
+            segment
+        } else {
+            DEFAULT_TAIL
+        };
+    }
+    if chars.len() <= keep + 4 {
+        return None;
+    }
+    let mut cut = chars.len() - keep;
+    if !breaks(chars[cut - 1]) {
+        let starts_word = |index: usize| breaks(chars[index - 1]);
+        let forward =
+            (cut + 1..=chars.len().saturating_sub(MIN_WORD_TAIL)).find(|&i| starts_word(i));
+        let backward = || {
+            let floor = chars.len().saturating_sub(MAX_SEGMENT_TAIL);
+            (5..cut)
+                .rev()
+                .take_while(|&i| i >= floor)
+                .find(|&i| starts_word(i))
+        };
+        if let Some(snapped) = forward.or_else(backward) {
+            cut = snapped;
+        }
+    }
+    let head: String = chars[..cut].iter().collect();
+    let tail: String = chars[cut..].iter().collect();
+    (!head.is_empty()).then_some((head, tail))
+}
+
+/// The width of one line of Inter at `size`.
+pub fn text_width(text: &str, size: Pixels, window: &gpui_kit::Window) -> Pixels {
+    if text.is_empty() {
+        return px(0.);
+    }
+    let run = gpui_kit::TextRun {
+        len: text.len(),
+        font: gpui_kit::font(crate::assets::UI_FONT),
+        color: gpui_kit::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(text.to_owned().into(), size, &[run], None)
+        .width
+}
+
+/// `MiddleTruncate` fitted to `max` (Inter at `size`): the head cut after its last whole
+/// character that fits, then "…" flush against the whole tail. Text that fits comes back whole.
+pub fn fit_middle(
+    value: &str,
+    max: Pixels,
+    size: Pixels,
+    window: &gpui_kit::Window,
+) -> SharedString {
+    let measure = |text: &str| f32::from(text_width(text, size, window));
+    let max = f32::from(max);
+    if measure(value) <= max {
+        return value.to_owned().into();
+    }
+    let (head, tail) =
+        split_for_middle_truncate(value).unwrap_or((value.to_owned(), String::new()));
+    let room = max - measure(&format!("…{tail}"));
+    let bounds: Vec<usize> = head.char_indices().map(|(at, _)| at).skip(1).collect();
+    let (mut fits, mut over) = (0usize, bounds.len() + 1);
+    let prefix = |count: usize| -> &str {
+        match count {
+            0 => "",
+            n if n > bounds.len() => &head,
+            n => &head[..bounds[n - 1]],
+        }
+    };
+    while over - fits > 1 {
+        let mid = (fits + over) / 2;
+        if measure(prefix(mid)) <= room {
+            fits = mid;
+        } else {
+            over = mid;
+        }
+    }
+    format!("{}…{tail}", prefix(fits)).into()
+}
+
+/// `MiddleTruncate`: the head truncates with "…" against the whole tail, so a long branch
+/// keeps its last segment. Fills (and never exceeds) its container's width.
+pub fn middle_truncate(value: impl Into<SharedString>) -> gpui_kit::Div {
+    let value: SharedString = value.into();
+    let row = div()
+        .flex()
+        .min_w_0()
+        .max_w_full()
+        .overflow_hidden()
+        .whitespace_nowrap();
+    match split_for_middle_truncate(&value) {
+        Some((head, tail)) => row
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_shrink(1.)
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(head),
+            )
+            .child(div().flex_none().child(tail)),
+        None => row.child(div().min_w_0().truncate().child(value)),
+    }
+}
+
+#[cfg(test)]
+mod middle_truncate_tests {
+    use super::split_for_middle_truncate as split;
+
+    #[test]
+    fn keeps_the_last_segment_like_the_web() {
+        assert_eq!(split("main"), None);
+        assert_eq!(
+            split("feature/diffs"),
+            Some(("feature/".into(), "diffs".into()))
+        );
+        assert_eq!(
+            split("feature/a-really-long-branch-name-for-the-middle-truncation-check"),
+            Some((
+                "feature/a-really-long-branch-name-for-the-middle-truncation-".into(),
+                "check".into()
+            ))
+        );
+    }
+}

@@ -179,6 +179,10 @@ fn capabilities() -> Value {
         "threadAutoSettleOptOut": true,
         // `thread.stop` stops a thread without a run id.
         "threadStop": true,
+        // `issues.*` (forge/issues): clients show the Issues page and issue links only with it.
+        "issues": true,
+        // `issues.linkedThreads`.
+        "issueLinkedThreads": true,
     })
 }
 

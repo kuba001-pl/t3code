@@ -6,18 +6,20 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable as _, FontWeight, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, deferred, div, px,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, deferred, div,
+    px,
 };
 use serde_json::{Value, json};
 use t3_client::StreamEvent;
 use t3_client::t3_protocol::commands::WorkspaceStrategy;
+use t3_client::t3_protocol::common::RuntimeMode;
 use t3_client::t3_protocol::serde_util::Extra;
 
 use crate::bridge::{self, Pump};
 use crate::session::{Selection, Session};
 use crate::theme::{RADIUS, Theme};
-use crate::ui::{icon, popup, theme};
+use crate::ui::{icon, middle_truncate, popup, theme};
 
 /// `VCS_REF_LIST_LIMIT`.
 const REF_PAGE: u64 = 100;
@@ -118,18 +120,65 @@ fn ref_badge(entry: &VcsRef, project_cwd: Option<&str>) -> Option<&'static str> 
 struct RefList {
     refs: Vec<VcsRef>,
     total: u64,
-    has_next: bool,
+    /// `nextCursor`: where the next page starts, `None` on the last page.
+    cursor: Option<Value>,
     loading: bool,
+    loading_more: bool,
     loaded: bool,
+}
+
+/// `vcs.status` as `subscribeVcsStatus` reports it, its local and remote halves kept apart
+/// (`applyGitStatusStreamEvent`).
+#[derive(Default)]
+struct VcsStatus {
+    local: Option<Value>,
+    remote: Option<Value>,
+}
+
+impl VcsStatus {
+    fn apply(&mut self, event: &Value) {
+        match event["_tag"].as_str() {
+            Some("snapshot") => {
+                self.local = Some(event["local"].clone());
+                self.remote = Some(event["remote"].clone());
+            }
+            Some("localUpdated") => self.local = Some(event["local"].clone()),
+            Some("remoteUpdated") => self.remote = Some(event["remote"].clone()),
+            _ => {}
+        }
+    }
+
+    /// `refName` when the folder is a repository; the inner `None` is a detached HEAD.
+    fn branch(&self) -> Option<Option<String>> {
+        let local = self.local.as_ref()?;
+        let repo = local["isRepo"].as_bool() == Some(true);
+        Some(
+            local["refName"]
+                .as_str()
+                .filter(|_| repo)
+                .map(str::to_owned),
+        )
+    }
+
+    fn pr(&self) -> Option<&Value> {
+        self.remote
+            .as_ref()
+            .map(|remote| &remote["pr"])
+            .filter(|pr| pr.is_object())
+    }
 }
 
 pub struct BranchToolbar {
     session: Entity<Session>,
     /// The draft's project root the branch stream and ref list follow.
     cwd: Option<String>,
-    /// `subscribeVcsBranch`: `None` until it reports; the inner `None` is a detached HEAD.
-    branch: Option<Option<String>>,
-    branch_stream: Option<(Pump, Task<()>)>,
+    /// `subscribeVcsStatus` on the checkout the thread runs in (`branchCwd`).
+    status: VcsStatus,
+    status_cwd: Option<String>,
+    status_stream: Option<(Pump, Task<()>)>,
+    /// The draft's own branch (`draftThread.branch`), set by a pick on the checkout; the branch's
+    /// pull request shows only while it names the checked-out branch.
+    picked: Option<String>,
     /// "New worktree" instead of the current checkout.
     new_worktree: bool,
     /// The worktree base (or, on the checkout, the branch an existing worktree holds).
@@ -141,6 +190,14 @@ pub struct BranchToolbar {
     switching: Option<String>,
     refs: RefList,
     refs_task: Option<Task<()>>,
+    list_scroll: ScrollHandle,
+    permissions_open: bool,
+    /// Hover previews a mode's name and description before a pick.
+    permissions_preview: Option<RuntimeMode>,
+    permissions_focus: FocusHandle,
+    /// The pull request badge's hover card: shown after the tooltip delay.
+    pr_tip: bool,
+    pr_tip_task: Option<Task<()>>,
     menu_open: bool,
     menu_highlight: Option<usize>,
     menu_focus: FocusHandle,
@@ -168,8 +225,10 @@ impl BranchToolbar {
         let mut this = Self {
             session,
             cwd: None,
-            branch: None,
-            branch_stream: None,
+            status: VcsStatus::default(),
+            status_cwd: None,
+            status_stream: None,
+            picked: None,
             new_worktree: false,
             chosen: None,
             worktree_path: None,
@@ -177,6 +236,12 @@ impl BranchToolbar {
             switching: None,
             refs: RefList::default(),
             refs_task: None,
+            list_scroll: ScrollHandle::new(),
+            permissions_open: false,
+            permissions_preview: None,
+            permissions_focus: cx.focus_handle(),
+            pr_tip: false,
+            pr_tip_task: None,
             menu_open: false,
             menu_highlight: None,
             menu_focus: cx.focus_handle(),
@@ -203,9 +268,11 @@ impl BranchToolbar {
             self.take_seed(cx);
             return;
         }
-        self.cwd = cwd.clone();
-        self.branch = None;
-        self.branch_stream = None;
+        self.cwd = cwd;
+        self.status = VcsStatus::default();
+        self.status_cwd = None;
+        self.status_stream = None;
+        self.picked = None;
         self.new_worktree = false;
         self.chosen = None;
         self.worktree_path = None;
@@ -215,41 +282,89 @@ impl BranchToolbar {
         self.refs_task = None;
         self.menu_open = false;
         self.picker_open = false;
+        self.permissions_open = false;
         self.take_seed(cx);
-        if let (Some(cwd), Some(client)) = (cwd, self.session.read(cx).client().cloned())
-            && let Ok(subscription) =
-                client.stream::<Value>("subscribeVcsBranch", json!({ "cwd": cwd }))
-        {
-            let (pump, mut rx) = bridge::pump(subscription);
-            let task = cx.spawn(async move |this, cx| {
-                while let Some(batch) = rx.recv().await {
-                    let alive = this.update(cx, |this, cx| {
-                        for event in batch {
-                            if let Ok(StreamEvent::Item(event)) = event {
-                                let repo = event["isRepo"].as_bool() == Some(true);
-                                let name = event["refName"].as_str().map(str::to_owned);
-                                this.branch = Some(name.filter(|_| repo));
-                                if this.switching.is_some() && this.switching == this.current() {
-                                    this.switching = None;
-                                }
-                            }
-                        }
-                        this.publish(cx);
-                        cx.notify();
-                    });
-                    if alive.is_err() {
-                        return;
-                    }
-                }
-            });
-            self.branch_stream = Some((pump, task));
-        }
+        self.follow_status(cx);
         self.publish(cx);
         cx.notify();
     }
 
+    /// `branchCwd`: the worktree the thread runs in, else the project root.
+    fn branch_cwd(&self) -> Option<String> {
+        if self.new_worktree {
+            return self.cwd.clone();
+        }
+        self.worktree_path.clone().or_else(|| self.cwd.clone())
+    }
+
+    /// (Re)subscribes `subscribeVcsStatus` when the checkout changes; omitting the working
+    /// tree's files as the branch selector does.
+    fn follow_status(&mut self, cx: &mut Context<Self>) {
+        let cwd = self.branch_cwd();
+        if cwd == self.status_cwd && self.status_stream.is_some() {
+            return;
+        }
+        self.status_cwd = cwd.clone();
+        self.status = VcsStatus::default();
+        self.status_stream = None;
+        let (Some(cwd), Some(client)) = (cwd, self.session.read(cx).client().cloned()) else {
+            return;
+        };
+        let input = json!({ "cwd": cwd, "omitWorkingTreeFiles": true });
+        let Ok(subscription) = client.stream::<Value>("subscribeVcsStatus", input) else {
+            return;
+        };
+        let (pump, mut rx) = bridge::pump(subscription);
+        let task = cx.spawn(async move |this, cx| {
+            while let Some(batch) = rx.recv().await {
+                let alive = this.update(cx, |this, cx| {
+                    for event in batch {
+                        if let Ok(StreamEvent::Item(event)) = event {
+                            this.status.apply(&event);
+                            if this.switching.is_some() && this.switching == this.current() {
+                                this.switching = None;
+                            }
+                        }
+                    }
+                    this.publish(cx);
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        });
+        self.status_stream = Some((pump, task));
+    }
+
     fn current(&self) -> Option<String> {
-        self.branch.clone().flatten()
+        self.status.branch().flatten()
+    }
+
+    /// The draft's branch (`activeThreadBranch`): the worktree base, the existing worktree's
+    /// branch, or what a pick on the checkout set.
+    fn thread_branch(&self) -> Option<String> {
+        if self.new_worktree {
+            return self.chosen.clone().or_else(|| self.default_base());
+        }
+        if self.worktree_path.is_some() {
+            return self.chosen.clone();
+        }
+        self.picked.clone()
+    }
+
+    /// `resolveDisplayedThreadPr`: the checkout's open pull request, while the draft's branch is
+    /// the one shown and the one checked out.
+    fn displayed_pr(&self) -> Option<&Value> {
+        let branch = self.thread_branch()?;
+        if self.active_branch().as_deref() != Some(branch.as_str())
+            || self.current().as_deref() != Some(branch.as_str())
+        {
+            return None;
+        }
+        self.status
+            .pr()
+            .filter(|pr| pr["state"].as_str() == Some("open"))
     }
 
     fn query(&self, cx: &App) -> String {
@@ -280,6 +395,7 @@ impl BranchToolbar {
         self.new_worktree = false;
         self.chosen = Some(branch);
         self.worktree_path = worktree_path;
+        self.follow_status(cx);
         self.publish(cx);
         cx.notify();
     }
@@ -331,18 +447,17 @@ impl BranchToolbar {
         });
     }
 
-    /// `vcs.listRefs` for the open picker (or the worktree default base), server-filtered.
+    /// `vcs.listRefs` for the open picker (or the worktree default base), server-filtered: the
+    /// first page, which a new query starts over from.
     fn load_refs(&mut self, cx: &mut Context<Self>) {
-        let (Some(cwd), Some(client)) = (self.cwd.clone(), self.session.read(cx).client().cloned())
-        else {
+        let Some(client) = self.session.read(cx).client().cloned() else {
             return;
         };
-        let query = sanitize_new_ref_name(&self.query(cx));
-        let mut input = json!({ "cwd": cwd, "limit": REF_PAGE });
-        if !query.is_empty() {
-            input["query"] = json!(query);
-        }
+        let Some(input) = self.refs_input(None, cx) else {
+            return;
+        };
         self.refs.loading = true;
+        self.refs.loading_more = false;
         let request =
             bridge::spawn(async move { client.call::<Value>("vcs.listRefs", input).await });
         self.refs_task = Some(cx.spawn(async move |this, cx| {
@@ -351,17 +466,86 @@ impl BranchToolbar {
                 this.refs.loading = false;
                 this.refs.loaded = true;
                 if let Some(Ok(page)) = result {
-                    this.refs.refs = page["refs"]
-                        .as_array()
-                        .map(|refs| refs.iter().filter_map(VcsRef::parse).collect())
-                        .unwrap_or_default();
+                    this.refs.refs = Self::page_refs(&page);
                     this.refs.total = page["totalCount"].as_u64().unwrap_or_default();
-                    this.refs.has_next = !page["nextCursor"].is_null();
+                    this.refs.cursor = Some(page["nextCursor"].clone()).filter(|c| !c.is_null());
                 }
                 this.publish(cx);
                 cx.notify();
             });
         }));
+    }
+
+    /// `onEndReached`: the next page, appended, once the list nears its end.
+    fn load_next(&mut self, cx: &mut Context<Self>) {
+        if self.refs.loading || self.refs.loading_more {
+            return;
+        }
+        let Some(cursor) = self.refs.cursor.clone() else {
+            return;
+        };
+        let Some(client) = self.session.read(cx).client().cloned() else {
+            return;
+        };
+        let Some(input) = self.refs_input(Some(cursor), cx) else {
+            return;
+        };
+        self.refs.loading_more = true;
+        let request =
+            bridge::spawn(async move { client.call::<Value>("vcs.listRefs", input).await });
+        self.refs_task = Some(cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |this, cx| {
+                this.refs.loading_more = false;
+                if let Some(Ok(page)) = result {
+                    let known: std::collections::HashSet<String> = this
+                        .refs
+                        .refs
+                        .iter()
+                        .map(|entry| entry.name.clone())
+                        .collect();
+                    let fresh = Self::page_refs(&page)
+                        .into_iter()
+                        .filter(|entry| !known.contains(&entry.name));
+                    this.refs.refs.extend(fresh);
+                    this.refs.total = page["totalCount"].as_u64().unwrap_or(this.refs.total);
+                    this.refs.cursor = Some(page["nextCursor"].clone()).filter(|c| !c.is_null());
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn refs_input(&self, cursor: Option<Value>, cx: &App) -> Option<Value> {
+        let cwd = self.branch_cwd()?;
+        let query = sanitize_new_ref_name(&self.query(cx));
+        let mut input = json!({ "cwd": cwd, "limit": REF_PAGE });
+        if !query.is_empty() {
+            input["query"] = json!(query);
+        }
+        if let Some(cursor) = cursor {
+            input["cursor"] = cursor;
+        }
+        Some(input)
+    }
+
+    fn page_refs(page: &Value) -> Vec<VcsRef> {
+        page["refs"]
+            .as_array()
+            .map(|refs| refs.iter().filter_map(VcsRef::parse).collect())
+            .unwrap_or_default()
+    }
+
+    /// Loads the next page when the list is within half its height of the end
+    /// (`onEndReachedThreshold={0.5}`).
+    fn maybe_load_next(&mut self, cx: &mut Context<Self>) {
+        let offset = -f32::from(self.list_scroll.offset().y);
+        let max = f32::from(self.list_scroll.max_offset().y);
+        let viewport = f32::from(self.list_scroll.bounds().size.height);
+        if self.refs.cursor.is_some() && max - offset <= viewport * 0.5 {
+            self.load_next(cx);
+        }
     }
 
     /// The rows the picker shows, in server order, then "Create new ref".
@@ -395,6 +579,7 @@ impl BranchToolbar {
             if new_worktree && !self.refs.loaded {
                 self.load_refs(cx);
             }
+            self.follow_status(cx);
             self.publish(cx);
         }
         cx.notify();
@@ -403,6 +588,7 @@ impl BranchToolbar {
     pub fn toggle_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu_open = !self.menu_open;
         self.picker_open = false;
+        self.permissions_open = false;
         self.menu_highlight = self.menu_open.then_some(usize::from(self.new_worktree));
         if self.menu_open {
             window.focus(&self.menu_focus, cx);
@@ -412,6 +598,7 @@ impl BranchToolbar {
 
     pub fn toggle_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu_open = false;
+        self.permissions_open = false;
         self.picker_open = !self.picker_open;
         if self.picker_open {
             self.search
@@ -421,6 +608,27 @@ impl BranchToolbar {
             let handle = self.search.read(cx).focus_handle(cx);
             window.focus(&handle, cx);
         }
+        cx.notify();
+    }
+
+    pub fn toggle_permissions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu_open = false;
+        self.picker_open = false;
+        self.permissions_open = !self.permissions_open;
+        self.permissions_preview = None;
+        if self.permissions_open {
+            window.focus(&self.permissions_focus, cx);
+        }
+        cx.notify();
+    }
+
+    fn set_runtime_mode(&mut self, mode: RuntimeMode, cx: &mut Context<Self>) {
+        self.permissions_open = false;
+        self.permissions_preview = None;
+        self.session.update(cx, |session, cx| {
+            session.draft_runtime_mode = mode;
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -460,9 +668,11 @@ impl BranchToolbar {
                 if let Some(path) = secondary {
                     self.worktree_path = Some(path);
                     self.chosen = Some(entry.name);
+                    self.follow_status(cx);
                     self.publish(cx);
                 } else {
                     self.worktree_path = None;
+                    self.follow_status(cx);
                     self.switch_ref(entry, cx);
                 }
             }
@@ -476,6 +686,7 @@ impl BranchToolbar {
             return;
         };
         if self.current().as_deref() == Some(entry.name.as_str()) {
+            self.picked = Some(entry.name);
             return;
         }
         self.switching = Some(entry.name.clone());
@@ -489,6 +700,7 @@ impl BranchToolbar {
                     if let Some(name) = reply["refName"].as_str() {
                         this.switching = Some(name.to_owned());
                     }
+                    this.picked = this.switching.clone();
                     if this.switching == this.current() {
                         this.switching = None;
                     }
@@ -524,6 +736,7 @@ impl BranchToolbar {
                     if let Some(name) = reply["refName"].as_str() {
                         this.switching = Some(name.to_owned());
                     }
+                    this.picked = this.switching.clone();
                     if this.switching == this.current() {
                         this.switching = None;
                     }
@@ -567,6 +780,12 @@ impl BranchToolbar {
                     Some(0) => last,
                     Some(at) => at - 1,
                 });
+                if let Some(at) = self.highlight {
+                    self.list_scroll.scroll_to_item(at);
+                    if at + 1 >= items.len().saturating_sub(4) {
+                        self.load_next(cx);
+                    }
+                }
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -633,7 +852,89 @@ impl BranchToolbar {
             .when(open, |control| control.bg(hover))
             .hover(move |style| style.bg(hover))
             .child(icon(icon_name, px(12.), color))
-            .child(div().max_w(px(240.)).truncate().child(label))
+            // `ComposerContextLabel`: at most 240px; the branch's `MiddleTruncate`.
+            .child(
+                div()
+                    .flex()
+                    .min_w_0()
+                    .max_w(px(240.))
+                    .child(middle_truncate(label)),
+            )
+    }
+
+    /// `ThreadPullRequestBadgeControl`: the state glyph and number in the state's ink, linking
+    /// to the pull request; hover shows it with its title (`ThreadPullRequestMiniListItem`).
+    fn pr_badge(&self, pr: &Value, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let number = pr["number"].as_u64()?;
+        let url = pr["url"].as_str()?.to_owned();
+        let title: SharedString = pr["title"].as_str().unwrap_or_default().to_owned().into();
+        let draft = pr["isDraft"].as_bool() == Some(true);
+        let (glyph, tone) = pr_state_glyph(if draft { "draft" } else { "open" }, theme);
+        let hover = theme.accent;
+        Some(
+            div()
+                .id("branch-pr-badge")
+                .relative()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .h(px(24.))
+                .px(px(7.))
+                .rounded(RADIUS)
+                .border_1()
+                .border_color(gpui_kit::transparent_black())
+                .cursor_pointer()
+                .text_xs()
+                .text_color(tone)
+                .hover(move |style| style.bg(hover))
+                .child(icon(glyph, px(12.), tone))
+                .child(div().max_w(px(64.)).truncate().child(number.to_string()))
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.hover_pr(*hovered, cx);
+                }))
+                .on_click(move |_, _, cx| cx.open_url(&url))
+                .when(self.pr_tip, |badge| {
+                    badge.child(
+                        // `side="top" sideOffset={0}`: centred above the badge, kept inside the
+                        // window.
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(gpui_kit::relative(0.5))
+                            .size_0()
+                            .child(
+                                deferred(
+                                    gpui_kit::anchored()
+                                        .anchor(gpui_kit::Anchor::BottomCenter)
+                                        .snap_to_window_with_margin(px(5.))
+                                        .child(pr_tip(glyph, tone, number, title, theme)),
+                                )
+                                .with_priority(3),
+                            ),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn hover_pr(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if hovered {
+            self.pr_tip_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(300))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.pr_tip = true;
+                    cx.notify();
+                });
+            }));
+        } else {
+            self.pr_tip_task = None;
+            if std::mem::take(&mut self.pr_tip) {
+                cx.notify();
+            }
+        }
     }
 
     fn workspace_menu(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -683,6 +984,7 @@ impl BranchToolbar {
                     .px_2()
                     .py(px(6.))
                     .text_xs()
+                    .line_height(px(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted_foreground)
                     .child("Workspace"),
@@ -701,53 +1003,73 @@ impl BranchToolbar {
         } else {
             theme.border.opacity(0.7)
         };
-        let rows = items.iter().enumerate().map(|(index, item)| {
-            let highlighted = self.highlight == Some(index);
-            let (label, badge, selected) = match item {
-                Item::Ref(entry) => (
-                    SharedString::from(entry.name.clone()),
-                    ref_badge(entry, project_cwd.as_deref()),
-                    active.as_deref() == Some(entry.name.as_str()),
-                ),
-                Item::Create(raw) => (
-                    format!("Create new ref \"{}\"", sanitize_new_ref_name(raw)).into(),
-                    None,
-                    false,
-                ),
-            };
-            let item = item.clone();
-            div()
-                .id(("ref", index))
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .h(px(28.))
-                .px_2()
-                .rounded(px(4.))
-                .cursor_pointer()
-                .text_sm()
-                .text_color(theme.foreground)
-                .when(selected, |row| row.bg(theme.foreground.opacity(0.06)))
-                .when(highlighted, |row| row.bg(theme.foreground.opacity(0.09)))
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    if *hovered {
-                        this.highlight = Some(index);
-                        cx.notify();
+        let rows = items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let highlighted = self.highlight == Some(index);
+                let (label, badge, selected) = match item {
+                    Item::Ref(entry) => {
+                        let badge = ref_badge(entry, project_cwd.as_deref());
+                        // The row's 284px label column, less the badge and its gap.
+                        let room = px(284.)
+                            - badge.map_or(px(0.), |badge| {
+                                crate::ui::text_width(badge, px(10.), window) + px(8.)
+                            });
+                        (
+                            div().whitespace_nowrap().child(crate::ui::fit_middle(
+                                &entry.name,
+                                room,
+                                px(14.),
+                                window,
+                            )),
+                            badge,
+                            active.as_deref() == Some(entry.name.as_str()),
+                        )
                     }
-                }))
-                .on_click(cx.listener(move |this, _, _, cx| this.select(item.clone(), cx)))
-                .child(div().flex_1().min_w_0().truncate().child(label))
-                .children(badge.map(|badge| {
-                    div()
-                        .flex_none()
-                        .text_size(px(10.))
-                        .line_height(px(14.))
-                        .text_color(theme.muted_foreground.opacity(0.45))
-                        .child(badge)
-                }))
-        });
+                    Item::Create(raw) => (
+                        div()
+                            .truncate()
+                            .child(format!("Create new ref \"{}\"", sanitize_new_ref_name(raw))),
+                        None,
+                        false,
+                    ),
+                };
+                let item = item.clone();
+                div()
+                    .id(("ref", index))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .h(px(28.))
+                    .px_2()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(theme.foreground)
+                    .when(selected, |row| row.bg(theme.foreground.opacity(0.06)))
+                    .when(highlighted, |row| row.bg(theme.foreground.opacity(0.09)))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.highlight = Some(index);
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| this.select(item.clone(), cx)))
+                    .child(div().flex().flex_1().min_w_0().child(label))
+                    .children(badge.map(|badge| {
+                        div()
+                            .flex_none()
+                            .text_size(px(10.))
+                            .line_height(px(14.))
+                            .text_color(theme.muted_foreground.opacity(0.45))
+                            .child(badge)
+                    }))
+            })
+            .map(IntoElement::into_any_element)
+            .collect::<Vec<_>>();
         let status = |text: SharedString| {
             div()
                 .px_3()
@@ -759,7 +1081,9 @@ impl BranchToolbar {
         };
         let status_text: Option<SharedString> = if self.refs.loading && !self.refs.loaded {
             Some("Loading refs...".into())
-        } else if self.refs.has_next {
+        } else if self.refs.loading_more {
+            Some("Loading more refs...".into())
+        } else if self.refs.cursor.is_some() {
             Some(
                 format!(
                     "Showing {} of {} refs",
@@ -819,25 +1143,197 @@ impl BranchToolbar {
                 )
             })
             .when(!items.is_empty(), |popup| {
-                popup.child(
-                    div().p_1().min_h_0().child(
-                        div()
-                            .id("ref-list")
-                            .max_h(px(224.))
-                            .overflow_y_scroll()
-                            .pl_1()
-                            .pr(px(6.))
-                            .py_2()
-                            .flex()
-                            .flex_col()
-                            .children(rows),
-                    ),
-                )
+                popup.child(div().p_1().min_h_0().child(self.ref_list(
+                    rows,
+                    items.len(),
+                    theme,
+                    cx,
+                )))
             })
             .when(self.new_worktree, |popup| {
                 popup.child(self.origin_control(theme, cx))
             })
             .children(status_text.map(status))
+            .into_any_element()
+    }
+
+    /// The scrolled rows (`max-h-56` with the `p-1` wrapper: 216px), the next page loading near
+    /// the end, and `getVirtualizedScrollFadeClassName`'s 24px fades at each edge it can still
+    /// scroll past (painted over the rows in the popup colour; GPUI has no masks).
+    fn ref_list(
+        &self,
+        rows: Vec<AnyElement>,
+        count: usize,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const ROW: f32 = 28.;
+        const PAD: f32 = 8.;
+        const LIST_MAX: f32 = 216.;
+        const FADE: f32 = 24.;
+        let content = count as f32 * ROW + 2. * PAD;
+        let overflow = (content - LIST_MAX).max(0.);
+        let scrolled = (-f32::from(self.list_scroll.offset().y)).clamp(0., overflow);
+        let top = scrolled.min(FADE);
+        let bottom = (overflow - scrolled).min(FADE);
+        let bg = theme.popover;
+        let clear = bg.opacity(0.);
+        let fade = |angle: f32, size: f32| {
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .h(px(size))
+                .bg(gpui_kit::linear_gradient(
+                    angle,
+                    gpui_kit::linear_color_stop(clear, 0.),
+                    gpui_kit::linear_color_stop(bg, 1.),
+                ))
+        };
+        div()
+            .relative()
+            .child(
+                div()
+                    .id("ref-list")
+                    .max_h(px(LIST_MAX))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.list_scroll)
+                    .on_scroll(cx.listener(|this, _, _, cx| {
+                        this.maybe_load_next(cx);
+                        cx.notify();
+                    }))
+                    .pl_1()
+                    .pr(px(6.))
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .children(rows),
+            )
+            .when(top > 0., |list| list.child(fade(0., top).top_0()))
+            .when(bottom > 0., |list| {
+                list.child(fade(180., bottom).bottom_0())
+            })
+            .into_any_element()
+    }
+
+    /// `ComposerContextPermissions`' menu (`ComposerPermissionsSection`): the four modes as one
+    /// segmented row, then the shown mode's name and description (hover previews another).
+    fn permissions_menu(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        const MODES: [RuntimeMode; 4] = [
+            RuntimeMode::ApprovalRequired,
+            RuntimeMode::AutoAcceptEdits,
+            RuntimeMode::Auto,
+            RuntimeMode::FullAccess,
+        ];
+        let current = self.session.read(cx).draft_runtime_mode;
+        let shown = self.permissions_preview.unwrap_or(current);
+        let (shown_label, _) = crate::ui::runtime_mode_label(shown);
+        let description = runtime_mode_description(shown);
+        let options = MODES.iter().enumerate().map(|(index, &mode)| {
+            let checked = mode == current;
+            let (label, mode_icon) = crate::ui::runtime_mode_label(mode);
+            let color = if checked {
+                theme.foreground
+            } else {
+                theme.muted_foreground
+            };
+            let hover = theme.accent;
+            let hover_ink = theme.foreground;
+            div()
+                .id(("runtime-mode", index))
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .h(px(24.))
+                .cursor_pointer()
+                .when(index == 0, |item| item.rounded_l(px(6.)))
+                .when(index == MODES.len() - 1, |item| item.rounded_r(px(6.)))
+                .when(checked, |item| item.bg(theme.input.opacity(0.72)))
+                .when(!checked, move |item| {
+                    item.hover(move |style| style.bg(hover).text_color(hover_ink))
+                })
+                .text_color(color)
+                .tooltip(crate::ui::tip(label))
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    this.permissions_preview = hovered.then_some(mode);
+                    cx.notify();
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_runtime_mode(mode, cx)))
+                .child(
+                    gpui_kit::svg()
+                        .path(SharedString::from(format!("icons/{mode_icon}.svg")))
+                        .size(px(14.))
+                        .flex_none()
+                        .text_color(color),
+                )
+        });
+        popup(theme)
+            .id("permissions-menu")
+            .track_focus(&self.permissions_focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    this.permissions_open = false;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if !this.over_trigger {
+                    this.permissions_open = false;
+                    cx.notify();
+                }
+            }))
+            .p_1()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w(px(288.))
+                    .gap(px(6.))
+                    .px_2()
+                    .py(px(6.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .line_height(px(16.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .child("Permissions"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .p(px(2.))
+                            .rounded(RADIUS)
+                            .bg(theme.input.opacity(0.4))
+                            .children(options),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .line_height(px(20.))
+                                    .text_color(if shown == current {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(shown_label),
+                            )
+                            .child(
+                                div()
+                                    .min_h(px(32.))
+                                    .text_xs()
+                                    .line_height(px(16.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(description),
+                            ),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -895,6 +1391,79 @@ impl BranchToolbar {
     }
 }
 
+/// `runtimeModeConfig[mode].description`.
+fn runtime_mode_description(mode: RuntimeMode) -> &'static str {
+    match mode {
+        RuntimeMode::ApprovalRequired => "Ask before commands and file changes.",
+        RuntimeMode::AutoAcceptEdits => "Auto-approve edits, ask before other actions.",
+        RuntimeMode::Auto => "Supported providers approve routine actions; others still ask.",
+        RuntimeMode::FullAccess => "Allow commands and edits without prompts.",
+    }
+}
+
+/// `PULL_REQUEST_STATE_PRESENTATION`: the glyph and ink per state.
+pub fn pr_state_glyph(state: &str, theme: &Theme) -> (&'static str, Hsla) {
+    let dark = theme.is_dark();
+    let ink = |light: u32, dark_hex: u32, dark_alpha: f32| -> Hsla {
+        if dark {
+            gpui_kit::rgba((dark_hex << 8) | (dark_alpha * 255.).round() as u32).into()
+        } else {
+            gpui_kit::rgb(light).into()
+        }
+    };
+    match state {
+        // emerald-600 / emerald-300/90
+        "open" => ("git-pull-request-arrow", ink(0x059669, 0x5ee9b5, 0.9)),
+        // zinc-500 / zinc-400/80
+        "draft" => ("git-pull-request-draft", ink(0x71717b, 0x9f9fa9, 0.8)),
+        // red-600 / red-300/90
+        "closed" => ("git-pull-request-closed", ink(0xe7000b, 0xffa2a2, 0.9)),
+        // violet-600 / violet-300/90
+        _ => ("git-merge", ink(0x7f22fe, 0xc4b4ff, 0.9)),
+    }
+}
+
+/// The badge's hover card: `variant="glass"` tooltip, `w-80`, one mini-list row.
+fn pr_tip(
+    glyph: &'static str,
+    tone: Hsla,
+    number: u64,
+    title: SharedString,
+    theme: &Theme,
+) -> gpui_kit::Div {
+    popup(theme)
+        .font_family(crate::assets::UI_FONT)
+        .w(px(320.))
+        .px_2()
+        .py_1()
+        .text_xs()
+        .text_color(theme.foreground)
+        .child(
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .px_1()
+                .py_1()
+                .rounded(px(4.))
+                .child(icon(glyph, px(12.), tone))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(crate::assets::MONO_FONT)
+                        .child(format!("#{number}")),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme.foreground.opacity(0.75))
+                        .child(title),
+                ),
+        )
+}
+
 /// The strip's text: `text-foreground/70 dark:text-muted-foreground`.
 fn strip_color(theme: &Theme) -> Hsla {
     if theme.is_dark() {
@@ -932,6 +1501,8 @@ impl Render for BranchToolbar {
             self.start_from_origin,
             is_remote,
         );
+        // `ComposerContextLabel` caps it at 240px; `MiddleTruncate` keeps the last segment.
+        let branch_label = crate::ui::fit_middle(&branch_label, px(240.), px(12.), window);
         let track_trigger = |this: &mut Self, hovered: &bool, cx: &mut Context<Self>| {
             this.over_trigger = *hovered;
             cx.notify();
@@ -968,7 +1539,7 @@ impl Render for BranchToolbar {
                 Self::control(
                     "branch-trigger",
                     "git-branch",
-                    branch_label.into(),
+                    branch_label,
                     self.picker_open,
                     &theme,
                 )
@@ -985,16 +1556,35 @@ impl Render for BranchToolbar {
                 )
                 .with_priority(1)
             }));
-        let permissions = Self::control(
-            "draft-runtime-mode",
-            mode_icon,
-            mode_label.into(),
-            false,
-            &theme,
-        )
-        .on_click(move |_, _, cx| {
-            session.update(cx, Session::cycle_draft_runtime_mode);
-        });
+        let _ = session;
+        let pr_badge = self
+            .displayed_pr()
+            .cloned()
+            .and_then(|pr| self.pr_badge(&pr, &theme, cx));
+        let permissions = div()
+            .relative()
+            .flex_none()
+            .child(
+                Self::control(
+                    "draft-runtime-mode",
+                    mode_icon,
+                    mode_label.into(),
+                    self.permissions_open,
+                    &theme,
+                )
+                .on_hover(cx.listener(move |this, hovered, _, cx| track_trigger(this, hovered, cx)))
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_permissions(window, cx))),
+            )
+            .children(self.permissions_open.then(|| {
+                deferred(
+                    div()
+                        .absolute()
+                        .bottom(px(28.))
+                        .right_0()
+                        .child(self.permissions_menu(&theme, cx)),
+                )
+                .with_priority(1)
+            }));
         div()
             .flex()
             .items_center()
@@ -1004,6 +1594,7 @@ impl Render for BranchToolbar {
             .gap_1()
             .child(workspace)
             .child(div().flex_1())
+            .children(pr_badge)
             .when(self.cwd.is_some(), |strip| strip.child(branch))
             .child(permissions)
     }

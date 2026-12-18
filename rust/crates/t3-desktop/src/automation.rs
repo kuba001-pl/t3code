@@ -479,6 +479,35 @@ fn run(
         "branch-mode" => workspace.branch_toolbar.update(cx, |toolbar, cx| {
             toolbar.set_new_worktree(rest == "worktree", cx);
         }),
+        // `issues [select <n> | menu <sort|filters|views|host|state> | search <text> |
+        // state <name> | filter <open|closed|all> | comment <text> | send | link |
+        // link-pick <n> | close]`: opens the Issues page, then drives it.
+        "issues" => {
+            workspace.session.update(cx, |session, cx| {
+                session.open_page(crate::session::Page::Issues, cx);
+            });
+            let (verb, arg) = rest.split_once(' ').unwrap_or((rest, ""));
+            if !verb.is_empty()
+                && let Some(issues) = workspace.issues.clone()
+            {
+                issues.update(cx, |issues, cx| issues.automation(verb, arg, window, cx));
+            }
+        }
+        // `prs [select <n> | menu <sort|filters|views|host> | search <text> | more]`.
+        "prs" => {
+            workspace.session.update(cx, |session, cx| {
+                session.open_page(crate::session::Page::PullRequests, cx);
+            });
+            let (verb, arg) = rest.split_once(' ').unwrap_or((rest, ""));
+            if !verb.is_empty()
+                && let Some(view) = workspace.pull_requests.clone()
+            {
+                view.update(cx, |view, cx| view.automation(verb, arg, window, cx));
+            }
+        }
+        "branch-permissions" => workspace
+            .branch_toolbar
+            .update(cx, |toolbar, cx| toolbar.toggle_permissions(window, cx)),
         "branch-picker" => workspace
             .branch_toolbar
             .update(cx, |toolbar, cx| toolbar.toggle_picker(window, cx)),
