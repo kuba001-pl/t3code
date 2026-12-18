@@ -31,6 +31,7 @@ pub mod repository;
 pub mod shell_commands;
 pub mod sign_in;
 pub mod source_control;
+pub mod thread_branch_prs;
 
 use serde_json::Value;
 

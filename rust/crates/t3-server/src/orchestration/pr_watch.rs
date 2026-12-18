@@ -72,6 +72,105 @@ fn with_watch(link: &Value, watch: Option<Value>) -> Value {
     link
 }
 
+/// `thread.pull-request.sync`: discovery's branch pull request, refused when the thread, its
+/// project or (for a replacement) anything about it changed after the snapshot discovery read.
+pub fn decide_branch_sync(
+    connection: &Connection,
+    cmd: &Cmd<'_>,
+    now: &str,
+) -> Result<Plan, Refusal> {
+    use rusqlite::OptionalExtension;
+    let tid = cmd.thread_id;
+    let thread = load_thread(connection, tid)?;
+    if !is_null(&thread, "deletedAt") {
+        return refuse(format!("Thread {tid} is deleted."));
+    }
+    if !is_null(&thread, "archivedAt") {
+        return refuse(format!("Thread {tid} is archived."));
+    }
+    let project_id = cmd.str("projectId").unwrap_or_default();
+    let workspace_root: Option<String> = connection
+        .query_row(
+            "SELECT workspace_root FROM projection_projects
+             WHERE project_id = ?1 AND deleted_at IS NULL",
+            [project_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| Refusal(error.to_string()))?;
+    let expected = cmd.value.get("expected").cloned().unwrap_or(Value::Null);
+    let replaces = cmd.value.get("linkedPullRequest").is_some();
+    let current_sequence = if replaces {
+        super::sink::latest_thread_sequence(connection, tid)
+            .map_err(|error| Refusal(error.to_string()))?
+    } else {
+        0
+    };
+    let field = |value: &Value, key: &str| value.get(key).cloned().unwrap_or(Value::Null);
+    if workspace_root.as_deref() != expected["workspaceRoot"].as_str()
+        || (replaces && current_sequence > cmd.value["snapshotSequence"].as_i64().unwrap_or(0))
+        || str_field(&thread, "projectId") != Some(project_id)
+        || field(&thread, "branch") != expected["branch"]
+        || field(&thread, "worktreePath") != expected["worktreePath"]
+        || field(&thread, "linkedPullRequest") != expected["linkedPullRequest"]
+        || field(&thread, "branchPullRequest") != expected["branchPullRequest"]
+    {
+        return refuse(format!(
+            "Thread {tid} changed before pull request discovery."
+        ));
+    }
+    let mut next = thread.clone();
+    next["branchPullRequest"] = cmd.value.get("branchPullRequest").cloned().unwrap_or(Value::Null);
+    if let Some(replacement) = cmd.value.get("linkedPullRequest") {
+        let existing = crate::orchestration::shell::thread_pull_requests(&thread);
+        let existing = existing.as_array().cloned().unwrap_or_default();
+        let legacy_key = |linked: &Value| {
+            let url = str_field(linked, "url").unwrap_or_default();
+            let (host, repository) = crate::orchestration::shell::legacy_pull_request_key(linked, url);
+            (host, repository, linked["number"].as_i64().unwrap_or_default())
+        };
+        let previous = thread
+            .get("linkedPullRequest")
+            .filter(|l| !l.is_null())
+            .map(legacy_key);
+        let added = (!replacement.is_null()).then(|| legacy_key(replacement));
+        let mut links: Vec<Value> = existing
+            .iter()
+            .filter(|link| {
+                let key = key_of(link);
+                previous.as_ref() != Some(&key) && added.as_ref() != Some(&key)
+            })
+            .cloned()
+            .collect();
+        if let Some(key) = added {
+            let prior = existing.iter().find(|link| key_of(link) == key);
+            let mut link = json!({
+                "host": key.0,
+                "repository": key.1,
+                "number": key.2,
+                "url": str_field(replacement, "url").unwrap_or_default(),
+                "source": "manual",
+                "linkedAt": now,
+                "snapshot": null,
+                "stack": null,
+            });
+            if let Some(web) = prior.and_then(|p| p.get("repositoryWebUrl")) {
+                link["repositoryWebUrl"] = web.clone();
+            }
+            if let Some(ended) = prior.and_then(|p| p.get("endedWatch")).filter(|e| !e.is_null()) {
+                link["endedWatch"] = ended.clone();
+            }
+            links.push(with_watch(&link, prior.and_then(|p| p.get("watch")).cloned()));
+        }
+        next["linkedPullRequest"] = replacement.clone();
+        next["pullRequests"] = Value::Array(links);
+    }
+    Ok(Plan {
+        events: vec![thread_event(tid, "thread.pull-request-synced", now, next)],
+        ..Plan::default()
+    })
+}
+
 /// `withUntil`.
 fn with_until(mut watch: Value, until: Option<&str>) -> Value {
     let current = str_field(&watch, "until").unwrap_or("checks").to_owned();

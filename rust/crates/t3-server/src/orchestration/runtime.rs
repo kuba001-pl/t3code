@@ -465,6 +465,9 @@ impl Orchestrator {
                     "thread.pull-request-watch.sync" => {
                         super::pr_watch::decide_sync(connection, &cmd, &now, &live, &settings)
                     }
+                    "thread.pull-request.sync" => {
+                        super::pr_watch::decide_branch_sync(connection, &cmd, &now)
+                    }
                     kind if super::pr_watch::COMMANDS.contains(&kind) => {
                         super::pr_watch::decide(connection, &cmd, &now)
                     }

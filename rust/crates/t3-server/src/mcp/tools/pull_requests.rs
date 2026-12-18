@@ -114,7 +114,7 @@ pub(crate) fn parse_change_request_url(value: &str) -> Option<Parsed> {
 }
 
 /// The registry's `canonicalRepositoryKey`: one spelling for keys several hosts name.
-fn canonical_repository_key(key: &str) -> String {
+pub(crate) fn canonical_repository_key(key: &str) -> String {
     static AZURE_SSH: OnceLock<Regex> = OnceLock::new();
     static AZURE_LEGACY: OnceLock<Regex> = OnceLock::new();
     static AZURE_SHORT: OnceLock<Regex> = OnceLock::new();

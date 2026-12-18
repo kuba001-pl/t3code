@@ -38,7 +38,7 @@ fn non_null(value: &Value) -> Value {
 }
 
 /// `sourceControlDefinitions.repositorySelector`: how the project's forge names its repository.
-fn repository_selector(identity: &Value) -> Option<String> {
+pub(crate) fn repository_selector(identity: &Value) -> Option<String> {
     let display = identity["displayName"].as_str().filter(|d| !d.is_empty());
     let owner = identity["owner"].as_str().filter(|o| !o.is_empty());
     let name = identity["name"].as_str().filter(|n| !n.is_empty());
