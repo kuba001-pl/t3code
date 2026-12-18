@@ -51,6 +51,7 @@ mod time;
 mod timeline;
 mod toast;
 mod ui;
+mod usage;
 mod welcome;
 mod workspace;
 

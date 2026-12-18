@@ -52,6 +52,8 @@ pub struct Workspace {
     pub toasts: Entity<crate::toast::Toasts>,
     /// The settings modal (`/settings/...`), and the one playing its close transition.
     pub settings: Option<Entity<crate::settings::SettingsView>>,
+    pub usage: Option<Entity<crate::usage::UsageView>>,
+    _usage_events: Option<gpui_kit::Subscription>,
     settings_leaving: Option<Entity<crate::settings::SettingsView>>,
     settings_return: Option<gpui_kit::FocusHandle>,
     _settings_events: Option<gpui_kit::Subscription>,
@@ -220,6 +222,12 @@ impl Workspace {
             },
         )
         .detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, _, _: &crate::session::OpenUsage, window, cx| this.open_usage(window, cx),
+        )
+        .detach();
         cx.subscribe(
             &session,
             |this, session, event: &crate::session::OpenPullRequest, cx| {
@@ -272,6 +280,8 @@ impl Workspace {
             activity,
             toasts,
             settings: None,
+            usage: None,
+            _usage_events: None,
             settings_leaving: None,
             settings_return: None,
             _settings_events: None,
@@ -382,6 +392,34 @@ impl Workspace {
             },
         ));
         self.settings = Some(settings);
+        cx.notify();
+    }
+
+    /// The Usage modal; Escape, the close button or the backdrop close it.
+    pub fn open_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.usage.is_some() || self.session.read(cx).client().is_none() {
+            return;
+        }
+        if self.settings.is_some() {
+            self.close_settings(window, cx);
+        }
+        let return_focus = window.focused(cx);
+        let usage = cx.new(|cx| crate::usage::UsageView::new(self.session.clone(), window, cx));
+        self._usage_events = Some(cx.subscribe_in(
+            &usage,
+            window,
+            move |this, _, event: &crate::usage::UsageEvent, window, cx| match event {
+                crate::usage::UsageEvent::Close => {
+                    this.usage = None;
+                    this._usage_events = None;
+                    if let Some(handle) = return_focus.clone() {
+                        window.focus(&handle, cx);
+                    }
+                    cx.notify();
+                }
+            },
+        ));
+        self.usage = Some(usage);
         cx.notify();
     }
 
@@ -930,6 +968,7 @@ impl Render for Workspace {
         }
         .children(self.settings_leaving.clone())
         .children(self.settings.clone())
+        .children(self.usage.clone())
         .children(self.palette_leaving.clone())
         .children(self.palette.clone())
         .children(self.custom_snooze.clone())

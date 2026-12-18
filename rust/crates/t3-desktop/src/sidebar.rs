@@ -1031,7 +1031,12 @@ impl Sidebar {
                     });
                 }))
             })
-            .child(item("chart-no-axes-column", "Usage"))
+            .child({
+                let session = self.session.clone();
+                item("chart-no-axes-column", "Usage").on_click(move |_, _, cx| {
+                    session.update(cx, |_, cx| cx.emit(crate::session::OpenUsage));
+                })
+            })
             .children(undo)
     }
 

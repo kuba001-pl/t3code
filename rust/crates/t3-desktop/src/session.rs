@@ -170,6 +170,10 @@ pub enum Page {
 
 impl EventEmitter<OpenSettings> for Session {}
 
+/// The sidebar footer's Usage button (`/usage`).
+pub struct OpenUsage;
+impl EventEmitter<OpenUsage> for Session {}
+
 /// A pull request link clicked with `pullRequestLinksOpenInApp` on: the workspace shows it in
 /// the thread's right panel (`openChangeRequest`).
 pub struct OpenPullRequest {
