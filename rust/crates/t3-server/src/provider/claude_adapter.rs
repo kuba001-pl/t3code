@@ -150,6 +150,8 @@ pub struct ClaudeTurn {
     pub(crate) event_run: Option<String>,
     /// The frame being ingested was read while no turn ran (a held wake).
     pub(crate) idle_frame: bool,
+    /// Finished: it only takes the frames a running subagent sends while the root is idle.
+    pub(crate) settled: bool,
 }
 
 struct StreamUsage {
@@ -607,6 +609,7 @@ impl ClaudeTurn {
             provider_thread: Value::Null,
             event_run: None,
             idle_frame: false,
+            settled: false,
         }
     }
 

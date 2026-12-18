@@ -161,7 +161,10 @@ impl ClaudeTurn {
             return Vec::new();
         }
         let mut thread = self.provider_thread.clone();
-        if thread["status"] == "idle" {
+        // With no turn running the thread is idle (`emitRosterUpdate`).
+        if self.settled {
+            thread["status"] = json!("idle");
+        } else if thread["status"] == "idle" {
             thread["status"] = json!("active");
         }
         thread["providerSessionId"] = json!(self.ctx.provider_session_id);

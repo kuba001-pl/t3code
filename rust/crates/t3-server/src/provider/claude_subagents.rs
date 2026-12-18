@@ -348,6 +348,7 @@ impl Registry {
     /// A frame read while no turn runs (the idle path of `handleSdkMessage`): whether it is held
     /// for the wake, and whether it shows the wake began so a continuation is asked for.
     pub fn on_idle_frame(&mut self, message: &Value, held: &[Value]) -> (bool, bool) {
+        self.note_nested(message);
         let system = |subtype: &str| message["type"] == "system" && message["subtype"] == subtype;
         let task = message["task_id"].as_str().unwrap_or_default();
         let notification = system("task_notification");
@@ -407,6 +408,29 @@ impl Registry {
             || turn_start
             || message["type"] == "result";
         (true, offers)
+    }
+
+    /// A frame read while idle that a running subagent sends, which its finished turn takes
+    /// instead of the wake (`settledTurnForSubagentFrame`).
+    pub fn owned_by_running_subagent(&self, message: &Value, held: &[Value]) -> bool {
+        let parent = message["parent_tool_use_id"].as_str();
+        let task = if message["type"] == "system" && message["subtype"] == "task_progress" {
+            message["task_id"].as_str().map(str::to_owned)
+        } else if matches!(message["type"].as_str(), Some("assistant" | "user")) {
+            parent.and_then(|parent| self.task_by_tool_use.get(parent).cloned())
+        } else {
+            return false;
+        };
+        let Some(task) = task else {
+            return false;
+        };
+        let started_held = held.iter().any(|frame| {
+            frame["type"] == "system"
+                && frame["subtype"] == "task_started"
+                && (frame["task_id"] == task.as_str()
+                    || parent.is_some_and(|parent| frame["tool_use_id"] == parent))
+        });
+        !started_held && self.by_task.get(&task).is_some_and(Subagent::running)
     }
 
     /// The run a frame's subagent belongs to: a task frame's task (a start moves it to the

@@ -343,6 +343,8 @@ pub struct ClaudeSession {
     turn_wanted: tokio::sync::Notify,
     /// The session's subagents (`sessionSubagentsByTaskId`), lent to each turn while it runs.
     subagents: Mutex<super::claude_subagents::Registry>,
+    /// The last finished turn: a running subagent's frames read while idle still belong to it.
+    settled: Mutex<Option<ClaudeTurn>>,
 }
 
 impl ClaudeSession {
@@ -711,6 +713,7 @@ async fn open_session(
         stash: Mutex::new(std::collections::VecDeque::new()),
         turn_wanted: tokio::sync::Notify::new(),
         subagents: Mutex::new(super::claude_subagents::Registry::default()),
+        settled: Mutex::new(None),
     }))
 }
 
@@ -1268,17 +1271,26 @@ async fn run_turn(
             .await
             .remove(&provider_session_id);
     } else {
-        if status == "completed" && session.suggests {
-            read_between_turns(
-                providers.clone(),
-                session.clone(),
-                started.thread_id.clone(),
-                started.run_id.clone(),
-                generation,
-            );
-        }
+        turn.settled = true;
+        *lock(&session.settled) = Some(turn);
+        read_between_turns(
+            providers.clone(),
+            session.clone(),
+            started.thread_id.clone(),
+            started.run_id.clone(),
+            generation,
+            status == "completed" && session.suggests,
+        );
         schedule_idle_stop(providers.clone(), session, provider_session_id, generation);
     }
+}
+
+/// `settledTurnForSubagentFrame` and the idle roster: frames the finished turn still owns.
+fn settled_frame(registry: &super::claude_subagents::Registry, held: &[Value], message: &Value) -> bool {
+    if message["type"] == "system" && message["subtype"] == "background_tasks_changed" {
+        return true;
+    }
+    registry.owned_by_running_subagent(message, held)
 }
 
 /// Reads the stream while no turn runs: Claude's `prompt_suggestion` arrives after `result` and
@@ -1289,6 +1301,7 @@ fn read_between_turns(
     thread_id: String,
     run_id: String,
     generation: u64,
+    suggest: bool,
 ) {
     let current =
         move |session: &ClaudeSession| session.turns.load(Ordering::Relaxed) == generation;
@@ -1319,8 +1332,31 @@ fn read_between_turns(
             };
             if message["type"] == "prompt_suggestion" {
                 let text = message["suggestion"].as_str().unwrap_or_default().trim();
-                if !text.is_empty() && lock(&session.active).is_none() {
+                if suggest && !text.is_empty() && lock(&session.active).is_none() {
                     providers.suggestions.set(&thread_id, &run_id, text);
+                }
+                continue;
+            }
+            let owned = {
+                let mut registry = lock(&session.subagents);
+                let mut stash = lock(&session.stash);
+                let mut settled = lock(&session.settled);
+                match settled.as_mut() {
+                    Some(turn) if settled_frame(&registry, stash.make_contiguous(), &message) => {
+                        turn.subagents = std::mem::take(&mut *registry);
+                        turn.idle_frame = true;
+                        let events = turn.on_message(&message);
+                        *registry = std::mem::take(&mut turn.subagents);
+                        Some(events)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(events) = owned {
+                if !events.is_empty()
+                    && let Err(error) = providers.engine().write(events, Vec::new()).await
+                {
+                    eprintln!("claude idle subagent frame: {error}");
                 }
                 continue;
             }
