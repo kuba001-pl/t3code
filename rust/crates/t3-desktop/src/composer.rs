@@ -1179,54 +1179,99 @@ impl Composer {
 
     /// The composer banner for a connection that is down (`useSystemComposerBanners`): "is
     /// reconnecting" after a grace period, "is offline" once the client gave up.
+    /// The environment notice (`useSystemComposerBanners`), as a `ComposerBanner.Attachment`:
+    /// inset 1.375rem from the card's sides and tucked 17px under its top edge.
     fn connection_banner(&self, theme: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
         let session = self.session.read(cx);
         let label = session
             .environment_label
             .clone()
             .unwrap_or_else(|| "The server".into());
-        let (title, offline) = match &session.connection {
+        let (title, action) = match &session.connection {
             Connection::Reconnecting if session.reconnect_warning => {
-                (format!("{label} is reconnecting"), false)
+                (format!("{label} is reconnecting"), "Retry now")
             }
-            Connection::Failed(_) => (format!("{label} is offline"), true),
+            Connection::Failed(_) => (format!("{label} is offline"), "Reconnect"),
             _ => return None,
         };
+        // `ConnectionDiagnosisHeadline` for a direct server that stopped answering.
+        let description = format!("T3 Code on {label} did not answer");
         let hover = theme.accent;
+        let surface = mix(theme.card, theme.background, 0.8);
         Some(
             div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .mb_2()
-                .px_3()
-                .py_2()
-                .rounded(RADIUS)
+                .relative()
+                .mx(px(22.))
+                .mb(px(-17.))
+                .px_1()
+                .pt(px(5.))
+                .pb(px(5. + 17.))
+                .rounded_t(px(16.))
                 .border_1()
-                .border_color(theme.warning.opacity(0.3))
-                .bg(theme.warning.opacity(0.08))
-                .text_sm()
-                .text_color(theme.foreground)
-                .child(icon("wifi-off", px(16.), theme.warning))
-                .child(div().flex_1().min_w_0().truncate().child(title))
-                .when(offline, |banner| {
-                    banner.child(
-                        div()
-                            .id("reconnect")
-                            .px_2()
-                            .h(px(24.))
-                            .flex()
-                            .items_center()
-                            .rounded(px(6.))
-                            .text_xs()
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(hover))
-                            .child("Reconnect")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.session.update(cx, Session::retry);
-                            })),
-                    )
-                })
+                .border_color(theme.warning.opacity(0.28))
+                .bg(mix(theme.warning, surface, 0.08))
+                .text_xs()
+                .line_height(px(16.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .min_h(px(24.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .w(px(24.))
+                                .child(icon("wifi-off", px(12.), theme.muted_foreground)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_baseline()
+                                .gap_1()
+                                .whitespace_nowrap()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .line_height(px(24.))
+                                        .text_color(theme.foreground)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(theme.muted_foreground)
+                                        .child(description),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("reconnect")
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .h(px(24.))
+                                .px(px(7.))
+                                .rounded(RADIUS)
+                                .rounded_tr(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(hover))
+                                .child(action)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.session.update(cx, Session::retry);
+                                })),
+                        ),
+                )
                 .into_any_element(),
         )
     }
