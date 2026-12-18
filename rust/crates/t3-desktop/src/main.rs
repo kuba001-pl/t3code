@@ -30,6 +30,7 @@ mod mentions;
 mod model_name;
 mod palette;
 mod project_icon;
+mod pull_requests;
 mod right_panel;
 mod session;
 mod settings;

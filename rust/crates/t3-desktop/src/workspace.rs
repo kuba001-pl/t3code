@@ -61,6 +61,8 @@ pub struct Workspace {
     _custom_snooze_events: Option<gpui_kit::Subscription>,
     /// The Issues page, made the first time it opens and kept while the app runs.
     pub issues: Option<Entity<crate::issues::IssuesView>>,
+    /// The Pull requests page, likewise.
+    pub pull_requests: Option<Entity<crate::pull_requests::PullRequestsView>>,
 }
 
 type ConfirmAction = dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
@@ -230,6 +232,7 @@ impl Workspace {
             custom_snooze_return: None,
             _custom_snooze_events: None,
             issues: None,
+            pull_requests: None,
         }
     }
 
@@ -710,9 +713,16 @@ impl Render for Workspace {
             let session = self.session.clone();
             self.issues = Some(cx.new(|cx| crate::issues::IssuesView::new(session, window, cx)));
         }
-        let issues = (page == crate::session::Page::Issues)
-            .then(|| self.issues.clone())
-            .flatten();
+        if page == crate::session::Page::PullRequests && self.pull_requests.is_none() {
+            let session = self.session.clone();
+            self.pull_requests =
+                Some(cx.new(|cx| crate::pull_requests::PullRequestsView::new(session, window, cx)));
+        }
+        let issues: Option<AnyView> = match page {
+            crate::session::Page::Issues => self.issues.clone().map(Into::into),
+            crate::session::Page::PullRequests => self.pull_requests.clone().map(Into::into),
+            crate::session::Page::Chat => None,
+        };
         let theme = theme(cx).clone();
         let root = div()
             .id("workspace")

@@ -44,6 +44,9 @@ pub struct Sidebar {
     hovered: Option<ThreadId>,
     /// The session state cards show (shell, providers, selection); other changes don't redraw.
     seen: (u64, u64, Selection, crate::session::Page),
+    /// Linked issues' live states for the row badges (`useSidebarLinkedIssueState`), by
+    /// `tracker host scope key`; `None` while the read is in flight or failed.
+    issue_states: std::collections::HashMap<String, Option<Value>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -87,6 +90,7 @@ impl Sidebar {
             snooze_menu: None,
             hovered: None,
             seen,
+            issue_states: std::collections::HashMap::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -402,6 +406,7 @@ impl Sidebar {
                                     .truncate()
                                     .child(session.environment_label.clone().unwrap_or_default()),
                             )
+                            .children(self.link_badges(thread, theme))
                             .child(div().opacity(0.6).child(provider_icon(
                                 &thread.provider_instance_id,
                                 session,
@@ -742,6 +747,124 @@ impl Sidebar {
             ))
     }
 
+    /// `ThreadPullRequestBadgeControl` and `ThreadLinkedIssueBadgeControl` on the row's second
+    /// line: the state glyph and the number (or `+n` for several).
+    fn link_badges(&self, thread: &ThreadShell, theme: &Theme) -> Vec<AnyElement> {
+        let badge = |glyph: &'static str, tone: gpui_kit::Hsla, text: String| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .text_xs()
+                .text_color(tone)
+                .child(icon(glyph, px(12.), tone))
+                .child(text)
+                .into_any_element()
+        };
+        let mut badges = Vec::new();
+        let prs: Vec<&Value> = thread
+            .extra
+            .get("pullRequests")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|link| link["source"].as_str() != Some("stack-dismissed"))
+            .collect();
+        if let Some(first) = prs.first() {
+            let snapshot = &first["snapshot"];
+            let state = if snapshot["isDraft"].as_bool() == Some(true) {
+                "draft"
+            } else {
+                snapshot["state"].as_str().unwrap_or("open")
+            };
+            let (glyph, tone) = crate::branch_toolbar::pr_state_glyph(state, theme);
+            let tone = if snapshot.is_object() {
+                tone
+            } else {
+                theme.muted_foreground
+            };
+            let text = if prs.len() == 1 {
+                first["number"].as_u64().unwrap_or(0).to_string()
+            } else {
+                format!("+{}", prs.len())
+            };
+            badges.push(badge(glyph, tone, text));
+        }
+        let issues: Vec<&Value> = thread
+            .extra
+            .get("issues")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .collect();
+        if let Some(first) = issues.first() {
+            let state = self.issue_states.get(&issue_key(first)).cloned().flatten();
+            let (glyph, tone) = match &state {
+                Some(state) => crate::issues::state_glyph(state, theme),
+                None => ("circle-dot", theme.muted_foreground),
+            };
+            let text = if issues.len() == 1 {
+                first["displayKey"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim_start_matches('#')
+                    .to_owned()
+            } else {
+                format!("+{}", issues.len())
+            };
+            badges.push(badge(glyph, tone, text));
+        }
+        badges
+    }
+
+    /// Reads the live state of each listed thread's first linked issue once (`issues.detail`).
+    fn fetch_issue_states(&mut self, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let Some(client) = session.client().cloned() else {
+            return;
+        };
+        let wanted: Vec<Value> = session
+            .shell
+            .threads
+            .values()
+            .filter_map(|thread| {
+                thread
+                    .extra
+                    .get("issues")
+                    .and_then(Value::as_array)
+                    .and_then(|issues| issues.first())
+                    .cloned()
+            })
+            .filter(|link| !self.issue_states.contains_key(&issue_key(link)))
+            .collect();
+        for link in wanted {
+            let key = issue_key(&link);
+            self.issue_states.insert(key.clone(), None);
+            let client = client.clone();
+            let input = serde_json::json!({
+                "projectId": link["projectId"],
+                "tracker": link["tracker"],
+                "host": link["host"],
+                "scope": link["scope"],
+                "key": link["key"],
+            });
+            let request =
+                crate::bridge::spawn(
+                    async move { client.call::<Value>("issues.detail", input).await },
+                );
+            cx.spawn(async move |this, cx| {
+                if let Some(Ok(detail)) = request.await {
+                    let _ = this.update(cx, |this, cx| {
+                        this.issue_states.insert(key, Some(detail["state"].clone()));
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
     fn footer(&self, issues: bool, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {
         let hover = theme.sidebar_row_hover;
         let item = |name: &'static str, label: &'static str| {
@@ -844,7 +967,14 @@ impl Sidebar {
                     });
                 }
             }))
-            .child(item("git-pull-request-arrow", "Pull requests"))
+            .child({
+                let session = self.session.clone();
+                item("git-pull-request-arrow", "Pull requests").on_click(move |_, _, cx| {
+                    session.update(cx, |session, cx| {
+                        session.open_page(crate::session::Page::PullRequests, cx);
+                    });
+                })
+            })
             // Issues only when the server advertises them (`useIssuesSupported`).
             .when(issues, |row| {
                 let session = self.session.clone();
@@ -900,6 +1030,7 @@ enum Section {
 
 impl Render for Sidebar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.fetch_issue_states(cx);
         let theme = theme(cx).clone();
         let query = self.search.read(cx).value().trim().to_lowercase();
         self.refresh_shelves(query.clone(), cx);
@@ -1074,4 +1205,10 @@ impl Render for Sidebar {
             .child(list)
             .child(self.footer(issues, &theme, cx))
     }
+}
+
+fn issue_key(link: &Value) -> String {
+    ["tracker", "host", "scope", "key"]
+        .map(|field| link[field].as_str().unwrap_or_default().to_lowercase())
+        .join(" ")
 }

@@ -565,7 +565,7 @@ fn uuid_v4() -> String {
 
 /// `issueStatePresentation`: open wears the open pull request's ink, closed-as-completed the
 /// merged ink, closed any other way the draft's grey.
-fn state_glyph(state: &Value, theme: &Theme) -> (&'static str, Hsla) {
+pub fn state_glyph(state: &Value, theme: &Theme) -> (&'static str, Hsla) {
     let category = state["category"].as_str().unwrap_or("open");
     let reason = state["closeReason"].as_str();
     let (_, ink) = crate::branch_toolbar::pr_state_glyph(
@@ -585,7 +585,7 @@ fn state_glyph(state: &Value, theme: &Theme) -> (&'static str, Hsla) {
 }
 
 /// `PullRequestActorAvatar` without a loadable image: the login's first letter on `bg-muted`.
-fn avatar(login: &str, size: f32, theme: &Theme) -> gpui_kit::Div {
+pub fn avatar(login: &str, size: f32, theme: &Theme) -> gpui_kit::Div {
     let letter = login
         .chars()
         .next()
@@ -607,7 +607,7 @@ fn avatar(login: &str, size: f32, theme: &Theme) -> gpui_kit::Div {
 }
 
 /// `PullRequestLabelChip`: the label's colour mixed into the surface and the text.
-fn label_chip(label: &Value, large: bool, theme: &Theme) -> Option<gpui_kit::Div> {
+pub fn label_chip(label: &Value, large: bool, theme: &Theme) -> Option<gpui_kit::Div> {
     let name = label["name"].as_str()?.to_owned();
     let color = label["color"]
         .as_str()
@@ -658,7 +658,7 @@ fn mix_srgb(a: Hsla, b: Hsla, p: f32) -> Hsla {
 }
 
 /// `Button variant="outline"` at the default size: 32px, 14px medium text, a 16px icon.
-fn page_button(
+pub fn page_button(
     id: impl Into<ElementId>,
     icon_name: &'static str,
     label: Option<&str>,

@@ -493,6 +493,18 @@ fn run(
                 }
             }
         }
+        // `prs [select <n> | menu <sort|filters|views|host> | search <text> | more]`.
+        "prs" => {
+            workspace.session.update(cx, |session, cx| {
+                session.open_page(crate::session::Page::PullRequests, cx);
+            });
+            let (verb, arg) = rest.split_once(' ').unwrap_or((rest, ""));
+            if !verb.is_empty() {
+                if let Some(view) = workspace.pull_requests.clone() {
+                    view.update(cx, |view, cx| view.automation(verb, arg, window, cx));
+                }
+            }
+        }
         "branch-permissions" => workspace
             .branch_toolbar
             .update(cx, |toolbar, cx| toolbar.toggle_permissions(window, cx)),
