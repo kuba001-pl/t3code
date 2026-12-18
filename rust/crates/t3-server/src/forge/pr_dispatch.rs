@@ -164,7 +164,7 @@ pub async fn generate_review_guide(state: &SharedState, reference: &Ref) -> Resu
             "Guides are written from this project's checkout, and this pull request is in another repository. Write it from a project that is a checkout of that repository.",
         ));
     }
-    super::pr_detail::forget(None);
+    super::pull_requests::invalidate_ref(state, reference).await;
     let (detail, stored) = tokio::join!(
         super::pr_detail::detail(state, reference),
         stored_guide(state, &key)
@@ -205,7 +205,7 @@ pub async fn generate_review_guide(state: &SharedState, reference: &Ref) -> Resu
     let (task_state, task_reference, task_running) =
         (state.clone(), reference.clone(), running.clone());
     tokio::spawn(async move {
-        let detail = write_review_guide(&task_state, &task_reference).await;
+        let detail = write_review_guide(&task_state, &task_reference, &detail).await;
         let mut runs = guide_runs().lock().expect("guide runs");
         if runs.get(&run_key) == Some(&task_running) {
             runs.insert(
@@ -318,19 +318,12 @@ async fn checkout_head(
     let mut remote = None;
     for name in candidates {
         let config_key = format!("remote.{name}.url");
+        let get_url = ["remote", "get-url", "--", name];
+        let get_config = ["config", "--get-all", config_key.as_str()];
+        let operation = "PullRequestReviewGuideService.remoteUrl";
         let (by_name, by_config) = tokio::join!(
-            guide_git(
-                "PullRequestReviewGuideService.remoteUrl",
-                root,
-                &["remote", "get-url", "--", name],
-                None
-            ),
-            guide_git(
-                "PullRequestReviewGuideService.remoteUrl",
-                root,
-                &["config", "--get-all", &config_key],
-                None
-            ),
+            guide_git(operation, root, &get_url, None),
+            guide_git(operation, root, &get_config, None),
         );
         if matches(by_name) || matches(by_config) {
             remote = Some(name.to_owned());
