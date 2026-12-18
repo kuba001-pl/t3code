@@ -135,7 +135,7 @@ async fn stored_guide(state: &SharedState, key: &super::pr_linked::Key) -> Resul
 }
 
 /// `PullRequestReviewGuideService.generate` up to the run it would start.
-async fn generate_review_guide(state: &SharedState, reference: &Ref) -> Result<Value, Value> {
+pub async fn generate_review_guide(state: &SharedState, reference: &Ref) -> Result<Value, Value> {
     let operation = "generateReviewGuide";
     let settings = crate::forge::settings(state);
     if settings["reviewGuidesEnabled"] != json!(true) {

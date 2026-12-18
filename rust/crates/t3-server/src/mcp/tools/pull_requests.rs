@@ -13,7 +13,7 @@ use crate::SharedState;
 use crate::forge::remote::canonical_repository_path;
 use crate::mcp::{Caller, ToolResult};
 
-const CHILD_PULL_REQUEST_REPORT_NEXT: &str =
+pub(super) const CHILD_PULL_REQUEST_REPORT_NEXT: &str =
     "End your reply with: PR <full URL>, head <SHA>, checks and reviews <state>.";
 const PULL_REQUEST_LIST_PAGE_SIZE: usize = 50;
 
@@ -22,11 +22,11 @@ fn regex(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
 }
 
 /// `ParsedChangeRequestUrl`.
-struct Parsed {
-    host: String,
-    repository: String,
-    number: u64,
-    authority: Option<String>,
+pub(crate) struct Parsed {
+    pub(crate) host: String,
+    pub(crate) repository: String,
+    pub(crate) number: u64,
+    pub(crate) authority: Option<String>,
 }
 
 fn parse_path(url: &url::Url, route: &Regex) -> Option<Parsed> {
@@ -66,7 +66,7 @@ fn http_url(value: &str) -> Option<url::Url> {
 
 /// `parseChangeRequestUrl` over the registry's claim order (Azure DevOps and GitLab before
 /// GitHub, then Forgejo and Bitbucket).
-fn parse_change_request_url(value: &str) -> Option<Parsed> {
+pub(crate) fn parse_change_request_url(value: &str) -> Option<Parsed> {
     static AZURE: OnceLock<Regex> = OnceLock::new();
     static GITLAB: OnceLock<Regex> = OnceLock::new();
     static GITHUB: OnceLock<Regex> = OnceLock::new();
@@ -162,20 +162,20 @@ fn canonical_repository_key(key: &str) -> String {
 
 /// `ThreadPullRequestKey`.
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct Key {
-    host: String,
-    repository: String,
-    number: u64,
+pub(super) struct Key {
+    pub(super) host: String,
+    pub(super) repository: String,
+    pub(super) number: u64,
 }
 
 impl Key {
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         format!("{}/{}#{}", self.host, self.repository, self.number)
     }
 }
 
 /// `normalizeThreadPullRequestKey`.
-fn normalize_key(
+pub(super) fn normalize_key(
     host: &str,
     repository: &str,
     number: u64,
@@ -203,7 +203,7 @@ fn normalize_key(
     }
 }
 
-fn link_key(link: &Value) -> Key {
+pub(super) fn link_key(link: &Value) -> Key {
     normalize_key(
         link["host"].as_str().unwrap_or_default(),
         link["repository"].as_str().unwrap_or_default(),
@@ -214,13 +214,13 @@ fn link_key(link: &Value) -> Key {
 }
 
 /// `ResolvedTarget`.
-struct Target {
-    key: Key,
-    url: String,
+pub(super) struct Target {
+    pub(super) key: Key,
+    pub(super) url: String,
 }
 
 impl Target {
-    fn identity(&self) -> Value {
+    pub(super) fn identity(&self) -> Value {
         json!({
             "host": self.key.host,
             "repository": self.key.repository,
@@ -344,12 +344,12 @@ fn target_error(tag: &str) -> Value {
     json!({"_tag": tag})
 }
 
-fn text<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+pub(super) fn text<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str)
 }
 
 /// `resolveTarget`.
-fn resolve_target(args: &Value, identity: Option<&Value>) -> Result<Target, Value> {
+pub(super) fn resolve_target(args: &Value, identity: Option<&Value>) -> Result<Target, Value> {
     let repository = text(args, "repository");
     let number = args.get("number").and_then(Value::as_u64);
     if let Some(url) = text(args, "url") {
@@ -416,7 +416,7 @@ fn resolve_target(args: &Value, identity: Option<&Value>) -> Result<Target, Valu
 }
 
 /// `requireMcpCapability("pull-requests")`.
-fn require_capability(state: &SharedState, caller: &Caller) -> Result<(), Value> {
+pub(super) fn require_capability(state: &SharedState, caller: &Caller) -> Result<(), Value> {
     if caller.has_capability("pull-requests") {
         return Ok(());
     }
@@ -438,7 +438,7 @@ fn failed(tag: &str, message: &str) -> Value {
 }
 
 /// `requireThread`.
-async fn require_thread(
+pub(super) async fn require_thread(
     state: &SharedState,
     caller: &Caller,
     requested: Option<&str>,
@@ -459,38 +459,42 @@ async fn require_thread(
 }
 
 /// The thread's project's repository identity (`addressedProject`), `None` without one.
-async fn project_identity(state: &SharedState, thread: &Value) -> Option<Value> {
+pub(super) async fn project_identity(state: &SharedState, thread: &Value) -> Option<Value> {
     let project_id = thread["projectId"].as_str()?;
     crate::forge::pr_linked::project_identity(state, project_id)
         .await
         .flatten()
 }
 
-fn links(thread: &Value) -> Vec<Value> {
+pub(super) fn links(thread: &Value) -> Vec<Value> {
     thread["pullRequests"]
         .as_array()
         .cloned()
         .unwrap_or_default()
 }
 
-fn visible(links: &[Value]) -> Vec<&Value> {
+pub(super) fn visible(links: &[Value]) -> Vec<&Value> {
     links
         .iter()
         .filter(|link| link["source"] != "stack-dismissed")
         .collect()
 }
 
-fn is_linked(links: &[Value], key: &Key) -> bool {
+pub(super) fn is_linked(links: &[Value], key: &Key) -> bool {
     links
         .iter()
         .any(|link| link["source"] != "stack-dismissed" && link_key(link) == *key)
 }
 
-fn command_id(tag: &str, thread_id: &str) -> String {
+pub(super) fn command_id(tag: &str, thread_id: &str) -> String {
     format!("server:{tag}:{thread_id}:{}", uuid::Uuid::new_v4())
 }
 
-async fn dispatch(state: &SharedState, command: Value, failure: &str) -> Result<(), Value> {
+pub(super) async fn dispatch(
+    state: &SharedState,
+    command: Value,
+    failure: &str,
+) -> Result<(), Value> {
     state
         .orchestrator
         .dispatch_json(command)
@@ -523,7 +527,7 @@ fn unlink_command(thread_id: &str, key: &Key) -> Value {
     })
 }
 
-fn is_subagent(thread: &Value) -> bool {
+pub(super) fn is_subagent(thread: &Value) -> bool {
     thread["lineage"]["relationshipToParent"] == "subagent"
 }
 
@@ -1005,7 +1009,7 @@ pub async fn list_thread_pull_requests(
 }
 
 /// The `message` of a pull request service error.
-fn service_error_message(error: &Value) -> String {
+pub(super) fn service_error_message(error: &Value) -> String {
     let field = |key: &str| error[key].as_str().map(str::to_owned);
     match error["_tag"].as_str().unwrap_or_default() {
         "PullRequestOperationError" => format!(
@@ -1039,7 +1043,7 @@ fn service_error_message(error: &Value) -> String {
 }
 
 /// `forgeFailure`.
-fn forge_failure(error: &Value) -> Value {
+pub(super) fn forge_failure(error: &Value) -> Value {
     json!({"_tag": "PullRequestForgeError", "detail": service_error_message(error)})
 }
 
@@ -1137,7 +1141,7 @@ pub async fn pull_request_list(state: &SharedState, caller: &Caller, args: &Valu
 }
 
 /// The `message` of a `resolveTarget` failure.
-fn target_error_message(error: &Value) -> String {
+pub(super) fn target_error_message(error: &Value) -> String {
     match error["_tag"].as_str().unwrap_or_default() {
         "PullRequestUrlInvalidError" => "This is not a recognised pull request URL. For other HTTP(S) URLs, also pass repository and number.".into(),
         "PullRequestTargetIncompleteError" => "Pass either url, or both repository and number.".into(),
@@ -1148,9 +1152,9 @@ fn target_error_message(error: &Value) -> String {
 }
 
 /// A project as `projectForPullRequest` reads it.
-struct Project {
-    id: String,
-    identity: Option<Value>,
+pub(super) struct Project {
+    pub(super) id: String,
+    pub(super) identity: Option<Value>,
 }
 
 /// `ownPullRequestRepositories` keys: the primary repository, then an `origin` fork on its host.
@@ -1179,7 +1183,7 @@ fn own_repositories(identity: &Value) -> Vec<Key> {
 }
 
 /// `projectForPullRequest`.
-fn project_for<'a>(
+pub(super) fn project_for<'a>(
     projects: &'a [Project],
     host: &str,
     repository: &str,
@@ -1201,7 +1205,7 @@ fn project_for<'a>(
     projects.iter().find(|project| matches(project))
 }
 
-async fn known_projects(state: &SharedState) -> Vec<Project> {
+pub(super) async fn known_projects(state: &SharedState) -> Vec<Project> {
     let rows = crate::forge::pull_requests::project_rows(state, None).await;
     let mut projects = Vec::with_capacity(rows.len());
     for row in rows {

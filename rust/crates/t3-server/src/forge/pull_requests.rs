@@ -352,6 +352,7 @@ async fn invalidate_reference(state: &SharedState, reference: &Value, reason: &s
                 super::pr_reads::forget_stacks(Some(&key));
                 super::pr_detail::forget(Some(&key));
                 super::pr_activity::forget(Some(&key));
+                super::pr_checks::forget_diffs(Some(&key));
             }
             emit_refresh(
                 Some(json!({

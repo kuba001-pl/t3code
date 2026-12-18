@@ -282,8 +282,20 @@ pub(super) async fn current_head(
     project: &ListProject,
     number: u64,
 ) -> Result<Option<String>, GitHubError> {
-    let core = read_core(settings, project, number).await?;
+    // T3's GitHub `getChangeRequest` is `readChecks`: the workflow approvals come along.
+    let (core, _) = read_checks(settings, project, number).await?;
     Ok(trimmed(&core.pr["headRefOid"]))
+}
+
+/// `getChangeRequestChecks`: a fresh read of the pull request's checks, past every cache.
+pub(super) async fn fresh_checks(
+    settings: &Value,
+    project: &ListProject,
+    number: u64,
+) -> Result<Vec<Value>, GitHubError> {
+    let (core, approvals) = read_checks(settings, project, number).await?;
+    let detail = to_detail(project, &core, approvals, None, crate::time::now_ms());
+    Ok(detail["checks"].as_array().cloned().unwrap_or_default())
 }
 
 /// `getViewerPermissions` with `includeUpdateBranch`: the core read's access, with whether the

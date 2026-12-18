@@ -90,6 +90,15 @@ pub struct Progress {
 }
 
 impl Progress {
+    /// Progress nobody follows, for an opening that reports only its result.
+    pub fn silent() -> Self {
+        let (tx, _) = mpsc::channel(1);
+        Self {
+            tx,
+            base: json!({}),
+        }
+    }
+
     pub async fn emit(&self, kind: &str, extra: Value) {
         let mut event = self.base.clone();
         event["kind"] = json!(kind);

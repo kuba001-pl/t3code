@@ -75,6 +75,7 @@ pub const MAY_BE_EMPTY: &[&str] = &[
     "thread.group.set",
     "thread.stop",
     "queued-run.reorder",
+    "thread.pull-request-watch.checks-reopen",
 ];
 
 pub const NO_EVENTS: &str = "Command produced no domain events.";

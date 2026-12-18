@@ -374,20 +374,6 @@ fn listing_actor(raw: &Value) -> Value {
     actor
 }
 
-const SUMMARY_FIELDS: &str = "fragment PullRequestSummaryFields on PullRequest{number title url state isDraft mergeable reviewDecision additions deletions changedFiles updatedAt mergedAt closedAt headRefName baseRefName author{__typename login avatarUrl...on User{name}}latestReviews(first:20){nodes{state isMinimized author{__typename login}}}commits(last:1){nodes{commit{statusCheckRollup{state}}}}}";
-
-fn summary_query(stacks: bool) -> String {
-    if stacks {
-        format!(
-            "query PullRequestSummaryWithStacks($owner:String!,$name:String!,$number:Int!){{repository(owner:$owner name:$name){{pullRequest(number:$number){{...PullRequestSummaryFields stack{{number size baseRefName}}stackEntry{{position}}}}}}}}{SUMMARY_FIELDS}"
-        )
-    } else {
-        format!(
-            "query PullRequestSummary($owner:String!,$name:String!,$number:Int!){{repository(owner:$owner name:$name){{pullRequest(number:$number){{...PullRequestSummaryFields}}}}}}{SUMMARY_FIELDS}"
-        )
-    }
-}
-
 /// `summary` (`toSummary` over `toPullRequestSummary`).
 /// The state each pull request's last good summary held (`lastGoodSummary.peek(key)?.state`),
 /// which sets how long its activity stays cached.
@@ -437,13 +423,18 @@ async fn summary_read(
     let stacks = project.host.eq_ignore_ascii_case("github.com");
     let settings = crate::forge::settings(state);
     let operation = "getPullRequestSummary";
-    let data = github::graphql(
+    let template = if stacks {
+        &github::aliased::SUMMARY_WITH_STACKS
+    } else {
+        &github::aliased::SUMMARY
+    };
+    let data = github::aliased::request(
         &settings,
         &project.host,
         operation,
-        &summary_query(stacks),
+        template,
+        github::aliased::Delay::Window,
         json!({"owner": owner, "name": name, "number": number}),
-        false,
     )
     .await
     .map_err(|e| github_failure("summary", "getChangeRequestSummary", &e))?;
@@ -684,7 +675,6 @@ pub async fn stack(state: &SharedState, reference: &Ref) -> Result<Value, Value>
     Ok(value)
 }
 
-const STATS_QUERY: &str = "query PullRequestStats($owner:String!,$name:String!,$number:Int!){repository(owner:$owner name:$name){pullRequest(number:$number){additions deletions}}}";
 const LIST_STATS_TTL_MS: i64 = 60_000;
 
 fn stats_cache() -> &'static Mutex<Held> {
@@ -744,13 +734,13 @@ pub async fn list_stats(state: &SharedState, refs: &[Ref]) -> Value {
             async move {
                 let (owner, name, number) = listing::lookup(&project.repository, *number)?;
                 Some(
-                    github::graphql(
+                    github::aliased::request(
                         settings,
                         &project.host,
                         "listPullRequestStats",
-                        STATS_QUERY,
+                        &github::aliased::STATS,
+                        github::aliased::Delay::Yield,
                         json!({"owner": owner, "name": name, "number": number}),
-                        false,
                     )
                     .await,
                 )

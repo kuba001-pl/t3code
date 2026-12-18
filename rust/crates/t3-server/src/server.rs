@@ -128,6 +128,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     crate::scheduled_tasks::start(&state);
     crate::orchestration::settlement::start(&state);
     state.orchestrator.start_run_end_reactions();
+    crate::forge::pr_sync::start(&state);
     crate::provider::reconfigure::start(&state);
     // Editor discovery probes helpers; warm its cache before the first config read.
     std::thread::spawn(crate::workspace::editor::available_editors);

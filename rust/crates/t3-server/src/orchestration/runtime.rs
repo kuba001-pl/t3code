@@ -284,6 +284,16 @@ impl Orchestrator {
     /// `orchestration.dispatchCommand`: the turn-flow commands decode into their typed form, the
     /// thread commands are decided from the JSON payload.
     pub async fn dispatch_json(&self, payload: Value) -> Result<i64, CommitError> {
+        self.dispatch_json_from(payload, false).await
+    }
+
+    /// [`Self::dispatch_json`] for the server's own reactors and services, which may also send
+    /// the server-only commands (`OrchestrationV2ServerCommand`) clients cannot.
+    pub async fn dispatch_server_json(&self, payload: Value) -> Result<i64, CommitError> {
+        self.dispatch_json_from(payload, true).await
+    }
+
+    async fn dispatch_json_from(&self, payload: Value, server: bool) -> Result<i64, CommitError> {
         let kind = str_field(&payload, "type").unwrap_or_default().to_owned();
         if matches!(
             kind.as_str(),
@@ -297,7 +307,9 @@ impl Orchestrator {
             }
             return self.dispatch(command).await;
         }
-        validate(&payload)?;
+        if !(server && SERVER_COMMANDS.contains(&kind.as_str())) {
+            validate(&payload)?;
+        }
         let thread_id = if kind == "thread.fork" || kind == "thread.merge_back" {
             str_field(&payload, "targetThreadId")
         } else if kind.starts_with("delegated_task.") || kind == "thread.created.record" {
@@ -447,6 +459,9 @@ impl Orchestrator {
                             plan.effects.extend(queued.effects);
                         }
                         Ok(plan)
+                    }
+                    kind if super::pr_watch::COMMANDS.contains(&kind) => {
+                        super::pr_watch::decide(connection, &cmd, &now)
                     }
                     kind if MUTATIONS.contains(&kind) => mutations::decide_thread_mutation_with(
                         connection, &cmd, &settings, &now, &busy,
@@ -1159,6 +1174,12 @@ const CLIENT_COMMANDS: &[&str] = &[
     "provider.switch",
 ];
 
+/// Server-only commands this server decides; clients cannot send them.
+const SERVER_COMMANDS: &[&str] = &[
+    "thread.pull-request-watch.sync",
+    "thread.pull-request-watch.checks-reopen",
+];
+
 fn take_delegated_stop(plan: &mut Plan) -> Option<Effect> {
     let index = plan
         .effects
@@ -1195,6 +1216,9 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
             "source",
         ],
         "thread.pull-request.unlink" => &["commandId", "threadId", "host", "repository"],
+        "thread.pull-request.watch"
+        | "thread.pull-request-watch.sync"
+        | "thread.pull-request-link.sync" => &["commandId", "threadId", "host", "repository"],
         "thread.issue.link" => &[
             "commandId",
             "threadId",
@@ -1237,6 +1261,9 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
         "thread.tool-overrides.set" => &["toolOverrides"],
         "thread.model-selection.set" | "provider.switch" => &["modelSelection"],
         "thread.pull-request.link" | "thread.pull-request.unlink" => &["number"],
+        "thread.pull-request.watch" => &["number", "watching"],
+        "thread.pull-request-watch.sync" => &["number", "startedAt", "watch"],
+        "thread.pull-request-link.sync" => &["number", "snapshot", "stack"],
         "thread.fork" => &["sourcePoint"],
         "queued-run.reorder" => &["beforeRunId"],
         "thread.create" => &["modelSelection"],

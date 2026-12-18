@@ -151,6 +151,7 @@ impl Forge {
         head_selector: &str,
         title: &str,
         body: &str,
+        draft: bool,
     ) -> Result<(), Failure> {
         if !self.github() {
             let wire = unsupported_provider(self.kind, "createChangeRequest", cwd, head_selector);
@@ -180,13 +181,19 @@ impl Forge {
                     crate::forge::remote::encode_uri_component(&locator.name)
                 ),
                 // Maintainer edits are allowed explicitly, as gh does.
-                body: Some(json!({
-                    "base": base,
-                    "head": head_selector,
-                    "title": title,
-                    "body": body,
-                    "maintainer_can_modify": true,
-                })),
+                body: Some({
+                    let mut body = json!({
+                        "base": base,
+                        "head": head_selector,
+                        "title": title,
+                        "body": body,
+                        "maintainer_can_modify": true,
+                    });
+                    if draft {
+                        body["draft"] = json!(true);
+                    }
+                    body
+                }),
                 interactive: true,
                 graphql: false,
                 accept: None,
@@ -1029,6 +1036,40 @@ pub async fn run(
     push_remote: Option<(String, String)>,
     expected_branch: Option<&str>,
 ) -> Result<Value, Failure> {
+    open_from_branch(
+        state,
+        settings,
+        progress,
+        cwd,
+        fallback_branch,
+        push_remote,
+        expected_branch,
+        &Opening::default(),
+    )
+    .await
+}
+
+/// What `openPrFromBranch` is given instead of generating: `createPullRequest`'s base, draft and
+/// the agent's title and body.
+#[derive(Default)]
+pub struct Opening {
+    pub base_branch: Option<String>,
+    pub draft: bool,
+    pub content: Option<(String, String)>,
+}
+
+/// `openPrFromBranch`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub async fn open_from_branch(
+    state: &SharedState,
+    settings: &WriterSettings,
+    progress: &Progress,
+    cwd: &str,
+    fallback_branch: Option<&str>,
+    push_remote: Option<(String, String)>,
+    expected_branch: Option<&str>,
+    opening: &Opening,
+) -> Result<Value, Failure> {
     let forge = Forge::detect(state, cwd).await;
     let terms = terms_for(forge.kind);
     let details = super::stacked::status_details(cwd, true).await?;
@@ -1108,45 +1149,37 @@ pub async fn run(
             .await
             .filter(|r| r != "."),
     };
-    let (base_branch, base_ref) = resolve_pr_base(
-        &forge,
-        cwd,
-        &branch,
-        details.upstream_ref.as_deref(),
-        &head,
-        remote_name.as_deref(),
-    )
-    .await;
-    progress
-        .emit(
-            "phase_started",
-            json!({"phase": "pr", "label": format!("Generating {} content...", terms.short_label)}),
-        )
-        .await;
-    let range_ref = resolve_base_range_ref(cwd, &base_ref).await;
-    let (commit_summary, diff_summary, diff_patch) = read_range_context(cwd, &range_ref).await?;
-    let template = if settings.follow_templates && forge.github() {
-        detect_template(cwd, &range_ref).await
-    } else {
-        None
+    let (base_branch, base_ref) = match &opening.base_branch {
+        Some(base) => (base.clone(), base.clone()),
+        None => {
+            resolve_pr_base(
+                &forge,
+                cwd,
+                &branch,
+                details.upstream_ref.as_deref(),
+                &head,
+                remote_name.as_deref(),
+            )
+            .await
+        }
     };
-    let (title, body) = writer::generate_pr_content(
-        state,
-        settings,
-        cwd,
-        &PrContentInput {
-            base_branch: &base_branch,
-            head_branch: &head.head_branch,
-            commit_summary: &writer::limit_context(&commit_summary, 20_000),
-            diff_summary: &writer::limit_context(&diff_summary, 20_000),
-            diff_patch: &writer::limit_context(&diff_patch, 60_000),
-            template: template.as_deref(),
-            thread_context: None,
-            produced_by: &[],
-        },
-    )
-    .await
-    .map_err(|(wire, message)| Failure { wire, message })?;
+    let (title, body) = match &opening.content {
+        Some(content) => content.clone(),
+        None => {
+            generated_content(
+                state,
+                settings,
+                progress,
+                cwd,
+                &forge,
+                &terms,
+                &base_branch,
+                &base_ref,
+                &head.head_branch,
+            )
+            .await?
+        }
+    };
     progress
         .emit(
             "phase_started",
@@ -1160,6 +1193,7 @@ pub async fn run(
             &head.preferred_head_selector,
             &title,
             &body,
+            opening.draft,
         )
         .await?;
     // The change request exists now, so a failed lookup only loses its metadata.
@@ -1189,6 +1223,50 @@ pub async fn run(
             "title": title,
         }),
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn generated_content(
+    state: &SharedState,
+    settings: &WriterSettings,
+    progress: &Progress,
+    cwd: &str,
+    forge: &Forge,
+    terms: &Terms,
+    base_branch: &str,
+    base_ref: &str,
+    head_branch: &str,
+) -> Result<(String, String), Failure> {
+    progress
+        .emit(
+            "phase_started",
+            json!({"phase": "pr", "label": format!("Generating {} content...", terms.short_label)}),
+        )
+        .await;
+    let range_ref = resolve_base_range_ref(cwd, base_ref).await;
+    let (commit_summary, diff_summary, diff_patch) = read_range_context(cwd, &range_ref).await?;
+    let template = if settings.follow_templates && forge.github() {
+        detect_template(cwd, &range_ref).await
+    } else {
+        None
+    };
+    writer::generate_pr_content(
+        state,
+        settings,
+        cwd,
+        &PrContentInput {
+            base_branch,
+            head_branch,
+            commit_summary: &writer::limit_context(&commit_summary, 20_000),
+            diff_summary: &writer::limit_context(&diff_summary, 20_000),
+            diff_patch: &writer::limit_context(&diff_patch, 60_000),
+            template: template.as_deref(),
+            thread_context: None,
+            produced_by: &[],
+        },
+    )
+    .await
+    .map_err(|(wire, message)| Failure { wire, message })
 }
 
 /// `createPrNeedsPush`: a create without commits pushes first when the remote lacks HEAD.
