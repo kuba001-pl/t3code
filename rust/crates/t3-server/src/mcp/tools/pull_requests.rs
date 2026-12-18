@@ -27,6 +27,8 @@ pub(crate) struct Parsed {
     pub(crate) repository: String,
     pub(crate) number: u64,
     pub(crate) authority: Option<String>,
+    /// The definition that claimed the URL.
+    pub(crate) kind: &'static str,
 }
 
 fn parse_path(url: &url::Url, route: &Regex) -> Option<Parsed> {
@@ -38,6 +40,7 @@ fn parse_path(url: &url::Url, route: &Regex) -> Option<Parsed> {
         repository: canonical_repository_path(repository),
         number,
         authority: None,
+        kind: "",
     })
 }
 
@@ -83,18 +86,23 @@ pub(crate) fn parse_change_request_url(value: &str) -> Option<Parsed> {
         if url.port().is_some() {
             link.authority = Some(url_host(&url));
         }
+        link.kind = "azure-devops";
         return Some(link);
     }
-    if let Some(link) = parse_path(
+    if let Some(mut link) = parse_path(
         &url,
         regex(
             &GITLAB,
             r"^/([^/]+(?:/[^/]+)+)/-/merge_requests/(\d+)(?:/|$)",
         ),
     ) {
+        link.kind = "gitlab";
         return Some(link);
     }
-    if let Some(link) = parse_path(&url, regex(&GITHUB, r"^/([^/]+/[^/]+)/pull/(\d+)(?:/|$)")) {
+    if let Some(mut link) =
+        parse_path(&url, regex(&GITHUB, r"^/([^/]+/[^/]+)/pull/(\d+)(?:/|$)"))
+    {
+        link.kind = "github";
         return Some(link);
     }
     if let Some(mut link) = parse_path(
@@ -102,13 +110,18 @@ pub(crate) fn parse_change_request_url(value: &str) -> Option<Parsed> {
         regex(&FORGEJO, r"^/([^/]+(?:/[^/]+)+)/pulls/(\d+)(?:/|$)"),
     ) {
         link.authority = Some(url_host(&url));
+        link.kind = "forgejo";
         return Some(link);
     }
     if is_bitbucket_host(url.host_str().unwrap_or_default()) {
         return parse_path(
             &url,
             regex(&BITBUCKET, r"^/([^/]+/[^/]+)/pull-requests/(\d+)(?:/|$)"),
-        );
+        )
+        .map(|link| Parsed {
+            kind: "bitbucket",
+            ..link
+        });
     }
     None
 }

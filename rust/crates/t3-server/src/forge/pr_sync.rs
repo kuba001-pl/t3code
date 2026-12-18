@@ -1,8 +1,8 @@
 //! `PullRequestSyncReactor`: keeps each linked pull request's snapshot and stack current. A link
 //! without a snapshot is read at once; the sweep rereads open ones each minute (quiet ones every
 //! five), closed and merged ones slowly, and links the host could not find on the slow cadence.
-//! Not ported: the shell command detection (a `gh pr create` linking what it printed, a push
-//! reopening watched checks, a CLI merge rereading at once) and stack sibling retries.
+//! A shell command a run ended links the change requests a host's create command printed,
+//! reopens watched checks after a push, and rereads the thread's links after a merge command.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
@@ -29,6 +29,17 @@ struct Held {
     retry_stacks: HashSet<String>,
     failed_reads: HashMap<String, (i64, i64)>,
     missing: HashSet<String>,
+    /// Per project and host, until a rate limit's reset.
+    paused_until: HashMap<String, i64>,
+}
+
+/// What one sweep shares between its groups.
+#[derive(Default)]
+struct SweepShared {
+    /// Stacks the host answered this sweep, by group.
+    stacks_read: HashMap<String, Value>,
+    /// Stack layers linked this sweep, by thread and layer.
+    linked: HashSet<String>,
 }
 
 fn held() -> &'static Mutex<Held> {
@@ -97,18 +108,86 @@ pub fn start(state: &SharedState) {
         return;
     }
     let mut published = state.orchestrator.engine.subscribe();
+    // Reactions run one at a time, so each thread's keep event order.
+    let (reactions, mut reacting) = tokio::sync::mpsc::unbounded_channel::<Reaction>();
+    let reaction_state = state.clone();
     tokio::spawn(async move {
+        while let Some(reaction) = reacting.recv().await {
+            react(&reaction_state, reaction).await;
+        }
+    });
+    tokio::spawn(async move {
+        // Threads that ran a close command this run, with the commands already read for.
+        let mut close_commands: HashMap<String, HashSet<String>> = HashMap::new();
         loop {
             let commit = match published.recv().await {
                 Ok(commit) => commit,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             };
-            let Published::Thread { events, .. } = &*commit else {
+            let Published::Thread { thread_id, events } = &*commit else {
                 continue;
             };
             for stored in events {
                 let event = &stored.event;
+                match event.kind {
+                    // An agent can merge or close its pull request with its host's CLI, which
+                    // sends no merge notification: reread the thread's unmerged links once the
+                    // command ends, and again when the run ends (`merge --auto` returns first).
+                    "turn-item.updated" => {
+                        let item = &event.payload;
+                        if item["type"] != "command_execution" {
+                            continue;
+                        }
+                        let active = matches!(
+                            item["status"].as_str(),
+                            Some("pending" | "running" | "waiting")
+                        );
+                        let mut refresh = false;
+                        if super::shell_commands::is_close_command(
+                            item["input"].as_str().unwrap_or_default(),
+                        ) {
+                            let ended = close_commands.entry(thread_id.clone()).or_default();
+                            if !active
+                                && ended.insert(item["id"].as_str().unwrap_or_default().to_owned())
+                            {
+                                refresh = true;
+                            }
+                        }
+                        if !active {
+                            let _ = reactions.send(Reaction {
+                                thread_id: thread_id.clone(),
+                                item: Some(item.clone()),
+                                refresh,
+                            });
+                        }
+                        continue;
+                    }
+                    // Settled threads are not swept, so their links are read once to settle.
+                    "thread.settled" => {
+                        let _ = reactions.send(Reaction {
+                            thread_id: thread_id.clone(),
+                            item: None,
+                            refresh: true,
+                        });
+                        continue;
+                    }
+                    "run.updated" => {
+                        if matches!(
+                            event.payload["status"].as_str(),
+                            Some("completed" | "failed" | "cancelled" | "interrupted" | "rolled_back")
+                        ) && close_commands.remove(thread_id.as_str()).is_some()
+                        {
+                            let _ = reactions.send(Reaction {
+                                thread_id: thread_id.clone(),
+                                item: None,
+                                refresh: true,
+                            });
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
                 let links = match event.kind {
                     "thread.pull-request-link-updated" => vec![event.payload.clone()],
                     "thread.pull-request-synced" => visible(&event.payload),
@@ -141,6 +220,111 @@ pub fn start(state: &SharedState) {
             }
         }
     });
+}
+
+struct Reaction {
+    thread_id: String,
+    item: Option<Value>,
+    refresh: bool,
+}
+
+async fn react(state: &SharedState, reaction: Reaction) {
+    if let Some(item) = &reaction.item {
+        link_created_change_requests(state, &reaction.thread_id, item).await;
+        reopen_watched_checks(state, &reaction.thread_id, item).await;
+    }
+    if reaction.refresh {
+        refresh_unmerged_links(state, &reaction.thread_id).await;
+    }
+}
+
+async fn thread_with_pull_requests(state: &SharedState, thread_id: &str) -> Option<Value> {
+    threads_with_pull_requests(state)
+        .await
+        .into_iter()
+        .find(|thread| thread["id"] == thread_id)
+}
+
+/// `refreshUnmergedLinks`: the thread's open and closed links are read on the next sweep.
+async fn refresh_unmerged_links(state: &SharedState, thread_id: &str) {
+    let Some(thread) = thread_with_pull_requests(state, thread_id).await else {
+        return;
+    };
+    for link in visible(&thread) {
+        if matches!(link["snapshot"]["state"].as_str(), Some("open" | "closed")) {
+            request_sync(link_key(&link));
+        }
+    }
+}
+
+/// `linkCreatedChangeRequests`: a change request a shell command opened is linked as
+/// `link_pull_request` would link it.
+async fn link_created_change_requests(state: &SharedState, thread_id: &str, item: &Value) {
+    let created = super::shell_commands::created_by(
+        item["input"].as_str().unwrap_or_default(),
+        item["output"].as_str().unwrap_or_default(),
+    );
+    for created in created {
+        let command = json!({
+            "type": "thread.pull-request.link",
+            // Stable per command, so a repeated settlement cannot relink one the user unlinked.
+            "commandId": format!(
+                "server:pr-created-link:{thread_id}:{}:{}",
+                item["id"].as_str().unwrap_or_default(),
+                created.key()
+            ),
+            "threadId": thread_id,
+            "host": created.host,
+            "repository": created.repository,
+            "number": created.number,
+            "url": created.url,
+            "source": "created",
+        });
+        let _ = state.orchestrator.dispatch_server_json(command).await;
+    }
+}
+
+/// `reopenWatchedChecks`: a push can start new checks, so the thread's watches forget whether
+/// checks were running until they read the pull request again.
+async fn reopen_watched_checks(state: &SharedState, thread_id: &str, item: &Value) {
+    if !super::shell_commands::is_push_command(item["input"].as_str().unwrap_or_default()) {
+        return;
+    }
+    let answered = thread_with_pull_requests(state, thread_id)
+        .await
+        .is_some_and(|thread| {
+            thread["pullRequests"].as_array().is_some_and(|links| {
+                links
+                    .iter()
+                    .any(|link| link["watch"].get("checksPending").is_some())
+            })
+        });
+    if !answered {
+        return;
+    }
+    let command = json!({
+        "type": "thread.pull-request-watch.checks-reopen",
+        // Stable per command, so a repeated settlement clears an answer read since only once.
+        "commandId": format!(
+            "server:pr-push-checks:{thread_id}:{}",
+            item["id"].as_str().unwrap_or_default()
+        ),
+        "threadId": thread_id,
+    });
+    let _ = state.orchestrator.dispatch_server_json(command).await;
+}
+
+/// Pauses belong to a project's host.
+fn pause_key_of(entry: &Entry) -> String {
+    format!(
+        "{}\0{}",
+        entry.thread["projectId"].as_str().unwrap_or_default(),
+        entry.link["host"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase()
+    )
 }
 
 pub(super) async fn threads_with_pull_requests(state: &SharedState) -> Vec<Value> {
@@ -250,21 +434,53 @@ async fn sweep(state: &SharedState, requested_only: bool) {
         held.failed_reads.retain(|k, _| known.contains(k));
         held.missing.retain(|k| known.contains(k));
         held.requested.retain(|k| known.contains(k));
+        held.paused_until.retain(|_, until| *until > now);
         groups
             .iter()
             .enumerate()
             .filter(|(_, (key, entries))| {
                 (!requested_only || held.requested.contains(key))
+                    && !held
+                        .paused_until
+                        .get(&pause_key_of(&entries[0]))
+                        .is_some_and(|until| *until > now)
                     && is_due(&held, key, entries, now)
             })
             .map(|(i, _)| i)
             .collect()
     };
+    let shared = Mutex::new(SweepShared::default());
     let reads = due.iter().map(|i| {
         let (key, entries) = &groups[*i];
+        let groups = &groups;
+        let shared = &shared;
         async move {
-            if sync_group(state, key, entries, now).await.is_err() {
+            let pause_key = pause_key_of(&entries[0]);
+            {
+                // A pause a group set during this sweep applies to the rest at once.
+                let held = held().lock().expect("pr sync");
+                if held
+                    .paused_until
+                    .get(&pause_key)
+                    .is_some_and(|until| *until > crate::time::now_ms())
+                    || !is_due(&held, key, entries, now)
+                {
+                    return;
+                }
+            }
+            if sync_group(state, key, entries, now, groups, shared)
+                .await
+                .is_err()
+            {
+                let host = entries[0].link["host"].as_str().unwrap_or_default();
                 let mut held = held().lock().expect("pr sync");
+                if let Some(until) = super::github::paused_until(host)
+                    .filter(|until| *until > crate::time::now_ms())
+                {
+                    let current = held.paused_until.get(&pause_key).copied().unwrap_or(0);
+                    held.paused_until.insert(pause_key, until.max(current));
+                    return;
+                }
                 let backoff = held
                     .failed_reads
                     .get(key)
@@ -277,6 +493,24 @@ async fn sweep(state: &SharedState, requested_only: bool) {
         }
     });
     futures_util::future::join_all(reads).await;
+}
+
+/// `nativeStackKeyOf`: stack ids are unique only within a repository.
+fn native_stack_key(link: &Value, stack: &Value) -> String {
+    let key = link_key(link);
+    let repo = key.rsplit_once('#').map_or(key.as_str(), |(repo, _)| repo);
+    format!("{repo}#stack:{}", stack["id"])
+}
+
+/// `sameLayerNumbers`.
+fn same_layer_numbers(left: &Value, right: &Value) -> bool {
+    let numbers = |s: &Value| -> Vec<Value> {
+        s["layers"]
+            .as_array()
+            .map(|layers| layers.iter().map(|l| l["number"].clone()).collect())
+            .unwrap_or_default()
+    };
+    numbers(left) == numbers(right)
 }
 
 /// `snapshotFieldsOf`.
@@ -440,6 +674,8 @@ async fn sync_group(
     key: &str,
     entries: &[Entry],
     now: i64,
+    groups: &[(String, Vec<Entry>)],
+    shared: &Mutex<SweepShared>,
 ) -> Result<(), Value> {
     let first = &entries[0];
     let reference = Ref {
@@ -478,9 +714,18 @@ async fn sync_group(
         reference.number,
     );
     if refresh_requested || missing_merged_at || retry {
-        super::pr_reads::forget_stacks(Some(&held_key));
+        super::pr_reads::invalidate(&held_key);
     }
-    let summary = match super::pr_reads::summary(state, &reference).await {
+    let summary = match super::pr_reads::summary_with(
+        state,
+        &reference,
+        super::pr_reads::SummaryOptions {
+            recover_transient_failure: false,
+            ..Default::default()
+        },
+    )
+    .await
+    {
         Ok(summary) => summary,
         Err(error) => {
             if error["reason"] == "not-found" || error["_tag"] == "PullRequestUnavailableError" {
@@ -512,6 +757,14 @@ async fn sync_group(
         });
     let known_unstacked = summary_stack.is_some_and(Value::is_null)
         && entries.iter().all(|e| e.link["stack"].is_null());
+    let invalidated = refresh_requested || missing_merged_at || retry;
+    // A sibling can flag this group while its summary read is in flight.
+    if !invalidated
+        && !known_unstacked
+        && held().lock().expect("pr sync").retry_stacks.contains(key)
+    {
+        super::pr_reads::invalidate(&held_key);
+    }
     if needs_stack {
         held().lock().expect("pr sync").retry_stacks.remove(key);
     }
@@ -531,7 +784,18 @@ async fn sync_group(
                 }
                 Some(native)
             }
-            Err(_) => None,
+            Err(error) => {
+                let host = reference.host.as_deref().unwrap_or_default();
+                if super::github::paused_until(host).is_some_and(|u| u > crate::time::now_ms()) {
+                    held()
+                        .lock()
+                        .expect("pr sync")
+                        .retry_stacks
+                        .insert(key.to_owned());
+                    return Err(error);
+                }
+                None
+            }
         }
     };
     if needs_stack && fetched.is_none() {
@@ -541,6 +805,35 @@ async fn sync_group(
             .retry_stacks
             .insert(key.to_owned());
         return Ok(());
+    }
+    if let Some(stack) = &fetched {
+        shared
+            .lock()
+            .expect("sweep")
+            .stacks_read
+            .insert(key.to_owned(), stack.clone());
+        // New upper layers leave older members' fields unchanged, so a sibling in the same
+        // project whose saved layers differ reads its stack again.
+        if !stack.is_null() {
+            let fetched_key = native_stack_key(&first.link, stack);
+            let project_id = &first.thread["projectId"];
+            let read = shared.lock().expect("sweep").stacks_read.clone();
+            let mut held = held().lock().expect("pr sync");
+            for (sibling_key, sibling_entries) in groups {
+                if sibling_key == key || sibling_entries[0].thread["projectId"] != *project_id {
+                    continue;
+                }
+                let stale = sibling_entries.iter().any(|entry| {
+                    let saved = read.get(sibling_key).unwrap_or(&entry.link["stack"]);
+                    !saved.is_null()
+                        && native_stack_key(&entry.link, saved) == fetched_key
+                        && !same_layer_numbers(saved, stack)
+                });
+                if stale {
+                    held.retry_stacks.insert(sibling_key.clone());
+                }
+            }
+        }
     }
     {
         let mut held = held().lock().expect("pr sync");
@@ -557,6 +850,7 @@ async fn sync_group(
             fetched.as_ref(),
             &summary,
             &synced_at,
+            shared,
         )
         .await
         .is_err()
@@ -578,6 +872,7 @@ async fn sync_entry(
     fetched: Option<&Value>,
     summary: &Value,
     synced_at: &str,
+    shared: &Mutex<SweepShared>,
 ) -> Result<(), ()> {
     let thread_id = entry.thread["id"].as_str().unwrap_or_default();
     let link = &entry.link;
@@ -608,6 +903,11 @@ async fn sync_entry(
             };
             let layer_key =
                 json!({"host": host, "repository": link["repository"], "number": layer_number});
+            let dedupe = format!("{thread_id}:{}", link_key(&layer_key));
+            if shared.lock().expect("sweep").linked.contains(&dedupe) {
+                continue;
+            }
+            // Tombstones count as present: a dismissed layer is never re-added.
             if present.iter().any(|p| link_key(p) == link_key(&layer_key)) {
                 continue;
             }
@@ -630,6 +930,7 @@ async fn sync_entry(
                 .dispatch_json(command)
                 .await
                 .map_err(drop)?;
+            shared.lock().expect("sweep").linked.insert(dedupe);
         }
     }
     if changed {

@@ -452,7 +452,7 @@ async fn cached_read(
     details: &Details,
     cache_key: String,
 ) -> Option<Lookup> {
-    let cached = {
+    let cached = || {
         let caches = lock();
         caches
             .lookups
@@ -460,10 +460,29 @@ async fn cached_read(
             .filter(|(expires, _)| Instant::now() < *expires)
             .map(|(_, result)| result.clone())
     };
-    if let Some(result) = cached {
+    if let Some(result) = cached() {
+        return result;
+    }
+    // Like the Effect cache it ports, concurrent misses for one key share a single read.
+    let key_lock = {
+        static IN_FLIGHT: OnceLock<
+            Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+        > = OnceLock::new();
+        let mut in_flight = IN_FLIGHT
+            .get_or_init(Default::default)
+            .lock()
+            .expect("pr lookup in flight");
+        in_flight.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+        in_flight.entry(cache_key.clone()).or_default().clone()
+    };
+    let _reading = key_lock.lock().await;
+    if let Some(result) = cached() {
         return result;
     }
     let read = read_lookup(settings, cwd, details).await.ok();
+    if let Some(latest) = read.as_ref().and_then(|found| found.latest.as_ref()) {
+        crate::forge::pr_reads::note_lookup_state(latest);
+    }
     let mut caches = lock();
     let ttl = match &read {
         Some(found) => {

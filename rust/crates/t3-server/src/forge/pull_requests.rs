@@ -479,7 +479,17 @@ pub async fn dispatch(
                     "pullRequests.routing" => super::pr_reads::routing(state, &reference).await,
                     "pullRequests.preview" => super::pr_reads::preview(state, &reference).await,
                     "pullRequests.stack" => super::pr_reads::stack(state, &reference).await,
-                    _ => super::pr_reads::summary(state, &reference).await,
+                    _ => {
+                        super::pr_reads::summary_with(
+                            state,
+                            &reference,
+                            super::pr_reads::SummaryOptions {
+                                allow_stale: payload["allowStale"] != false,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                    }
                 }
             }
             .await;

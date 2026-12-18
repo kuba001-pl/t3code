@@ -972,7 +972,16 @@ pub async fn pull_request_merge(state: &SharedState, caller: &Caller, args: &Val
     }
     run_action(state, reference, extra).await?;
     let mut out = located.target.identity();
-    match crate::forge::pr_reads::summary(state, reference).await {
+    match crate::forge::pr_reads::summary_with(
+        state,
+        reference,
+        crate::forge::pr_reads::SummaryOptions {
+            allow_stale: false,
+            ..Default::default()
+        },
+    )
+    .await
+    {
         Ok(after) => out["state"] = after["state"].clone(),
         Err(error) => {
             let message = forge_failure(&error)["detail"]

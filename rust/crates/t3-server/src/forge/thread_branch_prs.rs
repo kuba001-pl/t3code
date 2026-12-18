@@ -288,7 +288,15 @@ async fn plan_thread(
         && thread["worktreePath"].is_null()
         && has(&thread["branchPullRequest"])
     {
-        let previous = pr_reads::summary(state, &summary_ref(&thread["branchPullRequest"])).await?;
+        let previous = pr_reads::summary_with(
+            state,
+            &summary_ref(&thread["branchPullRequest"]),
+            pr_reads::SummaryOptions {
+                recover_transient_failure: false,
+                ..Default::default()
+            },
+        )
+        .await?;
         if previous["headBranch"] == thread["branch"]
             && matches!(previous["state"].as_str(), Some("merged" | "closed"))
         {
@@ -302,7 +310,15 @@ async fn plan_thread(
         && has(detected_reference)
         && !same_pull_request(&thread["linkedPullRequest"], detected_reference)
     {
-        let linked = pr_reads::summary(state, &summary_ref(&thread["linkedPullRequest"])).await?;
+        let linked = pr_reads::summary_with(
+            state,
+            &summary_ref(&thread["linkedPullRequest"]),
+            pr_reads::SummaryOptions {
+                recover_transient_failure: false,
+                ..Default::default()
+            },
+        )
+        .await?;
         if matches!(linked["state"].as_str(), Some("merged" | "closed")) {
             replacement = Some(detected_reference.clone());
         }
