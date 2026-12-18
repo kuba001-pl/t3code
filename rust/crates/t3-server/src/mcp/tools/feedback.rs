@@ -13,7 +13,10 @@ pub async fn submit(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
         .client
         .as_ref()
         .is_some_and(|client| client.label == CLI_CLIENT_LABEL);
-    let thread_id = caller.thread.as_ref().map(|thread| thread.thread_id.as_str());
+    let thread_id = caller
+        .thread
+        .as_ref()
+        .map(|thread| thread.thread_id.as_str());
     match crate::feedback::submit(state, args, cli, thread_id).await {
         Ok(result) => ok(result),
         Err(refused) => Err(failure(refused.code(), &refused.message())),

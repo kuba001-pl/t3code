@@ -26,26 +26,91 @@ const AWAITING_APPROVAL_NOTE: &str = "The user sees this report in a card and ch
 
 /// Listed `t3` command paths a report may name.
 const T3_CLI_COMMANDS: &[&str] = &[
-    "t3", "t3 help", "t3 serve", "t3 app", "t3 pair", "t3 auth", "t3 auth connect-device",
-    "t3 auth connect-device approve", "t3 auth connect-device list",
-    "t3 auth connect-device revoke", "t3 auth pairing", "t3 auth pairing create",
-    "t3 auth pairing list", "t3 auth pairing revoke", "t3 auth session", "t3 auth session issue",
-    "t3 auth session list", "t3 auth session revoke", "t3 environment", "t3 environment name",
-    "t3 environment link", "t3 environment list", "t3 environment unlink", "t3 browser",
-    "t3 browser setup", "t3 project", "t3 project add", "t3 project remove", "t3 project rename",
-    "t3 thread", "t3 thread list", "t3 thread start", "t3 thread send", "t3 thread show",
-    "t3 thread configure", "t3 feedback", "t3 feedback list", "t3 workflow", "t3 workflow start",
-    "t3 workflow list", "t3 workflow show", "t3 workflow resume", "t3 workflow cancel",
-    "t3 workflow signal", "t3 workflow withdraw", "t3 workflow questions", "t3 workflow hooks",
-    "t3 workflow store", "t3 workflow store list", "t3 workflow store set",
-    "t3 workflow store delete", "t3 up", "t3 status", "t3 service", "t3 service install",
-    "t3 service restart", "t3 service uninstall", "t3 service status", "t3 service protect",
-    "t3 update", "t3 install", "t3 uninstall", "t3 theme", "t3 theme set", "t3 theme clear",
-    "t3 theme show", "t3 trace", "t3 trace summary", "t3 doctor", "t3 policy", "t3 policy show",
-    "t3 policy check", "t3 policy templates", "t3 policy settings", "t3 triage", "t3 connect",
-    "t3 connect link", "t3 connect login", "t3 connect logout", "t3 connect publish",
-    "t3 connect request", "t3 connect request status", "t3 connect request cancel",
-    "t3 connect status", "t3 connect unlink",
+    "t3",
+    "t3 help",
+    "t3 serve",
+    "t3 app",
+    "t3 pair",
+    "t3 auth",
+    "t3 auth connect-device",
+    "t3 auth connect-device approve",
+    "t3 auth connect-device list",
+    "t3 auth connect-device revoke",
+    "t3 auth pairing",
+    "t3 auth pairing create",
+    "t3 auth pairing list",
+    "t3 auth pairing revoke",
+    "t3 auth session",
+    "t3 auth session issue",
+    "t3 auth session list",
+    "t3 auth session revoke",
+    "t3 environment",
+    "t3 environment name",
+    "t3 environment link",
+    "t3 environment list",
+    "t3 environment unlink",
+    "t3 browser",
+    "t3 browser setup",
+    "t3 project",
+    "t3 project add",
+    "t3 project remove",
+    "t3 project rename",
+    "t3 thread",
+    "t3 thread list",
+    "t3 thread start",
+    "t3 thread send",
+    "t3 thread show",
+    "t3 thread configure",
+    "t3 feedback",
+    "t3 feedback list",
+    "t3 workflow",
+    "t3 workflow start",
+    "t3 workflow list",
+    "t3 workflow show",
+    "t3 workflow resume",
+    "t3 workflow cancel",
+    "t3 workflow signal",
+    "t3 workflow withdraw",
+    "t3 workflow questions",
+    "t3 workflow hooks",
+    "t3 workflow store",
+    "t3 workflow store list",
+    "t3 workflow store set",
+    "t3 workflow store delete",
+    "t3 up",
+    "t3 status",
+    "t3 service",
+    "t3 service install",
+    "t3 service restart",
+    "t3 service uninstall",
+    "t3 service status",
+    "t3 service protect",
+    "t3 update",
+    "t3 install",
+    "t3 uninstall",
+    "t3 theme",
+    "t3 theme set",
+    "t3 theme clear",
+    "t3 theme show",
+    "t3 trace",
+    "t3 trace summary",
+    "t3 doctor",
+    "t3 policy",
+    "t3 policy show",
+    "t3 policy check",
+    "t3 policy templates",
+    "t3 policy settings",
+    "t3 triage",
+    "t3 connect",
+    "t3 connect link",
+    "t3 connect login",
+    "t3 connect logout",
+    "t3 connect publish",
+    "t3 connect request",
+    "t3 connect request status",
+    "t3 connect request cancel",
+    "t3 connect status",
+    "t3 connect unlink",
 ];
 
 /// Why a report was not stored or shown.
@@ -72,7 +137,11 @@ impl Refused {
     }
 
     pub fn code(&self) -> &'static str {
-        if matches!(self, Self::Storage) { "orchestration_error" } else { "invalid_request" }
+        if matches!(self, Self::Storage) {
+            "orchestration_error"
+        } else {
+            "invalid_request"
+        }
     }
 }
 
@@ -136,7 +205,10 @@ fn resolve_subject(value: &str, tool_names: &[&str]) -> String {
 }
 
 /// `ToolFailures`: each thread's latest failed call per tool, kept for a report about it.
-type Failures = (HashMap<String, HashMap<String, (String, i64)>>, VecDeque<String>);
+type Failures = (
+    HashMap<String, HashMap<String, (String, i64)>>,
+    VecDeque<String>,
+);
 static FAILURES: LazyLock<Mutex<Failures>> = LazyLock::new(Mutex::default);
 
 pub fn note_failure(thread_id: &str, tool: &str, code: &str) {
@@ -282,7 +354,12 @@ pub async fn submit(
     }
     let context = context(state, thread_id).await?;
     let sensitive = sensitive(thread_id, &context).await;
-    let text = |key: &str| json!(scrub::scrub(str_field(input, key).unwrap_or_default(), &sensitive));
+    let text = |key: &str| {
+        json!(scrub::scrub(
+            str_field(input, key).unwrap_or_default(),
+            &sensitive
+        ))
+    };
     let mut preview = Map::new();
     preview.insert("kind".into(), input["kind"].clone());
     preview.insert("subject".into(), json!(subject));
@@ -301,7 +378,10 @@ pub async fn submit(
                 .max_by_key(|run| run["ordinal"].as_i64().unwrap_or_default())
         })
         .cloned();
-    let run_id = active.as_ref().and_then(|run| str_field(run, "id")).map(str::to_owned);
+    let run_id = active
+        .as_ref()
+        .and_then(|run| str_field(run, "id"))
+        .map(str::to_owned);
     if !user_requested {
         let error_code = thread_id.and_then(|thread| latest_failure(thread, &subject));
         preview.insert("trace".into(), Value::Null);
@@ -571,8 +651,16 @@ async fn store(
     // `FeedbackSubmitResult` field order.
     let mut result = Map::new();
     for key in [
-        "kind", "subject", "expected", "actual", "workaround", "userRequested", "id", "threadId",
-        "createdAt", "source",
+        "kind",
+        "subject",
+        "expected",
+        "actual",
+        "workaround",
+        "userRequested",
+        "id",
+        "threadId",
+        "createdAt",
+        "source",
     ] {
         result.insert(key.into(), report[key].clone());
     }
@@ -593,7 +681,9 @@ pub enum AnswerError {
 /// `FeedbackStore.answer`: Send stores and sends what the card shows; either answer closes it.
 pub async fn answer(state: &SharedState, input: &Value) -> Result<(), AnswerError> {
     let thread_id = str_field(input, "threadId").unwrap_or_default().to_owned();
-    let item_id = str_field(input, "turnItemId").unwrap_or_default().to_owned();
+    let item_id = str_field(input, "turnItemId")
+        .unwrap_or_default()
+        .to_owned();
     let (lookup_thread, lookup_item) = (thread_id.clone(), item_id.clone());
     let loaded = state
         .read(move |connection| {
@@ -615,9 +705,12 @@ pub async fn answer(state: &SharedState, input: &Value) -> Result<(), AnswerErro
                     |row| row.get(0),
                 )
                 .optional()?;
-            let runs =
-                crate::orchestration::mutations::runs(connection, &lookup_thread).unwrap_or_default();
-            Ok(Some((item.and_then(|text| serde_json::from_str::<Value>(&text).ok()), runs)))
+            let runs = crate::orchestration::mutations::runs(connection, &lookup_thread)
+                .unwrap_or_default();
+            Ok(Some((
+                item.and_then(|text| serde_json::from_str::<Value>(&text).ok()),
+                runs,
+            )))
         })
         .await
         .map_err(|_| AnswerError::LoadFailed(None))?;
@@ -651,12 +744,19 @@ pub async fn answer(state: &SharedState, input: &Value) -> Result<(), AnswerErro
     let settle = |status: &'static str, trace: Value| {
         let mut preview = item["preview"].clone();
         preview["trace"] = trace;
-        let (state, run, node, thread) = (state.clone(), run.clone(), item["nodeId"].clone(), thread_id.clone());
+        let (state, run, node, thread) = (
+            state.clone(),
+            run.clone(),
+            item["nodeId"].clone(),
+            thread_id.clone(),
+        );
         let report_id = report_id.to_owned();
         async move {
-            record(&state, &report_id, &thread, &run, &node, preview, status, None)
-                .await
-                .map_err(|_| AnswerError::RecordFailed)
+            record(
+                &state, &report_id, &thread, &run, &node, preview, status, None,
+            )
+            .await
+            .map_err(|_| AnswerError::RecordFailed)
         }
     };
     let _guard = ANSWERING.lock().await;

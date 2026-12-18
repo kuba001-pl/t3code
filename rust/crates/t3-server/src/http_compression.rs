@@ -366,7 +366,7 @@ mod tests {
     async fn streamed_bodies_flush_each_chunk_and_round_trip() {
         use std::io::Read as _;
         let chunks = ["data: first\n\n", "data: second\n\n"];
-        let stream = futures_util::stream::iter(chunks.map(|c| Ok::<_, std::io::Error>(c)));
+        let stream = futures_util::stream::iter(chunks.map(Ok::<_, std::io::Error>));
         let body = compressed_body(
             Body::from_stream(stream),
             Encoder::new(Algorithm::Gzip).unwrap(),

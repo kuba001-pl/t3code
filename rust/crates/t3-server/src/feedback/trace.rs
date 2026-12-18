@@ -137,7 +137,12 @@ pub fn build(input: &TraceInput) -> Value {
         .filter(|item| item["parentItemId"].is_null() && !submitting(item))
         .filter_map(|item| {
             let (turn, run) = turn_of.get(item["runId"].as_str()?)?;
-            Some((*turn, item["ordinal"].as_i64().unwrap_or_default(), item, *run))
+            Some((
+                *turn,
+                item["ordinal"].as_i64().unwrap_or_default(),
+                item,
+                *run,
+            ))
         })
         .collect();
     placed.sort_by_key(|(turn, ordinal, _, _)| (*turn, *ordinal));
@@ -150,7 +155,11 @@ pub fn build(input: &TraceInput) -> Value {
             let text = item["text"].as_str().unwrap_or_default();
             entry.insert(
                 "type".into(),
-                json!(if kind == "user_message" { "user" } else { "assistant" }),
+                json!(if kind == "user_message" {
+                    "user"
+                } else {
+                    "assistant"
+                }),
             );
             entry.insert("length".into(), json!(text.chars().count()));
             if turn >= first_text_turn {

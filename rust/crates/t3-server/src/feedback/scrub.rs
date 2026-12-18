@@ -18,9 +18,8 @@ static TOKEN_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
         r"(?<![A-Za-z0-9_])(?:sk-|sk_live_|pk_live_|rk_live_|gh[pousr]_|github_pat_|glpat-|xox[abprs]-|xapp-|npm_|hf_|AIza|AKIA|ASIA)[A-Za-z0-9_-]{8,}",
     )
 });
-static JWT: LazyLock<Regex> = LazyLock::new(|| {
-    regex(r"(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
-});
+static JWT: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"));
 static CREDENTIAL_URL: LazyLock<Regex> =
     LazyLock::new(|| regex(r"(?i)(?<![A-Za-z0-9_])[a-z][a-z0-9+.-]*://[^\s/@]+@\S+"));
 static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
@@ -35,7 +34,12 @@ fn path_start(outside: &str) -> String {
 static QUOTED_PATH: LazyLock<Regex> = LazyLock::new(|| {
     let alternatives: Vec<String> = ["\"", "'", "`"]
         .iter()
-        .map(|quote| format!(r"{quote}{}[^{quote}\n]*{quote}", path_start(&format!(r"{quote}\n"))))
+        .map(|quote| {
+            format!(
+                r"{quote}{}[^{quote}\n]*{quote}",
+                path_start(&format!(r"{quote}\n"))
+            )
+        })
         .collect();
     regex(&alternatives.join("|"))
 });
@@ -230,7 +234,11 @@ mod tests {
             ),
         ];
         for (input, expected) in cases {
-            assert_eq!(scrub_text(input, &sensitive, 300), (expected.to_owned(), false), "{input}");
+            assert_eq!(
+                scrub_text(input, &sensitive, 300),
+                (expected.to_owned(), false),
+                "{input}"
+            );
         }
         assert_eq!(
             scrub_text(&"é".repeat(400), &sensitive, 300),

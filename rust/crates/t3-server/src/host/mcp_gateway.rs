@@ -113,10 +113,10 @@ static DISCOVERED: LazyLock<Mutex<HashMap<String, (Instant, bool)>>> =
 
 /// `McpClientOAuth.discover`, reduced to whether it finds a usable sign-in.
 async fn discover(client: &reqwest::Client, url: &str) -> bool {
-    if let Some((at, found)) = DISCOVERED.lock().expect("discovery cache").get(url) {
-        if at.elapsed() < DISCOVERY_TTL {
-            return *found;
-        }
+    if let Some((at, found)) = DISCOVERED.lock().expect("discovery cache").get(url)
+        && at.elapsed() < DISCOVERY_TTL
+    {
+        return *found;
     }
     let Some(resource) = credential_destination(url) else {
         return false;
@@ -149,10 +149,10 @@ async fn discover(client: &reqwest::Client, url: &str) -> bool {
             .insert(url.to_owned(), (Instant::now(), found));
         found
     };
-    if let Some(named) = protected.as_ref().and_then(|p| p.get("resource")?.as_str()) {
-        if !same_identifier(named, url) {
-            return remember(false);
-        }
+    if let Some(named) = protected.as_ref().and_then(|p| p.get("resource")?.as_str())
+        && !same_identifier(named, url)
+    {
+        return remember(false);
     }
     let issuer_text = protected
         .as_ref()
