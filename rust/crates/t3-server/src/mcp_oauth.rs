@@ -11,9 +11,9 @@ use std::sync::atomic::Ordering;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, Mac};
@@ -33,6 +33,8 @@ const MAX_REDIRECT_URI_LENGTH: usize = 512;
 /// Past the original five-URI limit, the client id must still fit in an authorize URL.
 const MAX_UNBOUNDED_CLIENT_ID_REDIRECT_URIS: usize = 5;
 const MAX_CLIENT_ID_LENGTH: usize = 10_240;
+/// Larger than any request an OAuth client sends.
+const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_CLIENT_NAME: &str = "MCP client";
 const MCP_PEER_LINK_SOFTWARE_ID: &str = "t3code-peer-link";
 const MCP_APPROVAL_SUBJECT_PREFIX: &str = "mcp-approval:";
@@ -179,7 +181,6 @@ fn request_urls(headers: &HeaderMap) -> Urls {
 }
 
 pub fn routes() -> Router<SharedState> {
-    let fallback = crate::static_app::handle;
     Router::new()
         .route(
             "/.well-known/oauth-protected-resource",
@@ -193,12 +194,45 @@ pub fn routes() -> Router<SharedState> {
             "/.well-known/oauth-authorization-server",
             get(authorization_server),
         )
-        .route("/oauth/mcp/register", post(register).fallback(fallback))
-        .route("/oauth/mcp/authorize", get(authorize).fallback(fallback))
-        .route("/oauth/mcp/approval", post(approval).fallback(fallback))
-        .route("/oauth/mcp/decision", post(decision).fallback(fallback))
-        .route("/oauth/mcp/token", post(token).fallback(fallback))
-        .route("/oauth/mcp/revoke", post(revoke).fallback(fallback))
+        .route("/oauth/mcp/authorize", any(dispatch))
+        .route("/oauth/mcp/register", any(dispatch))
+        .route("/oauth/mcp/approval", any(dispatch))
+        .route("/oauth/mcp/decision", any(dispatch))
+        .route("/oauth/mcp/token", any(dispatch))
+        .route("/oauth/mcp/revoke", any(dispatch))
+}
+
+/// Each endpoint takes one method; any other falls through to the static app as Node's router
+/// does (a method router would add an `Allow` header Node doesn't send).
+async fn dispatch(State(state): State<SharedState>, request: axum::extract::Request) -> Response {
+    let path = request.uri().path().to_owned();
+    let wanted = if path == "/oauth/mcp/authorize" {
+        matches!(*request.method(), Method::GET | Method::HEAD)
+    } else {
+        request.method() == Method::POST
+    };
+    if !wanted {
+        return crate::static_app::handle(State(state), request).await;
+    }
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0);
+    let (parts, body) = request.into_parts();
+    if path == "/oauth/mcp/authorize" {
+        return authorize(&state, &parts.headers, &parts.uri);
+    }
+    let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST_BYTES).await else {
+        return schema_error();
+    };
+    let headers = parts.headers;
+    match path.as_str() {
+        "/oauth/mcp/register" => register(&state, &body),
+        "/oauth/mcp/approval" => approval(&state, &headers, &body).await,
+        "/oauth/mcp/decision" => decision(&state, &headers, &body).await,
+        "/oauth/mcp/token" => token(&state, peer, &headers, &body).await,
+        _ => revoke(&state, &headers, &body).await,
+    }
 }
 
 fn json_response(status: StatusCode, body: &Value) -> Response {
@@ -578,8 +612,8 @@ fn validate(
     })
 }
 
-async fn register(State(state): State<SharedState>, body: axum::body::Bytes) -> Response {
-    let metadata = match decode_registration(&body) {
+fn register(state: &SharedState, body: &[u8]) -> Response {
+    let metadata = match decode_registration(body) {
         Ok(metadata) => metadata,
         Err(issue) => {
             return registration_error(
@@ -707,8 +741,8 @@ fn redirect(location: &str) -> Response {
     response
 }
 
-async fn authorize(State(state): State<SharedState>, headers: HeaderMap, uri: Uri) -> Response {
-    let urls = request_urls(&headers);
+fn authorize(state: &SharedState, headers: &HeaderMap, uri: &Uri) -> Response {
+    let urls = request_urls(headers);
     let path_and_query = uri.path_and_query().map_or("/", |p| p.as_str());
     let url = url::Url::parse(&format!("{}{path_and_query}", urls.issuer))
         .or_else(|_| url::Url::parse(&format!("http://localhost{path_and_query}")));
@@ -804,12 +838,8 @@ fn read_json_payload(headers: &HeaderMap, body: &[u8]) -> Result<Value, Response
     serde_json::from_slice(body).map_err(|_| schema_error())
 }
 
-async fn approval(
-    State(state): State<SharedState>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
-    let payload = match read_json_payload(&headers, &body) {
+async fn approval(state: &SharedState, headers: &HeaderMap, body: &[u8]) -> Response {
+    let payload = match read_json_payload(headers, body) {
         Ok(payload) => payload,
         Err(response) => return response,
     };
@@ -967,12 +997,8 @@ fn random_code() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-async fn decision(
-    State(state): State<SharedState>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
-    let payload = match read_json_payload(&headers, &body) {
+async fn decision(state: &SharedState, headers: &HeaderMap, body: &[u8]) -> Response {
+    let payload = match read_json_payload(headers, body) {
         Ok(payload) => payload,
         Err(response) => return response,
     };
@@ -1143,14 +1169,14 @@ fn pkce_verifies(verifier: &str, challenge: &str) -> bool {
 }
 
 async fn token(
-    State(state): State<SharedState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
+    state: &SharedState,
+    peer: Option<SocketAddr>,
+    headers: &HeaderMap,
+    body: &[u8],
 ) -> Response {
     let form = match read_form(
-        &headers,
-        &body,
+        headers,
+        body,
         &[
             "grant_type",
             "code",
@@ -1163,12 +1189,12 @@ async fn token(
         Ok(form) => form,
         Err(response) => return response,
     };
-    no_store(exchange_code(&state, peer, &headers, &form).await)
+    no_store(exchange_code(state, peer, headers, &form).await)
 }
 
 async fn exchange_code(
     state: &SharedState,
-    peer: SocketAddr,
+    peer: Option<SocketAddr>,
     headers: &HeaderMap,
     form: &HashMap<String, String>,
 ) -> Response {
@@ -1217,7 +1243,7 @@ async fn exchange_code(
     let client = auth::ClientMetadata {
         label: Some(pending.client_name.clone()),
         device_type: Some("bot".into()),
-        ..auth::client_metadata(headers, Some(peer.ip()), None, None, None)
+        ..auth::client_metadata(headers, peer.map(|peer| peer.ip()), None, None, None)
     };
     let scopes: Vec<String> = mcp_client_scopes(&pending.access)
         .into_iter()
@@ -1261,12 +1287,8 @@ async fn exchange_code(
     }
 }
 
-async fn revoke(
-    State(state): State<SharedState>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
-    let form = match read_form(&headers, &body, &["token", "token_type_hint"]) {
+async fn revoke(state: &SharedState, headers: &HeaderMap, body: &[u8]) -> Response {
+    let form = match read_form(headers, body, &["token", "token_type_hint"]) {
         Ok(form) => form,
         Err(response) => return response,
     };
