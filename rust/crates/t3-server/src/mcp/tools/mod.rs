@@ -24,6 +24,7 @@ pub mod project_clone;
 pub mod project_write;
 pub mod pr_create;
 pub mod pr_forge;
+pub mod pr_guides;
 pub mod pr_watch;
 pub mod pull_requests;
 pub mod read;
@@ -126,6 +127,9 @@ fn call<'a>(
             "ci_rerun" => pr_forge::ci_rerun(state, caller, &args).await,
             "watch_pull_request" => pr_watch::watch_pull_request(state, caller, &args).await,
             "pull_request_create" => pr_create::pull_request_create(state, caller, &args).await,
+            "write_pull_request_guides" => {
+                pr_guides::write_pull_request_guides(state, caller, &args).await
+            }
             "unwatch_pull_request" => pr_watch::unwatch_pull_request(state, caller, &args).await,
             _ => return environment_tools(state, caller, name, &args).await,
         })
