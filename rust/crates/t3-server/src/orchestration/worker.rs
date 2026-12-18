@@ -792,7 +792,7 @@ async fn start_run(
     let started = tokio::select! {
         biased;
         () = cancelled.notified() => Err(crate::provider::ProviderError::StartCancelled),
-        result = orchestrator.providers.start_turn(run_id) => result,
+        result = orchestrator.providers.start_turn(run_id, will_retry) => result,
     };
     starts.end(run_id);
     // A cancelled start leaves the run starting; the interrupt waiting on the lock settles it.

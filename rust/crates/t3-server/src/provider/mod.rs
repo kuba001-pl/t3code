@@ -308,6 +308,8 @@ pub(crate) struct RunStartContext {
     pub delegated: bool,
     /// The fork transfer this run resolves by forking the source's native conversation.
     pub native_fork: Option<native_fork::NativeFork>,
+    /// The worker retries this start if it fails before reaching the provider (`willRetry`).
+    pub will_retry: bool,
 }
 
 impl RunStartContext {
@@ -478,6 +480,7 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
         delegated: thread["lineage"]["relationshipToParent"] == "subagent"
             || !thread["delegatedFrom"].is_null(),
         native_fork,
+        will_retry: false,
     })
 }
 
@@ -697,12 +700,17 @@ impl Providers {
 
     /// The `provider-turn.start` effect: open or reuse the thread's agent session, mark the run
     /// running, and start the turn. Returns once the prompt is sent; the turn continues alone.
-    pub async fn start_turn(self: &Arc<Self>, run_id: &str) -> Result<(), ProviderError> {
+    pub async fn start_turn(
+        self: &Arc<Self>,
+        run_id: &str,
+        will_retry: bool,
+    ) -> Result<(), ProviderError> {
         let run_id_owned = run_id.to_owned();
         let mut start = self
             .engine
             .read(move |connection| Ok(load_run_start(connection, &run_id_owned)))
             .await??;
+        start.will_retry = will_retry;
         start.streaming = streaming::Mode::from_settings(
             &read_settings(&self.engine.config.settings_path()),
             &start.project_id,

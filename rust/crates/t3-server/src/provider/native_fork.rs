@@ -65,8 +65,7 @@ impl NativeFork {
             .as_ref()
             .and_then(|run| source.provider_thread_for(run))
             .cloned();
-        let (Some(source_run), Some(source_provider_thread)) =
-            (source_run, source_provider_thread)
+        let (Some(source_run), Some(source_provider_thread)) = (source_run, source_provider_thread)
         else {
             return Err(failed(format!(
                 "Native fork transfer {} has no source provider execution.",
@@ -127,8 +126,7 @@ impl NativeFork {
             .iter()
             .filter(|attempt| {
                 source.runs.iter().any(|run| {
-                    run["id"] == attempt["runId"]
-                        && str_field(run, "status") == Some("rolled_back")
+                    run["id"] == attempt["runId"] && str_field(run, "status") == Some("rolled_back")
                 })
             })
             .filter_map(|attempt| str_field(attempt, "id"))

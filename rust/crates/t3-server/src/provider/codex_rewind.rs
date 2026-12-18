@@ -220,11 +220,11 @@ pub(crate) async fn fork_thread(
     rollback: usize,
     provider_turn_id: Option<&str>,
 ) -> Result<Value, ProviderError> {
-    let source = str_field(&params, "threadId").unwrap_or_default().to_owned();
+    let source = str_field(&params, "threadId")
+        .unwrap_or_default()
+        .to_owned();
     let forked = match client.request("thread/fork", params.clone()).await {
-        Err(super::acp::AcpError::Rpc { message, .. })
-            if is_archived_error(&message) =>
-        {
+        Err(super::acp::AcpError::Rpc { message, .. }) if is_archived_error(&message) => {
             client
                 .request("thread/unarchive", json!({"threadId": source}))
                 .await?;
@@ -235,7 +235,9 @@ pub(crate) async fn fork_thread(
     if rollback == 0 {
         return Ok(forked["thread"].clone());
     }
-    let fork_id = str_field(&forked["thread"], "id").unwrap_or_default().to_owned();
+    let fork_id = str_field(&forked["thread"], "id")
+        .unwrap_or_default()
+        .to_owned();
     let read = client
         .request(
             "thread/read",
@@ -259,7 +261,9 @@ fn is_archived_error(message: &str) -> bool {
     }
     lower.split("session ").skip(1).any(|rest| {
         let mut words = rest.split_whitespace();
-        words.next().is_some() && words.next() == Some("is") && words.next().is_some_and(|w| w.starts_with("archived"))
+        words.next().is_some()
+            && words.next() == Some("is")
+            && words.next().is_some_and(|w| w.starts_with("archived"))
     })
 }
 
@@ -356,6 +360,7 @@ pub(crate) async fn rollback_thread(
         Some(kept) => revert_after_turn(&client, &native, kept, turns.len()).await?,
         None => revert_from_known_turns(&client, &native, &native_turn_ids).await?,
     };
+    session.forget_usage(&native);
     snapshot["nativeThreadRef"] = json!({
         "driver": "codex",
         "nativeId": response["thread"]["id"],

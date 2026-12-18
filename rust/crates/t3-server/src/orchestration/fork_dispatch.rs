@@ -102,7 +102,9 @@ impl Source {
     }
 
     pub fn run(&self, id: &str) -> Option<&Value> {
-        self.runs.iter().find(|run| str_field(run, "id") == Some(id))
+        self.runs
+            .iter()
+            .find(|run| str_field(run, "id") == Some(id))
     }
 
     /// `providerThreadForRun`.
@@ -257,9 +259,9 @@ fn own_history_items(
         .iter()
         .filter(|run| {
             run["ordinal"].as_i64().unwrap_or(0) <= through_ordinal
-                && inherited.as_ref().is_none_or(|ids| {
-                    str_field(run, "id").is_some_and(|id| ids.contains(id))
-                })
+                && inherited
+                    .as_ref()
+                    .is_none_or(|ids| str_field(run, "id").is_some_and(|id| ids.contains(id)))
         })
         .map(|run| {
             let mut run = run.clone();
@@ -387,11 +389,7 @@ pub fn visible_delta_run_ordinals(runs: &[Value], items: &[Value]) -> (i64, i64)
         from = from.min(ordinal);
         to = to.max(ordinal);
     }
-    if from == i64::MAX {
-        (1, 1)
-    } else {
-        (from, to)
-    }
+    if from == i64::MAX { (1, 1) } else { (from, to) }
 }
 
 /// How the fork's first run gets the source's conversation.
@@ -716,7 +714,8 @@ pub fn decide_fork_dispatch(
         // `modelSwitchSince(projection, selection, sourceRun.modelSelection)`: the fork has no
         // runs of its own, so the source run's pick is the baseline.
         let from = &source_run["modelSelection"];
-        if !from.is_null() && !super::switch::same_selection(from, &selection)
+        if !from.is_null()
+            && !super::switch::same_selection(from, &selection)
             && let Some(item) = message_events
                 .iter_mut()
                 .find(|event| event.kind == "turn-item.updated")

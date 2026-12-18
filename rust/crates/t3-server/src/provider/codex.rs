@@ -207,6 +207,8 @@ pub struct CodexSession {
     /// The MCP credential each attached thread's config carries, held while this app-server runs.
     mcp: Mutex<HashMap<String, McpLease>>,
     reported: Mutex<ReportedModels>,
+    /// Token usage state by native thread (`turnTokenUsageByThread`).
+    usage: Mutex<HashMap<String, codex_adapter::TurnTokenUsageState>>,
 }
 
 /// The models Codex reports per native thread (`subagentSelections`). A reroute names one turn;
@@ -331,6 +333,11 @@ pub struct Sessions {
 }
 
 impl CodexSession {
+    /// Forgets a reverted thread's token usage baseline.
+    pub(crate) fn forget_usage(&self, native_thread_id: &str) {
+        lock(&self.usage).remove(native_thread_id);
+    }
+
     pub(crate) fn client(&self) -> Arc<AcpClient> {
         self.client.clone()
     }
@@ -649,6 +656,7 @@ pub(crate) async fn open_session(
         thread_turns: Mutex::new(HashMap::new()),
         mcp: Mutex::new(HashMap::new()),
         reported: Mutex::new(ReportedModels::default()),
+        usage: Mutex::new(HashMap::new()),
     });
     let routed = Arc::downgrade(&session);
     let weak_providers = Arc::downgrade(providers);
@@ -679,6 +687,16 @@ pub(crate) async fn open_session(
             }
             if let Inbound::Notification { method, params } = &message {
                 lock(&session.reported).on_notification(method, params);
+                if method == "thread/tokenUsage/updated" {
+                    let thread = params["threadId"].as_str().unwrap_or_default();
+                    lock(&session.usage)
+                        .entry(thread.to_owned())
+                        .or_default()
+                        .accumulate(
+                            params["turnId"].as_str().unwrap_or_default(),
+                            &params["tokenUsage"],
+                        );
+                }
             }
             if matches!(message, Inbound::Exited) {
                 for (_, route) in lock(&session.routes).drain() {
@@ -930,7 +948,17 @@ pub(crate) async fn start_turn(
         && let Some(fork) = start.native_fork.clone()
     {
         let attempt = if fork.eligible {
-            Some(fork_native_thread(&client, &start, &fork, &model, effort.as_deref(), mcp.as_ref()).await)
+            Some(
+                fork_native_thread(
+                    &client,
+                    &start,
+                    &fork,
+                    &model,
+                    effort.as_deref(),
+                    mcp.as_ref(),
+                )
+                .await,
+            )
         } else {
             None
         };
@@ -943,16 +971,31 @@ pub(crate) async fn start_turn(
                 forked = Some((fork, native));
             }
             Some(Err(error)) => {
+                // `ProviderAdapterForkThreadError` wraps the cause, so the notice names the thread.
+                let failure = format!(
+                    "Failed to fork codex provider thread {}.",
+                    str_field(&fork.source_provider_thread, "id").unwrap_or_default()
+                );
+                if start.will_retry {
+                    return Err(failed(format!("{failure} {error}")));
+                }
                 eprintln!("provider: Starting a native fork in a fresh native session: {error}");
                 providers
-                    .native_fork_fallback(&mut start, &fork, Some(error.to_string()))
+                    .native_fork_fallback(&mut start, &fork, Some(failure))
                     .await?;
             }
-            None => providers.native_fork_fallback(&mut start, &fork, None).await?,
+            None => {
+                providers
+                    .native_fork_fallback(&mut start, &fork, None)
+                    .await?
+            }
         }
     }
     let native_thread_id = match recorded {
-        _ if forked.is_some() => forked.as_ref().map(|(_, native)| native.clone()).unwrap_or_default(),
+        _ if forked.is_some() => forked
+            .as_ref()
+            .map(|(_, native)| native.clone())
+            .unwrap_or_default(),
         Some(native) if lock(&session.loaded).contains(&native) => native,
         Some(native) => {
             let codex_config = config_read(&client, &start.cwd).await;
@@ -1019,11 +1062,6 @@ pub(crate) async fn start_turn(
             native
         }
     };
-    if !start.thread_title.is_empty() {
-        session
-            .apply_thread_name(&native_thread_id, &start.thread_title)
-            .await;
-    }
     lock(&session.loaded).insert(native_thread_id.clone());
     lock(&session.routes).insert(native_thread_id.clone(), route_tx);
     *lock(&session.thread_turns)
@@ -1091,6 +1129,12 @@ pub(crate) async fn start_turn(
         }
     }
 
+    // Named after any history injection, right before the turn (`startTurn`).
+    if !start.thread_title.is_empty() {
+        session
+            .apply_thread_name(&native_thread_id, &start.thread_title)
+            .await;
+    }
     let codex_config = config_read(&client, &start.cwd).await;
     let (approval, reviewer, sandbox) = turn_permissions(&start.runtime_mode);
     let mut settings = json!({"model": model});
@@ -1183,6 +1227,10 @@ pub(crate) async fn start_turn(
         steers: Mutex::new(HashSet::new()),
         steer_updates: steer_tx,
     });
+    lock(&session.usage)
+        .entry(native_thread_id.clone())
+        .or_default()
+        .begin(&ctx.native_turn_id);
     lock(&session.turns).insert(provider_turn_id, active.clone());
     // Messages for the thread that arrived before the turn id was known stay queued in order.
     let (turn_tx, turn_rx) = mpsc::unbounded_channel();
@@ -1419,6 +1467,14 @@ async fn run_turn(
     }
     turn.executed_model =
         lock(&session.reported).turn_model(&native_thread_id, &turn.ctx.native_turn_id);
+    turn.turn_token_usage = lock(&session.usage)
+        .entry(native_thread_id.clone())
+        .or_default()
+        .complete(
+            &turn.ctx.native_turn_id,
+            status == "completed",
+            turn.executed_model.as_deref(),
+        );
     events.extend(turn.finish(status, &completed_at));
     if settled_by_stop || run_settled(&engine, &started.run_id).await {
         // The command that stopped the run already settled it and captured its checkpoint.

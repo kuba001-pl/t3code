@@ -1344,7 +1344,10 @@ pub fn decide_message_dispatch(
     }
     // A scheduled fresh run is a side conversation, so it does not drop the fork's context.
     let fresh_supersedes = command.extra.get("freshContext") == Some(&json!(true))
-        && command.extra.get("scheduledTaskId").is_none_or(Value::is_null);
+        && command
+            .extra
+            .get("scheduledTaskId")
+            .is_none_or(Value::is_null);
     if thread["lineage"]["sideChat"] != json!(true)
         && let Some(transfer) = super::fork_dispatch::pending_fork_transfer(connection, thread_id)?
     {
