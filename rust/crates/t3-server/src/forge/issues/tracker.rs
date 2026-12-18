@@ -230,13 +230,15 @@ impl Api {
     }
 
     pub async fn get_issue(&self, target: &Target) -> TrackerResult {
+        // Boxed: the detail reads are large futures, and holding every tracker's inline
+        // overflowed a worker's stack in debug builds.
         match self.kind {
-            Kind::GitHub => github::get_issue(self, target).await,
-            Kind::GitLab => gitlab::get_issue(self, target).await,
-            Kind::Forgejo => forgejo::get_issue(self, target).await,
-            Kind::AzureDevOps => azure::get_issue(self, target).await,
-            Kind::Linear => linear::get_issue(self, target).await,
-            Kind::Jira => jira::get_issue(self, target).await,
+            Kind::GitHub => Box::pin(github::get_issue(self, target)).await,
+            Kind::GitLab => Box::pin(gitlab::get_issue(self, target)).await,
+            Kind::Forgejo => Box::pin(forgejo::get_issue(self, target)).await,
+            Kind::AzureDevOps => Box::pin(azure::get_issue(self, target)).await,
+            Kind::Linear => Box::pin(linear::get_issue(self, target)).await,
+            Kind::Jira => Box::pin(jira::get_issue(self, target)).await,
         }
     }
 
