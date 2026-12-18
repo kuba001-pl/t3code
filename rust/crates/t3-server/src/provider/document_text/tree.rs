@@ -90,7 +90,19 @@ pub fn hidden(name: &str) -> bool {
 }
 
 const PARTIAL_DROPPED: &[&str] = &[
-    "p", "h", "h1", "h2", "h3", "h4", "h5", "h6", "si", "row", "tr", "table-row", "footnote",
+    "p",
+    "h",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "si",
+    "row",
+    "tr",
+    "table-row",
+    "footnote",
     "endnote",
 ];
 
@@ -242,7 +254,9 @@ pub fn odf_attribute<'a>(
     attributes
         .0
         .iter()
-        .find(|(name, _)| name.ends_with(&suffix) && namespace_of(tree, name, scope) == Some(namespace))
+        .find(|(name, _)| {
+            name.ends_with(&suffix) && namespace_of(tree, name, scope) == Some(namespace)
+        })
         .map(|(_, value)| value.as_str())
 }
 
@@ -280,7 +294,11 @@ fn is_xhtml_element(tree: &Tree, tag_name: &str, scope: &[usize], root: Option<&
 /// `hasImportantDisplayNone`: an inline style that hides the element over any stylesheet.
 pub fn has_important_display_none(style: &str) -> bool {
     let lower = style.to_lowercase();
-    if style.is_empty() || style.contains('\\') || !lower.contains("display") || !lower.contains("important") {
+    if style.is_empty()
+        || style.contains('\\')
+        || !lower.contains("display")
+        || !lower.contains("important")
+    {
         return false;
     }
     static TOKENS: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
@@ -428,10 +446,13 @@ impl Builder<'_> {
         let raw = self.tree.nodes[node].raw.clone();
         let name = self.tree.nodes[node].name.clone();
         let scope = self.scope_with(node);
-        if self.epub_branches.is_some() && matches!(name.as_str(), "switch" | "case" | "default")
+        if self.epub_branches.is_some()
+            && matches!(name.as_str(), "switch" | "case" | "default")
             && namespace_of(&self.tree, &tag_name, &scope) == Some(EPUB_OPS_NS)
         {
-            let branches = self.epub_branches.as_mut().expect("epub");
+            let Some(branches) = self.epub_branches.as_mut() else {
+                unreachable!("checked above")
+            };
             if name == "switch" {
                 let branch = branches.get(&node).copied();
                 let visible = branch.filter(|branch| {
@@ -461,7 +482,9 @@ impl Builder<'_> {
                 }
                 if name == "case"
                     && supported
-                    && raw.get("required-modules").is_none_or(|m| m.trim().is_empty())
+                    && raw
+                        .get("required-modules")
+                        .is_none_or(|m| m.trim().is_empty())
                 {
                     branches.insert(parent, node);
                 }
@@ -492,7 +515,10 @@ impl Builder<'_> {
         if ext == ".docx"
             && name == "hMerge"
             && self.tree.nodes[parent].name == "tcPr"
-            && in_set(namespace_of(&self.tree, &tag_name, &scope), WORDPROCESSINGML)
+            && in_set(
+                namespace_of(&self.tree, &tag_name, &scope),
+                WORDPROCESSINGML,
+            )
         {
             let value = raw
                 .0
@@ -510,18 +536,32 @@ impl Builder<'_> {
         if ext == ".docx"
             && self.tree.nodes[node].word_horizontal_merge.is_some()
             && self.tree.nodes[parent].name == "tc"
-            && in_set(namespace_of(&self.tree, &tag_name, &scope), WORDPROCESSINGML)
+            && in_set(
+                namespace_of(&self.tree, &tag_name, &scope),
+                WORDPROCESSINGML,
+            )
         {
             if self.tree.nodes[parent].word_horizontal_merge.is_none() {
                 self.tree.nodes[parent].word_horizontal_merge =
                     self.tree.nodes[node].word_horizontal_merge.clone();
             }
-            if let Some(table) = self.stack.iter().rev().find(|id| self.tree.nodes[**id].name == "tbl") {
+            if let Some(table) = self
+                .stack
+                .iter()
+                .rev()
+                .find(|id| self.tree.nodes[**id].name == "tbl")
+            {
                 self.word_merge_tables.insert(*table);
             }
         }
-        if ext == ".docx" && name == "vMerge" && self.tree.nodes[parent].name == "tcPr"
-            && let Some(table) = self.stack.iter().rev().find(|id| self.tree.nodes[**id].name == "tbl")
+        if ext == ".docx"
+            && name == "vMerge"
+            && self.tree.nodes[parent].name == "tcPr"
+            && let Some(table) = self
+                .stack
+                .iter()
+                .rev()
+                .find(|id| self.tree.nodes[**id].name == "tbl")
         {
             self.word_merge_tables.insert(*table);
         }
@@ -530,25 +570,35 @@ impl Builder<'_> {
         }
         if self.options.odf_text_styles.is_some()
             && name == "style"
-            && matches!(self.tree.nodes[parent].name.as_str(), "styles" | "automatic-styles")
+            && matches!(
+                self.tree.nodes[parent].name.as_str(),
+                "styles" | "automatic-styles"
+            )
         {
             let family = odf_attribute(&self.tree, &raw, "family", &scope, ODF_STYLE_NS);
             if namespace_of(&self.tree, &tag_name, &scope) == Some(ODF_STYLE_NS)
                 && matches!(family, Some("text" | "paragraph"))
-                && let Some(style_name) = odf_attribute(&self.tree, &raw, "name", &scope, ODF_STYLE_NS)
+                && let Some(style_name) =
+                    odf_attribute(&self.tree, &raw, "name", &scope, ODF_STYLE_NS)
             {
                 let parent_style =
                     odf_attribute(&self.tree, &raw, "parent-style-name", &scope, ODF_STYLE_NS)
                         .map(str::to_owned);
                 let hidden = self.tree.nodes[node].odf_style_hidden;
                 let common = self.tree.nodes[parent].name == "styles";
-                let styles = self.options.odf_text_styles.as_mut().expect("odf styles");
+                let Some(styles) = self.options.odf_text_styles.as_mut() else {
+                    unreachable!("checked above")
+                };
                 let family = if family == Some("text") {
                     &mut styles.text
                 } else {
                     &mut styles.paragraph
                 };
-                let map = if common { &mut family.common } else { &mut family.automatic };
+                let map = if common {
+                    &mut family.common
+                } else {
+                    &mut family.automatic
+                };
                 map.insert(
                     style_name.to_owned(),
                     super::styles::OdfTextStyle {
@@ -564,12 +614,18 @@ impl Builder<'_> {
             && namespace_of(&self.tree, &tag_name, &scope) == Some(ODF_TEXT_NS);
         if ext == ".pptx" && name == "cNvPr" {
             let flag = raw.get("hidden").map(str::trim);
-            if let Some(&drawing) = self.stack.len().checked_sub(2).and_then(|i| self.stack.get(i))
+            if let Some(&drawing) = self
+                .stack
+                .len()
+                .checked_sub(2)
+                .and_then(|i| self.stack.get(i))
                 && matches!(flag, Some("true" | "1"))
-                && PPTX_DRAWING_PROPERTIES.iter().any(|(drawing_name, properties)| {
-                    *drawing_name == self.tree.nodes[drawing].name
-                        && *properties == self.tree.nodes[parent].name
-                })
+                && PPTX_DRAWING_PROPERTIES
+                    .iter()
+                    .any(|(drawing_name, properties)| {
+                        *drawing_name == self.tree.nodes[drawing].name
+                            && *properties == self.tree.nodes[parent].name
+                    })
                 && in_set(namespace_of(&self.tree, &tag_name, &scope), PRESENTATIONML)
             {
                 self.tree.nodes[drawing].pptx_hidden = true;
@@ -584,11 +640,16 @@ impl Builder<'_> {
             self.tree.nodes[parent].docx_hidden = true;
         }
         if ext == ".docx" && name == "outlineLvl" && self.tree.nodes[parent].name == "pPr" {
-            let owner = self.stack.len().checked_sub(2).and_then(|i| self.stack.get(i)).copied();
+            let owner = self
+                .stack
+                .len()
+                .checked_sub(2)
+                .and_then(|i| self.stack.get(i))
+                .copied();
             let outline = self.tree.nodes[node]
                 .attrs
                 .get("val")
-                .and_then(|value| super::text::js_integer(value));
+                .and_then(super::text::js_integer);
             if let (Some(owner), Some(outline)) = (owner, outline)
                 && matches!(self.tree.nodes[owner].name.as_str(), "p" | "style")
                 && (0..=9).contains(&outline)
@@ -617,17 +678,27 @@ impl Builder<'_> {
             word_run_hidden = match direct {
                 Some(direct) => direct,
                 None => {
-                    let in_word = in_set(namespace_of(&self.tree, &tag_name, &scope), WORDPROCESSINGML);
+                    let in_word = in_set(
+                        namespace_of(&self.tree, &tag_name, &scope),
+                        WORDPROCESSINGML,
+                    );
                     match &mut self.options.word_styles {
                         WordStyles::Hidden(styles) if in_word => {
-                            let style_id = super::text::word_style_child(&self.tree, Some(node), "rPr")
-                                .and_then(|rpr| super::text::word_style_child(&self.tree, Some(rpr), "rStyle"))
-                                .and_then(|r| {
-                                    self.tree.nodes[r]
-                                        .word_style_attrs
-                                        .as_ref()
-                                        .and_then(|attrs| attrs.get("val").map(str::to_owned))
-                                });
+                            let style_id =
+                                super::text::word_style_child(&self.tree, Some(node), "rPr")
+                                    .and_then(|rpr| {
+                                        super::text::word_style_child(
+                                            &self.tree,
+                                            Some(rpr),
+                                            "rStyle",
+                                        )
+                                    })
+                                    .and_then(|r| {
+                                        self.tree.nodes[r]
+                                            .word_style_attrs
+                                            .as_ref()
+                                            .and_then(|attrs| attrs.get("val").map(str::to_owned))
+                                    });
                             styles.hidden(&self.tree, style_id.as_deref(), &self.stack)
                         }
                         _ => false,
@@ -665,7 +736,10 @@ impl Builder<'_> {
                 && namespace_of(&self.tree, &tag_name, &scope) == Some(SVG_NS))
             || (epub_html
                 && raw.has("hidden")
-                && !raw.get("hidden").unwrap_or("").eq_ignore_ascii_case("until-found"))
+                && !raw
+                    .get("hidden")
+                    .unwrap_or("")
+                    .eq_ignore_ascii_case("until-found"))
             || ((epub_html || epub_root.as_deref() == Some("svg"))
                 && has_important_display_none(raw.get("style").unwrap_or("")))
             || (ext == ".docx" && name == "del")
@@ -673,14 +747,19 @@ impl Builder<'_> {
             || (self.odf && name == "annotation" && self.tree.nodes[parent].name != "semantics")
             || (self.odf
                 && odf_off_screen(
-                    odf_attribute(&self.tree, &raw, "display", &scope, ODF_DRAW_OOO_NS).unwrap_or(""),
+                    odf_attribute(&self.tree, &raw, "display", &scope, ODF_DRAW_OOO_NS)
+                        .unwrap_or(""),
                 )
                 && odf_attribute(&self.tree, &raw, "display", &scope, ODF_DRAW_OOO_NS).is_some())
-            || self.options.odf_hidden_layers.as_ref().is_some_and(|layers| {
-                layers.contains(
-                    odf_attribute(&self.tree, &raw, "layer", &scope, ODF_DRAW_NS).unwrap_or(""),
-                )
-            })
+            || self
+                .options
+                .odf_hidden_layers
+                .as_ref()
+                .is_some_and(|layers| {
+                    layers.contains(
+                        odf_attribute(&self.tree, &raw, "layer", &scope, ODF_DRAW_NS).unwrap_or(""),
+                    )
+                })
             || (is_odf_hidden_text && is_hidden_odf_field(&self.tree, &raw, &scope))
             || (ext == ".odt"
                 && name == "section"
@@ -701,9 +780,15 @@ impl Builder<'_> {
                             &odf_attribute(&self.tree, &raw, "class", &scope, ODF_PRESENTATION_NS)
                                 .unwrap_or(""),
                         )))
-                && self.stack.iter().any(|id| self.tree.nodes[*id].name == "notes"))
+                && self
+                    .stack
+                    .iter()
+                    .any(|id| self.tree.nodes[*id].name == "notes"))
             || (ext == ".ods"
-                && self.stack.iter().any(|id| self.tree.nodes[*id].name == "table-cell")
+                && self
+                    .stack
+                    .iter()
+                    .any(|id| self.tree.nodes[*id].name == "table-cell")
                 && namespace_of(&self.tree, &tag_name, &scope) == Some(ODF_DRAW_NS))
             || (is_compatibility_choice && self.tree.nodes[parent].has_selected_choice);
         if drop {
@@ -720,11 +805,20 @@ impl Builder<'_> {
         }
         if ext == ".docx"
             && name == "ruby"
-            && in_set(namespace_of(&self.tree, &tag_name, &scope), WORDPROCESSINGML)
+            && in_set(
+                namespace_of(&self.tree, &tag_name, &scope),
+                WORDPROCESSINGML,
+            )
         {
             let kids = children(&self.tree, node);
-            let base = kids.iter().find(|c| self.tree.nodes[**c].name == "rubyBase").copied();
-            let reading = kids.iter().find(|c| self.tree.nodes[**c].name == "rt").copied();
+            let base = kids
+                .iter()
+                .find(|c| self.tree.nodes[**c].name == "rubyBase")
+                .copied();
+            let reading = kids
+                .iter()
+                .find(|c| self.tree.nodes[**c].name == "rt")
+                .copied();
             if let (Some(base), Some(reading)) = (base, reading)
                 && self.tree.nodes[base].has_text
                 && self.tree.nodes[reading].has_text
@@ -737,10 +831,19 @@ impl Builder<'_> {
                 ];
             }
         }
-        if ext == ".odt" && name == "note" && namespace_of(&self.tree, &tag_name, &scope) == Some(ODF_TEXT_NS) {
+        if ext == ".odt"
+            && name == "note"
+            && namespace_of(&self.tree, &tag_name, &scope) == Some(ODF_TEXT_NS)
+        {
             let kids = children(&self.tree, node);
-            let citation = kids.iter().find(|c| self.tree.nodes[**c].name == "note-citation").copied();
-            let body = kids.iter().find(|c| self.tree.nodes[**c].name == "note-body").copied();
+            let citation = kids
+                .iter()
+                .find(|c| self.tree.nodes[**c].name == "note-citation")
+                .copied();
+            let body = kids
+                .iter()
+                .find(|c| self.tree.nodes[**c].name == "note-body")
+                .copied();
             if let (Some(citation), Some(body)) = (citation, body)
                 && self.tree.nodes[citation].has_text
                 && self.tree.nodes[body].has_text
@@ -757,16 +860,26 @@ impl Builder<'_> {
         }
         if is_odf_hidden_text
             && self.tree.nodes[node].odf_span_hidden != Some(true)
-            && let Some(value) = odf_attribute(&self.tree, &raw, "string-value", &scope, ODF_TEXT_NS)
+            && let Some(value) =
+                odf_attribute(&self.tree, &raw, "string-value", &scope, ODF_TEXT_NS)
         {
             let value = value.to_owned();
             self.tree.nodes[node].has_text = !super::text::js_trim(&value).is_empty();
             self.tree.nodes[node].children = vec![Child::Text(value)];
         }
-        if self.odf && name == "ruby" && namespace_of(&self.tree, &tag_name, &scope) == Some(ODF_TEXT_NS) {
+        if self.odf
+            && name == "ruby"
+            && namespace_of(&self.tree, &tag_name, &scope) == Some(ODF_TEXT_NS)
+        {
             let kids = children(&self.tree, node);
-            let base = kids.iter().find(|c| self.tree.nodes[**c].name == "ruby-base").copied();
-            let reading = kids.iter().find(|c| self.tree.nodes[**c].name == "ruby-text").copied();
+            let base = kids
+                .iter()
+                .find(|c| self.tree.nodes[**c].name == "ruby-base")
+                .copied();
+            let reading = kids
+                .iter()
+                .find(|c| self.tree.nodes[**c].name == "ruby-text")
+                .copied();
             if let (Some(base), Some(reading)) = (base, reading)
                 && self.tree.nodes[base].has_text
                 && self.tree.nodes[reading].has_text
@@ -781,7 +894,10 @@ impl Builder<'_> {
         }
         if ext == ".epub"
             && name == "ruby"
-            && self.stack.get(1).is_some_and(|id| self.tree.nodes[*id].name == "html")
+            && self
+                .stack
+                .get(1)
+                .is_some_and(|id| self.tree.nodes[*id].name == "html")
         {
             super::text::separate_ruby_readings(&mut self.tree, node);
         }
@@ -790,7 +906,10 @@ impl Builder<'_> {
         }
         if ext == ".epub"
             && name == "img"
-            && self.stack.get(1).is_some_and(|id| self.tree.nodes[*id].name == "html")
+            && self
+                .stack
+                .get(1)
+                .is_some_and(|id| self.tree.nodes[*id].name == "html")
             && let Some(alt) = raw.get("alt")
             && !super::text::js_trim(alt).is_empty()
             && !super::text::img_style_hidden(raw.get("style").unwrap_or(""))
@@ -798,7 +917,10 @@ impl Builder<'_> {
             self.tree.nodes[node].image_description = Some(alt.to_owned());
             self.tree.nodes[node].has_text = true;
         }
-        if self.odf && name != "page" && namespace_of(&self.tree, &tag_name, &scope) == Some(ODF_DRAW_NS) {
+        if self.odf
+            && name != "page"
+            && namespace_of(&self.tree, &tag_name, &scope) == Some(ODF_DRAW_NS)
+        {
             let labels: Vec<usize> = children(&self.tree, node)
                 .into_iter()
                 .filter(|c| matches!(self.tree.nodes[*c].name.as_str(), "title" | "desc"))
@@ -808,7 +930,8 @@ impl Builder<'_> {
                 .map(|label| self.tree.own_text(*label))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let description = super::text::js_trim(&super::text::collapse_js_space(&description)).to_owned();
+            let description =
+                super::text::js_trim(&super::text::collapse_js_space(&description)).to_owned();
             if !description.is_empty() {
                 let alt = self.tree.add(Node {
                     name: "desc".into(),
@@ -851,7 +974,8 @@ impl Builder<'_> {
                     Child::Text(_) => true,
                     Child::Node(id) => {
                         *id == node
-                            || !(tree.nodes[*id].name == "Choice" && tree.nodes[*id].markup_compatibility)
+                            || !(tree.nodes[*id].name == "Choice"
+                                && tree.nodes[*id].markup_compatibility)
                     }
                 })
                 .collect();
@@ -878,7 +1002,8 @@ impl sax::Handler for Builder<'_> {
         let mut attrs = Attrs::default();
         for (key, value) in &attributes {
             let local = key.rsplit(':').next().unwrap_or(key);
-            let only_qualified = (ext == ".epub" && matches!(local, "colspan" | "rowspan" | "xmlns"))
+            let only_qualified = (ext == ".epub"
+                && matches!(local, "colspan" | "rowspan" | "xmlns"))
                 || (ext == ".pptx" && local == "firstSlideNum")
                 || ((self.odf || self.xlsx || ext == ".docx") && local == "xmlns")
                 || (self.xlsx && name == "col");
@@ -933,7 +1058,9 @@ impl sax::Handler for Builder<'_> {
                             .len()
                             .checked_sub(3)
                             .and_then(|i| self.stack.get(i))
-                            .is_some_and(|g| self.tree.nodes[*g].xlsx_column_alternate_content.is_some())))
+                            .is_some_and(|g| {
+                                self.tree.nodes[*g].xlsx_column_alternate_content.is_some()
+                            })))
             {
                 self.tree.nodes[id].xlsx_column_alternate_content = Some(None);
             }
@@ -959,8 +1086,14 @@ impl sax::Handler for Builder<'_> {
             if self.tree.nodes[parent].odf_span_hidden == Some(true) {
                 self.tree.nodes[id].odf_span_hidden = Some(true);
             }
-            let styles = self.options.odf_text_styles.as_mut().expect("odf styles");
-            let family = if name == "span" { &mut styles.text } else { &mut styles.paragraph };
+            let Some(styles) = self.options.odf_text_styles.as_mut() else {
+                unreachable!("checked above")
+            };
+            let family = if name == "span" {
+                &mut styles.text
+            } else {
+                &mut styles.paragraph
+            };
             if matches!(name.as_str(), "span" | "p" | "h")
                 && family.common.len() + family.automatic.len() > 0
                 && namespace_of(&self.tree, tag_name, &self.stack) == Some(ODF_TEXT_NS)
@@ -986,12 +1119,18 @@ impl sax::Handler for Builder<'_> {
         if self.options.odf_hidden_layers.is_some()
             && name == "layer"
             && namespace_of(&self.tree, tag_name, &self.stack) == Some(ODF_DRAW_NS)
-            && odf_off_screen(odf_attribute(&self.tree, &raw, "display", &self.stack, ODF_DRAW_NS).unwrap_or("x"))
+            && odf_off_screen(
+                odf_attribute(&self.tree, &raw, "display", &self.stack, ODF_DRAW_NS).unwrap_or("x"),
+            )
             && let Some(layer) = odf_attribute(&self.tree, &raw, "name", &self.stack, ODF_DRAW_NS)
             && !layer.is_empty()
         {
             let layer = layer.to_owned();
-            self.options.odf_hidden_layers.as_mut().expect("layers").insert(layer);
+            self.options
+                .odf_hidden_layers
+                .as_mut()
+                .expect("layers")
+                .insert(layer);
         }
         let draw = self.odf && namespace_of(&self.tree, tag_name, &self.stack) == Some(ODF_DRAW_NS);
         if self.odf && name == "text-box" && draw {
@@ -1029,8 +1168,16 @@ impl sax::Handler for Builder<'_> {
             self.tree.nodes[id].mathml_first_child_seen = Some(false);
         }
         if ext == ".epub"
-            && matches!(name.as_str(), "nav" | "main" | "details" | "summary" | "center")
-            && is_xhtml_element(&self.tree, tag_name, &self.stack, self.root_tag_name.as_deref())
+            && matches!(
+                name.as_str(),
+                "nav" | "main" | "details" | "summary" | "center"
+            )
+            && is_xhtml_element(
+                &self.tree,
+                tag_name,
+                &self.stack,
+                self.root_tag_name.as_deref(),
+            )
         {
             self.tree.nodes[id].epub_block = true;
         }

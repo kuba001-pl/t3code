@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use super::styles::{OdfTextStyles, WordStyleVisibility};
 use super::text::{
-    Outline, all, child_named, children, first, has_cell_text, has_xstring_text, inline_cell, js_number,
-    js_trim, normalize_number_format_id, omit_word_field_codes, paragraphs, plain_text,
+    Outline, all, child_named, children, first, has_cell_text, has_xstring_text, inline_cell,
+    js_number, js_trim, normalize_number_format_id, omit_word_field_codes, paragraphs, plain_text,
     remove_notes_page_placeholders, table, text, word_note_paragraphs, word_style_outline_level,
     xstring_text,
 };
@@ -51,8 +51,17 @@ pub fn posix_normalize(path: &str) -> String {
 }
 
 pub fn posix_join(a: &str, b: &str) -> String {
-    let joined = [a, b].iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join("/");
-    if joined.is_empty() { ".".into() } else { posix_normalize(&joined) }
+    let joined = [a, b]
+        .iter()
+        .filter(|p| !p.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join("/");
+    if joined.is_empty() {
+        ".".into()
+    } else {
+        posix_normalize(&joined)
+    }
 }
 
 pub fn posix_dirname(path: &str) -> String {
@@ -74,7 +83,13 @@ pub fn posix_dirname(path: &str) -> String {
         }
     }
     match end {
-        None => if has_root { "/".into() } else { ".".into() },
+        None => {
+            if has_root {
+                "/".into()
+            } else {
+                ".".into()
+            }
+        }
         Some(1) if has_root => "//".into(),
         Some(end) => path[..end].to_owned(),
     }
@@ -87,9 +102,17 @@ pub fn posix_basename(path: &str) -> String {
 
 /// `NodePath.posix.resolve("/dir", target).slice(1)`.
 pub fn resolve_from(dir: &str, target: &str) -> String {
-    let combined = if target.starts_with('/') { target.to_owned() } else { format!("{dir}/{target}") };
+    let combined = if target.starts_with('/') {
+        target.to_owned()
+    } else {
+        format!("{dir}/{target}")
+    };
     let normalized = posix_normalize(&combined);
-    let trimmed = if normalized.len() > 1 { normalized.trim_end_matches('/') } else { normalized.as_str() };
+    let trimmed = if normalized.len() > 1 {
+        normalized.trim_end_matches('/')
+    } else {
+        normalized.as_str()
+    };
     trimmed.strip_prefix('/').unwrap_or(trimmed).to_owned()
 }
 
@@ -144,7 +167,9 @@ fn fold(name: &str) -> String {
 impl Parts {
     fn load(&mut self, index: usize) -> Result<(), Stop> {
         let entry = &self.archive.entries[index];
-        if entry.uncompressed_size > 1024u64.max(Archive::compressed_size(entry).saturating_mul(200)) {
+        if entry.uncompressed_size
+            > 1024u64.max(Archive::compressed_size(entry).saturating_mul(200))
+        {
             return Err(Stop::Truncation("Archive limit"));
         }
         self.expanded += entry.uncompressed_size;
@@ -164,7 +189,10 @@ impl Parts {
         if self.files.contains_key(name) {
             return name.to_owned();
         }
-        self.folded.get(&fold(name)).cloned().unwrap_or_else(|| name.to_owned())
+        self.folded
+            .get(&fold(name))
+            .cloned()
+            .unwrap_or_else(|| name.to_owned())
     }
 
     fn has(&self, name: &str) -> bool {
@@ -172,8 +200,9 @@ impl Parts {
     }
 
     fn skip(&mut self, name: &str) {
-        self.notes
-            .push(format!("\n[Skipped document part: {name} (missing or invalid XML).]\n"));
+        self.notes.push(format!(
+            "\n[Skipped document part: {name} (missing or invalid XML).]\n"
+        ));
     }
 
     fn read_with(
@@ -184,7 +213,11 @@ impl Parts {
         odf_hidden_layers: Option<&mut HashSet<String>>,
         partial: bool,
     ) -> Result<Tree, Stop> {
-        let source = self.files.get(&self.part(name)).filter(|data| !data.is_empty()).cloned();
+        let source = self
+            .files
+            .get(&self.part(name))
+            .filter(|data| !data.is_empty())
+            .cloned();
         let parsed = match source {
             None => Err(Stop::Fail("Missing document part".into())),
             Some(source) => xml(
@@ -217,7 +250,10 @@ impl Parts {
     }
 
     fn part_rels(name: &str) -> String {
-        posix_join(&posix_join(&posix_dirname(name), "_rels"), &format!("{}.rels", posix_basename(name)))
+        posix_join(
+            &posix_join(&posix_dirname(name), "_rels"),
+            &format!("{}.rels", posix_basename(name)),
+        )
     }
 
     /// `relations(name)`: internal relationships by id.
@@ -243,19 +279,24 @@ impl Parts {
             return Ok(fallback.to_owned());
         }
         let tree = self.read("_rels/.rels")?;
-        let target = all(&tree, 0, &["Relationship"], &[]).into_iter().find_map(|rel| {
-            let attrs = &tree.nodes[rel].attrs;
-            (attrs.get("Type").is_some_and(|t| t.ends_with("/officeDocument"))
-                && attrs.get("TargetMode") != Some("External"))
-            .then(|| attrs.get("Target").map(str::to_owned))
-            .flatten()
-        });
-        let main = target
-            .filter(|t| !t.is_empty())
-            .map(|t| {
-                let normalized = posix_normalize(&t);
-                normalized.strip_prefix('/').unwrap_or(&normalized).to_owned()
+        let target = all(&tree, 0, &["Relationship"], &[])
+            .into_iter()
+            .find_map(|rel| {
+                let attrs = &tree.nodes[rel].attrs;
+                (attrs
+                    .get("Type")
+                    .is_some_and(|t| t.ends_with("/officeDocument"))
+                    && attrs.get("TargetMode") != Some("External"))
+                .then(|| attrs.get("Target").map(str::to_owned))
+                .flatten()
             });
+        let main = target.filter(|t| !t.is_empty()).map(|t| {
+            let normalized = posix_normalize(&t);
+            normalized
+                .strip_prefix('/')
+                .unwrap_or(&normalized)
+                .to_owned()
+        });
         Ok(match main {
             Some(main) if !main.is_empty() && self.has(&main) => main,
             _ => fallback.to_owned(),
@@ -275,7 +316,9 @@ fn text_part(out: &mut dyn Sink, text: impl Into<String>) -> Result<(), Stop> {
 }
 
 pub fn document(path: &std::path::Path, extension: &str, out: &mut dyn Sink) -> Result<(), Stop> {
-    let size = std::fs::metadata(path).map_err(|e| Stop::Io(e.to_string()))?.len();
+    let size = std::fs::metadata(path)
+        .map_err(|e| Stop::Io(e.to_string()))?
+        .len();
     if size > MAX_INPUT {
         return Err(Stop::Truncation("Input byte limit"));
     }
@@ -343,13 +386,16 @@ fn docx(parts: &mut Parts, out: &mut dyn Sink) -> Result<(), Stop> {
         main_relations
             .iter()
             .find(|rel| {
-                rel.get("Type").is_some_and(|t| t.ends_with(&format!("/{kind}")))
+                rel.get("Type")
+                    .is_some_and(|t| t.ends_with(&format!("/{kind}")))
                     && rel.get("TargetMode") != Some("External")
             })
             .and_then(|rel| rel.get("Target").map(str::to_owned))
     };
     let dir = format!("/{}", posix_dirname(&main));
-    let styles_target = relation_target("styles").filter(|t| !t.is_empty()).unwrap_or_else(|| "styles.xml".into());
+    let styles_target = relation_target("styles")
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "styles.xml".into());
     let styles_path = resolve_from(&dir, &styles_target);
     let styles = if parts.has(&styles_path) {
         Some(parts.read_with(&styles_path, WordStyles::Definitions, None, None, false)?)
@@ -393,7 +439,11 @@ fn docx(parts: &mut Parts, out: &mut dyn Sink) -> Result<(), Stop> {
             }
         }
         for reference in all(&doc, 0, &[&format!("{kind}Reference")], &[]) {
-            let id = doc.nodes[reference].attrs.get("id").unwrap_or("").to_owned();
+            let id = doc.nodes[reference]
+                .attrs
+                .get("id")
+                .unwrap_or("")
+                .to_owned();
             if let Some(body) = bodies.get(&id) {
                 doc.nodes[reference].children = vec![Child::Text(format!("[Note: {body}]"))];
             }
@@ -430,7 +480,9 @@ fn docx(parts: &mut Parts, out: &mut dyn Sink) -> Result<(), Stop> {
                 .and_then(|c| styles.nodes[*c].attrs.get("val"));
             if let Some(name) = name
                 && name.len() == 9
-                && name.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("heading "))
+                && name
+                    .get(..8)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("heading "))
                 && let Some(level) = name[8..].chars().next().filter(|c| ('1'..='6').contains(c))
                 && id != format!("Heading{level}")
             {
@@ -491,18 +543,34 @@ fn odf(parts: &mut Parts, extension: &str, out: &mut dyn Sink) -> Result<(), Sto
     {
         hidden.clear();
     }
-    let mut content = parts.read_with("content.xml", WordStyles::None, text_styles.as_mut(), layers.as_mut(), true)?;
+    let mut content = parts.read_with(
+        "content.xml",
+        WordStyles::None,
+        text_styles.as_mut(),
+        layers.as_mut(),
+        true,
+    )?;
     if extension == ".odt" {
-        let body = children(&content, 0)
-            .first()
-            .and_then(|document| children(&content, *document).into_iter().find(|c| content.nodes[*c].name == "body"));
+        let body = children(&content, 0).first().and_then(|document| {
+            children(&content, *document)
+                .into_iter()
+                .find(|c| content.nodes[*c].name == "body")
+        });
         paragraphs(&content, body.unwrap_or(0), out)?;
     } else {
         let mut index = 0;
-        let names: &[&str] = if extension == ".ods" { &["table"] } else { &["page"] };
+        let names: &[&str] = if extension == ".ods" {
+            &["table"]
+        } else {
+            &["page"]
+        };
         for part in all(&content, 0, names, &[]) {
             if extension == ".ods" {
-                let name = content.nodes[part].attrs.get("name").filter(|n| !js_trim(n).is_empty()).unwrap_or("Untitled");
+                let name = content.nodes[part]
+                    .attrs
+                    .get("name")
+                    .filter(|n| !js_trim(n).is_empty())
+                    .unwrap_or("Untitled");
                 text_part(out, format!("\n\n## Sheet: {name}\n"))?;
                 table(&content, part, out)?;
                 continue;
@@ -514,10 +582,14 @@ fn odf(parts: &mut Parts, extension: &str, out: &mut dyn Sink) -> Result<(), Sto
                     content.nodes[field].children = vec![Child::Text(index.to_string())];
                 }
             }
-            let notes = children(&content, part).into_iter().find(|c| content.nodes[*c].name == "notes");
+            let notes = children(&content, part)
+                .into_iter()
+                .find(|c| content.nodes[*c].name == "notes");
             let saved = content.nodes[part].children.clone();
             if let Some(notes) = notes {
-                content.nodes[part].children.retain(|c| !matches!(c, Child::Node(id) if *id == notes));
+                content.nodes[part]
+                    .children
+                    .retain(|c| !matches!(c, Child::Node(id) if *id == notes));
             }
             paragraphs(&content, part, out)?;
             content.nodes[part].children = saved;
@@ -533,7 +605,10 @@ fn odf(parts: &mut Parts, extension: &str, out: &mut dyn Sink) -> Result<(), Sto
 }
 
 fn column_number(letters: &str) -> f64 {
-    letters.chars().fold(0.0, |n, c| n * 26.0 + f64::from(c as u32 - 64)) - 1.0
+    letters
+        .chars()
+        .fold(0.0, |n, c| n * 26.0 + f64::from(c as u32 - 64))
+        - 1.0
 }
 
 fn xlsx(parts: &mut Parts, out: &mut dyn Sink) -> Result<(), Stop> {
@@ -544,7 +619,10 @@ fn xlsx(parts: &mut Parts, out: &mut dyn Sink) -> Result<(), Stop> {
     let workbook_part_path = |part: &str| -> String {
         let target = rels
             .iter()
-            .find(|(_, rel)| rel.get("Type").is_some_and(|t| t.ends_with(&format!("/{part}"))))
+            .find(|(_, rel)| {
+                rel.get("Type")
+                    .is_some_and(|t| t.ends_with(&format!("/{part}")))
+            })
             .and_then(|(_, rel)| rel.get("Target").map(str::to_owned))
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| format!("{part}.xml"));
@@ -552,25 +630,35 @@ fn xlsx(parts: &mut Parts, out: &mut dyn Sink) -> Result<(), Stop> {
     };
     let is_true = |value: Option<&str>| {
         matches!(
-            value.unwrap_or("").trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n')),
+            value
+                .unwrap_or("")
+                .trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n')),
             "1" | "true"
         )
     };
     let date_system = if is_true(
-        first(&workbook, 0, &["workbookPr"], &[]).and_then(|n| workbook.nodes[n].attrs.get("date1904")),
+        first(&workbook, 0, &["workbookPr"], &[])
+            .and_then(|n| workbook.nodes[n].attrs.get("date1904")),
     ) {
         "1904"
     } else {
         "1900"
     };
     let styles_path = workbook_part_path("styles");
-    let styles = if parts.has(&styles_path) { Some(parts.read(&styles_path)?) } else { None };
+    let styles = if parts.has(&styles_path) {
+        Some(parts.read(&styles_path)?)
+    } else {
+        None
+    };
     let mut custom_formats: Vec<(Option<String>, Option<String>)> = Vec::new();
     let mut formats: Vec<Option<String>> = Vec::new();
     if let Some(styles) = &styles {
         for node in all(styles, 0, &["numFmt"], &["dxfs", "dxf"]) {
             let id = normalize_number_format_id(styles.nodes[node].attrs.get("numFmtId"));
-            let code = styles.nodes[node].attrs.get("formatCode").map(str::to_owned);
+            let code = styles.nodes[node]
+                .attrs
+                .get("formatCode")
+                .map(str::to_owned);
             match custom_formats.iter_mut().find(|(key, _)| *key == id) {
                 Some(entry) => entry.1 = code,
                 None => custom_formats.push((id, code)),
@@ -584,15 +672,23 @@ fn xlsx(parts: &mut Parts, out: &mut dyn Sink) -> Result<(), Stop> {
         }
     }
     let shared_path = workbook_part_path("sharedStrings");
-    let shared = if parts.has(&shared_path) { Some(parts.read_text(&shared_path)?) } else { None };
-    let strings: Vec<usize> = shared.as_ref().map(|s| all(s, 0, &["si"], &[])).unwrap_or_default();
+    let shared = if parts.has(&shared_path) {
+        Some(parts.read_text(&shared_path)?)
+    } else {
+        None
+    };
+    let strings: Vec<usize> = shared
+        .as_ref()
+        .map(|s| all(s, 0, &["si"], &[]))
+        .unwrap_or_default();
     let populated_strings: Vec<bool> = match &shared {
         Some(s) => strings.iter().map(|si| has_xstring_text(s, *si)).collect(),
         None => Vec::new(),
     };
     let string_index = |raw: &str| -> Option<usize> {
         let n = js_number(raw);
-        (n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n < strings.len() as f64).then_some(n as usize)
+        (n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n < strings.len() as f64)
+            .then_some(n as usize)
     };
     for sheet in all(&workbook, 0, &["sheet"], &[]) {
         let sheet_name = match workbook.nodes[sheet].attrs.get("name") {
@@ -602,7 +698,10 @@ fn xlsx(parts: &mut Parts, out: &mut dyn Sink) -> Result<(), Stop> {
         };
         text_part(out, format!("\n## Sheet: {sheet_name}\n"))?;
         let attrs = &workbook.nodes[sheet].attrs;
-        let id = attrs.get("r:id").or_else(|| attrs.get("id")).unwrap_or("undefined");
+        let id = attrs
+            .get("r:id")
+            .or_else(|| attrs.get("id"))
+            .unwrap_or("undefined");
         let target = rels
             .iter()
             .find(|(key, _)| key == id)
@@ -624,9 +723,23 @@ fn xlsx(parts: &mut Parts, out: &mut dyn Sink) -> Result<(), Stop> {
                 };
                 let min = js_number(attrs.get("min").unwrap_or("x"));
                 let max = js_number(attrs.get("max").unwrap_or("x"));
-                let min = if attrs.get("min").is_none() { f64::NAN } else { min };
-                let max = if attrs.get("max").is_none() { f64::NAN } else { max };
-                if min.fract() != 0.0 || max.fract() != 0.0 || !min.is_finite() || !max.is_finite() || min < 1.0 || max < min {
+                let min = if attrs.get("min").is_none() {
+                    f64::NAN
+                } else {
+                    min
+                };
+                let max = if attrs.get("max").is_none() {
+                    f64::NAN
+                } else {
+                    max
+                };
+                if min.fract() != 0.0
+                    || max.fract() != 0.0
+                    || !min.is_finite()
+                    || !max.is_finite()
+                    || min < 1.0
+                    || max < min
+                {
                     continue;
                 }
                 let upper = max.min(column_limit as f64) as usize;
@@ -655,11 +768,15 @@ fn xlsx(parts: &mut Parts, out: &mut dyn Sink) -> Result<(), Stop> {
             let (value, raw) = v_raw(cell);
             match attrs.get("t") {
                 Some("s") => {
-                    let raw = raw.map(|r| js_trim(&r).to_owned()).filter(|r| !r.is_empty());
+                    let raw = raw
+                        .map(|r| js_trim(&r).to_owned())
+                        .filter(|r| !r.is_empty());
                     let Some(raw) = raw else {
                         return Ok(false);
                     };
-                    if shared.as_ref().is_some_and(|s| s.root().truncated) && js_number(&raw) >= strings.len() as f64 {
+                    if shared.as_ref().is_some_and(|s| s.root().truncated)
+                        && js_number(&raw) >= strings.len() as f64
+                    {
                         return Err(Stop::Truncation("XML node limit"));
                     }
                     Ok(string_index(&raw).is_some_and(|i| populated_strings[i]))
@@ -669,7 +786,9 @@ fn xlsx(parts: &mut Parts, out: &mut dyn Sink) -> Result<(), Stop> {
                     if value.is_some_and(|v| has_xstring_text(&worksheet, v)) {
                         return Ok(true);
                     }
-                    Ok(all(&worksheet, cell, &["f"], &[]).into_iter().any(|f| has_cell_text(&worksheet, f)))
+                    Ok(all(&worksheet, cell, &["f"], &[])
+                        .into_iter()
+                        .any(|f| has_cell_text(&worksheet, f)))
                 }
             }
         };
@@ -693,7 +812,11 @@ fn xlsx(parts: &mut Parts, out: &mut dyn Sink) -> Result<(), Stop> {
                     .get("r")
                     .map(|r| r.chars().take_while(char::is_ascii_uppercase).collect())
                     .unwrap_or_default();
-                let column = if letters.is_empty() { next_column } else { column_number(&letters) };
+                let column = if letters.is_empty() {
+                    next_column
+                } else {
+                    column_number(&letters)
+                };
                 next_column = column + 1.0;
                 if !populated(cell)? {
                     continue;
@@ -737,7 +860,14 @@ fn xlsx(parts: &mut Parts, out: &mut dyn Sink) -> Result<(), Stop> {
                     xstring_text(&worksheet, cell, &mut values);
                     inline_cell(out, values)?;
                 } else if kind == Some("b") && matches!(js_trim(&raw), "0" | "1") {
-                    inline_cell(out, vec![if js_trim(&raw) == "1" { "true".into() } else { "false".into() }])?;
+                    inline_cell(
+                        out,
+                        vec![if js_trim(&raw) == "1" {
+                            "true".into()
+                        } else {
+                            "false".into()
+                        }],
+                    )?;
                 } else {
                     if let Some(value) = value.filter(|v| has_xstring_text(&worksheet, *v)) {
                         let mut values = Vec::new();
@@ -757,7 +887,9 @@ fn xlsx(parts: &mut Parts, out: &mut dyn Sink) -> Result<(), Stop> {
                         .or_else(|| column_styles.get(column).cloned().flatten())
                         .unwrap_or_else(|| "0".into());
                     let style_index = js_number(&style);
-                    let format_id = (style_index.is_finite() && style_index >= 0.0 && style_index.fract() == 0.0)
+                    let format_id = (style_index.is_finite()
+                        && style_index >= 0.0
+                        && style_index.fract() == 0.0)
                         .then(|| formats.get(style_index as usize).cloned().flatten())
                         .flatten();
                     let format = format_id.as_ref().and_then(|id| {
@@ -768,14 +900,22 @@ fn xlsx(parts: &mut Parts, out: &mut dyn Sink) -> Result<(), Stop> {
                     });
                     if matches!(kind, None | Some("n"))
                         && !js_trim(&raw).is_empty()
-                        && let Some(format_id) = format_id.as_ref().filter(|id| !id.is_empty() && *id != "0")
-                        && format.as_ref().is_none_or(|f| f.to_lowercase() != "general")
+                        && let Some(format_id) =
+                            format_id.as_ref().filter(|id| !id.is_empty() && *id != "0")
+                        && format
+                            .as_ref()
+                            .is_none_or(|f| f.to_lowercase() != "general")
                     {
                         let shown = match format.as_deref() {
                             Some(f) if !f.is_empty() => format!("; format={f}"),
                             _ => String::new(),
                         };
-                        text_part(out, format!(" [Excel numFmtId={format_id}{shown}; date system {date_system}]"))?;
+                        text_part(
+                            out,
+                            format!(
+                                " [Excel numFmtId={format_id}{shown}; date system {date_system}]"
+                            ),
+                        )?;
                     }
                 }
             }
@@ -789,7 +929,10 @@ fn xlsx(parts: &mut Parts, out: &mut dyn Sink) -> Result<(), Stop> {
     Ok(())
 }
 
-fn slide_relationship_id(attrs: &super::tree::Attrs, inherited: &super::tree::Attrs) -> Option<String> {
+fn slide_relationship_id(
+    attrs: &super::tree::Attrs,
+    inherited: &super::tree::Attrs,
+) -> Option<String> {
     for (name, value) in &attrs.0 {
         let Some(prefix) = name.strip_suffix(":id") else {
             continue;
@@ -806,7 +949,10 @@ fn slide_relationship_id(attrs: &super::tree::Attrs, inherited: &super::tree::At
             return Some(value.clone());
         }
     }
-    attrs.get("r:id").or_else(|| attrs.get("id")).map(str::to_owned)
+    attrs
+        .get("r:id")
+        .or_else(|| attrs.get("id"))
+        .map(str::to_owned)
 }
 
 fn first_slide_number(value: Option<&str>) -> i64 {
@@ -819,7 +965,11 @@ fn first_slide_number(value: Option<&str>) -> i64 {
         return 1;
     }
     let number = js_number(trimmed);
-    if (-2_147_483_648.0..=2_147_483_647.0).contains(&number) { number as i64 } else { 1 }
+    if (-2_147_483_648.0..=2_147_483_647.0).contains(&number) {
+        number as i64
+    } else {
+        1
+    }
 }
 
 fn pptx(parts: &mut Parts, out: &mut dyn Sink) -> Result<(), Stop> {
@@ -828,22 +978,35 @@ fn pptx(parts: &mut Parts, out: &mut dyn Sink) -> Result<(), Stop> {
     let rels = parts.relations(&Parts::part_rels(&presentation_path))?;
     let tree = parts.read(&presentation_path)?;
     let presentation = children(&tree, 0).first().copied();
-    let slide_list = presentation.and_then(|p| children(&tree, p).into_iter().find(|c| tree.nodes[*c].name == "sldIdLst"));
-    let mut inherited = presentation.map(|p| tree.nodes[p].attrs.clone()).unwrap_or_default();
+    let slide_list = presentation.and_then(|p| {
+        children(&tree, p)
+            .into_iter()
+            .find(|c| tree.nodes[*c].name == "sldIdLst")
+    });
+    let mut inherited = presentation
+        .map(|p| tree.nodes[p].attrs.clone())
+        .unwrap_or_default();
     if let Some(list) = slide_list {
         for (key, value) in &tree.nodes[list].attrs.0 {
             inherited.set(key, value);
         }
     }
-    let offset = first_slide_number(presentation.and_then(|p| tree.nodes[p].attrs.get("firstSlideNum"))) - 1;
+    let offset =
+        first_slide_number(presentation.and_then(|p| tree.nodes[p].attrs.get("firstSlideNum"))) - 1;
     let mut index: i64 = 0;
     let slides: Vec<usize> = slide_list
-        .map(|list| children(&tree, list).into_iter().filter(|c| tree.nodes[*c].name == "sldId").collect())
+        .map(|list| {
+            children(&tree, list)
+                .into_iter()
+                .filter(|c| tree.nodes[*c].name == "sldId")
+                .collect()
+        })
         .unwrap_or_default();
     for slide in slides {
         index += 1;
         text_part(out, format!("\n\n## Slide {index}\n"))?;
-        let id = slide_relationship_id(&tree.nodes[slide].attrs, &inherited).unwrap_or_else(|| "undefined".into());
+        let id = slide_relationship_id(&tree.nodes[slide].attrs, &inherited)
+            .unwrap_or_else(|| "undefined".into());
         let target = rels
             .iter()
             .find(|(key, _)| *key == id)
@@ -861,7 +1024,8 @@ fn pptx(parts: &mut Parts, out: &mut dyn Sink) -> Result<(), Stop> {
             }
             for run in children(&slide_part, field) {
                 if slide_part.nodes[run].name == "t" && slide_part.joined_equals(run, "<number>") {
-                    slide_part.nodes[run].children = vec![Child::Text((index + offset).to_string())];
+                    slide_part.nodes[run].children =
+                        vec![Child::Text((index + offset).to_string())];
                 }
             }
         }
@@ -875,13 +1039,16 @@ fn pptx(parts: &mut Parts, out: &mut dyn Sink) -> Result<(), Stop> {
         for rel in all(&rels_tree, 0, &["Relationship"], &[]) {
             let attrs = &rels_tree.nodes[rel].attrs;
             let target = attrs.get("Target").filter(|t| !t.is_empty());
-            if !attrs.get("Type").is_some_and(|t| t.ends_with("/notesSlide"))
+            if !attrs
+                .get("Type")
+                .is_some_and(|t| t.ends_with("/notesSlide"))
                 || attrs.get("TargetMode") == Some("External")
                 || target.is_none()
             {
                 continue;
             }
-            let notes_name = resolve_from(&format!("/{}", posix_dirname(&name)), target.unwrap_or(""));
+            let notes_name =
+                resolve_from(&format!("/{}", posix_dirname(&name)), target.unwrap_or(""));
             let mut notes_page = parts.read(&notes_name)?;
             remove_notes_page_placeholders(&mut notes_page, 0);
             if !has_cell_text(&notes_page, 0) {
@@ -897,7 +1064,8 @@ fn pptx(parts: &mut Parts, out: &mut dyn Sink) -> Result<(), Stop> {
 /// Returns `false` when the package is missing and the notes were already written.
 fn epub(parts: &mut Parts, out: &mut dyn Sink) -> Result<bool, Stop> {
     let container = parts.read("META-INF/container.xml")?;
-    let rootfile_attrs = first(&container, 0, &["rootfile"], &[]).map(|r| container.nodes[r].attrs.clone());
+    let rootfile_attrs =
+        first(&container, 0, &["rootfile"], &[]).map(|r| container.nodes[r].attrs.clone());
     let Some(mut rootfile) = rootfile_attrs
         .as_ref()
         .and_then(|a| a.get("full-path").map(str::to_owned))
@@ -916,7 +1084,9 @@ fn epub(parts: &mut Parts, out: &mut dyn Sink) -> Result<bool, Stop> {
         .and_then(|a| a.get("media-type"))
         .map(|m| js_trim(m).to_lowercase());
     let lazy_package = |parts: &Parts, name: &str| {
-        media_type.as_deref().is_none_or(|m| m.is_empty() || m == "application/oebps-package+xml")
+        media_type
+            .as_deref()
+            .is_none_or(|m| m.is_empty() || m == "application/oebps-package+xml")
             && parts.others.contains_key(name)
     };
     if let Some(decoded) = decode_uri_component(&rootfile) {
@@ -944,7 +1114,10 @@ fn epub(parts: &mut Parts, out: &mut dyn Sink) -> Result<bool, Stop> {
     }
     let item = |id: Option<&str>| {
         let id = id.unwrap_or("undefined");
-        items.iter().find(|(key, _)| key == id).map(|(_, attrs)| attrs.clone())
+        items
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, attrs)| attrs.clone())
     };
     let mut index = 0;
     for reference in all(&package, 0, &["itemref"], &[]) {
@@ -955,8 +1128,14 @@ fn epub(parts: &mut Parts, out: &mut dyn Sink) -> Result<bool, Stop> {
         let mut is_text_document = false;
         while let Some(current) = source.clone() {
             let mime = current.get("media-type").map(|m| js_trim(m).to_lowercase());
-            is_text_document = matches!(mime.as_deref(), Some("application/xhtml+xml" | "image/svg+xml"));
-            let fallback = current.get("fallback").filter(|f| !f.is_empty()).map(str::to_owned);
+            is_text_document = matches!(
+                mime.as_deref(),
+                Some("application/xhtml+xml" | "image/svg+xml")
+            );
+            let fallback = current
+                .get("fallback")
+                .filter(|f| !f.is_empty())
+                .map(str::to_owned);
             let href = current.get("href").filter(|h| !h.is_empty());
             let Some(fallback) = fallback else {
                 break;
@@ -970,7 +1149,11 @@ fn epub(parts: &mut Parts, out: &mut dyn Sink) -> Result<bool, Stop> {
             }
             source = item(Some(&fallback));
         }
-        let Some(href) = source.as_ref().and_then(|s| s.get("href").map(str::to_owned)).filter(|h| !h.is_empty()) else {
+        let Some(href) = source
+            .as_ref()
+            .and_then(|s| s.get("href").map(str::to_owned))
+            .filter(|h| !h.is_empty())
+        else {
             parts.skip(&format!("chapter {index}"));
             continue;
         };

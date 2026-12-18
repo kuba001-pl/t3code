@@ -18,7 +18,9 @@ pub struct Starts(Mutex<HashMap<String, Start>>);
 
 impl Starts {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Start>> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Registers a start; the returned notify fires when an interrupt cancels it.

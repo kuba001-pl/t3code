@@ -145,7 +145,8 @@ fn group_end(source: &[u8], start: usize, outer_depth: usize) -> Option<usize> {
                 }
                 let mut j = i + 4;
                 let number_start = j;
-                if source.get(j) == Some(&b'-') && source.get(j + 1).is_some_and(u8::is_ascii_digit) {
+                if source.get(j) == Some(&b'-') && source.get(j + 1).is_some_and(u8::is_ascii_digit)
+                {
                     j += 1;
                 }
                 while source.get(j).is_some_and(u8::is_ascii_digit) {
@@ -163,7 +164,9 @@ fn group_end(source: &[u8], start: usize, outer_depth: usize) -> Option<usize> {
                         _ => return None,
                     }
                 };
-                i = j + usize::try_from(size).unwrap_or(usize::MAX - j).min(usize::MAX - j);
+                i = j + usize::try_from(size)
+                    .unwrap_or(usize::MAX - j)
+                    .min(usize::MAX - j);
             }
             _ => i += 1,
         }
@@ -280,8 +283,23 @@ fn symbol(name: &str) -> Option<&'static str> {
 }
 
 const SKIPPED: &[&str] = &[
-    "fonttbl", "colortbl", "stylesheet", "info", "pict", "object", "fldinst", "sp", "shprslt",
-    "header", "headerf", "headerl", "headerr", "footer", "footerf", "footerl", "footerr",
+    "fonttbl",
+    "colortbl",
+    "stylesheet",
+    "info",
+    "pict",
+    "object",
+    "fldinst",
+    "sp",
+    "shprslt",
+    "header",
+    "headerf",
+    "headerl",
+    "headerr",
+    "footer",
+    "footerf",
+    "footerl",
+    "footerr",
 ];
 
 /// UTF-16 units from `\u`, so a surrogate pair split over two controls joins as in JavaScript.
@@ -323,8 +341,7 @@ impl Units<'_> {
             };
         }
         self.flush_high()?;
-        self.out
-            .put(Part::Text(String::from_utf16_lossy(&[unit])))
+        self.out.put(Part::Text(String::from_utf16_lossy(&[unit])))
     }
 }
 
@@ -403,7 +420,10 @@ fn rtf_parts(source: &[u8], out: &mut Units<'_>) -> Result<(), Stop> {
     macro_rules! flush {
         () => {
             if !encoded.is_empty() {
-                let decoder = fonts.get(&key(state.font)).copied().unwrap_or(state.decoder);
+                let decoder = fonts
+                    .get(&key(state.font))
+                    .copied()
+                    .unwrap_or(state.decoder);
                 let text = decoder.decode(&encoded);
                 encoded.clear();
                 out.text(text)?;
@@ -469,16 +489,21 @@ fn rtf_parts(source: &[u8], out: &mut Units<'_>) -> Result<(), Stop> {
                 if fallback != 0.0 {
                     fallback -= 1.0;
                 } else if !hidden(&state) {
-                    let byte = u8::from_str_radix(std::str::from_utf8(&rest[1..3]).unwrap_or("0"), 16)
-                        .unwrap_or(0);
+                    let byte =
+                        u8::from_str_radix(std::str::from_utf8(&rest[1..3]).unwrap_or("0"), 16)
+                            .unwrap_or(0);
                     emit_byte!(byte);
                 }
                 i += 3;
             } else if letters > 0 {
-                let control = std::str::from_utf8(&rest[..letters]).unwrap_or("").to_owned();
+                let control = std::str::from_utf8(&rest[..letters])
+                    .unwrap_or("")
+                    .to_owned();
                 let mut length = letters;
                 let mut digits_start = length;
-                if rest.get(length) == Some(&b'-') && rest.get(length + 1).is_some_and(u8::is_ascii_digit) {
+                if rest.get(length) == Some(&b'-')
+                    && rest.get(length + 1).is_some_and(u8::is_ascii_digit)
+                {
                     length += 1;
                 }
                 let has_number = rest.get(length).is_some_and(u8::is_ascii_digit);
@@ -499,7 +524,9 @@ fn rtf_parts(source: &[u8], out: &mut Units<'_>) -> Result<(), Stop> {
                     length += 1;
                 }
                 i += length;
-                let safe = |v: f64| v.is_finite() && v.fract() == 0.0 && v.abs() <= 9_007_199_254_740_991.0;
+                let safe = |v: f64| {
+                    v.is_finite() && v.fract() == 0.0 && v.abs() <= 9_007_199_254_740_991.0
+                };
                 if control == "bin" {
                     if !safe(value) || value < 0.0 {
                         return Err(Stop::Fail("Invalid RTF binary length".into()));
@@ -513,7 +540,9 @@ fn rtf_parts(source: &[u8], out: &mut Units<'_>) -> Result<(), Stop> {
                 }
                 flush!();
                 if control == "upr" {
-                    if let Some((body, end)) = unicode_destination(source, i + 1, stack.len(), verified_through) {
+                    if let Some((body, end)) =
+                        unicode_destination(source, i + 1, stack.len(), verified_through)
+                    {
                         open_group!();
                         verified_through = end;
                         i = body;
@@ -580,13 +609,28 @@ fn rtf_parts(source: &[u8], out: &mut Units<'_>) -> Result<(), Stop> {
                     state.uc = value;
                 } else if control == "u" {
                     if !hidden(&state) {
-                        let code = if value.is_nan() { 0.0 } else if value < 0.0 { value + 65536.0 } else { value };
+                        let code = if value.is_nan() {
+                            0.0
+                        } else if value < 0.0 {
+                            value + 65536.0
+                        } else {
+                            value
+                        };
                         let unit = (code.trunc().rem_euclid(65536.0)) as u16;
                         out.unit(unit)?;
                     }
                     fallback = state.uc;
-                } else if !hidden(&state) && matches!(control.as_str(), "par" | "line" | "sect" | "page" | "column") {
-                    let text = if state.in_table && matches!(control.as_str(), "par" | "line") { " " } else { "\n" };
+                } else if !hidden(&state)
+                    && matches!(
+                        control.as_str(),
+                        "par" | "line" | "sect" | "page" | "column"
+                    )
+                {
+                    let text = if state.in_table && matches!(control.as_str(), "par" | "line") {
+                        " "
+                    } else {
+                        "\n"
+                    };
                     out.text(text.into())?;
                 } else if !hidden(&state) && control == "tab" {
                     out.text("\t".into())?;
@@ -596,7 +640,9 @@ fn rtf_parts(source: &[u8], out: &mut Units<'_>) -> Result<(), Stop> {
                     out.text("\t".into())?;
                 } else if !state.skip && control == "nestcell" {
                     out.part(Part::RtfNestedCellEnd)?;
-                } else if !hidden(&state) && let Some(symbol) = symbol(&control) {
+                } else if !hidden(&state)
+                    && let Some(symbol) = symbol(&control)
+                {
                     out.text(symbol.into())?;
                 }
             } else {

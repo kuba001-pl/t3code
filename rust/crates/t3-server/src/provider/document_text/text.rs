@@ -11,20 +11,14 @@ use super::{MAX_OUTPUT, Part, Sink, Stop};
 pub fn is_js_space(c: char) -> bool {
     matches!(
         c,
-        '\t' | '\n'
-            | '\u{0B}'
-            | '\u{0C}'
-            | '\r'
-            | ' '
-            | '\u{A0}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200A}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202F}'
-            | '\u{205F}'
-            | '\u{3000}'
-            | '\u{FEFF}'
+        '\t' | '\n' | '\u{0B}' | '\u{0C}' | '\r' | ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
     )
 }
 
@@ -84,9 +78,9 @@ pub fn js_number(text: &str) -> f64 {
     for (prefix, radix) in [("0x", 16), ("0o", 8), ("0b", 2)] {
         if let Some(digits) = lower.strip_prefix(prefix) {
             return if !digits.is_empty() && digits.chars().all(|c| c.is_digit(radix)) {
-                digits
-                    .chars()
-                    .fold(0.0, |n, c| n * f64::from(radix) + f64::from(c.to_digit(radix).unwrap_or(0)))
+                digits.chars().fold(0.0, |n, c| {
+                    n * f64::from(radix) + f64::from(c.to_digit(radix).unwrap_or(0))
+                })
             } else {
                 f64::NAN
             };
@@ -130,7 +124,9 @@ pub fn js_integer(text: &str) -> Option<i64> {
         return None;
     }
     let value = js_number(trimmed);
-    value.is_finite().then(|| value.clamp(i64::MIN as f64, i64::MAX as f64) as i64)
+    value
+        .is_finite()
+        .then(|| value.clamp(i64::MIN as f64, i64::MAX as f64) as i64)
 }
 
 /// `children(node)`: the element children.
@@ -308,17 +304,16 @@ pub fn separate_ruby_readings(tree: &mut Tree, ruby: usize) {
             continue;
         }
         let rtc = node.name == "rtc";
-        if rtc
-            && node
-                .children
-                .iter()
-                .any(|child| is_fallback(Some(child)))
-        {
+        if rtc && node.children.iter().any(|child| is_fallback(Some(child))) {
             continue;
         }
         let before = index > 0 && is_fallback(parts.get(index - 1));
         let after = is_fallback(parts.get(index + 1));
-        if if rtc { before && after } else { before || after } {
+        if if rtc {
+            before && after
+        } else {
+            before || after
+        } {
             continue;
         }
         bracket.push(*id);
@@ -335,7 +330,11 @@ fn word_skipped_columns(tree: &Tree, row: usize) -> f64 {
     match before {
         Some(before) if !before.is_empty() => {
             let parsed = js_parse_int(&before);
-            if parsed.is_nan() || parsed == 0.0 { 0.0 } else { parsed.max(0.0) }
+            if parsed.is_nan() || parsed == 0.0 {
+                0.0
+            } else {
+                parsed.max(0.0)
+            }
         }
         _ => 0.0,
     }
@@ -347,7 +346,11 @@ fn word_column_span(tree: &Tree, properties: Option<usize>) -> f64 {
     match span {
         Some(span) if !span.is_empty() => {
             let parsed = js_parse_int(&span);
-            if parsed.is_nan() || parsed == 0.0 { 1.0 } else { parsed.max(1.0) }
+            if parsed.is_nan() || parsed == 0.0 {
+                1.0
+            } else {
+                parsed.max(1.0)
+            }
         }
         _ => 1.0,
     }
@@ -358,8 +361,12 @@ fn word_column_span(tree: &Tree, properties: Option<usize>) -> f64 {
 pub fn mark_word_merge_continuations(tree: &mut Tree, table: usize) {
     let mut previous: Vec<(f64, f64)> = Vec::new();
     let mut current: Vec<(f64, f64)> = Vec::new();
-    let get = |map: &Vec<(f64, f64)>, key: f64| map.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
-    let set = |map: &mut Vec<(f64, f64)>, key: f64, value: f64| match map.iter_mut().find(|(k, _)| *k == key) {
+    let get =
+        |map: &Vec<(f64, f64)>, key: f64| map.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+    let set = |map: &mut Vec<(f64, f64)>, key: f64, value: f64| match map
+        .iter_mut()
+        .find(|(k, _)| *k == key)
+    {
         Some(entry) => entry.1 = value,
         None => map.push((key, value)),
     };
@@ -472,7 +479,7 @@ pub fn omit_word_field_codes(tree: &mut Tree, story: usize) {
             } else {
                 match tree.nodes[id].attrs.get("fldCharType") {
                     Some("separate") => {
-                        let value = code.len().checked_sub(2).map_or(false, |i| code[i]);
+                        let value = code.len().checked_sub(2).is_some_and(|i| code[i]);
                         if let Some(last) = code.last_mut() {
                             *last = value;
                         }
@@ -594,8 +601,16 @@ fn heading_level(tree: &Tree, child: usize) -> Result<f64, Stop> {
     let node = &tree.nodes[child];
     if node.name == "h" {
         let level = js_number(node.attrs.get("outline-level").unwrap_or("x"));
-        let level = if node.attrs.get("outline-level").is_none() { f64::NAN } else { level };
-        return Ok(if level.is_nan() || level == 0.0 { 1.0 } else { level });
+        let level = if node.attrs.get("outline-level").is_none() {
+            f64::NAN
+        } else {
+            level
+        };
+        return Ok(if level.is_nan() || level == 0.0 {
+            1.0
+        } else {
+            level
+        });
     }
     if is_xhtml_heading(&node.name) {
         return Ok(js_number(&node.name[1..2]));
@@ -657,7 +672,10 @@ pub fn paragraphs(tree: &Tree, id: usize, out: &mut dyn Sink) -> Result<(), Stop
             out.put(Part::ThematicBreak)?;
             let xhtml_heading = is_xhtml_heading(name);
             let level = heading_level(tree, child)?;
-            if level != 0.0 && !level.is_nan() && (!xhtml_heading || has_xhtml_heading_text(tree, child)?) {
+            if level != 0.0
+                && !level.is_nan()
+                && (!xhtml_heading || has_xhtml_heading_text(tree, child)?)
+            {
                 let count = level.min(6.0);
                 if count < 0.0 {
                     return Err(Stop::Fail("Invalid count value".into()));
@@ -670,7 +688,14 @@ pub fn paragraphs(tree: &Tree, id: usize, out: &mut dyn Sink) -> Result<(), Stop
             && (c.epub_block
                 || matches!(
                     name,
-                    "blockquote" | "figure" | "figcaption" | "aside" | "address" | "header" | "footer" | "article"
+                    "blockquote"
+                        | "figure"
+                        | "figcaption"
+                        | "aside"
+                        | "address"
+                        | "header"
+                        | "footer"
+                        | "article"
                 ))
         {
             out.put(Part::LineStart)?;
@@ -705,7 +730,9 @@ pub fn odf_value(tree: &Tree, cell: usize) -> String {
             .unwrap_or("")
             .to_owned()
     };
-    let kind = attrs.get("office:value-type").or_else(|| attrs.get("value-type"));
+    let kind = attrs
+        .get("office:value-type")
+        .or_else(|| attrs.get("value-type"));
     match kind {
         Some("void") => String::new(),
         Some("string") => attr("string-value"),
@@ -740,7 +767,9 @@ fn drawing_merge_covered(tree: &Tree, cell: usize) -> bool {
 
 fn covered(tree: &Tree, cell: usize) -> bool {
     let node = &tree.nodes[cell];
-    node.name == "covered-table-cell" || node.word_merge_covered || drawing_merge_covered(tree, cell)
+    node.name == "covered-table-cell"
+        || node.word_merge_covered
+        || drawing_merge_covered(tree, cell)
 }
 
 pub fn has_cell_text(tree: &Tree, cell: usize) -> bool {
@@ -799,7 +828,11 @@ fn epub_table(tree: &Tree, id: usize, out: &mut dyn Sink) -> Result<(), Stop> {
         if row_group {
             occupied_until.fill(0);
         }
-        let rows = if row_group { children(tree, part) } else { vec![part] };
+        let rows = if row_group {
+            children(tree, part)
+        } else {
+            vec![part]
+        };
         for row in rows {
             if tree.nodes[row].name != "tr" {
                 continue;
@@ -810,7 +843,9 @@ fn epub_table(tree: &Tree, id: usize, out: &mut dyn Sink) -> Result<(), Stop> {
                 .filter(|cell| matches!(tree.nodes[*cell].name.as_str(), "td" | "th"))
                 .map(|cell| (cell, epub_span(tree.nodes[cell].attrs.get("rowspan"))))
                 .collect();
-            let last_text = cells.iter().rposition(|(cell, _)| has_cell_text(tree, *cell));
+            let last_text = cells
+                .iter()
+                .rposition(|(cell, _)| has_cell_text(tree, *cell));
             if last_text.is_some() {
                 row_count += 1;
                 if row_count > 10_000 {
@@ -832,7 +867,8 @@ fn epub_table(tree: &Tree, id: usize, out: &mut dyn Sink) -> Result<(), Stop> {
                     while occupied_until.get(column).copied().unwrap_or(0) > row_index {
                         column += 1;
                     }
-                    let width = epub_span(tree.nodes[*cell].attrs.get("colspan")).clamp(1, 1000) as usize;
+                    let width =
+                        epub_span(tree.nodes[*cell].attrs.get("colspan")).clamp(1, 1000) as usize;
                     let end_column = column + width;
                     let in_bounds = column < occupied_until.len();
                     if !in_bounds && has_cell_text(tree, *cell) {
@@ -887,14 +923,20 @@ pub fn table(tree: &Tree, id: usize, out: &mut dyn Sink) -> Result<(), Stop> {
     }
     let mut row_count = 0;
     for row in all(tree, id, &["tr", "table-row"], &["caption"]) {
-        let mut cells = all(tree, row, &["tc", "table-cell", "covered-table-cell", "td", "th"], &[]);
+        let mut cells = all(
+            tree,
+            row,
+            &["tc", "table-cell", "covered-table-cell", "td", "th"],
+            &[],
+        );
         while cells.last().is_some_and(|cell| !has_cell_text(tree, *cell)) {
             cells.pop();
         }
         if cells.is_empty() {
             continue;
         }
-        let repeat = repeat_count(tree.nodes[row].attrs.get("number-rows-repeated"), 1).map_err(Stop::Fail)?;
+        let repeat = repeat_count(tree.nodes[row].attrs.get("number-rows-repeated"), 1)
+            .map_err(Stop::Fail)?;
         let skipped = if tree.nodes[row].name == "tr" {
             word_skipped_columns(tree, row)
         } else {

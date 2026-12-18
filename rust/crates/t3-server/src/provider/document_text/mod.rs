@@ -21,7 +21,9 @@ use std::time::{Duration, Instant};
 
 pub const MAX_INPUT: u64 = 16 * 1024 * 1024;
 pub const MAX_OUTPUT: usize = 1_000_000;
-const EXTENSIONS: &[&str] = &["docx", "xlsx", "pptx", "odt", "ods", "odp", "rtf", "epub", "ipynb"];
+const EXTENSIONS: &[&str] = &[
+    "docx", "xlsx", "pptx", "odt", "ods", "odp", "rtf", "epub", "ipynb",
+];
 
 /// Why extraction stopped: a limit (the text so far is kept), a document the worker rejects
 /// (Node's exit 2), or a failure to read it that a retry may not repeat.
@@ -112,7 +114,9 @@ static SERVICE: LazyLock<Service> = LazyLock::new(|| Service {
 });
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 async fn run_extraction(path: PathBuf) -> Option<PathBuf> {
@@ -154,11 +158,14 @@ async fn run_extraction(path: PathBuf) -> Option<PathBuf> {
             return None;
         }
     };
-    let attempt = service.attempt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let attempt = service
+        .attempt
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut pending = sidecar.as_os_str().to_owned();
     pending.push(format!(".{attempt}.part"));
     let pending = PathBuf::from(pending);
-    let written = std::fs::write(&pending, text.as_bytes()).and_then(|()| std::fs::rename(&pending, &sidecar));
+    let written = std::fs::write(&pending, text.as_bytes())
+        .and_then(|()| std::fs::rename(&pending, &sidecar));
     let _ = std::fs::remove_file(&pending);
     written.ok().map(|()| sidecar)
 }

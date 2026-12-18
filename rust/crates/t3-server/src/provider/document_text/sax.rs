@@ -54,14 +54,8 @@ impl Reader<'_> {
     }
 
     fn starts_with(&self, text: &str) -> bool {
-        let mut index = self.i;
-        for c in text.chars() {
-            if self.chars.get(index) != Some(&c) {
-                return false;
-            }
-            index += 1;
-        }
-        true
+        let pattern: Vec<char> = text.chars().collect();
+        self.chars.get(self.i..self.i + pattern.len()) == Some(&pattern[..])
     }
 
     /// The next character with CR LF and CR read as LF.
@@ -171,10 +165,7 @@ pub fn parse(
     reader.skip_spaces();
     let mut at_start = reader.i == begin;
     let mut brackets: u8 = 0;
-    loop {
-        let Some(c) = reader.peek() else {
-            break;
-        };
+    while let Some(c) = reader.peek() {
         if c != '<' {
             if c == '&' {
                 reader.i += 1;
@@ -190,7 +181,11 @@ pub fn parse(
                 if c == '>' && brackets >= 2 && !tags.is_empty() {
                     return Err(fail("the string \"]]>\" is disallowed in char data."));
                 }
-                brackets = if c == ']' { brackets.saturating_add(1) } else { 0 };
+                brackets = if c == ']' {
+                    brackets.saturating_add(1)
+                } else {
+                    0
+                };
             }
             at_start = false;
             continue;
@@ -344,9 +339,8 @@ pub fn parse(
                         }
                         reader.i += 1;
                         reader.skip_spaces();
-                        let quote = match reader.peek() {
-                            Some(q @ ('"' | '\'')) => q,
-                            _ => return Err(fail("unquoted attribute value.")),
+                        let Some(quote @ ('"' | '\'')) = reader.peek() else {
+                            return Err(fail("unquoted attribute value."));
                         };
                         reader.i += 1;
                         let mut value = String::new();
@@ -368,7 +362,10 @@ pub fn parse(
                                 }
                             }
                         }
-                        if attributes.iter().any(|(existing, _)| *existing == attribute) {
+                        if attributes
+                            .iter()
+                            .any(|(existing, _)| *existing == attribute)
+                        {
                             return Err(fail(&format!("duplicate attribute: {attribute}.")));
                         }
                         attributes.push((attribute, value));

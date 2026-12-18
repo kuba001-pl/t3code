@@ -397,7 +397,11 @@ pub async fn prepare_command(
             answers
         } else {
             // `appendUserInputAttachmentPaths` names each document's text extract.
-            for attachment in claimed_by_question.values().filter_map(Value::as_array).flatten() {
+            for attachment in claimed_by_question
+                .values()
+                .filter_map(Value::as_array)
+                .flatten()
+            {
                 if let Some(path) = resolve_path(&dir, attachment).filter(|path| path.exists()) {
                     crate::provider::document_text::ensure(&path).await;
                 }

@@ -181,6 +181,7 @@ fn stream_text(text: &str) -> String {
 const STRING_SEQUENCE_INTRODUCERS: &[char] = &[']', 'P', 'X', '_', '^'];
 
 /// `escapeLength`: a complete escape sequence's length after `index`, or `None` if unfinished.
+#[allow(clippy::needless_range_loop)] // Lengths are cursor offsets, as in the TS source.
 fn escape_length(input: &[char], index: usize) -> Option<usize> {
     let next = *input.get(index + 1)?;
     if next == '\u{1b}' {
@@ -212,7 +213,11 @@ fn escape_length(input: &[char], index: usize) -> Option<usize> {
             }
             if c == '\u{1b}' {
                 let after = *input.get(cursor + 1)?;
-                return Some(if after == '\\' { cursor - index + 2 } else { cursor - index });
+                return Some(if after == '\\' {
+                    cursor - index + 2
+                } else {
+                    cursor - index
+                });
             }
         }
         return None;
@@ -253,15 +258,24 @@ fn saved_csi(line: &[char], index: usize) -> Option<(usize, String, bool, char)>
         _ => return None,
     }
     let params_start = at;
-    while line.get(at).is_some_and(|c| ('0'..='?').contains(c) || *c == '\0') {
+    while line
+        .get(at)
+        .is_some_and(|c| ('0'..='?').contains(c) || *c == '\0')
+    {
         at += 1;
     }
-    let params: String = line[params_start..at].iter().filter(|c| **c != '\0').collect();
+    let params: String = line[params_start..at]
+        .iter()
+        .filter(|c| **c != '\0')
+        .collect();
     let mut intermediates = false;
     if line.get(at).is_some_and(|c| (' '..='/').contains(c)) {
         intermediates = true;
         at += 1;
-        while line.get(at).is_some_and(|c| (' '..='/').contains(c) || *c == '\0') {
+        while line
+            .get(at)
+            .is_some_and(|c| (' '..='/').contains(c) || *c == '\0')
+        {
             at += 1;
         }
     }
@@ -359,7 +373,13 @@ fn replay_saved_line(text: &str, replay_edits: bool) -> Option<String> {
                 }
                 let mut split = params.splitn(3, ';');
                 let number = |part: Option<&str>| -> Option<f64> {
-                    part.map(|p| if p.is_empty() { 0.0 } else { p.parse::<f64>().unwrap_or(f64::NAN) })
+                    part.map(|p| {
+                        if p.is_empty() {
+                            0.0
+                        } else {
+                            p.parse::<f64>().unwrap_or(f64::NAN)
+                        }
+                    })
                 };
                 let first_param = number(split.next());
                 let second = number(split.next());
@@ -401,7 +421,7 @@ fn replay_saved_line(text: &str, replay_edits: bool) -> Option<String> {
                             dirty_end = dirty_end.min(boundary);
                         } else {
                             clear_boundary!(boundary);
-                            if !clear_range!(dirty_start.min(usize::MAX), dirty_end.min(boundary)) {
+                            if !clear_range!(dirty_start, dirty_end.min(boundary)) {
                                 return None;
                             }
                             if !clear_range!(cleared_prefix, boundary) {
@@ -593,16 +613,23 @@ fn lines(value: Option<&Value>) -> Vec<String> {
 
 fn output_text(value: Option<&Value>, stream: bool) -> String {
     let text = lines(value).concat();
-    if stream { stream_text(&text) } else { strip_vt(&text) }
+    if stream {
+        stream_text(&text)
+    } else {
+        strip_vt(&text)
+    }
 }
 
 fn readable(text: &str) -> bool {
-    text.chars().any(|c| !super::text::is_js_space(c) && c != '\0')
+    text.chars()
+        .any(|c| !super::text::is_js_space(c) && c != '\0')
 }
 
 fn stream_of(output: &Value) -> Option<(&str, &Value)> {
     let object = output.as_object()?;
-    if object.get("output_type").and_then(Value::as_str) != Some("stream") || object.contains_key("data") {
+    if object.get("output_type").and_then(Value::as_str) != Some("stream")
+        || object.contains_key("data")
+    {
         return None;
     }
     let name = object.get("name").and_then(Value::as_str)?;
@@ -693,7 +720,11 @@ pub fn notebook(source: &str, out: &mut dyn Sink) -> Result<(), Stop> {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let book: Value =
         serde_json::from_str(source).map_err(|_| Stop::Fail("Invalid notebook".into()))?;
-    let Some(cells) = book.get("cells").and_then(Value::as_array).filter(|_| book.is_object()) else {
+    let Some(cells) = book
+        .get("cells")
+        .and_then(Value::as_array)
+        .filter(|_| book.is_object())
+    else {
         return Err(Stop::Fail("Invalid notebook".into()));
     };
     for (index, cell) in cells.iter().enumerate() {
@@ -703,10 +734,11 @@ pub fn notebook(source: &str, out: &mut dyn Sink) -> Result<(), Stop> {
         let Some(object) = cell.as_object() else {
             continue;
         };
-        let kind = match object.get("cell_type").and_then(Value::as_str) {
-            Some(kind @ ("code" | "markdown" | "raw")) => kind,
-            _ => "markdown",
-        };
+        let kind = object
+            .get("cell_type")
+            .and_then(Value::as_str)
+            .filter(|kind| matches!(*kind, "code" | "markdown" | "raw"))
+            .unwrap_or("markdown");
         let outputs = object
             .get("outputs")
             .and_then(Value::as_array)

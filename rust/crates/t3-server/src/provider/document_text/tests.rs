@@ -45,7 +45,10 @@ fn zip(files: &[(&str, &str)]) -> Vec<u8> {
 }
 
 fn extract_bytes(extension: &str, bytes: &[u8]) -> Result<String, Stop> {
-    let mut file = tempfile::Builder::new().suffix(extension).tempfile().expect("temp file");
+    let mut file = tempfile::Builder::new()
+        .suffix(extension)
+        .tempfile()
+        .expect("temp file");
     file.write_all(bytes).expect("write");
     extract(file.path(), extension)
 }
@@ -71,7 +74,13 @@ fn a_word_document_reads_headings_tables_and_notes() {
 
 #[test]
 fn rtf_reads_code_pages_unicode_and_cells() {
-    let source = concat!("{", r"\rtf1\ansi\ansicpg1252{\fonttbl{\f0 Arial;}}\f0 caf\'e9 \", "u8364?", r"\par x\cell y\cell\row}").as_bytes();
+    let source = concat!(
+        "{",
+        r"\rtf1\ansi\ansicpg1252{\fonttbl{\f0 Arial;}}\f0 caf\'e9 \",
+        "u8364?",
+        r"\par x\cell y\cell\row}"
+    )
+    .as_bytes();
     assert_eq!(extract_bytes(".rtf", source).expect("text"), "café €\nx\ty");
 }
 
@@ -87,6 +96,11 @@ fn a_notebook_lists_cells_and_collapses_progress_bars() {
 #[test]
 fn malformed_parts_are_skipped_and_empty_documents_rejected() {
     let bytes = zip(&[("content.xml", "<office:document-content><p>")]);
-    assert!(matches!(extract_bytes(".odt", &bytes), Ok(text) if text.contains("Skipped document part: content.xml")));
-    assert!(matches!(extract_bytes(".rtf", b"not rtf"), Err(Stop::Fail(_))));
+    assert!(
+        matches!(extract_bytes(".odt", &bytes), Ok(text) if text.contains("Skipped document part: content.xml"))
+    );
+    assert!(matches!(
+        extract_bytes(".rtf", b"not rtf"),
+        Err(Stop::Fail(_))
+    ));
 }

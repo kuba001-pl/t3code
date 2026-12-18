@@ -12,7 +12,10 @@ const NOTEBOOK_OUTPUT_HEADING: &str = "Output:\n";
 const QUOTE_PAIRS: &[(char, char)] = &[('„', '“'), ('“', '”'), ('‚', '‘'), ('‘', '’')];
 
 fn quote_closer(mark: char) -> Option<char> {
-    QUOTE_PAIRS.iter().find(|(open, _)| *open == mark).map(|(_, close)| *close)
+    QUOTE_PAIRS
+        .iter()
+        .find(|(open, _)| *open == mark)
+        .map(|(_, close)| *close)
 }
 
 fn notebook_output_text(text: &str) -> bool {
@@ -98,7 +101,12 @@ impl Consumer {
         Ok(())
     }
 
-    fn notebook_cell(&mut self, heading: &str, source: &[String], outputs: &[String]) -> Result<(), Stop> {
+    fn notebook_cell(
+        &mut self,
+        heading: &str,
+        source: &[String],
+        outputs: &[String],
+    ) -> Result<(), Stop> {
         let padding = self.notebook_padding("\n\n");
         self.write_notebook(&format!("{padding}{heading}"))?;
         let mut first_source = true;
@@ -117,7 +125,11 @@ impl Consumer {
         for output in outputs {
             if pending.is_some() && notebook_output_text(u16_prefix(output, self.remaining)) {
                 let room = self.remaining.saturating_sub(u16_len(&heading));
-                let fitting = if u16_len(output) < room { output.as_str() } else { u16_prefix(output, room) };
+                let fitting = if u16_len(output) < room {
+                    output.as_str()
+                } else {
+                    u16_prefix(output, room)
+                };
                 if !notebook_output_text(fitting) {
                     return Err(Stop::Truncation("Output budget"));
                 }
@@ -174,7 +186,11 @@ fn boundary_end(extension: &str, text: &str) -> bool {
         regex::Regex::new(r#"[\p{L}\p{M}\p{N}_\p{Sentence_Terminal}\p{Pe}\p{Pf},;:…]['"]?$"#)
             .expect("boundary")
     });
-    if extension == ".epub" { EPUB.is_match(text) } else { OTHER.is_match(text) }
+    if extension == ".epub" {
+        EPUB.is_match(text)
+    } else {
+        OTHER.is_match(text)
+    }
 }
 
 fn word_start(c: char) -> bool {
@@ -202,7 +218,9 @@ impl Sink for Consumer {
             Part::RtfNoteEnd => {
                 let content = self.rtf_note.take().unwrap_or_default();
                 let trimmed = js_trim_end(&content).len();
-                let bom = content.rfind('\u{feff}').map_or(0, |at| at + '\u{feff}'.len_utf8());
+                let bom = content
+                    .rfind('\u{feff}')
+                    .map_or(0, |at| at + '\u{feff}'.len_utf8());
                 let end = trimmed.max(bom);
                 if end == 0 {
                     return Ok(());
@@ -223,7 +241,10 @@ impl Sink for Consumer {
                 return Ok(());
             }
             Part::CellEnd => {
-                let pending = self.pending_thematic_break.take().map_or(0, |p| u16_len(&p));
+                let pending = self
+                    .pending_thematic_break
+                    .take()
+                    .map_or(0, |p| u16_len(&p));
                 self.remaining = self.remaining.saturating_sub(pending);
                 self.cell_depth -= 1;
                 if self.cell_depth > 0 && self.started {
@@ -279,7 +300,11 @@ impl Sink for Consumer {
                 return Ok(());
             }
             let starts_line = raw.trim_start_matches([' ', '\t']).starts_with('\n');
-            raw = if has_content && !starts_line { format!("\n{next}") } else { next };
+            raw = if has_content && !starts_line {
+                format!("\n{next}")
+            } else {
+                next
+            };
         }
         if (is_image_description || self.after_image_description)
             && self.ends_at_description_boundary
@@ -297,7 +322,12 @@ impl Sink for Consumer {
                 raw = format!(" {raw}");
             }
         }
-        if self.rtf_note.as_deref() == Some("") && raw.replace('\0', "").chars().any(|c| !is_js_space(c) || c == '\u{feff}') {
+        if self.rtf_note.as_deref() == Some("")
+            && raw
+                .replace('\0', "")
+                .chars()
+                .any(|c| !is_js_space(c) || c == '\u{feff}')
+        {
             let note = self.take_raw("[Note: ");
             self.result.push_str(&note);
         }
@@ -306,7 +336,11 @@ impl Sink for Consumer {
             value = super::text::collapse_js_space(&value);
             let trimmed = js_trim(&value).to_owned();
             if !trimmed.is_empty() {
-                let separator = if self.started && (self.space || value.starts_with(' ')) { " " } else { "" };
+                let separator = if self.started && (self.space || value.starts_with(' ')) {
+                    " "
+                } else {
+                    ""
+                };
                 self.started = true;
                 self.mid_line = true;
                 self.space = value.ends_with(' ');
@@ -339,7 +373,11 @@ impl Sink for Consumer {
             if end_units > 0 {
                 let mut ends_with_opening_quote = false;
                 let mut units = 0;
-                let closers = if is_image_description { None } else { Some(&mut self.quote_closers) };
+                let closers = if is_image_description {
+                    None
+                } else {
+                    Some(&mut self.quote_closers)
+                };
                 let mut local: Vec<char> = Vec::new();
                 let closers = closers.unwrap_or(&mut local);
                 for c in value.chars() {
@@ -355,10 +393,14 @@ impl Sink for Consumer {
                         ends_with_opening_quote = at == end_units - 1;
                     }
                 }
-                let preceding = if is_image_description { String::new() } else { self.previous_character.clone() };
+                let preceding = if is_image_description {
+                    String::new()
+                } else {
+                    self.previous_character.clone()
+                };
                 let tail = units_before(&value, end_units, 3);
-                self.ends_at_description_boundary =
-                    !ends_with_opening_quote && boundary_end(&self.extension, &format!("{preceding}{tail}"));
+                self.ends_at_description_boundary = !ends_with_opening_quote
+                    && boundary_end(&self.extension, &format!("{preceding}{tail}"));
                 self.after_image_description = is_image_description;
                 self.previous_character = units_before(&value, end_units, 1);
             }

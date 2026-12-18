@@ -143,10 +143,16 @@ impl WordStyleVisibility {
     pub fn new(tree: &Tree) -> Option<Self> {
         let root = Some(0);
         let definitions = word_style_child(tree, root, "styles");
-        let run_defaults =
-            word_style_child(tree, word_style_child(tree, definitions, "docDefaults"), "rPrDefault");
-        let default_vanish = word_style_child(tree, word_style_child(tree, run_defaults, "rPr"), "vanish");
-        if word_vanish(default_vanish.and_then(|id| tree.nodes[id].word_style_attrs.as_ref())) == Some(true) {
+        let run_defaults = word_style_child(
+            tree,
+            word_style_child(tree, definitions, "docDefaults"),
+            "rPrDefault",
+        );
+        let default_vanish =
+            word_style_child(tree, word_style_child(tree, run_defaults, "rPr"), "vanish");
+        if word_vanish(default_vanish.and_then(|id| tree.nodes[id].word_style_attrs.as_ref()))
+            == Some(true)
+        {
             return None;
         }
         let mut character = HashMap::new();
@@ -167,12 +173,15 @@ impl WordStyleVisibility {
             let kind = attrs.get("type");
             if kind == Some("table") {
                 table_can_toggle = table_can_toggle
-                    || all(tree, style, &["vanish"], &["rPrChange"]).into_iter().any(|v| {
-                        word_vanish(tree.nodes[v].word_style_attrs.as_ref()) == Some(true)
-                    });
+                    || all(tree, style, &["vanish"], &["rPrChange"])
+                        .into_iter()
+                        .any(|v| {
+                            word_vanish(tree.nodes[v].word_style_attrs.as_ref()) == Some(true)
+                        });
                 continue;
             }
-            let vanish = word_style_child(tree, word_style_child(tree, Some(style), "rPr"), "vanish");
+            let vanish =
+                word_style_child(tree, word_style_child(tree, Some(style), "rPr"), "vanish");
             let defined = WordStyleToggle {
                 vanish: word_vanish(vanish.and_then(|id| tree.nodes[id].word_style_attrs.as_ref())),
                 based_on: style_attr(tree, word_style_child(tree, Some(style), "basedOn"), "val"),
@@ -182,7 +191,10 @@ impl WordStyleVisibility {
                 character.insert(style_id.to_owned(), defined);
             } else if kind.unwrap_or("paragraph") == "paragraph" {
                 paragraph.insert(style_id.to_owned(), defined);
-                if matches!(attrs.get("default").map(super::text::js_trim), Some("true" | "1" | "on")) {
+                if matches!(
+                    attrs.get("default").map(super::text::js_trim),
+                    Some("true" | "1" | "on")
+                ) {
                     default_paragraph = Some(style_id.to_owned());
                 }
             }
@@ -229,7 +241,9 @@ impl WordStyleVisibility {
                     "val",
                 );
                 let chosen = match named {
-                    Some(named) if !named.is_empty() && self.paragraph.contains_key(&named) => Some(named),
+                    Some(named) if !named.is_empty() && self.paragraph.contains_key(&named) => {
+                        Some(named)
+                    }
                     _ => self.default_paragraph.clone(),
                 };
                 if let Some(owner) = owner {

@@ -142,7 +142,8 @@ fn main() {
         Some("__document-text") => {
             let path = args.get(1).map(String::as_str).unwrap_or_default();
             let extension = args.get(2).map(String::as_str).unwrap_or_default();
-            match t3_server::provider::document_text::extract(std::path::Path::new(path), extension) {
+            match t3_server::provider::document_text::extract(std::path::Path::new(path), extension)
+            {
                 Ok(text) => {
                     use std::io::Write;
                     let _ = std::io::stdout().write_all(text.as_bytes());

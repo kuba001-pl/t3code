@@ -24,7 +24,8 @@ fn fail(message: &str) -> Stop {
 }
 
 fn u16_at(data: &[u8], at: usize) -> Option<u16> {
-    data.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
+    data.get(at..at + 2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
 }
 
 fn u32_at(data: &[u8], at: usize) -> Option<u32> {
@@ -33,9 +34,8 @@ fn u32_at(data: &[u8], at: usize) -> Option<u32> {
 }
 
 fn u64_at(data: &[u8], at: usize) -> Option<u64> {
-    data.get(at..at + 8).map(|b| {
-        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-    })
+    data.get(at..at + 8)
+        .map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
 }
 
 const CP437_HIGH: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}";
@@ -60,7 +60,9 @@ fn validate_name(name: &str) -> Result<(), Stop> {
         return Err(fail("invalid characters in fileName"));
     }
     let bytes = name.as_bytes();
-    if name.starts_with('/') || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':') {
+    if name.starts_with('/')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    {
         return Err(fail("absolute path"));
     }
     if name.split('/').any(|segment| segment == "..") {
@@ -85,7 +87,9 @@ impl Archive {
                 .ok_or_else(|| fail("invalid zip64 end of central directory locator signature"))?;
             let record = u64_at(&data, locator + 8).unwrap_or(0) as usize;
             if u32_at(&data, record) != Some(0x0606_4b50) {
-                return Err(fail("invalid zip64 end of central directory record signature"));
+                return Err(fail(
+                    "invalid zip64 end of central directory record signature",
+                ));
             }
             count = u64_at(&data, record + 32).unwrap_or(0);
             directory_offset = u64_at(&data, record + 48).unwrap_or(0);
@@ -121,15 +125,18 @@ impl Archive {
                 if id == 0x0001 {
                     let mut cursor = field + 4;
                     if uncompressed_size == 0xffff_ffff {
-                        uncompressed_size = u64_at(extra, cursor).ok_or_else(|| fail("bad zip64 field"))?;
+                        uncompressed_size =
+                            u64_at(extra, cursor).ok_or_else(|| fail("bad zip64 field"))?;
                         cursor += 8;
                     }
                     if compressed_size == 0xffff_ffff {
-                        compressed_size = u64_at(extra, cursor).ok_or_else(|| fail("bad zip64 field"))?;
+                        compressed_size =
+                            u64_at(extra, cursor).ok_or_else(|| fail("bad zip64 field"))?;
                         cursor += 8;
                     }
                     if header_offset == 0xffff_ffff {
-                        header_offset = u64_at(extra, cursor).ok_or_else(|| fail("bad zip64 field"))?;
+                        header_offset =
+                            u64_at(extra, cursor).ok_or_else(|| fail("bad zip64 field"))?;
                     }
                 }
                 field += 4 + size;

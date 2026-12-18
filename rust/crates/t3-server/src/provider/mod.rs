@@ -16,8 +16,8 @@ pub(crate) mod acp_registry_manage;
 pub mod attachments;
 pub(crate) mod auth;
 pub(crate) mod auth_flow;
-pub mod document_text;
 pub mod child;
+pub mod document_text;
 mod rollback;
 pub use rollback::RollbackTarget;
 pub mod claude;
@@ -408,7 +408,11 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
         let mut missed: Vec<Value> =
             crate::orchestration::handoff_turn::missed_attachments(connection, &records, &run)?
                 .into_iter()
-                .filter(|missed| !attachments.iter().any(|current| current["id"] == missed["id"]))
+                .filter(|missed| {
+                    !attachments
+                        .iter()
+                        .any(|current| current["id"] == missed["id"])
+                })
                 .collect();
         missed.append(&mut attachments);
         attachments = missed;

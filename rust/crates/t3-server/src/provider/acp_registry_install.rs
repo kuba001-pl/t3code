@@ -10,7 +10,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::acp_registry::{operation_error, platform_target, recent_index_for_prepare, resolve_distribution};
+use super::acp_registry::{
+    operation_error, platform_target, recent_index_for_prepare, resolve_distribution,
+};
 
 const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_ARCHIVE_LISTING_BYTES: usize = 64 * 1024 * 1024;
@@ -73,7 +75,8 @@ fn permit(agent_id: &str) -> Arc<tokio::sync::Mutex<()>> {
 fn resolve_executable(command: &str, path_env: Option<&str>) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let executable = |path: &Path| {
-        std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        std::fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
     };
     if command.contains('/') {
         let path = PathBuf::from(command);
@@ -88,7 +91,10 @@ fn resolve_executable(command: &str, path_env: Option<&str>) -> Option<PathBuf> 
 /// `normalizeRegistryCommandPath`.
 fn command_segments(command: &str) -> Option<Vec<String>> {
     let normalized = command.trim().replace('\\', "/");
-    let normalized = normalized.strip_prefix("./").unwrap_or(&normalized).to_owned();
+    let normalized = normalized
+        .strip_prefix("./")
+        .unwrap_or(&normalized)
+        .to_owned();
     let segments: Vec<String> = normalized
         .split('/')
         .filter(|s| !s.is_empty())
@@ -159,12 +165,17 @@ impl Catalog {
     fn agent_root(&self, agent: &Value) -> PathBuf {
         self.tools
             .join(agent["id"].as_str().unwrap_or_default())
-            .join(encode_component(agent["version"].as_str().unwrap_or_default()))
+            .join(encode_component(
+                agent["version"].as_str().unwrap_or_default(),
+            ))
     }
 
     fn package_root(&self, agent: &Value, distribution: &str) -> PathBuf {
-        self.agent_root(agent)
-            .join(if distribution == "npx" { "npm" } else { "python" })
+        self.agent_root(agent).join(if distribution == "npx" {
+            "npm"
+        } else {
+            "python"
+        })
     }
 
     fn package_bin(&self, agent: &Value, distribution: &str) -> PathBuf {
@@ -202,14 +213,26 @@ async fn run_command(
     let run = async {
         let output = child
             .spawn()
-            .map_err(|_| error("install_failed", format!("Could not run ACP Registry install command '{command}'.")))?
+            .map_err(|_| {
+                error(
+                    "install_failed",
+                    format!("Could not run ACP Registry install command '{command}'."),
+                )
+            })?
             .wait_with_output()
             .await
-            .map_err(|_| error("install_failed", format!("Could not run ACP Registry install command '{command}'.")))?;
+            .map_err(|_| {
+                error(
+                    "install_failed",
+                    format!("Could not run ACP Registry install command '{command}'."),
+                )
+            })?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             let units: Vec<u16> = stderr.encode_utf16().collect();
-            let tail = String::from_utf16_lossy(&units[units.len().saturating_sub(MAX_COMMAND_ERROR_TAIL_CHARS)..]);
+            let tail = String::from_utf16_lossy(
+                &units[units.len().saturating_sub(MAX_COMMAND_ERROR_TAIL_CHARS)..],
+            );
             return Err(error(
                 "install_failed",
                 format!(
@@ -222,7 +245,9 @@ async fn run_command(
         if output.stdout.len() > max_stdout {
             return Err(error(
                 truncated_reason,
-                format!("ACP Registry install command '{command}' produced more output than expected."),
+                format!(
+                    "ACP Registry install command '{command}' produced more output than expected."
+                ),
             ));
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -230,13 +255,20 @@ async fn run_command(
     match timeout {
         None => run.await,
         Some(limit) => tokio::time::timeout(limit, run).await.unwrap_or_else(|_| {
-            Err(error("install_failed", format!("Timed out running ACP Registry install command '{command}'.")))
+            Err(error(
+                "install_failed",
+                format!("Timed out running ACP Registry install command '{command}'."),
+            ))
         }),
     }
 }
 
 /// `assertExecutableInRoot`: the command's real path stays inside the install and is executable.
-fn assert_executable_in_root(root: &Path, executable: &Path, make_executable: bool) -> Result<PathBuf, InstallError> {
+fn assert_executable_in_root(
+    root: &Path,
+    executable: &Path,
+    make_executable: bool,
+) -> Result<PathBuf, InstallError> {
     use std::os::unix::fs::PermissionsExt;
     let io = || error("install_failed", "");
     let root_real = std::fs::canonicalize(root).map_err(|_| io())?;
@@ -248,7 +280,8 @@ fn assert_executable_in_root(root: &Path, executable: &Path, make_executable: bo
         ));
     }
     if make_executable {
-        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).map_err(|_| io())?;
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755))
+            .map_err(|_| io())?;
     }
     let meta = std::fs::metadata(&real).map_err(|_| io())?;
     if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
@@ -263,7 +296,11 @@ fn assert_executable_in_root(root: &Path, executable: &Path, make_executable: bo
 /// `acquireInstallLock`: an exclusive lock file, stolen once it is stale.
 async fn acquire_lock(path: &Path) -> Result<LockFile, InstallError> {
     for _ in 0..INSTALL_LOCK_RETRY_COUNT {
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
             Ok(_) => return Ok(LockFile(path.to_owned())),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let stale = std::fs::metadata(path)
@@ -282,7 +319,10 @@ async fn acquire_lock(path: &Path) -> Result<LockFile, InstallError> {
     }
     Err(error(
         "install_failed",
-        format!("Timed out waiting for ACP Registry install lock {}.", path.display()),
+        format!(
+            "Timed out waiting for ACP Registry install lock {}.",
+            path.display()
+        ),
     ))
 }
 
@@ -302,11 +342,18 @@ impl Drop for TempDir {
     }
 }
 
-async fn install_binary(catalog: &Catalog, agent: &Value, target: &Value) -> Result<PathBuf, InstallError> {
+async fn install_binary(
+    catalog: &Catalog,
+    agent: &Value,
+    target: &Value,
+) -> Result<PathBuf, InstallError> {
     let id = agent["id"].as_str().unwrap_or_default();
     let version = agent["version"].as_str().unwrap_or_default();
     let Some(platform) = platform_target() else {
-        return Err(error("unsupported_platform", "ACP Registry does not support this platform."));
+        return Err(error(
+            "unsupported_platform",
+            "ACP Registry does not support this platform.",
+        ));
     };
     let cmd = target["cmd"].as_str().unwrap_or_default();
     let Some(segments) = command_segments(cmd) else {
@@ -319,7 +366,10 @@ async fn install_binary(catalog: &Catalog, agent: &Value, target: &Value) -> Res
     let executable = segments.iter().fold(install_root.clone(), |p, s| p.join(s));
     let wrap = |e: InstallError| {
         if e.detail.is_empty() {
-            error("install_failed", format!("Could not validate cached ACP Registry agent {id}."))
+            error(
+                "install_failed",
+                format!("Could not validate cached ACP Registry agent {id}."),
+            )
         } else {
             e
         }
@@ -327,15 +377,25 @@ async fn install_binary(catalog: &Catalog, agent: &Value, target: &Value) -> Res
     if executable.exists() {
         return assert_executable_in_root(&install_root, &executable, false).map_err(wrap);
     }
-    let parent = install_root.parent().map(Path::to_path_buf).unwrap_or_default();
-    std::fs::create_dir_all(&parent)
-        .map_err(|_| error("install_failed", format!("Could not create ACP Registry cache for {id}.")))?;
+    let parent = install_root
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    std::fs::create_dir_all(&parent).map_err(|_| {
+        error(
+            "install_failed",
+            format!("Could not create ACP Registry cache for {id}."),
+        )
+    })?;
     let installing = async {
         let mut lock_name = install_root.as_os_str().to_owned();
         lock_name.push(".lock");
         let _lock = acquire_lock(Path::new(&lock_name)).await.map_err(|e| {
             if e.detail.is_empty() {
-                error("install_failed", format!("Could not acquire install lock for ACP Registry agent {id}."))
+                error(
+                    "install_failed",
+                    format!("Could not acquire install lock for ACP Registry agent {id}."),
+                )
             } else {
                 e
             }
@@ -360,10 +420,21 @@ async fn install_binary(catalog: &Catalog, agent: &Value, target: &Value) -> Res
             ArchiveKind::Zip => "agent.zip",
             ArchiveKind::Raw => "agent.bin",
         });
-        let download_failed = || error("download_failed", format!("Could not download ACP Registry agent {id} {version}."));
-        let client = reqwest::Client::builder().build().map_err(|_| download_failed())?;
+        let download_failed = || {
+            error(
+                "download_failed",
+                format!("Could not download ACP Registry agent {id} {version}."),
+            )
+        };
+        let client = reqwest::Client::builder()
+            .build()
+            .map_err(|_| download_failed())?;
         let download = async {
-            let mut response = client.get(archive_url).send().await.map_err(|_| download_failed())?;
+            let mut response = client
+                .get(archive_url)
+                .send()
+                .await
+                .map_err(|_| download_failed())?;
             if !response.status().is_success() {
                 let mut failure = download_failed();
                 failure.cause = Some(json!({
@@ -377,29 +448,45 @@ async fn install_binary(catalog: &Catalog, agent: &Value, target: &Value) -> Res
             }
             let mut hasher = Sha256::new();
             let mut bytes: u64 = 0;
-            let mut file = std::fs::File::create(&archive_path)
-                .map_err(|_| error("download_failed", format!("Could not save ACP Registry agent {id} {version}.")))?;
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|_| error("download_failed", format!("Could not save ACP Registry agent {id} {version}.")))?
-            {
+            let mut file = std::fs::File::create(&archive_path).map_err(|_| {
+                error(
+                    "download_failed",
+                    format!("Could not save ACP Registry agent {id} {version}."),
+                )
+            })?;
+            while let Some(chunk) = response.chunk().await.map_err(|_| {
+                error(
+                    "download_failed",
+                    format!("Could not save ACP Registry agent {id} {version}."),
+                )
+            })? {
                 if bytes + chunk.len() as u64 > MAX_ARCHIVE_BYTES {
                     return Err(error(
                         "archive_invalid",
-                        format!("ACP Registry agent {id} archive exceeds {MAX_ARCHIVE_BYTES} bytes."),
+                        format!(
+                            "ACP Registry agent {id} archive exceeds {MAX_ARCHIVE_BYTES} bytes."
+                        ),
                     ));
                 }
                 bytes += chunk.len() as u64;
                 hasher.update(&chunk);
-                std::io::Write::write_all(&mut file, &chunk)
-                    .map_err(|_| error("download_failed", format!("Could not save ACP Registry agent {id} {version}.")))?;
+                std::io::Write::write_all(&mut file, &chunk).map_err(|_| {
+                    error(
+                        "download_failed",
+                        format!("Could not save ACP Registry agent {id} {version}."),
+                    )
+                })?;
             }
             Ok(hasher.finalize())
         };
         let digest = tokio::time::timeout(ARCHIVE_REQUEST_TIMEOUT, download)
             .await
-            .unwrap_or_else(|_| Err(error("download_failed", format!("Timed out downloading ACP Registry agent {id} {version}."))))?;
+            .unwrap_or_else(|_| {
+                Err(error(
+                    "download_failed",
+                    format!("Timed out downloading ACP Registry agent {id} {version}."),
+                ))
+            })?;
         if let Some(expected) = target["sha256"].as_str() {
             let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
             if actual != expected.to_lowercase() {
@@ -419,9 +506,39 @@ async fn install_binary(catalog: &Catalog, agent: &Value, target: &Value) -> Res
             std::fs::rename(&archive_path, &staged).map_err(|_| error("install_failed", ""))?;
         } else {
             let listing = match kind {
-                ArchiveKind::TarGz => run_command("tar", &["-tzf", &archive], None, None, "archive_invalid", MAX_ARCHIVE_LISTING_BYTES).await?,
-                ArchiveKind::TarBz2 => run_command("tar", &["-tjf", &archive], None, None, "archive_invalid", MAX_ARCHIVE_LISTING_BYTES).await?,
-                _ => run_command("unzip", &["-Z1", &archive], None, None, "archive_invalid", MAX_ARCHIVE_LISTING_BYTES).await?,
+                ArchiveKind::TarGz => {
+                    run_command(
+                        "tar",
+                        &["-tzf", &archive],
+                        None,
+                        None,
+                        "archive_invalid",
+                        MAX_ARCHIVE_LISTING_BYTES,
+                    )
+                    .await?
+                }
+                ArchiveKind::TarBz2 => {
+                    run_command(
+                        "tar",
+                        &["-tjf", &archive],
+                        None,
+                        None,
+                        "archive_invalid",
+                        MAX_ARCHIVE_LISTING_BYTES,
+                    )
+                    .await?
+                }
+                _ => {
+                    run_command(
+                        "unzip",
+                        &["-Z1", &archive],
+                        None,
+                        None,
+                        "archive_invalid",
+                        MAX_ARCHIVE_LISTING_BYTES,
+                    )
+                    .await?
+                }
             };
             if !archive_entries_safe(&listing) {
                 return Err(error(
@@ -431,11 +548,31 @@ async fn install_binary(catalog: &Catalog, agent: &Value, target: &Value) -> Res
             }
             match kind {
                 ArchiveKind::Zip => {
-                    run_command("unzip", &["-q", &archive, "-d", &destination], None, None, "archive_invalid", MAX_COMMAND_OUTPUT_BYTES).await?;
+                    run_command(
+                        "unzip",
+                        &["-q", &archive, "-d", &destination],
+                        None,
+                        None,
+                        "archive_invalid",
+                        MAX_COMMAND_OUTPUT_BYTES,
+                    )
+                    .await?;
                 }
                 _ => {
-                    let flag = if kind == ArchiveKind::TarGz { "-xzf" } else { "-xjf" };
-                    run_command("tar", &[flag, &archive, "-C", &destination], None, None, "archive_invalid", MAX_COMMAND_OUTPUT_BYTES).await?;
+                    let flag = if kind == ArchiveKind::TarGz {
+                        "-xzf"
+                    } else {
+                        "-xjf"
+                    };
+                    run_command(
+                        "tar",
+                        &[flag, &archive, "-C", &destination],
+                        None,
+                        None,
+                        "archive_invalid",
+                        MAX_COMMAND_OUTPUT_BYTES,
+                    )
+                    .await?;
                 }
             }
         }
@@ -453,7 +590,10 @@ async fn install_binary(catalog: &Catalog, agent: &Value, target: &Value) -> Res
     };
     installing.await.map_err(|e| {
         if e.detail.is_empty() {
-            error("install_failed", format!("Could not install ACP Registry agent {id}."))
+            error(
+                "install_failed",
+                format!("Could not install ACP Registry agent {id}."),
+            )
         } else {
             e
         }
@@ -463,7 +603,11 @@ async fn install_binary(catalog: &Catalog, agent: &Value, target: &Value) -> Res
 fn parse_npx_spec(spec: &str) -> (String, String) {
     let at = spec.rfind('@').unwrap_or(0);
     let version = &spec[at + 1..];
-    let version = if version.starts_with(['v', 'V']) { &version[1..] } else { version };
+    let version = if version.starts_with(['v', 'V']) {
+        &version[1..]
+    } else {
+        version
+    };
     (spec[..at].to_owned(), version.to_owned())
 }
 
@@ -473,7 +617,11 @@ fn parse_uvx_spec(spec: &str) -> (String, String) {
         None => (spec.rfind('@').unwrap_or(0), 1),
     };
     let version = &spec[at + length..];
-    let version = if version.starts_with(['v', 'V']) { &version[1..] } else { version };
+    let version = if version.starts_with(['v', 'V']) {
+        &version[1..]
+    } else {
+        version
+    };
     (spec[..at].to_owned(), version.to_owned())
 }
 
@@ -513,7 +661,9 @@ fn package_command_candidates(agent: &Value, package: &str) -> Vec<String> {
         unscoped.strip_suffix("-acp").unwrap_or(unscoped),
     ] {
         let valid = !candidate.is_empty()
-            && candidate.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            && candidate
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
             && !candidate.starts_with(['.', '-']);
         if valid && !out.iter().any(|known| known == candidate) {
             out.push(candidate.to_owned());
@@ -539,7 +689,8 @@ fn npm_command_name(agent: &Value, package: &str, manifest: &Value) -> Option<St
             if let Some(id) = agent["id"].as_str().filter(|id| bins.contains_key(*id)) {
                 return Some(id.to_owned());
             }
-            let distinct: std::collections::HashSet<&Value> = entries.iter().map(|(_, v)| *v).collect();
+            let distinct: std::collections::HashSet<&Value> =
+                entries.iter().map(|(_, v)| *v).collect();
             (distinct.len() == 1).then(|| entries[0].0.clone())
         }
         _ => None,
@@ -548,8 +699,10 @@ fn npm_command_name(agent: &Value, package: &str, manifest: &Value) -> Option<St
 
 fn read_manifest(path: &Path) -> Option<Value> {
     let manifest: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-    (manifest["name"].is_string() && manifest["version"].is_string() && (manifest["bin"].is_string() || manifest["bin"].is_object()))
-        .then_some(manifest)
+    (manifest["name"].is_string()
+        && manifest["version"].is_string()
+        && (manifest["bin"].is_string() || manifest["bin"].is_object()))
+    .then_some(manifest)
 }
 
 async fn discover_npm(
@@ -562,12 +715,26 @@ async fn discover_npm(
 ) -> Result<Option<Value>, InstallError> {
     let (name, version) = parse_npx_spec(spec);
     let prefix_text = prefix.to_string_lossy().into_owned();
-    let root = run_command(manager, &["root", "--global", "--prefix", &prefix_text], Some(env), Some(PACKAGE_QUERY_TIMEOUT), "install_failed", MAX_COMMAND_OUTPUT_BYTES)
-        .await
-        .and_then(|output| parse_manager_path(manager, &output))?;
-    let global_prefix = run_command(manager, &["prefix", "--global", "--prefix", &prefix_text], Some(env), Some(PACKAGE_QUERY_TIMEOUT), "install_failed", MAX_COMMAND_OUTPUT_BYTES)
-        .await
-        .and_then(|output| parse_manager_path(manager, &output))?;
+    let root = run_command(
+        manager,
+        &["root", "--global", "--prefix", &prefix_text],
+        Some(env),
+        Some(PACKAGE_QUERY_TIMEOUT),
+        "install_failed",
+        MAX_COMMAND_OUTPUT_BYTES,
+    )
+    .await
+    .and_then(|output| parse_manager_path(manager, &output))?;
+    let global_prefix = run_command(
+        manager,
+        &["prefix", "--global", "--prefix", &prefix_text],
+        Some(env),
+        Some(PACKAGE_QUERY_TIMEOUT),
+        "install_failed",
+        MAX_COMMAND_OUTPUT_BYTES,
+    )
+    .await
+    .and_then(|output| parse_manager_path(manager, &output))?;
     if !same_path(&global_prefix, prefix) {
         return Err(error(
             "install_failed",
@@ -591,8 +758,12 @@ async fn discover_npm(
         return Ok(None);
     };
     let bin = Path::new(&global_prefix).join("bin");
-    let path_env = env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.as_str());
-    let Some(executable) = resolve_executable(&bin.join(&command).to_string_lossy(), path_env) else {
+    let path_env = env
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.as_str());
+    let Some(executable) = resolve_executable(&bin.join(&command).to_string_lossy(), path_env)
+    else {
         return Ok(None);
     };
     let _ = catalog;
@@ -609,9 +780,22 @@ async fn discover_npm(
     })))
 }
 
-async fn discover_uv(agent: &Value, spec: &str, manager: &str, env: &[(String, String)]) -> Result<Option<Value>, InstallError> {
+async fn discover_uv(
+    agent: &Value,
+    spec: &str,
+    manager: &str,
+    env: &[(String, String)],
+) -> Result<Option<Value>, InstallError> {
     let (name, version) = parse_uvx_spec(spec);
-    let tools = run_command(manager, &["tool", "list"], Some(env), Some(PACKAGE_QUERY_TIMEOUT), "install_failed", MAX_COMMAND_OUTPUT_BYTES).await?;
+    let tools = run_command(
+        manager,
+        &["tool", "list"],
+        Some(env),
+        Some(PACKAGE_QUERY_TIMEOUT),
+        "install_failed",
+        MAX_COMMAND_OUTPUT_BYTES,
+    )
+    .await?;
     let normalize = |text: &str| {
         let mut out = String::new();
         let mut last_sep = false;
@@ -641,9 +825,16 @@ async fn discover_uv(agent: &Value, spec: &str, manager: &str, env: &[(String, S
     if !installed {
         return Ok(None);
     }
-    let bin = run_command(manager, &["tool", "dir", "--bin"], Some(env), Some(PACKAGE_QUERY_TIMEOUT), "install_failed", MAX_COMMAND_OUTPUT_BYTES)
-        .await
-        .and_then(|output| parse_manager_path(manager, &output))?;
+    let bin = run_command(
+        manager,
+        &["tool", "dir", "--bin"],
+        Some(env),
+        Some(PACKAGE_QUERY_TIMEOUT),
+        "install_failed",
+        MAX_COMMAND_OUTPUT_BYTES,
+    )
+    .await
+    .and_then(|output| parse_manager_path(manager, &output))?;
     let executable = package_command_candidates(agent, &name)
         .iter()
         .find_map(|candidate| resolve_executable(candidate, Some(&bin)));
@@ -661,8 +852,18 @@ async fn discover_uv(agent: &Value, spec: &str, manager: &str, env: &[(String, S
     }))
 }
 
-fn read_receipt(catalog: &Catalog, agent: &Value, distribution: &str, spec: &str, manager: &str) -> Option<Value> {
-    let path = catalog.receipt_path(agent["id"].as_str().unwrap_or_default(), distribution, manager);
+fn read_receipt(
+    catalog: &Catalog,
+    agent: &Value,
+    distribution: &str,
+    spec: &str,
+    manager: &str,
+) -> Option<Value> {
+    let path = catalog.receipt_path(
+        agent["id"].as_str().unwrap_or_default(),
+        distribution,
+        manager,
+    );
     let receipt: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     let bin = catalog.package_bin(agent, distribution);
     let executable = receipt["executablePath"].as_str()?;
@@ -679,8 +880,12 @@ fn read_receipt(catalog: &Catalog, agent: &Value, distribution: &str, spec: &str
     }
     if distribution == "npx" {
         let (name, version) = parse_npx_spec(spec);
-        let manifest = read_manifest(&Path::new(receipt["packageRoot"].as_str()?).join("package.json"))?;
-        if manifest["name"] != name.as_str() || manifest["version"] != version.as_str() || receipt["packageVersion"] != version.as_str() {
+        let manifest =
+            read_manifest(&Path::new(receipt["packageRoot"].as_str()?).join("package.json"))?;
+        if manifest["name"] != name.as_str()
+            || manifest["version"] != version.as_str()
+            || receipt["packageVersion"] != version.as_str()
+        {
             return None;
         }
     }
@@ -688,7 +893,12 @@ fn read_receipt(catalog: &Catalog, agent: &Value, distribution: &str, spec: &str
 }
 
 fn write_receipt(catalog: &Catalog, receipt: &Value) -> Result<(), InstallError> {
-    let failed = || error("install_failed", "Could not record the globally installed ACP Registry command.");
+    let failed = || {
+        error(
+            "install_failed",
+            "Could not record the globally installed ACP Registry command.",
+        )
+    };
     let path = catalog.receipt_path(
         receipt["agentId"].as_str().unwrap_or_default(),
         receipt["distribution"].as_str().unwrap_or_default(),
@@ -704,13 +914,20 @@ fn write_receipt(catalog: &Catalog, receipt: &Value) -> Result<(), InstallError>
     std::fs::rename(&temporary, &path).map_err(|_| failed())
 }
 
-async fn ensure_global_package(catalog: &Catalog, agent: &Value, distribution: &str, spec: &str) -> Result<Value, InstallError> {
+async fn ensure_global_package(
+    catalog: &Catalog,
+    agent: &Value,
+    distribution: &str,
+    spec: &str,
+) -> Result<Value, InstallError> {
     let id = agent["id"].as_str().unwrap_or_default();
     let manager_name = if distribution == "npx" { "npm" } else { "uv" };
     let Some(manager_path) = resolve_executable(manager_name, catalog.env_path.as_deref()) else {
         return Err(error(
             "runner_unavailable",
-            format!("ACP Registry agent {id} requires '{manager_name}', but it is not available on this environment's PATH."),
+            format!(
+                "ACP Registry agent {id} requires '{manager_name}', but it is not available on this environment's PATH."
+            ),
         ));
     };
     let manager = manager_path.to_string_lossy().into_owned();
@@ -722,18 +939,39 @@ async fn ensure_global_package(catalog: &Catalog, agent: &Value, distribution: &
     }
     let package_root = catalog.package_root(agent, distribution);
     std::fs::create_dir_all(&package_root).map_err(|_| {
-        error("install_failed", format!("Could not create the managed install directory for {id}."))
+        error(
+            "install_failed",
+            format!("Could not create the managed install directory for {id}."),
+        )
     })?;
     let mut env: Vec<(String, String)> = std::env::vars().collect();
-    let set = |env: &mut Vec<(String, String)>, key: &str, value: String| match env.iter_mut().find(|(k, _)| k == key) {
+    let set = |env: &mut Vec<(String, String)>, key: &str, value: String| match env
+        .iter_mut()
+        .find(|(k, _)| k == key)
+    {
         Some(entry) => entry.1 = value,
         None => env.push((key.to_owned(), value)),
     };
     if distribution == "npx" {
-        set(&mut env, "npm_config_prefix", package_root.to_string_lossy().into_owned());
+        set(
+            &mut env,
+            "npm_config_prefix",
+            package_root.to_string_lossy().into_owned(),
+        );
     } else {
-        set(&mut env, "UV_TOOL_DIR", package_root.to_string_lossy().into_owned());
-        set(&mut env, "UV_TOOL_BIN_DIR", catalog.package_bin(agent, distribution).to_string_lossy().into_owned());
+        set(
+            &mut env,
+            "UV_TOOL_DIR",
+            package_root.to_string_lossy().into_owned(),
+        );
+        set(
+            &mut env,
+            "UV_TOOL_BIN_DIR",
+            catalog
+                .package_bin(agent, distribution)
+                .to_string_lossy()
+                .into_owned(),
+        );
     }
     if receipt.is_some()
         && let Some(found) = discover_uv(agent, spec, &manager, &env).await?
@@ -769,14 +1007,33 @@ async fn ensure_global_package(catalog: &Catalog, agent: &Value, distribution: &
     }
     .unwrap_or_default();
     let mut install_env = env.clone();
-    let current_path = install_env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone());
+    let current_path = install_env
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.clone());
     let merged = merge_path(&manager_dir.to_string_lossy(), current_path.as_deref());
     set(&mut install_env, "PATH", merged);
     let root_text = package_root.to_string_lossy().into_owned();
     if distribution == "npx" {
-        run_command(&manager, &["install", "--global", spec, "--prefix", &root_text], Some(&install_env), Some(PACKAGE_INSTALL_TIMEOUT), "install_failed", MAX_COMMAND_OUTPUT_BYTES).await?;
+        run_command(
+            &manager,
+            &["install", "--global", spec, "--prefix", &root_text],
+            Some(&install_env),
+            Some(PACKAGE_INSTALL_TIMEOUT),
+            "install_failed",
+            MAX_COMMAND_OUTPUT_BYTES,
+        )
+        .await?;
     } else {
-        run_command(&manager, &["tool", "install", "--force", spec], Some(&install_env), Some(PACKAGE_INSTALL_TIMEOUT), "install_failed", MAX_COMMAND_OUTPUT_BYTES).await?;
+        run_command(
+            &manager,
+            &["tool", "install", "--force", spec],
+            Some(&install_env),
+            Some(PACKAGE_INSTALL_TIMEOUT),
+            "install_failed",
+            MAX_COMMAND_OUTPUT_BYTES,
+        )
+        .await?;
     }
     let Some(installed) = discover(&env).await? else {
         return Err(error(
@@ -802,7 +1059,11 @@ fn merge_path(directory: &str, current: Option<&str>) -> String {
 /// `server.prepareAcpRegistryAgent`.
 pub(crate) async fn prepare(base_dir: &Path, caches: &Path, input: &Value) -> Result<Value, Value> {
     let index = recent_index_for_prepare(caches).await?;
-    let agent_id = input["agentId"].as_str().unwrap_or_default().trim().to_owned();
+    let agent_id = input["agentId"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
     let Some(agent) = index["agents"]
         .as_array()
         .into_iter()
@@ -810,20 +1071,36 @@ pub(crate) async fn prepare(base_dir: &Path, caches: &Path, input: &Value) -> Re
         .find(|agent| agent["id"] == agent_id.as_str())
         .cloned()
     else {
-        return Err(error("agent_not_found", format!("ACP Registry does not contain agent '{agent_id}'.")).into_operation());
+        return Err(error(
+            "agent_not_found",
+            format!("ACP Registry does not contain agent '{agent_id}'."),
+        )
+        .into_operation());
     };
     let target = platform_target();
     let Some((kind, entry)) = resolve_distribution(&agent, target.as_deref()) else {
         let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
-        let os = if os == "macos" { "darwin" } else if os == "windows" { "win32" } else { os };
+        let os = if os == "macos" {
+            "darwin"
+        } else if os == "windows" {
+            "win32"
+        } else {
+            os
+        };
         let arch = match arch {
             "x86_64" => "x64",
             "aarch64" => "arm64",
             other => other,
         };
         return Err(error(
-            if target.is_none() { "unsupported_platform" } else { "unsupported_distribution" },
-            format!("ACP Registry agent {agent_id} has no compatible distribution for {os}-{arch}."),
+            if target.is_none() {
+                "unsupported_platform"
+            } else {
+                "unsupported_distribution"
+            },
+            format!(
+                "ACP Registry agent {agent_id} has no compatible distribution for {os}-{arch}."
+            ),
         )
         .into_operation());
     };
@@ -838,8 +1115,12 @@ pub(crate) async fn prepare(base_dir: &Path, caches: &Path, input: &Value) -> Re
         install_binary(&catalog, &agent, &entry).await.map(|_| ())
     } else {
         let spec = entry["package"].as_str().unwrap_or_default().to_owned();
-        ensure_global_package(&catalog, &agent, kind, &spec).await.map(|_| ())
+        ensure_global_package(&catalog, &agent, kind, &spec)
+            .await
+            .map(|_| ())
     };
     installed.map_err(InstallError::into_operation)?;
-    Ok(json!({"agentId": agent["id"], "version": agent["version"], "distribution": kind, "prepared": true}))
+    Ok(
+        json!({"agentId": agent["id"], "version": agent["version"], "distribution": kind, "prepared": true}),
+    )
 }
