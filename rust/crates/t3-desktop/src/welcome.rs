@@ -97,7 +97,7 @@ trait StatusStr {
 
 impl StatusStr for ServerProvider {
     fn status_str(&self) -> String {
-        serde_json::to_value(&self.status)
+        serde_json::to_value(self.status)
             .ok()
             .and_then(|value| value.as_str().map(str::to_owned))
             .unwrap_or_default()
@@ -109,7 +109,7 @@ pub fn agent_name(provider: &ServerProvider) -> String {
         .display_name
         .clone()
         .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| provider.instance_id.to_string())
+        .unwrap_or_else(|| provider.instance_id.clone())
 }
 
 struct Groups<'a> {
@@ -668,7 +668,7 @@ impl Render for WelcomeView {
                     .text_sm()
                     .line_height(px(20.))
                     .text_color(fade(theme.muted_foreground, 0.6))
-                    .when(agent_ready, |span| span.invisible())
+                    .when(agent_ready, Styled::invisible)
                     .child("Projects · after your first agent is ready"),
             )
             .child(

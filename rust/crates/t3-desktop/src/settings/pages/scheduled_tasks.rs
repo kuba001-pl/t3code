@@ -675,39 +675,38 @@ fn task_row(
         .into_any_element()
     });
     let switch_id = id.clone();
-    let control =
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                widgets::switch(
-                    SharedString::from(format!("scheduled-enabled-{id}")),
-                    enabled,
-                    busy,
-                    theme,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    act(
-                        this,
-                        "scheduledTasks.setEnabled",
-                        json!({ "id": switch_id, "enabled": !enabled }),
-                        cx,
-                    );
-                })),
+    let control = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            widgets::switch(
+                SharedString::from(format!("scheduled-enabled-{id}")),
+                enabled,
+                busy,
+                theme,
             )
-            .child(
-                div()
-                    .relative()
-                    .child(
-                        widgets::ghost_button(menu_id.clone(), Some("ellipsis"), None, 28., theme)
-                            .when(busy, |button| button.opacity(0.64))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_menu(menu_id.clone(), cx)
-                            })),
-                    )
-                    .children(popup),
-            );
+            .on_click(cx.listener(move |this, _, _, cx| {
+                act(
+                    this,
+                    "scheduledTasks.setEnabled",
+                    json!({ "id": switch_id, "enabled": !enabled }),
+                    cx,
+                );
+            })),
+        )
+        .child(
+            div()
+                .relative()
+                .child(
+                    widgets::ghost_button(menu_id.clone(), Some("ellipsis"), None, 28., theme)
+                        .when(busy, |button| button.opacity(0.64))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_menu(menu_id.clone(), cx);
+                        })),
+                )
+                .children(popup),
+        );
     Row::new(title)
         .description_element(
             div()

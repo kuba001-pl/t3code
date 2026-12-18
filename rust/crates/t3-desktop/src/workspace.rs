@@ -551,8 +551,7 @@ impl Workspace {
         if self.session.read(cx).scratch_root().is_none() {
             return;
         }
-        self.session
-            .update(cx, |session, cx| session.start_scratch(cx));
+        self.session.update(cx, Session::start_scratch);
         self.composer
             .update(cx, |composer, cx| composer.focus(window, cx));
     }

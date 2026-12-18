@@ -430,7 +430,7 @@ impl ThreadView {
                     .hover(move |style| style.text_color(foreground).underline())
                     .child("or start without a project")
                     .on_click(move |_, _, cx| {
-                        session.update(cx, |session, cx| session.start_scratch(cx));
+                        session.update(cx, Session::start_scratch);
                     }),
             )
         });
@@ -570,7 +570,7 @@ fn no_projects_hero(session: &Entity<Session>, scratch: bool, theme: &Theme) -> 
                                 .child("Add project")
                                 .on_click(move |_, _, cx| {
                                     add_session.update(cx, |_, cx| {
-                                        cx.emit(crate::session::OpenAddProject)
+                                        cx.emit(crate::session::OpenAddProject);
                                     });
                                 }),
                         )
@@ -584,8 +584,7 @@ fn no_projects_hero(session: &Entity<Session>, scratch: bool, theme: &Theme) -> 
                                     theme,
                                 )
                                 .on_click(move |_, _, cx| {
-                                    scratch_session
-                                        .update(cx, |session, cx| session.start_scratch(cx));
+                                    scratch_session.update(cx, Session::start_scratch);
                                 }),
                             )
                         }),

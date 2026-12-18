@@ -965,7 +965,7 @@ fn pairing_link_row(
                         .child(
                             ghost(format!("access-link-copy-{id}"), link_copied, "Copy link")
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    copy(this, link_value.clone(), cx)
+                                    copy(this, link_value.clone(), cx);
                                 })),
                         ),
                 )
