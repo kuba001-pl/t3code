@@ -11,6 +11,7 @@ pub mod host_resources;
 pub mod keybindings;
 pub mod lifecycle;
 pub mod local_servers;
+pub mod mcp_gateway;
 pub mod relay_client;
 pub mod settings;
 pub mod settings_patch;
@@ -183,7 +184,8 @@ fn scopes(tag: &str, payload: &Value) -> Option<Vec<&'static str>> {
         | "server.getHostResources"
         | "server.getDatabaseStorage"
         | "server.getStorageCleanupReport"
-        | "tools.list" => vec![READ],
+        | "tools.list"
+        | "mcpGateway.servers" => vec![READ],
         "server.runStorageCleanup" | "server.upsertKeybinding" | "server.removeKeybinding" => {
             vec![SETTINGS_WRITE]
         }
@@ -356,6 +358,7 @@ async fn handle(
         "cloud.getRelayClientStatus" => {
             success(relay_client::resolve(&state.config.base_dir).await)
         }
+        "mcpGateway.servers" => success(mcp_gateway::servers(&state.host.settings.get()).await),
         "tools.list" => match tools_list::list(state, payload).await {
             Ok(list) => success(list),
             Err(error) => fail(error),
