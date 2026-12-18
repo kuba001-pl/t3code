@@ -239,10 +239,13 @@ async fn write_review_guide(state: &SharedState, reference: &Ref, detail: &Value
         super::pr_activity::activity(state, reference),
         super::pr_reads::stack(state, reference)
     );
-    let project = super::pull_requests::project_rows(state, Some(&[reference.project_id.clone()]))
-        .await
-        .into_iter()
-        .next();
+    let project = super::pull_requests::project_rows(
+        state,
+        Some(std::slice::from_ref(&reference.project_id)),
+    )
+    .await
+    .into_iter()
+    .next();
     if let Some(project) = project {
         let identity = super::identity::resolve(&project.workspace_root).await;
         let locator = identity.map_or(Value::Null, |identity| identity["locator"].clone());
