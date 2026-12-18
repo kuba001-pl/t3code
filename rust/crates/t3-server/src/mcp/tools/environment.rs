@@ -373,11 +373,11 @@ fn server_config(
             ));
         }
     }
-    let consume = |_: &Value| -> Result<String, Value> {
-        Err(failure(
-            "orchestration_error",
-            "Secret requests are not available on this server yet.",
-        ))
+    let consume = async |secret: &Value| -> Result<String, Value> {
+        let secret_ref = secret["secretRef"].as_str().unwrap_or_default();
+        super::secret::consume(state, secret_ref, project_id.unwrap_or_default())
+            .await
+            .map_err(|reason| invalid(super::secret::failure_message(reason)))
     };
     let mut variables = Vec::new();
     for (name, value) in &entries {
@@ -387,7 +387,7 @@ fn server_config(
                 json!({"name": name, "value": "", "sensitive": true, "valueRedacted": true})
             }
             _ => {
-                let secret = consume(value)?;
+                let secret = consume(value).await?;
                 let prefix = value["prefix"].as_str().unwrap_or_default();
                 json!({"name": name, "value": format!("{prefix}{secret}"), "sensitive": true})
             }
@@ -400,7 +400,7 @@ fn server_config(
             Some(json!({"value": "", "sensitive": true, "valueRedacted": true}))
         }
         Some(secret) => {
-            let value = consume(secret)?;
+            let value = consume(secret).await?;
             let prefix = secret["prefix"].as_str().unwrap_or_default();
             Some(json!({"value": format!("{prefix}{value}"), "sensitive": true}))
         }

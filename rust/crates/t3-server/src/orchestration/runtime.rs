@@ -447,6 +447,9 @@ impl Orchestrator {
                     "handoff_request.record" => {
                         super::handoff_request::decide_record(connection, cmd.value, &now)
                     }
+                    "secret_request.record" => {
+                        super::secret_request::decide_record(connection, cmd.value, &now)
+                    }
                     "prepared-run.retry" => commands::decide_prepared_retry(
                         connection,
                         cmd.thread_id,
@@ -1267,6 +1270,7 @@ const CLIENT_COMMANDS: &[&str] = &[
 const SERVER_COMMANDS: &[&str] = &[
     "feedback_request.record",
     "handoff_request.record",
+    "secret_request.record",
     "thread.pull-request-watch.sync",
     "thread.pull-request-watch.checks-reopen",
 ];
