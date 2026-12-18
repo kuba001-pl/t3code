@@ -6,7 +6,7 @@
 pub(crate) mod claim;
 mod decode;
 pub mod favicon;
-mod files;
+pub(crate) mod files;
 mod issue;
 pub(crate) mod mime;
 mod mime_db;

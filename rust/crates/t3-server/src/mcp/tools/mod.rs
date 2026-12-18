@@ -14,7 +14,9 @@ pub mod capabilities;
 pub mod create;
 pub mod delegate;
 pub mod environment;
+pub mod feedback;
 pub mod handoff;
+pub mod html;
 pub mod issues;
 pub mod launch;
 pub mod modes;
@@ -30,6 +32,7 @@ pub mod pull_requests;
 pub mod read;
 pub mod scheduled;
 pub mod search;
+pub mod secret;
 pub mod send;
 pub mod theme;
 pub mod threads;
@@ -84,6 +87,11 @@ fn call<'a>(
             "t3_thread_configure" => threads::configure(state, caller, &args).await,
             "t3_thread_interrupt" => threads::interrupt(state, caller, &args).await,
             "t3_thread_force_stop" => threads::force_stop(state, caller, &args).await,
+            "t3_workflow_stop" => threads::workflow_stop(state, caller, &args).await,
+            "t3_feedback" => feedback::submit(state, caller, &args).await,
+            "request_secret" => secret::request(state, caller, &args).await,
+            "html_preview" => html::preview(state, caller, &args).await,
+            "html_render" => html::render(state, caller, &args).await,
             "t3_thread_organize" => organize::organize(state, caller, &args).await,
             "t3_thread_update" => organize::update(state, caller, &args).await,
             "t3_thread_send" => send::send(state, caller, &args).await,

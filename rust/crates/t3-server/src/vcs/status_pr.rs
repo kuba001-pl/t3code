@@ -627,7 +627,8 @@ pub async fn branch_pull_request(
         upstream_ref.as_deref(),
         default_branch.as_deref(),
         local_branch_exists,
-        remote_name.as_deref(),
+        // Only a branch read from its remote-tracking ref is keyed by that remote.
+        remote_name.as_deref().filter(|_| !local_branch_exists),
     );
     if refresh {
         let mut caches = lock();

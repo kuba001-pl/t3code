@@ -73,6 +73,7 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
         "orchestration.dispatchCommand"
         | "orchestration.launchThread"
         | "orchestration.forceStopThread"
+        | "orchestration.stopWorkflow"
         | "projects.mutate" => ("orchestration:operate", Kind::Unary),
         "server.updateProvider" => ("providers:manage", Kind::Unary),
         "server.searchAcpRegistry"
@@ -320,6 +321,7 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
         "orchestration.dispatchCommand" => dispatch_command(state, payload).await,
         "orchestration.launchThread" => launch_thread(state, payload).await,
         "orchestration.forceStopThread" => force_stop_thread(state, &payload).await,
+        "orchestration.stopWorkflow" => stop_workflow(state, &payload).await,
         "projects.mutate" => {
             let command_id = payload.get("commandId").cloned().unwrap_or(Value::Null);
             let deleted = (payload["type"] == "project.delete")
@@ -584,6 +586,38 @@ async fn force_stop_thread(state: &SharedState, payload: &Value) -> Reply {
             }
             Reply::Exit(fail(body))
         }
+    }
+}
+
+/// `orchestration.stopWorkflow` (`ThreadManagementService.stopWorkflow`).
+async fn stop_workflow(state: &SharedState, payload: &Value) -> Reply {
+    let field = |key: &str| payload.get(key).and_then(Value::as_str);
+    let (Some(thread_id), Some(subagent_id)) = (field("threadId"), field("subagentId")) else {
+        return Reply::Exit(die(
+            "Expected { readonly threadId: ThreadId; readonly subagentId: NodeId }",
+        ));
+    };
+    for (key, value) in [("threadId", thread_id), ("subagentId", subagent_id)] {
+        if value.trim().is_empty() {
+            return Reply::Exit(die(format!(
+                "Expected a non-blank string\n  at [\"{key}\"]"
+            )));
+        }
+    }
+    match crate::orchestration::force_stop::stop_workflow(
+        &state.orchestrator,
+        thread_id,
+        subagent_id,
+    )
+    .await
+    {
+        Ok(()) => success(Value::Null),
+        Err(error) => Reply::Exit(fail(json!({
+            "_tag": "OrchestrationV2StopWorkflowError",
+            "threadId": thread_id,
+            "subagentId": subagent_id,
+            "reason": error.reason(),
+        }))),
     }
 }
 

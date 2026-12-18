@@ -58,7 +58,7 @@ async fn load_thread(state: &SharedState, thread_id: &str) -> Result<Value, Valu
 }
 
 /// `projectCommandsForAgent`: whether the project's own code may run for this agent now.
-fn project_commands(thread: &Value) -> &'static str {
+pub(crate) fn project_commands(thread: &Value) -> &'static str {
     let origin = &thread["linkOrigin"];
     if origin.is_object() && origin["access"] != "full-access" && origin["adopted"] != true {
         return "request-not-permitted";

@@ -1,8 +1,8 @@
 //! `pull_request_create` over T3's `GitManager.createPullRequest`: push the thread's branch, or
-//! `head` in its own worktree, open its pull request with the agent's title and body, add labels,
-//! and link it. This server has no MCP elicitation, so where T3 would ask the person to approve
-//! the repository's push hooks it answers as for a client that cannot ask: the push runs with no
-//! hooks and the result says so.
+//! `head` in its own worktree, open its pull request with the agent's title and body, make it a
+//! draft when the host opened it as none, add labels, and link it. This server has no MCP
+//! elicitation, so where T3 would ask the person to approve the repository's push hooks it answers
+//! as for a client that cannot ask: the push runs with no hooks and the result says so.
 
 use serde_json::{Value, json};
 
@@ -221,6 +221,129 @@ async fn open(
     }
 }
 
+/// `pullRequestCwd`: a multi-repository project's folder is usually not a repository itself, so
+/// the PR opens from the one repository the thread works in there.
+async fn pull_request_cwd(
+    state: &SharedState,
+    thread: &Value,
+    workspace_root: &str,
+    has_identity: bool,
+) -> Result<String, Value> {
+    let own = thread["worktreePath"]
+        .as_str()
+        .map_or_else(|| workspace_root.to_owned(), str::to_owned);
+    // A repository with no remote also has no identity; its PR must not go to a nested one.
+    if has_identity || std::path::Path::new(&own).join(".git").exists() {
+        return Ok(own);
+    }
+    let repositories: Vec<(String, String)> = match thread["worktreePath"].as_str() {
+        Some(worktree) => {
+            let found = crate::workspace::projects::task_folder(state, worktree)
+                .await
+                .map_err(|error| {
+                    json!({
+                        "_tag": "PullRequestForgeError",
+                        "local": "project-unreadable",
+                        "detail": error["detail"].as_str().unwrap_or("Could not read task folders."),
+                    })
+                })?;
+            found["taskFolder"]["repositories"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|repository| {
+                    (
+                        repository["name"].as_str().unwrap_or_default().to_owned(),
+                        repository["worktreePath"].as_str().unwrap_or_default().to_owned(),
+                    )
+                })
+                .collect()
+        }
+        None => {
+            let project_id = thread["projectId"].as_str().unwrap_or_default().to_owned();
+            let tracked: Vec<Value> = state
+                .read(move |conn| {
+                    conn.query_row(
+                        "SELECT tracked_folders_json FROM projection_projects WHERE project_id = ?1",
+                        [&project_id],
+                        |row| row.get::<_, String>(0),
+                    )
+                })
+                .await
+                .ok()
+                .and_then(|text| serde_json::from_str::<Vec<Value>>(&text).ok())
+                .unwrap_or_default();
+            super::project_write::merge_folders(
+                super::project_write::discover_folders(workspace_root),
+                &tracked,
+            )
+            .into_iter()
+            .filter_map(|folder| {
+                let path = folder["path"].as_str()?.to_owned();
+                std::path::Path::new(&path)
+                    .join(".git")
+                    .exists()
+                    .then(|| (folder["name"].as_str().unwrap_or_default().to_owned(), path))
+            })
+            .collect()
+        }
+    };
+    match repositories.as_slice() {
+        [] => Ok(own),
+        [(_, path)] => Ok(path.clone()),
+        several => Err(json!({
+            "_tag": "PullRequestForgeError",
+            "local": "several-repositories",
+            "detail": format!(
+                "This project's folder is not a repository and holds several ({}), so pull_request_create cannot tell which one to open a PR from.",
+                several.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ")
+            ),
+        })),
+    }
+}
+
+/// `draftOpened`: makes the pull request a draft, and answers why when it is not one.
+async fn draft_opened(state: &SharedState, project_id: &str, opened: &Value, target: &Target) -> Option<String> {
+    let reference = crate::forge::pr_reads::Ref {
+        project_id: project_id.to_owned(),
+        host: Some(target.key.host.clone()),
+        repository: target.key.repository.clone(),
+        number: target.key.number,
+        expected_account_id: None,
+    };
+    let is_draft = if opened["status"] == "opened_existing" {
+        match crate::forge::pr_reads::summary_with(
+            state,
+            &reference,
+            crate::forge::pr_reads::SummaryOptions {
+                allow_stale: false,
+                ..Default::default()
+            },
+        )
+        .await
+        {
+            Ok(summary) => summary["isDraft"] == true,
+            Err(error) => return Some(error["detail"].as_str().unwrap_or_default().to_owned()),
+        }
+    } else {
+        false
+    };
+    if is_draft {
+        return None;
+    }
+    let payload = json!({
+        "projectId": project_id,
+        "host": target.key.host,
+        "repository": target.key.repository,
+        "number": target.key.number,
+        "action": "draft",
+    });
+    crate::forge::pr_actions::dispatch(state, &reference, &payload)
+        .await
+        .err()
+        .map(|error| error["detail"].as_str().unwrap_or_default().to_owned())
+}
+
 pub async fn pull_request_create(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
     super::access::writing_caller(state, caller).await?;
     let thread = require_thread(state, caller, None, "PullRequestForgeError").await?;
@@ -234,20 +357,32 @@ pub async fn pull_request_create(state: &SharedState, caller: &Caller, args: &Va
         return Err(json!({"_tag": "PullRequestProjectNotFoundError", "repository": ""}));
     };
     let identity = project_identity(state, &thread).await;
-    let own = thread["worktreePath"]
-        .as_str()
-        .map_or_else(|| row.workspace_root.clone(), str::to_owned);
+    let own = pull_request_cwd(state, &thread, &row.workspace_root, identity.is_some()).await?;
     let head = text(args, "head").map(str::trim).filter(|h| !h.is_empty());
     let cwd = match head {
         Some(head) => worktree_of_branch(&own, head).await?,
         None => own,
     };
     if args["private"] == true {
-        return Err(manager_error(
-            "GitHub has no private pull requests. Nothing was pushed. Leave out private to open a public one.",
-        ));
+        // Only TanStack Source keeps private change requests, and this server has no driver for it.
+        let kind = crate::vcs::pr_step::Forge::detect(state, &cwd).await.kind;
+        let (label, plural) = match kind {
+            "github" => ("GitHub", "pull requests"),
+            "gitlab" => ("GitLab", "merge requests"),
+            "azure-devops" => ("Azure DevOps", "pull requests"),
+            "bitbucket" => ("Bitbucket", "pull requests"),
+            "forgejo" => ("Forgejo", "pull requests"),
+            "gitcafe" => ("GitCafe", "pull requests"),
+            "cursor-origin" => ("Cursor Origin", "pull requests"),
+            "tanstack-source" => ("TanStack Source", "pull requests"),
+            _ => ("source control", "change requests"),
+        };
+        return Err(manager_error(&format!(
+            "{label} has no private {plural}. Nothing was pushed. Leave out private to open a public one."
+        )));
     }
-    let full_access = thread["runtimeMode"] == "full-access";
+    // Below Full access the agent's own commands wait for a person, so the hooks do too.
+    let full_access = super::handoff::project_commands(&thread) == "permitted";
     let hooks_skipped = !full_access && has_push_hooks(&cwd).await;
     let opened = if full_access {
         open(state, &cwd, args, head).await?
@@ -257,11 +392,23 @@ pub async fn pull_request_create(state: &SharedState, caller: &Caller, args: &Va
             .await?
     };
     let Some(url) = opened["url"].as_str() else {
-        return Err(forge_error(
-            "The host accepted the PR but does not list it yet. Find it with pull_request_list.",
-        ));
+        let not_drafted = if args["draft"] == true && opened["status"] != "created" {
+            " It was not made a draft."
+        } else {
+            ""
+        };
+        return Err(forge_error(&format!(
+            "The host accepted the PR but does not list it yet. Find it with pull_request_list.{not_drafted}"
+        )));
     };
     let target: Target = resolve_target(&json!({"url": url}), identity.as_ref())?;
+    // A host that opens drafts did so when it was created; one it reopened is converted here.
+    let opened_as_draft = opened["status"] == "created";
+    let not_drafted = if args["draft"] == true && !opened_as_draft {
+        draft_opened(state, &project_id, &opened, &target).await
+    } else {
+        None
+    };
     let mut labels_added = None;
     if let Some(labels) = args.get("labels").filter(|l| l.is_array()) {
         let reference = crate::forge::pr_reads::Ref {
@@ -313,6 +460,12 @@ pub async fn pull_request_create(state: &SharedState, caller: &Caller, args: &Va
     }
     if labels_added == Some(false) {
         notes.push(LABELS_NOT_ADDED);
+    }
+    let not_drafted = not_drafted.map(|why| {
+        format!("It is open, and was not made a draft: {why} Say so, and leave it open.")
+    });
+    if let Some(why) = &not_drafted {
+        notes.push(why);
     }
     let mut out = target.identity();
     out["headBranch"] = opened["headBranch"].clone();

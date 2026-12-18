@@ -349,8 +349,8 @@ async fn invalidate_reference(state: &SharedState, reference: &Value, reason: &s
             if let Some(number) = reference["number"].as_u64() {
                 let key =
                     super::pr_reads::ref_key(project_id, Some(&project.host), &repository, number);
-                super::pr_reads::forget_stacks(Some(&key));
-                super::pr_detail::forget(Some(&key));
+                // Bumps the reference's epoch, so held and cached summaries are read again.
+                super::pr_reads::invalidate(&key);
                 super::pr_activity::forget(Some(&key));
                 super::pr_checks::forget_diffs(Some(&key));
             }
