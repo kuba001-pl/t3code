@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
+use crate::provider::acp_adapter::with_plan_step_durations;
 use crate::time::now_iso;
 
 pub const DRIVER: &str = "claudeAgent";
@@ -1457,20 +1458,27 @@ impl ClaudeTurn {
             item.extend(extra);
         }
         let key = format!("{}:{kind}", self.ctx.thread_id);
-        let previous = self
+        let mut latest = self
             .ctx
             .latest_plans
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, plan.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = latest.get(&key).cloned();
+        // The ingestor stamps step timing against the stored plan of the same id.
+        let same = previous.as_ref().filter(|p| p["id"] == plan["id"]);
+        let plan = with_plan_step_durations(&plan, same, &now);
+        latest.insert(key, plan.clone());
+        drop(latest);
         let mut events = Vec::new();
-        if let Some(mut previous) = previous
-            && previous["id"] != plan["id"]
-            && (previous["kind"] == "todo_list" || previous["status"] != "completed")
+        if let Some(stored) = previous
+            && stored["id"] != plan["id"]
+            && (stored["kind"] == "todo_list" || stored["status"] != "completed")
         {
-            previous["status"] = json!("superseded");
-            let previous_node = previous["nodeId"].as_str().map(str::to_owned);
-            events.push(self.event("plan.updated", previous_node.as_deref(), previous));
+            let mut superseded = stored.clone();
+            superseded["status"] = json!("superseded");
+            let superseded = with_plan_step_durations(&superseded, Some(&stored), &now);
+            let previous_node = superseded["nodeId"].as_str().map(str::to_owned);
+            events.push(self.event("plan.updated", previous_node.as_deref(), superseded));
         }
         events.push(self.event("node.updated", Some(&node_id), node));
         events.push(self.event("plan.updated", Some(&node_id), plan));
