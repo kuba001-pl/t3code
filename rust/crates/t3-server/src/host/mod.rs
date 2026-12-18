@@ -58,7 +58,8 @@ impl HostState {
     pub fn new(config: &crate::config::ServerConfig, environment: &Value) -> Self {
         keybindings::sync_defaults_on_startup(&config.keybindings_path());
         Self {
-            settings: settings::SettingsStore::new(config.settings_path(), config.secrets_dir()),
+            settings: settings::SettingsStore::new(config.settings_path(), config.secrets_dir())
+                .with_database(config.db_path()),
             connections: access::Connections::default(),
             lifecycle: lifecycle::events(config, environment, &crate::time::now_iso()),
             preview_themes: Mutex::new(HashMap::new()),

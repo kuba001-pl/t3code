@@ -82,6 +82,10 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     }
     let ownership = Ownership::acquire(&config.state_dir)?;
     let db = Arc::new(Db::open(&config.db_path())?);
+    crate::host::settings::SettingsStore::new(config.settings_path(), config.secrets_dir())
+        .with_database(config.db_path())
+        .start()
+        .await;
     let signing_key = SecretStore::new(config.secrets_dir())
         .get_or_create_random("server-signing-key", 32)
         .map_err(io("read secrets/server-signing-key.bin"))?;

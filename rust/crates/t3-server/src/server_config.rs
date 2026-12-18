@@ -75,11 +75,6 @@ pub fn read_settings(path: &Path) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
-/// Settings as a client may see them: every credential redacted.
-pub fn client_settings(settings: &Map<String, Value>, client: SettingsClient) -> Value {
-    Value::Object(settings_redaction::redact(settings, client))
-}
-
 /// `resolveProviderInstanceEnabled` / the unconfigured-default rule.
 fn instance_enabled(instance_id: &str, instance: Option<&Value>) -> bool {
     let Some(instance) = instance else {
@@ -338,6 +333,34 @@ fn feature_flags(object: &mut Map<String, Value>) {
     object.insert("threadSnapshotPagination".into(), json!(true));
 }
 
+/// `FeatureFlags` from `T3CODE_FEATURE_FLAGS` (`name[=value],...`; a bare name is on). A value
+/// that is not a boolean turns every flag off, as Node ignores an invalid list.
+fn server_feature_flags() -> Value {
+    let list = std::env::var("T3CODE_FEATURE_FLAGS").unwrap_or_default();
+    let mut flags = Map::new();
+    for entry in list.split(',') {
+        let (name, value) = entry.split_once('=').unwrap_or((entry, "true"));
+        let name = name.trim();
+        if !name.is_empty() {
+            flags.insert(name.to_owned(), json!(value.trim()));
+        }
+    }
+    let boolean = |name: &str| -> Option<bool> {
+        match flags.get(name).and_then(Value::as_str) {
+            None => Some(false),
+            Some("true" | "yes" | "on" | "1" | "y") => Some(true),
+            Some("false" | "no" | "off" | "0" | "n") => Some(false),
+            Some(_) => None,
+        }
+    };
+    match (boolean("secret_providers"), boolean("tanstack_source")) {
+        (Some(secret_providers), Some(tanstack_source)) => {
+            json!({"secretProviders": secret_providers, "tanstackSource": tanstack_source})
+        }
+        _ => json!({"secretProviders": false, "tanstackSource": false}),
+    }
+}
+
 /// The config snapshot. `compact` selects the defaults shortcut (`compactSnapshot`), which every
 /// client that sends `sparseSettings`/`keybindingsOverridesOnly` can decode.
 pub fn build_config(inputs: &ConfigInputs<'_>, compact: bool) -> Value {
@@ -355,11 +378,12 @@ pub fn build_config(inputs: &ConfigInputs<'_>, compact: bool) -> Value {
         "keybindingsConfigPath".into(),
         json!(config.keybindings_path().display().to_string()),
     );
-    object.insert("keybindings".into(), json!([]));
+    let loaded = crate::host::keybindings::load(&config.keybindings_path());
+    object.insert("keybindings".into(), loaded.keybindings);
     if compact {
         object.insert("keybindingsOverridesOnly".into(), json!(true));
     }
-    object.insert("issues".into(), json!([]));
+    object.insert("issues".into(), loaded.issues);
     object.insert("providers".into(), Value::from(providers));
     let editors = crate::workspace::editor::available_editors();
     object.insert("availableEditors".into(), json!(editors.editors));
@@ -377,14 +401,21 @@ pub fn build_config(inputs: &ConfigInputs<'_>, compact: bool) -> Value {
             "otlpLogsEnabled": false,
         }),
     );
-    let settings = client_settings(&settings, inputs.client);
+    // The decoded effective settings (`ServerSettingsService.getSettings`), not the sparse file.
+    let effective =
+        crate::host::settings::SettingsStore::new(config.settings_path(), config.secrets_dir())
+            .get();
+    let settings = settings_redaction::redact(&effective, inputs.client);
     if compact {
-        object.insert("sparseSettings".into(), settings);
+        object.insert(
+            "sparseSettings".into(),
+            Value::Object(crate::host::settings::encode_sparse(&settings)),
+        );
     } else {
-        object.insert("settings".into(), settings);
+        object.insert("settings".into(), Value::Object(settings));
     }
     feature_flags(&mut object);
-    object.insert("featureFlags".into(), json!({}));
+    object.insert("featureFlags".into(), server_feature_flags());
     if let Some(root) = &inputs.scratch_root {
         object.insert("scratchWorkspaceRoot".into(), json!(root));
     }
