@@ -1766,10 +1766,7 @@ fn decide_steer(
         model_selection,
         sender: super::steer::sender_fields(&json!(command.extra)),
         carries_selection: delegated_completion(command).is_none()
-            && command
-                .extra
-                .get("notification")
-                .is_none_or(Value::is_null),
+            && command.extra.get("notification").is_none_or(Value::is_null),
     };
     let (steer_events, steer_effects) =
         super::steer::steer_into_run(connection, &input, target, force_restart, live_sessions)?;

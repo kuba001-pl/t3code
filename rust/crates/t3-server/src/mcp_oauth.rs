@@ -168,7 +168,11 @@ fn request_urls(headers: &HeaderMap) -> Urls {
     let https = auth::header(headers, "x-forwarded-proto") == Some("https");
     let origin = auth::header(headers, "host")
         .and_then(|host| {
-            url::Url::parse(&format!("{}://{host}/", if https { "https" } else { "http" })).ok()
+            url::Url::parse(&format!(
+                "{}://{host}/",
+                if https { "https" } else { "http" }
+            ))
+            .ok()
         })
         .map_or_else(
             || "http://localhost".to_owned(),
@@ -333,7 +337,7 @@ async fn authorization_server(headers: HeaderMap) -> Response {
 }
 
 /// JavaScript's `String.prototype.trim` whitespace, which includes the BOM.
-fn js_trim(text: &str) -> &str {
+pub(crate) fn js_trim(text: &str) -> &str {
     text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
 }
 
@@ -430,7 +434,9 @@ fn redirect_matches(registered: &str, presented: &str) -> bool {
     if left.scheme() == "https" || right.scheme() == "https" {
         return left.as_str() == right.as_str();
     }
-    left.host_str() == right.host_str() && left.path() == right.path() && search(&left) == search(&right)
+    left.host_str() == right.host_str()
+        && left.path() == right.path()
+        && search(&left) == search(&right)
 }
 
 fn same_resource(urls: &Urls, presented: Option<&str>) -> bool {
@@ -454,7 +460,7 @@ fn same_resource(urls: &Urls, presented: Option<&str>) -> bool {
 }
 
 /// `redirectWith`: each parameter set as `URLSearchParams.set` does, re-serializing the query.
-fn redirect_with(redirect_uri: &str, params: &[(&str, Option<&str>)]) -> String {
+pub(crate) fn redirect_with(redirect_uri: &str, params: &[(&str, Option<&str>)]) -> String {
     let Ok(mut url) = url::Url::parse(redirect_uri) else {
         return redirect_uri.to_owned();
     };
@@ -588,9 +594,9 @@ fn validate(
             "Only response_type=code is supported.".into(),
         ));
     }
-    let Some(code_challenge) = field("code_challenge")
-        .filter(|challenge| field("code_challenge_method") == Some("S256") && is_code_challenge(challenge))
-    else {
+    let Some(code_challenge) = field("code_challenge").filter(|challenge| {
+        field("code_challenge_method") == Some("S256") && is_code_challenge(challenge)
+    }) else {
         return Err(fail(
             "invalid_request",
             "PKCE with code_challenge_method=S256 is required.".into(),
@@ -651,14 +657,20 @@ fn register(state: &SharedState, body: &[u8]) -> Response {
             &format!("Register between 1 and {MAX_REDIRECT_URIS} redirect URIs."),
         );
     }
-    if !redirect_uris.iter().all(|uri| parse_redirect(uri).is_some()) {
+    if !redirect_uris
+        .iter()
+        .all(|uri| parse_redirect(uri).is_some())
+    {
         return registration_error(
             "invalid_redirect_uri",
             "Redirect URIs must be https, or http on localhost, 127.0.0.1 or [::1].",
         );
     }
-    let peer_link = metadata.get("software_id").and_then(Value::as_str) == Some(MCP_PEER_LINK_SOFTWARE_ID);
-    let client_id = state.mcp_oauth.sign_client_id(name, &redirect_uris, peer_link);
+    let peer_link =
+        metadata.get("software_id").and_then(Value::as_str) == Some(MCP_PEER_LINK_SOFTWARE_ID);
+    let client_id = state
+        .mcp_oauth
+        .sign_client_id(name, &redirect_uris, peer_link);
     if redirect_uris.len() > MAX_UNBOUNDED_CLIENT_ID_REDIRECT_URIS
         && client_id.len() > MAX_CLIENT_ID_LENGTH
     {
@@ -900,7 +912,11 @@ fn parse_mcp_approval_code(code: &str) -> Option<(&'static str, String)> {
         _ => return None,
     };
     let token = token.to_ascii_uppercase();
-    if token.len() != 12 || !token.bytes().all(|b| auth::PAIRING_CODE_ALPHABET.contains(&b)) {
+    if token.len() != 12
+        || !token
+            .bytes()
+            .all(|b| auth::PAIRING_CODE_ALPHABET.contains(&b))
+    {
         return None;
     }
     let prefix = match access {
@@ -964,16 +980,29 @@ fn consume_mcp_approval_code(
             .filter(|level| ACCESS_LEVELS.contains(level));
         return Ok(level.unwrap_or(access).to_owned());
     }
-    let matching: Option<(Option<String>, Option<String>, String, Option<String>, String)> =
-        connection
-            .query_row(
-                "SELECT revoked_at, consumed_at, expires_at, proof_key_thumbprint, scopes
+    let matching: Option<(
+        Option<String>,
+        Option<String>,
+        String,
+        Option<String>,
+        String,
+    )> = connection
+        .query_row(
+            "SELECT revoked_at, consumed_at, expires_at, proof_key_thumbprint, scopes
                  FROM auth_pairing_links WHERE credential = ?1",
-                [&credential],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-            )
-            .optional()
-            .map_err(|_| "The code could not be checked. Try again.")?;
+            [&credential],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| "The code could not be checked. Try again.")?;
     let Some((revoked, consumed, expires_at, proof_key, scopes)) = matching else {
         return Err(UNKNOWN);
     };
