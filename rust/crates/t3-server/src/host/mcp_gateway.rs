@@ -271,19 +271,18 @@ fn holds(secrets_dir: &Path, server: &Server) -> bool {
 pub async fn server_icons(state: &SharedState) -> Value {
     let secrets_dir = state.config.secrets_dir();
     let environment = environment(&state.host.settings.get_hydrated()).await;
-    let found: Vec<Option<(String, String)>> =
-        futures_util::stream::iter(environment.servers.into_iter())
-            .map(|server| {
-                let secrets_dir = secrets_dir.clone();
-                async move {
-                    let holds = holds(&secrets_dir, &server);
-                    let icon = icon_of(&secrets_dir, &server, holds).await?;
-                    Some((server.name, icon))
-                }
-            })
-            .buffered(4)
-            .collect()
-            .await;
+    let found: Vec<Option<(String, String)>> = futures_util::stream::iter(environment.servers)
+        .map(|server| {
+            let secrets_dir = secrets_dir.clone();
+            async move {
+                let holds = holds(&secrets_dir, &server);
+                let icon = icon_of(&secrets_dir, &server, holds).await?;
+                Some((server.name, icon))
+            }
+        })
+        .buffered(4)
+        .collect()
+        .await;
     let icons: Map<String, Value> = found
         .into_iter()
         .flatten()
@@ -484,6 +483,144 @@ pub async fn sign_in(state: &SharedState, tag: &str, payload: &Value) -> Reply {
             }
         }
     }
+}
+
+/// One server's transport as agents reach it: `${NAME}` references expanded.
+async fn expanded_server(name: &str, transport: &Value) -> Server {
+    let transport = expanded(&[(name.to_owned(), json!({"transport": transport}))])
+        .await
+        .pop()
+        .unwrap_or_else(|| transport.clone());
+    Server {
+        name: name.to_owned(),
+        transport,
+    }
+}
+
+/// `sameAddress`: whether two configs of a server reach the same address once expanded.
+async fn same_address(name: &str, left: &Value, right: &Value) -> bool {
+    if left["type"] != "http" || right["type"] != "http" {
+        return false;
+    }
+    if left["url"] == right["url"] {
+        return true;
+    }
+    let (a, b) = (
+        expanded_server(name, left).await,
+        expanded_server(name, right).await,
+    );
+    a.transport["type"] == "http"
+        && b.transport["type"] == "http"
+        && a.transport["url"] == b.transport["url"]
+}
+
+/// `projectUses`: whether a project's own server of this name sits at this address and can use
+/// T3's grant there.
+async fn project_uses(
+    secrets_dir: &Path,
+    current: &Map<String, Value>,
+    name: &str,
+    transport: &Value,
+) -> bool {
+    let projects: Vec<Value> = current
+        .get("projectSettingsOverrides")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|overrides| overrides.values())
+        .filter_map(|overrides| {
+            let own = overrides.get("mcpServers")?.get(name)?.get("transport")?;
+            (own["type"] == "http").then(|| own.clone())
+        })
+        .collect();
+    if projects.is_empty() || transport["type"] != "http" {
+        return false;
+    }
+    let url = expanded_server(name, transport).await.transport["url"].clone();
+    for project in &projects {
+        let server = expanded_server(name, project).await;
+        if server.transport["type"] == "http"
+            && server.transport["url"] == url
+            && oauth::holds_token(secrets_dir, &server)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// `beforeServerSaved`: a grant T3 holds at an address the server newly takes is left over, such
+/// as from a removal whose sign-out failed. It goes first, so a failure stops the save. `current`
+/// and the configs have their secrets read back.
+pub async fn before_server_saved(
+    state: &SharedState,
+    current: &Map<String, Value>,
+    name: &str,
+    previous: Option<&Value>,
+    next: Option<&Value>,
+) -> Result<(), String> {
+    let secrets_dir = state.config.secrets_dir();
+    let Some(after) = next.map(|config| &config["transport"]) else {
+        return Ok(());
+    };
+    if after["type"] != "http" {
+        return Ok(());
+    }
+    if let Some(before) = previous.map(|config| &config["transport"])
+        && same_address(name, before, after).await
+    {
+        return Ok(());
+    }
+    // A project's own server there shares the grant, which is then in use, not left over.
+    if project_uses(&secrets_dir, current, name, after).await {
+        return Ok(());
+    }
+    let added = expanded_server(name, after).await;
+    if !oauth::holds_token(&secrets_dir, &added) {
+        return Ok(());
+    }
+    oauth::sign_out(&secrets_dir, &added)
+        .await
+        .map_err(|error| {
+            format!(
+                "Couldn't clear an old sign-in for this address: {}",
+                error.detail
+            )
+        })
+}
+
+/// `serverSaved`'s grant half: a removed or moved server's grant at its old address goes, unless
+/// a project's own server there still uses it. This server routes no agents through a gateway,
+/// so no relay ends and no sign-in notice is announced.
+pub async fn server_saved(
+    state: &SharedState,
+    current: &Map<String, Value>,
+    name: &str,
+    previous: Option<&Value>,
+    next: Option<&Value>,
+) -> Result<(), String> {
+    let secrets_dir = state.config.secrets_dir();
+    let Some(before) = previous.map(|config| &config["transport"]) else {
+        return Ok(());
+    };
+    if before["type"] != "http" {
+        return Ok(());
+    }
+    let moved = match next.map(|config| &config["transport"]) {
+        None => true,
+        Some(after) => !same_address(name, before, after).await,
+    };
+    if !moved || project_uses(&secrets_dir, current, name, before).await {
+        return Ok(());
+    }
+    let previous = expanded_server(name, before).await;
+    oauth::sign_out(&secrets_dir, &previous)
+        .await
+        .map_err(|error| {
+            format!(
+                "Saved, but T3 Code couldn't sign out of the old address: {}",
+                error.detail
+            )
+        })
 }
 
 #[cfg(test)]

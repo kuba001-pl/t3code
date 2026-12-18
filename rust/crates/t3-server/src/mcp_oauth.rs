@@ -487,6 +487,15 @@ pub(crate) fn redirect_with(redirect_uri: &str, params: &[(&str, Option<&str>)])
     url.to_string()
 }
 
+/// `revoked_at, consumed_at, expires_at, proof_key_thumbprint, scopes` of a pairing link.
+type PairingLinkRow = (
+    Option<String>,
+    Option<String>,
+    String,
+    Option<String>,
+    String,
+);
+
 struct Authorization {
     client: Client,
     redirect_uri: String,
@@ -858,12 +867,12 @@ async fn approval(state: &SharedState, headers: &HeaderMap, body: &[u8]) -> Resp
     let Some(request) = decode_authorization_request(&payload) else {
         return schema_error();
     };
-    let urls = request_urls(&headers);
-    let authorization = match forwarded(&state, &urls, &request) {
+    let urls = request_urls(headers);
+    let authorization = match forwarded(state, &urls, &request) {
         Ok(authorization) => authorization,
         Err(response) => return response,
     };
-    let session = approving_session(&state, &headers, &authorization).await;
+    let session = approving_session(state, headers, &authorization).await;
     let redirect_host = url::Url::parse(&authorization.redirect_uri)
         .map(|url| host(&url))
         .unwrap_or_default();
@@ -980,13 +989,7 @@ fn consume_mcp_approval_code(
             .filter(|level| ACCESS_LEVELS.contains(level));
         return Ok(level.unwrap_or(access).to_owned());
     }
-    let matching: Option<(
-        Option<String>,
-        Option<String>,
-        String,
-        Option<String>,
-        String,
-    )> = connection
+    let matching: Option<PairingLinkRow> = connection
         .query_row(
             "SELECT revoked_at, consumed_at, expires_at, proof_key_thumbprint, scopes
                  FROM auth_pairing_links WHERE credential = ?1",
@@ -1056,8 +1059,8 @@ async fn decision(state: &SharedState, headers: &HeaderMap, body: &[u8]) -> Resp
         }
         _ => return schema_error(),
     };
-    let urls = request_urls(&headers);
-    let authorization = match forwarded(&state, &urls, &request) {
+    let urls = request_urls(headers);
+    let authorization = match forwarded(state, &urls, &request) {
         Ok(authorization) => authorization,
         Err(response) => return response,
     };
@@ -1071,7 +1074,7 @@ async fn decision(state: &SharedState, headers: &HeaderMap, body: &[u8]) -> Resp
                 ("iss", Some(&authorization.issuer)),
             ],
         )),
-        decided => approve(&state, &headers, &authorization, decided, access).await,
+        decided => approve(state, headers, &authorization, decided, access).await,
     };
     no_store(match result {
         Ok(redirect_to) => json_response(StatusCode::OK, &json!({"redirectTo": redirect_to})),
