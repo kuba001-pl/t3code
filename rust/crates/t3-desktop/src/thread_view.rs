@@ -323,20 +323,56 @@ impl ThreadView {
         &self,
         project: Option<&ProjectShell>,
         scratch_root: Option<&str>,
+        window: &Window,
         cx: &App,
     ) -> AnyElement {
         let theme = theme(cx);
+        // `DraftHeroProjectHeading`: one line at `lg` when it fits the lane, else the question
+        // and, under it, the project name at text-base.
+        let viewport = window.viewport_size().width;
+        let sidebar = if self.sidebar_open {
+            crate::theme::sidebar_width(window)
+        } else {
+            px(0.)
+        };
+        let lane = (viewport - sidebar - GUTTER * 2.).min(CONTENT_MAX_WIDTH);
+        let inline = viewport >= px(1024.)
+            && project.is_none_or(|project| {
+                crate::ui::text_width(
+                    &format!("What should we build in {}?", project.title),
+                    px(30.),
+                    window,
+                ) <= lane
+            });
+        let headline_size = if viewport >= px(640.) {
+            px(30.)
+        } else {
+            px(24.)
+        };
         let is_scratch = project
             .zip(scratch_root)
             .is_some_and(|(project, root)| same_path(&project.workspace_root, root));
         let headline = div()
             .flex()
             .justify_center()
-            .text_3xl()
+            .text_size(headline_size)
             .line_height(px(36.))
             .text_color(theme.foreground);
         let headline = if is_scratch {
             headline.child("What should we work on?")
+        } else if !inline {
+            headline
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .child("What should we build?")
+                .children(project.map(|project| {
+                    div()
+                        .text_base()
+                        .line_height(px(24.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(SharedString::from(project.title.clone()))
+                }))
         } else {
             headline
                 .child("What should we build")
@@ -515,7 +551,7 @@ fn no_projects_hero(session: &Entity<Session>, scratch: bool, theme: &Theme) -> 
 }
 
 impl Render for ThreadView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
         let session = self.session.read(cx);
         let model = self.model.read(cx);
@@ -547,7 +583,7 @@ impl Render for ThreadView {
                 .child(self.no_messages(cx)),
             (Selection::Draft(project_id), _) => root
                 .child(self.header("New thread".into(), Some(project_id), cx))
-                .child(self.draft(project(project_id), session.scratch_root(), cx)),
+                .child(self.draft(project(project_id), session.scratch_root(), window, cx)),
             (Selection::Thread(_), Some(detail)) => {
                 let title = if detail.thread.title.trim().is_empty() {
                     "New thread".into()

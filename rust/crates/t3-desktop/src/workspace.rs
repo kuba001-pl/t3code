@@ -15,7 +15,6 @@ use crate::right_panel::RightPanel;
 use crate::session::{Connection, Selection, Session};
 use crate::sidebar::Sidebar;
 use crate::terminal::drawer::{ConfirmClose, TerminalDrawer, ToggleTerminal};
-use crate::theme::SIDEBAR_WIDTH;
 use crate::thread_view::ThreadView;
 use crate::ui::{ButtonKind, button, icon, theme};
 use crate::{
@@ -934,7 +933,7 @@ impl Render for Workspace {
                             row.child(
                                 self.sidebar.clone().cached(
                                     StyleRefinement::default()
-                                        .w(SIDEBAR_WIDTH)
+                                        .w(crate::theme::sidebar_width(window))
                                         .h_full()
                                         .flex_none(),
                                 ),

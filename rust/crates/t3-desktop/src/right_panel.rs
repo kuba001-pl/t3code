@@ -745,7 +745,7 @@ impl RightPanel {
     /// `getPreviewPanelMaxWidth`: 70% of the window, leaving the chat column 360px.
     fn max_width(window: &Window) -> f32 {
         let viewport = f32::from(window.viewport_size().width);
-        let sidebar = f32::from(crate::theme::SIDEBAR_WIDTH);
+        let sidebar = f32::from(crate::theme::sidebar_width(window));
         (viewport * MAX_FRACTION)
             .floor()
             .min(viewport - sidebar - SIBLING_MIN_WIDTH)

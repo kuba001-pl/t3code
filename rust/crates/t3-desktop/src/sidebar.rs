@@ -17,7 +17,7 @@ use t3_client::t3_protocol::shell::ThreadShell;
 
 use crate::project_icon::{ICON_SIZE, project_icon, project_icon_with};
 use crate::session::{Selection, Session};
-use crate::theme::{SIDEBAR_WIDTH, TOPBAR_HEIGHT, Theme};
+use crate::theme::{TOPBAR_HEIGHT, Theme};
 use crate::thread_list::Shelves;
 use crate::ui::{icon, indicator_style, popup, provider_icon, theme, tip};
 use crate::{ToggleSidebar, snooze, time};
@@ -1111,7 +1111,7 @@ enum Section {
 }
 
 impl Render for Sidebar {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.fetch_issue_states(cx);
         let theme = theme(cx).clone();
         let query = self.search.read(cx).value().trim().to_lowercase();
@@ -1275,7 +1275,7 @@ impl Render for Sidebar {
         div()
             .flex()
             .flex_col()
-            .w(SIDEBAR_WIDTH)
+            .w(crate::theme::sidebar_width(window))
             .h_full()
             .bg(theme.sidebar)
             .text_color(theme.sidebar_foreground)

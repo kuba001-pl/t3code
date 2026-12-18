@@ -168,8 +168,13 @@ impl VcsStatus {
     }
 }
 
+/// `@xl` on the composer surface: 36rem.
+const XL_SURFACE: f32 = 576.;
+
 pub struct BranchToolbar {
     session: Entity<Session>,
+    /// The strip's last laid-out width: `@xl/composer-surface` (36rem) pushes the branch right.
+    strip_width: std::rc::Rc<std::cell::Cell<f32>>,
     /// The draft's project root the branch stream and ref list follow.
     cwd: Option<String>,
     /// `subscribeVcsStatus` on the checkout the thread runs in (`branchCwd`).
@@ -224,6 +229,7 @@ impl BranchToolbar {
         ];
         let mut this = Self {
             session,
+            strip_width: std::rc::Rc::new(std::cell::Cell::new(f32::MAX)),
             cwd: None,
             status: VcsStatus::default(),
             status_cwd: None,
@@ -1629,17 +1635,38 @@ impl Render for BranchToolbar {
                 )
                 .with_priority(1)
             }));
+        let wide = self.strip_width.get() >= XL_SURFACE;
+        let measured = self.strip_width.clone();
+        let toolbar = cx.entity().downgrade();
         div()
+            .relative()
             .flex()
             .items_center()
             .w_full()
             .px_2()
             .pt_2()
             .gap_1()
+            .child(
+                gpui_kit::canvas(
+                    move |bounds, _, cx| {
+                        let width = f32::from(bounds.size.width);
+                        let was_wide = measured.get() >= XL_SURFACE;
+                        measured.set(width);
+                        // Only a crossing repaints, once.
+                        if (width >= XL_SURFACE) != was_wide {
+                            let _ = toolbar.update(cx, |_, cx| cx.notify());
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .when(is_repo && !is_scratch, |strip| strip.child(workspace))
-            .child(div().flex_1())
+            .when(wide, |strip| strip.child(div().flex_1()))
             .children(pr_badge)
             .when(self.cwd.is_some() && is_repo, |strip| strip.child(branch))
+            .when(!wide, |strip| strip.child(div().flex_1()))
             .child(permissions)
     }
 }

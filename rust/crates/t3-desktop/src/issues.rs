@@ -1218,7 +1218,7 @@ impl IssuesView {
 
     fn panel_width(&self, window: &Window) -> gpui_kit::Pixels {
         let total = window.viewport_size().width;
-        let sidebar = crate::theme::SIDEBAR_WIDTH;
+        let sidebar = crate::theme::sidebar_width(window);
         let available = total - sidebar;
         (total / 2.)
             .min(available - px(LIST_MIN_WIDTH))
@@ -4397,7 +4397,7 @@ impl Render for IssuesView {
         let panel = self.panel_open && self.selected.is_some();
         let width = self.panel_width(window);
         let list_width = window.viewport_size().width
-            - crate::theme::SIDEBAR_WIDTH
+            - crate::theme::sidebar_width(window)
             - if panel { width } else { px(0.) };
         // `@lg/issue-list`: the search takes its own row below 32rem.
         let narrow = list_width < px(512. + 60.);

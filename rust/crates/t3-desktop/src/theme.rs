@@ -58,6 +58,12 @@ pub struct Theme {
 
 /// 16rem.
 pub const SIDEBAR_WIDTH: Pixels = px(256.);
+
+/// `clampThreadSidebarWidth`: 16rem, narrowed down to 13rem so the main column keeps 40rem.
+pub fn sidebar_width(window: &gpui_kit::Window) -> Pixels {
+    let room = window.viewport_size().width.floor() - px(640.);
+    SIDEBAR_WIDTH.min(room.max(px(208.)))
+}
 /// `--workspace-topbar-height`.
 pub const TOPBAR_HEIGHT: Pixels = px(52.);
 /// `--chat-content-max-width` (46rem).

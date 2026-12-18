@@ -488,7 +488,7 @@ impl PullRequestsView {
 
     fn panel_width(&self, window: &Window) -> gpui_kit::Pixels {
         let total = window.viewport_size().width;
-        let available = total - crate::theme::SIDEBAR_WIDTH;
+        let available = total - crate::theme::sidebar_width(window);
         (total / 2.).min(available - px(360.)).max(px(280.))
     }
 
@@ -929,7 +929,7 @@ impl Render for PullRequestsView {
         let panel_width = self.panel_width(window);
         // `@lg/pr-list`: the search takes its own row while the column is under 32rem.
         let narrow = window.viewport_size().width
-            - crate::theme::SIDEBAR_WIDTH
+            - crate::theme::sidebar_width(window)
             - if panel.is_some() { panel_width } else { px(0.) }
             < px(512.);
         let now = crate::time::now();
