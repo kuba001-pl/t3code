@@ -462,49 +462,6 @@ fn add_action_row(id: &'static str, description: &str, theme: &Theme) -> AnyElem
         .render(theme)
 }
 
-pub fn scheduled_tasks(
-    view: &mut SettingsView,
-    theme: &Theme,
-    _window: &mut Window,
-    cx: &mut Context<SettingsView>,
-) -> Vec<AnyElement> {
-    let environment = view
-        .session
-        .read(cx)
-        .environment_label
-        .clone()
-        .unwrap_or_default();
-    let body = match view.loaded("scheduled-tasks") {
-        Some(Load::Failed(_)) => Row::new("Could not load scheduled tasks")
-            .description(REQUEST_FAILED)
-            .render(theme),
-        Some(Load::Ready(_)) => Row::new(format!("No tasks on {environment}")).render(theme),
-        _ => Row::new(format!("Loading scheduled tasks on {environment}")).render(theme),
-    };
-    let new_task = widgets::ghost_button(
-        "scheduled-new",
-        Some("plus"),
-        Some("New task".into()),
-        24.,
-        theme,
-    )
-    .text_color(theme.muted_foreground)
-    .opacity(0.64)
-    .into_any_element();
-    let _ = cx;
-    vec![
-        widgets::section(
-            "scheduled-tasks",
-            "Scheduled tasks",
-            Some(new_task),
-            None,
-            widgets::group(vec![body], theme),
-            theme,
-        )
-        .into_any_element(),
-    ]
-}
-
 pub fn tools(
     view: &mut SettingsView,
     theme: &Theme,
