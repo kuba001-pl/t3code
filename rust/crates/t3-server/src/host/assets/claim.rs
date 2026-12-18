@@ -219,6 +219,27 @@ fn claim_one(
     Ok(normalized)
 }
 
+/// Claimed documents whose upload had no text extract get one now (`documents.ensure`); the
+/// extract joins the claimed paths so a refused command removes it too.
+pub async fn ensure_extracts(claimed_paths: &mut Vec<PathBuf>) {
+    let documents: Vec<PathBuf> = claimed_paths
+        .iter()
+        .filter(|path| {
+            let mut sidecar = path.as_os_str().to_owned();
+            sidecar.push(".txt");
+            !claimed_paths.contains(&PathBuf::from(sidecar))
+        })
+        .cloned()
+        .collect();
+    for path in documents {
+        if let Some(extract) = crate::provider::document_text::ensure(&path).await
+            && !claimed_paths.contains(&extract)
+        {
+            claimed_paths.push(extract);
+        }
+    }
+}
+
 /// `remapComposerContextAttachments`: context records follow their attachments' new ids.
 pub fn remap_context(context: &mut Value, before: &[Value], after: &[Value]) {
     let Some(records) = context.get_mut("records").and_then(Value::as_array_mut) else {
@@ -359,6 +380,7 @@ pub async fn prepare_command(
                 }
             }
         }
+        ensure_extracts(&mut claimed_paths).await;
         let request_id = field(command, "requestId").to_owned();
         let requests = read_payloads(
             state,
@@ -374,6 +396,12 @@ pub async fn prepare_command(
         let answers = if by_message {
             answers
         } else {
+            // `appendUserInputAttachmentPaths` names each document's text extract.
+            for attachment in claimed_by_question.values().filter_map(Value::as_array).flatten() {
+                if let Some(path) = resolve_path(&dir, attachment).filter(|path| path.exists()) {
+                    crate::provider::document_text::ensure(&path).await;
+                }
+            }
             match append_answer_paths(&dir, &answers, &claimed_by_question) {
                 Ok(answers) => answers,
                 Err(error) => {
@@ -419,7 +447,8 @@ pub async fn prepare_command(
             }
         }
     }
-    let claimed = claim_pending(&dir, &thread_id, &before)?;
+    let mut claimed = claim_pending(&dir, &thread_id, &before)?;
+    ensure_extracts(&mut claimed.claimed_paths).await;
     if command.get("attachments").is_some() || kind == "message.dispatch" {
         command["attachments"] = json!(claimed.attachments);
     }

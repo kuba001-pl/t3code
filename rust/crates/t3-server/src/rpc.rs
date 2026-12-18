@@ -854,7 +854,7 @@ async fn launch_thread(state: &SharedState, payload: Value) -> Reply {
     if let Some(message) = launch.initial_message.as_mut() {
         message.extra.remove("senderThreadId");
     }
-    let claimed = match claim_launch_attachments(state, &mut launch) {
+    let claimed = match claim_launch_attachments(state, &mut launch).await {
         Ok(claimed) => claimed,
         Err(error) => {
             return Reply::Exit(fail(json!({
@@ -931,7 +931,7 @@ async fn launch_thread(state: &SharedState, payload: Value) -> Reply {
 
 /// `ThreadMessageIntake.launchThread`: the first message's pending uploads, claimed for the
 /// thread before it is created.
-fn claim_launch_attachments(
+async fn claim_launch_attachments(
     state: &SharedState,
     launch: &mut t3_protocol::commands::ThreadLaunch,
 ) -> Result<Vec<std::path::PathBuf>, crate::host::assets::claim::ClaimError> {
@@ -944,12 +944,13 @@ fn claim_launch_attachments(
         .iter()
         .filter_map(|attachment| serde_json::to_value(attachment).ok())
         .collect();
-    let claimed = crate::host::assets::claim::prepare_launch(
+    let mut claimed = crate::host::assets::claim::prepare_launch(
         &state.config.attachments_dir(),
         thread_id.as_deref(),
         &mut attachments,
         message.extra.get_mut("context"),
     )?;
+    crate::host::assets::claim::ensure_extracts(&mut claimed).await;
     if !claimed.is_empty() {
         message.attachments = attachments
             .into_iter()

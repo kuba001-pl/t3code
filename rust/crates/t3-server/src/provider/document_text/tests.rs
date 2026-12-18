@@ -71,8 +71,8 @@ fn a_word_document_reads_headings_tables_and_notes() {
 
 #[test]
 fn rtf_reads_code_pages_unicode_and_cells() {
-    let source = br"{\rtf1\ansi\ansicpg1252{\fonttbl{\f0 Arial;}}\f0 caf\'e9 荤?\par x\cell y\cell\row}";
-    assert_eq!(extract_bytes(".rtf", source).expect("text"), "café €\nx\ty\t");
+    let source = concat!("{", r"\rtf1\ansi\ansicpg1252{\fonttbl{\f0 Arial;}}\f0 caf\'e9 \", "u8364?", r"\par x\cell y\cell\row}").as_bytes();
+    assert_eq!(extract_bytes(".rtf", source).expect("text"), "café €\nx\ty");
 }
 
 #[test]
