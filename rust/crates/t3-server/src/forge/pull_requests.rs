@@ -304,6 +304,19 @@ async fn invalidate(state: &SharedState, payload: &Value) {
     invalidate_reference(state, reference, "invalidate").await;
 }
 
+/// `PullRequestService.invalidate({ reference })` for one reference.
+pub(crate) async fn invalidate_ref(state: &SharedState, reference: &super::pr_reads::Ref) {
+    let mut payload = json!({
+        "projectId": reference.project_id,
+        "repository": reference.repository,
+        "number": reference.number,
+    });
+    if let Some(host) = &reference.host {
+        payload["host"] = json!(host);
+    }
+    invalidate_reference(state, &payload, "invalidate").await;
+}
+
 /// `invalidateRefAndEmit(ref, "mutation", { bumpListings: true })` after a write that may have
 /// reached the host.
 pub async fn refresh_after_mutation(state: &SharedState, reference: &Value) {
