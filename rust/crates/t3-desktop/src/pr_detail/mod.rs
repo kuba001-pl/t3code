@@ -374,6 +374,8 @@ impl PrDetail {
                     }
                     match detail {
                         Ok(detail) => {
+                            this.session
+                                .update(cx, |session, cx| session.observe_pr(&detail, cx));
                             this.detail = Some(detail);
                             this.detail_error = None;
                         }

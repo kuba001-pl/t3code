@@ -218,6 +218,14 @@ fn run(
                 window.dispatch_keystroke(keystroke, cx);
             });
         }
+        // `resize <w> <h>`: the window's content size, for narrow-layout captures.
+        "resize" => {
+            let mut parts = rest.split_whitespace().map(str::parse::<f32>);
+            let (Some(Ok(width)), Some(Ok(height))) = (parts.next(), parts.next()) else {
+                return Err("expected <w> <h>".into());
+            };
+            window.resize(gpui_kit::size(gpui_kit::px(width), gpui_kit::px(height)));
+        }
         // `mouse <x> <y>` moves the pointer; `click <x> <y>` also presses and releases the left
         // button there (window coordinates), for hover states and menus.
         "mouse" | "click" | "rclick" => {

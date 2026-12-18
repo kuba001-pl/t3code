@@ -76,3 +76,6 @@ overflow-checks = false
 # fff-search 0.11.0's watcher debouncer targets notify 9.0.0-rc.4, but gpui-component pins
 # notify 9.0.0, whose API changed (`watched_paths`, non-exhaustive `PathOp`). Two-line fix.
 fff-notify-debouncer-full = { path = "vendor/fff-notify-debouncer-full" }
+# The text system refuses fallback faces without a Latin `m`, which drops colour emoji fonts from
+# a font's fallback list (emoji then render monochrome in DejaVu Sans). See vendor/README.md.
+gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }

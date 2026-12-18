@@ -33,6 +33,8 @@ use crate::ui::{icon, provider_icon, theme};
 /// `text-sm leading-relaxed`.
 const BODY_LINE: gpui_kit::Pixels = px(22.75);
 const PLACEHOLDER: &str = "Ask anything. @ files, $ skills, / commands";
+/// `pt-4` plus the editor's own top inset at its smallest size.
+const PLACEHOLDER_TOP: gpui_kit::Pixels = px(16.);
 const APPROVAL_PLACEHOLDER: &str = "Send a message to decline and redirect the agent";
 const QUESTION_PLACEHOLDER: &str = "Type your answer";
 /// `COMPOSER_CONTEXT_TERMINAL_TEXT_MAX_CHARS`.
@@ -78,7 +80,6 @@ impl Composer {
             TextareaState::new(window, cx)
                 .auto_grow(2, 9)
                 .submit_on_enter(true)
-                .placeholder(PLACEHOLDER)
         });
         let picker_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search models..."));
@@ -1178,54 +1179,98 @@ impl Composer {
 
     /// The composer banner for a connection that is down (`useSystemComposerBanners`): "is
     /// reconnecting" after a grace period, "is offline" once the client gave up.
+    /// The environment notice (`useSystemComposerBanners`), as a `ComposerBanner.Attachment`:
+    /// inset 1.375rem from the card's sides and tucked 17px under its top edge.
     fn connection_banner(&self, theme: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
         let session = self.session.read(cx);
         let label = session
             .environment_label
             .clone()
             .unwrap_or_else(|| "The server".into());
-        let (title, offline) = match &session.connection {
+        let (title, action) = match &session.connection {
             Connection::Reconnecting if session.reconnect_warning => {
-                (format!("{label} is reconnecting"), false)
+                (format!("{label} is reconnecting"), "Retry now")
             }
-            Connection::Failed(_) => (format!("{label} is offline"), true),
+            Connection::Failed(_) => (format!("{label} is offline"), "Reconnect"),
             _ => return None,
         };
+        // `ConnectionDiagnosisHeadline` for a direct server that stopped answering.
+        let description = format!("T3 Code on {label} did not answer");
         let hover = theme.accent;
+        let surface = mix(theme.card, theme.background, 0.8);
         Some(
             div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .mb_2()
-                .px_3()
-                .py_2()
-                .rounded(RADIUS)
+                .relative()
+                .mx(px(22.))
+                .mb(px(-17.))
+                .px_1()
+                .pt(px(5.))
+                .pb(px(5. + 17.))
+                .rounded_t(px(16.))
                 .border_1()
-                .border_color(theme.warning.opacity(0.3))
-                .bg(theme.warning.opacity(0.08))
-                .text_sm()
-                .text_color(theme.foreground)
-                .child(icon("wifi-off", px(16.), theme.warning))
-                .child(div().flex_1().min_w_0().truncate().child(title))
-                .when(offline, |banner| {
-                    banner.child(
-                        div()
-                            .id("reconnect")
-                            .px_2()
-                            .h(px(24.))
-                            .flex()
-                            .items_center()
-                            .rounded(px(6.))
-                            .text_xs()
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(hover))
-                            .child("Reconnect")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.session.update(cx, Session::retry);
-                            })),
-                    )
-                })
+                .border_color(theme.warning.opacity(0.28))
+                .bg(mix(theme.warning, surface, 0.08))
+                .text_xs()
+                .line_height(px(16.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .min_h(px(24.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .w(px(24.))
+                                .child(icon("wifi-off", px(12.), theme.muted_foreground)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .whitespace_nowrap()
+                                .line_height(px(24.))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(theme.muted_foreground)
+                                        .child(description),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("reconnect")
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .h(px(24.))
+                                .px(px(7.))
+                                .rounded(RADIUS)
+                                .rounded_tr(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(hover))
+                                .child(action)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.session.update(cx, Session::retry);
+                                })),
+                        ),
+                )
                 .into_any_element(),
         )
     }
@@ -1806,12 +1851,7 @@ impl Render for Composer {
         } else {
             PLACEHOLDER
         };
-        if placeholder != self.placeholder {
-            self.placeholder = placeholder;
-            self.input.update(cx, |input, cx| {
-                input.set_placeholder(placeholder, window, cx);
-            });
-        }
+        self.placeholder = placeholder;
         let session = self.session.read(cx);
         if session.selection == Selection::None {
             return div().into_any_element();
@@ -1983,25 +2023,44 @@ impl Render for Composer {
                         })),
                 );
 
-        let card =
-            div()
-                .flex()
-                .flex_col()
-                .rounded(RADIUS_2XL)
-                .border_1()
-                .border_color(if theme.is_dark() {
-                    theme.foreground.opacity(0.05)
-                } else {
-                    theme.foreground.opacity(0.08)
-                })
-                // The web card is `--chat-composer-glass-surface` at 80% over a blurred
-                // backdrop; without backdrop blur, the same tone mixed over the canvas.
-                .bg(mix(theme.card, theme.background, 0.8))
-                .when(theme.shadow, Styled::shadow_sm)
-                .child(
-                    // `px-4 pt-4 pb-2` around the editor; the textarea's own inset (4px at its
-                    // smallest size) is taken out of the horizontal padding.
-                    div().px(px(12.)).pt_4().pb_2().text_sm().child(
+        let card = div()
+            .flex()
+            .flex_col()
+            .rounded(RADIUS_2XL)
+            .border_1()
+            .border_color(if theme.is_dark() {
+                theme.foreground.opacity(0.05)
+            } else {
+                theme.foreground.opacity(0.08)
+            })
+            // The web card is `--chat-composer-glass-surface` at 80% over a blurred
+            // backdrop; without backdrop blur, the same tone mixed over the canvas.
+            .bg(mix(theme.card, theme.background, 0.8))
+            .when(theme.shadow, Styled::shadow_sm)
+            .child(
+                // `px-4 pt-4 pb-2` around the editor; the textarea's own inset (4px at its
+                // smallest size) is taken out of the horizontal padding.
+                // The editor lays its placeholder out on one line; the web's wraps, so it is
+                // drawn here, under the empty editor.
+                div()
+                    .relative()
+                    .px(px(12.))
+                    .pt_4()
+                    .pb_2()
+                    .text_sm()
+                    .when(self.input.read(cx).value().is_empty(), |editor| {
+                        editor.child(
+                            div()
+                                .absolute()
+                                .top(PLACEHOLDER_TOP)
+                                .left(px(16.))
+                                .right(px(16.))
+                                .line_height(BODY_LINE)
+                                .text_color(theme.muted_foreground)
+                                .child(self.placeholder),
+                        )
+                    })
+                    .child(
                         Textarea::new(&self.input)
                             .token({
                                 let session = self.session.clone();
@@ -2022,18 +2081,21 @@ impl Render for Composer {
                             .text_sm()
                             .line_height(BODY_LINE),
                     ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .px_2()
-                        .pb_2()
-                        // No attach button: the server advertises no file attachments, and the
-                        // web composer hides it then too (`showComposerAttachAction`).
-                        .child(div().flex_1())
-                        .child(div().relative().child(picker_trigger).children(
-                            self.picker_open.then(|| {
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .pb_2()
+                    // No attach button: the server advertises no file attachments, and the
+                    // web composer hides it then too (`showComposerAttachAction`).
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .relative()
+                            .child(picker_trigger)
+                            .children(self.picker_open.then(|| {
                                 deferred(
                                     div()
                                         .absolute()
@@ -2042,30 +2104,30 @@ impl Render for Composer {
                                         .child(self.model_picker(&theme, window, cx)),
                                 )
                                 .with_priority(1)
-                            }),
-                        ))
-                        .when(supervised, |row| {
-                            row.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .h(px(28.))
-                                    .px_2()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.foreground.opacity(0.8))
-                                    .child(icon("lock", px(16.), theme.muted_foreground))
-                                    .child("Supervised"),
-                            )
-                        })
-                        .child(div().w(px(8.)))
-                        .child(ghost_icon_button("voice", "mic", &theme))
-                        .child(div().w(px(8.)))
-                        .children(previous)
-                        .child(primary)
-                        .children(stop.map(|stop| div().ml(px(6.)).child(stop))),
-                );
+                            })),
+                    )
+                    .when(supervised, |row| {
+                        row.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .h(px(28.))
+                                .px_2()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground.opacity(0.8))
+                                .child(icon("lock", px(16.), theme.muted_foreground))
+                                .child("Supervised"),
+                        )
+                    })
+                    .child(div().w(px(8.)))
+                    .child(ghost_icon_button("voice", "mic", &theme))
+                    .child(div().w(px(8.)))
+                    .children(previous)
+                    .child(primary)
+                    .children(stop.map(|stop| div().ml(px(6.)).child(stop))),
+            );
 
         div()
             .relative()

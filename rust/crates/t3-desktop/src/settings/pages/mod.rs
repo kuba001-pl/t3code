@@ -19,13 +19,13 @@ mod keybindings;
 mod maintenance;
 mod more;
 mod pairing_link;
+mod scheduled_tasks;
 pub use more::LICENSES_SEARCH_OPEN;
 mod provider_models;
 mod provider_sections;
 mod provider_setup;
 mod providers;
 mod source_control;
-mod store_qr;
 mod threads;
 mod voice;
 pub mod wizard;
@@ -230,7 +230,7 @@ pub fn render(
         Page::Appearance => appearance::render(view, theme, window, cx),
         Page::SourceControl => source_control::render(view, theme, window, cx),
         Page::Projects => agents::projects(view, theme, window, cx),
-        Page::ScheduledTasks => agents::scheduled_tasks(view, theme, window, cx),
+        Page::ScheduledTasks => scheduled_tasks::page(view, theme, window, cx),
         Page::Tools => agents::tools(view, theme, window, cx),
         Page::Connections => connections::environments(view, theme, window, cx),
         Page::Access => connections::access(view, theme, window, cx),

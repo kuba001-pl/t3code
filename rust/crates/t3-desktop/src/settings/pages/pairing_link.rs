@@ -113,7 +113,8 @@ fn create(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
         let _ = this.update(cx, |this, cx| {
             this.scratch.remove(BUSY);
             match result {
-                Some(Ok(_)) => {
+                Some(Ok(created)) => {
+                    super::connections::pairing_link_created(this, &created);
                     wizard::close(this, cx);
                     this.data.remove("auth-access");
                     super::opened(this, cx);

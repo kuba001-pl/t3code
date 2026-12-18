@@ -1,0 +1,719 @@
+//! Scheduled tasks (`ScheduledTasksSettings.tsx`) on this client's one environment: the task
+//! rows with their switch and actions menu, or the empty state with templates and run tiles.
+
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, deferred, div, px, rgb,
+};
+use serde_json::{Value, json};
+
+use crate::settings::widgets::{self, Row};
+use crate::settings::{Load, SettingsView};
+use crate::theme::Theme;
+use crate::ui::icon;
+
+const KEY: &str = "scheduled-tasks";
+const BUSY: &str = "scheduled-busy";
+
+/// `TASK_TEMPLATES`: icon, badge, title, description.
+const TEMPLATES: [(&str, &str, &str, &str); 3] = [
+    (
+        "package",
+        "Daily at 02:00",
+        "Nightly dependency check",
+        "Update outdated dependencies and open a PR if tests pass.",
+    ),
+    (
+        "inbox",
+        "Weekdays at 09:30",
+        "Triage new issues",
+        "Label and summarize issues opened since yesterday.",
+    ),
+    (
+        "flask-conical",
+        "Every 6 hours",
+        "Watch flaky tests",
+        "Rerun the flaky suite and report tests that failed twice.",
+    ),
+];
+
+/// `ScheduledTaskRunTiles`.
+const RUN_TILES: [(&str, &str, &str); 3] = [
+    (
+        "alarm-clock",
+        "On schedule",
+        "The task starts at its time as long as the environment is running.",
+    ),
+    (
+        "git-branch",
+        "In its workspace",
+        "A project checkout or a fresh worktree, with the model you chose.",
+    ),
+    (
+        "message-square",
+        "As a thread",
+        "It lands in the sidebar as a thread, like any other run.",
+    ),
+];
+
+pub fn page(
+    view: &mut SettingsView,
+    theme: &Theme,
+    _window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) -> Vec<AnyElement> {
+    let new_task = widgets::ghost_button(
+        "scheduled-new",
+        Some("plus"),
+        Some("New task".into()),
+        24.,
+        theme,
+    )
+    .text_color(theme.muted_foreground)
+    .opacity(0.64)
+    .into_any_element();
+    let mut body = div().flex().flex_col().gap_8();
+    match view.loaded(KEY) {
+        Some(Load::Failed(error)) => {
+            body = body.child(widgets::group(
+                vec![
+                    Row::new("Could not load scheduled tasks")
+                        .description(error.clone())
+                        .render(theme),
+                ],
+                theme,
+            ));
+        }
+        Some(Load::Ready(value)) => {
+            let all = value["tasks"].as_array().cloned().unwrap_or_default();
+            let tasks: Vec<Value> = all
+                .iter()
+                .filter(|task| {
+                    view.selected_project
+                        .as_deref()
+                        .is_none_or(|project| task["projectId"].as_str() == Some(project))
+                })
+                .cloned()
+                .collect();
+            if tasks.is_empty() && !all.is_empty() {
+                body = body.child(widgets::group(
+                    vec![
+                        Row::new("No scheduled tasks")
+                            .description("No tasks match this environment and project selection.")
+                            .render(theme),
+                    ],
+                    theme,
+                ));
+            } else if tasks.is_empty() {
+                body = body
+                    .child(widgets::group(vec![empty_state(theme)], theme))
+                    .child(tiles(
+                        "Start from an example",
+                        TEMPLATES
+                            .iter()
+                            .map(|(icon_name, badge, title, description)| {
+                                template_tile(icon_name, badge, title, description, theme)
+                            })
+                            .collect(),
+                        theme,
+                    ))
+                    .child(tiles(
+                        "How a run works",
+                        RUN_TILES
+                            .iter()
+                            .map(|(icon_name, title, description)| {
+                                tile(icon_name, title, description, theme).into_any_element()
+                            })
+                            .collect(),
+                        theme,
+                    ));
+            } else {
+                let zone = zone_label(value["timeZone"].as_str());
+                let rows = tasks
+                    .iter()
+                    .map(|task| task_row(view, task, zone.as_deref(), theme, cx))
+                    .collect();
+                body = body.child(widgets::group(rows, theme));
+            }
+        }
+        _ => body = body.child(widgets::group(vec![skeleton(theme)], theme)),
+    }
+    vec![
+        widgets::section(
+            "scheduled-tasks",
+            "Scheduled tasks",
+            Some(new_task),
+            None,
+            body,
+            theme,
+        )
+        .into_any_element(),
+    ]
+}
+
+/// `PageEmptyState className="py-8"` with the calendar icon stack.
+fn empty_state(theme: &Theme) -> AnyElement {
+    let card = |left: f32| {
+        div()
+            .absolute()
+            .top_0()
+            .left(px(left))
+            .size(px(35.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.card)
+    };
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(28.))
+        .py_8()
+        .child(
+            div()
+                .relative()
+                .w(px(50.))
+                .h(px(36.))
+                .child(card(0.))
+                .child(card(15.))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(7.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(36.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.card)
+                        .child(icon("calendar-clock", px(18.), theme.foreground)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.))
+                .max_w(px(480.))
+                .text_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .line_height(px(20.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child("No scheduled tasks yet"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .line_height(px(20.))
+                        .text_color(theme.muted_foreground)
+                        .child(
+                            "A task runs a prompt on a schedule, in a project checkout or a new \
+                             worktree, and shows up in the sidebar as a thread when it runs.",
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+/// `PageEmptyTiles wide`: a muted heading over equal columns.
+fn tiles(title: &'static str, tiles: Vec<AnyElement>, theme: &Theme) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .min_h(px(28.))
+                .text_sm()
+                .line_height(px(20.))
+                .text_color(theme.muted_foreground)
+                .child(title),
+        )
+        .child(div().flex().gap_3().children(tiles))
+        .into_any_element()
+}
+
+/// `PageEmptyTile`: `rounded-xl border-border/60 bg-card/40 p-3`.
+fn tile_frame(theme: &Theme) -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .flex_1()
+        .min_w_0()
+        .p_3()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(widgets::fade(theme.border, 0.6))
+        .bg(if theme.is_dark() {
+            widgets::fade(theme.card, 0.4)
+        } else {
+            widgets::over(widgets::fade(theme.card, 0.4), theme.background)
+        })
+}
+
+fn tile_text(description: &'static str, theme: &Theme) -> [gpui_kit::Div; 2] {
+    [
+        div()
+            .text_sm()
+            .line_height(px(20.))
+            .text_color(theme.foreground),
+        div()
+            .text_xs()
+            .line_height(px(16.))
+            .text_color(theme.muted_foreground)
+            .child(description),
+    ]
+}
+
+fn tile(
+    icon_name: &'static str,
+    title: &'static str,
+    description: &'static str,
+    theme: &Theme,
+) -> gpui_kit::Div {
+    let [heading, text] = tile_text(description, theme);
+    tile_frame(theme)
+        .child(
+            heading
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(icon(icon_name, px(14.), theme.muted_foreground))
+                .child(title),
+        )
+        .child(text)
+}
+
+/// A template tile: icon and schedule badge on top, then a "Use template" ghost button.
+fn template_tile(
+    icon_name: &'static str,
+    badge: &'static str,
+    title: &'static str,
+    description: &'static str,
+    theme: &Theme,
+) -> AnyElement {
+    let [heading, text] = tile_text(description, theme);
+    let (badge_fg, badge_bg) = if theme.is_dark() {
+        (rgb(0xf5f5f5).into(), gpui_kit::white().opacity(0.03))
+    } else {
+        (rgb(0x27272a).into(), rgb(0xfafafa).into())
+    };
+    tile_frame(theme)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .mb_1()
+                .child(icon(icon_name, px(14.), theme.muted_foreground))
+                .child(badge_label(badge, badge_fg, badge_bg)),
+        )
+        .child(heading.child(title))
+        .child(text)
+        .child(
+            div().flex().mt_auto().pt_2().ml(px(-8.)).child(
+                widgets::ghost_button(
+                    SharedString::from(format!("scheduled-template-{title}")),
+                    None,
+                    Some("Use template".into()),
+                    24.,
+                    theme,
+                )
+                .opacity(0.64)
+                .child(icon("arrow-right", px(14.), theme.muted_foreground)),
+            ),
+        )
+        .into_any_element()
+}
+
+/// `Badge` at its default size: 18px, `px-[3px]` inside a 1px transparent border, text-xs.
+fn badge_label(label: impl Into<SharedString>, color: Hsla, bg: Hsla) -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(18.))
+        .px(px(4.))
+        .rounded(px(4.))
+        .bg(bg)
+        .text_xs()
+        .line_height(px(16.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color)
+        .child(label.into())
+}
+
+/// `ScheduledTaskRowsSkeleton`, without the pulse (it would repaint every frame).
+fn skeleton(theme: &Theme) -> AnyElement {
+    let pill = |w: gpui_kit::DefiniteLength, h: f32| {
+        div()
+            .w(w)
+            .h(px(h))
+            .rounded_full()
+            .bg(theme.muted.opacity(0.6))
+    };
+    div()
+        .flex()
+        .flex_col()
+        .children((0..2).map(|index| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_4()
+                .py_3()
+                .when(index > 0, |row| {
+                    row.border_t_1()
+                        .border_color(widgets::fade(theme.border, 0.5))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .flex_1()
+                        .min_w_0()
+                        .child(pill(px(160.).into(), 16.))
+                        .child(pill(gpui_kit::relative(1.), 12.).max_w(px(384.)))
+                        .child(pill(px(192.).into(), 12.)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(pill(px(36.).into(), 20.))
+                        .child(
+                            div()
+                                .size(px(28.))
+                                .rounded(px(8.))
+                                .bg(theme.muted.opacity(0.6)),
+                        ),
+                )
+        }))
+        .into_any_element()
+}
+
+/// `formatTimeOfDay`: the wall time in the locale's hour cycle.
+fn time_of_day(text: &str) -> String {
+    let Some((hours, minutes)) = text
+        .split_once(':')
+        .and_then(|(h, m)| Some((h.parse::<u32>().ok()?, m.parse::<u32>().ok()?)))
+    else {
+        return text.to_owned();
+    };
+    if crate::time::hour12() {
+        let suffix = if hours < 12 { "AM" } else { "PM" };
+        let hour = match hours % 12 {
+            0 => 12,
+            hour => hour,
+        };
+        format!("{hour}:{minutes:02} {suffix}")
+    } else {
+        format!("{hours:02}:{minutes:02}")
+    }
+}
+
+/// `scheduleTimeZoneLabel` for the server's zone: "UTC", or its GMT offset when the server runs
+/// in this machine's zone (CLDR's names, "Poland Time" or "EST", are not available here).
+fn zone_label(time_zone: Option<&str>) -> Option<String> {
+    let zone = time_zone?;
+    if matches!(zone, "Etc/UTC" | "UTC" | "GMT") {
+        return Some("UTC".into());
+    }
+    let local = std::fs::read_link("/etc/localtime").ok()?;
+    if !local
+        .to_string_lossy()
+        .ends_with(&format!("zoneinfo/{zone}"))
+    {
+        return None;
+    }
+    let offset = crate::time::local_offset();
+    let (sign, offset) = if offset < 0 {
+        ('-', -offset)
+    } else {
+        ('+', offset)
+    };
+    let (hours, minutes) = (offset / 3600, offset % 3600 / 60);
+    Some(match (hours, minutes) {
+        (0, 0) => "GMT".into(),
+        (hours, 0) => format!("GMT{sign}{hours}"),
+        (hours, minutes) => format!("GMT{sign}{hours}:{minutes:02}"),
+    })
+}
+
+/// `scheduleLabel`.
+fn schedule_label(schedule: &Value, zone: Option<&str>) -> String {
+    match schedule["type"].as_str() {
+        Some("webhook") => "On webhook".into(),
+        Some("once") => {
+            let at = schedule["runAt"].as_str().unwrap_or_default();
+            format!("Once, {}", crate::time::clock(at))
+        }
+        Some("interval") => {
+            let ms = schedule["everyMs"].as_f64().unwrap_or(0.);
+            let minutes = ms / 60_000.;
+            if minutes.fract() == 0. {
+                format!("Every {minutes} min")
+            } else {
+                format!("Every {} sec", (ms / 1000.).round())
+            }
+        }
+        _ => {
+            let mut days: Vec<i64> = schedule["weekdays"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_i64)
+                .filter(|day| (0..=6).contains(day))
+                .collect();
+            days.sort_unstable();
+            days.dedup();
+            let mut time = time_of_day(schedule["timeOfDay"].as_str().unwrap_or_default());
+            if let Some(zone) = zone {
+                time = format!("{time} {zone}");
+            }
+            if days.is_empty() || days.len() == 7 {
+                format!("Daily at {time}")
+            } else if days == [1, 2, 3, 4, 5] {
+                format!("Weekdays at {time}")
+            } else {
+                const SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+                let days: Vec<&str> = days.iter().map(|day| SHORT[*day as usize]).collect();
+                format!("{} at {time}", days.join(", "))
+            }
+        }
+    }
+}
+
+/// `scheduledRelativeLabel` for a future run.
+fn next_run_label(iso: &str) -> String {
+    let Some(at) = crate::time::parse_iso_ms(iso) else {
+        return "Not scheduled".into();
+    };
+    let diff = at - crate::time::now_ms();
+    if diff <= 0 {
+        return crate::time::relative_ago(iso, crate::time::now());
+    }
+    let minutes = (diff as f64 / 60_000.).ceil() as i64;
+    if minutes < 2 {
+        return "in under a minute".into();
+    }
+    if minutes < 60 {
+        return format!("in {minutes}m");
+    }
+    let hours = (minutes as f64 / 60.).round() as i64;
+    if hours < 24 {
+        return format!("in {hours}h");
+    }
+    format!("in {}d", (hours as f64 / 24.).round() as i64)
+}
+
+/// `scheduledTasks.setEnabled` / `runNow` / `delete`, then a fresh snapshot.
+fn act(
+    view: &mut SettingsView,
+    method: &'static str,
+    payload: Value,
+    cx: &mut Context<SettingsView>,
+) {
+    if view.scratch.contains_key(BUSY) {
+        return;
+    }
+    view.scratch.insert(BUSY.into(), Value::Bool(true));
+    view.open_menu = None;
+    cx.notify();
+    let settings = cx.entity().downgrade();
+    view.session.update(cx, |session, cx| {
+        session.rpc(method, payload, cx, move |_, result, cx| {
+            // Re-reading the list subscribes through the session, which is mid-update here.
+            cx.defer(move |cx| {
+                let _ = settings.update(cx, |view, cx| {
+                    view.scratch.remove(BUSY);
+                    if let Err(error) = result {
+                        crate::toast::show(
+                            crate::toast::Toast::new(
+                                crate::toast::Kind::Error,
+                                "Could not update scheduled task",
+                            )
+                            .description(error),
+                            cx,
+                        );
+                    }
+                    // The page reads `scheduledTasks.subscribe` once; read it again for the change.
+                    view.data.remove(KEY);
+                    super::opened(view, cx);
+                    cx.notify();
+                });
+            });
+        });
+    });
+}
+
+/// `ScheduledTaskRow`.
+fn task_row(
+    view: &SettingsView,
+    task: &Value,
+    zone: Option<&str>,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let id = task["id"].as_str().unwrap_or_default().to_owned();
+    let title = task["title"].as_str().unwrap_or_default().to_owned();
+    let enabled = task["enabled"].as_bool().unwrap_or(false);
+    let webhook = task["schedule"]["type"] == "webhook";
+    let busy = view.scratch.contains_key(BUSY);
+    let state = if let Some(policy) = task["blockedByPolicy"].as_str() {
+        policy.to_owned()
+    } else if !enabled {
+        "Paused".into()
+    } else if webhook {
+        "Listening".into()
+    } else if let Some(next) = task["nextRunAt"].as_str() {
+        format!("Next run {}", next_run_label(next))
+    } else {
+        "Not scheduled".into()
+    };
+    let last = task["lastRunStatus"].as_str().unwrap_or("never");
+    let success: Hsla = rgb(0x10b981).into();
+    let info: Hsla = rgb(0x3b82f6).into();
+    let tint = if theme.is_dark() { 0.16 } else { 0.08 };
+    let status_badge = match last {
+        "failed" => Some((
+            "Failed",
+            theme.error_foreground,
+            theme.destructive.opacity(tint),
+        )),
+        "succeeded" => Some(("Succeeded", theme.success_foreground, success.opacity(tint))),
+        "running" => Some(("Running", theme.info_foreground, info.opacity(tint))),
+        _ => None,
+    };
+    let status = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(format!(
+            "{} · {state}",
+            schedule_label(&task["schedule"], zone)
+        ))
+        .children(status_badge.map(|(label, fg, bg)| badge_label(label, fg, bg)))
+        .children(task["lastRunError"].as_str().map(|error| {
+            div()
+                .text_color(theme.error_foreground)
+                .child(error.to_owned())
+        }));
+
+    let menu_id = SharedString::from(format!("scheduled-menu-{id}"));
+    let open = view.open_menu.as_ref() == Some(&menu_id);
+    let item = |key: &str, icon_name: &'static str, label: &'static str| {
+        widgets::menu_item(
+            SharedString::from(format!("scheduled-{key}-{id}")),
+            Some(icon(icon_name, px(16.), theme.foreground.opacity(0.8)).into_any_element()),
+            label,
+            false,
+            false,
+            theme,
+        )
+        .h(px(28.))
+    };
+    let popup = open.then(|| {
+        let (run_id, delete_id) = (id.clone(), id.clone());
+        let delete_title = title.clone();
+        deferred(
+            div().absolute().top(px(32.)).right_0().child(
+                crate::ui::popup(theme)
+                    .id(SharedString::from(format!("scheduled-popup-{id}")))
+                    .min_w(px(160.))
+                    .p_1()
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.open_menu = None;
+                        cx.notify();
+                    }))
+                    .child(item("edit", "pencil", "Edit").opacity(0.64))
+                    .when(!webhook, |menu| {
+                        menu.child(item("run", "play", "Run now").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                act(this, "scheduledTasks.runNow", json!({ "id": run_id }), cx);
+                            },
+                        )))
+                    })
+                    .when(webhook, |menu| {
+                        menu.child(item("deliveries", "inbox", "Deliveries").opacity(0.64))
+                    })
+                    .child(div().mx_1().my_1().h(px(1.)).bg(theme.border))
+                    .child(item("delete", "trash-2", "Delete").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.open_menu = None;
+                            let id = delete_id.clone();
+                            this.confirm(
+                                format!("Delete \"{delete_title}\"?"),
+                                "This cannot be undone.",
+                                move |this, cx| {
+                                    act(this, "scheduledTasks.delete", json!({ "id": id }), cx);
+                                },
+                                cx,
+                            );
+                        },
+                    ))),
+            ),
+        )
+        .with_priority(1)
+        .into_any_element()
+    });
+    let switch_id = id.clone();
+    let control = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            widgets::switch(
+                SharedString::from(format!("scheduled-enabled-{id}")),
+                enabled,
+                busy,
+                theme,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                act(
+                    this,
+                    "scheduledTasks.setEnabled",
+                    json!({ "id": switch_id, "enabled": !enabled }),
+                    cx,
+                );
+            })),
+        )
+        .child(
+            div()
+                .relative()
+                .child(
+                    widgets::ghost_button(menu_id.clone(), Some("ellipsis"), None, 28., theme)
+                        .when(busy, |button| button.opacity(0.64))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_menu(menu_id.clone(), cx);
+                        })),
+                )
+                .children(popup),
+        );
+    Row::new(title)
+        .description_element(
+            div()
+                .line_clamp(2)
+                .child(task["prompt"].as_str().unwrap_or_default().to_owned()),
+        )
+        .status(status)
+        .control(control)
+        .render(theme)
+}

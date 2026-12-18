@@ -112,7 +112,7 @@ pub(super) fn input(
                     color: theme.ring.opacity(0.24),
                     offset: gpui_kit::point(px(0.), px(0.)),
                     blur_radius: px(0.),
-                    spread_radius: px(3.),
+                    spread_radius: px(4.),
                     inset: true,
                 }])
         })

@@ -46,6 +46,9 @@ pub struct ThreadView {
     pub right_panel_open: bool,
     /// What this view reads from the session; other session changes don't redraw it.
     seen: SessionView,
+    /// The draft hero lane's last laid-out width (0 before the first layout).
+    hero_width: std::rc::Rc<std::cell::Cell<f32>>,
+    view: gpui_kit::WeakEntity<Self>,
 }
 
 /// The session state the thread view shows: the selection, its header and the approvals being
@@ -111,6 +114,8 @@ impl ThreadView {
             model,
             composer: AnyView::from(composer),
             sidebar_open: true,
+            hero_width: std::rc::Rc::new(std::cell::Cell::new(0.)),
+            view: cx.entity().downgrade(),
             terminal_open: false,
             terminal_available: false,
             right_panel_open: false,
@@ -317,33 +322,169 @@ impl ThreadView {
             .into_any_element()
     }
 
-    fn draft(&self, project_title: Option<SharedString>, cx: &App) -> AnyElement {
+    /// `DraftHeroHeadline` above the composer. The overlay puts the composer's top at
+    /// `max(0, 50% - 5rem)` and hangs the headline off it, so the subline doesn't move it.
+    fn draft(
+        &self,
+        project: Option<&ProjectShell>,
+        scratch_root: Option<&str>,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
         let theme = theme(cx);
+        // `DraftHeroProjectHeading`: one line at `lg` when it fits the lane, else the question
+        // and, under it, the project name at text-base.
+        let viewport = window.viewport_size().width;
+        let sidebar = if self.sidebar_open {
+            crate::theme::sidebar_width(window)
+        } else {
+            px(0.)
+        };
+        // The lane's laid-out width once known (a right panel narrows it), else the estimate.
+        let column = match self.hero_width.get() {
+            width if width > 0. => px(width),
+            _ => viewport - sidebar,
+        };
+        let lane = (column - GUTTER * 2.).min(CONTENT_MAX_WIDTH);
+        let heading_width = project.map(|project| {
+            f32::from(crate::ui::text_width(
+                &format!("What should we build in {}?", project.title),
+                px(30.),
+                window,
+            ))
+        });
+        let inline =
+            viewport >= px(1024.) && heading_width.is_none_or(|width| width <= f32::from(lane));
+        let headline_size = if viewport >= px(640.) {
+            px(30.)
+        } else {
+            px(24.)
+        };
+        let is_scratch = project
+            .zip(scratch_root)
+            .is_some_and(|(project, root)| same_path(&project.workspace_root, root));
         let headline = div()
             .flex()
             .justify_center()
-            .mb(px(16.))
-            .text_3xl()
+            .text_size(headline_size)
             .line_height(px(36.))
-            .text_color(theme.foreground)
-            .child("What should we build")
-            .children(project_title.map(|project| {
-                div().flex().child(div().ml(px(8.)).child("in")).child(
+            .text_color(theme.foreground);
+        let headline = if is_scratch {
+            headline.child("What should we work on?")
+        } else if !inline {
+            headline
+                .flex_col()
+                .gap_2()
+                // No letter-spacing here (the web's `tracking-tight`), so the line runs ~5% wider:
+                // kept on one line rather than wrapping a few pixels early.
+                .child(
                     div()
-                        .ml(px(8.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(project),
+                        .w_full()
+                        .text_center()
+                        .whitespace_nowrap()
+                        .child("What should we build?"),
                 )
-            }))
-            .child("?");
+                .children(project.map(|project| {
+                    div()
+                        .w_full()
+                        .text_center()
+                        .text_base()
+                        .line_height(px(24.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(SharedString::from(project.title.clone()))
+                }))
+        } else {
+            headline
+                .child("What should we build")
+                .children(project.map(|project| {
+                    div().flex().child(div().ml(px(8.)).child("in")).child(
+                        div()
+                            .ml(px(8.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(SharedString::from(project.title.clone())),
+                    )
+                }))
+                .child("?")
+        };
+        let subline = scratch_root.map(|_| {
+            let row = div()
+                .mt_2()
+                .flex()
+                .h(px(24.))
+                .w_full()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .line_height(px(20.))
+                .font_weight(FontWeight::MEDIUM);
+            if is_scratch {
+                return row.text_color(theme.foreground).child("No project");
+            }
+            let session = self.session.clone();
+            let foreground = theme.foreground;
+            row.child(
+                div()
+                    .id("draft-start-scratch")
+                    .text_color(theme.muted_foreground)
+                    .cursor_pointer()
+                    .hover(move |style| style.text_color(foreground).underline())
+                    .child("or start without a project")
+                    .on_click(move |_, _, cx| {
+                        session.update(cx, Session::start_scratch);
+                    }),
+            )
+        });
+        let measured = self.hero_width.clone();
+        let view = self.view.clone();
+        let hero = content_lane(
+            div()
+                .flex()
+                .flex_col()
+                .pb(px(16.))
+                .child(headline)
+                .children(subline),
+        );
+        // The chat column's width (a right panel narrows it); only a change in the fit repaints.
+        let probe = gpui_kit::canvas(
+            move |bounds, window, cx| {
+                let width = f32::from(bounds.size.width);
+                let lane = |column: f32| {
+                    (column - f32::from(GUTTER) * 2.).min(f32::from(CONTENT_MAX_WIDTH))
+                };
+                let fits = |column: f32| heading_width.is_none_or(|w| w <= lane(column));
+                let before = measured.replace(width);
+                // A notify mid-draw is dropped; the next turn of the loop takes it.
+                if before <= 0. || fits(before) != fits(width) {
+                    let view = view.clone();
+                    window.defer(cx, move |_, cx| {
+                        let _ = view.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
         div()
             .flex()
             .flex_col()
             .flex_1()
-            .justify_center()
-            .pb(px(48.))
-            .child(content_lane(headline))
-            .child(self.composer.clone())
+            .child(div().flex_shrink_0().h(gpui_kit::relative(0.5)))
+            .child(
+                div()
+                    .relative()
+                    .mt(px(-80.))
+                    .child(probe)
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom_full()
+                            .left_0()
+                            .right_0()
+                            .child(hero),
+                    )
+                    .child(self.composer.clone()),
+            )
             .into_any_element()
     }
 
@@ -360,10 +501,10 @@ impl ThreadView {
 }
 
 /// `NoProjectsHero`: "What should we work on?" with an Add project button that opens the
-/// palette's Add project view. "Start without a project" needs `scratchWorkspaceRoot`, which the
-/// Rust server doesn't advertise, so it isn't offered.
-fn no_projects_hero(session: &Entity<Session>, theme: &Theme) -> AnyElement {
-    let session = session.clone();
+/// palette's Add project view, and "Start without a project" while the server offers scratch.
+fn no_projects_hero(session: &Entity<Session>, scratch: bool, theme: &Theme) -> AnyElement {
+    let add_session = session.clone();
+    let scratch_session = session.clone();
     let hover = theme.primary_hover;
     div()
         .flex()
@@ -396,49 +537,73 @@ fn no_projects_hero(session: &Entity<Session>, theme: &Theme) -> AnyElement {
                         .text_sm()
                         .line_height(px(20.))
                         .text_color(theme.muted_foreground)
-                        .child("Add a project to start your first thread."),
+                        .child(if scratch {
+                            "Add a project, or start without one."
+                        } else {
+                            "Add a project to start your first thread."
+                        }),
                 )
                 .child(
-                    div().mt_6().flex().justify_center().child(
-                        div()
-                            .id("hero-add-project")
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .h(px(28.))
-                            .px(px(9.))
-                            .rounded(RADIUS)
-                            .border_1()
-                            .border_color(theme.primary)
-                            .bg(theme.primary)
-                            .text_color(theme.primary_foreground)
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(hover))
-                            .child(icon("plus", px(16.), theme.primary_foreground))
-                            .child("Add project")
-                            .on_click(move |_, _, cx| {
-                                session.update(cx, |_, cx| cx.emit(crate::session::OpenAddProject));
-                            }),
-                    ),
+                    div()
+                        .mt_6()
+                        .flex()
+                        .justify_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("hero-add-project")
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .h(px(28.))
+                                .px(px(9.))
+                                .rounded(RADIUS)
+                                .border_1()
+                                .border_color(theme.primary)
+                                .bg(theme.primary)
+                                .text_color(theme.primary_foreground)
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(hover))
+                                .child(icon("plus", px(16.), theme.primary_foreground))
+                                .child("Add project")
+                                .on_click(move |_, _, cx| {
+                                    add_session.update(cx, |_, cx| {
+                                        cx.emit(crate::session::OpenAddProject);
+                                    });
+                                }),
+                        )
+                        .when(scratch, |row| {
+                            row.child(
+                                crate::settings::widgets::outline_button(
+                                    "hero-start-scratch",
+                                    Some("message-square-dashed"),
+                                    "Start without a project",
+                                    false,
+                                    theme,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    scratch_session.update(cx, Session::start_scratch);
+                                }),
+                            )
+                        }),
                 ),
         )
         .into_any_element()
 }
 
 impl Render for ThreadView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
         let session = self.session.read(cx);
         let model = self.model.read(cx);
-        let project_title = |project_id: &str| {
+        let project = |project_id: &str| {
             session
                 .shell
                 .projects
                 .iter()
                 .find(|project| project.id == project_id)
-                .map(|project| SharedString::from(project.title.clone()))
         };
         let root = div()
             .flex()
@@ -450,14 +615,18 @@ impl Render for ThreadView {
             (Selection::None, _)
                 if session.shell.projects.is_empty() && session.shell.synchronized =>
             {
-                root.child(no_projects_hero(&self.session, &theme))
+                root.child(no_projects_hero(
+                    &self.session,
+                    session.scratch_root().is_some(),
+                    &theme,
+                ))
             }
             (Selection::None, _) => root
                 .child(self.header("No active thread".into(), None, cx))
                 .child(self.no_messages(cx)),
             (Selection::Draft(project_id), _) => root
                 .child(self.header("New thread".into(), Some(project_id), cx))
-                .child(self.draft(project_title(project_id), cx)),
+                .child(self.draft(project(project_id), session.scratch_root(), window, cx)),
             (Selection::Thread(_), Some(detail)) => {
                 let title = if detail.thread.title.trim().is_empty() {
                     "New thread".into()
@@ -498,6 +667,11 @@ impl Render for ThreadView {
 }
 
 /// Centers `child` in the chat column (`.chat-content-lane`, 46rem, 3rem gutters).
+/// `findProjectByPath` for one root: trailing separators don't count.
+fn same_path(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/') == b.trim_end_matches('/')
+}
+
 pub fn content_lane(child: impl IntoElement) -> gpui_kit::Div {
     div()
         .flex()

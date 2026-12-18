@@ -33,6 +33,7 @@ mod palette;
 mod pr_detail;
 mod project_icon;
 mod pull_requests;
+mod qr;
 mod reactions;
 mod right_panel;
 mod saved_views;
@@ -40,6 +41,7 @@ mod session;
 mod settings;
 mod sidebar;
 mod snooze;
+mod standalone;
 mod table_copy;
 mod terminal;
 mod theme;
@@ -49,6 +51,8 @@ mod time;
 mod timeline;
 mod toast;
 mod ui;
+mod usage;
+mod welcome;
 mod workspace;
 
 use gpui_kit::{
@@ -69,6 +73,7 @@ actions!(
         ToggleDiff,
         TogglePalette,
         NewLocalThread,
+        NewScratchThread,
         SettleThread,
         PinThread,
         UndoThreadAction,
@@ -143,6 +148,11 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
         (
             pick("cmd-shift-n", "ctrl-shift-n"),
             "chat.newLocal",
+            not_terminal,
+        ),
+        (
+            pick("cmd-alt-n", "ctrl-alt-n"),
+            "chat.newWithoutProject",
             not_terminal,
         ),
         (

@@ -168,8 +168,17 @@ impl VcsStatus {
     }
 }
 
+/// `@xl` on the composer surface: 36rem.
+const XL_SURFACE: f32 = 576.;
+/// A strip control around its label: border, `px-[7px]`, the 12px icon and the 6px gap.
+const CONTROL_CHROME: f32 = 2. + 14. + 12. + 6.;
+
 pub struct BranchToolbar {
     session: Entity<Session>,
+    /// The strip's last laid-out width: `@xl/composer-surface` (36rem) pushes the branch right.
+    strip_width: std::rc::Rc<std::cell::Cell<f32>>,
+    /// The labels are hidden (`data-compact`), kept for the expand hysteresis.
+    compact: bool,
     /// The draft's project root the branch stream and ref list follow.
     cwd: Option<String>,
     /// `subscribeVcsStatus` on the checkout the thread runs in (`branchCwd`).
@@ -224,6 +233,8 @@ impl BranchToolbar {
         ];
         let mut this = Self {
             session,
+            strip_width: std::rc::Rc::new(std::cell::Cell::new(f32::MAX)),
+            compact: false,
             cwd: None,
             status: VcsStatus::default(),
             status_cwd: None,
@@ -831,6 +842,7 @@ impl BranchToolbar {
         icon_name: &'static str,
         label: SharedString,
         open: bool,
+        compact: bool,
         theme: &Theme,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let color = strip_color(theme);
@@ -853,13 +865,15 @@ impl BranchToolbar {
             .hover(move |style| style.bg(hover))
             .child(icon(icon_name, px(12.), color))
             // `ComposerContextLabel`: at most 240px; the branch's `MiddleTruncate`.
-            .child(
-                div()
-                    .flex()
-                    .min_w_0()
-                    .max_w(px(240.))
-                    .child(middle_truncate(label)),
-            )
+            .when(!compact, |control| {
+                control.child(
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .max_w(px(240.))
+                        .child(middle_truncate(label)),
+                )
+            })
     }
 
     /// `ThreadPullRequestBadgeControl`: the state glyph and number in the state's ink, linking
@@ -1538,6 +1552,43 @@ impl Render for BranchToolbar {
             this.over_trigger = *hovered;
             cx.notify();
         };
+        // `isGitRepo` assumes a repository until the status says otherwise; "No project" never
+        // offers workspace modes (`offersWorkspaceModes`).
+        let is_repo = self
+            .status
+            .local
+            .as_ref()
+            .and_then(|local| local["isRepo"].as_bool())
+            .unwrap_or(true);
+        let is_scratch = self.cwd.as_deref().is_some_and(|cwd| {
+            session
+                .read(cx)
+                .scratch_root()
+                .is_some_and(|root| cwd.trim_end_matches('/') == root.trim_end_matches('/'))
+        });
+        // `labelsOverflow`: every label hides (icons only) when the strip can't hold them all,
+        // and comes back only with 16px to spare.
+        let label_width = |label: &str| f32::from(crate::ui::text_width(label, px(12.), window));
+        let mut needed = Vec::new();
+        if is_repo && !is_scratch {
+            needed.push(label_width(workspace_label));
+        }
+        if self.cwd.is_some() && is_repo {
+            needed.push(label_width(&branch_label));
+        }
+        needed.push(label_width(mode_label));
+        let needed = needed
+            .iter()
+            .map(|label| CONTROL_CHROME + label.min(240.))
+            .sum::<f32>()
+            + 4. * (needed.len() as f32 - 1.);
+        let available = self.strip_width.get() - 16.;
+        let compact = if self.compact {
+            needed > available - 16.
+        } else {
+            needed > available
+        };
+        self.compact = compact;
         let workspace = div()
             .relative()
             .flex_none()
@@ -1547,6 +1598,7 @@ impl Render for BranchToolbar {
                     workspace_icon,
                     workspace_label.into(),
                     self.menu_open,
+                    compact,
                     &theme,
                 )
                 .on_hover(cx.listener(move |this, hovered, _, cx| track_trigger(this, hovered, cx)))
@@ -1572,6 +1624,7 @@ impl Render for BranchToolbar {
                     "git-branch",
                     branch_label,
                     self.picker_open,
+                    compact,
                     &theme,
                 )
                 .on_hover(cx.listener(move |this, hovered, _, cx| track_trigger(this, hovered, cx)))
@@ -1587,7 +1640,6 @@ impl Render for BranchToolbar {
                 )
                 .with_priority(1)
             }));
-        let _ = session;
         let pr_badge = self
             .displayed_pr()
             .cloned()
@@ -1601,6 +1653,7 @@ impl Render for BranchToolbar {
                     mode_icon,
                     mode_label.into(),
                     self.permissions_open,
+                    compact,
                     &theme,
                 )
                 .on_hover(cx.listener(move |this, hovered, _, cx| track_trigger(this, hovered, cx)))
@@ -1616,17 +1669,39 @@ impl Render for BranchToolbar {
                 )
                 .with_priority(1)
             }));
+        let wide = self.strip_width.get() >= XL_SURFACE;
+        let measured = self.strip_width.clone();
+        let toolbar = cx.entity().downgrade();
         div()
+            .relative()
             .flex()
             .items_center()
             .w_full()
             .px_2()
             .pt_2()
             .gap_1()
-            .child(workspace)
-            .child(div().flex_1())
+            .child(
+                gpui_kit::canvas(
+                    move |bounds, window, cx| {
+                        let width = f32::from(bounds.size.width);
+                        // A new width repaints once (the @xl push and the labels' fit).
+                        if (measured.replace(width) - width).abs() >= 1. {
+                            let toolbar = toolbar.clone();
+                            window.defer(cx, move |_, cx| {
+                                let _ = toolbar.update(cx, |_, cx| cx.notify());
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .when(is_repo && !is_scratch, |strip| strip.child(workspace))
+            .when(wide, |strip| strip.child(div().flex_1()))
             .children(pr_badge)
-            .when(self.cwd.is_some(), |strip| strip.child(branch))
+            .when(self.cwd.is_some() && is_repo, |strip| strip.child(branch))
+            .when(!wide, |strip| strip.child(div().flex_1()))
             .child(permissions)
     }
 }

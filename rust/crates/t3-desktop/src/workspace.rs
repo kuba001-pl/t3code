@@ -5,7 +5,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyView, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, StyleRefinement, Styled,
-    Window, div, px, svg,
+    Window, div, px,
 };
 
 use crate::assets::UI_FONT;
@@ -15,13 +15,12 @@ use crate::right_panel::RightPanel;
 use crate::session::{Connection, Selection, Session};
 use crate::sidebar::Sidebar;
 use crate::terminal::drawer::{ConfirmClose, TerminalDrawer, ToggleTerminal};
-use crate::theme::{RADIUS, RADIUS_2XL, RADIUS_XL, SIDEBAR_WIDTH};
 use crate::thread_view::ThreadView;
 use crate::ui::{ButtonKind, button, icon, theme};
 use crate::{
-    CloseRightPanelSurface, NewLocalThread, OpenFavoriteEditor, OpenSettings, PinThread,
-    SettleThread, ToggleDiff, TogglePalette, ToggleRightPanel, ToggleRightPanelMaximized,
-    ToggleSidebar, UndoThreadAction,
+    CloseRightPanelSurface, NewLocalThread, NewScratchThread, OpenFavoriteEditor, OpenSettings,
+    PinThread, SettleThread, ToggleDiff, TogglePalette, ToggleRightPanel,
+    ToggleRightPanelMaximized, ToggleSidebar, UndoThreadAction,
 };
 
 pub struct Workspace {
@@ -47,11 +46,16 @@ pub struct Workspace {
     palette_leaving: Option<Entity<Palette>>,
     /// Where focus returns when the palette closes (`finalFocus`).
     palette_return: Option<gpui_kit::FocusHandle>,
+    /// Holds focus when nothing else does: GPUI dispatches actions along the focused path, so
+    /// with no focus at all the header buttons and shortcuts would reach nothing.
+    focus: gpui_kit::FocusHandle,
     _palette_events: Option<gpui_kit::Subscription>,
     pub activity: Entity<crate::activity::Activity>,
     pub toasts: Entity<crate::toast::Toasts>,
     /// The settings modal (`/settings/...`), and the one playing its close transition.
     pub settings: Option<Entity<crate::settings::SettingsView>>,
+    pub usage: Option<Entity<crate::usage::UsageView>>,
+    _usage_events: Option<gpui_kit::Subscription>,
     settings_leaving: Option<Entity<crate::settings::SettingsView>>,
     settings_return: Option<gpui_kit::FocusHandle>,
     _settings_events: Option<gpui_kit::Subscription>,
@@ -63,6 +67,11 @@ pub struct Workspace {
     pub issues: Option<Entity<crate::issues::IssuesView>>,
     /// The Pull requests page, likewise.
     pub pull_requests: Option<Entity<crate::pull_requests::PullRequestsView>>,
+    /// The first-run Welcome page (`/welcome`), over the whole window while it shows.
+    pub welcome: Entity<crate::welcome::WelcomeView>,
+    pub welcome_open: bool,
+    /// `FirstRunGate` decided for this connection.
+    first_run_decided: bool,
 }
 
 type ConfirmAction = dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
@@ -172,7 +181,27 @@ impl Workspace {
             });
         })
         .detach();
-        cx.observe(&session, |_, _, cx| cx.notify()).detach();
+        cx.observe(&session, |this, _, cx| {
+            this.check_first_run(cx);
+            cx.notify();
+        })
+        .detach();
+        let welcome = cx.new(|cx| crate::welcome::WelcomeView::new(session.clone(), cx));
+        cx.subscribe_in(
+            &welcome,
+            window,
+            |this, _, event: &crate::welcome::WelcomeEvent, window, cx| match event {
+                crate::welcome::WelcomeEvent::Done => {
+                    crate::welcome::complete_onboarding(cx);
+                    this.welcome_open = false;
+                    cx.notify();
+                }
+                crate::welcome::WelcomeEvent::OpenSettings(path) => {
+                    this.open_settings(path, window, cx);
+                }
+            },
+        )
+        .detach();
         cx.subscribe_in(
             &session,
             window,
@@ -193,6 +222,12 @@ impl Workspace {
             |this, _, event: &crate::session::OpenSettings, window, cx| {
                 this.open_settings(event.0, window, cx);
             },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, _, _: &crate::session::OpenUsage, window, cx| this.open_usage(window, cx),
         )
         .detach();
         cx.subscribe(
@@ -228,6 +263,7 @@ impl Workspace {
         let activity = cx.new(|cx| crate::activity::Activity::new(session.clone(), window, cx));
         let toasts = crate::toast::stack(cx);
         Self {
+            focus: cx.focus_handle(),
             session,
             composer,
             sidebar: AnyView::from(sidebar),
@@ -247,6 +283,8 @@ impl Workspace {
             activity,
             toasts,
             settings: None,
+            usage: None,
+            _usage_events: None,
             settings_leaving: None,
             settings_return: None,
             _settings_events: None,
@@ -255,6 +293,9 @@ impl Workspace {
             _custom_snooze_events: None,
             issues: None,
             pull_requests: None,
+            welcome,
+            welcome_open: false,
+            first_run_decided: false,
         }
     }
 
@@ -325,6 +366,11 @@ impl Workspace {
             window,
             |this, _, event: &SettingsEvent, window, cx| match event {
                 SettingsEvent::Close => this.close_settings(window, cx),
+                SettingsEvent::OpenWelcome => {
+                    this.close_settings(window, cx);
+                    this.welcome_open = true;
+                    cx.notify();
+                }
                 SettingsEvent::Confirm {
                     title,
                     description,
@@ -349,6 +395,34 @@ impl Workspace {
             },
         ));
         self.settings = Some(settings);
+        cx.notify();
+    }
+
+    /// The Usage modal; Escape, the close button or the backdrop close it.
+    pub fn open_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.usage.is_some() || self.session.read(cx).client().is_none() {
+            return;
+        }
+        if self.settings.is_some() {
+            self.close_settings(window, cx);
+        }
+        let return_focus = window.focused(cx);
+        let usage = cx.new(|cx| crate::usage::UsageView::new(self.session.clone(), window, cx));
+        self._usage_events = Some(cx.subscribe_in(
+            &usage,
+            window,
+            move |this, _, event: &crate::usage::UsageEvent, window, cx| match event {
+                crate::usage::UsageEvent::Close => {
+                    this.usage = None;
+                    this._usage_events = None;
+                    if let Some(handle) = return_focus.clone() {
+                        window.focus(&handle, cx);
+                    }
+                    cx.notify();
+                }
+            },
+        ));
+        self.usage = Some(usage);
         cx.notify();
     }
 
@@ -472,6 +546,16 @@ impl Workspace {
         }
     }
 
+    /// `chat.newWithoutProject`: a new thread in "No project", while the server offers it.
+    fn new_scratch_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.read(cx).scratch_root().is_none() {
+            return;
+        }
+        self.session.update(cx, Session::start_scratch);
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
+    }
+
     pub fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let was_open = self.terminal.read(cx).is_open(cx);
         self.terminal
@@ -524,6 +608,35 @@ impl Workspace {
         }
     }
 
+    /// `FirstRunGate`: once the shell and the providers are in, a computer that has never
+    /// finished onboarding gets the Welcome page if it is fresh (no projects, at most one
+    /// thread); otherwise onboarding is recorded as done, like `persistCompletion`.
+    fn check_first_run(&mut self, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        if matches!(session.connection, Connection::Pairing { .. }) {
+            self.first_run_decided = false;
+            self.welcome_open = false;
+            return;
+        }
+        if self.first_run_decided
+            || session.client().is_none()
+            || !session.shell.synchronized
+            || session.providers.is_empty()
+        {
+            return;
+        }
+        self.first_run_decided = true;
+        let fresh = crate::welcome::is_fresh_workspace(session);
+        if crate::welcome::onboarding_completed(cx) {
+            return;
+        }
+        if fresh {
+            self.welcome_open = true;
+        } else {
+            crate::welcome::complete_onboarding(cx);
+        }
+    }
+
     pub fn toggle_right_panel(&mut self, cx: &mut Context<Self>) {
         self.right_panel.update(cx, RightPanel::toggle);
     }
@@ -535,132 +648,87 @@ impl Workspace {
             .update(cx, |session, cx| session.pair(url, pairing, cx));
     }
 
-    /// Modeled on the web app's pairing page (`/pair`): the same card, copy and controls, plus
-    /// the server URL a native client needs (a pairing link fills it in).
+    /// The web's pairing page (`PairingRouteSurface` in a `StandalonePage`), plus the server URL
+    /// a native client needs (a pairing link fills it in).
     fn pairing_screen(
         &self,
         error: Option<SharedString>,
         busy: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        use crate::standalone;
         let theme = theme(cx).clone();
-        let field = |label: &'static str, input: &Entity<InputState>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.foreground)
-                        .child(label),
-                )
-                .child(Input::new(input))
+        let input = |state: &Entity<InputState>| {
+            standalone::field(
+                Input::new(state).appearance(false).px_0().h(px(30.)),
+                &theme,
+            )
         };
-        div()
-            .flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(
+        standalone::page(
+            &theme,
+            vec![
+                standalone::header(
+                    "Pair with this environment",
+                    "Enter a pairing token to start a session with this environment.",
+                    &theme,
+                )
+                .into_any_element(),
                 div()
+                    .mt_6()
                     .flex()
                     .flex_col()
-                    .w(px(576.))
-                    .p_6()
-                    .rounded(RADIUS_2XL)
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.card)
+                    .gap_4()
+                    .child(standalone::labelled(
+                        "Server URL",
+                        input(&self.server_input),
+                        &theme,
+                    ))
+                    .child(standalone::labelled(
+                        "Pairing token",
+                        input(&self.pairing_input),
+                        &theme,
+                    ))
+                    .children(error.map(|error| standalone::error_alert(error, &theme)))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_lg()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(
-                                svg()
-                                    .path("icons/t3-wordmark.svg")
-                                    .w(px(21.))
-                                    .h(px(12.6))
-                                    .text_color(theme.foreground),
-                            )
-                            .child(div().text_color(theme.muted_foreground).child("Code")),
-                    )
-                    .child(
-                        div()
-                            .mt_6()
-                            .text_xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Pair with this environment"),
-                    )
-                    .child(
-                        div()
-                            .mt_2()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(
-                                "Enter a pairing token to start a session with this environment.",
-                            ),
-                    )
-                    .child(div().mt_6().child(field("Server URL", &self.server_input)))
-                    .child(
-                        div()
-                            .mt_4()
-                            .child(field("Pairing token", &self.pairing_input)),
-                    )
-                    .children(error.map(|error| {
-                        div()
-                            .mt_4()
-                            .px_3()
-                            .py_2()
-                            .rounded(RADIUS)
-                            .bg(theme.destructive.opacity(0.12))
-                            .text_xs()
-                            .text_color(theme.error_foreground)
-                            .child(error)
-                    }))
-                    .child(
-                        div()
-                            .mt_4()
                             .flex()
                             .gap_2()
                             .child(
                                 button(
                                     "pair",
-                                    if busy { "Pairing…" } else { "Continue" },
+                                    if busy { "Pairing..." } else { "Continue" },
                                     ButtonKind::Primary,
                                     &theme,
                                 )
+                                .when(busy, |button| button.opacity(0.64))
                                 .on_click(cx.listener(|this, _, _, cx| this.pair(cx))),
                             )
                             .child(
-                                button("reload", "Reload app", ButtonKind::Outline, &theme)
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                crate::settings::widgets::outline_button(
+                                    "reload",
+                                    None,
+                                    "Reload app",
+                                    false,
+                                    &theme,
+                                )
+                                .when(busy, |button| button.opacity(0.64))
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
                                         this.session.update(cx, Session::retry);
-                                    })),
+                                    },
+                                )),
                             ),
                     )
+                    .into_any_element(),
+                standalone::note(&theme)
+                    .mt_6()
                     .child(
-                        div()
-                            .mt_6()
-                            .p_3()
-                            .rounded(RADIUS_XL)
-                            .border_1()
-                            .border_color(theme.border)
-                            .text_xs()
-                            .line_height(px(20.))
-                            .text_color(theme.muted_foreground)
-                            .child(
-                                "This environment accepts one-time pairing tokens. Pairing links \
-                                 fill in the server URL, or you can paste the token here.",
-                            ),
-                    ),
-            )
+                        "This environment accepts one-time pairing tokens. Pairing links fill in \
+                         the server URL, or you can paste the token here.",
+                    )
+                    .into_any_element(),
+            ],
+        )
     }
 
     fn failed_screen(
@@ -745,9 +813,18 @@ impl Render for Workspace {
             crate::session::Page::PullRequests => self.pull_requests.clone().map(Into::into),
             crate::session::Page::Chat => None,
         };
+        if window.focused(cx).is_none() {
+            let focus = self.focus.clone();
+            window.defer(cx, move |window, cx| {
+                if window.focused(cx).is_none() {
+                    window.focus(&focus, cx);
+                }
+            });
+        }
         let theme = theme(cx).clone();
-        let root = div()
+        let root = crate::assets::emoji_fallbacks(div())
             .id("workspace")
+            .track_focus(&self.focus)
             .relative()
             .size_full()
             .bg(theme.background)
@@ -813,6 +890,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NewLocalThread, window, cx| {
                 this.new_local_thread(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &NewScratchThread, window, cx| {
+                this.new_scratch_thread(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &SettleThread, _, cx| {
                 this.session.update(cx, |session, cx| {
                     if let Selection::Thread(id) = session.selection.clone() {
@@ -842,6 +922,9 @@ impl Render for Workspace {
             Connection::Failed(message) if self.session.read(cx).client().is_none() => {
                 root.child(self.failed_screen(message, cx))
             }
+            _ if self.welcome_open && self.session.read(cx).client().is_some() => {
+                root.child(self.welcome.clone())
+            }
             Connection::Connecting if self.session.read(cx).client().is_none() => root.child(
                 div()
                     .flex()
@@ -862,7 +945,7 @@ impl Render for Workspace {
                             row.child(
                                 self.sidebar.clone().cached(
                                     StyleRefinement::default()
-                                        .w(SIDEBAR_WIDTH)
+                                        .w(crate::theme::sidebar_width(window))
                                         .h_full()
                                         .flex_none(),
                                 ),
@@ -910,6 +993,7 @@ impl Render for Workspace {
         }
         .children(self.settings_leaving.clone())
         .children(self.settings.clone())
+        .children(self.usage.clone())
         .children(self.palette_leaving.clone())
         .children(self.palette.clone())
         .children(self.custom_snooze.clone())

@@ -169,7 +169,6 @@ pub fn about(
                         "iPhone and iPad",
                         "App Store",
                         "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824",
-                        &super::store_qr::APP_STORE,
                         theme,
                         cx,
                     ))
@@ -180,7 +179,6 @@ pub fn about(
                         "Android",
                         "Google Play",
                         "https://play.google.com/store/apps/details?id=com.t3tools.t3code",
-                        &super::store_qr::GOOGLE_PLAY,
                         theme,
                         cx,
                     )),
@@ -189,7 +187,9 @@ pub fn about(
         Row::new(title("welcome-page"))
             .description("See your agents, import projects, and set up your phone.")
             .control(
-                widgets::outline_button("welcome-open", None, "Open", false, theme).opacity(0.64),
+                widgets::outline_button("welcome-open", None, "Open", false, theme).on_click(
+                    cx.listener(|_, _, _, cx| cx.emit(super::super::SettingsEvent::OpenWelcome)),
+                ),
             )
             .render(theme),
     ];
@@ -861,7 +861,7 @@ pub fn licenses(
                                 color: theme.ring.opacity(0.24),
                                 offset: gpui_kit::point(px(0.), px(0.)),
                                 blur_radius: px(0.),
-                                spread_radius: px(3.),
+                                spread_radius: px(4.),
                                 inset: true,
                             }])
                     })
@@ -896,7 +896,6 @@ fn store_button(
     label: &'static str,
     store: &'static str,
     url: &'static str,
-    code: &'static [&'static str],
     theme: &Theme,
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
@@ -939,7 +938,13 @@ fn store_button(
                                     .p(px(6.))
                                     .rounded(px(10.))
                                     .bg(gpui_kit::white())
-                                    .child(super::store_qr::code(code, 128., 1, gpui_kit::black())),
+                                    .children(
+                                        crate::qr::encode_text(url, crate::qr::Ecc::Medium).map(
+                                            |code| {
+                                                crate::qr::element(code, 128., 1, gpui_kit::black())
+                                            },
+                                        ),
+                                    ),
                             )
                             .child(
                                 widgets::outline_button(
