@@ -267,9 +267,7 @@ pub fn evaluate(watch: &Value, detail: &Value, remarks: Option<&[Value]>, now: i
         required.clone()
     };
     let passed_now = awaiting_approval.is_empty()
-        && gate
-            .iter()
-            .all(|c| status(c) != "pending" && !is_failed(c));
+        && gate.iter().all(|c| status(c) != "pending" && !is_failed(c));
     if !checks.is_empty() && !(unread && passed_now) {
         let gate_names: Vec<String> = gate.iter().map(|c| name(c)).collect();
         let told = if passed && passed_checks.is_empty() {
@@ -564,10 +562,10 @@ fn without_markup(body: &str) -> String {
     static CLOSER: OnceLock<regex::Regex> = OnceLock::new();
     static OPENER: OnceLock<regex::Regex> = OnceLock::new();
     static INDENTED: OnceLock<regex::Regex> = OnceLock::new();
-    let closer_re =
-        CLOSER.get_or_init(|| regex::Regex::new(r"^ {0,3}(`{3,}|~{3,})[ \t]*\r?$").expect("closer"));
-    let opener_re =
-        OPENER.get_or_init(|| regex::Regex::new(r"^ {0,3}(`{3,}|~{3,})([\s\S]*)$").expect("opener"));
+    let closer_re = CLOSER
+        .get_or_init(|| regex::Regex::new(r"^ {0,3}(`{3,}|~{3,})[ \t]*\r?$").expect("closer"));
+    let opener_re = OPENER
+        .get_or_init(|| regex::Regex::new(r"^ {0,3}(`{3,}|~{3,})([\s\S]*)$").expect("opener"));
     let indented_re =
         INDENTED.get_or_init(|| regex::Regex::new(r"^(?: {4}| {0,3}\t)\s*\S").expect("indented"));
     let mut parts: Vec<String> = Vec::new();
@@ -737,9 +735,7 @@ fn change_lines(change: &Change, base_branch: &str, commit: &str) -> Vec<String>
         Change::NeedsRebase => vec![format!(
             "- The branch requires a rebase onto {base_branch}."
         )],
-        Change::Conflicting => vec![format!(
-            "- The branch now conflicts with {base_branch}."
-        )],
+        Change::Conflicting => vec![format!("- The branch now conflicts with {base_branch}.")],
         Change::MergeQueueRemoved { reason } => vec![format!(
             "- It was removed from the merge queue without merging{}.",
             reason
@@ -769,12 +765,7 @@ pub fn combine(wakes: &[Wake]) -> Wake {
         .collect();
     let mut parts: Vec<String> = wakes
         .iter()
-        .map(|w| {
-            w.text
-                .strip_suffix(&closing)
-                .unwrap_or(&w.text)
-                .to_owned()
-        })
+        .map(|w| w.text.strip_suffix(&closing).unwrap_or(&w.text).to_owned())
         .collect();
     if watching {
         parts.push(WATCHING_CLOSING_PLURAL.to_owned());
@@ -820,8 +811,7 @@ pub fn end_message(number: u64, url: &str, detail: &Value) -> Wake {
     } else {
         "was closed without merging".to_owned()
     };
-    let mut text =
-        format!("Pull request #{number} ({url}) {how}, so T3 Code stopped watching it.");
+    let mut text = format!("Pull request #{number} ({url}) {how}, so T3 Code stopped watching it.");
     if !merged {
         text.push_str(" If it is reopened, call watch_pull_request to watch it again.");
     }
@@ -927,14 +917,20 @@ mod tests {
         assert_eq!(report.next["failedChecks"], json!(["lint"]));
         assert_eq!(report.next["owedChecks"], json!(["lint"]));
         let wake = message(7, "u", "main", Some("abc1234"), &report);
-        assert!(wake.text.contains("- Checks failed on abc1234:\n  - lint https://x/actions/runs/1/job/2"));
+        assert!(
+            wake.text
+                .contains("- Checks failed on abc1234:\n  - lint https://x/actions/runs/1/job/2")
+        );
         assert_eq!(wake.notification["summary"], json!("#7: checks failed"));
         assert_eq!(wake.notification["outcome"], json!("failed"));
     }
 
     #[test]
     fn snippets_drop_markup_but_keep_code() {
-        assert_eq!(snippet("<b>Hi</b> `<i>`\n<!-- x -->there"), "Hi `<i>` there");
+        assert_eq!(
+            snippet("<b>Hi</b> `<i>`\n<!-- x -->there"),
+            "Hi `<i>` there"
+        );
         assert_eq!(snippet("Vec<code>T</code>"), "Vec<code>T</code>");
         let long = "a".repeat(250);
         assert_eq!(snippet(&long), format!("{}...", "a".repeat(197)));

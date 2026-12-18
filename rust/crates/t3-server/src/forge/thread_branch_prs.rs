@@ -38,8 +38,7 @@ impl Rechecks {
                 continue;
             }
             let delay = ((now - activity_at) as f64 / RECHECK_IDLE_DIVISOR)
-                .max(RECHECK_MIN_MS)
-                .min(RECHECK_MAX_MS);
+                .clamp(RECHECK_MIN_MS, RECHECK_MAX_MS);
             if let Some((read_at, _)) = read
                 && ((now - read_at) as f64) < delay
             {
@@ -177,7 +176,11 @@ struct Snapshot {
 }
 
 /// `getPullRequestSnapshot`: the threads and the latest thread event sequence, read together.
-async fn read_snapshot(state: &SharedState, thread_id: Option<&str>, unsettled_only: bool) -> Snapshot {
+async fn read_snapshot(
+    state: &SharedState,
+    thread_id: Option<&str>,
+    unsettled_only: bool,
+) -> Snapshot {
     let thread_id = thread_id.map(str::to_owned);
     let read = state
         .read(move |conn| {
@@ -222,8 +225,7 @@ async fn read_snapshot(state: &SharedState, thread_id: Option<&str>, unsettled_o
             .into_iter()
             .filter_map(|text| serde_json::from_str::<Value>(&text).ok())
             .map(|mut thread| {
-                thread["pullRequests"] =
-                    crate::orchestration::shell::thread_pull_requests(&thread);
+                thread["pullRequests"] = crate::orchestration::shell::thread_pull_requests(&thread);
                 thread
             })
             .collect(),
@@ -596,7 +598,12 @@ async fn link_repository_pull_requests(
 /// `synchronize`.
 async fn synchronize(state: &SharedState, thread_id: Option<&str>, refresh: bool, backfill: bool) {
     let unsettled_only = thread_id.is_none()
-        && !(backfill || !held().lock().expect("thread prs").pending_backfill.is_empty());
+        && !(backfill
+            || !held()
+                .lock()
+                .expect("thread prs")
+                .pending_backfill
+                .is_empty());
     let snapshot = read_snapshot(state, thread_id, unsettled_only).await;
     let projects = projects(state).await;
     // Subagent children refresh after their own runs; sweeping them costs a lookup each per minute.
@@ -618,7 +625,8 @@ async fn synchronize(state: &SharedState, thread_id: Option<&str>, refresh: bool
                     && thread["branchPullRequest"].is_null()
             })
             .collect();
-        candidates.sort_by_key(|thread| std::cmp::Reverse(iso_ms(&thread["updatedAt"]).unwrap_or(0)));
+        candidates
+            .sort_by_key(|thread| std::cmp::Reverse(iso_ms(&thread["updatedAt"]).unwrap_or(0)));
         let mut held = held().lock().expect("thread prs");
         for thread in candidates.into_iter().take(BACKFILL_THREADS) {
             held.pending_backfill
@@ -734,7 +742,9 @@ async fn synchronize(state: &SharedState, thread_id: Option<&str>, refresh: bool
     .await;
     if let Some(id) = thread_id
         && let Some(requested) = snapshot_threads.iter().find(|t| id_of(t) == id)
-        && let Some(project) = requested["projectId"].as_str().and_then(|p| projects.get(p))
+        && let Some(project) = requested["projectId"]
+            .as_str()
+            .and_then(|p| projects.get(p))
     {
         link_repository_pull_requests(state, requested, project, refresh).await;
     }

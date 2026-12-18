@@ -483,9 +483,10 @@ async fn read_remarks_inner(
                     if !cursors.insert(at.clone()) {
                         return None;
                     }
-                    let page = super::pr_details::thread_comments(state, reference, &thread_id, &at)
-                        .await
-                        .ok()?;
+                    let page =
+                        super::pr_details::thread_comments(state, reference, &thread_id, &at)
+                            .await
+                            .ok()?;
                     for comment in page["comments"].as_array().cloned().unwrap_or_default() {
                         let mut comment = comment;
                         comment["kind"] = json!("review-comment");
@@ -572,11 +573,7 @@ async fn finished(
 }
 
 /// A merged snapshot ends its watch without waiting on the host.
-async fn end_merged_snapshots(
-    state: &SharedState,
-    group: Group,
-    out: &mut Vec<HeldWake>,
-) -> Group {
+async fn end_merged_snapshots(state: &SharedState, group: Group, out: &mut Vec<HeldWake>) -> Group {
     let (merged, rest): (Vec<Target>, Vec<Target>) = group
         .targets
         .into_iter()
@@ -586,7 +583,11 @@ async fn end_merged_snapshots(
             .await
             .is_err()
         {
-            held().lock().expect("pr watch").last_reads.remove(&group.key);
+            held()
+                .lock()
+                .expect("pr watch")
+                .last_reads
+                .remove(&group.key);
         }
     }
     Group {
@@ -705,7 +706,10 @@ fn to_fingerprint(pr: &Value) -> Fingerprint {
         remarks: [
             pr["comments"]["totalCount"].to_string(),
             newest_edit(&pr["comments"]),
-            pr["reviews"]["totalCount"].as_i64().unwrap_or(0).to_string(),
+            pr["reviews"]["totalCount"]
+                .as_i64()
+                .unwrap_or(0)
+                .to_string(),
             newest_edit(&pr["reviews"]),
             pr["reviewThreads"]["totalCount"].to_string(),
         ]
@@ -748,20 +752,22 @@ async fn read_group(
     if fingerprint.is_some() {
         invalidate(&reference);
     }
-    let (detail_read, activity_read) = tokio::join!(
-        super::pr_detail::detail(state, &reference),
-        async {
+    let (detail_read, activity_read) =
+        tokio::join!(super::pr_detail::detail(state, &reference), async {
             if read_activity {
                 Some(super::pr_activity::activity(state, &reference).await)
             } else {
                 None
             }
-        }
-    );
+        });
     let detail = match detail_read {
         Ok(detail) => detail,
         Err(error) => {
-            held().lock().expect("pr watch").last_reads.remove(&group.key);
+            held()
+                .lock()
+                .expect("pr watch")
+                .last_reads
+                .remove(&group.key);
             let key = group.key.clone();
             let unended = end_merged_snapshots(state, group, out).await;
             if unended.targets.is_empty() {
@@ -803,14 +809,22 @@ async fn read_group(
         .read_failures
         .remove(&group.key);
     if detail["state"] != "open" {
-        held().lock().expect("pr watch").last_reads.remove(&group.key);
+        held()
+            .lock()
+            .expect("pr watch")
+            .last_reads
+            .remove(&group.key);
         let mut landed = true;
         for target in &group.targets {
             if finished(state, &group.key, target, &detail, out)
                 .await
                 .is_err()
             {
-                held().lock().expect("pr watch").last_reads.remove(&group.key);
+                held()
+                    .lock()
+                    .expect("pr watch")
+                    .last_reads
+                    .remove(&group.key);
                 landed = false;
             }
         }
@@ -917,7 +931,11 @@ async fn read_group(
                 .await
                 .is_err()
         {
-            held().lock().expect("pr watch").last_reads.remove(&group.key);
+            held()
+                .lock()
+                .expect("pr watch")
+                .last_reads
+                .remove(&group.key);
             landed = false;
         }
     }
@@ -1199,7 +1217,9 @@ fn merged_by_tool(tool_name: Option<&str>, input: &Value) -> Option<Named> {
         return None;
     }
     Some(match fields["number"].as_f64() {
-        Some(number) if fields["stack"] != json!(true) && number.fract() == 0.0 && number >= 0.0 => {
+        Some(number)
+            if fields["stack"] != json!(true) && number.fract() == 0.0 && number >= 0.0 =>
+        {
             Some(std::iter::once(number as u64).collect())
         }
         _ => None,

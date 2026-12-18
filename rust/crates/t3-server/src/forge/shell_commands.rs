@@ -42,16 +42,12 @@ fn create_commands() -> &'static [regex::Regex] {
 
 /// `isChangeRequestCloseCommand`: a host CLI command that merges or closes a change request.
 pub fn is_close_command(command: &str) -> bool {
-    close_commands()
-        .iter()
-        .any(|re| re.is_match(command))
+    close_commands().iter().any(|re| re.is_match(command))
 }
 
 /// A host CLI command that opens a change request (`changeRequestCreateCommand`).
 pub fn is_create_command(command: &str) -> bool {
-    create_commands()
-        .iter()
-        .any(|re| re.is_match(command))
+    create_commands().iter().any(|re| re.is_match(command))
 }
 
 fn shell_word() -> &'static Regex {
@@ -210,8 +206,7 @@ fn shell_script(input: &str) -> String {
     static WRAPPER: OnceLock<Regex> = OnceLock::new();
     static PIECE: OnceLock<regex::Regex> = OnceLock::new();
     let wrapper = WRAPPER.get_or_init(|| {
-        Regex::new(r#"^\s*(?:\S*/)?(?:ba|z|da|k)?sh\s+-l?c\s+(?=["'])([\s\S]*)$"#)
-            .expect("wrapper")
+        Regex::new(r#"^\s*(?:\S*/)?(?:ba|z|da|k)?sh\s+-l?c\s+(?=["'])([\s\S]*)$"#).expect("wrapper")
     });
     let Some(wrapped) = wrapper
         .captures(input)
@@ -255,14 +250,9 @@ struct Piece {
 }
 
 fn starts_with(chars: &[char], at: usize, text: &str) -> bool {
-    let mut index = at;
-    for wanted in text.chars() {
-        if chars.get(index) != Some(&wanted) {
-            return false;
-        }
-        index += 1;
-    }
-    true
+    (at..)
+        .zip(text.chars())
+        .all(|(index, wanted)| chars.get(index) == Some(&wanted))
 }
 
 fn index_of(chars: &[char], wanted: char, from: usize) -> Option<usize> {
@@ -657,7 +647,10 @@ mod tests {
     fn names_the_pull_requests_a_command_merges() {
         assert!(is_close_command("gh pr merge 19 --squash"));
         assert!(!is_close_command("gh pr view 19"));
-        assert_eq!(closed_by("gh pr merge 19 --squash"), Some(BTreeSet::from([19])));
+        assert_eq!(
+            closed_by("gh pr merge 19 --squash"),
+            Some(BTreeSet::from([19]))
+        );
         assert_eq!(closed_by("gh pr merge"), None);
         assert_eq!(
             closed_by("gh pr close https://github.com/a/b/pull/7"),

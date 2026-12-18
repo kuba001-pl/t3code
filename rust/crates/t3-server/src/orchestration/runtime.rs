@@ -338,12 +338,12 @@ impl Orchestrator {
             .then(|| metadata_update_continuation(&payload))
             .flatten();
         let watch_wake = kind == "thread.pull-request-watch.sync" && payload.get("wake").is_some();
-        let live = if kind == "queued-message.promote-to-steer" || continuation.is_some() || watch_wake
-        {
-            self.providers.live_session_ids().await
-        } else {
-            Vec::new()
-        };
+        let live =
+            if kind == "queued-message.promote-to-steer" || continuation.is_some() || watch_wake {
+                self.providers.live_session_ids().await
+            } else {
+                Vec::new()
+            };
         let busy = if MUTATIONS.contains(&kind.as_str()) {
             self.providers.busy_session_ids().await
         } else {

@@ -465,9 +465,8 @@ async fn cached_read(
     }
     // Like the Effect cache it ports, concurrent misses for one key share a single read.
     let key_lock = {
-        static IN_FLIGHT: OnceLock<
-            Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
-        > = OnceLock::new();
+        static IN_FLIGHT: OnceLock<Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> =
+            OnceLock::new();
         let mut in_flight = IN_FLIGHT
             .get_or_init(Default::default)
             .lock()
@@ -540,10 +539,9 @@ fn cache_key_of(
 fn repository_key_of(url: &str) -> Option<String> {
     let parsed = crate::mcp::tools::pull_requests::parse_change_request_url(url)?;
     let authority = parsed.authority.as_deref().unwrap_or(&parsed.host);
-    Some(crate::forge::identity::repository_key_from_remote(&format!(
-        "https://{authority}/{}",
-        parsed.repository
-    )))
+    Some(crate::forge::identity::repository_key_from_remote(
+        &format!("https://{authority}/{}", parsed.repository),
+    ))
 }
 
 /// `GitManager.branchPullRequest` (`lookupBranchPullRequest`): the change request a branch's

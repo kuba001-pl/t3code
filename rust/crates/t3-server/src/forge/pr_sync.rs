@@ -175,7 +175,13 @@ pub fn start(state: &SharedState) {
                     "run.updated" => {
                         if matches!(
                             event.payload["status"].as_str(),
-                            Some("completed" | "failed" | "cancelled" | "interrupted" | "rolled_back")
+                            Some(
+                                "completed"
+                                    | "failed"
+                                    | "cancelled"
+                                    | "interrupted"
+                                    | "rolled_back"
+                            )
                         ) && close_commands.remove(thread_id.as_str()).is_some()
                         {
                             let _ = reactions.send(Reaction {
@@ -474,8 +480,8 @@ async fn sweep(state: &SharedState, requested_only: bool) {
             {
                 let host = entries[0].link["host"].as_str().unwrap_or_default();
                 let mut held = held().lock().expect("pr sync");
-                if let Some(until) = super::github::paused_until(host)
-                    .filter(|until| *until > crate::time::now_ms())
+                if let Some(until) =
+                    super::github::paused_until(host).filter(|until| *until > crate::time::now_ms())
                 {
                     let current = held.paused_until.get(&pause_key).copied().unwrap_or(0);
                     held.paused_until.insert(pause_key, until.max(current));

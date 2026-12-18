@@ -99,9 +99,7 @@ pub(crate) fn parse_change_request_url(value: &str) -> Option<Parsed> {
         link.kind = "gitlab";
         return Some(link);
     }
-    if let Some(mut link) =
-        parse_path(&url, regex(&GITHUB, r"^/([^/]+/[^/]+)/pull/(\d+)(?:/|$)"))
-    {
+    if let Some(mut link) = parse_path(&url, regex(&GITHUB, r"^/([^/]+/[^/]+)/pull/(\d+)(?:/|$)")) {
         link.kind = "github";
         return Some(link);
     }

@@ -120,14 +120,23 @@ pub fn decide_branch_sync(
         ));
     }
     let mut next = thread.clone();
-    next["branchPullRequest"] = cmd.value.get("branchPullRequest").cloned().unwrap_or(Value::Null);
+    next["branchPullRequest"] = cmd
+        .value
+        .get("branchPullRequest")
+        .cloned()
+        .unwrap_or(Value::Null);
     if let Some(replacement) = cmd.value.get("linkedPullRequest") {
         let existing = crate::orchestration::shell::thread_pull_requests(&thread);
         let existing = existing.as_array().cloned().unwrap_or_default();
         let legacy_key = |linked: &Value| {
             let url = str_field(linked, "url").unwrap_or_default();
-            let (host, repository) = crate::orchestration::shell::legacy_pull_request_key(linked, url);
-            (host, repository, linked["number"].as_i64().unwrap_or_default())
+            let (host, repository) =
+                crate::orchestration::shell::legacy_pull_request_key(linked, url);
+            (
+                host,
+                repository,
+                linked["number"].as_i64().unwrap_or_default(),
+            )
         };
         let previous = thread
             .get("linkedPullRequest")
@@ -157,10 +166,16 @@ pub fn decide_branch_sync(
             if let Some(web) = prior.and_then(|p| p.get("repositoryWebUrl")) {
                 link["repositoryWebUrl"] = web.clone();
             }
-            if let Some(ended) = prior.and_then(|p| p.get("endedWatch")).filter(|e| !e.is_null()) {
+            if let Some(ended) = prior
+                .and_then(|p| p.get("endedWatch"))
+                .filter(|e| !e.is_null())
+            {
                 link["endedWatch"] = ended.clone();
             }
-            links.push(with_watch(&link, prior.and_then(|p| p.get("watch")).cloned()));
+            links.push(with_watch(
+                &link,
+                prior.and_then(|p| p.get("watch")).cloned(),
+            ));
         }
         next["linkedPullRequest"] = replacement.clone();
         next["pullRequests"] = Value::Array(links);
@@ -589,8 +604,7 @@ pub fn decide_sync(
         link_of(entry).and_then(|link| link["watch"].get("startedAt").cloned())
             != Some(entry["startedAt"].clone())
     });
-    if moved || (wake.is_some() && inactive) || (entries.len() > 1 && outdated.iter().any(|o| *o))
-    {
+    if moved || (wake.is_some() && inactive) || (entries.len() > 1 && outdated.iter().any(|o| *o)) {
         return refuse("The pull request watch ended or its thread settled while it was read.");
     }
     let mut plan = Plan::default();

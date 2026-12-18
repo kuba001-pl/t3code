@@ -1157,25 +1157,21 @@ fn parse_forge_issue_url(url: &url::Url, kind: Option<&str>) -> Option<ParsedLin
 
 static GITLAB_ISSUE_PATH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     // `(?!groups/)`, which the regex crate lacks, is checked in `issue_path`.
-    regex::Regex::new(
-        r"^/([^/]+(?:/[^/]+)+)/-/(?:issues(?:/incident)?|work_items)/(\d+)(?:/|$)",
-    )
-    .expect("valid")
+    regex::Regex::new(r"^/([^/]+(?:/[^/]+)+)/-/(?:issues(?:/incident)?|work_items)/(\d+)(?:/|$)")
+        .expect("valid")
 });
 static FORGEJO_ISSUE_PATH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(r"^/([^/]+(?:/[^/]+)+)/issues/(\d+)(?:/|$)").expect("valid")
 });
-static OWNER_REPO_ISSUE_PATH: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"^/([^/]+/[^/]+)/issues/(\d+)(?:/|$)").expect("valid")
-    });
+static OWNER_REPO_ISSUE_PATH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"^/([^/]+/[^/]+)/issues/(\d+)(?:/|$)").expect("valid")
+});
 static TANSTACK_ISSUE_PATH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(r"^/(?:@|%40)?([^/@%]+/[^/]+)/issues/(\d+)(?:/|$)").expect("valid")
 });
-static AZURE_WORK_ITEM_PATH: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"^/([^/]+/[^/]+)/_workitems/edit/(\d+)(?:/|$)").expect("valid")
-    });
+static AZURE_WORK_ITEM_PATH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"^/([^/]+/[^/]+)/_workitems/edit/(\d+)(?:/|$)").expect("valid")
+});
 static AZURE_LEGACY_WORK_ITEM_PATH: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^/([^/]+)/_workitems/edit/(\d+)(?:/|$)").expect("valid")
@@ -1207,7 +1203,10 @@ fn issue_path(url: &url::Url, tracker: &str, route: &regex::Regex) -> Option<Par
 /// Forgejo's `isForgejoHost`: Codeberg, or a host named after Forgejo or Gitea.
 fn is_forgejo_host(host: &str) -> bool {
     let host = host.to_lowercase();
-    host == "codeberg.org" || host.split('.').any(|label| label == "forgejo" || label == "gitea")
+    host == "codeberg.org"
+        || host
+            .split('.')
+            .any(|label| label == "forgejo" || label == "gitea")
 }
 
 /// GitCafe's `parseIssueUrl`: only its own hosts, with a decoded path that has no blanks.
@@ -1853,7 +1852,10 @@ mod tests {
             link("forgejo", "git.example.com", "a/b", "3")
         );
         assert_eq!(
-            parse("https://dev.azure.com/Org/My%20Proj/_workitems/edit/9", None),
+            parse(
+                "https://dev.azure.com/Org/My%20Proj/_workitems/edit/9",
+                None
+            ),
             link("azure-devops", "dev.azure.com", "org/my proj", "9")
         );
         assert_eq!(

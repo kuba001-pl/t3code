@@ -386,7 +386,8 @@ fn known_states() -> &'static Mutex<HashMap<String, String>> {
 /// it supersedes asks the sync reactor to reread the pull request.
 pub fn note_detail_reading(scope: &str, reference: &Ref, detail: &Value) {
     type Reading = (Value, Value, Value, i64);
-    static READINGS: OnceLock<Mutex<(HashMap<String, Reading>, Vec<String>)>> = OnceLock::new();
+    type Readings = (HashMap<String, Reading>, Vec<String>);
+    static READINGS: OnceLock<Mutex<Readings>> = OnceLock::new();
     let next: Reading = (
         detail["state"].clone(),
         detail.get("isDraft").cloned().unwrap_or(Value::Null),
@@ -432,8 +433,8 @@ pub fn note_detail_reading(scope: &str, reference: &Ref, detail: &Value) {
 /// `noteLookupState`: a branch lookup whose pull request changed state or draft flag since the
 /// last one (a first one counts as open) asks the sync reactor to reread it.
 pub fn note_lookup_state(pull_request: &Value) {
-    static STATES: OnceLock<Mutex<(HashMap<String, (String, bool)>, Vec<String>)>> =
-        OnceLock::new();
+    type States = (HashMap<String, (String, bool)>, Vec<String>);
+    static STATES: OnceLock<Mutex<States>> = OnceLock::new();
     let url = pull_request["url"].as_str().unwrap_or_default();
     let Some(parsed) = crate::mcp::tools::pull_requests::parse_change_request_url(url) else {
         return;
@@ -448,10 +449,16 @@ pub fn note_lookup_state(pull_request: &Value) {
         parsed.repository.trim().to_lowercase()
     ));
     let id = format!("{canonical}#{}", parsed.number);
-    let state = pull_request["state"].as_str().unwrap_or_default().to_owned();
+    let state = pull_request["state"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
     let draft = pull_request["isDraft"] == true;
     let changed = {
-        let mut held = STATES.get_or_init(Default::default).lock().expect("lookup states");
+        let mut held = STATES
+            .get_or_init(Default::default)
+            .lock()
+            .expect("lookup states");
         let (states, order) = &mut *held;
         let previous = states.remove(&id);
         order.retain(|k| k != &id);
@@ -461,10 +468,7 @@ pub fn note_lookup_state(pull_request: &Value) {
         }
         order.push(id.clone());
         states.insert(id.clone(), (state.clone(), draft));
-        previous
-            .as_ref()
-            .map_or("open", |(s, _)| s.as_str())
-            != state
+        previous.as_ref().map_or("open", |(s, _)| s.as_str()) != state
             || previous.is_some_and(|(_, d)| d) != draft
     };
     if changed {

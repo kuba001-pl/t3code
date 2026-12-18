@@ -32,7 +32,10 @@ const MAX_LISTED_TASKS: usize = 10;
 /// `ORCHESTRATOR_MCP_RUNNING_TASK_NEXT`.
 const RUNNING_TASK_NEXT: &str = "Completion wakes this thread. Do not wait on it or poll it. Continue other work, and end your turn when none is left.";
 
-pub(super) fn thread_caller<'a>(caller: &'a Caller, operation: &str) -> Result<&'a ThreadCaller, Value> {
+pub(super) fn thread_caller<'a>(
+    caller: &'a Caller,
+    operation: &str,
+) -> Result<&'a ThreadCaller, Value> {
     caller.thread.as_ref().ok_or_else(|| {
         failure(
             "thread_credential_required",

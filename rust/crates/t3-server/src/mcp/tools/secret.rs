@@ -63,9 +63,10 @@ pub async fn request(state: &SharedState, caller: &Caller, args: &Value) -> Tool
 /// `refFor` without the `secret-ref:` prefix: the HMAC of the thread and item, keyed by the hex
 /// text of the store's salt.
 fn ref_name(secrets: &Path, thread_id: &str, item: &str) -> std::io::Result<String> {
-    let salt = SecretStore::new(secrets.to_path_buf()).get_or_create_random("secret-request-salt", 32)?;
-    let mut mac = Hmac::<Sha256>::new_from_slice(hex(&salt).as_bytes())
-        .expect("hmac accepts any key length");
+    let salt =
+        SecretStore::new(secrets.to_path_buf()).get_or_create_random("secret-request-salt", 32)?;
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(hex(&salt).as_bytes()).expect("hmac accepts any key length");
     mac.update(format!("{thread_id}\0{item}").as_bytes());
     let mut name = hex(&mac.finalize().into_bytes());
     name.truncate(32);
@@ -73,7 +74,12 @@ fn ref_name(secrets: &Path, thread_id: &str, item: &str) -> std::io::Result<Stri
 }
 
 /// `savePasted`: a retry with the same key gets the file the first call wrote, unchanged.
-fn save_pasted(secrets: &Path, thread_id: &str, item: &str, value: &str) -> std::io::Result<PathBuf> {
+fn save_pasted(
+    secrets: &Path,
+    thread_id: &str,
+    item: &str,
+    value: &str,
+) -> std::io::Result<PathBuf> {
     let dir = secrets.join("files");
     let file = dir.join(ref_name(secrets, thread_id, item)?);
     if file.exists() {

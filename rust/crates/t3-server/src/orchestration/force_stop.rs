@@ -608,7 +608,9 @@ pub async fn stop_workflow(
                 && str_field(candidate, "driver") == str_field(task, "driver")
         })
         .and_then(|candidate| str_field(candidate, "providerSessionId"));
-    let task_id = task["nativeTaskRef"]["nativeId"].as_str().unwrap_or_default();
+    let task_id = task["nativeTaskRef"]["nativeId"]
+        .as_str()
+        .unwrap_or_default();
     let Some(session) = session.filter(|_| !task_id.is_empty()) else {
         return Err(StopWorkflowError::Unavailable);
     };

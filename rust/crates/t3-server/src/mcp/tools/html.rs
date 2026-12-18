@@ -44,7 +44,10 @@ async fn page_source(state: &SharedState, caller: &Caller, args: &Value) -> Resu
         return Ok(html.to_owned());
     }
     let Some(path) = path.filter(|_| html.is_none()) else {
-        return Err(failure("invalid_request", "Pass exactly one of html or path."));
+        return Err(failure(
+            "invalid_request",
+            "Pass exactly one of html or path.",
+        ));
     };
     if limits.runtime_mode != "full-access" {
         return Err(failure(
@@ -66,13 +69,17 @@ fn read_page_file(state: &SharedState, path: &str) -> Result<String, Value> {
             ),
         )
     };
-    let network = path.len() >= 2 && path.as_bytes()[..2].iter().all(|b| matches!(b, b'/' | b'\\'));
+    let network = path.len() >= 2
+        && path.as_bytes()[..2]
+            .iter()
+            .all(|b| matches!(b, b'/' | b'\\'));
     if !path.starts_with('/') || network {
         return Err(unreadable());
     }
     let real = canonical_path(path).map_err(|_| unreadable())?;
     let lower = real.to_ascii_lowercase();
-    if !(lower.ends_with(".html") || lower.ends_with(".htm")) || is_server_internal_path(state, &real)
+    if !(lower.ends_with(".html") || lower.ends_with(".htm"))
+        || is_server_internal_path(state, &real)
     {
         return Err(unreadable());
     }
@@ -101,7 +108,9 @@ fn read_page_file(state: &SharedState, path: &str) -> Result<String, Value> {
         .read_to_end(&mut bytes)
         .map_err(|_| unreadable())?;
     let html = String::from_utf8_lossy(&bytes).into_owned();
-    starts_like_page(&html).then_some(html).ok_or_else(unreadable)
+    starts_like_page(&html)
+        .then_some(html)
+        .ok_or_else(unreadable)
 }
 
 /// `HTML_DOCUMENT_START`: `/^\s*<(?:!doctype\s+html|html)[\s>]/i`.

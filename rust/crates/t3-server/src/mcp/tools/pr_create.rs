@@ -254,7 +254,10 @@ async fn pull_request_cwd(
                 .map(|repository| {
                     (
                         repository["name"].as_str().unwrap_or_default().to_owned(),
-                        repository["worktreePath"].as_str().unwrap_or_default().to_owned(),
+                        repository["worktreePath"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
                     )
                 })
                 .collect()
@@ -303,7 +306,12 @@ async fn pull_request_cwd(
 }
 
 /// `draftOpened`: makes the pull request a draft, and answers why when it is not one.
-async fn draft_opened(state: &SharedState, project_id: &str, opened: &Value, target: &Target) -> Option<String> {
+async fn draft_opened(
+    state: &SharedState,
+    project_id: &str,
+    opened: &Value,
+    target: &Target,
+) -> Option<String> {
     let reference = crate::forge::pr_reads::Ref {
         project_id: project_id.to_owned(),
         host: Some(target.key.host.clone()),
