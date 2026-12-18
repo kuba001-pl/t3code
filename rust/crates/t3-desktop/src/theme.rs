@@ -56,6 +56,11 @@ pub struct Theme {
     pub shadow: bool,
 }
 
+/// The text selection fill.
+pub fn selection() -> Hsla {
+    alpha(0x34_6b_f1, 0.3)
+}
+
 /// 16rem.
 pub const SIDEBAR_WIDTH: Pixels = px(256.);
 
@@ -260,7 +265,7 @@ impl Theme {
             theme.caret = tokens.foreground;
             theme.link = tokens.info_foreground;
             theme.link_hover = tokens.info_foreground;
-            theme.selection = alpha(0x34_6b_f1, 0.3);
+            theme.selection = selection();
             theme.scrollbar = gpui_kit::transparent_black();
             // `ChatMarkdown` tables: no fill, hairline row rules.
             theme.table = gpui_kit::transparent_black();

@@ -239,8 +239,8 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
             .into_any_element()
     };
 
+    // The block's gap below comes from the text view, like every other block's.
     div()
-        .my(gpui_kit::rems(0.65))
         .rounded(RADIUS)
         .border_1()
         .when_else(
