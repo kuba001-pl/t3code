@@ -950,6 +950,8 @@ pub(crate) async fn start_turn(
         pending: Mutex::new(HashMap::new()),
     });
     *lock(&session.active) = Some(active.clone());
+    // Frames answering this prompt are the turn's, not the idle reader's.
+    session.turn_wanted.notify_waiters();
     if !turn.continuation {
         session
             .client
@@ -1084,6 +1086,7 @@ async fn run_turn(
     tokio::pin!(stopped);
     let mut settled_by_stop = false;
     let (status, result, ledger) = loop {
+        turn.idle_frame = !replay.is_empty();
         let flush = async {
             match flush_at {
                 Some(at) => tokio::time::sleep_until(at).await,

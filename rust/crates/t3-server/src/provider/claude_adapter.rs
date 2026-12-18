@@ -148,6 +148,8 @@ pub struct ClaudeTurn {
     /// The run a subagent's events belong to while they are built: the run that launched it,
     /// which a later turn's run does not replace.
     pub(crate) event_run: Option<String>,
+    /// The frame being ingested was read while no turn ran (a held wake).
+    pub(crate) idle_frame: bool,
 }
 
 struct StreamUsage {
@@ -604,6 +606,7 @@ impl ClaudeTurn {
             continuation: false,
             provider_thread: Value::Null,
             event_run: None,
+            idle_frame: false,
         }
     }
 

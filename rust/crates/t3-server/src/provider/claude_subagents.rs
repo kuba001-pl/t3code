@@ -1023,14 +1023,17 @@ impl ClaudeTurn {
                 }
             }
         }
-        // A frame from an ended run's subagent updates that run's turn, not this one
-        // (`settledTurnForSubagentFrame`).
-        if self.event_run.is_none() {
+        // Node applies a running subagent's frame read while the root was idle to the settled
+        // turn (`settledTurnForSubagentFrame`), so it counts for no later turn.
+        let counts = self.event_run.is_none() || !self.idle_frame;
+        if counts {
             self.turn_subagent_tasks.insert(input.task_id.clone());
         }
         if let Some(tool_use_id) = &input.tool_use_id {
-            self.turn_subagent_tool_uses
-                .insert(tool_use_id.clone(), input.task_id.clone());
+            if counts {
+                self.turn_subagent_tool_uses
+                    .insert(tool_use_id.clone(), input.task_id.clone());
+            }
             self.subagents
                 .task_by_tool_use
                 .insert(tool_use_id.clone(), input.task_id.clone());
