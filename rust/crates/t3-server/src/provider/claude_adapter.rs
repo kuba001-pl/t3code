@@ -952,40 +952,13 @@ impl ClaudeTurn {
             }
             self.model = Some(slug);
         }
-        // CLI-generated <synthetic> frames report zero usage, not context usage.
-        if message["usage"].is_object() && message["model"] != "<synthetic>" {
-            let snapshot = &message["usage"];
-            match self.stream_usage.as_mut() {
-                Some(stream) if stream.message_id == message_id => {
-                    if message_input_tokens(&stream.usage) <= 0
-                        && message_input_tokens(snapshot) > 0
-                    {
-                        let output = token_count(&snapshot["output_tokens"])
-                            .unwrap_or(0)
-                            .max(token_count(&stream.usage["output_tokens"]).unwrap_or(0));
-                        let mut usage = snapshot.clone();
-                        usage["output_tokens"] = json!(output);
-                        stream.usage = usage.clone();
-                        events.extend(self.context_usage(&usage));
-                    }
-                }
-                _ => {
-                    // An assistant snapshot arrives after generation: the cache expiry is unknown.
-                    self.stream_usage = Some(StreamUsage {
-                        message_id: message_id.clone(),
-                        usage: snapshot.clone(),
-                        requested_at: None,
-                    });
-                    events.extend(self.context_usage(snapshot));
-                }
-            }
-        }
         // A repeated snapshot frame must not re-emit its text.
         let fresh = uuid.is_none_or(|uuid| self.snapshots.insert(uuid.to_owned()));
         // Snapshot text the stream did not deliver; all of it when none streamed, under the
         // snapshot's uuid (`unstreamedSnapshotText`, `assistantTextFromSdkMessage`).
         let mut unstreamed = Vec::new();
         let mut streamed_any = false;
+        // The snapshot's blocks complete before its usage is read; its tool calls start after.
         for block in message["content"].as_array().into_iter().flatten() {
             match block["type"].as_str() {
                 Some("text") if fresh => {
@@ -1021,6 +994,39 @@ impl ClaudeTurn {
                         .unwrap_or_else(|| self.open_segment(&message_id, kind));
                     events.extend(self.write_segment(&key, true, Some(text)));
                 }
+                _ => {}
+            }
+        }
+        // CLI-generated <synthetic> frames report zero usage, not context usage.
+        if message["usage"].is_object() && message["model"] != "<synthetic>" {
+            let snapshot = &message["usage"];
+            match self.stream_usage.as_mut() {
+                Some(stream) if stream.message_id == message_id => {
+                    if message_input_tokens(&stream.usage) <= 0
+                        && message_input_tokens(snapshot) > 0
+                    {
+                        let output = token_count(&snapshot["output_tokens"])
+                            .unwrap_or(0)
+                            .max(token_count(&stream.usage["output_tokens"]).unwrap_or(0));
+                        let mut usage = snapshot.clone();
+                        usage["output_tokens"] = json!(output);
+                        stream.usage = usage.clone();
+                        events.extend(self.context_usage(&usage));
+                    }
+                }
+                _ => {
+                    // An assistant snapshot arrives after generation: the cache expiry is unknown.
+                    self.stream_usage = Some(StreamUsage {
+                        message_id: message_id.clone(),
+                        usage: snapshot.clone(),
+                        requested_at: None,
+                    });
+                    events.extend(self.context_usage(snapshot));
+                }
+            }
+        }
+        for block in message["content"].as_array().into_iter().flatten() {
+            match block["type"].as_str() {
                 Some("tool_use") => {
                     events.extend(self.close_text_segments());
                     let id = block["id"].as_str().unwrap_or_default().to_owned();
