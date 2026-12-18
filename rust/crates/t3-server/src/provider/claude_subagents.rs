@@ -75,6 +75,8 @@ pub struct Registry {
     nested: HashSet<String>,
     /// What background work owes the idle root.
     pub(crate) wake: super::claude_wake::Wake,
+    /// The shells left running in the background.
+    pub(crate) roster: super::claude_roster::Roster,
 }
 
 /// One `updateClaudeSubagentNode` call.

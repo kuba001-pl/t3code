@@ -922,9 +922,10 @@ pub(crate) async fn start_turn(
         "claudeAttachmentBudget": {"bytesUsed": used_bytes + sent_bytes,
             "pagesUsed": used_pages + sent_pages}});
     thread["goal"] = Value::Null;
-    thread["pendingBackgroundTasks"] = json!([]);
+    thread["pendingBackgroundTasks"] = turn.subagents.roster.published();
     thread["updatedAt"] = json!(crate::time::now_iso());
     let thread = crate::orchestration::commands::canonical_provider_thread(thread);
+    turn.provider_thread = thread.clone();
     if !turn.continuation {
         events.push(
             started
@@ -1210,6 +1211,7 @@ async fn run_turn(
     }
     let cursor_recorded = turn.native_message_cursor.is_some();
     let mut finished = turn.finish(status, result.as_ref(), ledger);
+    started.provider_thread["pendingBackgroundTasks"] = turn.subagents.roster.published();
     *lock(&session.subagents) = std::mem::take(&mut turn.subagents);
     if session.process_gone.load(Ordering::Relaxed) {
         // With no CLI left, the session shows the next turn's launch (`nextTurnLaunches`).

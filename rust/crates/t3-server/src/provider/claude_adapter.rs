@@ -113,7 +113,7 @@ pub struct ClaudeTurn {
     /// Assistant snapshot uuids already handled (`reasoning.snapshots`).
     snapshots: std::collections::HashSet<String>,
     current_message: Option<String>,
-    tools: HashMap<String, Tool>,
+    pub(crate) tools: HashMap<String, Tool>,
     /// Plan ids by projection item (`context.planIds`).
     plan_ids: HashMap<String, String>,
     turn_started_at: String,
@@ -143,6 +143,8 @@ pub struct ClaudeTurn {
     /// A continuation run (`isClaudeProviderContinuationTurn`): it sent no prompt and ingests a
     /// held wake.
     pub continuation: bool,
+    /// The provider thread as last published, the base of roster updates.
+    pub provider_thread: Value,
 }
 
 struct StreamUsage {
@@ -396,7 +398,7 @@ fn node_id(native_id: &str) -> String {
     format!("node:provider:{DRIVER}:native-item:{}", ids::enc(native_id))
 }
 
-fn turn_item_id(native_id: &str) -> String {
+pub(crate) fn turn_item_id(native_id: &str) -> String {
     format!(
         "turn-item:provider:{DRIVER}:native-item:{}",
         ids::enc(native_id)
@@ -597,10 +599,11 @@ impl ClaudeTurn {
             app_thread: Value::Null,
             run_model_selection: Value::Null,
             continuation: false,
+            provider_thread: Value::Null,
         }
     }
 
-    fn event(&self, kind: &'static str, node: Option<&str>, payload: Value) -> Event {
+    pub(crate) fn event(&self, kind: &'static str, node: Option<&str>, payload: Value) -> Event {
         Event::new(&self.ctx.thread_id, kind, &now_iso(), payload)
             .run(Some(&self.ctx.run_id))
             .node(node)
@@ -697,13 +700,17 @@ impl ClaudeTurn {
     }
 
     fn on_frame(&mut self, message: &Value, replayed: bool) -> Vec<Event> {
-        if message["type"] == "system"
-            && matches!(
-                message["subtype"].as_str(),
-                Some("task_started" | "task_progress" | "task_notification")
-            )
-        {
-            return self.on_task_frame(message);
+        if message["type"] == "system" {
+            match message["subtype"].as_str() {
+                Some("background_tasks_changed") => return self.on_roster_frame(message),
+                Some("task_progress") => return self.on_task_frame(message),
+                Some("task_started" | "task_notification") => {
+                    let mut events = self.on_task_frame(message);
+                    events.extend(self.on_roster_frame(message));
+                    return events;
+                }
+                _ => {}
+            }
         }
         if let Some(parent) = message["parent_tool_use_id"].as_str()
             && matches!(message["type"].as_str(), Some("assistant" | "user"))
