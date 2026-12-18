@@ -298,7 +298,13 @@ pub fn routes() -> Router<SharedState> {
 
 /// No standalone server-initiated stream is offered: requests to the client ride on the stream
 /// answering the call that asks them.
-async fn no_stream() -> Response {
+async fn no_stream(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    if headers.contains_key(header::ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Err(response) = authenticate(&state, &headers).await {
+        return response;
+    }
     (
         StatusCode::METHOD_NOT_ALLOWED,
         [(header::ALLOW, "POST, DELETE")],
@@ -308,6 +314,9 @@ async fn no_stream() -> Response {
 
 /// `allowSessionTermination`: DELETE ends a known session and leaves its requests unanswered.
 async fn end_session(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    if headers.contains_key(header::ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if let Err(response) = authenticate(&state, &headers).await {
         return response;
     }
