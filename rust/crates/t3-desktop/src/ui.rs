@@ -338,6 +338,61 @@ pub fn split_for_middle_truncate(value: &str) -> Option<(String, String)> {
     (!head.is_empty()).then_some((head, tail))
 }
 
+/// The width of one line of Inter at `size`.
+pub fn text_width(text: &str, size: Pixels, window: &gpui_kit::Window) -> Pixels {
+    if text.is_empty() {
+        return px(0.);
+    }
+    let run = gpui_kit::TextRun {
+        len: text.len(),
+        font: gpui_kit::font(crate::assets::UI_FONT),
+        color: gpui_kit::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(text.to_owned().into(), size, &[run], None)
+        .width
+}
+
+/// `MiddleTruncate` fitted to `max` (Inter at `size`): the head cut after its last whole
+/// character that fits, then "…" flush against the whole tail. Text that fits comes back whole.
+pub fn fit_middle(
+    value: &str,
+    max: Pixels,
+    size: Pixels,
+    window: &gpui_kit::Window,
+) -> SharedString {
+    let measure = |text: &str| f32::from(text_width(text, size, window));
+    let max = f32::from(max);
+    if measure(value) <= max {
+        return value.to_owned().into();
+    }
+    let (head, tail) =
+        split_for_middle_truncate(value).unwrap_or((value.to_owned(), String::new()));
+    let room = max - measure(&format!("…{tail}"));
+    let bounds: Vec<usize> = head.char_indices().map(|(at, _)| at).skip(1).collect();
+    let (mut fits, mut over) = (0usize, bounds.len() + 1);
+    let prefix = |count: usize| -> &str {
+        match count {
+            0 => "",
+            n if n > bounds.len() => &head,
+            n => &head[..bounds[n - 1]],
+        }
+    };
+    while over - fits > 1 {
+        let mid = (fits + over) / 2;
+        if measure(prefix(mid)) <= room {
+            fits = mid;
+        } else {
+            over = mid;
+        }
+    }
+    format!("{}…{tail}", prefix(fits)).into()
+}
+
 /// `MiddleTruncate`: the head truncates with "…" against the whole tail, so a long branch
 /// keeps its last segment. Fills (and never exceeds) its container's width.
 pub fn middle_truncate(value: impl Into<SharedString>) -> gpui_kit::Div {

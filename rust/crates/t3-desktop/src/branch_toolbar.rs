@@ -195,6 +195,9 @@ pub struct BranchToolbar {
     /// Hover previews a mode's name and description before a pick.
     permissions_preview: Option<RuntimeMode>,
     permissions_focus: FocusHandle,
+    /// The pull request badge's hover card: shown after the tooltip delay.
+    pr_tip: bool,
+    pr_tip_task: Option<Task<()>>,
     menu_open: bool,
     menu_highlight: Option<usize>,
     menu_focus: FocusHandle,
@@ -237,6 +240,8 @@ impl BranchToolbar {
             permissions_open: false,
             permissions_preview: None,
             permissions_focus: cx.focus_handle(),
+            pr_tip: false,
+            pr_tip_task: None,
             menu_open: false,
             menu_highlight: None,
             menu_focus: cx.focus_handle(),
@@ -859,7 +864,7 @@ impl BranchToolbar {
 
     /// `ThreadPullRequestBadgeControl`: the state glyph and number in the state's ink, linking
     /// to the pull request; hover shows it with its title (`ThreadPullRequestMiniListItem`).
-    fn pr_badge(&self, pr: &Value, theme: &Theme) -> Option<AnyElement> {
+    fn pr_badge(&self, pr: &Value, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let number = pr["number"].as_u64()?;
         let url = pr["url"].as_str()?.to_owned();
         let title: SharedString = pr["title"].as_str().unwrap_or_default().to_owned().into();
@@ -869,6 +874,7 @@ impl BranchToolbar {
         Some(
             div()
                 .id("branch-pr-badge")
+                .relative()
                 .flex()
                 .flex_none()
                 .items_center()
@@ -884,19 +890,51 @@ impl BranchToolbar {
                 .hover(move |style| style.bg(hover))
                 .child(icon(glyph, px(12.), tone))
                 .child(div().max_w(px(64.)).truncate().child(number.to_string()))
-                .tooltip(move |_, cx| {
-                    let title = title.clone();
-                    cx.new(|_| PrTip {
-                        glyph,
-                        tone,
-                        number,
-                        title,
-                    })
-                    .into()
-                })
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.hover_pr(*hovered, cx);
+                }))
                 .on_click(move |_, _, cx| cx.open_url(&url))
+                .when(self.pr_tip, |badge| {
+                    badge.child(
+                        // `side="top" sideOffset={0}`: centred above the badge, kept inside the
+                        // window.
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(gpui_kit::relative(0.5))
+                            .size_0()
+                            .child(
+                                deferred(
+                                    gpui_kit::anchored()
+                                        .anchor(gpui_kit::Anchor::BottomCenter)
+                                        .snap_to_window_with_margin(px(5.))
+                                        .child(pr_tip(glyph, tone, number, title, theme)),
+                                )
+                                .with_priority(3),
+                            ),
+                    )
+                })
                 .into_any_element(),
         )
+    }
+
+    fn hover_pr(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if hovered {
+            self.pr_tip_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(300))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.pr_tip = true;
+                    cx.notify();
+                });
+            }));
+        } else {
+            self.pr_tip_task = None;
+            if std::mem::take(&mut self.pr_tip) {
+                cx.notify();
+            }
+        }
     }
 
     fn workspace_menu(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -946,6 +984,7 @@ impl BranchToolbar {
                     .px_2()
                     .py(px(6.))
                     .text_xs()
+                    .line_height(px(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted_foreground)
                     .child("Workspace"),
@@ -970,11 +1009,24 @@ impl BranchToolbar {
             .map(|(index, item)| {
                 let highlighted = self.highlight == Some(index);
                 let (label, badge, selected) = match item {
-                    Item::Ref(entry) => (
-                        middle_truncate(entry.name.clone()),
-                        ref_badge(entry, project_cwd.as_deref()),
-                        active.as_deref() == Some(entry.name.as_str()),
-                    ),
+                    Item::Ref(entry) => {
+                        let badge = ref_badge(entry, project_cwd.as_deref());
+                        // The row's 284px label column, less the badge and its gap.
+                        let room = px(284.)
+                            - badge.map_or(px(0.), |badge| {
+                                crate::ui::text_width(badge, px(10.), window) + px(8.)
+                            });
+                        (
+                            div().whitespace_nowrap().child(crate::ui::fit_middle(
+                                &entry.name,
+                                room,
+                                px(14.),
+                                window,
+                            )),
+                            badge,
+                            active.as_deref() == Some(entry.name.as_str()),
+                        )
+                    }
                     Item::Create(raw) => (
                         div()
                             .truncate()
@@ -1243,6 +1295,7 @@ impl BranchToolbar {
                     .child(
                         div()
                             .text_xs()
+                            .line_height(px(16.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
                             .child("Permissions"),
@@ -1263,6 +1316,7 @@ impl BranchToolbar {
                             .child(
                                 div()
                                     .text_sm()
+                                    .line_height(px(20.))
                                     .text_color(if shown == current {
                                         theme.foreground
                                     } else {
@@ -1370,48 +1424,44 @@ pub fn pr_state_glyph(state: &str, theme: &Theme) -> (&'static str, Hsla) {
 }
 
 /// The badge's hover card: `variant="glass"` tooltip, `w-80`, one mini-list row.
-struct PrTip {
+fn pr_tip(
     glyph: &'static str,
     tone: Hsla,
     number: u64,
     title: SharedString,
-}
-
-impl Render for PrTip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = theme(cx);
-        popup(theme)
-            .font_family(crate::assets::UI_FONT)
-            .w(px(320.))
-            .px_2()
-            .py_1()
-            .text_xs()
-            .text_color(theme.foreground)
-            .child(
-                div()
-                    .flex()
-                    .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .px_1()
-                    .py_1()
-                    .rounded(px(4.))
-                    .child(icon(self.glyph, px(12.), self.tone))
-                    .child(
-                        div()
-                            .flex_none()
-                            .font_family(crate::assets::MONO_FONT)
-                            .child(format!("#{}", self.number)),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(theme.foreground.opacity(0.75))
-                            .child(self.title.clone()),
-                    ),
-            )
-    }
+    theme: &Theme,
+) -> gpui_kit::Div {
+    popup(theme)
+        .font_family(crate::assets::UI_FONT)
+        .w(px(320.))
+        .px_2()
+        .py_1()
+        .text_xs()
+        .text_color(theme.foreground)
+        .child(
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .px_1()
+                .py_1()
+                .rounded(px(4.))
+                .child(icon(glyph, px(12.), tone))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(crate::assets::MONO_FONT)
+                        .child(format!("#{number}")),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme.foreground.opacity(0.75))
+                        .child(title),
+                ),
+        )
 }
 
 /// The strip's text: `text-foreground/70 dark:text-muted-foreground`.
@@ -1451,6 +1501,8 @@ impl Render for BranchToolbar {
             self.start_from_origin,
             is_remote,
         );
+        // `ComposerContextLabel` caps it at 240px; `MiddleTruncate` keeps the last segment.
+        let branch_label = crate::ui::fit_middle(&branch_label, px(240.), px(12.), window);
         let track_trigger = |this: &mut Self, hovered: &bool, cx: &mut Context<Self>| {
             this.over_trigger = *hovered;
             cx.notify();
@@ -1487,7 +1539,7 @@ impl Render for BranchToolbar {
                 Self::control(
                     "branch-trigger",
                     "git-branch",
-                    branch_label.into(),
+                    branch_label,
                     self.picker_open,
                     &theme,
                 )
@@ -1508,7 +1560,7 @@ impl Render for BranchToolbar {
         let pr_badge = self
             .displayed_pr()
             .cloned()
-            .and_then(|pr| self.pr_badge(&pr, &theme));
+            .and_then(|pr| self.pr_badge(&pr, &theme, cx));
         let permissions = div()
             .relative()
             .flex_none()
