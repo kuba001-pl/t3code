@@ -593,8 +593,8 @@ pub fn decide_fork_dispatch(
             str_field(thread, "projectId").unwrap_or_default(),
         )?,
     };
-    let (mut events, mut effects) = dispatch_preamble(connection, thread, command, &now)?;
-    events.extend(super::switch::selection_event(thread, &selection, &now));
+    let (mut events, mut effects, visited) = dispatch_preamble(connection, thread, command, &now)?;
+    events.extend(super::switch::selection_event(&visited, &selection, &now));
     let tag = |event: Event| event.run(Some(&run)).instance(Some(&instance));
     let updated_transfer = |status: &str, resolution: Value, consumed: bool| {
         let mut payload = transfer.clone();

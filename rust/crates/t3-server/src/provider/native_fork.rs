@@ -25,8 +25,6 @@ pub(crate) struct NativeFork {
     /// The source thread's provider turns, without rolled-back ones.
     pub source_provider_turns: Vec<Value>,
     pub provider_turn_id: Option<String>,
-    /// The source run's user message.
-    pub source_message: Option<Value>,
     /// The source run finished and nothing later blocks a native fork.
     pub eligible: bool,
 }
@@ -139,12 +137,6 @@ impl NativeFork {
             })
             .cloned()
             .collect();
-        let source_message = crate::orchestration::sink::read_payload(
-            connection,
-            "orchestration_v2_projection_messages",
-            "message_id",
-            str_field(&source_run, "userMessageId").unwrap_or_default(),
-        )?;
         Ok(Some(Self {
             transfer,
             source_thread_id,
@@ -152,7 +144,6 @@ impl NativeFork {
             source_provider_thread,
             source_provider_turns,
             provider_turn_id,
-            source_message,
             eligible,
         }))
     }

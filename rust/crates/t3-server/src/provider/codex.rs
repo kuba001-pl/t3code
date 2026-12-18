@@ -987,7 +987,7 @@ pub(crate) async fn start_turn(
             None => {
                 providers
                     .native_fork_fallback(&mut start, &fork, None)
-                    .await?
+                    .await?;
             }
         }
     }
