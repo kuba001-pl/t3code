@@ -372,21 +372,17 @@ fn decode(payload: &Value, callback: bool) -> Result<(String, Option<String>), R
             return Err(die(format!("Missing key\n  at [\"{key}\"]")));
         };
         let Some(text) = value.as_str() else {
-            return Err(die(format!(
-                "Expected string, got {value}\n  at [\"{key}\"]"
-            )));
+            return Err(die(format!("Expected string\n  at [\"{key}\"]")));
         };
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return Err(die(format!(
-                "Expected a non-blank string, got {}\n  at [\"{key}\"]",
-                json!(trimmed)
+                "Expected a non-blank string\n  at [\"{key}\"]"
             )));
         }
         if trimmed.encode_utf16().count() > max {
             return Err(die(format!(
-                "Expected a value with a length of at most {max}, got {}\n  at [\"{key}\"]",
-                json!(trimmed)
+                "Expected a value with a length of at most {max}\n  at [\"{key}\"]"
             )));
         }
         Ok(trimmed.to_owned())
