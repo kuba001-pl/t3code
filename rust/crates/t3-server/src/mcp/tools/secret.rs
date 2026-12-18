@@ -370,7 +370,13 @@ fn saved_ref(secrets: &Path, thread_id: &str, item_id: &str) -> Option<String> {
 
 /// One answer, consume or delivery at a time, as Node's `answerLock` and `consumeLock`.
 static ANSWER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-static CONSUME_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static CONSUME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn consume_lock() -> std::sync::MutexGuard<'static, ()> {
+    CONSUME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 fn field_names(item: &Value) -> Vec<Option<String>> {
     match item["fields"].as_array() {
@@ -531,16 +537,11 @@ fn read_ref(secrets: &Path, secret_ref: &str, project_id: &str) -> Result<String
 }
 
 /// `consume`: one use, so the value is handed out only once its stored copy is gone.
-pub async fn consume(
-    state: &SharedState,
-    secret_ref: &str,
-    project_id: &str,
-) -> Result<String, &'static str> {
-    let _held = CONSUME_LOCK.lock().await;
-    let secrets = state.config.secrets_dir();
-    let value = read_ref(&secrets, secret_ref, project_id)?;
+pub fn consume(secrets: &Path, secret_ref: &str, project_id: &str) -> Result<String, &'static str> {
+    let _held = consume_lock();
+    let value = read_ref(secrets, secret_ref, project_id)?;
     let name = &secret_ref[SECRET_REF_PREFIX.len()..];
-    SecretStore::new(secrets)
+    SecretStore::new(secrets.to_path_buf())
         .remove(&store_name(name))
         .map_err(|_| "consume_failed")?;
     Ok(value)
@@ -578,7 +579,6 @@ async fn save_to_file(
         })
         .await
         .map_err(|_| "load_failed")?;
-    let _held = CONSUME_LOCK.lock().await;
     let secrets = state.config.secrets_dir();
     let dir = secrets.join("files");
     let store = SecretStore::new(secrets.clone());
@@ -596,6 +596,7 @@ async fn save_to_file(
             .map_err(|_| "consume_failed")?;
         Ok(file.to_string_lossy().into_owned())
     };
+    let _held = consume_lock();
     match item["fields"].as_array() {
         None => Ok(Delivered::File(deliver(None)?)),
         Some(fields) => {
