@@ -25,7 +25,9 @@ fn project_failure(error: ProjectFailure) -> Value {
         ProjectFailure::Failed => return access::unavailable(),
         ProjectFailure::Invalid(detail) => detail,
         ProjectFailure::NotFound => "The project was not found.".into(),
-        ProjectFailure::Conflict => "The workspace is already registered to a project.".into(),
+        ProjectFailure::Conflict { .. } => {
+            "The workspace is already registered to a project.".into()
+        }
         ProjectFailure::NotEmpty(_) => {
             "The project is not empty; force=true is required to delete it.".into()
         }
@@ -483,8 +485,24 @@ async fn delete_project(
     read_committed(state, project_id, true).await
 }
 
+/// Whether `project_id` has a project row that is not deleted (a delete of it is the first).
+pub(crate) async fn is_live_project(state: &SharedState, project_id: &str) -> bool {
+    let id = project_id.to_owned();
+    state
+        .read(move |connection| {
+            connection.query_row(
+                "SELECT EXISTS (SELECT 1 FROM projection_projects
+                   WHERE project_id = ?1 AND deleted_at IS NULL)",
+                [id],
+                |row| row.get::<_, bool>(0),
+            )
+        })
+        .await
+        .unwrap_or(false)
+}
+
 /// `clearProjectSettingsOverrides` (`deletedProjectOverridePatch`), best effort.
-async fn clear_project_settings_overrides(state: &SharedState, project_id: &str) {
+pub(crate) async fn clear_project_settings_overrides(state: &SharedState, project_id: &str) {
     let settings = state.host.settings.get();
     let entry = settings
         .get("projectSettingsOverrides")

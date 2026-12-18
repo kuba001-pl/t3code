@@ -127,6 +127,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         host: crate::host::HostState::new(&config, &descriptor),
         mcp: Default::default(),
     });
+    state.host.settings.sweep_orphaned_project_overrides().await;
     crate::host::telemetry::start(&state);
     crate::host::storage::start_cleanup(&state);
     crate::scheduled_tasks::start(&state);

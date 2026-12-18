@@ -1054,7 +1054,7 @@ impl Orchestrator {
         let _ = (kind, command_id);
         self.commit_project_mutation(&mutation)
             .await
-            .map_err(|failure| plain(&failure.message()))?;
+            .map_err(|failure| (failure.message(), failure.cause(&project_id)))?;
         let project = self
             .engine
             .read(move |connection| read_project(connection, &project_id))
@@ -1307,7 +1307,10 @@ pub enum ProjectFailure {
     Invalid(String),
     NotFound,
     /// `ProjectConflictError`: another active project owns the workspace root.
-    Conflict,
+    Conflict {
+        root: String,
+        owner: String,
+    },
     /// `ProjectNotEmptyError`, naming the project.
     NotEmpty(String),
     /// `ProjectOperationError`.
@@ -1322,6 +1325,27 @@ impl ProjectFailure {
             Self::NotEmpty(project_id) => format!("Project {project_id} is not empty."),
             _ => FAILED.into(),
         }
+    }
+
+    /// The service error `projects.mutate` carries as its cause, encoded as a defect.
+    pub fn cause(&self, project_id: &str) -> Option<Value> {
+        let (name, message) = match self {
+            Self::Invalid(detail) => ("ProjectInvalidError", detail.clone()),
+            Self::NotFound => (
+                "ProjectNotFoundError",
+                format!("Project {project_id} was not found."),
+            ),
+            Self::Conflict { root, owner } => (
+                "ProjectConflictError",
+                format!("Workspace {root} already belongs to project {owner}."),
+            ),
+            Self::NotEmpty(project_id) => (
+                "ProjectNotEmptyError",
+                format!("Project {project_id} is not empty."),
+            ),
+            Self::Failed => return None,
+        };
+        Some(json!({"name": name, "message": message}))
     }
 }
 
@@ -1377,7 +1401,10 @@ impl Rejection {
         match self {
             Self::Invariant(detail) => ProjectFailure::Invalid(detail.clone()),
             Self::Missing => ProjectFailure::NotFound,
-            Self::Conflict { .. } => ProjectFailure::Conflict,
+            Self::Conflict { root, owner } => ProjectFailure::Conflict {
+                root: root.clone(),
+                owner: owner.clone(),
+            },
         }
     }
 }
@@ -1388,7 +1415,16 @@ fn stored_rejection(error: Option<&str>) -> ProjectFailure {
         .and_then(|e| serde_json::from_str(e).ok())
         .unwrap_or(Value::Null);
     match error["_tag"].as_str() {
-        Some("ProjectWorkspaceConflictError") => ProjectFailure::Conflict,
+        Some("ProjectWorkspaceConflictError") => ProjectFailure::Conflict {
+            root: error["workspaceRoot"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            owner: error["conflictingProjectId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        },
         Some("ProjectCommandMissingProjectError") => ProjectFailure::NotFound,
         Some("ProjectCommandInvariantError") => {
             ProjectFailure::Invalid(error["detail"].as_str().unwrap_or_default().to_owned())

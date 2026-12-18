@@ -353,6 +353,21 @@ fn read_legacy_project_rows(database: &std::path::Path) -> rusqlite::Result<Vec<
         .collect()
 }
 
+/// Every project row, deleted or not, with its `deleted_at`.
+fn read_project_deletions(
+    database: &std::path::Path,
+) -> rusqlite::Result<std::collections::HashMap<String, Option<String>>> {
+    let connection = rusqlite::Connection::open_with_flags(
+        database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let mut statement =
+        connection.prepare("SELECT project_id, deleted_at FROM projection_projects")?;
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect()
+}
+
 /// `ModelSelection` decoding of a stored JSON selection (`provider` names the instance on old rows).
 fn decode_model_selection(text: &str) -> Option<Value> {
     let raw: Map<String, Value> = serde_json::from_str(text).ok()?;
@@ -385,13 +400,15 @@ fn decode_project_scripts(text: &str) -> Option<Vec<Value>> {
 /// later UI resets. Returns whether anything changed.
 fn fold_legacy_project_settings(
     settings: &mut Map<String, Value>,
+    stored: &Map<String, Value>,
     rows: &[LegacyProjectRow],
 ) -> bool {
     if settings.get("projectSettingsFolded") == Some(&Value::Bool(true)) {
         return false;
     }
+    // The legacy maps as the file holds them; decoding derives them from the canonical entries.
     let empty = |key: &str| {
-        settings
+        stored
             .get(key)
             .and_then(Value::as_object)
             .is_none_or(Map::is_empty)
@@ -419,7 +436,7 @@ fn fold_legacy_project_settings(
         }
     };
     let legacy = |key: &str| {
-        settings
+        stored
             .get(key)
             .and_then(Value::as_object)
             .cloned()
@@ -494,7 +511,8 @@ impl SettingsStore {
     /// `loadSettingsFromDisk`'s fold: a trusted file that has not folded its legacy per-project
     /// settings yet folds them and is rewritten. A file that fails to parse stays as it is.
     fn load_folded(&self) -> Result<Map<String, Value>, SettingsError> {
-        let mut settings = Self::decode(&self.read_file()?);
+        let stored = self.read_file()?;
+        let mut settings = Self::decode(&stored);
         let Some(database) = &self.database else {
             return Ok(settings);
         };
@@ -505,10 +523,61 @@ impl SettingsStore {
             cause: Some(error.to_string()),
             ..SettingsError::new("read-project-settings")
         })?;
-        if fold_legacy_project_settings(&mut settings, &rows) {
+        if fold_legacy_project_settings(&mut settings, &stored, &rows) {
             self.write_file(&settings)?;
         }
         Ok(settings)
+    }
+
+    /// `ProjectSettingsOverrideSweep.sweep`: overrides of projects this database never had are
+    /// removed; a deleted project keeps only its worktree cleanup policy
+    /// (`deletedProjectOverridePatch`).
+    pub async fn sweep_orphaned_project_overrides(&self) {
+        let Some(database) = self.database.clone() else {
+            return;
+        };
+        let settings = self.get();
+        let Some(entries) = settings
+            .get("projectSettingsOverrides")
+            .and_then(Value::as_object)
+            .filter(|entries| !entries.is_empty())
+        else {
+            return;
+        };
+        let projects = match read_project_deletions(&database) {
+            Ok(projects) => projects,
+            Err(error) => {
+                eprintln!("Failed to sweep orphaned project settings overrides: {error}");
+                return;
+            }
+        };
+        let mut overrides = Map::new();
+        for (project_id, entry) in entries {
+            let project = projects.get(project_id);
+            if matches!(project, Some(None)) {
+                continue;
+            }
+            let patch = match (project, entry.get("worktreeCleanup")) {
+                (Some(_), Some(cleanup)) => {
+                    json!({"worktreeCleanup": cleanup, "providerInstances": {}})
+                }
+                _ => Value::Null,
+            };
+            if *entry != patch {
+                overrides.insert(project_id.clone(), patch);
+            }
+        }
+        if overrides.is_empty() {
+            return;
+        }
+        let mut patch = Map::new();
+        patch.insert("projectSettingsOverrides".into(), Value::Object(overrides));
+        if let Err(error) = self.update(&patch, None).await {
+            eprintln!(
+                "Failed to sweep orphaned project settings overrides: {:?}",
+                error.cause
+            );
+        }
     }
 
     /// The startup load (`ServerSettings.start`), which folds and persists legacy settings.
