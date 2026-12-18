@@ -1069,6 +1069,13 @@ impl IssuesView {
                 }))
         };
         let host_label = self.host.clone().unwrap_or_else(|| "All".into());
+        let has_hosts = self.host.is_some()
+            || (!self.every_project_hidden(cx)
+                && self
+                    .answer
+                    .as_ref()
+                    .and_then(|answer| answer["trackers"].as_array())
+                    .is_some_and(|trackers| !trackers.is_empty()));
         let refresh = page_button("issues-refresh", "refresh-cw", None, theme)
             .tooltip(tip("Refresh issues"))
             .on_click(cx.listener(|this, _, _, cx| this.load(cx)));
@@ -1131,14 +1138,17 @@ impl IssuesView {
                 true,
                 cx,
             ))
-            .child(menu_button(
-                Menu::Host,
-                "issues-host",
-                "plug-2",
-                host_label,
-                false,
-                cx,
-            ))
+            // `hostOptions.length > 1`: "All" and at least one tracker (or a remembered host).
+            .when(has_hosts, |row| {
+                row.child(menu_button(
+                    Menu::Host,
+                    "issues-host",
+                    "plug-2",
+                    host_label,
+                    false,
+                    cx,
+                ))
+            })
             .child(refresh);
         row
     }
@@ -1329,42 +1339,26 @@ impl IssuesView {
 
     fn list_body(&self, theme: &Theme, now: i64, cx: &mut Context<Self>) -> AnyElement {
         if self.every_project_hidden(cx) {
-            return div()
+            let show_all = div()
+                .id("issues-show-all-projects")
                 .flex()
-                .flex_col()
                 .items_center()
-                .gap_2()
-                .py_16()
-                .child(icon("circle-dot", px(16.), theme.foreground))
-                .child(
-                    div()
-                        .text_base()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Every project is hidden"),
-                )
-                .child(
-                    div()
-                        .id("issues-show-all-projects")
-                        .mt_2()
-                        .flex()
-                        .items_center()
-                        .h(px(32.))
-                        .px(px(11.))
-                        .rounded(RADIUS)
-                        .border_1()
-                        .border_color(theme.input)
-                        .bg(field_bg(theme))
-                        .shadow(shadow_xs(theme))
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .cursor_pointer()
-                        .child("Show all projects")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.hidden.clear();
-                            this.load(cx);
-                        })),
-                )
+                .h(px(32.))
+                .px(px(11.))
+                .rounded(RADIUS)
+                .border_1()
+                .border_color(theme.input)
+                .bg(field_bg(theme))
+                .shadow(shadow_xs(theme))
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .child("Show all projects")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.hidden.clear();
+                    this.load(cx);
+                }))
                 .into_any_element();
+            return page_empty("Every project is hidden", None, Some(show_all), theme);
         }
         let Some(answer) = &self.answer else {
             return div()
@@ -1381,26 +1375,12 @@ impl IssuesView {
         let trackers = answer["trackers"].as_array().cloned().unwrap_or_default();
         let entries = self.entries();
         if trackers.is_empty() {
-            return div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap_2()
-                .py_16()
-                .child(icon("circle-dot", px(16.), theme.foreground))
-                .child(
-                    div()
-                        .text_base()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("No trackers to read"),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child("Add a project whose remote is on a supported tracker."),
-                )
-                .into_any_element();
+            return page_empty(
+                "No trackers to read",
+                Some("Add a project whose remote is on a supported tracker."),
+                None,
+                theme,
+            );
         }
         let show_tracker = trackers.len() > 1;
         let selected = self.selected.clone();
@@ -3237,6 +3217,73 @@ impl IssuesView {
     }
 }
 
+/// `Empty` with an icon `EmptyMedia` (`ui/empty.tsx`): centred in the space left, a 36px tile
+/// with the issue glyph, a `text-xl` title, the description and the action. The tile's two tilted
+/// copies behind it are not drawn.
+fn page_empty(
+    title: &'static str,
+    description: Option<&'static str>,
+    action: Option<AnyElement>,
+    theme: &Theme,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_1()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_6()
+        .p_12()
+        .text_center()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .mb_6()
+                .size(px(36.))
+                .rounded(RADIUS)
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.card)
+                .shadow(shadow_xs(theme))
+                .child(icon("circle-dot", px(18.), theme.foreground)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .max_w(px(384.))
+                .child(
+                    div()
+                        .text_xl()
+                        .line_height(px(28.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child(title),
+                )
+                .children(description.map(|description| {
+                    div()
+                        .mt_1()
+                        .text_sm()
+                        .line_height(px(20.))
+                        .text_color(theme.muted_foreground)
+                        .child(description)
+                })),
+        )
+        .children(action.map(|action| {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_4()
+                .text_sm()
+                .child(action)
+        }))
+        .into_any_element()
+}
+
 fn event_sentence(event: &Value) -> String {
     let detail = event["detail"].as_str().filter(|d| !d.is_empty());
     match (event["kind"].as_str().unwrap_or_default(), detail) {
@@ -3318,13 +3365,15 @@ impl Render for IssuesView {
                     .overflow_y_scroll()
                     .track_scroll(&self.list_scroll)
                     .child(
+                        // `WorkspacePageContainer min-h-full`, so an empty state centres in the rest.
                         div()
                             .flex()
                             .flex_col()
+                            .min_h_full()
                             .gap_4()
                             .px(px(30.))
                             .pt(px(24.))
-                            .pb_8()
+                            .pb_12()
                             .child(self.toolbar(narrow, facet_focused, &theme, cx))
                             .child(self.list_body(&theme, now, cx)),
                     ),
