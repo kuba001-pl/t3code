@@ -28,6 +28,7 @@ pub mod codex;
 pub mod codex_adapter;
 mod codex_auth;
 mod codex_rewind;
+mod codex_subagents;
 pub mod cursor;
 pub mod cursor_adapter;
 mod cursor_auth;

@@ -38,6 +38,9 @@ pub struct CodexContext {
     pub native_turn_id: String,
     pub provider_turn_ordinal: i64,
     pub model: String,
+    /// A native subagent's turn on its child thread: no run or attempt of its own; `run_id`
+    /// only tags the events with the run that ingests them.
+    pub child: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -124,6 +127,7 @@ impl TokenBreakdown {
 struct TurnTokens {
     sum: TokenBreakdown,
     observed: bool,
+    has_subagents: bool,
 }
 
 /// `CodexTurnTokenUsage.ts`, per native thread: the thread-wide total last reported and the live
@@ -145,7 +149,13 @@ impl TurnTokenUsageState {
                     ..TokenBreakdown::default()
                 },
                 observed: false,
+                has_subagents: false,
             })
+    }
+
+    /// `markSubagentUsage`: the turn spawned or heard from a native subagent.
+    pub fn mark_subagents(&mut self, turn_id: &str) {
+        self.turn(turn_id).has_subagents = true;
     }
 
     /// `beginTurnTokenUsage`.
@@ -188,10 +198,12 @@ impl TurnTokenUsageState {
         if self.active_turn_id.as_deref() == Some(turn_id) {
             self.active_turn_id = None;
         }
+        let has_subagents = usage.as_ref().is_some_and(|usage| usage.has_subagents);
         let mut value = match usage {
             Some(TurnTokens {
                 sum,
                 observed: true,
+                ..
             }) => {
                 // Codex counts cache reads and writes inside inputTokens.
                 let mut value = json!({
@@ -202,14 +214,14 @@ impl TurnTokenUsageState {
                     value["cacheCreationTokens"] = json!(creation.min(sum.input));
                 }
                 value["reasoningTokens"] = json!(sum.reasoning.min(sum.output));
-                value["hasSubagents"] = json!(false);
+                value["hasSubagents"] = json!(has_subagents);
                 value["usageStatus"] = json!(if completed { "complete" } else { "partial" });
                 value["inputTokens"] = json!(sum.input);
                 value["outputTokens"] = json!(sum.output);
                 value
             }
             _ => {
-                json!({"usageScope": "main_agent", "hasSubagents": false, "usageStatus": "unavailable"})
+                json!({"usageScope": "main_agent", "hasSubagents": has_subagents, "usageStatus": "unavailable"})
             }
         };
         if let Some(model) = model {
@@ -304,6 +316,15 @@ impl CodexTurn {
         }
     }
 
+    /// The `runId` records carry: a child thread's turn belongs to no run.
+    pub fn run_json(&self) -> Value {
+        if self.ctx.child {
+            Value::Null
+        } else {
+            json!(self.ctx.run_id)
+        }
+    }
+
     fn event(&self, kind: &'static str, node: Option<&str>, payload: Value) -> Event {
         Event::new(&self.ctx.thread_id, kind, &now_iso(), payload)
             .run(Some(&self.ctx.run_id))
@@ -325,7 +346,7 @@ impl CodexTurn {
             "id": self.ctx.provider_turn_id,
             "providerThreadId": self.ctx.provider_thread_id,
             "nodeId": self.ctx.root_node_id,
-            "runAttemptId": self.ctx.attempt_id,
+            "runAttemptId": if self.ctx.child { Value::Null } else { json!(self.ctx.attempt_id) },
             "nativeTurnRef": native_ref(&self.ctx.native_turn_id),
             "ordinal": self.ctx.provider_turn_ordinal,
             "status": "running",
@@ -359,7 +380,7 @@ impl CodexTurn {
         json!({
             "id": id,
             "threadId": self.ctx.thread_id,
-            "runId": self.ctx.run_id,
+            "runId": self.run_json(),
             "parentNodeId": self.ctx.root_node_id,
             "rootNodeId": self.ctx.root_node_id,
             "kind": kind,
@@ -390,7 +411,7 @@ impl CodexTurn {
         let mut item = json!({
             "id": id,
             "threadId": self.ctx.thread_id,
-            "runId": self.ctx.run_id,
+            "runId": self.run_json(),
             "nodeId": node_id,
             "providerThreadId": self.ctx.provider_thread_id,
             "providerTurnId": self.ctx.provider_turn_id,
@@ -584,7 +605,7 @@ impl CodexTurn {
                     "creationSource": "provider",
                     "id": message_id,
                     "threadId": self.ctx.thread_id,
-                    "runId": self.ctx.run_id,
+                    "runId": self.run_json(),
                     "nodeId": node_id,
                     "role": "assistant",
                     "text": text,
@@ -635,7 +656,7 @@ impl CodexTurn {
                 let plan = json!({
                     "id": plan_id,
                     "threadId": self.ctx.thread_id,
-                    "runId": self.ctx.run_id,
+                    "runId": self.run_json(),
                     "nodeId": node_id,
                     "kind": "proposed_plan",
                     "status": "active",
@@ -752,9 +773,12 @@ impl CodexTurn {
                 if !item["exitCode"].is_null() {
                     extra.insert("exitCode".into(), item["exitCode"].clone());
                 }
-                let _ = (turn, status);
-                // Matches the continuation offered when it completes after the turn.
-                extra.insert("completionWake".into(), json!("always"));
+                let _ = status;
+                // Matches the continuation offered when it completes after the turn; a
+                // subagent's command wakes no one.
+                if !turn.ctx.child {
+                    extra.insert("completionWake".into(), json!("always"));
+                }
                 Some(Value::Object(extra))
             }),
             "fileChange" => {
@@ -969,7 +993,7 @@ impl CodexTurn {
         let plan = json!({
             "id": plan_id,
             "threadId": self.ctx.thread_id,
-            "runId": self.ctx.run_id,
+            "runId": self.run_json(),
             "nodeId": node_id,
             "status": if completed { "completed" } else { "active" },
             "kind": "todo_list",
@@ -1032,7 +1056,7 @@ impl CodexTurn {
         json!({
             "id": node_id,
             "threadId": self.ctx.thread_id,
-            "runId": self.ctx.run_id,
+            "runId": self.run_json(),
             "parentNodeId": parent,
             "rootNodeId": self.ctx.root_node_id,
             "kind": kind,
@@ -1071,11 +1095,14 @@ impl CodexTurn {
 
     /// A server request for this turn: an approval or a question becomes pending; anything else
     /// returns `None` and is answered with an error.
+    /// `subagent_node` is the subagent whose child turn asked (`approvalOwnerCodexTurn`): the
+    /// approval then hangs off that subagent on this, the owning root turn.
     pub fn on_request(
         &mut self,
         transport_id: Value,
         method: &str,
         params: &Value,
+        subagent_node: Option<&str>,
     ) -> Option<(Pending, Vec<Event>)> {
         match method {
             "item/commandExecution/requestApproval"
@@ -1107,7 +1134,7 @@ impl CodexTurn {
                 let node_id = ids::approval_node(&request_id);
                 let node = self.request_node(
                     &node_id,
-                    &self::node_id(&item_id),
+                    &subagent_node.map_or_else(|| self::node_id(&item_id), str::to_owned),
                     "approval_request",
                     &item_id,
                     &request_id,
@@ -1617,6 +1644,7 @@ mod tests {
             native_turn_id: "turn-1".into(),
             provider_turn_ordinal: 1,
             model: "gpt-6-luna".into(),
+            child: false,
         }
     }
 
@@ -1669,6 +1697,7 @@ mod tests {
                 json!(0),
                 "item/commandExecution/requestApproval",
                 &json!({"turnId": "turn-1", "itemId": "exec-1", "command": "ls", "cwd": "/w"}),
+                None,
             )
             .unwrap();
         assert_eq!(events[0].payload["parentNodeId"], node_id("exec-1"));
