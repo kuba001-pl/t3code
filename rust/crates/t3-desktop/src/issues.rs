@@ -1772,6 +1772,7 @@ impl IssuesView {
                             .child(icon("external-link", px(10.), ink)),
                     )
                     .child(div().flex_1())
+                    .child(state_button)
                     .when(self.linked_threads > 0, |row| {
                         row.child(
                             div()
@@ -1786,7 +1787,6 @@ impl IssuesView {
                                 .child(self.linked_threads.to_string()),
                         )
                     })
-                    .child(state_button)
                     .child(
                         icon_button("issue-link-thread", "link-2", "Link to thread", theme)
                             .on_click(
