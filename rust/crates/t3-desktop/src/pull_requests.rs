@@ -1430,37 +1430,8 @@ impl PullRequestsView {
         )
     }
 
-    /// `MenuSearchInput`: the rule under it takes the ring color while it has focus.
     fn facet_search(&self, theme: &Theme, focused: bool) -> AnyElement {
-        div()
-            .px_2()
-            .pt(px(6.))
-            .pb_1()
-            .child(
-                div()
-                    .relative()
-                    .pb(px(6.))
-                    .border_b_1()
-                    .border_color(if focused {
-                        theme.ring
-                    } else {
-                        theme.border.opacity(0.7)
-                    })
-                    .child(div().absolute().top(px(5.)).left_0().child(icon(
-                        "search",
-                        px(16.),
-                        theme.muted_foreground.opacity(0.55),
-                    )))
-                    .child(
-                        Input::new(&self.facet_query)
-                            .appearance(false)
-                            .h(px(26.))
-                            .pl(px(20.))
-                            .pr_0()
-                            .text_sm(),
-                    ),
-            )
-            .into_any_element()
+        menu::search_field(&self.facet_query, focused, theme)
     }
 
     fn hosted_list(&self, key: &str) -> Vec<Value> {
@@ -1528,14 +1499,14 @@ impl PullRequestsView {
                 );
                 visible.truncate(30);
                 let mut rows = vec![self.facet_search(theme, focused)];
+                // The author choices carry no check indicator, only the checked tint.
                 rows.push(
-                    menu::radio(
-                        "pr-author-anyone",
-                        Some(menu::glyph("layers", theme.foreground)),
-                        "Anyone",
-                        self.author.is_none(),
-                        theme,
-                    )
+                    menu::row("pr-author-anyone", theme)
+                        .when(self.author.is_none(), |row| {
+                            row.bg(theme.foreground.opacity(0.08))
+                        })
+                        .child(menu::glyph("layers", theme.foreground))
+                        .child("Anyone")
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.author.take().is_some() {
                             this.load(cx);
@@ -1566,9 +1537,6 @@ impl PullRequestsView {
                                         }),
                                 )
                             })
-                            .when(checked, |row| {
-                                row.child(icon("check", px(14.), theme.foreground))
-                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if this.author.as_deref().map(str::to_lowercase)
                                     != Some(pick.to_lowercase())
@@ -1582,7 +1550,7 @@ impl PullRequestsView {
                     );
                 }
                 if visible.is_empty() && !self.hosted_pending {
-                    rows.push(disabled_row(
+                    rows.push(menu::disabled_row(
                         if self.hosted_failed() {
                             "Couldn't search authors on the host"
                         } else {
@@ -1644,7 +1612,7 @@ impl PullRequestsView {
                 visible.extend(choices);
                 let mut rows = vec![self.facet_search(theme, focused)];
                 if visible.is_empty() && !self.hosted_pending {
-                    rows.push(disabled_row(
+                    rows.push(menu::disabled_row(
                         if self.hosted_failed() {
                             "Couldn't search labels on the host"
                         } else {
@@ -1658,7 +1626,7 @@ impl PullRequestsView {
                     let checked = self.labels.iter().any(|l| l.eq_ignore_ascii_case(&text));
                     let dot = label["color"]
                         .as_str()
-                        .and_then(label_color)
+                        .and_then(menu::label_color)
                         .unwrap_or(theme.muted_foreground);
                     let content = div()
                         .flex()
@@ -1853,27 +1821,4 @@ impl PullRequestsView {
             self.project_submenu(theme, cx),
         ]
     }
-}
-
-/// A disabled `MenuItem` (`opacity-64`).
-fn disabled_row(text: &'static str, theme: &Theme) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .min_h(px(28.))
-        .px_2()
-        .py_1()
-        .opacity(0.64)
-        .text_color(theme.foreground)
-        .child(text)
-        .into_any_element()
-}
-
-/// `pullRequestLabelColor`: a host's `rrggbb`.
-fn label_color(color: &str) -> Option<gpui_kit::Hsla> {
-    let hex = color.trim().trim_start_matches('#');
-    (hex.len() == 6)
-        .then(|| u32::from_str_radix(hex, 16).ok())
-        .flatten()
-        .map(|rgb| gpui_kit::rgb(rgb).into())
 }

@@ -13,10 +13,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{
     Anchor, AnyElement, Bounds, Context, Div, ElementId, Hsla, InteractiveElement, IntoElement,
     ParentElement, Pixels, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
-    anchored, canvas, deferred, div, point, px,
+    Entity, anchored, canvas, deferred, div, point, px,
 };
 
 use crate::theme::Theme;
@@ -77,6 +78,8 @@ pub fn row(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
         .py_1()
         .rounded(px(4.))
         .cursor_pointer()
+        .text_sm()
+        .line_height(px(20.))
         .text_color(theme.foreground)
         .hover(move |style| style.bg(hover))
 }
@@ -243,4 +246,63 @@ pub fn sub<T: HasSubmenus>(
         .child(probe)
         .children(popup)
         .into_any_element()
+}
+
+/// `MenuSearchInput`: the field atop a searchable submenu; its rule takes the ring color while
+/// it has focus.
+pub fn search_field(input: &Entity<InputState>, focused: bool, theme: &Theme) -> AnyElement {
+    // The native field's intrinsic width (`size=20`) is what widens these submenus on the web.
+    div()
+        .w(px(256.))
+        .px_2()
+        .pt(px(6.))
+        .pb_1()
+        .child(
+            div()
+                .relative()
+                .pb(px(6.))
+                .border_b_1()
+                .border_color(if focused {
+                    theme.ring
+                } else {
+                    theme.border.opacity(0.7)
+                })
+                .child(div().absolute().top(px(5.)).left_0().child(icon(
+                    "search",
+                    px(16.),
+                    theme.muted_foreground.opacity(0.55),
+                )))
+                .child(
+                    Input::new(input)
+                        .appearance(false)
+                        .h(px(26.))
+                        .pl(px(20.))
+                        .pr_0()
+                        .text_sm(),
+                ),
+        )
+        .into_any_element()
+}
+
+/// A disabled `MenuItem` (`opacity-64`).
+pub fn disabled_row(text: impl Into<SharedString>, theme: &Theme) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .min_h(px(28.))
+        .px_2()
+        .py_1()
+        .opacity(0.64)
+        .text_color(theme.foreground)
+        .child(text.into())
+        .into_any_element()
+}
+
+/// `pullRequestLabelColor`: a host's `rrggbb`.
+pub fn label_color(color: &str) -> Option<Hsla> {
+    let hex = color.trim().trim_start_matches('#');
+    (hex.len() == 6)
+        .then(|| u32::from_str_radix(hex, 16).ok())
+        .flatten()
+        .map(|rgb| gpui_kit::rgb(rgb).into())
 }
