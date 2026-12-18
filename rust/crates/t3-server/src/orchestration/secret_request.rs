@@ -142,3 +142,48 @@ pub fn decide_record(connection: &Connection, command: &Value, now: &str) -> Res
         effects: Vec::new(),
     })
 }
+
+/// `dismissPendingSecretRequests`: a steer or Stop closes the run's open cards at once, so the
+/// waiting `request_secret` call ends now rather than when the run does.
+pub fn dismiss_pending(
+    connection: &Connection,
+    thread_id: &str,
+    run: &Value,
+    now: &str,
+) -> Result<Vec<Event>, Refusal> {
+    let run_id = str_field(run, "id").unwrap_or_default();
+    let instance = str_field(run, "providerInstanceId");
+    let mut statement = connection
+        .prepare(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = ?1 AND run_id = ?2 AND type = 'secret_request'
+               AND status = 'waiting'
+             ORDER BY ordinal, turn_item_id",
+        )
+        .map_err(|error| Refusal(error.to_string()))?;
+    let rows = statement
+        .query_map([thread_id, run_id], |row| row.get::<_, String>(0))
+        .map_err(|error| Refusal(error.to_string()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| Refusal(error.to_string()))?;
+    let mut events = Vec::new();
+    for text in rows {
+        let mut item: Value =
+            serde_json::from_str(&text).map_err(|error| Refusal(error.to_string()))?;
+        if item["secretStatus"] != "pending" {
+            continue;
+        }
+        item["status"] = json!("cancelled");
+        item["secretStatus"] = json!("cancelled");
+        item["completedAt"] = json!(now);
+        item["updatedAt"] = json!(now);
+        let node = str_field(&item, "nodeId").map(str::to_owned);
+        events.push(
+            Event::new(thread_id, "turn-item.updated", now, item)
+                .run(Some(run_id))
+                .node(node.as_deref())
+                .instance(instance),
+        );
+    }
+    Ok(events)
+}

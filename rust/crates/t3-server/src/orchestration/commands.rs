@@ -1765,6 +1765,8 @@ fn decide_steer(
         creation_source: json!(enum_text(&command.creation_source).unwrap_or_else(|| "web".into())),
         model_selection,
         sender: super::steer::sender_fields(&json!(command.extra)),
+        carries_selection: delegated_completion(command).is_none()
+            && command.extra.get("notification").is_none_or(Value::is_null),
     };
     let (steer_events, steer_effects) =
         super::steer::steer_into_run(connection, &input, target, force_restart, live_sessions)?;
@@ -2754,7 +2756,9 @@ pub fn decide_interrupt(
             &now,
             settle(root),
         )));
+        let dismissed = super::secret_request::dismiss_pending(connection, thread_id, &run, &now)?;
         events.push(tag(Event::new(thread_id, "run.updated", &now, settle(run))));
+        events.extend(dismissed);
         let mut effects = vec![stop_tasks];
         if let Some(scope_id) = scope_id {
             effects.push(checkpoint_capture_effect(thread_id, &run_id, &scope_id));
@@ -2765,13 +2769,17 @@ pub fn decide_interrupt(
     let turn_id = str_field(&provider_turn, "id")
         .unwrap_or_default()
         .to_owned();
+    let mut events = vec![tag(Event::new(
+        thread_id,
+        "turn-item.updated",
+        &now,
+        request_item,
+    ))];
+    events.extend(super::secret_request::dismiss_pending(
+        connection, thread_id, &run, &now,
+    )?);
     Ok(Plan {
-        events: vec![tag(Event::new(
-            thread_id,
-            "turn-item.updated",
-            &now,
-            request_item,
-        ))],
+        events,
         effects: vec![
             stop_tasks,
             Effect {

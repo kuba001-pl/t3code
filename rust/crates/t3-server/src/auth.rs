@@ -139,6 +139,11 @@ impl SessionMethod {
     }
 }
 
+/// `otherSessionRevocations`: bumped by each "revoke all others", so an MCP sign-in approved
+/// before one can't be exchanged for a session after it.
+pub static OTHER_SESSION_REVOCATIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// The subject of MCP-client and peer-link sessions (`MCP_CLIENT_SUBJECT`).
 pub const MCP_CLIENT_SUBJECT: &str = "mcp-client";
 
@@ -366,6 +371,29 @@ impl Auth {
         client: &ClientMetadata,
         runtime_mode_ceiling: Option<&str>,
     ) -> rusqlite::Result<IssuedSession> {
+        self.issue_session_claims(
+            connection,
+            subject,
+            scopes,
+            method,
+            client,
+            runtime_mode_ceiling,
+            false,
+        )
+    }
+
+    /// `SessionStore.issue`, claims in its order: `rtc` and a peer link's `plk` before `iat`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_session_claims(
+        &self,
+        connection: &Connection,
+        subject: &str,
+        scopes: &[String],
+        method: SessionMethod,
+        client: &ClientMetadata,
+        runtime_mode_ceiling: Option<&str>,
+        peer_link: bool,
+    ) -> rusqlite::Result<IssuedSession> {
         let session_id = uuid::Uuid::new_v4().to_string();
         let issued_at = time::now_ms();
         let expires_at = issued_at + SESSION_TTL_MS;
@@ -376,12 +404,15 @@ impl Auth {
             "sub": subject,
             "scopes": scopes,
             "method": method.as_str(),
-            "iat": issued_at,
-            "exp": expires_at,
         });
         if let Some(ceiling) = runtime_mode_ceiling {
             claims["rtc"] = json!(ceiling);
         }
+        if peer_link {
+            claims["plk"] = json!(1);
+        }
+        claims["iat"] = json!(issued_at);
+        claims["exp"] = json!(expires_at);
         connection.execute(
             "INSERT INTO auth_sessions (session_id, subject, scopes, method, client_label,
                client_ip_address, client_user_agent, client_device_type, client_os, client_browser,

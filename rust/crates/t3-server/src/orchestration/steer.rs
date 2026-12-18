@@ -47,6 +47,8 @@ pub struct SteerInput<'a> {
     pub model_selection: Value,
     /// `scheduledTaskId`, `senderThreadId`, `linkedSender` and `idleCompaction` when set.
     pub sender: Map<String, Value>,
+    /// Neither a delegated completion nor a notification: the person's own steer.
+    pub carries_selection: bool,
 }
 
 /// The sender fields a steered message keeps from its command or queued message.
@@ -743,6 +745,9 @@ pub fn steer_into_run(
             "createdAt": now,
         }),
     )));
+    events.extend(super::secret_request::dismiss_pending(
+        connection, thread_id, &target, &now,
+    )?);
     let ordinal = commands::next_turn_item_ordinal(connection, thread_id)?;
     let mut steering = steering_message(
         input,
@@ -803,6 +808,16 @@ fn steer_in_place(
         super::switch::selection_event(&thread, &input.model_selection, &now)
             .into_iter()
             .collect();
+    // User steers unblock a waiting `request_secret` call; background wakes and scheduled runs
+    // leave the card open.
+    if input.carries_selection
+        && input.created_by == json!("user")
+        && !input.sender.contains_key("scheduledTaskId")
+    {
+        events.extend(super::secret_request::dismiss_pending(
+            connection, thread_id, target, &now,
+        )?);
+    }
     events.extend(
         steering_message(
             input,
@@ -1143,6 +1158,7 @@ pub fn decide_promote(
         creation_source: queued_message["creationSource"].clone(),
         model_selection,
         sender: sender_fields(&queued_message),
+        carries_selection: true,
     };
     let (steer_events, effects) =
         steer_into_run(connection, &input, target_run_id, false, live_sessions)?;

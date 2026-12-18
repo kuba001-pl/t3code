@@ -12,6 +12,7 @@ pub mod keybindings;
 pub mod lifecycle;
 pub mod local_servers;
 pub mod login_shell;
+pub mod mcp_client_oauth;
 pub mod mcp_gateway;
 pub mod relay_client;
 pub mod server_icons;
@@ -206,7 +207,10 @@ fn scopes(tag: &str, payload: &Value) -> Option<Vec<&'static str>> {
                 vec![SETTINGS_WRITE]
             }
         }
-        "tools.agentMcpServers" => vec![PROVIDERS_MANAGE],
+        "tools.agentMcpServers"
+        | "mcpGateway.signIn.start"
+        | "mcpGateway.signIn.complete"
+        | "mcpGateway.signOut" => vec![PROVIDERS_MANAGE],
         "server.prepareTriage" => vec![OPERATE],
         "cloud.getRelayClientStatus" => vec!["relay:read"],
         "server.updateSettings" => settings_update_scopes(payload),
@@ -363,9 +367,10 @@ async fn handle(
         "cloud.getRelayClientStatus" => {
             success(relay_client::resolve(&state.config.base_dir).await)
         }
-        "mcpGateway.servers" => success(mcp_gateway::servers(&state.host.settings.get()).await),
-        "mcpGateway.serverIcons" => {
-            success(mcp_gateway::server_icons(&state.host.settings.get()).await)
+        "mcpGateway.servers" => success(mcp_gateway::servers(state).await),
+        "mcpGateway.serverIcons" => success(mcp_gateway::server_icons(state).await),
+        "mcpGateway.signIn.start" | "mcpGateway.signIn.complete" | "mcpGateway.signOut" => {
+            mcp_gateway::sign_in(state, tag, payload).await
         }
         "tools.list" => match tools_list::list(state, payload).await {
             Ok(list) => success(list),

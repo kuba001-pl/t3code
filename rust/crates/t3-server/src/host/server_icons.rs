@@ -1,5 +1,6 @@
 //! `McpServerIcons`: MCP server icons for Settings -> Tools, sent as data URLs so clients load no
-//! arbitrary hosts. This server holds no MCP sign-ins, so an icon is always the configured
+//! arbitrary hosts. A server T3 is signed in to is asked for the icon it advertises
+//! (`serverInfo.icons` from MCP `initialize`); otherwise, or failing that, the configured
 //! address's favicon: its own origin's, then its registrable domain's on the default port.
 
 use std::collections::HashMap;
@@ -212,10 +213,19 @@ fn client() -> reqwest::Client {
 
 /// An image at this address as a data URL; anything else, or too large, is none. Redirects are
 /// followed only within the origin they came from.
-async fn image(client: &reqwest::Client, address: &str) -> Option<String> {
+/// `headers` go only with requests to the address's own origin, which redirects keep to.
+async fn image(
+    client: &reqwest::Client,
+    address: &str,
+    headers: Option<&Headers>,
+) -> Option<String> {
     let mut url = url::Url::parse(address).ok()?;
     for _ in 0..=MAX_REDIRECTS {
-        let mut response = client.get(url.as_str()).send().await.ok()?;
+        let mut request = client.get(url.as_str());
+        for (name, value) in headers.into_iter().flatten() {
+            request = request.header(name, value);
+        }
+        let mut response = request.send().await.ok()?;
         let status = response.status().as_u16();
         if (300..400).contains(&status)
             && let Some(location) = response.headers().get(reqwest::header::LOCATION)
@@ -266,14 +276,162 @@ async fn image(client: &reqwest::Client, address: &str) -> Option<String> {
     None
 }
 
+/// Header names lowercased, as Effect's HTTP client sends them: a later name replaces an earlier.
+pub type Headers = Vec<(String, String)>;
+
+const PROTOCOL_VERSION: &str = "2025-11-25";
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// One JSON-RPC message from an MCP response: a JSON body, or the first SSE event that answers.
+async fn rpc_message(response: reqwest::Response, id: Option<i64>) -> Option<serde_json::Value> {
+    let kind = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    let text = response.text().await.ok()?;
+    let answers = |message: &serde_json::Value| {
+        id.is_none_or(|id| message.get("id") == Some(&serde_json::json!(id)))
+            && (message.get("result").is_some() || message.get("error").is_some())
+    };
+    match kind.as_str() {
+        "application/json" => serde_json::from_str(&text).ok().filter(answers),
+        "text/event-stream" => text
+            .split("\n\n")
+            .filter_map(|event| {
+                let data: Vec<&str> = event
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data:"))
+                    .map(|data| data.strip_prefix(' ').unwrap_or(data))
+                    .collect();
+                (!data.is_empty()).then(|| data.join("\n"))
+            })
+            .filter_map(|data| serde_json::from_str(&data).ok())
+            .find(answers),
+        _ => None,
+    }
+}
+
+/// The first icon `initialize` advertises, from a session that closes as soon as it's read.
+async fn advertised(client: &reqwest::Client, url: &url::Url, headers: &Headers) -> Option<String> {
+    let post = |body: serde_json::Value, session: Option<&str>| {
+        let mut request = client.post(url.as_str());
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        request = request
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", PROTOCOL_VERSION)
+            .header("content-type", "application/json");
+        if let Some(session) = session {
+            request = request.header("mcp-session-id", session);
+        }
+        request.body(body.to_string())
+    };
+    let initialize = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "t3-code", "version": "1.0.0"},
+        },
+    });
+    let response = post(initialize, None).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let session = response
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let result = async {
+        let message = rpc_message(response, Some(1)).await?;
+        let result = message.get("result")?;
+        if result["protocolVersion"] != PROTOCOL_VERSION {
+            return None;
+        }
+        let info = result.get("serverInfo");
+        if let Some(info) = info
+            && !(info["name"].is_string() && info["version"].is_string())
+        {
+            return None;
+        }
+        let notified = post(
+            serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            session.as_deref(),
+        )
+        .send()
+        .await
+        .ok()?;
+        if !notified.status().is_success() {
+            return None;
+        }
+        Some(
+            info.and_then(|info| info["icons"][0]["src"].as_str())
+                .map(str::to_owned),
+        )
+    }
+    .await;
+    // Explicitly terminate the session (MCP 2025-11-25 session management).
+    if let Some(session) = &session {
+        let mut request = client.delete(url.as_str());
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        let close = request
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", PROTOCOL_VERSION)
+            .header("mcp-session-id", session)
+            .send();
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, close).await;
+    }
+    result.flatten()
+}
+
+/// An advertised icon T3 may fetch: inline data, or an address on the server's own origin.
+async fn advertised_image(
+    client: &reqwest::Client,
+    server: &url::Url,
+    source: &str,
+    headers: &Headers,
+) -> Option<String> {
+    if source.starts_with("data:image/") {
+        return (source.encode_utf16().count() <= MAX_ICON_BYTES * 4 / 3 + 64)
+            .then(|| source.to_owned());
+    }
+    let address = server.join(source).ok()?;
+    if address.origin() != server.origin() {
+        return None;
+    }
+    image(client, address.as_str(), Some(headers)).await
+}
+
 /// When each address was looked up, and the icon it had.
 type IconCache = HashMap<String, (Instant, Option<String>)>;
 
 static CACHE: LazyLock<Mutex<IconCache>> = LazyLock::new(Default::default);
 
-/// `iconFor` without a sign-in: a data URL for the server at this address, or none.
-pub async fn icon_for(url: &str) -> Option<String> {
-    let key = format!("public\n{url}");
+/// `iconFor`: a data URL for the server at this address, or none. `headers` are the ones an MCP
+/// request to it carries once signed in, T3's token included: with them, its advertised icon
+/// comes first.
+pub async fn icon_for(url: &str, headers: Option<&Headers>) -> Option<String> {
+    // Signed in or not finds a different icon, so each has its own entry.
+    let key = format!(
+        "{}\n{url}",
+        if headers.is_none() {
+            "public"
+        } else {
+            "signed-in"
+        }
+    );
     if let Some((at, icon)) = CACHE.lock().expect("icon cache").get(&key) {
         let ttl = if icon.is_none() {
             MISSING_TTL
@@ -288,13 +446,20 @@ pub async fn icon_for(url: &str) -> Option<String> {
     let destination = super::mcp_gateway::credential_destination(url)?;
     let lookup = async {
         let client = client();
+        if let Some(headers) = headers
+            && let Some(source) = advertised(&client, &destination, headers).await
+            && let Some(icon) = advertised_image(&client, &destination, &source, headers).await
+        {
+            return Some(icon);
+        }
         for candidate in favicon_candidates(&destination) {
-            if let Some(icon) = image(&client, &candidate).await {
+            if let Some(icon) = image(&client, &candidate, None).await {
                 return Some(icon);
             }
         }
         None
     };
+    // The whole lookup, body reads included: a server that stalls gets no icon, not a hung list.
     let icon = tokio::time::timeout(LOOKUP_TIMEOUT, lookup)
         .await
         .ok()

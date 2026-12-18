@@ -50,6 +50,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/ws", get(crate::ws::upgrade))
         .merge(crate::device::http::routes())
         .merge(crate::mcp::routes())
+        .merge(crate::mcp_oauth::routes())
         .merge(crate::host::assets::routes())
         .fallback(crate::static_app::handle)
         .layer(middleware::from_fn_with_state(state.clone(), cors))
@@ -808,6 +809,7 @@ async fn revoke_other_clients(State(state): State<SharedState>, headers: HeaderM
                 "UPDATE auth_sessions SET revoked_at = ?1 WHERE session_id <> ?2 AND revoked_at IS NULL",
                 rusqlite::params![now, current],
             )?;
+            auth::OTHER_SESSION_REVOCATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             inner.auth.notify_access_changed();
             Ok(revoked)
         })

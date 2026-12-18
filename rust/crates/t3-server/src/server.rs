@@ -89,6 +89,8 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     let signing_key = SecretStore::new(config.secrets_dir())
         .get_or_create_random("server-signing-key", 32)
         .map_err(io("read secrets/server-signing-key.bin"))?;
+    let mcp_oauth = crate::mcp_oauth::McpOAuth::load(&SecretStore::new(config.secrets_dir()))
+        .map_err(io("read secrets/mcp-oauth-signing-key.bin"))?;
     let environment_id = environment::load_or_create_environment_id(&config.state_dir)
         .map_err(io("read environment-id"))?;
     let settings = server_config::read_settings(&config.settings_path());
@@ -126,6 +128,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         orchestrator: orchestrator.clone(),
         host: crate::host::HostState::new(&config, &descriptor),
         mcp: Default::default(),
+        mcp_oauth,
     });
     state.host.settings.sweep_orphaned_project_overrides().await;
     crate::host::telemetry::start(&state);

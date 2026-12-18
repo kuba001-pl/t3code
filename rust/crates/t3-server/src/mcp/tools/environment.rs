@@ -527,8 +527,38 @@ pub async fn update_server(state: &SharedState, caller: &Caller, args: &Value) -
             caller_project.as_deref(),
         )?,
     };
+    // `McpSignIn.saveServer`: a grant left at an address the server newly takes goes first, and
+    // one at an address it no longer has goes after the save. Compared with secrets read back.
+    let hydrated = state.host.settings.get_hydrated();
+    let previous = hydrated
+        .get("mcpServers")
+        .and_then(|s| s.get(&name))
+        .cloned();
+    let next = (!config.is_null()).then(|| {
+        let mut probe = Map::new();
+        probe.insert("mcpServers".into(), json!({ name.clone(): config.clone() }));
+        let store = crate::secrets::SecretStore::new(state.config.secrets_dir());
+        crate::host::settings_secrets::hydrate(&mut probe, &|key| {
+            store
+                .get(key)
+                .ok()
+                .flatten()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+        });
+        probe["mcpServers"][&name].clone()
+    });
+    let signed_out = |detail: String| failure("orchestration_error", &detail);
+    crate::host::mcp_gateway::before_server_saved(
+        state,
+        &hydrated,
+        &name,
+        previous.as_ref(),
+        next.as_ref(),
+    )
+    .await
+    .map_err(signed_out)?;
     let mut servers = Map::new();
-    servers.insert(name, config);
+    servers.insert(name.clone(), config);
     let mut patch = Map::new();
     patch.insert("mcpServers".into(), Value::Object(servers));
     let saved = state
@@ -537,6 +567,15 @@ pub async fn update_server(state: &SharedState, caller: &Caller, args: &Value) -
         .update(&patch, None)
         .await
         .map_err(|_| access::unavailable())?;
+    crate::host::mcp_gateway::server_saved(
+        state,
+        &hydrated,
+        &name,
+        previous.as_ref(),
+        next.as_ref(),
+    )
+    .await
+    .map_err(signed_out)?;
     ok(servers_view(saved.get("mcpServers")))
 }
 

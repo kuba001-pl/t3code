@@ -34,7 +34,7 @@ fn merge_entries(current: Option<&Value>, patch: &Map<String, Value>) -> Value {
         .unwrap_or_default();
     for (id, entry) in patch {
         if entry.is_null() {
-            next.remove(id);
+            next.shift_remove(id);
         } else {
             next.insert(id.clone(), entry.clone());
         }
@@ -97,7 +97,7 @@ fn merge_project_overrides(current: Option<&Value>, patch: &Map<String, Value>) 
     let mut next = current.clone();
     for (project_id, entry) in patch {
         if entry.is_null() {
-            next.remove(project_id);
+            next.shift_remove(project_id);
             continue;
         }
         let stored = current.get(project_id);
@@ -168,7 +168,7 @@ fn translate_legacy_project_patch(current: &Map<String, Value>, patch: &mut Map<
             };
             let mut entry = base;
             if value.is_null() {
-                entry.remove(field);
+                entry.shift_remove(field);
             } else {
                 entry.insert(field.into(), value);
             }
