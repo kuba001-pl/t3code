@@ -77,6 +77,8 @@ pub struct Registry {
     pub(crate) wake: super::claude_wake::Wake,
     /// The shells left running in the background.
     pub(crate) roster: super::claude_roster::Roster,
+    /// Ended runs whose last subagent settled: nothing more is recorded for them.
+    pub(crate) closed_runs: HashSet<String>,
 }
 
 /// One `updateClaudeSubagentNode` call.
@@ -407,6 +409,18 @@ impl Registry {
         (true, offers)
     }
 
+    /// The run a frame's subagent belongs to: a task frame's task (a start moves it to the
+    /// current run), else the subagent that streams the frame (`by_parent`).
+    pub fn owner_run(&self, message: &Value, by_parent: Option<String>) -> Option<String> {
+        if message["type"] == "system"
+            && matches!(message["subtype"].as_str(), Some("task_progress" | "task_notification"))
+        {
+            let task = message["task_id"].as_str()?;
+            return self.by_task.get(task)?.task["runId"].as_str().map(str::to_owned);
+        }
+        by_parent
+    }
+
     pub fn note_nested(&mut self, message: &Value) {
         if message["type"] == "system"
             && message["subtype"] == "task_started"
@@ -422,7 +436,7 @@ impl Registry {
 impl ClaudeTurn {
     fn child_event(&self, thread: &str, kind: &'static str, node: &str, payload: Value) -> Event {
         Event::new(thread, kind, &now_iso(), payload)
-            .run(Some(&self.ctx.run_id))
+            .run(Some(self.event_run.as_deref().unwrap_or(&self.ctx.run_id)))
             .node(Some(node))
             .driver(Some(DRIVER))
             .instance(Some(&self.ctx.instance_id))
@@ -1009,7 +1023,11 @@ impl ClaudeTurn {
                 }
             }
         }
-        self.turn_subagent_tasks.insert(input.task_id.clone());
+        // A frame from an ended run's subagent updates that run's turn, not this one
+        // (`settledTurnForSubagentFrame`).
+        if self.event_run.is_none() {
+            self.turn_subagent_tasks.insert(input.task_id.clone());
+        }
         if let Some(tool_use_id) = &input.tool_use_id {
             self.turn_subagent_tool_uses
                 .insert(tool_use_id.clone(), input.task_id.clone());
@@ -1147,6 +1165,18 @@ impl ClaudeTurn {
         }
         item["result"] = task["result"].clone();
         events.push(self.child_event(&task_thread, "turn-item.updated", &node_id, item));
+        // The ended run that launched it stops ingesting once its last subagent item settles.
+        if let Some(run) = self.event_run.clone()
+            && input.status != "running"
+            && task["runId"] == run.as_str()
+            && !self.subagents.by_task.iter().any(|(id, other)| {
+                *id != input.task_id && other.running() && other.task["runId"] == run.as_str()
+            })
+        {
+            self.subagents.by_task.insert(input.task_id, subagent);
+            self.subagents.closed_runs.insert(run);
+            return events;
+        }
         let normalize = |text: &str| text.trim().to_owned();
         let shown = input.status == "completed"
             && input.result.as_deref().is_some_and(|result| {

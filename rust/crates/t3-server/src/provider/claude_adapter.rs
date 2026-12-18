@@ -145,6 +145,9 @@ pub struct ClaudeTurn {
     pub continuation: bool,
     /// The provider thread as last published, the base of roster updates.
     pub provider_thread: Value,
+    /// The run a subagent's events belong to while they are built: the run that launched it,
+    /// which a later turn's run does not replace.
+    pub(crate) event_run: Option<String>,
 }
 
 struct StreamUsage {
@@ -600,12 +603,13 @@ impl ClaudeTurn {
             run_model_selection: Value::Null,
             continuation: false,
             provider_thread: Value::Null,
+            event_run: None,
         }
     }
 
     pub(crate) fn event(&self, kind: &'static str, node: Option<&str>, payload: Value) -> Event {
         Event::new(&self.ctx.thread_id, kind, &now_iso(), payload)
-            .run(Some(&self.ctx.run_id))
+            .run(Some(self.event_run.as_deref().unwrap_or(&self.ctx.run_id)))
             .node(node)
             .driver(Some(DRIVER))
             .instance(Some(&self.ctx.instance_id))
@@ -699,7 +703,32 @@ impl ClaudeTurn {
         events
     }
 
+    /// A subagent's frames belong to the run that launched it. Once that run has ended and its
+    /// last subagent settled, its ingestion is over (`shouldStopProviderEventIngestion`) and
+    /// what the subagent still sends is not recorded.
     fn on_frame(&mut self, message: &Value, replayed: bool) -> Vec<Event> {
+        let owner = self
+            .subagents
+            .owner_run(message, self.subagent_by_tool_use_of(message))
+            .filter(|run| *run != self.ctx.run_id);
+        if let Some(run) = &owner
+            && self.subagents.closed_runs.contains(run)
+        {
+            return Vec::new();
+        }
+        let previous = std::mem::replace(&mut self.event_run, owner);
+        let events = self.route_frame(message, replayed);
+        self.event_run = previous;
+        events
+    }
+
+    fn subagent_by_tool_use_of(&self, message: &Value) -> Option<String> {
+        let parent = message["parent_tool_use_id"].as_str()?;
+        self.subagent_by_tool_use(parent)
+            .and_then(|subagent| subagent.task["runId"].as_str().map(str::to_owned))
+    }
+
+    fn route_frame(&mut self, message: &Value, replayed: bool) -> Vec<Event> {
         if message["type"] == "system" {
             match message["subtype"].as_str() {
                 Some("background_tasks_changed") => return self.on_roster_frame(message),
