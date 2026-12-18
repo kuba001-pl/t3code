@@ -919,6 +919,39 @@ pub fn apply_patch(
 
 /// `normalizeProviderInstances`: a config's `enabled` flag moves to the instance; conflicting
 /// flags resolve to false.
+/// `ProviderInstanceConfig` field order, which decoding an instance yields.
+const PROVIDER_INSTANCE_FIELDS: &[&str] = &[
+    "driver",
+    "displayName",
+    "accentColor",
+    "environment",
+    "enabled",
+    "usageAccess",
+    "config",
+];
+
+/// Rebuilds the named provider instances (all when `only` is `None`) in schema field order.
+pub fn order_provider_instances(settings: &mut Map<String, Value>, only: Option<&[String]>) {
+    let Some(Value::Object(instances)) = settings.get_mut("providerInstances") else {
+        return;
+    };
+    for (id, instance) in instances.iter_mut() {
+        if only.is_some_and(|ids| !ids.contains(id)) {
+            continue;
+        }
+        let Some(object) = instance.as_object_mut() else {
+            continue;
+        };
+        let mut rest = std::mem::take(object);
+        for key in PROVIDER_INSTANCE_FIELDS {
+            if let Some(value) = rest.shift_remove(*key) {
+                object.insert((*key).to_owned(), value);
+            }
+        }
+        object.extend(rest);
+    }
+}
+
 pub fn normalize_provider_instances(settings: &mut Map<String, Value>) {
     let Some(Value::Object(instances)) = settings.get_mut("providerInstances") else {
         return;

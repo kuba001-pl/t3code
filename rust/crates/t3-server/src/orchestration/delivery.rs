@@ -836,7 +836,43 @@ fn one_json(connection: &Connection, query: &str, a: &str, b: &str) -> Option<Va
 
 /// `finalizeAppOwnedSubagent` for a child thread, under the parent's lock.
 #[allow(clippy::too_many_lines)]
-pub fn finalize(connection: &Connection, child_id: &str) -> Result<Option<Finalized>, Refusal> {
+/// `childAwaitsRestartContinuation`: the result run, or a run after it, still has a restart
+/// continuation to run (other than the one that just settled).
+fn child_awaits_restart_continuation(
+    connection: &Connection,
+    runs: &[Value],
+    result_run: &Value,
+    settled_continuation_of: Option<&str>,
+) -> Result<bool, Refusal> {
+    for run in runs {
+        let Some(id) = str_field(run, "id") else {
+            continue;
+        };
+        if Some(id) == settled_continuation_of
+            || !(run["id"] == result_run["id"] || ran_after(run, result_run))
+        {
+            continue;
+        }
+        let pending: bool = connection
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox
+                   WHERE effect_id = ?1 AND status IN ('pending', 'running'))",
+                [format!("effect:restart-continuation:{id}")],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        if pending {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn finalize(
+    connection: &Connection,
+    child_id: &str,
+    settled_continuation_of: Option<&str>,
+) -> Result<Option<Finalized>, Refusal> {
     let Ok(child) = load_thread(connection, child_id) else {
         return Ok(None);
     };
@@ -916,6 +952,18 @@ pub fn finalize(connection: &Connection, child_id: &str) -> Result<Option<Finali
             &controls.provider_threads
         };
         if task_awaits_work(&runs, &controls.subagents, threads) {
+            continue;
+        }
+        if child_awaits_restart_continuation(
+            connection,
+            if runs.is_empty() {
+                &controls.runs
+            } else {
+                &runs
+            },
+            &child_run,
+            settled_continuation_of,
+        )? {
             continue;
         }
         let mut report_from = child_run.clone();

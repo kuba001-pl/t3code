@@ -1183,6 +1183,99 @@ fn output_schema(command: &MessageDispatch) -> Result<Option<Value>, Refusal> {
     }
 }
 
+/// `projectionStore.hasRunInterruptRequest`: a Stop reached the run.
+fn run_interrupted(
+    connection: &Connection,
+    thread_id: &str,
+    run_id: &str,
+) -> Result<bool, Refusal> {
+    connection
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items
+               WHERE thread_id = ?1 AND run_id = ?2 AND type = 'run_interrupt_request')",
+            [thread_id, run_id],
+            |row| row.get(0),
+        )
+        .map_err(sql)
+}
+
+/// The run a continuation continues (restart, then usage limit, then manual).
+fn continued_run_id(command: &MessageDispatch) -> Option<&str> {
+    [
+        "restartContinuationOfRunId",
+        "usageLimitContinuationOfRunId",
+        "manualContinuationOfRunId",
+    ]
+    .iter()
+    .find_map(|key| command.extra.get(*key).and_then(Value::as_str))
+}
+
+/// A run that continues one cut short still owes that run's result.
+fn continued_output_schema(
+    connection: &Connection,
+    command: &MessageDispatch,
+) -> Result<Option<Value>, Refusal> {
+    let Some(run_id) = continued_run_id(command) else {
+        return Ok(None);
+    };
+    let run = read_payload(
+        connection,
+        "orchestration_v2_projection_runs",
+        "run_id",
+        run_id,
+    )
+    .map_err(sql)?;
+    Ok(run
+        .and_then(|run| run.get("outputSchema").cloned())
+        .filter(Value::is_object))
+}
+
+/// The run's continuation links, and the delegated task a restart continuation carries on.
+fn stamp_continuation(
+    connection: &Connection,
+    thread_id: &str,
+    command: &MessageDispatch,
+    run: &mut Value,
+) -> Result<(), Refusal> {
+    let mut stamped = false;
+    for key in [
+        "sourcePlanRef",
+        "restartContinuationOfRunId",
+        "manualContinuationOfRunId",
+        "usageLimitContinuationOfRunId",
+    ] {
+        if let Some(value) = command.extra.get(key).filter(|v| !v.is_null()) {
+            run[key] = value.clone();
+            stamped = true;
+        }
+    }
+    if let Some(source) = command
+        .extra
+        .get("restartContinuationOfRunId")
+        .and_then(Value::as_str)
+        && let Some(task) = read_payload(
+            connection,
+            "orchestration_v2_projection_runs",
+            "run_id",
+            source,
+        )
+        .map_err(sql)?
+        .filter(|run| str_field(run, "threadId") == Some(thread_id))
+        .and_then(|run| {
+            run.get("delegatedTaskId")
+                .filter(|t| t.is_string())
+                .cloned()
+        })
+    {
+        run["delegatedTaskId"] = task;
+        stamped = true;
+    }
+    if stamped {
+        *run = canonical_run(run.take());
+    }
+    Ok(())
+}
+
 /// A completion wake's `delegatedCompletion` (`MessageDispatch.delegatedCompletion`).
 fn delegated_completion(command: &MessageDispatch) -> Option<&Value> {
     command
@@ -1326,6 +1419,34 @@ pub fn decide_message_dispatch(
     settings: &Map<String, Value>,
 ) -> Result<Plan, Refusal> {
     let thread_id = command.thread_id.as_str();
+    if let Some(source) = command
+        .extra
+        .get("restartContinuationOfRunId")
+        .and_then(Value::as_str)
+    {
+        let current = require(
+            connection,
+            "orchestration_v2_projection_threads",
+            "thread_id",
+            thread_id,
+            "Thread",
+        )?;
+        if super::restart::stale_continuation(connection, &current, source).map_err(sql)?
+            || run_interrupted(connection, thread_id, source)?
+        {
+            // Stale automatic deliveries get an accepted receipt without changing work.
+            let now = crate::time::now_iso();
+            return Ok(Plan {
+                events: vec![Event::new(
+                    thread_id,
+                    "thread.metadata-updated",
+                    &now,
+                    super::mutations::canonical_thread(current),
+                )],
+                effects: Vec::new(),
+            });
+        }
+    }
     let thread = thread(connection, thread_id)?;
     if let Some(run) = active_or_capturing_run(connection, thread_id)? {
         return match super::steer::route(connection, command, &run)? {
@@ -1505,7 +1626,10 @@ pub fn decide_message_dispatch(
         created.payload["workStartedAt"] = started;
         created.payload = canonical_run(created.payload.take());
     }
-    if let Some(schema) = output_schema(command)?
+    if let Some(created) = run_events.iter_mut().find(|e| e.kind == "run.created") {
+        stamp_continuation(connection, thread_id, command, &mut created.payload)?;
+    }
+    if let Some(schema) = output_schema(command)?.or(continued_output_schema(connection, command)?)
         && let Some(created) = run_events.iter_mut().find(|e| e.kind == "run.created")
     {
         created.payload["outputSchema"] = schema;

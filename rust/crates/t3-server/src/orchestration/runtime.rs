@@ -44,6 +44,7 @@ impl Orchestrator {
             .write_raw(|connection| Ok((worker::recover(connection)?, None)))
             .await?;
         self.reconcile(worker::Trigger::Startup).await;
+        self.recover_delegated_tasks().await;
         tokio::spawn(worker::run(self.clone()));
         tokio::spawn(self.clone().react_to_delegation());
         Ok(())
@@ -53,6 +54,24 @@ impl Orchestrator {
     /// with the `shutdown` trigger: processes end, their sessions and approvals are released,
     /// and the runs they left are cancelled.
     pub async fn shutdown(&self) {
+        self.engine
+            .stopping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let settings = self.effective_settings();
+        match self
+            .engine
+            .read(move |connection| super::restart::prepare_for_shutdown(connection, &settings))
+            .await
+        {
+            Ok(effects) => {
+                for effect in effects {
+                    if let Err(error) = self.engine.write(Vec::new(), vec![effect]).await {
+                        eprintln!("shutdown: failed to prepare a restart continuation: {error}");
+                    }
+                }
+            }
+            Err(error) => eprintln!("shutdown: failed to read restart continuations: {error}"),
+        }
         self.providers.shutdown().await;
         match self.engine.read(worker::shutdown_session_events).await {
             Ok(events) if !events.is_empty() => {
@@ -67,9 +86,10 @@ impl Orchestrator {
     }
 
     async fn reconcile(&self, trigger: worker::Trigger) {
+        let settings = self.effective_settings();
         let pending = match self
             .engine
-            .read(move |connection| worker::reconcile(connection, trigger))
+            .read(move |connection| worker::reconcile(connection, trigger, &settings))
             .await
         {
             Ok(pending) => pending,
@@ -84,15 +104,10 @@ impl Orchestrator {
                 command_type: "provider-runtime.reconcile".into(),
                 thread_id: thread.thread_id.clone(),
             };
-            let events = thread.events;
+            let (events, effects) = (thread.events, thread.effects);
             if let Err(error) = self
                 .engine
-                .command(command, move |_| {
-                    Ok(Plan {
-                        events,
-                        effects: Vec::new(),
-                    })
-                })
+                .command(command, move |_| Ok(Plan { events, effects }))
                 .await
             {
                 eprintln!(
@@ -101,6 +116,13 @@ impl Orchestrator {
                 );
             }
         }
+    }
+
+    /// The decoded settings, defaults included, as `ServerSettingsService.getSettings` serves them.
+    fn effective_settings(&self) -> Map<String, Value> {
+        let config = &self.engine.config;
+        crate::host::settings::SettingsStore::new(config.settings_path(), config.secrets_dir())
+            .get()
     }
 
     fn settings(&self) -> Map<String, Value> {
@@ -419,6 +441,12 @@ impl Orchestrator {
                     "delegated_task.wake-policy" => {
                         super::delivery::decide_wake_policy(connection, cmd.value, &now)
                     }
+                    "feedback_request.record" => {
+                        super::feedback_request::decide_record(connection, cmd.value, &now)
+                    }
+                    "handoff_request.record" => {
+                        super::handoff_request::decide_record(connection, cmd.value, &now)
+                    }
                     "prepared-run.retry" => commands::decide_prepared_retry(
                         connection,
                         cmd.thread_id,
@@ -602,8 +630,44 @@ impl Orchestrator {
                     .unwrap_or_default()
                     .to_owned();
                 self.settle_wake(thread_id, &run_id).await;
-                self.finalize_child(thread_id).await;
+                self.finalize_child(thread_id, None).await;
             }
+        }
+    }
+
+    /// `recoverDelegatedTasks`: results and completion wakes the last process ended before
+    /// delivering are delivered now.
+    async fn recover_delegated_tasks(&self) {
+        let children = self
+            .engine
+            .read(super::restart::subagent_result_threads)
+            .await
+            .unwrap_or_else(|error| {
+                eprintln!("recovery: failed to read app-owned subagents: {error}");
+                Vec::new()
+            });
+        for child in children {
+            self.finalize_child(&child, None).await;
+        }
+        let threads = self
+            .engine
+            .read(super::restart::delegated_completion_threads)
+            .await
+            .unwrap_or_else(|error| {
+                eprintln!("recovery: failed to read delegated completion deliveries: {error}");
+                Vec::new()
+            });
+        for thread_id in threads {
+            let id = thread_id.clone();
+            let ended = self
+                .engine
+                .read(move |connection| super::restart::terminal_delivery_runs(connection, &id))
+                .await
+                .unwrap_or_default();
+            for run_id in ended {
+                self.settle_wake(&thread_id, &run_id).await;
+            }
+            self.offer_wakes(&thread_id).await;
         }
     }
 
@@ -629,7 +693,11 @@ impl Orchestrator {
 
     /// `syncDelegatedParentTask`: under the parent's lock, then the finished delegate's session
     /// is released and the parent's wake offered.
-    async fn finalize_child(&self, child_id: &str) {
+    pub(super) async fn finalize_child(
+        &self,
+        child_id: &str,
+        settled_continuation_of: Option<&str>,
+    ) {
         let id = child_id.to_owned();
         let parent = self
             .engine
@@ -650,7 +718,16 @@ impl Orchestrator {
         let id = child_id.to_owned();
         let finalized = self
             .engine
-            .read(move |connection| Ok(super::delivery::finalize(connection, &id)))
+            .read({
+                let settled = settled_continuation_of.map(str::to_owned);
+                move |connection| {
+                    Ok(super::delivery::finalize(
+                        connection,
+                        &id,
+                        settled.as_deref(),
+                    ))
+                }
+            })
             .await;
         let finalized = match finalized {
             Ok(Ok(Some(finalized))) => finalized,
@@ -1054,7 +1131,7 @@ impl Orchestrator {
         let _ = (kind, command_id);
         self.commit_project_mutation(&mutation)
             .await
-            .map_err(|failure| plain(&failure.message()))?;
+            .map_err(|failure| (failure.message(), failure.cause(&project_id)))?;
         let project = self
             .engine
             .read(move |connection| read_project(connection, &project_id))
@@ -1188,6 +1265,8 @@ const CLIENT_COMMANDS: &[&str] = &[
 
 /// Server-only commands this server decides; clients cannot send them.
 const SERVER_COMMANDS: &[&str] = &[
+    "feedback_request.record",
+    "handoff_request.record",
     "thread.pull-request-watch.sync",
     "thread.pull-request-watch.checks-reopen",
 ];
@@ -1307,7 +1386,10 @@ pub enum ProjectFailure {
     Invalid(String),
     NotFound,
     /// `ProjectConflictError`: another active project owns the workspace root.
-    Conflict,
+    Conflict {
+        root: String,
+        owner: String,
+    },
     /// `ProjectNotEmptyError`, naming the project.
     NotEmpty(String),
     /// `ProjectOperationError`.
@@ -1322,6 +1404,27 @@ impl ProjectFailure {
             Self::NotEmpty(project_id) => format!("Project {project_id} is not empty."),
             _ => FAILED.into(),
         }
+    }
+
+    /// The service error `projects.mutate` carries as its cause, encoded as a defect.
+    pub fn cause(&self, project_id: &str) -> Option<Value> {
+        let (name, message) = match self {
+            Self::Invalid(detail) => ("ProjectInvalidError", detail.clone()),
+            Self::NotFound => (
+                "ProjectNotFoundError",
+                format!("Project {project_id} was not found."),
+            ),
+            Self::Conflict { root, owner } => (
+                "ProjectConflictError",
+                format!("Workspace {root} already belongs to project {owner}."),
+            ),
+            Self::NotEmpty(project_id) => (
+                "ProjectNotEmptyError",
+                format!("Project {project_id} is not empty."),
+            ),
+            Self::Failed => return None,
+        };
+        Some(json!({"name": name, "message": message}))
     }
 }
 
@@ -1377,7 +1480,10 @@ impl Rejection {
         match self {
             Self::Invariant(detail) => ProjectFailure::Invalid(detail.clone()),
             Self::Missing => ProjectFailure::NotFound,
-            Self::Conflict { .. } => ProjectFailure::Conflict,
+            Self::Conflict { root, owner } => ProjectFailure::Conflict {
+                root: root.clone(),
+                owner: owner.clone(),
+            },
         }
     }
 }
@@ -1388,7 +1494,16 @@ fn stored_rejection(error: Option<&str>) -> ProjectFailure {
         .and_then(|e| serde_json::from_str(e).ok())
         .unwrap_or(Value::Null);
     match error["_tag"].as_str() {
-        Some("ProjectWorkspaceConflictError") => ProjectFailure::Conflict,
+        Some("ProjectWorkspaceConflictError") => ProjectFailure::Conflict {
+            root: error["workspaceRoot"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            owner: error["conflictingProjectId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        },
         Some("ProjectCommandMissingProjectError") => ProjectFailure::NotFound,
         Some("ProjectCommandInvariantError") => {
             ProjectFailure::Invalid(error["detail"].as_str().unwrap_or_default().to_owned())

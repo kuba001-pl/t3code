@@ -315,8 +315,176 @@ type Rollback = Vec<(String, Option<Vec<u8>>)>;
 pub struct SettingsStore {
     path: PathBuf,
     secrets: SecretStore,
+    /// The state database, read for the one-time fold of legacy per-project settings.
+    database: Option<PathBuf>,
     lock: Mutex<()>,
     changes: broadcast::Sender<Map<String, Value>>,
+}
+
+/// A `projection_projects` row's legacy per-project settings (`LegacyProjectSettingsRow`).
+struct LegacyProjectRow {
+    project_id: String,
+    default_model_selection: Option<String>,
+    default_thread_env_mode: Option<String>,
+    auto_pull: i64,
+    scripts: String,
+}
+
+fn read_legacy_project_rows(database: &std::path::Path) -> rusqlite::Result<Vec<LegacyProjectRow>> {
+    let connection = rusqlite::Connection::open_with_flags(
+        database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let mut statement = connection.prepare(
+        "SELECT project_id, default_model_selection_json, default_thread_env_mode, auto_pull,
+           scripts_json
+         FROM projection_projects WHERE deleted_at IS NULL",
+    )?;
+    statement
+        .query_map([], |row| {
+            Ok(LegacyProjectRow {
+                project_id: row.get(0)?,
+                default_model_selection: row.get(1)?,
+                default_thread_env_mode: row.get(2)?,
+                auto_pull: row.get(3)?,
+                scripts: row.get(4)?,
+            })
+        })?
+        .collect()
+}
+
+/// Every project row, deleted or not, with its `deleted_at`.
+fn read_project_deletions(
+    database: &std::path::Path,
+) -> rusqlite::Result<std::collections::HashMap<String, Option<String>>> {
+    let connection = rusqlite::Connection::open_with_flags(
+        database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let mut statement =
+        connection.prepare("SELECT project_id, deleted_at FROM projection_projects")?;
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect()
+}
+
+/// `ModelSelection` decoding of a stored JSON selection (`provider` names the instance on old rows).
+fn decode_model_selection(text: &str) -> Option<Value> {
+    let raw: Map<String, Value> = serde_json::from_str(text).ok()?;
+    let instance_id = match raw.get("instanceId") {
+        Some(Value::String(id)) => id.clone(),
+        Some(_) => return None,
+        None => raw.get("provider")?.as_str()?.to_owned(),
+    };
+    let model = raw.get("model")?.as_str()?;
+    if instance_id.trim().is_empty() || model.trim().is_empty() {
+        return None;
+    }
+    let mut selection = json!({"instanceId": instance_id, "model": model});
+    match raw.get("options") {
+        None | Some(Value::Null) => {}
+        Some(options @ Value::Array(_)) => selection["options"] = options.clone(),
+        Some(_) => return None,
+    }
+    Some(selection)
+}
+
+/// `Schema.Array(ProjectScript)` decoding of a stored scripts list, reduced to its shape.
+fn decode_project_scripts(text: &str) -> Option<Vec<Value>> {
+    let scripts: Vec<Value> = serde_json::from_str(text).ok()?;
+    scripts.iter().all(Value::is_object).then_some(scripts)
+}
+
+/// `foldLegacyProjectSettings`: per-project choices kept in the legacy maps and project rows move
+/// into `projectSettingsOverrides` once; `projectSettingsFolded` keeps a restart from undoing
+/// later UI resets. Returns whether anything changed.
+fn fold_legacy_project_settings(
+    settings: &mut Map<String, Value>,
+    stored: &Map<String, Value>,
+    rows: &[LegacyProjectRow],
+) -> bool {
+    if settings.get("projectSettingsFolded") == Some(&Value::Bool(true)) {
+        return false;
+    }
+    // The legacy maps as the file holds them; decoding derives them from the canonical entries.
+    let empty = |key: &str| {
+        stored
+            .get(key)
+            .and_then(Value::as_object)
+            .is_none_or(Map::is_empty)
+    };
+    if rows.is_empty()
+        && empty("projectAgentBrowserAccessOverrides")
+        && empty("projectAutoPullOverrides")
+        && empty("projectScriptOverrides")
+    {
+        return false;
+    }
+    let mut entries = settings
+        .get("projectSettingsOverrides")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut set = |project_id: &str, key: &str, value: Value| {
+        let entry = entries
+            .entry(project_id.to_owned())
+            .or_insert_with(|| json!({}));
+        if let Some(entry) = entry.as_object_mut()
+            && !entry.contains_key(key)
+        {
+            entry.insert(key.to_owned(), value);
+        }
+    };
+    let legacy = |key: &str| {
+        stored
+            .get(key)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
+    };
+    for (project_id, value) in legacy("projectAgentBrowserAccessOverrides") {
+        set(&project_id, "enableAgentBrowserAccess", value);
+    }
+    for (project_id, value) in legacy("projectAutoPullOverrides") {
+        set(&project_id, "defaultAutoPull", value);
+    }
+    // A stored null resets to machine defaults, so the project's aggregate scripts must not resurface.
+    let mut reset_scripts = std::collections::HashSet::new();
+    for (project_id, value) in legacy("projectScriptOverrides") {
+        if value.is_null() {
+            reset_scripts.insert(project_id);
+        } else {
+            set(&project_id, "defaultProjectScripts", value);
+        }
+    }
+    for row in rows {
+        if let Some(model) =
+            decode_model_selection(row.default_model_selection.as_deref().unwrap_or("null"))
+        {
+            set(&row.project_id, "defaultModelSelection", model);
+        }
+        if let Some(mode @ ("local" | "worktree")) = row.default_thread_env_mode.as_deref() {
+            set(&row.project_id, "defaultThreadEnvMode", json!(mode));
+        }
+        if row.auto_pull == 1 {
+            set(&row.project_id, "defaultAutoPull", json!(true));
+        }
+        if let Some(scripts) = decode_project_scripts(&row.scripts)
+            && !scripts.is_empty()
+            && !reset_scripts.contains(&row.project_id)
+        {
+            set(
+                &row.project_id,
+                "defaultProjectScripts",
+                Value::Array(scripts),
+            );
+        }
+    }
+    entries.retain(|_, entry| entry.as_object().is_some_and(|e| !e.is_empty()));
+    settings.insert("projectSettingsOverrides".into(), Value::Object(entries));
+    settings.insert("projectSettingsFolded".into(), json!(true));
+    settings_patch::derive_legacy_project_overrides(settings);
+    true
 }
 
 impl SettingsStore {
@@ -324,13 +492,120 @@ impl SettingsStore {
         Self {
             path,
             secrets: SecretStore::new(secrets_dir),
+            database: None,
             lock: Mutex::new(()),
             changes: broadcast::channel(16).0,
         }
     }
 
+    /// Folds legacy per-project settings from this database's project rows on each load.
+    pub fn with_database(mut self, database: PathBuf) -> Self {
+        self.database = Some(database);
+        self
+    }
+
     pub fn path(&self) -> String {
         self.path.display().to_string()
+    }
+
+    /// `loadSettingsFromDisk`'s fold: a trusted file that has not folded its legacy per-project
+    /// settings yet folds them and is rewritten. A file that fails to parse stays as it is.
+    fn load_folded(&self) -> Result<Map<String, Value>, SettingsError> {
+        let stored = self.read_file()?;
+        let mut settings = Self::decode(&stored);
+        let Some(database) = &self.database else {
+            return Ok(settings);
+        };
+        if settings.get("projectSettingsFolded") == Some(&Value::Bool(true)) {
+            return Ok(settings);
+        }
+        let rows = read_legacy_project_rows(database).map_err(|error| SettingsError {
+            cause: Some(error.to_string()),
+            ..SettingsError::new("read-project-settings")
+        })?;
+        if fold_legacy_project_settings(&mut settings, &stored, &rows) {
+            self.write_file(&settings)?;
+        }
+        Ok(settings)
+    }
+
+    /// `ProjectSettingsOverrideSweep.sweep`: overrides of projects this database never had are
+    /// removed; a deleted project keeps only its worktree cleanup policy
+    /// (`deletedProjectOverridePatch`).
+    pub async fn sweep_orphaned_project_overrides(&self) {
+        let Some(database) = self.database.clone() else {
+            return;
+        };
+        let settings = self.get();
+        let Some(entries) = settings
+            .get("projectSettingsOverrides")
+            .and_then(Value::as_object)
+            .filter(|entries| !entries.is_empty())
+        else {
+            return;
+        };
+        let projects = match read_project_deletions(&database) {
+            Ok(projects) => projects,
+            Err(error) => {
+                eprintln!("Failed to sweep orphaned project settings overrides: {error}");
+                return;
+            }
+        };
+        let mut overrides = Map::new();
+        for (project_id, entry) in entries {
+            let project = projects.get(project_id);
+            if matches!(project, Some(None)) {
+                continue;
+            }
+            let patch = match (project, entry.get("worktreeCleanup")) {
+                (Some(_), Some(cleanup)) => {
+                    json!({"worktreeCleanup": cleanup, "providerInstances": {}})
+                }
+                _ => Value::Null,
+            };
+            if *entry != patch {
+                overrides.insert(project_id.clone(), patch);
+            }
+        }
+        if overrides.is_empty() {
+            return;
+        }
+        let mut patch = Map::new();
+        patch.insert("projectSettingsOverrides".into(), Value::Object(overrides));
+        if let Err(error) = self.update(&patch, None).await {
+            eprintln!(
+                "Failed to sweep orphaned project settings overrides: {:?}",
+                error.cause
+            );
+        }
+    }
+
+    /// The startup load (`ServerSettings.start`), which folds and persists legacy settings.
+    pub async fn start(&self) {
+        let _guard = self.lock.lock().await;
+        if let Err(error) = self.load_folded() {
+            eprintln!(
+                "settings: startup load failed ({}): {:?}",
+                error.operation, error.cause
+            );
+        }
+    }
+
+    fn write_file(&self, settings: &Map<String, Value>) -> Result<(), SettingsError> {
+        let stripped = strip_for_file(
+            &Value::Object(settings.clone()),
+            Some(&Value::Object(defaults().clone())),
+            true,
+        )
+        .unwrap_or_else(|| json!({}));
+        let text = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&stripped).expect("settings encode")
+        );
+        write_atomically(&self.path, &text).map_err(|error| SettingsError {
+            cause: Some(error.to_string()),
+            ..SettingsError::new("write-file")
+        })
     }
 
     fn read_file(&self) -> Result<Map<String, Value>, SettingsError> {
@@ -354,11 +629,20 @@ impl SettingsStore {
 
     /// Stored settings with defaults under them, normalized (no fallback resolution).
     fn decode(stored: &Map<String, Value>) -> Map<String, Value> {
-        let merged = settings_patch::deep_merge(
+        let mut merged = settings_patch::deep_merge(
             &Value::Object(defaults().clone()),
             &Value::Object(stored.clone()),
-        );
-        let mut settings = in_schema_order(merged.as_object().cloned().unwrap_or_default());
+        )
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+        // A stored ModelSelection decodes whole: its optional `options` never come from the
+        // default selection.
+        if let Some(selection @ Value::Object(_)) = stored.get("textGenerationModelSelection") {
+            merged.insert("textGenerationModelSelection".into(), selection.clone());
+        }
+        let mut settings = in_schema_order(merged);
+        settings_patch::order_provider_instances(&mut settings, None);
         settings_patch::normalize_provider_instances(&mut settings);
         migrate_provider_display_names(&mut settings);
         settings_patch::normalize(&mut settings);
@@ -397,7 +681,7 @@ impl SettingsStore {
         mutation: Option<&Value>,
     ) -> Result<Map<String, Value>, SettingsError> {
         let _guard = self.lock.lock().await;
-        let current = Self::decode(&self.read_file()?);
+        let current = self.load_folded()?;
         for (id, entry) in patch
             .get("secretProviders")
             .and_then(Value::as_object)
@@ -439,6 +723,16 @@ impl SettingsStore {
             }
             settings_patch::apply_provider_instance_mutation(&mut updated, mutation);
         }
+        // Instances that arrive on the wire decode in schema field order.
+        let mut touched: Vec<String> = patch
+            .get("providerInstances")
+            .and_then(Value::as_object)
+            .map(|instances| instances.keys().cloned().collect())
+            .unwrap_or_default();
+        if let Some(id) = mutation.and_then(|m| m["instanceId"].as_str()) {
+            touched.push(id.to_owned());
+        }
+        settings_patch::order_provider_instances(&mut updated, Some(&touched));
         echo_observability_urls(&current, &mut updated);
         settings_secrets::with_echoed_references(&current, &mut updated);
         updated = in_schema_order(updated);
@@ -446,22 +740,9 @@ impl SettingsStore {
         let (mut next, changes) = settings_secrets::plan(&current, &updated);
         settings_patch::normalize(&mut next);
         let rollback = self.apply_secret_changes(&changes)?;
-        let stripped = strip_for_file(
-            &Value::Object(next.clone()),
-            Some(&Value::Object(defaults().clone())),
-            true,
-        )
-        .unwrap_or_else(|| json!({}));
-        let text = format!(
-            "{}\n",
-            serde_json::to_string_pretty(&stripped).expect("settings encode")
-        );
-        if let Err(error) = write_atomically(&self.path, &text) {
+        if let Err(error) = self.write_file(&next) {
             self.rollback(rollback);
-            return Err(SettingsError {
-                cause: Some(error.to_string()),
-                ..SettingsError::new("write-file")
-            });
+            return Err(error);
         }
         let mut effective = next;
         resolve_text_generation(&mut effective);

@@ -931,6 +931,7 @@ async fn run_tool(
     let args = Value::Object(fields);
     for toolkit in TOOLKITS.iter().filter(|toolkit| (toolkit.enabled)(caller)) {
         if let Some(result) = (toolkit.call)(state, caller, name, args.clone()).await {
+            note_failure(caller, name, &result);
             return Ok(tool_result(name, result));
         }
     }
@@ -941,6 +942,24 @@ async fn run_tool(
             &format!("{name} is not available on this server yet."),
         )),
     ))
+}
+
+/// `ToolFailures.note`: a thread's failed call, for a feedback report about that tool.
+fn note_failure(caller: &Caller, name: &str, result: &ToolResult) {
+    let (Some(thread), Err(failure)) = (&caller.thread, result) else {
+        return;
+    };
+    let code = failure.get("code").and_then(Value::as_str);
+    let closed = code.filter(|code| {
+        let mut chars = code.chars();
+        chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && code.len() <= 64
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    });
+    let code = closed.unwrap_or("unknown");
+    if code != "cancelled" {
+        crate::feedback::note_failure(&thread.thread_id, name, code);
+    }
 }
 
 /// `clampedPositiveInt` arguments: a larger value decodes as the maximum.

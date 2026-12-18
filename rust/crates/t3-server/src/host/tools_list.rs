@@ -75,7 +75,7 @@ fn merge_mcp_servers(
     merged
 }
 
-fn transport_summary(transport: &Value) -> String {
+pub(crate) fn transport_summary(transport: &Value) -> String {
     if transport["type"] == "stdio" {
         std::iter::once(transport["command"].as_str().unwrap_or_default())
             .chain(

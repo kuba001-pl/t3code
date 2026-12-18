@@ -241,13 +241,18 @@ pub struct Reconcile {
     pub thread_id: String,
     pub command_id: String,
     pub events: Vec<Event>,
+    pub effects: Vec<super::sink::Effect>,
 }
 
 /// `ProviderRuntimeRecoveryService.reconcileProjection`, reduced to what this server starts: runs
 /// left mid-flight are cancelled with their open work, their pending requests end, active
 /// provider threads go idle, live sessions are recorded as stopped, and each run says why it
 /// ended. At startup the previous process left them; at shutdown this one is leaving them.
-pub fn reconcile(connection: &Connection, trigger: Trigger) -> rusqlite::Result<Vec<Reconcile>> {
+pub fn reconcile(
+    connection: &Connection,
+    trigger: Trigger,
+    settings: &serde_json::Map<String, Value>,
+) -> rusqlite::Result<Vec<Reconcile>> {
     let now = now_iso();
     let payloads = |sql: &str, key: &str| -> rusqlite::Result<Vec<Value>> {
         let mut statement = connection.prepare(sql)?;
@@ -283,6 +288,19 @@ pub fn reconcile(connection: &Connection, trigger: Trigger) -> rusqlite::Result<
     };
     let mut out = Vec::new();
     for thread_id in threads {
+        let command_id = format!(
+            "command:runtime-reconcile:{}:{thread_id}:{now}",
+            trigger.name()
+        );
+        // Decided on the projection this reconcile is about to end.
+        let effects = match trigger {
+            Trigger::Startup => {
+                super::restart::continuation_effect(connection, &thread_id, &command_id, settings)?
+                    .into_iter()
+                    .collect()
+            }
+            Trigger::Shutdown => Vec::new(),
+        };
         let mut events = Vec::new();
         let mut lost = super::background_note::LostWork::load(connection, &thread_id)?;
         // Nodes of requests answered by a message stay open, with their cards.
@@ -365,6 +383,28 @@ pub fn reconcile(connection: &Connection, trigger: Trigger) -> rusqlite::Result<
             .iter()
             .filter_map(|run| str_field(run, "id").map(str::to_owned))
             .collect();
+        // Delegated task rows, items and nodes stay open: the child settles them.
+        let tasks = super::delegation::subagents(connection, &thread_id).unwrap_or_default();
+        let app_owned = |task: &Value| {
+            task["origin"] == "app_owned"
+                && (!task["childThreadId"].is_null() || task.get("remoteChild").is_some())
+        };
+        let mut delegated_nodes: std::collections::HashSet<String> = tasks
+            .iter()
+            .filter(|task| app_owned(task))
+            .filter_map(|task| str_field(task, "id").map(str::to_owned))
+            .collect();
+        for item in payloads(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = ?1 AND type = 'subagent' AND status IN ('pending', 'running', 'waiting')",
+            &thread_id,
+        )? {
+            if super::background_note::is_app_owned_delegation(&item)
+                && let Some(id) = str_field(&item, "subagentId")
+            {
+                delegated_nodes.insert(id.to_owned());
+            }
+        }
         for run in runs {
             let run_id = str_field(&run, "id").unwrap_or_default().to_owned();
             let instance = str_field(&run, "providerInstanceId").map(str::to_owned);
@@ -397,7 +437,10 @@ pub fn reconcile(connection: &Connection, trigger: Trigger) -> rusqlite::Result<
                 &run_id,
             )? {
                 let id = str_field(&node, "id").map(str::to_owned);
-                if id.as_ref().is_some_and(|id| message_nodes.contains(id)) {
+                if id
+                    .as_ref()
+                    .is_some_and(|id| message_nodes.contains(id) || delegated_nodes.contains(id))
+                {
                     continue;
                 }
                 events.push(tag(
@@ -439,6 +482,19 @@ pub fn reconcile(connection: &Connection, trigger: Trigger) -> rusqlite::Result<
                 if node
                     .as_ref()
                     .is_some_and(|node| message_nodes.contains(node))
+                    || super::background_note::is_app_owned_delegation(&item)
+                    // Link, feedback and handoff cards wait on the user and answer by message.
+                    || matches!(
+                        str_field(&item, "type"),
+                        Some("link_request" | "feedback_request" | "handoff_request")
+                    )
+                    // The orchestrator queues a steer the provider never reported reading.
+                    || (item["type"] == "user_message"
+                        && item["status"] == "pending"
+                        && matches!(
+                            str_field(&item, "inputIntent"),
+                            Some("steer" | "promoted_queued_to_steer")
+                        ))
                 {
                     continue;
                 }
@@ -493,6 +549,32 @@ pub fn reconcile(connection: &Connection, trigger: Trigger) -> rusqlite::Result<
                 root.as_deref(),
             ));
         }
+        // Blocking waits die with their turn; child results wake the parent's continuation as
+        // async tasks.
+        for mut task in tasks {
+            let Some(run_id) = str_field(&task, "runId").map(str::to_owned) else {
+                continue;
+            };
+            if task["origin"] != "app_owned"
+                || !cut_runs.contains(&run_id)
+                || task["completionWake"] != "settled_only"
+                || !super::delivery::work_active(str_field(&task, "status").unwrap_or_default())
+            {
+                continue;
+            }
+            let node = str_field(&task, "id").map(str::to_owned);
+            let driver = str_field(&task, "driver").map(str::to_owned);
+            let instance = str_field(&task, "providerInstanceId").map(str::to_owned);
+            task["completionWake"] = json!("always");
+            task["updatedAt"] = json!(now);
+            events.push(
+                Event::new(&thread_id, "subagent.updated", &now, task)
+                    .run(Some(&run_id))
+                    .node(node.as_deref())
+                    .driver(driver.as_deref())
+                    .instance(instance.as_deref()),
+            );
+        }
         events.extend(lost.cancel_stale_items(connection, &thread_id, &cut_runs, &now)?);
         for mut provider_thread in payloads(
             "SELECT payload_json FROM orchestration_v2_projection_provider_threads
@@ -537,14 +619,12 @@ pub fn reconcile(connection: &Connection, trigger: Trigger) -> rusqlite::Result<
             );
         }
         events.extend(lost.note_events(&thread_id, &now));
-        if !events.is_empty() {
+        if !events.is_empty() || !effects.is_empty() {
             out.push(Reconcile {
-                command_id: format!(
-                    "command:runtime-reconcile:{}:{thread_id}:{now}",
-                    trigger.name()
-                ),
+                command_id,
                 thread_id,
                 events,
+                effects,
             });
         }
     }
@@ -742,6 +822,13 @@ pub async fn run(orchestrator: Arc<Orchestrator>) {
     let owner = format!("rust-worker:{}", ids::uuid());
     loop {
         loop {
+            if orchestrator
+                .engine
+                .stopping
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return;
+            }
             let owner = owner.clone();
             let claimed = orchestrator
                 .engine
@@ -859,6 +946,9 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
             start_run(&orchestrator, &effect.thread_id, run_id, will_retry).await
         }
         "provider-turn.steer" => execute_steer(&orchestrator, &effect).await,
+        "provider-runtime.continue" => {
+            super::restart::continue_restarted_run(&orchestrator, &effect.thread_id, payload).await
+        }
         "runtime-request.respond" => orchestrator
             .providers
             .respond(
