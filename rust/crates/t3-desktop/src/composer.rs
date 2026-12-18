@@ -1232,14 +1232,13 @@ impl Composer {
                                 .flex()
                                 .flex_1()
                                 .min_w_0()
-                                .items_baseline()
                                 .gap_1()
                                 .whitespace_nowrap()
+                                .line_height(px(24.))
                                 .child(
                                     div()
                                         .flex_none()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .line_height(px(24.))
                                         .text_color(theme.foreground)
                                         .child(title),
                                 )
