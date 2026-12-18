@@ -270,7 +270,10 @@ pub fn hooks_off_env(names: &[String], env: &mut Vec<(String, String)>) {
     env.retain(|(k, _)| k != "GIT_CONFIG_COUNT");
     for (offset, name) in names.iter().enumerate() {
         let index = start + offset;
-        env.push((format!("GIT_CONFIG_KEY_{index}"), format!("hook.{name}.enabled")));
+        env.push((
+            format!("GIT_CONFIG_KEY_{index}"),
+            format!("hook.{name}.enabled"),
+        ));
         env.push((format!("GIT_CONFIG_VALUE_{index}"), "false".to_owned()));
     }
     env.push((

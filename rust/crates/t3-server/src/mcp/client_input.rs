@@ -108,7 +108,8 @@ impl InputSlot {
 
     /// Whether a handler asked for input this call; such a call is retried and counted then.
     pub fn has_request(&self) -> bool {
-        self.input().is_some_and(|input| locked(&input.request).is_some())
+        self.input()
+            .is_some_and(|input| locked(&input.request).is_some())
     }
 
     /// The `input_required` a handler left, which then answers the call.
@@ -231,7 +232,12 @@ fn sent_state(request_state: &str) -> (String, Option<String>) {
 }
 
 /// `accepted`: ends request `id` and reads the client's "accept" for it.
-fn accepted(state: &SharedState, caller: &Caller, id: Option<&str>, for_state: Option<&str>) -> Approval {
+fn accepted(
+    state: &SharedState,
+    caller: &Caller,
+    id: Option<&str>,
+    for_state: Option<&str>,
+) -> Approval {
     let Some(thread) = &caller.thread else {
         return Approval::Accepted;
     };
@@ -280,7 +286,11 @@ pub async fn ask_approval(
         return Approval::Unavailable;
     };
     // The request is a form. A client that names no mode takes forms; one naming only URLs does not.
-    let Some(elicitation) = input.capabilities.get("elicitation").filter(|e| e.is_object()) else {
+    let Some(elicitation) = input
+        .capabilities
+        .get("elicitation")
+        .filter(|e| e.is_object())
+    else {
         return Approval::Unavailable;
     };
     if elicitation.get("form").is_none() && elicitation.get("url").is_some() {

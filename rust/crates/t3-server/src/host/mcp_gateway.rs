@@ -20,11 +20,7 @@ static REFERENCE: LazyLock<regex::Regex> = LazyLock::new(|| {
 /// The string values of a transport that may name variables, as paths into it.
 fn reference_sites(transport: &Value) -> Vec<Vec<Value>> {
     let mut sites: Vec<Vec<Value>> = Vec::new();
-    let list = |key: &str| {
-        transport[key]
-            .as_array()
-            .map_or(0, Vec::len)
-    };
+    let list = |key: &str| transport[key].as_array().map_or(0, Vec::len);
     if transport["type"] == "stdio" {
         sites.push(vec![json!("command")]);
         for at in 0..list("args") {
@@ -352,7 +348,9 @@ pub async fn server_icons(settings: &Map<String, Value>) -> Value {
                     return None;
                 }
                 let url = transport["url"].as_str().unwrap_or_default();
-                super::server_icons::icon_for(url).await.map(|icon| (name, icon))
+                super::server_icons::icon_for(url)
+                    .await
+                    .map(|icon| (name, icon))
             })
             .buffered(4)
             .collect()

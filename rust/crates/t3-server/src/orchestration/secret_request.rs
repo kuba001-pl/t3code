@@ -120,7 +120,8 @@ pub fn decide_record(connection: &Connection, command: &Value, now: &str) -> Res
                     awake["snoozedUntil"] = Value::Null;
                     awake["snoozedAt"] = Value::Null;
                     awake["updatedAt"] = json!(now);
-                    let thread_instance = str_field(&awake, "providerInstanceId").map(str::to_owned);
+                    let thread_instance =
+                        str_field(&awake, "providerInstanceId").map(str::to_owned);
                     events.push(
                         Event::new(thread_id, "thread.unsnoozed", now, awake)
                             .instance(thread_instance.as_deref()),

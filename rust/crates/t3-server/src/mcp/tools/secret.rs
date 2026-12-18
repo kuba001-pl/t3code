@@ -46,7 +46,9 @@ pub fn failure_message(reason: &str) -> &'static str {
         "load_failed" => "Could not load the secret request.",
         "not_found" => "This secret request no longer exists.",
         "already_answered" => "This secret request was already answered.",
-        "fields_mismatch" => "This request asks for different values. Update the app and try again.",
+        "fields_mismatch" => {
+            "This request asks for different values. Update the app and try again."
+        }
         "agent_stopped" => "The agent that asked has stopped, so this secret can't be used.",
         "store_failed" => "Could not store the secret.",
         "reference_unreadable" => "Could not read the secret from the secret provider.",
@@ -133,8 +135,12 @@ async fn wait_for_answer(
     run_id: &str,
     node_id: &str,
 ) -> Result<Waited, Value> {
-    let unreadable =
-        |message: String| failure("orchestration_error", &format!("Unable to read the secret request: {message}"));
+    let unreadable = |message: String| {
+        failure(
+            "orchestration_error",
+            &format!("Unable to read the secret request: {message}"),
+        )
+    };
     let close = || async {
         card.record("cancelled").await.map_err(|message| {
             failure(
@@ -151,9 +157,9 @@ async fn wait_for_answer(
         let runs = read_runs(state, thread_id).await?;
         let current = runs.iter().find(|run| run["id"] == run_id);
         let live = current.filter(|run| !terminal(run["status"].as_str().unwrap_or_default()));
-        if let Some(item) = item.filter(|item| {
-            item["type"] == "secret_request" && item["secretStatus"] != "pending"
-        }) {
+        if let Some(item) = item
+            .filter(|item| item["type"] == "secret_request" && item["secretStatus"] != "pending")
+        {
             let status = item["secretStatus"].as_str().unwrap_or_default();
             if status != "cancelled" {
                 return Ok(Waited::Answered(status.to_owned()));
@@ -408,7 +414,10 @@ fn answer_values(item: &Value, answer: &Value) -> Option<Vec<(Option<String>, St
             .map(str::to_owned)
     };
     let Some(fields) = item["fields"].as_array() else {
-        return answer.get("secret").and_then(trimmed).map(|v| vec![(None, v)]);
+        return answer
+            .get("secret")
+            .and_then(trimmed)
+            .map(|v| vec![(None, v)]);
     };
     let values = answer.get("values")?.as_object()?;
     if values.len() != fields.len() {
@@ -449,7 +458,8 @@ pub async fn answer_pending(
             let stored = (|| {
                 let name = store_name(&field_ref(&secrets, thread_id, item_id, field.as_deref())?);
                 if store.get(&name)?.is_none() {
-                    let encoded = json!({"projectId": project_id, "value": value, "savedAt": saved_at});
+                    let encoded =
+                        json!({"projectId": project_id, "value": value, "savedAt": saved_at});
                     store.set(&name, encoded.to_string().as_bytes())?;
                 }
                 std::io::Result::Ok(())
@@ -460,7 +470,11 @@ pub async fn answer_pending(
             }
         }
     }
-    let status = if values.is_some() { "saved" } else { "declined" };
+    let status = if values.is_some() {
+        "saved"
+    } else {
+        "declined"
+    };
     let mut command = json!({
         "type": "secret_request.record",
         "commandId": format!("secret-request:{item_id}:{status}"),
@@ -491,7 +505,9 @@ pub async fn answer_pending(
         return Ok(());
     }
     // The wait may have closed the card; unrecorded answers go, because no one receives their refs.
-    let card = read_card(state, item_id).await.map_err(|_| "record_failed")?;
+    let card = read_card(state, item_id)
+        .await
+        .map_err(|_| "record_failed")?;
     if card.is_some_and(|card| card["type"] == "secret_request" && card["secretStatus"] != "saved")
     {
         remove_answered(&secrets, thread_id, item);
@@ -583,8 +599,7 @@ async fn save_to_file(
     let dir = secrets.join("files");
     let store = SecretStore::new(secrets.clone());
     let deliver = |field: Option<&str>| -> Result<String, &'static str> {
-        let name =
-            field_ref(&secrets, thread_id, item_id, field).map_err(|_| "store_failed")?;
+        let name = field_ref(&secrets, thread_id, item_id, field).map_err(|_| "store_failed")?;
         let file = dir.join(&name);
         // The stored value goes only after the file is complete, so a failed write can retry.
         if !file.exists() {

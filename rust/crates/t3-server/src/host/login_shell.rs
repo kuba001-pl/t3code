@@ -15,7 +15,10 @@ const DEBUG_TRAP_SHELLS: [&str; 5] = ["bash", "zsh", "sh", "ksh", "ksh93"];
 const PRINTENV_LOOKUP: &str = "/bin/sh -c 'command -v printenv || { [ -n \"$1\" ] && PATH=\"$1\" command -v printenv; } || printf %s /usr/bin/printenv' t3";
 
 fn trim_non_empty(value: Option<&str>) -> Option<String> {
-    value.map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned)
+    value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
 }
 
 /// `readUserLoginShell`: the account's shell from the password database.
@@ -171,7 +174,8 @@ fn extract_value(output: &str, name: &str) -> Option<String> {
         let found = rest[search..].find(&end)? + search;
         let before_newline = rest[..found].ends_with('\n');
         let after = &rest[found + end.len()..];
-        if before_newline && (after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n"))
+        if before_newline
+            && (after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n"))
         {
             let cut = if rest[..found].ends_with("\r\n") {
                 found - 2
@@ -204,7 +208,11 @@ async fn read_output(shell: &str, names: &[String]) -> Option<String> {
         let mut text = String::new();
         let _ = stdout.read_to_string(&mut text).await;
         let status = child.wait().await.ok()?;
-        Some(if status.success() { text } else { String::new() })
+        Some(if status.success() {
+            text
+        } else {
+            String::new()
+        })
     };
     tokio::time::timeout(TIMEOUT, run).await.ok().flatten()
 }

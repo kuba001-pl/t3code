@@ -96,7 +96,10 @@ impl SuffixTrie {
     fn suffix<'a>(&self, hostname: &'a str) -> (&'a str, bool) {
         let mask = ICANN | PRIVATE;
         if let Some((node, _, end)) = self.walk(hostname, self.exceptions_root, mask) {
-            return (hostname.get(end + 1..).unwrap_or_default(), self.flags[node] != 0);
+            return (
+                hostname.get(end + 1..).unwrap_or_default(),
+                self.flags[node] != 0,
+            );
         }
         if let Some((node, start, _)) = self.walk(hostname, self.rules_root, mask) {
             return (&hostname[start..], self.flags[node] != 0);
@@ -263,14 +266,20 @@ async fn image(client: &reqwest::Client, address: &str) -> Option<String> {
     None
 }
 
-static CACHE: LazyLock<Mutex<HashMap<String, (Instant, Option<String>)>>> =
-    LazyLock::new(Default::default);
+/// When each address was looked up, and the icon it had.
+type IconCache = HashMap<String, (Instant, Option<String>)>;
+
+static CACHE: LazyLock<Mutex<IconCache>> = LazyLock::new(Default::default);
 
 /// `iconFor` without a sign-in: a data URL for the server at this address, or none.
 pub async fn icon_for(url: &str) -> Option<String> {
     let key = format!("public\n{url}");
     if let Some((at, icon)) = CACHE.lock().expect("icon cache").get(&key) {
-        let ttl = if icon.is_none() { MISSING_TTL } else { FOUND_TTL };
+        let ttl = if icon.is_none() {
+            MISSING_TTL
+        } else {
+            FOUND_TTL
+        };
         if at.elapsed() < ttl {
             return icon.clone();
         }
@@ -286,7 +295,10 @@ pub async fn icon_for(url: &str) -> Option<String> {
         }
         None
     };
-    let icon = tokio::time::timeout(LOOKUP_TIMEOUT, lookup).await.ok().flatten();
+    let icon = tokio::time::timeout(LOOKUP_TIMEOUT, lookup)
+        .await
+        .ok()
+        .flatten();
     CACHE
         .lock()
         .expect("icon cache")
@@ -301,10 +313,9 @@ mod tests {
     /// Node's `faviconCandidates` for the same addresses (`tests/fixtures/favicon_candidates.json`).
     #[test]
     fn favicon_candidates_match_node() {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../tests/fixtures/favicon_candidates.json"
-        ))
-        .unwrap();
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/favicon_candidates.json"))
+                .unwrap();
         for case in fixture.as_array().unwrap() {
             let url = case["url"].as_str().unwrap();
             let expected: Vec<String> = serde_json::from_value(case["candidates"].clone()).unwrap();

@@ -613,7 +613,9 @@ fn check_stateless(headers: &HeaderMap, message: &Value) -> Result<(), (StatusCo
     };
     let method = message.get("method").and_then(Value::as_str);
     let cancellation = method == Some("notifications/cancelled") && message.get("id").is_none();
-    let meta = message["params"].get("_meta").filter(|meta| meta.is_object());
+    let meta = message["params"]
+        .get("_meta")
+        .filter(|meta| meta.is_object());
     let claim = meta.and_then(|meta| meta.get(PROTOCOL_META));
     if !cancellation && !claim.is_some_and(Value::is_string) {
         return invalid("Required request metadata is missing");
@@ -672,10 +674,11 @@ async fn handle(State(state): State<SharedState>, headers: HeaderMap, body: Stri
         .get("_meta")
         .is_some_and(|meta| meta.get(PROTOCOL_META).is_some());
     let is_initialize = method == Some("initialize") && reply_id != Value::Null;
-    let stateless =
-        claimed || (!is_initialize && protocol_header == Some(STATELESS_PROTOCOL));
+    let stateless = claimed || (!is_initialize && protocol_header == Some(STATELESS_PROTOCOL));
     let is_response = method.is_none()
-        && id.as_ref().is_some_and(|id| !id.is_object() && !id.is_array() && !id.is_boolean())
+        && id
+            .as_ref()
+            .is_some_and(|id| !id.is_object() && !id.is_array() && !id.is_boolean())
         && message.get("result").is_some() != message.get("error").is_some();
 
     if stateless {
