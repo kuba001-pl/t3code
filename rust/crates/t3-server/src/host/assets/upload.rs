@@ -247,6 +247,7 @@ pub async fn store_upload(
                 return Err((409, "Attachment already uploaded.".into()));
             }
         }
+        crate::provider::document_text::ensure(&final_path).await;
         Ok(())
     }
     .await;

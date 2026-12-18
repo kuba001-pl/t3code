@@ -888,6 +888,10 @@ impl Orchestrator {
         {
             self.ensure_launch_worktree(&thread_id).await?;
         }
+        // A start still opening its session gives up the thread lock rather than finishing first.
+        if let Command::RunInterrupt { run_id, .. } = &command {
+            self.providers.starts.cancel(run_id);
+        }
         let lock = self.engine.thread_lock(&thread_id);
         let _guard = lock.lock().await;
         let owned = OwnedCommand {

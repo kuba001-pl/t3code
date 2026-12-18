@@ -785,10 +785,20 @@ async fn start_run(
     run_id: &str,
     will_retry: bool,
 ) -> Result<(), String> {
+    let starts = &orchestrator.providers.starts;
+    let cancelled = starts.begin(run_id);
     let lock = orchestrator.engine.thread_lock(thread_id);
     let _guard = lock.lock().await;
-    let Err(error) = orchestrator.providers.start_turn(run_id).await else {
-        return Ok(());
+    let started = tokio::select! {
+        biased;
+        () = cancelled.notified() => Err(crate::provider::ProviderError::StartCancelled),
+        result = orchestrator.providers.start_turn(run_id) => result,
+    };
+    starts.end(run_id);
+    // A cancelled start leaves the run starting; the interrupt waiting on the lock settles it.
+    let error = match started {
+        Ok(()) | Err(crate::provider::ProviderError::StartCancelled) => return Ok(()),
+        Err(error) => error,
     };
     let message = error.to_string();
     let failure = match error {

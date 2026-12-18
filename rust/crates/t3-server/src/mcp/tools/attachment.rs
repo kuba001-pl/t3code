@@ -169,13 +169,14 @@ pub async fn send(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
     let command_id = access::new_command_id();
     let message_id = command_id.clone();
     let dir = state.config.attachments_dir();
-    let claimed = {
+    let mut claimed = {
         let (dir, thread, attachments) = (dir.clone(), thread_id.clone(), attachments.clone());
         tokio::task::spawn_blocking(move || claim::claim_pending(&dir, &thread, &attachments))
             .await
             .map_err(|_| access::unavailable())?
             .map_err(|error| failure("orchestration_error", &error.0))?
     };
+    claim::ensure_extracts(&mut claimed.claimed_paths).await;
     let steerable = super::send::steerable_run(state, &thread_id).await?;
     let dispatch_mode = match &steerable {
         Some(run) => json!({"type": "steer_active", "targetRunId": run["id"]}),

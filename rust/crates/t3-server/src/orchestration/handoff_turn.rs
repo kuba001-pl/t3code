@@ -548,6 +548,168 @@ pub fn delivered_item_ids(
         .collect()
 }
 
+/// The runs `prepareRetryHandoff` retries: earlier runs on this provider thread that never got
+/// to the provider (failed or interrupted before a turn was accepted, or cancelled with the
+/// prompt dropped).
+fn missed_runs<'a>(records: &'a Records, run: &Value) -> Vec<&'a Value> {
+    let run_ordinal = run["ordinal"].as_i64().unwrap_or(0);
+    let provider_thread_id = str_field(run, "providerThreadId");
+    let delivered = records.accepted_attempt_ids();
+    let dropped: HashSet<&str> = records
+        .provider_turns
+        .iter()
+        .filter(|turn| turn["promptDropped"] == json!(true))
+        .filter_map(|turn| str_field(turn, "runAttemptId"))
+        .collect();
+    records
+        .runs
+        .iter()
+        .filter(|source| {
+            let active = str_field(source, "activeAttemptId").unwrap_or_default();
+            source["ordinal"].as_i64().unwrap_or(0) < run_ordinal
+                && str_field(source, "providerThreadId") == provider_thread_id
+                && match str_field(source, "status") {
+                    Some("failed" | "interrupted") => true,
+                    Some("cancelled") => dropped.contains(active),
+                    _ => false,
+                }
+                && !delivered.contains(active)
+        })
+        .collect()
+}
+
+fn ids_of(runs: &[&Value]) -> Vec<String> {
+    runs.iter()
+        .filter_map(|source| str_field(source, "id").map(str::to_owned))
+        .collect()
+}
+
+/// `prepareRetryHandoff(...).handoffs`: the missed runs' history not yet settled on
+/// `loaded_native`, as one `delta_since_target_last_seen` handoff aimed at this run.
+pub fn retry_handoff(
+    connection: &Connection,
+    records: &Records,
+    run: &Value,
+    loaded_native: Option<&str>,
+    now: &str,
+) -> rusqlite::Result<Option<Value>> {
+    let thread_id = str_field(run, "threadId").unwrap_or_default();
+    let provider_thread_id = str_field(run, "providerThreadId").unwrap_or_default();
+    let instance = str_field(run, "providerInstanceId").unwrap_or_default();
+    let missed = missed_runs(records, run);
+    let (Some(first), Some(last)) = (missed.first(), missed.last()) else {
+        return Ok(None);
+    };
+    let covered: HashSet<&str> = records
+        .handoffs
+        .iter()
+        .filter(|handoff| {
+            str_field(handoff, "toProviderThreadId") == Some(provider_thread_id)
+                && str_field(&handoff["delivery"], "nativeThreadId") == loaded_native
+                && str_field(&handoff["delivery"], "status") != Some("pending")
+        })
+        .flat_map(|handoff| {
+            let delivery = &handoff["delivery"];
+            delivery["itemIds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(delivery["omittedItemIds"].as_array().into_iter().flatten())
+                .filter_map(Value::as_str)
+        })
+        .collect();
+    let items: Vec<Value> = history(connection, thread_id, Some(&ids_of(&missed)))?
+        .into_iter()
+        .filter(|item| {
+            !covered.contains(str_field(item, "id").unwrap_or_default())
+                && handoff::historical_message(item).is_some()
+        })
+        .collect();
+    if items.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(handoff::prepare_provider_handoff(
+        &ProviderHandoff {
+            id: handoff_id(thread_id, instance, instance),
+            thread_id,
+            source_thread_id: None,
+            target_run_id: str_field(run, "id").unwrap_or_default(),
+            transfer_id: Value::Null,
+            from_provider_thread_ids: vec![provider_thread_id.to_owned()],
+            to_provider_thread_id: provider_thread_id,
+            covered: (
+                first["ordinal"].as_i64().unwrap_or(0),
+                last["ordinal"].as_i64().unwrap_or(0),
+            ),
+            strategy: "delta_since_target_last_seen",
+            created_at: now,
+        },
+        &items,
+        &records.runs,
+    )))
+}
+
+/// `prepareRetryHandoff(...).attachments`: history is text only, so a missed run's images ride
+/// on prompts until a later run's prompt is accepted. Slash commands and a missed run's own
+/// accepted attempt (which predates its unsent input) do not count as that prompt.
+pub fn missed_attachments(
+    connection: &Connection,
+    records: &Records,
+    run: &Value,
+) -> rusqlite::Result<Vec<Value>> {
+    let missed = missed_runs(records, run);
+    if missed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let missed_ids = ids_of(&missed);
+    let provider_thread_id = str_field(run, "providerThreadId");
+    let delivered = records.accepted_attempt_ids();
+    let mut last_prompt = 0;
+    for attempt in &records.attempts {
+        let (Some(attempt_id), Some(run_id)) =
+            (str_field(attempt, "id"), str_field(attempt, "runId"))
+        else {
+            continue;
+        };
+        if str_field(attempt, "providerThreadId") != provider_thread_id
+            || !delivered.contains(attempt_id)
+            || missed_ids.iter().any(|id| id == run_id)
+        {
+            continue;
+        }
+        let Some(source) = records.run(run_id) else {
+            continue;
+        };
+        let message = match str_field(source, "userMessageId") {
+            Some(message_id) => super::sink::read_payload(
+                connection,
+                "orchestration_v2_projection_messages",
+                "message_id",
+                message_id,
+            )?,
+            None => None,
+        };
+        if message.is_some_and(|message| {
+            handoff::is_slash_command(
+                str_field(&message, "role").unwrap_or_default(),
+                str_field(&message, "text").unwrap_or_default(),
+            )
+        }) {
+            continue;
+        }
+        last_prompt = last_prompt.max(source["ordinal"].as_i64().unwrap_or(0));
+    }
+    let thread_id = str_field(run, "threadId").unwrap_or_default();
+    Ok(history(connection, thread_id, Some(&missed_ids))?
+        .into_iter()
+        .filter(|item| {
+            str_field(item, "type") == Some("user_message")
+                && str_field(item, "runId").is_some_and(|id| records.ordinal_of(id) > last_prompt)
+        })
+        .flat_map(|item| item["attachments"].as_array().cloned().unwrap_or_default())
+        .collect())
+}
+
 /// `latestNativeContextUsage`: the newest token report of an accepted turn on this native thread.
 fn latest_native_usage<'a>(
     records: &'a Records,

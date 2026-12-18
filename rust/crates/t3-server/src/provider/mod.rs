@@ -11,11 +11,13 @@ pub mod acp;
 pub mod acp_adapter;
 pub mod acp_flavor;
 pub(crate) mod acp_registry;
+pub(crate) mod acp_registry_install;
 pub(crate) mod acp_registry_manage;
 pub mod attachments;
 pub(crate) mod auth;
 pub(crate) mod auth_flow;
 pub mod child;
+pub mod document_text;
 mod rollback;
 pub use rollback::RollbackTarget;
 pub mod claude;
@@ -50,6 +52,7 @@ mod prompt_commands;
 pub mod reconfigure;
 mod registry_auth;
 pub(crate) mod setup;
+pub(crate) mod start_cancel;
 pub mod status;
 mod status_advisory;
 mod status_cursor;
@@ -101,6 +104,9 @@ pub enum ProviderError {
     /// start" item (`provider-thread-load-failure`).
     #[error("{0}")]
     ThreadLoad(String),
+    /// An interrupt cancelled the start before it reached the running transition.
+    #[error("The run was interrupted before its provider start.")]
+    StartCancelled,
 }
 
 fn failed(message: impl Into<String>) -> ProviderError {
@@ -254,6 +260,8 @@ pub struct Providers {
     pub suggestions: Arc<suggestions::PromptSuggestions>,
     /// Sign-in controllers by instance (`ProviderAuthService`).
     pub(crate) auth: auth::AuthControllers,
+    /// Run starts an interrupt can still cancel.
+    pub(crate) starts: start_cancel::Starts,
 }
 
 /// The steering message `providerTurnControl.steer` hands an adapter
@@ -391,8 +399,24 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
         .optional()?
         .and_then(|payload| parse_payload(&payload).ok())
         .unwrap_or(Value::Null);
-    let attachments = attachments::of_message(&message);
     let raw_text = str_field(&message, "text").unwrap_or_default().to_owned();
+    let mut attachments = attachments::of_message(&message);
+    let own_attachments = attachments.len();
+    // A missed run's images ride ahead of this prompt's (`prepareRetryHandoff`).
+    if !crate::orchestration::handoff::is_slash_command("user", &raw_text) {
+        let records = crate::orchestration::handoff_turn::Records::load(connection, &thread_id)?;
+        let mut missed: Vec<Value> =
+            crate::orchestration::handoff_turn::missed_attachments(connection, &records, &run)?
+                .into_iter()
+                .filter(|missed| {
+                    !attachments
+                        .iter()
+                        .any(|current| current["id"] == missed["id"])
+                })
+                .collect();
+        missed.append(&mut attachments);
+        attachments = missed;
+    }
     let context_records = message["context"]["records"]
         .as_array()
         .cloned()
@@ -404,7 +428,7 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
     // A turn asked for a result is told its shape and how to hand it back.
     let text = match run.get("outputSchema").filter(|schema| schema.is_object()) {
         Some(schema)
-            if !crate::orchestration::output::is_provider_command(&raw_text, attachments.len()) =>
+            if !crate::orchestration::output::is_provider_command(&raw_text, own_attachments) =>
         {
             format!(
                 "{text}\n\n{}",
@@ -640,6 +664,7 @@ impl Providers {
             closing: AtomicBool::new(false),
             suggestions: Arc::default(),
             auth: auth::AuthControllers::default(),
+            starts: start_cancel::Starts::default(),
         }
     }
 

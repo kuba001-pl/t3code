@@ -94,7 +94,8 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
         | "server.setAcpRegistryProvider"
         | "server.disableAcpRegistryProvider"
         | "server.logoutAcpRegistry"
-        | "server.uninstallAcpRegistryManagedBinary" => ("providers:manage", Kind::Unary),
+        | "server.uninstallAcpRegistryManagedBinary"
+        | "server.prepareAcpRegistryAgent" => ("providers:manage", Kind::Unary),
         _ => return None,
     })
 }
@@ -212,6 +213,25 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
         "server.searchAcpRegistry" => {
             let caches = state.orchestrator.engine.config.caches_dir();
             match crate::provider::acp_registry::search(&caches, &payload).await {
+                Ok(value) => success(value),
+                Err(error) => Reply::Exit(fail(error)),
+            }
+        }
+        "server.prepareAcpRegistryAgent" => {
+            let agent_id = payload["agentId"].as_str().unwrap_or_default().trim();
+            if !crate::provider::acp_registry::matches_id(agent_id) {
+                return Reply::Exit(die(
+                    "Expected a string matching the RegExp ^[a-z0-9][a-z0-9._-]*$\n  at [\"agentId\"]",
+                ));
+            }
+            let config = &state.orchestrator.engine.config;
+            match crate::provider::acp_registry_install::prepare(
+                &config.base_dir,
+                &config.caches_dir(),
+                &payload,
+            )
+            .await
+            {
                 Ok(value) => success(value),
                 Err(error) => Reply::Exit(fail(error)),
             }
@@ -854,7 +874,7 @@ async fn launch_thread(state: &SharedState, payload: Value) -> Reply {
     if let Some(message) = launch.initial_message.as_mut() {
         message.extra.remove("senderThreadId");
     }
-    let claimed = match claim_launch_attachments(state, &mut launch) {
+    let claimed = match claim_launch_attachments(state, &mut launch).await {
         Ok(claimed) => claimed,
         Err(error) => {
             return Reply::Exit(fail(json!({
@@ -931,7 +951,7 @@ async fn launch_thread(state: &SharedState, payload: Value) -> Reply {
 
 /// `ThreadMessageIntake.launchThread`: the first message's pending uploads, claimed for the
 /// thread before it is created.
-fn claim_launch_attachments(
+async fn claim_launch_attachments(
     state: &SharedState,
     launch: &mut t3_protocol::commands::ThreadLaunch,
 ) -> Result<Vec<std::path::PathBuf>, crate::host::assets::claim::ClaimError> {
@@ -944,12 +964,13 @@ fn claim_launch_attachments(
         .iter()
         .filter_map(|attachment| serde_json::to_value(attachment).ok())
         .collect();
-    let claimed = crate::host::assets::claim::prepare_launch(
+    let mut claimed = crate::host::assets::claim::prepare_launch(
         &state.config.attachments_dir(),
         thread_id.as_deref(),
         &mut attachments,
         message.extra.get_mut("context"),
     )?;
+    crate::host::assets::claim::ensure_extracts(&mut claimed).await;
     if !claimed.is_empty() {
         message.attachments = attachments
             .into_iter()
