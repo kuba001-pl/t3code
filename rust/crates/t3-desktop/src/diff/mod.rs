@@ -7,7 +7,7 @@
 //! polls: the diff refreshes when the panel shows (at most every 10s), when a turn captures a
 //! checkpoint, and on Refresh.
 
-mod header;
+pub mod header;
 pub mod patch;
 mod tree;
 pub mod view;
@@ -287,6 +287,9 @@ pub struct DiffPanel {
     pending_reveals: HashMap<String, (usize, Reveal)>,
     pub hovered_file: Option<usize>,
     tree_folds: HashSet<String>,
+    /// A pull request's Code tab (`PullRequestCodeTab`): the patch from
+    /// `/api/pull-requests/diff` instead of the thread's turns or Git scopes.
+    pub pull_request: Option<Value>,
     selected_tree_path: Option<String>,
     tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -367,6 +370,7 @@ impl DiffPanel {
             pending_reveals: HashMap::new(),
             hovered_file: None,
             tree_folds: HashSet::new(),
+            pull_request: None,
             selected_tree_path: None,
             tasks: Vec::new(),
             _subscriptions: subscriptions,
@@ -399,6 +403,9 @@ impl DiffPanel {
     // ----- what is shown ---------------------------------------------------------------------
 
     fn thread_key(&self, cx: &App) -> Option<String> {
+        if let Some(reference) = &self.pull_request {
+            return Some(format!("pr:{reference}"));
+        }
         match &self.session.read(cx).selection {
             Selection::Thread(id) => Some(id.clone()),
             Selection::Draft(project) => Some(format!("draft:{project}")),
@@ -491,6 +498,13 @@ impl DiffPanel {
 
     /// `diffSelection` and `selectedTurn`.
     pub fn resolved(&self, cx: &App) -> Resolved {
+        if self.pull_request.is_some() {
+            return Resolved::Turn {
+                run: "pull-request".into(),
+                count: 0,
+                latest: false,
+            };
+        }
         let remembered = self.thread_choice(cx).base;
         let latest = self.turns.first();
         let turn = |turn: &Turn| Resolved::Turn {
@@ -535,6 +549,9 @@ impl DiffPanel {
 
     /// The scope a loaded diff belongs to (`collapseScopeKey` plus what the request read).
     fn load_key(&self, cx: &mut App) -> Option<String> {
+        if let Some(reference) = &self.pull_request {
+            return Some(format!("pr:{reference}"));
+        }
         let thread = self.thread_key(cx)?;
         let cwd = self.cwd(cx)?;
         let whitespace = self.ignore_whitespace(cx);
@@ -668,6 +685,10 @@ impl DiffPanel {
             },
         });
         self.rebuild(cx);
+        if let Some(reference) = self.pull_request.clone() {
+            self.load_pull_request(generation, resolved, reference, cx);
+            return;
+        }
         let Some(client) = self.session.read(cx).client().cloned() else {
             self.fail(generation, "Not connected.".into(), cx);
             return;
@@ -706,6 +727,49 @@ impl DiffPanel {
                 match result {
                     Some(Ok(value)) => this.loaded_value(generation, &resolved, value, cx),
                     Some(Err(error)) => this.fail(generation, error_text(&error), cx),
+                    None => this.fail(generation, "The request was cancelled.".into(), cx),
+                }
+                this.tasks.retain(|task| !task.is_ready());
+            });
+        }));
+    }
+
+    /// Shows a pull request's diff instead of the thread's (`PullRequestCodeTab`).
+    pub fn show_pull_request(&mut self, reference: Value, cx: &mut Context<Self>) {
+        self.pull_request = Some(reference);
+        self.visible = true;
+        self.load(false, cx);
+    }
+
+    /// `POST /api/pull-requests/diff`: the patch, cut by the host past its size limit.
+    fn load_pull_request(
+        &mut self,
+        generation: u64,
+        resolved: Resolved,
+        reference: Value,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((base, token)) = self.session.read(cx).media().cloned() else {
+            self.fail(generation, "Not connected.".into(), cx);
+            return;
+        };
+        let request = bridge::spawn(async move {
+            t3_client::http::post_json(&base, &token, "/api/pull-requests/diff", &reference)
+                .await
+                .map_err(|error| error.to_string())
+        });
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Some(Ok(value)) => {
+                        let mut diff = value["patch"].as_str().unwrap_or_default().to_owned();
+                        if value["truncated"] == json!(true) {
+                            diff.push_str(patch::TRUNCATED_MARKER);
+                        }
+                        this.loaded_value(generation, &resolved, json!({ "diff": diff }), cx);
+                    }
+                    Some(Err(error)) => this.fail(generation, error.into(), cx),
                     None => this.fail(generation, "The request was cancelled.".into(), cx),
                 }
                 this.tasks.retain(|task| !task.is_ready());
@@ -1316,7 +1380,7 @@ impl DiffPanel {
 
     // ----- derived ---------------------------------------------------------------------------
 
-    fn all_entries(&self) -> &[Entry] {
+    pub fn all_entries(&self) -> &[Entry] {
         self.loaded.as_ref().map_or(&[], |loaded| &loaded.entries)
     }
 
@@ -1731,13 +1795,17 @@ impl DiffPanel {
             return Self::message("Select a thread to inspect turn diffs.", theme);
         }
         let resolved = self.resolved(cx);
-        if matches!(self.choice(cx), Choice::Turn(_)) && self.turns.is_empty() {
+        if self.pull_request.is_none()
+            && matches!(self.choice(cx), Choice::Turn(_))
+            && self.turns.is_empty()
+        {
             return Self::message("No completed turns yet.", theme);
         }
         let Some(loaded) = self.loaded.as_ref() else {
             return Self::message("No patch available for this selection.", theme);
         };
         let loading_label = match &resolved {
+            Resolved::Turn { .. } if self.pull_request.is_some() => "Loading pull request diff...",
             Resolved::Turn { .. } => "Loading checkpoint diff...",
             Resolved::Git {
                 kind: GitKind::Unstaged,

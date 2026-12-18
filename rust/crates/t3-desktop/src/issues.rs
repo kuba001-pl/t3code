@@ -14,8 +14,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::text::TextView;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext, ClickEvent, Context, ElementId, Entity, FocusHandle, FontWeight,
-    Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
+    AnyElement, AppContext, ClickEvent, Context, ElementId, Entity, FocusHandle, FontWeight, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
     SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, deferred, div,
     px,
 };
@@ -362,7 +362,14 @@ impl IssuesView {
             "send" => self.send_comment(window, cx),
             "link" => self.open_picker(window, cx),
             "link-pick" => {
-                if let Some(id) = self.picker_threads(cx).get(rest.parse().unwrap_or(0)) {
+                let query = self
+                    .picker
+                    .as_ref()
+                    .map(|input| input.read(cx).value().to_string())
+                    .unwrap_or_default();
+                if let Some(id) =
+                    thread_rows(self.session.read(cx), &query).get(rest.parse().unwrap_or(0))
+                {
                     let id = id.0.clone();
                     self.link_thread(id, cx);
                 }
@@ -458,47 +465,6 @@ impl IssuesView {
         cx.notify();
     }
 
-    /// `ThreadLinkPicker`'s rows: the active threads matching the search, newest first.
-    fn picker_threads(&self, cx: &App) -> Vec<(String, String, String)> {
-        let query = self
-            .picker
-            .as_ref()
-            .map(|input| input.read(cx).value().trim().to_lowercase())
-            .unwrap_or_default();
-        let session = self.session.read(cx);
-        let mut threads: Vec<_> = session
-            .shell
-            .threads
-            .values()
-            .filter(|thread| thread.extra.get("archivedAt").is_none_or(Value::is_null))
-            .map(|thread| {
-                let project = session
-                    .shell
-                    .projects
-                    .iter()
-                    .find(|project| project.id == thread.project_id)
-                    .map(|project| project.title.clone())
-                    .unwrap_or_default();
-                (
-                    thread.id.clone(),
-                    thread.title.clone(),
-                    project,
-                    thread.updated_at.clone(),
-                )
-            })
-            .filter(|(_, title, project, _)| {
-                query.is_empty()
-                    || title.to_lowercase().contains(&query)
-                    || project.to_lowercase().contains(&query)
-            })
-            .collect();
-        threads.sort_by(|a, b| b.3.cmp(&a.3));
-        threads
-            .into_iter()
-            .map(|(id, title, project, _)| (id, title, project))
-            .collect()
-    }
-
     /// `thread.issue.link` (`source: "manual"`), then the linked-thread count re-reads.
     fn link_thread(&mut self, thread_id: String, cx: &mut Context<Self>) {
         let (Some(reference), Some(detail), Some(client)) = (
@@ -560,7 +526,7 @@ fn failed(title: &str, detail: String, cx: &mut Context<IssuesView>) {
     cx.notify();
 }
 
-fn uuid_v4() -> String {
+pub(crate) fn uuid_v4() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
@@ -648,7 +614,7 @@ pub fn label_chip(label: &Value, large: bool, theme: &Theme) -> Option<gpui_kit:
 }
 
 /// `color-mix(in srgb, a p%, b)`.
-fn mix_srgb(a: Hsla, b: Hsla, p: f32) -> Hsla {
+pub(crate) fn mix_srgb(a: Hsla, b: Hsla, p: f32) -> Hsla {
     let a = a.to_rgb();
     let b = b.to_rgb();
     gpui_kit::Rgba {
@@ -698,7 +664,7 @@ pub fn page_button(
 }
 
 /// A 24px ghost icon button (`size="icon-xs" variant="ghost"`).
-fn icon_button(
+pub(crate) fn icon_button(
     id: impl Into<ElementId>,
     icon_name: &'static str,
     label: &'static str,
@@ -719,7 +685,7 @@ fn icon_button(
         .child(icon(icon_name, px(14.), theme.muted_foreground))
 }
 
-fn dot(theme: &Theme) -> gpui_kit::Div {
+pub(crate) fn dot(theme: &Theme) -> gpui_kit::Div {
     div()
         .flex_none()
         .text_color(theme.muted_foreground.opacity(0.5))
@@ -727,7 +693,7 @@ fn dot(theme: &Theme) -> gpui_kit::Div {
 }
 
 /// `PullRequestActorLabel`: avatar, then the login in medium foreground.
-fn actor(login: &str, theme: &Theme) -> gpui_kit::Div {
+pub(crate) fn actor(login: &str, theme: &Theme) -> gpui_kit::Div {
     div()
         .flex()
         .flex_none()
@@ -742,7 +708,7 @@ fn actor(login: &str, theme: &Theme) -> gpui_kit::Div {
         )
 }
 
-fn markdown(id: impl Into<ElementId>, text: &str, theme: &Theme) -> AnyElement {
+pub(crate) fn markdown(id: impl Into<ElementId>, text: &str, theme: &Theme) -> AnyElement {
     div()
         .w_full()
         .min_w_0()
@@ -758,7 +724,7 @@ fn markdown(id: impl Into<ElementId>, text: &str, theme: &Theme) -> AnyElement {
 }
 
 /// `pullRequestReactionEmoji`.
-fn reaction_emoji(content: &str) -> &'static str {
+pub(crate) fn reaction_emoji(content: &str) -> &'static str {
     match content {
         "thumbs-up" => "👍",
         "thumbs-down" => "👎",
@@ -773,7 +739,7 @@ fn reaction_emoji(content: &str) -> &'static str {
 }
 
 /// `ReactionBar`: the pills, then the add-reaction pill.
-fn reactions(id: &str, list: &Value, theme: &Theme) -> gpui_kit::Div {
+pub(crate) fn reactions(id: &str, list: &Value, theme: &Theme) -> gpui_kit::Div {
     let pill = |key: String| {
         div()
             .id(ElementId::Name(key.into()))
@@ -2213,130 +2179,166 @@ impl IssuesView {
             )
             .into_any_element()
     }
+}
 
-    /// `ThreadLinkPicker` in a dialog: search, then the active threads.
-    fn picker_dialog(
-        &self,
-        theme: &Theme,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let input = self.picker.clone()?;
-        let threads = self.picker_threads(cx);
-        let rows: Vec<AnyElement> = threads
-            .iter()
-            .enumerate()
-            .map(|(index, (id, title, project))| {
-                let id = id.clone();
-                let hover = theme.accent;
-                div()
-                    .id(("link-thread", index))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .h(px(32.))
-                    .px_2()
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(hover))
-                    .on_click(cx.listener(move |this, _, _, cx| this.link_thread(id.clone(), cx)))
-                    .child(icon("message-square", px(16.), theme.muted_foreground))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .text_color(theme.foreground)
-                            .child(title.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(project.clone()),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-        let empty = rows.is_empty();
-        let viewport = window.viewport_size();
-        // The dialog covers the window, sidebar included (`DialogPopup` renders at the root).
-        let overlay = div()
-            .id("issue-link-backdrop")
-            .w(viewport.width)
-            .h(viewport.height)
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(crate::ui::backdrop(theme))
-            .on_mouse_down(
-                gpui_kit::MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.picker = None;
-                    cx.notify();
-                }),
+/// `ThreadLinkPicker`'s rows: the active threads matching the search, newest first.
+pub(crate) fn thread_rows(session: &Session, query: &str) -> Vec<(String, String, String)> {
+    let query = query.trim().to_lowercase();
+    let mut threads: Vec<_> = session
+        .shell
+        .threads
+        .values()
+        .filter(|thread| thread.extra.get("archivedAt").is_none_or(Value::is_null))
+        .map(|thread| {
+            let project = session
+                .shell
+                .projects
+                .iter()
+                .find(|project| project.id == thread.project_id)
+                .map(|project| project.title.clone())
+                .unwrap_or_default();
+            (
+                thread.id.clone(),
+                thread.title.clone(),
+                project,
+                thread.updated_at.clone(),
             )
-            .child(
-                popup(theme)
-                    .id("issue-link-picker")
-                    .w(px(448.))
-                    .rounded(RADIUS_2XL)
-                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        if event.keystroke.key == "escape" {
-                            this.picker = None;
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px(px(18.))
-                            .h(px(48.))
-                            .text_sm()
-                            .child(icon("search", px(16.), theme.muted_foreground))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&input).appearance(false).px_0()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px_2()
-                            .pb_2()
-                            .max_h(px(320.))
-                            .flex()
-                            .flex_col()
-                            .when(empty, |list| {
-                                list.child(
-                                    div()
-                                        .py_6()
-                                        .text_center()
-                                        .text_sm()
-                                        .text_color(theme.foreground)
-                                        .child("No active threads found."),
-                                )
-                            })
-                            .children(rows),
-                    ),
-            );
-        Some(
-            deferred(
-                gpui_kit::anchored()
-                    .position(gpui_kit::point(px(0.), px(0.)))
-                    .child(overlay),
-            )
-            .with_priority(2)
-            .into_any_element(),
+        })
+        .filter(|(_, title, project, _)| {
+            query.is_empty()
+                || title.to_lowercase().contains(&query)
+                || project.to_lowercase().contains(&query)
+        })
+        .collect();
+    threads.sort_by(|a, b| b.3.cmp(&a.3));
+    threads
+        .into_iter()
+        .map(|(id, title, project, _)| (id, title, project))
+        .collect()
+}
+
+/// `ThreadLinkPicker` in a dialog: search, then the active threads.
+pub(crate) fn link_picker<T: 'static>(
+    session: &Entity<Session>,
+    input: &Entity<InputState>,
+    theme: &Theme,
+    window: &Window,
+    cx: &mut Context<T>,
+    on_pick: fn(&mut T, String, &mut Context<T>),
+    on_close: fn(&mut T, &mut Context<T>),
+) -> AnyElement {
+    let threads = thread_rows(session.read(cx), &input.read(cx).value());
+    let rows: Vec<AnyElement> = threads
+        .iter()
+        .enumerate()
+        .map(|(index, (id, title, project))| {
+            let id = id.clone();
+            let hover = theme.accent;
+            div()
+                .id(("link-thread", index))
+                .flex()
+                .items_center()
+                .gap_2()
+                .h(px(32.))
+                .px_2()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .on_click(cx.listener(move |this, _, _, cx| on_pick(this, id.clone(), cx)))
+                .child(icon("message-square", px(16.), theme.muted_foreground))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(theme.foreground)
+                        .child(title.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(project.clone()),
+                )
+                .into_any_element()
+        })
+        .collect();
+    let empty = rows.is_empty();
+    let viewport = window.viewport_size();
+    // The dialog covers the window, sidebar included (`DialogPopup` renders at the root).
+    let overlay = div()
+        .id("issue-link-backdrop")
+        .w(viewport.width)
+        .h(viewport.height)
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(crate::ui::backdrop(theme))
+        .on_mouse_down(
+            gpui_kit::MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                on_close(this, cx);
+                cx.notify();
+            }),
         )
-    }
+        .child(
+            popup(theme)
+                .id("issue-link-picker")
+                .w(px(448.))
+                .rounded(RADIUS_2XL)
+                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        on_close(this, cx);
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px(px(18.))
+                        .h(px(48.))
+                        .text_sm()
+                        .child(icon("search", px(16.), theme.muted_foreground))
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&input).appearance(false).px_0()),
+                        ),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .pb_2()
+                        .max_h(px(320.))
+                        .flex()
+                        .flex_col()
+                        .when(empty, |list| {
+                            list.child(
+                                div()
+                                    .py_6()
+                                    .text_center()
+                                    .text_sm()
+                                    .text_color(theme.foreground)
+                                    .child("No active threads found."),
+                            )
+                        })
+                        .children(rows),
+                ),
+        );
+    deferred(
+        gpui_kit::anchored()
+            .position(gpui_kit::point(px(0.), px(0.)))
+            .child(overlay),
+    )
+    .with_priority(2)
+    .into_any_element()
 }
 
 /// `issueEventSentence`; a reference names its source after the sentence.
@@ -2433,7 +2435,17 @@ impl Render for IssuesView {
             .when(panel, |page| {
                 page.child(self.panel(width, &theme, now, window, cx))
             })
-            .children(self.picker_dialog(&theme, window, cx))
+            .children(self.picker.clone().map(|input| {
+                link_picker(
+                    &self.session,
+                    &input,
+                    &theme,
+                    window,
+                    cx,
+                    |this, id, cx| this.link_thread(id, cx),
+                    |this, _| this.picker = None,
+                )
+            }))
     }
 }
 

@@ -2,9 +2,10 @@
 //! pull requests in the inbox groups (Authored, Review requested, Others), searched on the server,
 //! with "Load more pull requests" carrying on from the hosts' cursors.
 //!
-//! Not ported: the detail panel and its tabs (summary, code, timeline, review guide), the stack
-//! menu, row actions, the filter chips beyond state, saved views, and the stats batch
-//! (`pullRequests.listStats`).
+//! A picked row opens the detail panel (`crate::pr_detail`) beside the list.
+//!
+//! Not ported: the stack menu, row actions, the filter chips beyond state, saved views, and the
+//! stats batch (`pullRequests.listStats`).
 
 use std::time::Duration;
 
@@ -62,6 +63,9 @@ pub struct PullRequestsView {
     menu_focus: FocusHandle,
     over_trigger: bool,
     selected: Option<String>,
+    /// The picked pull request's panel, kept while hidden so reopening keeps its place.
+    detail: Option<Entity<crate::pr_detail::PrDetail>>,
+    panel_open: bool,
     scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -102,6 +106,8 @@ impl PullRequestsView {
             menu_focus: cx.focus_handle(),
             over_trigger: false,
             selected: None,
+            detail: None,
+            panel_open: false,
             scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
         };
@@ -317,8 +323,14 @@ impl PullRequestsView {
                     .flat_map(|(_, rows)| rows)
                     .nth(rest.parse().unwrap_or(0))
                 {
-                    self.selected = Some(entry_key(&entry));
-                    cx.notify();
+                    self.open(entry, window, cx);
+                }
+            }
+            // `detail <verb> <arg>`: drives the open panel (`PrDetail::automation`).
+            "detail" => {
+                if let Some(detail) = self.detail.clone() {
+                    let (verb, arg) = rest.split_once(' ').unwrap_or((rest, ""));
+                    detail.update(cx, |detail, cx| detail.automation(verb, arg, window, cx));
                 }
             }
             "menu" => {
@@ -336,6 +348,45 @@ impl PullRequestsView {
             "more" => self.load_more(cx),
             _ => {}
         }
+    }
+
+    /// Opens the row's pull request in the panel (`PullRequestDetailPanel`).
+    fn open(&mut self, entry: Value, window: &mut Window, cx: &mut Context<Self>) {
+        let key = entry_key(&entry);
+        self.selected = Some(key.clone());
+        self.panel_open = true;
+        let current = self
+            .detail
+            .as_ref()
+            .is_some_and(|detail| detail.read(cx).reference.key() == key);
+        if !current && let Some(reference) = crate::pr_detail::PrRef::of(&entry) {
+            let session = self.session.clone();
+            let detail = cx.new(|cx| {
+                crate::pr_detail::PrDetail::new(session, reference, Some(entry), None, window, cx)
+            });
+            cx.subscribe(&detail, |this, detail, event, cx| match event {
+                crate::pr_detail::PrDetailEvent::Close => {
+                    this.panel_open = false;
+                    cx.notify();
+                }
+                crate::pr_detail::PrDetailEvent::ToggleMaximized => {
+                    detail.update(cx, |detail, cx| {
+                        detail.maximized = !detail.maximized;
+                        cx.notify();
+                    });
+                    cx.notify();
+                }
+            })
+            .detach();
+            self.detail = Some(detail);
+        }
+        cx.notify();
+    }
+
+    fn panel_width(&self, window: &Window) -> gpui_kit::Pixels {
+        let total = window.viewport_size().width;
+        let available = total - crate::theme::SIDEBAR_WIDTH;
+        (total / 2.).min(available - px(360.)).max(px(280.))
     }
 
     fn toggle_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
@@ -650,10 +701,10 @@ impl PullRequestsView {
             .cursor_pointer()
             .when(selected, |row| row.bg(theme.accent))
             .when(!selected, |row| row.hover(move |style| style.bg(hover)))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.selected = Some(key.clone());
-                cx.notify();
-            }))
+            .on_click({
+                let entry = entry.clone();
+                cx.listener(move |this, _, window, cx| this.open(entry.clone(), window, cx))
+            })
             .child(
                 div()
                     .flex()
@@ -777,8 +828,13 @@ fn entry_key(entry: &Value) -> String {
 }
 
 impl Render for PullRequestsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
+        let panel = self.detail.clone().filter(|_| self.panel_open);
+        let maximized = panel
+            .as_ref()
+            .is_some_and(|detail| detail.read(cx).maximized);
+        let panel_width = self.panel_width(window);
         let now = crate::time::now();
         let groups = self.groups();
         let loaded = self.answers.iter().any(Option::is_some);
@@ -822,10 +878,12 @@ impl Render for PullRequestsView {
             .collect();
         let empty = loaded && sections.is_empty();
         let more = self.more();
-        div()
+        let list = div()
             .flex()
             .flex_col()
-            .size_full()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .bg(theme.background)
             .font_family(crate::assets::UI_FONT)
             .child(
@@ -843,18 +901,42 @@ impl Render for PullRequestsView {
                             .text_color(theme.foreground)
                             .child("Pull requests"),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(28.))
-                            .child(icon(
-                                "panel-right",
-                                px(16.),
-                                theme.muted_foreground.opacity(0.5),
-                            )),
-                    ),
+                    .when(panel.is_none(), |header| {
+                        let available = self.detail.is_some();
+                        let hover = theme.accent;
+                        header.child(
+                            div()
+                                .id("prs-panel-toggle")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(28.))
+                                .rounded(RADIUS)
+                                .when(available, |button| {
+                                    button
+                                        .cursor_pointer()
+                                        .hover(move |style| style.bg(hover))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.panel_open = true;
+                                            cx.notify();
+                                        }))
+                                })
+                                .tooltip(tip(if available {
+                                    "Toggle right panel"
+                                } else {
+                                    "Select a pull request first"
+                                }))
+                                .child(icon(
+                                    "panel-right",
+                                    px(16.),
+                                    if available {
+                                        theme.muted_foreground
+                                    } else {
+                                        theme.muted_foreground.opacity(0.5)
+                                    },
+                                )),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -910,6 +992,23 @@ impl Render for PullRequestsView {
                                 )
                             }),
                     ),
-            )
+            );
+        div()
+            .flex()
+            .size_full()
+            .bg(theme.background)
+            .when(!maximized, |page| page.child(list))
+            .when_some(panel, |page, panel| {
+                page.child(
+                    div()
+                        .flex_none()
+                        .h_full()
+                        .when(maximized, |slot| slot.flex_1())
+                        .when(!maximized, |slot| slot.w(panel_width))
+                        .border_l_1()
+                        .border_color(theme.border)
+                        .child(panel),
+                )
+            })
     }
 }

@@ -26,7 +26,7 @@ pub fn pressed_bg(theme: &Theme) -> Hsla {
     }
 }
 
-fn segmented_track(theme: &Theme) -> Hsla {
+pub fn segmented_track(theme: &Theme) -> Hsla {
     if theme.is_dark() {
         gpui_kit::white().opacity(0.044)
     } else {
@@ -34,7 +34,7 @@ fn segmented_track(theme: &Theme) -> Hsla {
     }
 }
 
-fn segmented_active(theme: &Theme) -> Hsla {
+pub fn segmented_active(theme: &Theme) -> Hsla {
     if theme.is_dark() {
         gpui_kit::white().opacity(0.078)
     } else {
@@ -1002,13 +1002,30 @@ pub fn render(
                 .with_priority(1)
             }),
         );
-    let mut left = div()
-        .flex()
-        .flex_1()
-        .min_w_0()
-        .items_center()
-        .gap_3()
-        .child(scope_trigger);
+    let pr_mode = panel.pull_request.is_some();
+    let mut left = div().flex().flex_1().min_w_0().items_center().gap_3();
+    if pr_mode {
+        // `PullRequestCodeTab`'s header: the commit scope, then the file count.
+        let files = panel.all_entries().len();
+        left = left
+            .child(
+                xs_button("pr-commits", "All commits".into(), false, false, theme)
+                    .tooltip(tip("Showing every commit")),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(if files == 1 {
+                        "1 file".to_owned()
+                    } else {
+                        format!("{files} files")
+                    }),
+            );
+    } else {
+        left = left.child(scope_trigger);
+    }
     if let Some(sha) = &commit_sha {
         left = left.child(
             div()
@@ -1240,9 +1257,16 @@ pub fn render(
         .items_center()
         .justify_between()
         .gap_2()
-        .h(px(28.))
-        .mb_3()
-        .px_2()
+        .map(|row| {
+            if pr_mode {
+                row.h(px(40.))
+                    .px_4()
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.6))
+            } else {
+                row.h(px(28.)).mb_3().px_2()
+            }
+        })
         .child(left)
         .child(right)
         .into_any_element()

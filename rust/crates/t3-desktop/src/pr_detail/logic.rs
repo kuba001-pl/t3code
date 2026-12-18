@@ -1,0 +1,503 @@
+//! The detail's derived state (`pullRequestDetail.logic.ts`, `pullRequestPresentation.tsx`): the
+//! checks summary, the header's primary control, review outcomes, the Summary's conversation
+//! items and the Timeline's events.
+
+use serde_json::Value;
+
+fn instant(iso: &str) -> i64 {
+    crate::time::parse_iso_ms(iso).unwrap_or(0)
+}
+
+fn status(check: &Value) -> &str {
+    check["status"].as_str().unwrap_or("neutral")
+}
+
+/// `classifyPullRequestChecks`.
+pub fn checks_state(checks: &[Value]) -> Option<&'static str> {
+    if checks.is_empty() {
+        return None;
+    }
+    if checks
+        .iter()
+        .any(|c| matches!(status(c), "failure" | "cancelled"))
+    {
+        return Some("failing");
+    }
+    if checks
+        .iter()
+        .any(|c| matches!(status(c), "pending" | "action-required"))
+    {
+        return Some("pending");
+    }
+    Some("passing")
+}
+
+/// `isWorkflowApprovalCheck`: an action-required check that links to an Actions run.
+pub fn is_workflow_approval(check: &Value) -> bool {
+    status(check) == "action-required"
+        && check["url"].as_str().is_some_and(|url| {
+            url.split("/actions/runs/").nth(1).is_some_and(|rest| {
+                let digits = rest.chars().take_while(char::is_ascii_digit).count();
+                digits > 0 && matches!(rest[digits..].chars().next(), None | Some('/'))
+            })
+        })
+}
+
+/// `summarizePullRequestChecks`.
+pub fn checks_summary(checks: &[Value]) -> String {
+    if checks.is_empty() {
+        return "No checks reported".into();
+    }
+    let total = checks.len();
+    let count = |states: &[&str]| {
+        checks
+            .iter()
+            .filter(|c| states.contains(&status(c)))
+            .count()
+    };
+    let workflows = checks.iter().filter(|c| is_workflow_approval(c)).count();
+    let others = count(&["action-required"]) - workflows;
+    let failed = count(&["failure", "cancelled"]);
+    let pending = count(&["pending"]);
+    let passed = count(&["success"]);
+    let plural =
+        |n: usize, one: &str, other: &str| format!("{n} {}", if n == 1 { one } else { other });
+    if failed > 0 {
+        format!("{failed} of {total} failing")
+    } else if workflows > 0 && others > 0 {
+        format!(
+            "{} and {} awaiting action",
+            plural(workflows, "workflow", "workflows"),
+            plural(others, "check", "checks")
+        )
+    } else if workflows > 0 {
+        format!(
+            "{} awaiting approval",
+            plural(workflows, "workflow", "workflows")
+        )
+    } else if others > 0 {
+        format!("{} awaiting action", plural(others, "check", "checks"))
+    } else if pending > 0 {
+        format!("{pending} of {total} running")
+    } else if passed == total {
+        "All checks passed".into()
+    } else {
+        format!("{passed} of {total} passing")
+    }
+}
+
+/// `pullRequestCheckStatusLabel`.
+pub fn check_label(check: &Value) -> &'static str {
+    if is_workflow_approval(check) {
+        return "Awaiting approval";
+    }
+    match status(check) {
+        "pending" => "Running",
+        "action-required" => "Awaiting action",
+        "success" => "Passed",
+        "failure" => "Failed",
+        "cancelled" => "Cancelled",
+        "skipped" => "Skipped",
+        _ => "Neutral",
+    }
+}
+
+/// `resolvePullRequestPrimaryControl`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Primary {
+    Merged,
+    Closed,
+    Resolve,
+    Ready,
+    AutoMergeArmed,
+    EnableAutoMerge,
+    Merge,
+}
+
+pub fn primary_control(
+    detail: &Value,
+    can: impl Fn(&str) -> bool,
+    has_merge_method: bool,
+) -> Option<Primary> {
+    match detail["state"].as_str() {
+        Some("merged") => return Some(Primary::Merged),
+        Some("closed") => return Some(Primary::Closed),
+        _ => {}
+    }
+    if detail["mergeability"].as_str() == Some("conflicting") {
+        return Some(Primary::Resolve);
+    }
+    if detail["isDraft"].as_bool() == Some(true) {
+        return can("ready").then_some(Primary::Ready);
+    }
+    if detail["autoMergeEnabled"].as_bool() == Some(true) {
+        return Some(Primary::AutoMergeArmed);
+    }
+    if !has_merge_method {
+        return None;
+    }
+    let checks = detail["checks"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut state = checks_state(checks);
+    if state != Some("failing") && checks.iter().any(|c| status(c) == "action-required") {
+        state = Some("pending");
+    }
+    if detail["autoMergeEnabled"].as_bool() == Some(false)
+        && state.is_some_and(|state| state != "passing")
+        && can("enable-auto-merge")
+    {
+        return Some(Primary::EnableAutoMerge);
+    }
+    can("merge").then_some(Primary::Merge)
+}
+
+pub fn merge_method_label(method: &str) -> &'static str {
+    match method {
+        "squash" => "Squash and merge",
+        "rebase" => "Rebase and merge",
+        "fast-forward" => "Fast-forward merge",
+        _ => "Merge",
+    }
+}
+
+/// `AUTO_MERGE_LABELS`.
+pub fn auto_merge_label(method: &str) -> &'static str {
+    match method {
+        "squash" => "Auto-merge (squash and merge)",
+        "rebase" => "Auto-merge (rebase and merge)",
+        "fast-forward" => "Auto-merge (fast-forward merge)",
+        _ => "Auto-merge (merge)",
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Approved,
+    ChangesRequested,
+    Dismissed,
+}
+
+impl Outcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Outcome::Approved => "Approved",
+            Outcome::ChangesRequested => "Changes requested",
+            Outcome::Dismissed => "Review dismissed",
+        }
+    }
+}
+
+/// `pullRequestReviewOutcome`.
+pub fn outcome(review_state: &Value) -> Option<Outcome> {
+    let state = review_state
+        .as_str()?
+        .trim()
+        .to_lowercase()
+        .replace('_', "-");
+    match state.as_str() {
+        "approved" => Some(Outcome::Approved),
+        "changes-requested" => Some(Outcome::ChangesRequested),
+        "dismissed" => Some(Outcome::Dismissed),
+        _ => None,
+    }
+}
+
+fn newest_commit_at(commits: &[Value]) -> Option<i64> {
+    commits
+        .iter()
+        .filter_map(|c| c["committedDate"].as_str())
+        .filter_map(crate::time::parse_iso_ms)
+        .max()
+}
+
+/// `latestPullRequestReviewOutcomes`: each reviewer's latest verdict, dismissed ones dropped.
+pub fn latest_outcomes(comments: &[Value], commits: &[Value]) -> Vec<(Value, Outcome, bool)> {
+    let newest = newest_commit_at(commits);
+    let mut latest: Vec<(String, Value, Outcome, String)> = Vec::new();
+    for comment in comments {
+        let Some(outcome) = outcome(&comment["reviewState"]) else {
+            continue;
+        };
+        let login = comment["author"]["login"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("ghost:{}", comment["id"]));
+        let at = comment["createdAt"].as_str().unwrap_or_default().to_owned();
+        match latest.iter_mut().find(|entry| entry.0 == login) {
+            Some(entry) if instant(&entry.3) > instant(&at) => {}
+            Some(entry) => *entry = (login, comment["author"].clone(), outcome, at),
+            None => latest.push((login, comment["author"].clone(), outcome, at)),
+        }
+    }
+    latest
+        .into_iter()
+        .filter(|entry| entry.2 != Outcome::Dismissed)
+        .map(|(_, actor, outcome, at)| {
+            let stale = newest.is_some_and(|newest| instant(&at) < newest);
+            (actor, outcome, stale)
+        })
+        .collect()
+}
+
+/// `visibleBody`: marker-only bodies are empty.
+pub fn visible_body(body: &str) -> Option<String> {
+    let mut stripped = String::new();
+    let mut rest = body;
+    while let Some(start) = rest.find("<!--") {
+        stripped.push_str(&rest[..start]);
+        match rest[start..].find("-->") {
+            Some(end) => rest = &rest[start + end + 3..],
+            None => {
+                rest = "";
+            }
+        }
+    }
+    stripped.push_str(rest);
+    if stripped.trim().is_empty() {
+        return None;
+    }
+    let trimmed = body.trim_end();
+    let start = trimmed
+        .find(|c: char| !c.is_whitespace())
+        .map(|first| {
+            trimmed[..first]
+                .rfind('\n')
+                .map_or(0, |newline| newline + 1)
+        })
+        .unwrap_or(0);
+    Some(trimmed[start..].to_owned())
+}
+
+/// `PullRequestConversationItem`: a loose comment, or a review thread with its replies.
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub id: String,
+    pub created_at: String,
+    pub root: Value,
+    pub replies: Vec<Value>,
+    pub thread: Option<Value>,
+}
+
+impl Item {
+    pub fn comments(&self) -> impl Iterator<Item = &Value> {
+        std::iter::once(&self.root).chain(self.replies.iter())
+    }
+
+    /// `isPullRequestCommentFinished` for the item's root.
+    pub fn finished(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(|thread| thread["isResolved"].as_bool() == Some(true))
+            || outcome(&self.root["reviewState"]) == Some(Outcome::Dismissed)
+    }
+}
+
+/// `pullRequestConversationItems`.
+pub fn conversation_items(comments: &[Value], threads: &[Value]) -> Vec<Item> {
+    let mut claimed = std::collections::HashSet::new();
+    let mut thread_items = Vec::new();
+    for thread in threads {
+        let mut ordered: Vec<Value> = thread["comments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|comment| {
+                comments
+                    .iter()
+                    .find(|c| c["id"] == comment["id"])
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let mut comment = comment.clone();
+                        comment["kind"] = "review-comment".into();
+                        comment["path"] = thread["path"].clone();
+                        comment["reviewState"] = Value::Null;
+                        comment
+                    })
+            })
+            .collect();
+        ordered.sort_by_key(|c| instant(c["createdAt"].as_str().unwrap_or_default()));
+        let Some(root) = ordered.first().cloned() else {
+            continue;
+        };
+        for comment in &ordered {
+            claimed.insert(comment["id"].to_string());
+        }
+        thread_items.push(Item {
+            id: thread["id"].as_str().unwrap_or_default().to_owned(),
+            created_at: root["createdAt"].as_str().unwrap_or_default().to_owned(),
+            root,
+            replies: ordered[1..].to_vec(),
+            thread: Some(thread.clone()),
+        });
+    }
+    thread_items.sort_by_key(|item| instant(&item.created_at));
+    let mut items = Vec::new();
+    let mut pending = thread_items.into_iter().peekable();
+    for comment in comments {
+        if claimed.contains(&comment["id"].to_string()) {
+            continue;
+        }
+        let at = comment["createdAt"].as_str().unwrap_or_default();
+        while pending
+            .peek()
+            .is_some_and(|item| instant(&item.created_at) < instant(at))
+        {
+            items.extend(pending.next());
+        }
+        items.push(Item {
+            id: comment["id"].as_str().unwrap_or_default().to_owned(),
+            created_at: at.to_owned(),
+            root: comment.clone(),
+            replies: Vec::new(),
+            thread: None,
+        });
+    }
+    items.extend(pending);
+    items
+}
+
+/// `filterPullRequestConversationItems`.
+pub fn filter_items(items: &[Item], bots: bool, resolved: bool) -> Vec<Item> {
+    items
+        .iter()
+        .filter(|item| {
+            item.comments().any(|comment| {
+                let verdict = matches!(
+                    outcome(&comment["reviewState"]),
+                    Some(Outcome::Approved | Outcome::ChangesRequested)
+                );
+                (bots || comment["author"]["isBot"].as_bool() != Some(true) || verdict)
+                    && (resolved || !item.finished())
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// A Timeline row (`PullRequestTimelineEvent`, grouped by `groupPullRequestTimelineConversations`).
+#[derive(Clone, Debug)]
+pub enum Event {
+    Opened { at: String, actor: Value },
+    Merged { at: String },
+    Closed { at: String },
+    Commit(Value),
+    Comment(Value),
+    Thread(Item),
+}
+
+impl Event {
+    fn at(&self) -> &str {
+        match self {
+            Event::Opened { at, .. } | Event::Merged { at } | Event::Closed { at } => at,
+            Event::Commit(commit) => commit["committedDate"].as_str().unwrap_or_default(),
+            Event::Comment(comment) => comment["createdAt"].as_str().unwrap_or_default(),
+            Event::Thread(item) => &item.created_at,
+        }
+    }
+}
+
+pub enum Row {
+    Event(Event),
+    Comments(Vec<Value>),
+}
+
+/// `buildPullRequestTimeline` (newest first) then grouped, oldest first when asked.
+pub fn timeline(detail: &Value, activity: &Value, newest_first: bool) -> Vec<Row> {
+    let comments = activity["comments"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let threads = activity["reviewThreads"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut events = vec![Event::Opened {
+        at: detail["createdAt"].as_str().unwrap_or_default().to_owned(),
+        actor: detail["author"].clone(),
+    }];
+    events.extend(
+        activity["commits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .cloned()
+            .map(Event::Commit),
+    );
+    for item in conversation_items(comments, threads) {
+        events.push(if item.thread.is_some() {
+            Event::Thread(item)
+        } else {
+            Event::Comment(item.root)
+        });
+    }
+    if let Some(at) = detail["mergedAt"].as_str() {
+        events.push(Event::Merged { at: at.to_owned() });
+    } else if let Some(at) = detail["closedAt"].as_str() {
+        events.push(Event::Closed { at: at.to_owned() });
+    }
+    events.sort_by_key(|event| std::cmp::Reverse(instant(event.at())));
+    if !newest_first {
+        events.reverse();
+    }
+    let mut rows: Vec<Row> = Vec::new();
+    for event in events {
+        match event {
+            Event::Comment(comment) if outcome(&comment["reviewState"]).is_none() => {
+                if let Some(Row::Comments(group)) = rows.last_mut() {
+                    group.push(comment);
+                } else {
+                    rows.push(Row::Comments(vec![comment]));
+                }
+            }
+            event => rows.push(Row::Event(event)),
+        }
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn checks_summaries_follow_the_web() {
+        let check = |status: &str, url: Option<&str>| json!({ "status": status, "url": url });
+        let failing = [
+            check("failure", None),
+            check("success", None),
+            check("action-required", None),
+        ];
+        assert_eq!(checks_summary(&failing), "1 of 3 failing");
+        assert_eq!(checks_state(&failing), Some("failing"));
+        let approval = [check(
+            "action-required",
+            Some("https://github.com/a/b/actions/runs/12"),
+        )];
+        assert_eq!(checks_summary(&approval), "1 workflow awaiting approval");
+        assert_eq!(check_label(&approval[0]), "Awaiting approval");
+        assert_eq!(
+            checks_summary(&[check("success", None), check("skipped", None)]),
+            "1 of 2 passing"
+        );
+    }
+
+    #[test]
+    fn threads_land_between_loose_comments_by_time() {
+        let comment =
+            |id: &str, at: &str| json!({ "id": id, "createdAt": at, "kind": "issue-comment" });
+        let comments = [
+            comment("review", "2026-12-09T10:00:00Z"),
+            comment("rc", "2026-12-09T10:00:00Z"),
+            comment("later", "2026-12-09T11:00:00Z"),
+        ];
+        let threads = [json!({ "id": "t", "path": "a", "comments": [{ "id": "rc" }] })];
+        let ids: Vec<_> = conversation_items(&comments, &threads)
+            .into_iter()
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(ids, ["review", "t", "later"]);
+    }
+}
