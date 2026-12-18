@@ -542,6 +542,18 @@ fn native_output_value(structured: Option<&Value>, content: &Value) -> Option<Va
     })
 }
 
+/// Node's `text.slice(0, units)` without the lone high surrogate a split pair leaves.
+fn utf16_prefix(text: &str, units: usize) -> &str {
+    let mut used = 0;
+    for (index, character) in text.char_indices() {
+        used += character.len_utf16();
+        if used > units {
+            return &text[..index];
+        }
+    }
+    text
+}
+
 fn tool_result_text(content: &Value) -> String {
     match content {
         Value::String(text) => text.clone(),
@@ -1231,9 +1243,41 @@ impl ClaudeTurn {
             }
             "web_search" => {
                 item["type"] = json!("web_search");
-                let pattern = input["query"].as_str().or_else(|| input["url"].as_str());
+                let first_field = |keys: &[&str]| {
+                    keys.iter()
+                        .find_map(|key| input[*key].as_str().filter(|v| !v.trim().is_empty()))
+                };
+                // `WebSearchOutput` from the SDK; anything else carries no structured results.
+                let search = tool.output_value.as_ref().filter(|value| {
+                    value["query"].is_string()
+                        && value["results"].is_array()
+                        && value["durationSeconds"].is_number()
+                });
+                let pattern = first_field(&["query", "url", "pattern"])
+                    .or_else(|| search.and_then(|value| value["query"].as_str()))
+                    .filter(|pattern| !pattern.trim().is_empty());
                 if let Some(pattern) = pattern {
                     item["patterns"] = json!([pattern]);
+                }
+                let results: Vec<Value> = search
+                    .and_then(|value| value["results"].as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|result| result["content"].as_array())
+                    .flatten()
+                    .map(|content| json!({"title": content["title"], "url": content["url"]}))
+                    .collect();
+                let fetch_or_failed =
+                    tool.name.eq_ignore_ascii_case("webfetch") || status == "failed";
+                if !results.is_empty() {
+                    item["results"] = json!(results);
+                } else if let Some(text) = output.filter(|text| fetch_or_failed && !text.trim().is_empty()) {
+                    let mut result = Map::new();
+                    if let Some(url) = first_field(&["url"]) {
+                        result.insert("url".into(), json!(url.trim()));
+                    }
+                    result.insert("snippet".into(), json!(utf16_prefix(&text, 8_000)));
+                    item["results"] = json!([result]);
                 }
             }
             _ => {
