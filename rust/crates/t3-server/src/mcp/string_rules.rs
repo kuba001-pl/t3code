@@ -1,6 +1,6 @@
 //! The string arguments each tool's TS parameter schema decodes as `TrimmedString` (trimmed) or
 //! checks with `isNonBlank` ("Expected a non-blank string"), and the numbers checked with
-//! `isBetween`. Tool lists can't say any of this in JSON schema, so `string_rules.json` is
+//! `isBetween`, and the `McpServerName` strings. Tool lists can't say any of this in JSON schema, so `string_rules.json` is
 //! generated from the TS toolkits' parameter schemas
 //! (`string-rules.ts`, kept with the MCP parity evidence). Paths are `["key"]` segments, with
 //! `[]` for any array item.
@@ -16,6 +16,8 @@ pub struct StringRules {
     pub trim: Vec<String>,
     /// Numbers checked with `isBetween`, refused as "Expected a value between <min> and <max>".
     pub between: HashSet<String>,
+    /// Strings decoded as `McpServerName`, refused with every check they fail.
+    pub mcp_server_name: HashSet<String>,
 }
 
 static RULES: LazyLock<HashMap<String, StringRules>> = LazyLock::new(|| {
@@ -42,6 +44,7 @@ static RULES: LazyLock<HashMap<String, StringRules>> = LazyLock::new(|| {
                     non_blank: paths(&rules["nonBlank"]).into_iter().collect(),
                     trim: paths(&rules["trim"]),
                     between: paths(&rules["between"]).into_iter().collect(),
+                    mcp_server_name: paths(&rules["mcpServerName"]).into_iter().collect(),
                 },
             )
         })

@@ -626,6 +626,9 @@
   ]
  },
  "t3_mcp_server_update": {
+  "mcpServerName": [
+   "[\"name\"]"
+  ],
   "nonBlank": [
    "[\"environmentId\"]",
    "[\"projectId\"]",

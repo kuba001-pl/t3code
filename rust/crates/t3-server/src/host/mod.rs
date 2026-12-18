@@ -266,8 +266,10 @@ async fn handle(
             let Some(patch) = payload.get("patch").and_then(Value::as_object) else {
                 return Err(die("Missing key\n  at [\"patch\"]"));
             };
+            let mut patch = patch.clone();
+            settings_patch::decode_mcp_server_names(&mut patch).map_err(die)?;
             let mutation = payload.get("providerInstanceMutation");
-            match host.settings.update(patch, mutation).await {
+            match host.settings.update(&patch, mutation).await {
                 Ok(next) => success(settings::update_result(
                     &next,
                     session.settings_client,
