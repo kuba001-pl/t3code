@@ -30,7 +30,12 @@ pub struct ClaudeContext {
     pub model: String,
     /// The catalog window for the selected model and options, ahead of what Claude reports.
     pub context_window: Option<i64>,
+    /// The latest plan of each kind per thread (`latestPlanByKind`), kept across turns.
+    pub latest_plans: LatestPlans,
 }
+
+/// `latestPlanByKind`: `<threadId>:<kind>` → the plan artifact last emitted.
+pub type LatestPlans = std::sync::Arc<std::sync::Mutex<HashMap<String, Value>>>;
 
 impl ClaudeContext {
     /// `turn:<attemptId>`: Claude has no turn id of its own.
@@ -81,6 +86,8 @@ pub struct Pending {
     pub request: Value,
     pub node: Value,
     pub turn_item: Value,
+    /// An `AskUserQuestion` waiting for answers rather than an approval decision.
+    pub user_input: bool,
 }
 
 pub struct ClaudeTurn {
@@ -95,6 +102,8 @@ pub struct ClaudeTurn {
     snapshots: std::collections::HashSet<String>,
     current_message: Option<String>,
     tools: HashMap<String, Tool>,
+    /// Plan ids by projection item (`context.planIds`).
+    plan_ids: HashMap<String, String>,
     turn_started_at: String,
     native_ref_strong: bool,
     model: Option<String>,
@@ -530,6 +539,7 @@ impl ClaudeTurn {
             snapshots: std::collections::HashSet::new(),
             current_message: None,
             tools: HashMap::new(),
+            plan_ids: HashMap::new(),
             turn_started_at: now_iso(),
             native_ref_strong: false,
             model: None,
@@ -864,6 +874,10 @@ impl ClaudeTurn {
                             &Value::Null,
                         )
                     });
+                    if name == "TodoWrite" {
+                        let steps = todo_steps(&block["input"]);
+                        events.extend(self.plan_projection(&id, "todo_list", steps, ""));
+                    }
                     let tool = Tool {
                         name,
                         input: block["input"].clone(),
@@ -1281,9 +1295,187 @@ impl ClaudeTurn {
                 request: runtime_request,
                 node,
                 turn_item: item,
+                user_input: false,
             },
             events,
         )
+    }
+
+    /// `AskUserQuestion`: a structured question card (`buildApprovalRequestArtifacts` with
+    /// questions), answered through `user_input_result`'s `updatedInput.answers`.
+    pub fn begin_user_input(&mut self, control_id: &str, request: &Value) -> (Pending, Vec<Event>) {
+        let tool_use_id = request["tool_use_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let input = request["input"].clone();
+        let mut events = self.close_text_segments();
+        let now = now_iso();
+        let provider_turn_id = self.ctx.provider_turn_id();
+        let request_id = ids::runtime_request(DRIVER, &provider_turn_id, &tool_use_id);
+        let node_id = ids::approval_node(&request_id);
+        let node = json!({
+            "id": node_id,
+            "threadId": self.ctx.thread_id,
+            "runId": self.ctx.run_id,
+            "parentNodeId": self::node_id(&tool_use_id),
+            "rootNodeId": self.ctx.root_node_id,
+            "kind": "user_input_request",
+            "status": "waiting",
+            "countsForRun": false,
+            "providerThreadId": self.ctx.provider_thread_id,
+            "providerTurnId": provider_turn_id,
+            "nativeItemRef": native_ref(&tool_use_id, "strong"),
+            "runtimeRequestId": request_id,
+            "checkpointScopeId": null,
+            "startedAt": now,
+            "completedAt": null,
+        });
+        let runtime_request = json!({
+            "id": request_id,
+            "nodeId": node_id,
+            "providerTurnId": provider_turn_id,
+            "nativeRequestRef": native_ref(&tool_use_id, "strong"),
+            "kind": "user_input",
+            "status": "pending",
+            "responseCapability": {"type": "live", "providerSessionId": self.ctx.provider_session_id},
+            "createdAt": now,
+            "resolvedAt": null,
+        });
+        let item = json!({
+            "id": ids::approval_turn_item(&request_id),
+            "threadId": self.ctx.thread_id,
+            "runId": self.ctx.run_id,
+            "nodeId": node_id,
+            "providerThreadId": self.ctx.provider_thread_id,
+            "providerTurnId": provider_turn_id,
+            "nativeItemRef": native_ref(&tool_use_id, "strong"),
+            "parentItemId": null,
+            "ordinal": 0,
+            "status": "waiting",
+            "title": null,
+            "startedAt": now,
+            "completedAt": null,
+            "updatedAt": now,
+            "type": "user_input_request",
+            "requestId": request_id,
+            "questions": user_input_questions(&input),
+        });
+        events.push(self.event("node.updated", Some(&node_id), node.clone()));
+        events.push(self.event(
+            "runtime-request.updated",
+            Some(&node_id),
+            runtime_request.clone(),
+        ));
+        events.push(self.event("turn-item.updated", Some(&node_id), item.clone()));
+        (
+            Pending {
+                control_id: control_id.to_owned(),
+                tool_use_id,
+                input,
+                request: runtime_request,
+                node,
+                turn_item: item,
+                user_input: true,
+            },
+            events,
+        )
+    }
+
+    /// `emitClaudePlanProjection`: a `TodoWrite` list or an `ExitPlanMode` proposal as a plan,
+    /// superseding the thread's previous plan of the same kind.
+    pub fn plan_projection(
+        &mut self,
+        native_item_id: &str,
+        kind: &str,
+        steps: Vec<Value>,
+        markdown: &str,
+    ) -> Vec<Event> {
+        let now = now_iso();
+        let projection_id = format!("{kind}:{native_item_id}");
+        let plan_id = self
+            .plan_ids
+            .entry(projection_id.clone())
+            .or_insert_with(|| ids::plan(&self.ctx.thread_id, DRIVER, &self.ctx.run_id))
+            .clone();
+        let node_id = node_id(&projection_id);
+        let reference = native_ref(native_item_id, "strong");
+        let todo = kind == "todo_list";
+        let plan = if todo {
+            let status = if steps.iter().all(|step| step["status"] == "completed") {
+                "completed"
+            } else {
+                "active"
+            };
+            json!({"id": plan_id, "threadId": self.ctx.thread_id, "runId": self.ctx.run_id,
+                "nodeId": node_id, "kind": "todo_list", "status": status, "steps": steps})
+        } else {
+            json!({"id": plan_id, "threadId": self.ctx.thread_id, "runId": self.ctx.run_id,
+                "nodeId": node_id, "kind": "proposed_plan", "status": "active",
+                "markdown": markdown})
+        };
+        let node = json!({
+            "id": node_id,
+            "threadId": self.ctx.thread_id,
+            "runId": self.ctx.run_id,
+            "parentNodeId": self.ctx.root_node_id,
+            "rootNodeId": self.ctx.root_node_id,
+            "kind": if todo { "todo_list" } else { "plan" },
+            "status": "completed",
+            "countsForRun": false,
+            "providerThreadId": self.ctx.provider_thread_id,
+            "providerTurnId": self.ctx.provider_turn_id(),
+            "nativeItemRef": reference,
+            "runtimeRequestId": null,
+            "checkpointScopeId": null,
+            "startedAt": now,
+            "completedAt": now,
+        });
+        let mut item = json!({
+            "id": turn_item_id(&projection_id),
+            "threadId": self.ctx.thread_id,
+            "runId": self.ctx.run_id,
+            "nodeId": node_id,
+            "providerThreadId": self.ctx.provider_thread_id,
+            "providerTurnId": self.ctx.provider_turn_id(),
+            "nativeItemRef": reference,
+            "parentItemId": null,
+            "ordinal": 0,
+            "status": "completed",
+            "title": null,
+            "startedAt": now,
+            "completedAt": now,
+            "updatedAt": now,
+        });
+        let extra = if todo {
+            json!({"type": "todo_list", "planId": plan_id, "steps": plan["steps"]})
+        } else {
+            json!({"type": "proposed_plan", "planId": plan_id, "markdown": markdown,
+                "streaming": false})
+        };
+        if let (Value::Object(item), Value::Object(extra)) = (&mut item, extra) {
+            item.extend(extra);
+        }
+        let key = format!("{}:{kind}", self.ctx.thread_id);
+        let previous = self
+            .ctx
+            .latest_plans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, plan.clone());
+        let mut events = Vec::new();
+        if let Some(mut previous) = previous
+            && previous["id"] != plan["id"]
+            && (previous["kind"] == "todo_list" || previous["status"] != "completed")
+        {
+            previous["status"] = json!("superseded");
+            let previous_node = previous["nodeId"].as_str().map(str::to_owned);
+            events.push(self.event("plan.updated", previous_node.as_deref(), previous));
+        }
+        events.push(self.event("node.updated", Some(&node_id), node));
+        events.push(self.event("plan.updated", Some(&node_id), plan));
+        events.push(self.event("turn-item.updated", Some(&node_id), item));
+        events
     }
 
     pub fn cancel_events(&self, pending: &Pending) -> Vec<Event> {
@@ -1358,8 +1550,115 @@ impl ClaudeTurn {
     }
 }
 
+/// `claudeUserInputQuestions`: the questions of an `AskUserQuestion` input.
+pub fn user_input_questions(input: &Value) -> Value {
+    let questions = input["questions"].as_array().cloned().unwrap_or_default();
+    Value::Array(
+        questions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, record)| {
+                let question = record["question"].as_str().map(str::trim).unwrap_or_default();
+                if question.is_empty() || !record.is_object() {
+                    return None;
+                }
+                let header = record["header"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty())
+                    .map_or_else(|| format!("Question {}", index + 1), str::to_owned);
+                let options: Vec<Value> = record["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|option| {
+                        let label = option["label"].as_str().map(str::trim).unwrap_or_default();
+                        if label.is_empty() {
+                            return None;
+                        }
+                        let description = option["description"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|d| !d.is_empty())
+                            .unwrap_or(label);
+                        let mut out = json!({"label": label, "description": description});
+                        if let Some(preview) = option["preview"].as_str() {
+                            out["preview"] = json!(preview);
+                        }
+                        Some(out)
+                    })
+                    .collect();
+                Some(json!({"id": question, "header": header, "question": question,
+                    "options": options, "multiSelect": record["multiSelect"] == true}))
+            })
+            .collect(),
+    )
+}
+
+/// `claudeTodoSteps`: a `TodoWrite` input's todos as plan steps.
+pub fn todo_steps(input: &Value) -> Vec<Value> {
+    input["todos"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(index, todo)| {
+            let text = todo["content"].as_str().map(str::trim).unwrap_or_default();
+            if text.is_empty() {
+                return None;
+            }
+            let status = match todo["status"].as_str() {
+                Some("completed") => "completed",
+                Some("in_progress") => "running",
+                _ => "pending",
+            };
+            Some(json!({"id": format!("todo-{index}"), "text": text, "status": status}))
+        })
+        .collect()
+}
+
+/// `claudeProposedPlan`: an `ExitPlanMode` input's plan, trimmed, when it has one.
+pub fn proposed_plan(input: &Value) -> Option<String> {
+    input["plan"]
+        .as_str()
+        .map(str::trim)
+        .filter(|plan| !plan.is_empty())
+        .map(str::to_owned)
+}
+
+/// The `can_use_tool` answer to an `AskUserQuestion` (`claudeSdkUserInputAnswers`); no answers
+/// means the question was withdrawn.
+pub fn user_input_result(pending: &Pending, answers: Option<&Map<String, Value>>) -> Value {
+    let Some(answers) = answers else {
+        return json!({"behavior": "deny", "message": "User cancelled tool execution.",
+            "toolUseID": pending.tool_use_id});
+    };
+    let answers: Map<String, Value> = answers
+        .iter()
+        .map(|(question, answer)| {
+            let text = match answer {
+                Value::Array(values) => values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                Value::String(text) => text.clone(),
+                Value::Null => String::new(),
+                other => other.to_string(),
+            };
+            (question.clone(), json!(text))
+        })
+        .collect();
+    json!({"behavior": "allow",
+        "updatedInput": {"questions": pending.input["questions"], "answers": answers},
+        "toolUseID": pending.tool_use_id})
+}
+
 /// The `can_use_tool` answer for the user's decision (`toPermissionResult`).
 pub fn permission_result(pending: &Pending, decision: Option<&str>) -> Value {
+    if pending.user_input {
+        return user_input_result(pending, None);
+    }
     match decision {
         Some("accept") => json!({"behavior": "allow", "updatedInput": pending.input,
             "toolUseID": pending.tool_use_id, "decisionClassification": "user_temporary"}),
@@ -1426,6 +1725,7 @@ mod tests {
                 "claude-haiku-5-5",
                 &Value::Null,
             ),
+            latest_plans: LatestPlans::default(),
         }
     }
 

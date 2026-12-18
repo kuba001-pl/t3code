@@ -352,6 +352,7 @@ pub struct Sessions {
     ledgers: Mutex<HashMap<String, claude_adapter::Ledger>>,
     /// Context windows Claude Code reported, per instance and model.
     windows: Mutex<HashMap<(String, String), i64>>,
+    latest_plans: claude_adapter::LatestPlans,
 }
 
 impl Sessions {
@@ -360,7 +361,7 @@ impl Sessions {
         provider_session_id: &str,
         request_id: &str,
         decision: Option<&str>,
-        _answers: Option<&Map<String, Value>>,
+        answers: Option<&Map<String, Value>>,
     ) -> Result<bool, ProviderError> {
         let Some(session) = self
             .by_session
@@ -381,7 +382,11 @@ impl Sessions {
             .client
             .respond(
                 &pending.control_id,
-                claude_adapter::permission_result(&pending, decision),
+                if pending.user_input {
+                    claude_adapter::user_input_result(&pending, answers)
+                } else {
+                    claude_adapter::permission_result(&pending, decision)
+                },
             )
             .await
             .map_err(|error| failed(error.to_string()))?;
@@ -805,6 +810,7 @@ pub(crate) async fn start_turn(
             start.model(),
             &start.run["modelSelection"]["options"],
         ),
+        latest_plans: providers.claude.latest_plans.clone(),
     };
     let turn = ClaudeTurn::new(ctx);
     // Claude answers the prompt at once (command lifecycle frames), so T3 records the cleared
@@ -1016,8 +1022,23 @@ async fn run_turn(
                         let control_id = message["request_id"].as_str().unwrap_or_default().to_owned();
                         let request = &message["request"];
                         match request["subtype"].as_str() {
+                            Some("can_use_tool") if request["tool_name"] == "ExitPlanMode" => {
+                                if let Some(markdown) = claude_adapter::proposed_plan(&request["input"]) {
+                                    let tool_use_id = request["tool_use_id"].as_str().unwrap_or_default();
+                                    writer.emit(turn.plan_projection(tool_use_id, "proposed_plan", Vec::new(), &markdown));
+                                }
+                                let _ = client
+                                    .respond(&control_id, json!({"behavior": "deny",
+                                        "message": "The client captured your proposed plan. Stop here and wait for the user's feedback or implementation request in a later turn.",
+                                        "toolUseID": request["tool_use_id"]}))
+                                    .await;
+                            }
                             Some("can_use_tool") => {
-                                let (pending, events) = turn.begin_approval(&control_id, request);
+                                let (pending, events) = if request["tool_name"] == "AskUserQuestion" {
+                                    turn.begin_user_input(&control_id, request)
+                                } else {
+                                    turn.begin_approval(&control_id, request)
+                                };
                                 let request_id = str_field(&pending.request, "id").unwrap_or_default().to_owned();
                                 lock(&active.pending).insert(request_id, pending);
                                 writer.emit(events);

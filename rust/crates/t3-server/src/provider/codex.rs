@@ -1148,6 +1148,7 @@ async fn run_turn(
     writer.emit(opening);
     let client = session.client.clone();
     let mut flush_at: Option<tokio::time::Instant> = None;
+    let mut plan_flush_at: Option<tokio::time::Instant> = None;
     let mut interrupting = false;
     // Stop that found no provider turn settles the run itself; the turn then stops at once.
     let stopped = super::settled_by_command(&engine, &started.run_id);
@@ -1156,6 +1157,12 @@ async fn run_turn(
     let (status, completed_at) = loop {
         let flush = async {
             match flush_at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        let plan_flush = async {
+            match plan_flush_at {
                 Some(at) => tokio::time::sleep_until(at).await,
                 None => std::future::pending().await,
             }
@@ -1244,11 +1251,21 @@ async fn run_turn(
                 flush_at = None;
                 writer.emit(turn.flush_text());
             }
+            () = plan_flush => {
+                plan_flush_at = None;
+                writer.emit(turn.flush_plans());
+            }
         }
         if flush_at.is_none() && turn.has_dirty_text() {
             flush_at = Some(
                 tokio::time::Instant::now()
                     + Duration::from_millis(codex_adapter::TEXT_FLUSH_INTERVAL_MS),
+            );
+        }
+        if plan_flush_at.is_none() && turn.has_dirty_plan() {
+            plan_flush_at = Some(
+                tokio::time::Instant::now()
+                    + Duration::from_millis(codex_adapter::PLAN_FLUSH_INTERVAL_MS),
             );
         }
     };
