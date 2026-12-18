@@ -172,10 +172,65 @@ fn diff_cursor_page(cursor: &str) -> Option<u64> {
     valid.then(|| cursor.parse().ok()).flatten()
 }
 
+/// `DIFF_CACHE_TTL`: a page read is held a minute, until a write to its pull request.
+const DIFF_CACHE_TTL_MS: i64 = 60_000;
+const DIFF_CACHE_CAPACITY: usize = 128;
+
+type HeldDiffs = HashMap<String, (i64, Value)>;
+
+fn diff_cache() -> &'static std::sync::Mutex<HeldDiffs> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HeldDiffs>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// A write bumps its pull request's epoch in T3, which retires every held page of its diff.
+pub fn forget_diffs(key: Option<&str>) {
+    let mut held = diff_cache().lock().expect("diff cache");
+    match key {
+        Some(key) => held.retain(|k, _| k.split('\u{0}').next() != Some(key)),
+        None => held.clear(),
+    }
+}
+
 /// `PullRequestService.diff` over `getPullRequestDiff`: the whole diff, or the changed files a
 /// page at a time when GitHub refuses or it is too large.
 pub async fn diff(state: &SharedState, reference: &Ref, cursor: Option<&str>) -> Result<Value, Value> {
     let project = github_project(state, reference).await?;
+    let key = format!(
+        "{}\u{0}{}",
+        super::pr_reads::ref_key(
+            &project.project_id,
+            Some(&project.host),
+            &project.repository,
+            reference.number
+        ),
+        cursor.unwrap_or_default()
+    );
+    let now = crate::time::now_ms();
+    if let Some((at, value)) = diff_cache().lock().expect("diff cache").get(&key)
+        && now - at < DIFF_CACHE_TTL_MS
+    {
+        return Ok(value.clone());
+    }
+    let read = diff_uncached(state, &project, reference, cursor).await?;
+    let mut held = diff_cache().lock().expect("diff cache");
+    if held.len() >= DIFF_CACHE_CAPACITY {
+        held.retain(|_, (at, _)| now - *at < DIFF_CACHE_TTL_MS);
+        if held.len() >= DIFF_CACHE_CAPACITY {
+            held.clear();
+        }
+    }
+    held.insert(key, (crate::time::now_ms(), read.clone()));
+    Ok(read)
+}
+
+async fn diff_uncached(
+    state: &SharedState,
+    project: &ListProject,
+    reference: &Ref,
+    cursor: Option<&str>,
+) -> Result<Value, Value> {
+    let project = project.clone();
     let settings = crate::forge::settings(state);
     let number = reference.number;
     let fail = |error: &GitHubError| github_failure("diff", "getDiff", error);

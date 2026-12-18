@@ -282,7 +282,8 @@ pub(super) async fn current_head(
     project: &ListProject,
     number: u64,
 ) -> Result<Option<String>, GitHubError> {
-    let core = read_core(settings, project, number).await?;
+    // T3's GitHub `getChangeRequest` is `readChecks`: the workflow approvals come along.
+    let (core, _) = read_checks(settings, project, number).await?;
     Ok(trimmed(&core.pr["headRefOid"]))
 }
 
