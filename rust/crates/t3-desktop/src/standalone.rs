@@ -2,8 +2,7 @@
 //! recovery screens use, with its header, error alert and note box.
 
 use gpui_kit::{
-    AnyElement, BoxShadow, Div, FontWeight, IntoElement, ParentElement, Styled, div, point, px,
-    svg,
+    AnyElement, BoxShadow, Div, FontWeight, IntoElement, ParentElement, Styled, div, point, px, svg,
 };
 
 use crate::settings::widgets::{fade, field_bg, shadow_xs};

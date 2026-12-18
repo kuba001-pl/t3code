@@ -608,7 +608,10 @@ impl Workspace {
         use crate::standalone;
         let theme = theme(cx).clone();
         let input = |state: &Entity<InputState>| {
-            standalone::field(Input::new(state).appearance(false).px_0().h(px(30.)), &theme)
+            standalone::field(
+                Input::new(state).appearance(false).px_0().h(px(30.)),
+                &theme,
+            )
         };
         standalone::page(
             &theme,
@@ -658,9 +661,11 @@ impl Workspace {
                                     &theme,
                                 )
                                 .when(busy, |button| button.opacity(0.64))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.session.update(cx, Session::retry);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.session.update(cx, Session::retry);
+                                    },
+                                )),
                             ),
                     )
                     .into_any_element(),

@@ -939,9 +939,11 @@ fn store_button(
                                     .rounded(px(10.))
                                     .bg(gpui_kit::white())
                                     .children(
-                                        crate::qr::encode_text(url, crate::qr::Ecc::Medium).map(|code| {
-                                            crate::qr::element(code, 128., 1, gpui_kit::black())
-                                        }),
+                                        crate::qr::encode_text(url, crate::qr::Ecc::Medium).map(
+                                            |code| {
+                                                crate::qr::element(code, 128., 1, gpui_kit::black())
+                                            },
+                                        ),
                                     ),
                             )
                             .child(

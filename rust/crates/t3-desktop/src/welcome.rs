@@ -60,7 +60,9 @@ fn agent_state(provider: &ServerProvider, settings: &Value) -> AgentState {
     if !provider.enabled || provider.status_str() == "disabled" {
         return AgentState::Disabled;
     }
-    if !provider.installed && provider.status_str() == "warning" && provider.auth.status == "unknown"
+    if !provider.installed
+        && provider.status_str() == "warning"
+        && provider.auth.status == "unknown"
     {
         return if provider.driver == "acpRegistry" {
             AgentState::Attention
@@ -75,7 +77,10 @@ fn agent_state(provider: &ServerProvider, settings: &Value) -> AgentState {
         return AgentState::SignIn;
     }
     if provider.status_str() == "ready" {
-        let broken = provider.extra.get("compatibilityAdvisory").and_then(|a| a["status"].as_str())
+        let broken = provider
+            .extra
+            .get("compatibilityAdvisory")
+            .and_then(|a| a["status"].as_str())
             == Some("broken");
         return if broken {
             AgentState::Attention
@@ -417,15 +422,22 @@ impl Render for WelcomeView {
         let mut rows: Vec<AnyElement> = Vec::new();
         for provider in &groups.first_class {
             let state = agent_state(provider, &settings);
-            let primary = to_set_up.first().is_some_and(|p| std::ptr::eq(*p, *provider));
+            let primary = to_set_up
+                .first()
+                .is_some_and(|p| std::ptr::eq(*p, *provider));
             let (detail, trailing): (Option<AnyElement>, Option<AnyElement>) = match state {
                 AgentState::Ready => (
                     Some(
                         ready_mark(&theme)
                             .children(
-                                provider.auth.extra.get("label").and_then(Value::as_str).map(
-                                    |label| div().child(format!("· {label}")).into_any_element(),
-                                ),
+                                provider
+                                    .auth
+                                    .extra
+                                    .get("label")
+                                    .and_then(Value::as_str)
+                                    .map(|label| {
+                                        div().child(format!("· {label}")).into_any_element()
+                                    }),
                             )
                             .into_any_element(),
                     ),
@@ -486,7 +498,9 @@ impl Render for WelcomeView {
                 AgentState::Ready => ready_mark(&theme).into_any_element(),
                 _ => self.action_for(provider, state, &theme, cx),
             };
-            rows.push(Self::row(provider, detail, Some(trailing), false, &theme).into_any_element());
+            rows.push(
+                Self::row(provider, detail, Some(trailing), false, &theme).into_any_element(),
+            );
         }
         if groups.checking && groups.first_class.is_empty() && groups.found.is_empty() {
             rows.push(
@@ -622,28 +636,24 @@ impl Render for WelcomeView {
             );
         }
 
-        let section = div()
-            .mt_10()
-            .border_t_1()
-            .border_color(border)
-            .child(
-                div()
-                    .flex()
-                    .gap_x_10()
-                    .py_4()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(
-                        div()
-                            .w(px(96.))
-                            .flex_none()
-                            .text_sm()
-                            .line_height(px(40.))
-                            .text_color(theme.muted_foreground)
-                            .child("Agents"),
-                    )
-                    .child(div().flex_1().min_w_0().flex().flex_col().children(rows)),
-            );
+        let section = div().mt_10().border_t_1().border_color(border).child(
+            div()
+                .flex()
+                .gap_x_10()
+                .py_4()
+                .border_b_1()
+                .border_color(border)
+                .child(
+                    div()
+                        .w(px(96.))
+                        .flex_none()
+                        .text_sm()
+                        .line_height(px(40.))
+                        .text_color(theme.muted_foreground)
+                        .child("Agents"),
+                )
+                .child(div().flex_1().min_w_0().flex().flex_col().children(rows)),
+        );
 
         let start_hover = theme.foreground;
         let footer = div()
@@ -790,14 +800,15 @@ mod tests {
             provider("antigravity", "antigravity", "Antigravity", false, false),
         ];
         let groups = group(&providers, &Value::Null, true);
-        let names = |list: &[&ServerProvider]| list.iter().map(|p| agent_name(p)).collect::<Vec<_>>();
-        assert_eq!(names(&groups.first_class), ["Claude", "Codex", "Antigravity"]);
+        let names =
+            |list: &[&ServerProvider]| list.iter().map(|p| agent_name(p)).collect::<Vec<_>>();
+        assert_eq!(
+            names(&groups.first_class),
+            ["Claude", "Codex", "Antigravity"]
+        );
         assert!(groups.found.is_empty());
         assert_eq!(names(&groups.available), ["fx", "Pi", "Replay (dev)"]);
         assert_eq!(groups.ready_count, 0);
-        assert_eq!(
-            agent_state(&providers[3], &Value::Null),
-            AgentState::Ready
-        );
+        assert_eq!(agent_state(&providers[3], &Value::Null), AgentState::Ready);
     }
 }

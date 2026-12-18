@@ -308,7 +308,12 @@ pub fn access(
         .unwrap_or_default()
         .to_owned();
     let base = base_url(view, cx);
+    // `localEnvironmentMcpUrl`: agents only sign in over https or loopback.
     let mcp_url = format!("{base}mcp");
+    let mcp_url = url::Url::parse(&mcp_url)
+        .ok()
+        .filter(|url| url.scheme() == "https" || url.host_str().is_some_and(is_local_loopback))
+        .map(|_| mcp_url);
     let permissions = session_permissions(view);
     let copy = |id: &'static str, label: &'static str, text: String| {
         widgets::outline_button(id, None, label, false, theme).on_click(move |_, _, cx| {
@@ -343,7 +348,7 @@ pub fn access(
                     "Not allowed"
                 }))
         }));
-    let rows = vec![
+    let mut rows = vec![
         Row::new("Version")
             .description(format!("{version} · {base}"))
             .control(
@@ -356,12 +361,6 @@ pub fn access(
                 "Only this machine can connect. Restart with a non-loopback host for remote pairing.",
             )
             .control(widgets::switch("network-access", false, true, theme))
-            .render(theme),
-        Row::new("MCP URL")
-            .description(format!(
-                "Give this URL to an agent running on this machine: {mcp_url}"
-            ))
-            .control(copy("copy-mcp-url", "Copy", mcp_url.clone()))
             .render(theme),
         div()
             .flex()
@@ -400,6 +399,17 @@ pub fn access(
             })
             .into_any_element(),
     ];
+    if let Some(mcp_url) = mcp_url {
+        rows.insert(
+            2,
+            Row::new("MCP URL")
+                .description(format!(
+                    "Give this URL to an agent running on this machine: {mcp_url}"
+                ))
+                .control(copy("copy-mcp-url", "Copy", mcp_url))
+                .render(theme),
+        );
+    }
     let environment = widgets::section(
         "connections-environment",
         format!("icon:monitor|{label}"),
@@ -419,11 +429,18 @@ pub fn access(
                 .as_array()
                 .or_else(|| value["clientSessions"].as_array())
                 .map_or(0, Vec::len);
-            if count == 1 {
+            let links = visible_pairing_links(value).count();
+            let mut summary = if count == 1 {
                 "1 client".to_owned()
             } else {
                 format!("{count} clients")
+            };
+            match links {
+                0 => {}
+                1 => summary.push_str(" · 1 pairing link"),
+                n => summary.push_str(&format!(" · {n} pairing links")),
             }
+            summary
         }
         _ => String::new(),
     };
@@ -522,7 +539,7 @@ pub fn access(
     let rows = if clients_open {
         access_rows(view, theme, cx)
     } else {
-        Vec::new()
+        newest_link_row(view, theme, cx).into_iter().collect()
     };
     let authorized = div()
         .flex()
@@ -544,8 +561,7 @@ pub fn access(
             )
         })
         .into_any_element();
-    let _ = SharedString::default();
-    let _ = Value::Null;
+    tick_pairing_links(view, cx);
     vec![environment, authorized]
 }
 
@@ -627,6 +643,359 @@ fn meta_line(bits: Vec<String>, record: &Value, theme: &Theme) -> gpui_kit::Div 
         .child(scope_count(record, theme))
 }
 
+/// `visibleDesktopPairingLinks`: links held for a device approval are listed elsewhere.
+fn visible_pairing_links(value: &Value) -> impl Iterator<Item = &Value> {
+    let snapshot = if value["payload"].is_object() {
+        &value["payload"]
+    } else {
+        value
+    };
+    snapshot["pairingLinks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|link| link["connectDeviceRequest"].is_null())
+}
+
+/// The credential of each link this visit created; only the creating client ever sees it.
+const CREDENTIALS: &str = "pairing-credentials";
+const NEWEST: &str = "pairing-newest";
+const COPIED: &str = "pairing-copied";
+
+/// `handlePairingLinkCreated`: keep the credential and open the new link's share panel.
+pub(super) fn pairing_link_created(view: &mut SettingsView, created: &Value) {
+    let (Some(id), Some(credential)) = (created["id"].as_str(), created["credential"].as_str())
+    else {
+        return;
+    };
+    let credentials = view
+        .scratch
+        .entry(CREDENTIALS.into())
+        .or_insert_with(|| json!({}));
+    credentials[id] = Value::from(credential);
+    view.scratch.insert(NEWEST.into(), Value::from(id));
+    view.unfolded.insert(format!("pairing-share-{id}"));
+}
+
+/// `isLocalLoopbackHost`: `localhost`, `::1` or 127.0.0.0/8, ignoring brackets and trailing dots.
+fn is_local_loopback(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    host == "localhost"
+        || host == "::1"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.octets()[0] == 127)
+}
+
+/// `resolveCurrentOriginPairingUrl` against the server this client talks to: no link when that
+/// is a loopback address, which another device would resolve to itself.
+fn pairing_url(server_url: &str, credential: &str) -> Option<String> {
+    let mut url = url::Url::parse(server_url).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?.trim().to_ascii_lowercase();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if matches!(host, "127.0.0.1" | "::1" | "localhost") {
+        return None;
+    }
+    url.set_path("/pair");
+    url.set_query(None);
+    let token: String = url::form_urlencoded::byte_serialize(credential.as_bytes()).collect();
+    url.set_fragment(Some(&format!("token={token}")));
+    Some(url.into())
+}
+
+/// `formatExpiresInLabel`.
+fn expires_in_label(diff_ms: i64) -> String {
+    if diff_ms <= 0 {
+        return "Expired".into();
+    }
+    let total = diff_ms / 1000;
+    if total < 5 {
+        return "Expires in a moment".into();
+    }
+    let (days, hours, minutes, seconds) = (
+        total / 86_400,
+        total % 86_400 / 3600,
+        total % 3600 / 60,
+        total % 60,
+    );
+    let parts: Vec<String> = [(days, "d"), (hours, "h"), (minutes, "m"), (seconds, "s")]
+        .into_iter()
+        .filter(|(value, _)| *value > 0)
+        .map(|(value, unit)| format!("{value}{unit}"))
+        .collect();
+    format!("Expires in {}", parts.join(" "))
+}
+
+/// `useNowSecond` while a pairing link is listed: its countdown ticks and it drops at expiry.
+fn tick_pairing_links(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
+    const TICK: &str = "pairing-tick";
+    let Some(Load::Ready(value)) = view.loaded("auth-access") else {
+        return;
+    };
+    let rows_shown = view.unfolded.contains("access-clients") || view.scratch.contains_key(NEWEST);
+    if !rows_shown
+        || visible_pairing_links(value).next().is_none()
+        || view.scratch.contains_key(TICK)
+    {
+        return;
+    }
+    view.scratch.insert(TICK.into(), Value::Bool(true));
+    let wait = 1000 - crate::time::now_ms().rem_euclid(1000) as u64;
+    cx.spawn(async move |this, cx| {
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(wait))
+            .await;
+        let _ = this.update(cx, |this, cx| {
+            this.scratch.remove(TICK);
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+/// `useCopyToClipboard`: "Copied" with a check for two seconds.
+fn copy(view: &mut SettingsView, value: String, cx: &mut Context<SettingsView>) {
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(value.clone()));
+    view.scratch
+        .insert(COPIED.into(), Value::from(value.clone()));
+    cx.notify();
+    cx.spawn(async move |this, cx| {
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(2))
+            .await;
+        let _ = this.update(cx, |this, cx| {
+            if this.scratch.get(COPIED).and_then(Value::as_str) == Some(value.as_str()) {
+                this.scratch.remove(COPIED);
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+}
+
+fn newest_link_row(
+    view: &SettingsView,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> Option<AnyElement> {
+    let Some(Load::Ready(value)) = view.loaded("auth-access") else {
+        return None;
+    };
+    let newest = view.scratch.get(NEWEST)?.as_str()?;
+    let link = visible_pairing_links(value).find(|link| link["id"].as_str() == Some(newest))?;
+    let busy = view
+        .scratch
+        .get("access-busy")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    pairing_link_row(view, link, busy.as_deref(), theme, cx)
+}
+
+/// `PairingLinkListRow`: Share opens the link, its copy buttons and a QR code under the row.
+fn pairing_link_row(
+    view: &SettingsView,
+    link: &Value,
+    busy: Option<&str>,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> Option<AnyElement> {
+    let now = crate::time::now_ms();
+    let expires = link["expiresAt"]
+        .as_str()
+        .and_then(crate::time::parse_iso_ms);
+    if expires.is_some_and(|at| at <= now) {
+        return None;
+    }
+    let id = link["id"].as_str().unwrap_or_default().to_owned();
+    let expires_in = expires_in_label(expires.map_or(0, |at| at - now));
+    let revoking = busy == Some(id.as_str());
+    let label = link["label"].as_str().unwrap_or("Pairing link").to_owned();
+    let credential = view
+        .scratch
+        .get(CREDENTIALS)
+        .and_then(|credentials| credentials[&id].as_str())
+        .map(str::to_owned);
+    let server_url = view.session.read(cx).server_url.clone();
+    let share_url = credential
+        .as_deref()
+        .zip(server_url.as_deref())
+        .and_then(|(credential, server)| pairing_url(server, credential));
+    let share_key = format!("pairing-share-{id}");
+    let share_open = view.unfolded.contains(&share_key) && share_url.is_some();
+    let copied = view.scratch.get(COPIED).and_then(Value::as_str);
+    let note = |text: &'static str| {
+        div()
+            .text_size(px(11.))
+            .line_height(px(16.))
+            .text_color(theme.muted_foreground.opacity(0.7))
+            .child(text)
+    };
+    let copied_icon = |is_copied: bool| is_copied.then_some("check");
+
+    let mut controls = div().flex().items_center().gap_2();
+    if share_url.is_some() {
+        controls = controls.child(
+            widgets::outline_button(
+                SharedString::from(format!("access-link-share-{id}")),
+                Some("qr-code"),
+                "Share",
+                true,
+                theme,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(&share_key, cx))),
+        );
+    } else if let Some(code) = credential.clone() {
+        let is_copied = copied == Some(code.as_str());
+        controls = controls.child(
+            widgets::outline_button(
+                SharedString::from(format!("access-link-code-{id}")),
+                copied_icon(is_copied),
+                if is_copied { "Copied" } else { "Copy code" },
+                true,
+                theme,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| copy(this, code.clone(), cx))),
+        );
+    }
+    let revoke_id = id.clone();
+    controls = controls.child(
+        widgets::outline_button(
+            SharedString::from(format!("access-link-revoke-{id}")),
+            None,
+            if revoking { "Revoking…" } else { "Revoke" },
+            true,
+            theme,
+        )
+        .text_color(theme.error_foreground)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            auth_post(
+                this,
+                "/api/auth/pairing-links/revoke",
+                json!({ "id": revoke_id }),
+                "Could not revoke the pairing link",
+                revoke_id.clone(),
+                cx,
+            );
+        })),
+    );
+
+    let mut row = Row::new(label.clone())
+        .title_element(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(status_dot(theme.warning))
+                .child(label),
+        )
+        .description_element(meta_line(vec![expires_in], link, theme))
+        .control(controls);
+    if credential.is_none() {
+        row = row.status(note("Create a new link to share from this client."));
+    } else if share_url.is_none() {
+        row = row.status(note(
+            "Copy the token and pair from another client using this backend's reachable host.",
+        ));
+    }
+    let row = row.render(theme);
+    let (Some(url), Some(code), true) = (share_url, credential, share_open) else {
+        return Some(row);
+    };
+
+    let link_copied = copied == Some(url.as_str());
+    let code_copied = copied == Some(code.as_str());
+    let ghost = |id: String, copied: bool, label: &'static str| {
+        widgets::ghost_button(
+            SharedString::from(id),
+            copied_icon(copied),
+            Some(if copied { "Copied" } else { label }.into()),
+            24.,
+            theme,
+        )
+    };
+    let link_value = url.clone();
+    let qr = crate::qr::encode_text(&url, crate::qr::Ecc::Medium);
+    let panel = div()
+        .flex()
+        .items_start()
+        .gap_4()
+        .mx_4()
+        .pt_3()
+        .mb_3()
+        .border_t_1()
+        .border_color(widgets::fade(theme.border, 0.5))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_3()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(widgets::fade(theme.border, 0.6))
+                        .bg(theme.muted.opacity(0.3))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(crate::assets::MONO_FONT)
+                                .text_size(px(11.))
+                                .line_height(px(16.))
+                                .text_color(theme.muted_foreground)
+                                .child(url),
+                        )
+                        .child(
+                            ghost(format!("access-link-copy-{id}"), link_copied, "Copy link")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    copy(this, link_value.clone(), cx)
+                                })),
+                        ),
+                )
+                .child(
+                    ghost(
+                        format!("access-link-copy-code-{id}"),
+                        code_copied,
+                        "Copy code only",
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| copy(this, code.clone(), cx))),
+                ),
+        )
+        .children(qr.map(|code| {
+            div()
+                .flex_none()
+                .p_3()
+                .rounded(px(12.))
+                .bg(gpui_kit::white())
+                .child(crate::qr::element(code, 168., 1, gpui_kit::black()))
+        }));
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .child(row)
+            .child(panel)
+            .into_any_element(),
+    )
+}
+
 /// `ConnectedClientListRow` and the pairing link rows under "Authorized clients".
 fn access_rows(
     view: &SettingsView,
@@ -648,56 +1017,8 @@ fn access_rows(
         .map(str::to_owned);
     let success = theme.success_foreground;
     let mut rows = Vec::new();
-    let now = crate::time::now_ms();
-    for link in snapshot["pairingLinks"].as_array().into_iter().flatten() {
-        let expires = link["expiresAt"]
-            .as_str()
-            .and_then(crate::time::parse_iso_ms);
-        if expires.is_some_and(|at| at <= now) {
-            continue;
-        }
-        let id = link["id"].as_str().unwrap_or_default().to_owned();
-        let minutes = expires.map_or(0, |at| ((at - now) as f64 / 60_000.).ceil() as i64);
-        let revoking = busy.as_deref() == Some(id.as_str());
-        let revoke_id = id.clone();
-        let label = link["label"].as_str().unwrap_or("Pairing link").to_owned();
-        rows.push(
-            Row::new(label.clone())
-                .title_element(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(status_dot(theme.warning))
-                        .child(label),
-                )
-                .description_element(meta_line(
-                    vec![format!("Expires in {minutes}m")],
-                    link,
-                    theme,
-                ))
-                .control(
-                    widgets::outline_button(
-                        SharedString::from(format!("access-link-revoke-{id}")),
-                        None,
-                        if revoking { "Revoking…" } else { "Revoke" },
-                        true,
-                        theme,
-                    )
-                    .text_color(theme.error_foreground)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        auth_post(
-                            this,
-                            "/api/auth/pairing-links/revoke",
-                            json!({ "id": revoke_id }),
-                            "Could not revoke the pairing link",
-                            revoke_id.clone(),
-                            cx,
-                        );
-                    })),
-                )
-                .render(theme),
-        );
+    for link in visible_pairing_links(value) {
+        rows.extend(pairing_link_row(view, link, busy.as_deref(), theme, cx));
     }
     for client in snapshot["clientSessions"].as_array().into_iter().flatten() {
         let session_id = client["sessionId"].as_str().unwrap_or_default().to_owned();

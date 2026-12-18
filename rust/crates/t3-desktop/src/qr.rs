@@ -244,7 +244,11 @@ pub fn encode_text(text: &str, ecc: Ecc) -> Option<QrCode> {
     let mut bits = Vec::new();
     if let Some(seg) = &segment {
         append_bits(seg.mode.bits(), 4, &mut bits);
-        append_bits(seg.chars as u32, seg.mode.char_count_bits(version), &mut bits);
+        append_bits(
+            seg.chars as u32,
+            seg.mode.char_count_bits(version),
+            &mut bits,
+        );
         bits.extend_from_slice(&seg.bits);
     }
     let capacity = data_codewords(version, ecc) * 8;
@@ -723,8 +727,14 @@ mod tests {
 
     #[test]
     fn numeric_and_alphanumeric_segments() {
-        assert_eq!(encode_text("01234567", Ecc::Medium).map(|c| c.size), Some(21));
-        assert_eq!(encode_text("HELLO WORLD", Ecc::Quartile).map(|c| c.size), Some(21));
+        assert_eq!(
+            encode_text("01234567", Ecc::Medium).map(|c| c.size),
+            Some(21)
+        );
+        assert_eq!(
+            encode_text("HELLO WORLD", Ecc::Quartile).map(|c| c.size),
+            Some(21)
+        );
         assert_eq!(encode_text("", Ecc::Medium).map(|c| c.size), Some(21));
     }
 }
