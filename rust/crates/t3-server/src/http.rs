@@ -37,6 +37,14 @@ pub fn router(state: SharedState) -> Router {
             "/api/auth/clients/revoke-others",
             post(revoke_other_clients),
         )
+        .route(
+            "/api/auth/connect-devices/approve",
+            post(approve_connect_device),
+        )
+        .route(
+            "/api/auth/connect-devices/revoke",
+            post(revoke_connect_device),
+        )
         .route("/api/orchestration/shell", get(orchestration_shell))
         .route("/api/pull-requests/diff", post(pull_request_diff))
         .route("/ws", get(crate::ws::upgrade))
@@ -561,6 +569,101 @@ async fn revoke_pairing_link(
     match result {
         Ok(revoked) => json_response(StatusCode::OK, json!({ "revoked": revoked })),
         Err(error) => internal_error("pairing_link_revoke_failed", error),
+    }
+}
+
+/// A `TrimmedNonEmptyString` field of an auth route's JSON body.
+fn trimmed_field(body: &[u8], key: &str) -> Option<String> {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|input| input.get(key)?.as_str().map(str::trim).map(str::to_owned))
+        .filter(|value| !value.is_empty())
+}
+
+/// `POST /api/auth/connect-devices/approve` (`approveConnectDevice`,
+/// `trustFromActiveConnectRequest`): trusts the device key of a live connect request waiting for
+/// approval, which ends that request.
+async fn approve_connect_device(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let session = match authenticate(&state, &headers).await {
+        Ok(session) => session,
+        Err(failure) => return auth_failure(failure),
+    };
+    if !session.has_scope("access:write") {
+        return scope_required("access:write");
+    }
+    let Some(id) = trimmed_field(&body, "pairingLinkId") else {
+        return schema_error();
+    };
+    let inner = state.clone();
+    let result = state
+        .write(move |connection| {
+            let approved = connection.execute(
+                "INSERT INTO auth_connect_devices (proof_key_thumbprint, client_json, approved_at)
+                 SELECT proof_key_thumbprint, requested_client_json, ?1
+                 FROM auth_pairing_links
+                 WHERE id = ?2 AND requires_connect_approval = 1
+                   AND proof_key_thumbprint IS NOT NULL AND revoked_at IS NULL
+                   AND consumed_at IS NULL AND expires_at > ?1
+                 ON CONFLICT (proof_key_thumbprint) DO UPDATE
+                   SET client_json = COALESCE(excluded.client_json, auth_connect_devices.client_json)",
+                rusqlite::params![time::now_iso(), id],
+            )? > 0;
+            if approved {
+                inner.auth.notify_access_changed();
+            }
+            Ok(approved)
+        })
+        .await;
+    match result {
+        Ok(approved) => json_response(StatusCode::OK, json!({ "approved": approved })),
+        Err(error) => internal_error("connect_device_approve_failed", error),
+    }
+}
+
+/// `POST /api/auth/connect-devices/revoke` (`revokeConnectDevice`): the device's trust, its
+/// unspent connect credentials and its sessions go; `{revoked}` when any of them was there.
+async fn revoke_connect_device(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let session = match authenticate(&state, &headers).await {
+        Ok(session) => session,
+        Err(failure) => return auth_failure(failure),
+    };
+    if !session.has_scope("access:write") {
+        return scope_required("access:write");
+    }
+    let Some(key) = trimmed_field(&body, "proofKeyThumbprint") else {
+        return schema_error();
+    };
+    let inner = state.clone();
+    let result = state
+        .write(move |connection| {
+            let now = time::now_iso();
+            let links = revoke_unspent_links(connection, Some(&key), None, false, &now)?;
+            let removed = connection.execute(
+                "DELETE FROM auth_connect_devices WHERE proof_key_thumbprint = ?1",
+                [&key],
+            )? > 0;
+            let sessions = connection.execute(
+                "UPDATE auth_sessions SET revoked_at = ?1
+                 WHERE proof_key_thumbprint = ?2 AND revoked_at IS NULL",
+                rusqlite::params![now, key],
+            )?;
+            if links > 0 || removed || sessions > 0 {
+                inner.auth.notify_access_changed();
+            }
+            Ok(removed || sessions > 0)
+        })
+        .await;
+    match result {
+        Ok(revoked) => json_response(StatusCode::OK, json!({ "revoked": revoked })),
+        Err(error) => internal_error("connect_device_revoke_failed", error),
     }
 }
 
