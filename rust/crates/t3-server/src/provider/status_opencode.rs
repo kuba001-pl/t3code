@@ -395,7 +395,6 @@ pub async fn probe_opencode(instance_id: &str, instance: &Value, cwd: &Path) -> 
         (models, usage)
     })
     .await;
-    let advisory = super::status_advisory::opencode(&launch.binary, Some(&version), true).await;
     let mut fields = match read {
         Ok((Some(models), usage)) => {
             let count = models.len();
@@ -434,7 +433,6 @@ pub async fn probe_opencode(instance_id: &str, instance: &Value, cwd: &Path) -> 
         "auto",
         "full-access"
     ]);
-    fields["versionAdvisory"] = advisory;
     fields
 }
 

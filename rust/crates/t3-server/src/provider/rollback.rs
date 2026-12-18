@@ -83,6 +83,7 @@ impl Providers {
                         driver,
                         &provider_session_id,
                         target.model,
+                        false,
                     )
                     .await?;
                 opened = session_events(target.thread_id, driver, instance_id, &payload, true);

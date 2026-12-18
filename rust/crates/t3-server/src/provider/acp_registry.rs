@@ -46,7 +46,7 @@ fn bounded(value: &Value, max: usize) -> Option<String> {
     (text.chars().count() <= max).then(|| text.to_owned())
 }
 
-fn matches_id(text: &str) -> bool {
+pub(crate) fn matches_id(text: &str) -> bool {
     let mut chars = text.chars();
     text.chars().count() <= 128
         && chars
@@ -535,6 +535,90 @@ pub(crate) async fn search(cache_dir: &Path, input: &Value) -> Result<Value, Val
         })
         .collect();
     Ok(json!({"agents": agents}))
+}
+
+/// A platform directory a binary install unpacks into
+/// (`^(darwin|linux|windows)-(aarch64|x86_64)(-musl)?$`).
+fn platform_target_dir(name: &str) -> bool {
+    let rest = ["darwin-", "linux-", "windows-"]
+        .iter()
+        .find_map(|os| name.strip_prefix(os));
+    let Some(rest) = rest else { return false };
+    let rest = ["aarch64", "x86_64"]
+        .iter()
+        .find_map(|arch| rest.strip_prefix(arch));
+    matches!(rest, Some("" | "-musl"))
+}
+
+/// `AcpRegistryCatalog.uninstallManagedBinary`: removes an agent's downloaded binaries unless a
+/// registry instance still launches that agent.
+pub fn uninstall_managed_binary(
+    base_dir: &Path,
+    settings: &Map<String, Value>,
+    input: &Value,
+) -> Result<Value, Value> {
+    let agent_id = input["agentId"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if !matches_id(&agent_id) {
+        return Err(operation_error(
+            "install_failed",
+            "ACP Registry managed binary uninstall received an invalid agent ID.",
+        ));
+    }
+    let referenced = settings
+        .get("providerInstances")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|instances| instances.values())
+        .any(|instance| {
+            instance["driver"] == "acpRegistry"
+                && instance["config"].is_object()
+                && instance["config"]["source"] != "local"
+                && instance["config"]["agentId"]
+                    .as_str()
+                    .is_some_and(|id| id.trim() == agent_id)
+        });
+    let kept = json!({"agentId": agent_id, "removed": false});
+    let agent_root = base_dir.join("tools").join(&agent_id);
+    if referenced || !agent_root.exists() {
+        return Ok(kept);
+    }
+    let remove = || -> std::io::Result<bool> {
+        let mut removed = false;
+        for version in std::fs::read_dir(&agent_root)? {
+            let version_root = version?.path();
+            for entry in std::fs::read_dir(&version_root)? {
+                let entry = entry?;
+                if !platform_target_dir(&entry.file_name().to_string_lossy()) {
+                    continue;
+                }
+                let path = entry.path();
+                if path.is_dir() {
+                    std::fs::remove_dir_all(&path)?;
+                } else {
+                    std::fs::remove_file(&path)?;
+                }
+                removed = true;
+            }
+            if std::fs::read_dir(&version_root)?.next().is_none() {
+                std::fs::remove_dir_all(&version_root)?;
+            }
+        }
+        if std::fs::read_dir(&agent_root)?.next().is_none() {
+            std::fs::remove_dir_all(&agent_root)?;
+        }
+        Ok(removed)
+    };
+    match remove() {
+        Ok(removed) => Ok(json!({"agentId": agent_id, "removed": removed})),
+        Err(_) => Err(operation_error(
+            "install_failed",
+            &format!("Could not remove managed binaries for ACP Registry agent {agent_id}."),
+        )),
+    }
 }
 
 #[cfg(test)]

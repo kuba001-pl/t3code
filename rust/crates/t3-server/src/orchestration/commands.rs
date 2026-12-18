@@ -1248,7 +1248,7 @@ pub(super) fn stamp_user_message(events: &mut [Event], scheduled: Option<&Value>
     }
 }
 
-const FRESH_CONTEXT_DETACH_REASON: &str = "Started a fresh session.";
+pub(super) const FRESH_CONTEXT_DETACH_REASON: &str = "Started a fresh session.";
 
 /// `sessionsReleasedByFreshContext`: a provider that hosts one native thread per session keeps
 /// the old conversation alive otherwise. Background-work probes are not ported.
@@ -1590,7 +1590,7 @@ pub fn decide_message_dispatch(
 }
 
 /// `dispatchMessage` with `queue_after_active`: the message waits as a queued run behind the
-/// active one; the run-end reaction starts it ([`decide_start_next_queued`]).
+/// active one; the run-end reaction starts it ([`super::queued_start::decide_start_next_queued`]).
 #[allow(clippy::too_many_lines)]
 /// `message.dispatch` that steers the running turn (`dispatchSteerIntoRun`).
 fn decide_steer(
@@ -2062,6 +2062,27 @@ fn decide_queue_message(
         )),
         tag(Event::new(thread_id, "message.updated", &now, message)),
     ]);
+    // A message that already has a timeline item (a steer turned follow-up) waits in the queue.
+    if let Some(mut item) = read_payload(
+        connection,
+        "orchestration_v2_projection_turn_items",
+        "turn_item_id",
+        &ids::user_turn_item(&command.message_id),
+    )
+    .map_err(sql)?
+    .filter(|item| str_field(item, "type") == Some("user_message"))
+    {
+        item["runId"] = json!(run_id);
+        item["nodeId"] = json!(node_id);
+        item["providerThreadId"] = json!(provider_thread_id);
+        item["providerTurnId"] = Value::Null;
+        item["inputIntent"] = json!("queued_turn");
+        item["status"] = json!("pending");
+        item["startedAt"] = Value::Null;
+        item["completedAt"] = Value::Null;
+        item["updatedAt"] = json!(now);
+        events.push(tag(Event::new(thread_id, "turn-item.updated", &now, item)));
+    }
     Ok(Plan {
         events,
         effects: preamble_effects,
@@ -2069,202 +2090,6 @@ fn decide_queue_message(
 }
 
 pub type SystemWrite = (Vec<Event>, Vec<Effect>);
-
-/// `startNextQueuedRun` once the thread is idle (after the ended run's checkpoint capture): the
-/// next unheld queued run starts. A system write, so it records no receipt.
-#[allow(clippy::too_many_lines)]
-pub fn decide_start_next_queued(
-    connection: &Connection,
-    thread_id: &str,
-    selected: Option<&str>,
-) -> Result<Option<SystemWrite>, Refusal> {
-    let Ok(thread) = super::mutations::load_thread(connection, thread_id) else {
-        return Ok(None);
-    };
-    if thread.get("archivedAt").is_some_and(|a| !a.is_null())
-        || thread.get("deletedAt").is_some_and(|d| !d.is_null())
-        || active_or_capturing_run(connection, thread_id)?.is_some()
-    {
-        return Ok(None);
-    }
-    // `nextQueuedRun`: the first unheld run in delivery order, unless one was picked.
-    let Some(queued) = queued_runs(connection, thread_id)?
-        .into_iter()
-        .find(|run| match selected {
-            Some(selected) => str_field(run, "id") == Some(selected),
-            None => run.get("queueHeld") != Some(&json!(true)),
-        })
-    else {
-        return Ok(None);
-    };
-    let run_id = str_field(&queued, "id").unwrap_or_default().to_owned();
-    let node_id = str_field(&queued, "rootNodeId")
-        .unwrap_or_default()
-        .to_owned();
-    let instance_id = str_field(&queued, "providerInstanceId")
-        .unwrap_or_default()
-        .to_owned();
-    let message = require(
-        connection,
-        "orchestration_v2_projection_messages",
-        "message_id",
-        str_field(&queued, "userMessageId").unwrap_or_default(),
-        "Message",
-    )?;
-    let provider_thread_id = str_field(&queued, "providerThreadId")
-        .unwrap_or_default()
-        .to_owned();
-    let mut provider_thread = require(
-        connection,
-        "orchestration_v2_projection_provider_threads",
-        "provider_thread_id",
-        &provider_thread_id,
-        "Provider thread",
-    )?;
-    let ordinal = queued["ordinal"].as_i64().unwrap_or_default();
-    let now = crate::time::now_iso();
-    let command_id = format!("command:system:start-queued:{run_id}");
-    if provider_thread
-        .get("providerSessionId")
-        .is_none_or(Value::is_null)
-    {
-        provider_thread["providerSessionId"] =
-            json!(ids::provider_session(&instance_id, thread_id));
-    }
-    let status = if str_field(&provider_thread, "status") == Some("error") {
-        "error"
-    } else {
-        "not_loaded"
-    };
-    provider_thread["status"] = json!(status);
-    if provider_thread
-        .get("firstRunOrdinal")
-        .is_none_or(Value::is_null)
-    {
-        provider_thread["firstRunOrdinal"] = json!(ordinal);
-    }
-    provider_thread["lastRunOrdinal"] = json!(ordinal);
-    if provider_thread.get("handoffIds").is_none() {
-        provider_thread["handoffIds"] = json!([]);
-    }
-    provider_thread["updatedAt"] = json!(now);
-    if provider_thread.get("pendingBackgroundTasks").is_none() {
-        provider_thread["pendingBackgroundTasks"] = json!([]);
-    }
-    if provider_thread.get("goal").is_none() {
-        provider_thread["goal"] = Value::Null;
-    }
-    let mut item = json!({
-        "id": ids::user_turn_item(str_field(&message, "id").unwrap_or_default()),
-        "threadId": thread_id,
-        "runId": run_id,
-        "nodeId": node_id,
-        "providerThreadId": provider_thread_id,
-        "providerTurnId": null,
-        "nativeItemRef": null,
-        "parentItemId": null,
-        "ordinal": ordinal * 100,
-        "status": "completed",
-        "title": null,
-        "type": "user_message",
-        "messageId": message["id"],
-        "text": message["text"],
-        "attachments": message.get("attachments").cloned().unwrap_or_else(|| json!([])),
-    });
-    if let Some(context) = message.get("context") {
-        item["context"] = context.clone();
-    }
-    item["createdBy"] = super::or_null(&message, "createdBy");
-    item["creationSource"] = super::or_null(&message, "creationSource");
-    if let Some(scheduled) = message.get("scheduledTaskId").filter(|s| s.is_string()) {
-        item["scheduledTaskId"] = scheduled.clone();
-    }
-    if let Some(sender) = message.get("senderThreadId").filter(|s| s.is_string()) {
-        item["senderThreadId"] = sender.clone();
-    }
-    let fresh = queued.get("freshContext") == Some(&json!(true));
-    if fresh {
-        item["freshContext"] = json!(true);
-    }
-    item["inputIntent"] = json!("queued_turn");
-    item["startedAt"] = json!(now);
-    item["completedAt"] = json!(now);
-    item["updatedAt"] = json!(now);
-    let item = super::notification::turn_item(
-        canonical_user_item(item),
-        &message,
-        &super::delegation::subagents(connection, thread_id)?,
-    );
-    let mut run = queued.clone();
-    // `queuedRunModelSelection`: a message that named no model runs on the thread's current pick
-    // (switching instances needs a provider handoff, which this server does not port).
-    let follows = message.get("followsThreadSelection") == Some(&json!(true))
-        || message
-            .get("delegatedCompletion")
-            .is_some_and(|d| !d.is_null());
-    if follows && thread.pointer("/modelSelection/instanceId") == Some(&json!(instance_id)) {
-        run["modelSelection"] = thread["modelSelection"].clone();
-    }
-    run["providerThreadId"] = json!(provider_thread_id);
-    run["ordinal"] = json!(ordinal);
-    run["status"] = json!("starting");
-    run["queuePosition"] = Value::Null;
-    run["startedAt"] = Value::Null;
-    run["contextHandoffId"] = Value::Null;
-    let delivery = if queued["queueHeld"] == true {
-        "explicit-queue"
-    } else {
-        "automatic-queue"
-    };
-    if let Some(started) = super::delivery::wake_work_started_at(
-        connection,
-        thread_id,
-        &message,
-        queued.get("restartContinuationOfRunId").is_some(),
-        delivery,
-    )? {
-        run["workStartedAt"] = started;
-    }
-    let run = canonical_run(run);
-    let tag = |event: Event| {
-        event
-            .run(Some(&run_id))
-            .node(Some(&node_id))
-            .instance(Some(&instance_id))
-    };
-    let (mut events, mut effects) = if fresh {
-        fresh_context_detaches(
-            connection,
-            &thread,
-            &command_id,
-            str_field(&provider_thread, "providerSessionId"),
-            &now,
-        )?
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    events.extend([
-        Event::new(
-            thread_id,
-            "provider-thread.updated",
-            &now,
-            canonical_provider_thread(provider_thread),
-        )
-        .instance(Some(&instance_id)),
-        tag(Event::new(thread_id, "turn-item.updated", &now, item)),
-        tag(Event::new(thread_id, "run.updated", &now, run)),
-    ]);
-    effects.push(Effect {
-        id: format!(
-            "effect:{command_id}:provider-turn.start:{run_id}:{}",
-            ids::event()
-        ),
-        command_id,
-        thread_id: thread_id.to_owned(),
-        request: json!({"type": "provider-turn.start", "runId": run_id}),
-    });
-    Ok(Some((events, effects)))
-}
 
 /// `runtime-request.respond` for a live approval or question.
 pub fn decide_respond(

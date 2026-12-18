@@ -312,8 +312,21 @@ impl CodexCliAuth {
             let client = self.open("logout").await?;
             let result = client.client.request("account/logout", Value::Null).await;
             client.client.shutdown(Duration::from_secs(3)).await;
-            result
-                .map_err(|_| SetupError::new("logout", "Codex could not sign out. Try again."))?;
+            result.map_err(|error| {
+                let failed = SetupError::new("logout", "Codex could not sign out. Try again.");
+                match error {
+                    AcpError::Rpc {
+                        code,
+                        message,
+                        data,
+                    } => {
+                        let mut cause = super::auth_flow::acp_request_cause(code, &message, &data);
+                        cause["name"] = json!("CodexAppServerRequestError");
+                        failed.with_cause(cause)
+                    }
+                    _ => failed,
+                }
+            })?;
             Ok::<_, SetupError>(())
         };
         match tokio::time::timeout(Duration::from_secs(30), run).await {

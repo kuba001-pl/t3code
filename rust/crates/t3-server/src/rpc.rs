@@ -93,7 +93,8 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
         "server.acceptAcpRegistryUrlAuth"
         | "server.setAcpRegistryProvider"
         | "server.disableAcpRegistryProvider"
-        | "server.logoutAcpRegistry" => ("providers:manage", Kind::Unary),
+        | "server.logoutAcpRegistry"
+        | "server.uninstallAcpRegistryManagedBinary" => ("providers:manage", Kind::Unary),
         _ => return None,
     })
 }
@@ -211,6 +212,24 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
         "server.searchAcpRegistry" => {
             let caches = state.orchestrator.engine.config.caches_dir();
             match crate::provider::acp_registry::search(&caches, &payload).await {
+                Ok(value) => success(value),
+                Err(error) => Reply::Exit(fail(error)),
+            }
+        }
+        "server.uninstallAcpRegistryManagedBinary" => {
+            let agent_id = payload["agentId"].as_str().unwrap_or_default().trim();
+            if !crate::provider::acp_registry::matches_id(agent_id) {
+                return Reply::Exit(die(
+                    "Expected a string matching the RegExp ^[a-z0-9][a-z0-9._-]*$\n  at [\"agentId\"]",
+                ));
+            }
+            let config = &state.orchestrator.engine.config;
+            let settings = server_config::read_settings(&config.settings_path());
+            match crate::provider::acp_registry::uninstall_managed_binary(
+                &config.base_dir,
+                &settings,
+                &payload,
+            ) {
                 Ok(value) => success(value),
                 Err(error) => Reply::Exit(fail(error)),
             }
@@ -725,7 +744,17 @@ fn dispatch_error(command: &Value, error: &CommitError) -> Value {
         "detail": error.to_string(),
     });
     // The orchestrator's refusal travels as the cause, as T3's `OrchestratorDispatchError`.
-    if let CommitError::Refused(refusal) = error {
+    if let CommitError::Refused(refusal) = error
+        && refusal
+            .0
+            .ends_with("Wait for it to finish, then retry the provider selection change.")
+    {
+        // Node raises this one as its own tagged error, not a dispatch failure.
+        wire["cause"] = json!({
+            "message": refusal.0,
+            "name": "OrchestratorProviderSelectionBusyError",
+        });
+    } else if let CommitError::Refused(refusal) = error {
         wire["cause"] = json!({
             "cause": refusal.0,
             "message": format!(

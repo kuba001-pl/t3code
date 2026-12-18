@@ -94,6 +94,8 @@ pub struct CodexTurn {
     tokens: TokenTotals,
     pub turn_started_at: String,
     pub interrupted: bool,
+    /// The model Codex reported running the turn (`reportedTurnModel`), when it reported one.
+    pub executed_model: Option<String>,
 }
 
 fn native_ref(native_id: &str) -> Value {
@@ -155,6 +157,7 @@ impl CodexTurn {
             tokens: TokenTotals::default(),
             turn_started_at: now_iso(),
             interrupted: false,
+            executed_model: None,
         }
     }
 
@@ -1025,7 +1028,6 @@ impl CodexTurn {
         let mut turn = self.provider_turn();
         turn["status"] = json!(status);
         turn["completedAt"] = json!(completed_at);
-        let models = json!([self.ctx.model]);
         turn["turnTokenUsage"] = if self.tokens.observed {
             json!({
                 "usageScope": "main_agent",
@@ -1033,16 +1035,17 @@ impl CodexTurn {
                 "cacheCreationTokens": self.tokens.cache_write,
                 "reasoningTokens": self.tokens.reasoning,
                 "hasSubagents": false,
-                "models": models,
                 "usageStatus": "complete",
                 "inputTokens": self.tokens.input,
                 "outputTokens": self.tokens.output,
             })
         } else {
-            json!({"usageScope": "main_agent", "hasSubagents": false, "models": models,
-                "usageStatus": "unavailable"})
+            json!({"usageScope": "main_agent", "hasSubagents": false, "usageStatus": "unavailable"})
         };
-        turn["model"] = json!(self.ctx.model);
+        if let Some(model) = &self.executed_model {
+            turn["turnTokenUsage"]["models"] = json!([model]);
+            turn["model"] = json!(model);
+        }
         events.push(self.turn_event(turn));
         events
     }

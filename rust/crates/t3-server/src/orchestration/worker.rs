@@ -263,6 +263,13 @@ pub fn reconcile(connection: &Connection, trigger: Trigger) -> rusqlite::Result<
                WHERE status = 'active' AND thread_id IS NOT NULL
              UNION SELECT thread_id FROM orchestration_v2_projection_provider_sessions
                WHERE status IN ('starting', 'ready', 'running') AND thread_id IS NOT NULL
+             UNION SELECT item.thread_id FROM orchestration_v2_projection_turn_items AS item
+               WHERE item.type IN ('command_execution', 'dynamic_tool', 'subagent')
+                 AND item.status IN ('pending', 'running', 'waiting')
+                 AND NOT EXISTS (
+                   SELECT 1 FROM orchestration_v2_projection_runs AS run
+                   WHERE run.run_id = item.run_id AND run.status = 'rolled_back'
+                 )
              ORDER BY 1",
         )?;
         for thread in statement.query_map([], |row| row.get::<_, String>(0))? {
@@ -277,6 +284,7 @@ pub fn reconcile(connection: &Connection, trigger: Trigger) -> rusqlite::Result<
     let mut out = Vec::new();
     for thread_id in threads {
         let mut events = Vec::new();
+        let mut lost = super::background_note::LostWork::load(connection, &thread_id)?;
         // Nodes of requests answered by a message stay open, with their cards.
         let mut message_nodes: std::collections::HashSet<String> = std::collections::HashSet::new();
         let native_subagent = super::sink::read_payload(
@@ -353,6 +361,10 @@ pub fn reconcile(connection: &Connection, trigger: Trigger) -> rusqlite::Result<
                 );
             }
         }
+        let cut_runs: std::collections::HashSet<String> = runs
+            .iter()
+            .filter_map(|run| str_field(run, "id").map(str::to_owned))
+            .collect();
         for run in runs {
             let run_id = str_field(&run, "id").unwrap_or_default().to_owned();
             let instance = str_field(&run, "providerInstanceId").map(str::to_owned);
@@ -430,6 +442,12 @@ pub fn reconcile(connection: &Connection, trigger: Trigger) -> rusqlite::Result<
                 {
                     continue;
                 }
+                // Cut native subagents do not resume; the continuation restarts them.
+                if run["status"] == "waiting"
+                    || (item["type"] == "subagent" && item["origin"] == "provider_native")
+                {
+                    lost.record_item(&item);
+                }
                 let mut item = cancelled(item);
                 item["updatedAt"] = json!(now);
                 if item.get("streaming").is_some() {
@@ -475,6 +493,7 @@ pub fn reconcile(connection: &Connection, trigger: Trigger) -> rusqlite::Result<
                 root.as_deref(),
             ));
         }
+        events.extend(lost.cancel_stale_items(connection, &thread_id, &cut_runs, &now)?);
         for mut provider_thread in payloads(
             "SELECT payload_json FROM orchestration_v2_projection_provider_threads
              WHERE thread_id = ?1 AND (status = 'active'
@@ -482,6 +501,7 @@ pub fn reconcile(connection: &Connection, trigger: Trigger) -> rusqlite::Result<
              ORDER BY rowid",
             &thread_id,
         )? {
+            lost.record_roster(&provider_thread);
             let driver = str_field(&provider_thread, "driver").map(str::to_owned);
             let instance = str_field(&provider_thread, "providerInstanceId").map(str::to_owned);
             if str_field(&provider_thread, "status") == Some("active") {
@@ -516,6 +536,7 @@ pub fn reconcile(connection: &Connection, trigger: Trigger) -> rusqlite::Result<
                     .cleanup(),
             );
         }
+        events.extend(lost.note_events(&thread_id, &now));
         if !events.is_empty() {
             out.push(Reconcile {
                 command_id: format!(
@@ -1033,6 +1054,9 @@ async fn execute_steer(orchestrator: &Arc<Orchestrator>, effect: &Claimed) -> Re
             &provider_turn_id,
             &crate::provider::SteerMessage {
                 message_id: message_id.clone(),
+                provider_thread_id: str_field(payload, "providerThreadId")
+                    .unwrap_or_default()
+                    .to_owned(),
                 text: super::handoff::with_sender_note(
                     &message,
                     &super::composer_context::message_for_provider(&message),

@@ -56,7 +56,7 @@ pub fn selection_event(thread: &Value, selection: &Value, now: &str) -> Option<E
 }
 
 /// `isHandoffSourceRun`: a run that reached a provider and settled.
-fn is_handoff_source(run: &Value) -> bool {
+pub(super) fn is_handoff_source(run: &Value) -> bool {
     match str_field(run, "status") {
         Some("completed" | "failed" | "interrupted") => true,
         Some("cancelled") => !run["startedAt"].is_null(),
@@ -65,7 +65,10 @@ fn is_handoff_source(run: &Value) -> bool {
 }
 
 /// `lastDeliveredRunForProviderThread`.
-fn last_delivered_run<'a>(records: &'a Records, provider_thread_id: &str) -> Option<&'a Value> {
+pub(super) fn last_delivered_run<'a>(
+    records: &'a Records,
+    provider_thread_id: &str,
+) -> Option<&'a Value> {
     let accepted: Vec<&str> = records
         .provider_turns
         .iter()
@@ -80,7 +83,10 @@ fn last_delivered_run<'a>(records: &'a Records, provider_thread_id: &str) -> Opt
     })
 }
 
-fn provider_threads(connection: &Connection, thread_id: &str) -> Result<Vec<Value>, Refusal> {
+pub(super) fn provider_threads(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<Vec<Value>, Refusal> {
     let mut statement = connection
         .prepare(
             "SELECT payload_json FROM orchestration_v2_projection_provider_threads
@@ -338,8 +344,8 @@ pub fn decide_switch_dispatch(
                 "type": "provider_handoff",
                 "sourceThreadId": thread_id,
                 "targetThreadId": thread_id,
-                "sourcePoint": source_point(&records, &candidates, thread_id, latest),
-                "basePoint": target_last.map_or(Value::Null, |run| source_point(&records, &candidates, thread_id, run)),
+                "sourcePoint": handoff_source_point(&records, &candidates, thread_id, latest),
+                "basePoint": target_last.map_or(Value::Null, |run| handoff_source_point(&records, &candidates, thread_id, run)),
                 "sourceProviderInstanceId": latest["providerInstanceId"],
                 "targetProviderInstanceId": instance,
                 "targetRunId": run,
@@ -486,7 +492,7 @@ pub fn decide_switch_dispatch(
 }
 
 /// `contextSourcePointForRun`.
-fn source_point(
+pub(super) fn handoff_source_point(
     records: &Records,
     provider_threads: &[Value],
     thread_id: &str,

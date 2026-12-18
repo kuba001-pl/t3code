@@ -260,6 +260,7 @@ pub struct Providers {
 /// (`ProviderAdapterV2SteerInput`): its text, attachments and the model it asks for.
 pub struct SteerMessage {
     pub message_id: String,
+    pub provider_thread_id: String,
     pub text: String,
     pub attachments: Vec<Value>,
     pub model_selection: Option<Value>,
@@ -740,7 +741,14 @@ impl Providers {
             }
             None => {
                 let (session, payload) = self
-                    .open_session(&start, &instance_id, driver, &provider_session_id, &model)
+                    .open_session(
+                        &start,
+                        &instance_id,
+                        driver,
+                        &provider_session_id,
+                        &model,
+                        false,
+                    )
                     .await
                     .map_err(|error| {
                         eprintln!("provider: {driver} session failed to open: {error}");
@@ -965,7 +973,7 @@ impl Providers {
         *lock(&dead.payload) = resume.payload.clone();
         let _ = self.engine.write(vec![resume], Vec::new()).await;
         let opened = self
-            .open_session(start, instance_id, driver, provider_session_id, model)
+            .open_session(start, instance_id, driver, provider_session_id, model, true)
             .await;
         // The phase clears whether or not the agent came back.
         let cleared = session_update(dead, |payload| {
@@ -1083,6 +1091,7 @@ impl Providers {
         driver: &str,
         provider_session_id: &str,
         model: &str,
+        relaunch: bool,
     ) -> Result<(Arc<Session>, Value), ProviderError> {
         let flavor = self.flavor(driver, instance_id)?;
         let credential = start.prepare_mcp(self, false).map(|(config, _)| config);
@@ -1090,57 +1099,112 @@ impl Providers {
         let cwd = PathBuf::from(&start.cwd);
         let mut env = flavor.env.clone();
         env.extend(context.process_env.iter().cloned());
-        let (client, mut inbound) = AcpClient::spawn_with(&acp::Spawn {
-            command: &flavor.command,
-            args: &flavor.args,
-            cwd: &cwd,
-            env,
-            env_remove: Vec::new(),
-            jsonrpc_member: true,
-            log_label: "acp agent",
-        })?;
+        let spawn = || {
+            AcpClient::spawn_with(&acp::Spawn {
+                command: &flavor.command,
+                args: &flavor.args,
+                cwd: &cwd,
+                env: env.clone(),
+                env_remove: Vec::new(),
+                jsonrpc_member: true,
+                log_label: "acp agent",
+            })
+        };
+        let (mut client, mut inbound) = spawn()?;
         // A session that fails to open takes its agent down with it.
         let mut killer = KillOnDrop(Some(client.clone()));
-        let initialize = client
+        let mut initialize = client
             .request("initialize", flavor.initialize_params())
             .await?;
-        let servers = context.session_servers(&initialize);
+        let mut servers = context.session_servers(&initialize);
         // A provider thread that already has a native session resumes it.
         let resume = start.provider_thread["nativeThreadRef"]["nativeId"]
             .as_str()
             .map(str::to_owned);
-        let (native_id, setup) = match resume {
+        let reopen_method = |initialize: &Value| {
+            let can_load = initialize["agentCapabilities"]["loadSession"] == true;
+            if !can_load
+                && !initialize["agentCapabilities"]["sessionCapabilities"]["resume"].is_null()
+            {
+                "session/resume"
+            } else {
+                "session/load"
+            }
+        };
+        let resumed = match resume.as_ref().filter(|_| !relaunch) {
             Some(native_id) => {
-                let can_load = initialize["agentCapabilities"]["loadSession"] == true;
-                let method = if !can_load
-                    && !initialize["agentCapabilities"]["sessionCapabilities"]["resume"].is_null()
-                {
-                    "session/resume"
-                } else {
-                    "session/load"
+                let method = reopen_method(&initialize);
+                Some(
+                    client
+                        .request(
+                            method,
+                            flavor.session_params(
+                                json!({"sessionId": native_id, "cwd": start.cwd}),
+                                servers.clone(),
+                            ),
+                        )
+                        .await
+                        .map(|result| (native_id.clone(), result)),
+                )
+            }
+            None => None,
+        };
+        let (native_id, setup) = match resumed {
+            Some(Ok(resumed)) => resumed,
+            resumed => {
+                // A native session that no longer loads leaves this agent behind: a new agent
+                // starts a new session, and a turn on the lost one fails with the load error.
+                let load_failure = match resumed {
+                    Some(Err(error)) => {
+                        if let Some(old) = killer.0.take() {
+                            old.kill().await;
+                        }
+                        (client, inbound) = spawn()?;
+                        killer.0 = Some(client.clone());
+                        initialize = client
+                            .request("initialize", flavor.initialize_params())
+                            .await?;
+                        servers = context.session_servers(&initialize);
+                        Some(error)
+                    }
+                    _ => None,
                 };
                 let result = client
                     .request(
-                        method,
-                        flavor.session_params(
-                            json!({"sessionId": native_id, "cwd": start.cwd}),
-                            servers,
-                        ),
-                    )
-                    .await?;
-                (native_id, result)
-            }
-            None => {
-                let result = client
-                    .request(
                         "session/new",
-                        flavor.session_params(json!({"cwd": start.cwd}), servers),
+                        flavor.session_params(json!({"cwd": start.cwd}), servers.clone()),
                     )
                     .await?;
                 let native_id = str_field(&result, "sessionId")
                     .ok_or_else(|| failed("session/new returned no sessionId"))?
                     .to_owned();
-                (native_id, result)
+                if let Some(error) = load_failure
+                    && resume.as_deref() != Some(native_id.as_str())
+                {
+                    return Err(error.into());
+                }
+                // A replacement agent starts a session, then activates the thread's own
+                // (`restartAcpRuntime`, then `activateSession`).
+                match resume.filter(|old| relaunch && *old != native_id) {
+                    Some(old) => {
+                        let loaded = client
+                            .request(
+                                reopen_method(&initialize),
+                                flavor.session_params(
+                                    json!({"sessionId": old, "cwd": start.cwd}),
+                                    servers.clone(),
+                                ),
+                            )
+                            .await?;
+                        let mut setup = result;
+                        if let (Value::Object(setup), Value::Object(loaded)) = (&mut setup, loaded)
+                        {
+                            setup.extend(loaded);
+                        }
+                        (old, setup)
+                    }
+                    None => (native_id, result),
+                }
             }
         };
         let config = Arc::new(Mutex::new(acp_flavor::ConfigState::from_setup(&setup)));
@@ -1450,6 +1514,13 @@ impl Providers {
         message: &SteerMessage,
     ) -> Result<(), String> {
         if let Some(result) = self
+            .codex
+            .steer(self, provider_session_id, provider_turn_id, message)
+            .await
+        {
+            return result;
+        }
+        if let Some(result) = self
             .opencode
             .steer(provider_session_id, provider_turn_id, message)
             .await
@@ -1502,6 +1573,7 @@ impl Providers {
     /// Live sessions (the ones `providerSessions.get` finds).
     pub async fn live_session_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.sessions.lock().await.keys().cloned().collect();
+        ids.extend(self.codex.live_ids().await);
         ids.extend(self.cursor.live_ids().await);
         ids.extend(self.opencode.live_ids().await);
         ids.extend(self.pi.live_ids().await);
