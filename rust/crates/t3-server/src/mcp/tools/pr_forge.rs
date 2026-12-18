@@ -486,12 +486,13 @@ async fn read_sections(
         if wants_comments {
             conversation.insert(
                 "comments".into(),
+                // The schema's field order: ReadComment's fields first.
                 json!(comments.iter().map(|comment| json!({
-                    "id": comment["id"],
-                    "kind": comment["kind"],
                     "author": non_null(&comment["author"]["login"]),
                     "body": comment["body"],
                     "createdAt": comment["createdAt"],
+                    "id": comment["id"],
+                    "kind": comment["kind"],
                     "path": non_null(&comment["path"]),
                     "reviewState": non_null(&comment["reviewState"]),
                 })).collect::<Vec<_>>()),
