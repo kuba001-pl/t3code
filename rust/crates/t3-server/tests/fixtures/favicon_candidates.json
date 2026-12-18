@@ -1,0 +1,316 @@
+[
+ {
+  "url": "https://mcp.axiom.co/mcp",
+  "candidates": [
+   "https://mcp.axiom.co/favicon.ico",
+   "https://axiom.co/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://example.com:8443/x",
+  "candidates": [
+   "https://example.com:8443/favicon.ico",
+   "https://example.com/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://a.b.example.co.uk/",
+  "candidates": [
+   "https://a.b.example.co.uk/favicon.ico",
+   "https://example.co.uk/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://co.uk/",
+  "candidates": [
+   "https://co.uk/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://my-app.vercel.app/mcp",
+  "candidates": [
+   "https://my-app.vercel.app/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://vercel.app/",
+  "candidates": [
+   "https://vercel.app/favicon.ico"
+  ]
+ },
+ {
+  "url": "http://app.localhost:3000/",
+  "candidates": [
+   "http://app.localhost:3000/favicon.ico"
+  ]
+ },
+ {
+  "url": "http://localhost:9/",
+  "candidates": [
+   "http://localhost:9/favicon.ico"
+  ]
+ },
+ {
+  "url": "http://127.0.0.1:9/",
+  "candidates": [
+   "http://127.0.0.1:9/favicon.ico"
+  ]
+ },
+ {
+  "url": "http://[::1]:9/",
+  "candidates": [
+   "http://[::1]:9/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://mcp.example.com/",
+  "candidates": [
+   "https://mcp.example.com/favicon.ico",
+   "https://example.com/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://example.com/",
+  "candidates": [
+   "https://example.com/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://www.ck/",
+  "candidates": [
+   "https://www.ck/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://foo.www.ck/",
+  "candidates": [
+   "https://foo.www.ck/favicon.ico",
+   "https://www.ck/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://a.b.ck/",
+  "candidates": [
+   "https://a.b.ck/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://b.ck/",
+  "candidates": [
+   "https://b.ck/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://x.kawasaki.jp/",
+  "candidates": [
+   "https://x.kawasaki.jp/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://city.kawasaki.jp/",
+  "candidates": [
+   "https://city.kawasaki.jp/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://a.city.kawasaki.jp/",
+  "candidates": [
+   "https://a.city.kawasaki.jp/favicon.ico",
+   "https://city.kawasaki.jp/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://mcp.github.io/",
+  "candidates": [
+   "https://mcp.github.io/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://user.github.io/",
+  "candidates": [
+   "https://user.github.io/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://x.user.github.io/",
+  "candidates": [
+   "https://x.user.github.io/favicon.ico",
+   "https://user.github.io/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://mcp.notion.com/mcp",
+  "candidates": [
+   "https://mcp.notion.com/favicon.ico",
+   "https://notion.com/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://api.githubcopilot.com/mcp/",
+  "candidates": [
+   "https://api.githubcopilot.com/favicon.ico",
+   "https://githubcopilot.com/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://mcp.linear.app/sse",
+  "candidates": [
+   "https://mcp.linear.app/favicon.ico",
+   "https://linear.app/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://example.unknowntld/",
+  "candidates": [
+   "https://example.unknowntld/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://a.example.unknowntld/",
+  "candidates": [
+   "https://a.example.unknowntld/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://xn--fiqs8s.example.cn/",
+  "candidates": [
+   "https://xn--fiqs8s.example.cn/favicon.ico",
+   "https://example.cn/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://a.b.c.d.e.blogspot.com/",
+  "candidates": [
+   "https://a.b.c.d.e.blogspot.com/favicon.ico",
+   "https://e.blogspot.com/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://s3.amazonaws.com/",
+  "candidates": [
+   "https://s3.amazonaws.com/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://bucket.s3.amazonaws.com/",
+  "candidates": [
+   "https://bucket.s3.amazonaws.com/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://x.compute.amazonaws.com/",
+  "candidates": [
+   "https://x.compute.amazonaws.com/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://a.b.compute-1.amazonaws.com/",
+  "candidates": [
+   "https://a.b.compute-1.amazonaws.com/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://test.herokuapp.com/",
+  "candidates": [
+   "https://test.herokuapp.com/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://a.pvt.k12.ma.us/",
+  "candidates": [
+   "https://a.pvt.k12.ma.us/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://k12.ma.us/",
+  "candidates": [
+   "https://k12.ma.us/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://mcp.example.com.au/",
+  "candidates": [
+   "https://mcp.example.com.au/favicon.ico",
+   "https://example.com.au/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://example.com.au:444/",
+  "candidates": [
+   "https://example.com.au:444/favicon.ico",
+   "https://example.com.au/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://1.2.3.4/",
+  "candidates": [
+   "https://1.2.3.4/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://under_score.example.org/",
+  "candidates": [
+   "https://under_score.example.org/favicon.ico",
+   "https://example.org/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://example.org./",
+  "candidates": [
+   "https://example.org./favicon.ico",
+   "https://example.org/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://a.co/",
+  "candidates": [
+   "https://a.co/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://a.b.co/",
+  "candidates": [
+   "https://a.b.co/favicon.ico",
+   "https://b.co/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://xn--p1ai/",
+  "candidates": [
+   "https://xn--p1ai/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://a.xn--p1ai/",
+  "candidates": [
+   "https://a.xn--p1ai/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://sub.a.xn--p1ai/",
+  "candidates": [
+   "https://sub.a.xn--p1ai/favicon.ico",
+   "https://a.xn--p1ai/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://foo.bar.workers.dev/",
+  "candidates": [
+   "https://foo.bar.workers.dev/favicon.ico",
+   "https://bar.workers.dev/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://bar.workers.dev/",
+  "candidates": [
+   "https://bar.workers.dev/favicon.ico"
+  ]
+ },
+ {
+  "url": "https://a.b.cloudfront.net/",
+  "candidates": [
+   "https://a.b.cloudfront.net/favicon.ico",
+   "https://b.cloudfront.net/favicon.ico"
+  ]
+ }
+]

@@ -1,6 +1,7 @@
 //! `mcpGateway.servers` (`McpSignIn.gatewayServers`): every configured MCP server, whether agents
 //! could reach it through the gateway, and whether it offers an OAuth sign-in
-//! (`McpClientOAuth.status`). This server holds no MCP grants, so none reads as signed in.
+//! (`McpClientOAuth.status`), with its icon. This server holds no MCP grants, so none reads as
+//! signed in.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -331,6 +332,39 @@ async fn status(url: &str) -> &'static str {
     "unreachable"
 }
 
+/// `McpSignIn.serverIcons`: each configured server's icon, without the status checks.
+pub async fn server_icons(settings: &Map<String, Value>) -> Value {
+    let saved: Vec<(String, Value)> = settings
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .map(|servers| {
+            servers
+                .iter()
+                .map(|(name, server)| (name.clone(), server.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let transports = expanded(&saved).await;
+    let found: Vec<Option<(String, String)>> =
+        futures_util::stream::iter(saved.into_iter().zip(transports))
+            .map(|((name, _), transport)| async move {
+                if transport["type"] != "http" {
+                    return None;
+                }
+                let url = transport["url"].as_str().unwrap_or_default();
+                super::server_icons::icon_for(url).await.map(|icon| (name, icon))
+            })
+            .buffered(4)
+            .collect()
+            .await;
+    let icons: Map<String, Value> = found
+        .into_iter()
+        .flatten()
+        .map(|(name, icon)| (name, json!(icon)))
+        .collect();
+    json!({"icons": icons})
+}
+
 pub async fn servers(settings: &Map<String, Value>) -> Value {
     let enabled = settings
         .get("mcpGatewayEnabled")
@@ -374,12 +408,20 @@ pub async fn servers(settings: &Map<String, Value>) -> Value {
                     _ => "unreachable",
                 }
             };
+            let icon = if expanded["type"] == "http" {
+                super::server_icons::icon_for(url).await
+            } else {
+                None
+            };
             let mut entry = Map::new();
             entry.insert("name".into(), json!(name));
             entry.insert(
                 "summary".into(),
                 json!(super::tools_list::transport_summary(transport)),
             );
+            if let Some(icon) = icon {
+                entry.insert("icon".into(), json!(icon));
+            }
             if let Some(reason) = unavailable {
                 entry.insert("unavailable".into(), json!(reason));
             }

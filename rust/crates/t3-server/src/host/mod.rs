@@ -14,6 +14,7 @@ pub mod local_servers;
 pub mod login_shell;
 pub mod mcp_gateway;
 pub mod relay_client;
+pub mod server_icons;
 pub mod settings;
 pub mod settings_patch;
 pub mod settings_secrets;
@@ -186,7 +187,8 @@ fn scopes(tag: &str, payload: &Value) -> Option<Vec<&'static str>> {
         | "server.getDatabaseStorage"
         | "server.getStorageCleanupReport"
         | "tools.list"
-        | "mcpGateway.servers" => vec![READ],
+        | "mcpGateway.servers"
+        | "mcpGateway.serverIcons" => vec![READ],
         "server.runStorageCleanup" | "server.upsertKeybinding" | "server.removeKeybinding" => {
             vec![SETTINGS_WRITE]
         }
@@ -362,6 +364,9 @@ async fn handle(
             success(relay_client::resolve(&state.config.base_dir).await)
         }
         "mcpGateway.servers" => success(mcp_gateway::servers(&state.host.settings.get()).await),
+        "mcpGateway.serverIcons" => {
+            success(mcp_gateway::server_icons(&state.host.settings.get()).await)
+        }
         "tools.list" => match tools_list::list(state, payload).await {
             Ok(list) => success(list),
             Err(error) => fail(error),
