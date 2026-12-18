@@ -430,6 +430,12 @@ impl PullRequestsView {
                 menu::HasSubmenus::submenu_opened(self, key, window, cx);
                 cx.notify();
             }
+            // `view-save <name>`: "Save current view…", then the name; `view-save` alone opens
+            // the dialog with the suggested name.
+            "view-save" => {
+                crate::saved_views::open_editor(self, None, rest.to_owned(), window, cx);
+            }
+            "view-confirm" => crate::saved_views::save(self, cx),
             "facet" => self.facet_query.update(cx, |input, cx| {
                 input.set_value(rest.to_owned(), window, cx);
             }),
@@ -485,7 +491,13 @@ impl PullRequestsView {
         cx.notify();
     }
 
-    fn menu_popup(&self, menu: Menu, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn menu_popup(
+        &self,
+        menu: Menu,
+        theme: &Theme,
+        facet_focused: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let item = |id: &'static str,
                     icon_name: &'static str,
                     label: &'static str,
@@ -550,7 +562,7 @@ impl PullRequestsView {
                     |this| this.order = "updated",
                 ),
             ],
-            Menu::Filters => self.filters_menu(theme, cx),
+            Menu::Filters => self.filters_menu(theme, facet_focused, cx),
             Menu::Views => crate::saved_views::menu_rows(self, theme, cx),
             Menu::Host => vec![item("pr-host-all", "plug-2", "All", true, cx, |_| {})],
         };
@@ -575,7 +587,13 @@ impl PullRequestsView {
             .into_any_element()
     }
 
-    fn toolbar(&self, theme: &Theme, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn toolbar(
+        &self,
+        theme: &Theme,
+        narrow: bool,
+        facet_focused: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let filter_count = self.filter_count();
         let (views_name, modified) = self.saved.trigger(&self.view_preferences());
         let views_label: SharedString = if modified {
@@ -630,7 +648,7 @@ impl PullRequestsView {
                             // `align="end"` for Filters.
                             .when(menu == Menu::Filters, |slot| slot.right_0())
                             .when(menu != Menu::Filters, |slot| slot.left_0())
-                            .child(self.menu_popup(menu, theme, cx)),
+                            .child(self.menu_popup(menu, theme, facet_focused, cx)),
                     )
                     .with_priority(1)
                 }))
@@ -903,6 +921,11 @@ impl Render for PullRequestsView {
         let preferences = self.view_preferences();
         self.saved.sync(&preferences);
         let saved_dialog = crate::saved_views::dialog(self, &theme, window, cx);
+        let facet_focused = self
+            .facet_query
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
         let groups = self.groups();
         let loaded = self.answers.iter().any(Option::is_some);
         let sections: Vec<AnyElement> = groups
@@ -1020,7 +1043,7 @@ impl Render for PullRequestsView {
                             .px(px(30.))
                             .pt(px(24.))
                             .pb_8()
-                            .child(self.toolbar(&theme, narrow, cx))
+                            .child(self.toolbar(&theme, narrow, facet_focused, cx))
                             .child(div().flex().flex_col().gap_3().children(sections))
                             .when(!loaded, |list| {
                                 list.child(
@@ -1188,6 +1211,15 @@ impl menu::HasSubmenus for PullRequestsView {
         if matches!(key, "author" | "labels") {
             self.facet_query.update(cx, |input, cx| {
                 input.set_value(String::new(), window, cx);
+                input.set_placeholder(
+                    if key == "author" {
+                        "Search authors"
+                    } else {
+                        "Search labels"
+                    },
+                    window,
+                    cx,
+                );
             });
             let handle = self.facet_query.read(cx).focus_handle(cx);
             window.focus(&handle, cx);
@@ -1362,17 +1394,16 @@ impl PullRequestsView {
             .iter()
             .find(|option| option.0 == value)
             .unwrap_or(&options[0]);
-        let open = self.submenus.open.as_deref() == Some(key);
         let lead = menu::glyph(current.2, theme.muted_foreground.opacity(0.8));
         let value = current.0;
         menu::sub(
             key,
+            &self.submenus,
             lead,
             label,
             Some(menu::value(current.1, theme)),
             theme,
             cx,
-            open,
             |cx| {
                 let mut rows = vec![menu::group_label(label, theme).into_any_element()];
                 for &(option, text, glyph) in options {
@@ -1399,8 +1430,8 @@ impl PullRequestsView {
         )
     }
 
-    /// `MenuSearchInput`.
-    fn facet_search(&self, theme: &Theme) -> AnyElement {
+    /// `MenuSearchInput`: the rule under it takes the ring color while it has focus.
+    fn facet_search(&self, theme: &Theme, focused: bool) -> AnyElement {
         div()
             .px_2()
             .pt(px(6.))
@@ -1410,7 +1441,11 @@ impl PullRequestsView {
                     .relative()
                     .pb(px(6.))
                     .border_b_1()
-                    .border_color(theme.border.opacity(0.7))
+                    .border_color(if focused {
+                        theme.ring
+                    } else {
+                        theme.border.opacity(0.7)
+                    })
                     .child(div().absolute().top(px(5.)).left_0().child(icon(
                         "search",
                         px(16.),
@@ -1440,20 +1475,19 @@ impl PullRequestsView {
     }
 
     /// `PullRequestAuthorFilter`.
-    fn author_submenu(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let open = self.submenus.open.as_deref() == Some("author");
+    fn author_submenu(&self, theme: &Theme, focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let trailing = menu::value(
             self.author.clone().unwrap_or_else(|| "Anyone".into()),
             theme,
         );
         menu::sub(
             "author",
+            &self.submenus,
             menu::glyph("user-round", theme.muted_foreground.opacity(0.8)),
             "Author",
             Some(trailing),
             theme,
             cx,
-            open,
             |cx| {
                 let query = self.facet_query.read(cx).value().trim().to_lowercase();
                 let (facets, _) = self.facets();
@@ -1493,7 +1527,7 @@ impl PullRequestsView {
                         .filter(|(actor, _)| Some(key(actor)) != selected),
                 );
                 visible.truncate(30);
-                let mut rows = vec![self.facet_search(theme)];
+                let mut rows = vec![self.facet_search(theme, focused)];
                 rows.push(
                     menu::radio(
                         "pr-author-anyone",
@@ -1563,8 +1597,7 @@ impl PullRequestsView {
     }
 
     /// `PullRequestLabelFilter`.
-    fn labels_submenu(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let open = self.submenus.open.as_deref() == Some("labels");
+    fn labels_submenu(&self, theme: &Theme, focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let trailing = if self.labels.is_empty() {
             "Any".to_owned()
         } else {
@@ -1572,12 +1605,12 @@ impl PullRequestsView {
         };
         menu::sub(
             "labels",
+            &self.submenus,
             menu::glyph("tag", theme.muted_foreground.opacity(0.8)),
             "Labels",
             Some(menu::value(trailing, theme)),
             theme,
             cx,
-            open,
             |cx| {
                 let query = self.facet_query.read(cx).value().trim().to_lowercase();
                 let (_, facets) = self.facets();
@@ -1609,7 +1642,7 @@ impl PullRequestsView {
                     .map(|picked| (json!({ "name": picked }), 0))
                     .collect();
                 visible.extend(choices);
-                let mut rows = vec![self.facet_search(theme)];
+                let mut rows = vec![self.facet_search(theme, focused)];
                 if visible.is_empty() && !self.hosted_pending {
                     rows.push(disabled_row(
                         if self.hosted_failed() {
@@ -1669,7 +1702,6 @@ impl PullRequestsView {
 
     /// The Project submenu: every project of this environment, then "All projects".
     fn project_submenu(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let open = self.submenus.open.as_deref() == Some("project");
         let projects: Vec<(String, String)> = self
             .session
             .read(cx)
@@ -1699,12 +1731,12 @@ impl PullRequestsView {
             .unwrap_or_else(|| "All projects".into());
         menu::sub(
             "project",
+            &self.submenus,
             lead,
             "Project",
             Some(menu::value(trailing, theme)),
             theme,
             cx,
-            open,
             |cx| {
                 let mut rows = vec![
                     menu::group_label("Project", theme).into_any_element(),
@@ -1758,7 +1790,12 @@ impl PullRequestsView {
     }
 
     /// `PullRequestFiltersMenu`.
-    fn filters_menu(&self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn filters_menu(
+        &self,
+        theme: &Theme,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let state = self.state;
         let involvement = self.involvement;
         vec![
@@ -1783,8 +1820,8 @@ impl PullRequestsView {
                 |this, v| this.involvement = v,
             ),
             menu::separator(theme).into_any_element(),
-            self.author_submenu(theme, cx),
-            self.labels_submenu(theme, cx),
+            self.author_submenu(theme, focused, cx),
+            self.labels_submenu(theme, focused, cx),
             self.radio_submenu(
                 "draft",
                 "Draft",

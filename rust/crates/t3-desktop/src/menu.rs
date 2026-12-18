@@ -3,15 +3,20 @@
 //! `MenuSubTrigger` and `MenuSubPopup`.
 //!
 //! A view that shows submenus keeps a [`Submenus`] and implements [`HasSubmenus`]. Hovering a
-//! trigger opens its popup beside the row (`side="inline-end"`, `alignOffset=-5`); hovering a
-//! plain row of the parent closes it, and the parent's outside-click handler asks
-//! [`Submenus::pointer_inside`] before closing, since the popup lies outside the parent's bounds.
+//! trigger opens its popup beside the row (`side="inline-end"`, `alignOffset=-5`), or on its
+//! other side when the window has no room; hovering a plain row of the parent closes it, and the
+//! parent's outside-click handler asks [`Submenus::pointer_inside`] before closing, since the
+//! popup lies outside the parent's bounds.
 
 use gpui_kit::prelude::FluentBuilder as _;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use gpui_kit::{
-    AnyElement, Context, Div, ElementId, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, deferred, div, px,
-    relative,
+    Anchor, AnyElement, Bounds, Context, Div, ElementId, Hsla, InteractiveElement, IntoElement,
+    ParentElement, Pixels, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
+    anchored, canvas, deferred, div, point, px,
 };
 
 use crate::theme::Theme;
@@ -22,6 +27,8 @@ pub struct Submenus {
     /// The open submenu's key.
     pub open: Option<SharedString>,
     over_popup: bool,
+    /// Each trigger's window bounds from its last paint, which its popup attaches to.
+    triggers: Rc<RefCell<HashMap<SharedString, Bounds<Pixels>>>>,
 }
 
 impl Submenus {
@@ -33,6 +40,10 @@ impl Submenus {
     pub fn close(&mut self) {
         self.open = None;
         self.over_popup = false;
+    }
+
+    pub fn is_open(&self, key: &str) -> bool {
+        self.open.as_deref() == Some(key)
     }
 }
 
@@ -158,14 +169,17 @@ pub fn value(text: impl Into<SharedString>, theme: &Theme) -> AnyElement {
 #[allow(clippy::too_many_arguments)]
 pub fn sub<T: HasSubmenus>(
     key: &'static str,
+    menus: &Submenus,
     lead: AnyElement,
     label: impl Into<SharedString>,
     trailing: Option<AnyElement>,
     theme: &Theme,
     cx: &mut Context<T>,
-    open: bool,
     body: impl FnOnce(&mut Context<T>) -> Vec<AnyElement>,
 ) -> AnyElement {
+    let open = menus.is_open(key);
+    let triggers = menus.triggers.clone();
+    let anchor = triggers.borrow().get(key).copied();
     let trigger = row(SharedString::from(format!("submenu-{key}")), theme)
         .when(open, |row| row.bg(theme.accent))
         .child(lead)
@@ -197,23 +211,36 @@ pub fn sub<T: HasSubmenus>(
                 cx.notify();
             }
         }));
-    let popup = open.then(|| {
+    let popup = anchor.filter(|_| open).map(|bounds| {
         let rows = body(cx);
         deferred(
-            div().absolute().top(px(-5.)).left(relative(1.)).child(
-                surface(theme)
-                    .id(SharedString::from(format!("submenu-popup-{key}")))
-                    .on_hover(cx.listener(|this, hovered: &bool, _, _| {
-                        this.submenus().over_popup = *hovered;
-                    }))
-                    .children(rows),
-            ),
+            anchored()
+                .attach(bounds, Anchor::TopRight)
+                .anchor(Anchor::TopLeft)
+                .offset(point(px(0.), px(-5.)))
+                .child(
+                    surface(theme)
+                        .id(SharedString::from(format!("submenu-popup-{key}")))
+                        .on_hover(cx.listener(|this, hovered: &bool, _, _| {
+                            this.submenus().over_popup = *hovered;
+                        }))
+                        .children(rows),
+                ),
         )
         .with_priority(2)
     });
+    let probe = canvas(
+        move |bounds, _, _| {
+            triggers.borrow_mut().insert(key.into(), bounds);
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full();
     div()
         .relative()
         .child(trigger)
+        .child(probe)
         .children(popup)
         .into_any_element()
 }

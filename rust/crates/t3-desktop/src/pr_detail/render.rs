@@ -967,6 +967,7 @@ impl PrDetail {
         let deletions = detail["deletions"].as_u64().unwrap_or(0);
         let addition = crate::diff::view::addition_foreground(theme);
         let deletion = crate::diff::view::deletion_foreground(theme);
+        // `PullRequestChangeBreakdownStat` shows nothing for an empty diff.
         let stat = |size: f32| {
             div()
                 .flex()
@@ -975,8 +976,10 @@ impl PrDetail {
                 .font_family(MONO_FONT)
                 .text_size(px(size))
                 .line_height(px(16.))
-                .child(div().text_color(addition).child(format!("+{additions}")))
-                .child(div().text_color(deletion).child(format!("-{deletions}")))
+                .when(additions > 0 || deletions > 0, |stat| {
+                    stat.child(div().text_color(addition).child(format!("+{additions}")))
+                        .child(div().text_color(deletion).child(format!("-{deletions}")))
+                })
         };
         if self.condensed {
             let faint = theme.muted_foreground.opacity(0.65);
@@ -2544,11 +2547,15 @@ impl PrDetail {
                             .border_1()
                             .border_color(theme.ring)
                             .bg(field_bg(theme))
-                            .px(px(10.))
-                            .py(px(4.))
                             .text_sm()
                             .line_height(px(20.))
-                            .child(Textarea::new(field).appearance(false)),
+                            // The field pads its own text; this sets it to the web's 10px by 4px.
+                            .child(
+                                Textarea::new(field)
+                                    .appearance(false)
+                                    .px(px(10.))
+                                    .py(px(4.)),
+                            ),
                     )
                     .child(footer),
             );
@@ -2654,11 +2661,7 @@ impl Render for PrDetail {
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.summary_scroll)
-                    .child(
-                        div()
-                            .pb(px(64.))
-                            .child(self.summary(detail, &theme, now, cx)),
-                    )
+                    .child(self.summary(detail, &theme, now, cx))
                     .into_any_element(),
                 Tab::Timeline => self.timeline_body(detail, &theme, now, cx),
                 Tab::Guide => self.guide_body(&theme, cx),
@@ -2670,7 +2673,6 @@ impl Render for PrDetail {
         };
         let composer = detail
             .as_ref()
-            .filter(|_| self.tab != Tab::Code)
             .map(|detail| self.composer(detail, &theme, cx));
         div()
             .relative()

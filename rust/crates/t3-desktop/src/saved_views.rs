@@ -178,7 +178,7 @@ pub trait SavedViewsHost: Sized + 'static {
     fn close_views_menu(&mut self);
 }
 
-fn open_editor<T: SavedViewsHost>(
+pub fn open_editor<T: SavedViewsHost>(
     this: &mut T,
     id: Option<String>,
     name: String,
@@ -290,7 +290,7 @@ pub fn menu_rows<T: SavedViewsHost>(
     rows
 }
 
-fn save<T: SavedViewsHost>(this: &mut T, cx: &mut Context<T>) {
+pub fn save<T: SavedViewsHost>(this: &mut T, cx: &mut Context<T>) {
     let preferences = this.view_preferences();
     let views = this.saved_views();
     let Some(editing) = views.editor.clone() else {

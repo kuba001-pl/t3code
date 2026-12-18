@@ -826,6 +826,15 @@ impl PrDetail {
                 if rest == "review" {
                     self.composer_mode = ComposerMode::Review;
                 }
+                if self.composer_open {
+                    let field = if self.composer_mode == ComposerMode::Review {
+                        &self.review
+                    } else {
+                        &self.comment
+                    };
+                    let handle = gpui_kit::Focusable::focus_handle(field.read(cx), cx);
+                    window.focus(&handle, cx);
+                }
                 cx.notify();
             }
             "comment" => {
