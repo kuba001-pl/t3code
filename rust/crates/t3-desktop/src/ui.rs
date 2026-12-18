@@ -320,10 +320,14 @@ pub fn split_for_middle_truncate(value: &str) -> Option<(String, String)> {
     let mut cut = chars.len() - keep;
     if !breaks(chars[cut - 1]) {
         let starts_word = |index: usize| breaks(chars[index - 1]);
-        let forward = (cut + 1..=chars.len().saturating_sub(MIN_WORD_TAIL)).find(|&i| starts_word(i));
+        let forward =
+            (cut + 1..=chars.len().saturating_sub(MIN_WORD_TAIL)).find(|&i| starts_word(i));
         let backward = || {
             let floor = chars.len().saturating_sub(MAX_SEGMENT_TAIL);
-            (5..cut).rev().take_while(|&i| i >= floor).find(|&i| starts_word(i))
+            (5..cut)
+                .rev()
+                .take_while(|&i| i >= floor)
+                .find(|&i| starts_word(i))
         };
         if let Some(snapped) = forward.or_else(backward) {
             cut = snapped;
@@ -349,7 +353,7 @@ pub fn middle_truncate(value: impl Into<SharedString>) -> gpui_kit::Div {
             .child(
                 div()
                     .min_w_0()
-                    .flex_shrink()
+                    .flex_shrink(1.)
                     .overflow_hidden()
                     .text_ellipsis()
                     .child(head),

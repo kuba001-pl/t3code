@@ -479,6 +479,9 @@ fn run(
         "branch-mode" => workspace.branch_toolbar.update(cx, |toolbar, cx| {
             toolbar.set_new_worktree(rest == "worktree", cx);
         }),
+        "branch-permissions" => workspace
+            .branch_toolbar
+            .update(cx, |toolbar, cx| toolbar.toggle_permissions(window, cx)),
         "branch-picker" => workspace
             .branch_toolbar
             .update(cx, |toolbar, cx| toolbar.toggle_picker(window, cx)),
