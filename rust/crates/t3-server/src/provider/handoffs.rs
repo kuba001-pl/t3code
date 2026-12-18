@@ -114,6 +114,14 @@ impl Providers {
         truncates: bool,
         can_inject: bool,
     ) -> Result<Handoffs, ProviderError> {
+        // Every driver plans its handoffs right before the running transition: past here an
+        // interrupt reaches the provider turn instead of cancelling the start.
+        if !self
+            .starts
+            .commit(str_field(&start.run, "id").unwrap_or_default())
+        {
+            return Err(ProviderError::StartCancelled);
+        }
         let thread_id = start.thread_id.clone();
         let run = start.run.clone();
         let provider_thread = start.provider_thread.clone();
@@ -146,6 +154,13 @@ impl Providers {
                     handoffs = turn::with_recovery(handoffs, recovery.handoff, &run_id);
                     events = recovery.events;
                     item = Some(recovery.turn_item);
+                }
+                // The recovery summary already covers every earlier run in order.
+                if item.is_none()
+                    && let Some(retry) =
+                        turn::retry_handoff(connection, &records, &run, Some(&native), &now_iso())?
+                {
+                    handoffs.push(retry);
                 }
                 let provider_thread_id = str_field(&provider_thread, "id").unwrap_or_default();
                 let usage = turn::handoff_usage(&records, &run, &provider_thread, Some(&native))
