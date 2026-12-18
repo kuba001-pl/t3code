@@ -344,7 +344,9 @@ async fn list_sessions(providers: &Providers, input: &Value) -> Result<Value, Va
             ));
         }
         Some((_, listed, _)) => listed,
-        None => list_agent_sessions(instance_id, &instance, &cwd, input.get("cursor").cloned()).await?,
+        None => {
+            list_agent_sessions(instance_id, &instance, &cwd, input.get("cursor").cloned()).await?
+        }
     };
     let mut listed = listed;
     let total = listed["sessions"].as_array().map_or(0, Vec::len);
@@ -386,10 +388,16 @@ async fn list_sessions(providers: &Providers, input: &Value) -> Result<Value, Va
         listed["nextCursor"] = json!(token);
     }
     for session in listed["sessions"].as_array_mut().into_iter().flatten() {
-        let session_id = str_field(session, "sessionId").unwrap_or_default().to_owned();
+        let session_id = str_field(session, "sessionId")
+            .unwrap_or_default()
+            .to_owned();
         let thread_id = owner_thread(providers, instance_id, &session_id).await;
         let imported = thread_exists(providers, &thread_id).await;
-        session["importedThreadId"] = if imported { json!(thread_id) } else { Value::Null };
+        session["importedThreadId"] = if imported {
+            json!(thread_id)
+        } else {
+            Value::Null
+        };
     }
     Ok(listed)
 }

@@ -741,7 +741,14 @@ impl Providers {
             }
             None => {
                 let (session, payload) = self
-                    .open_session(&start, &instance_id, driver, &provider_session_id, &model, false)
+                    .open_session(
+                        &start,
+                        &instance_id,
+                        driver,
+                        &provider_session_id,
+                        &model,
+                        false,
+                    )
                     .await
                     .map_err(|error| {
                         eprintln!("provider: {driver} session failed to open: {error}");

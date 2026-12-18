@@ -347,12 +347,13 @@ pub fn decide_start_next_queued(
         return Ok(None);
     }
     // `nextQueuedRun`: the first unheld run in delivery order, unless one was picked.
-    let Some(stored_run) = queued_runs(connection, thread_id)?
-        .into_iter()
-        .find(|run| match selected {
-            Some(selected) => str_field(run, "id") == Some(selected),
-            None => run.get("queueHeld") != Some(&json!(true)),
-        })
+    let Some(stored_run) =
+        queued_runs(connection, thread_id)?
+            .into_iter()
+            .find(|run| match selected {
+                Some(selected) => str_field(run, "id") == Some(selected),
+                None => run.get("queueHeld") != Some(&json!(true)),
+            })
     else {
         return Ok(None);
     };
@@ -413,11 +414,7 @@ pub fn decide_start_next_queued(
         .iter()
         .find(|candidate| str_field(candidate, "id") == Some(stored_thread_id.as_str()))
         .cloned()
-        .ok_or_else(|| {
-            Refusal(format!(
-                "Queued run {run_id} is missing projection state."
-            ))
-        })?;
+        .ok_or_else(|| Refusal(format!("Queued run {run_id} is missing projection state.")))?;
     let root_node = read_payload(
         connection,
         "orchestration_v2_projection_nodes",
@@ -493,7 +490,9 @@ pub fn decide_start_next_queued(
             "updatedAt": now,
         })
     });
-    let queued_thread_id = str_field(&queued_thread, "id").unwrap_or_default().to_owned();
+    let queued_thread_id = str_field(&queued_thread, "id")
+        .unwrap_or_default()
+        .to_owned();
     let selection_changed = !same_selection(&thread["modelSelection"], &model_selection);
     // The picker may already have moved ahead of the native conversation.
     let switch_from_active = follows_current
@@ -525,11 +524,14 @@ pub fn decide_start_next_queued(
     };
     let mut releasable: Vec<&Value> = sessions
         .iter()
-        .filter(|session| is_live(session) && released(str_field(session, "id").unwrap_or_default()))
+        .filter(|session| {
+            is_live(session) && released(str_field(session, "id").unwrap_or_default())
+        })
         .collect();
     if fresh {
         // `sessionsReleasedByFreshContext`.
-        let active_session = active_thread.and_then(|active| str_field(active, "providerSessionId"));
+        let active_session =
+            active_thread.and_then(|active| str_field(active, "providerSessionId"));
         for session in &sessions {
             if active_session.is_some_and(|id| str_field(session, "id") == Some(id))
                 && is_live(session)
@@ -797,7 +799,12 @@ pub fn decide_start_next_queued(
     }
     item["createdBy"] = super::or_null(&message, "createdBy");
     item["creationSource"] = super::or_null(&message, "creationSource");
-    for key in ["scheduledTaskId", "senderThreadId", "linkedSender", "idleCompaction"] {
+    for key in [
+        "scheduledTaskId",
+        "senderThreadId",
+        "linkedSender",
+        "idleCompaction",
+    ] {
         if let Some(value) = message.get(key).filter(|v| !v.is_null()) {
             item[key] = value.clone();
         }
@@ -957,8 +964,7 @@ pub fn decide_start_next_queued(
             .driver(str_field(session, "driver"))
             .instance(str_field(session, "providerInstanceId")),
         );
-        let mut request =
-            json!({"type": "provider-session.detach", "providerSessionId": id, "detail": detach_reason});
+        let mut request = json!({"type": "provider-session.detach", "providerSessionId": id, "detail": detach_reason});
         if can_resume_across
             && let Some(active) = active_thread
             && str_field(active, "providerSessionId") == Some(id)

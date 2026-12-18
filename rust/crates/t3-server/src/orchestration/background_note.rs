@@ -14,7 +14,11 @@ const MAX_LABEL_LENGTH: usize = 160;
 
 /// `compactLabel`: whitespace collapsed, bounded in UTF-16 units like the TS string it mirrors.
 fn compact_label(value: &Value, max: usize) -> Option<String> {
-    let text = value.as_str()?.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = value
+        .as_str()?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     if text.is_empty() {
         return None;
     }
@@ -69,7 +73,9 @@ pub fn cancelled_turn_item_work(item: &Value, resume_id: Option<&str>) -> Option
             } else {
                 &item["title"]
             };
-            Some(json!({"kind": "subagent", "label": label_with_id(name, "subagent", &suffix), "id": id}))
+            Some(
+                json!({"kind": "subagent", "label": label_with_id(name, "subagent", &suffix), "id": id}),
+            )
         }
         "command_execution" => {
             let label = compact_label(&item["input"], MAX_LABEL_LENGTH)
@@ -91,7 +97,9 @@ pub fn cancelled_turn_item_work(item: &Value, resume_id: Option<&str>) -> Option
             let label = compact_label(&item["title"], MAX_LABEL_LENGTH)
                 .or_else(|| compact_label(&item["toolName"], MAX_LABEL_LENGTH))
                 .unwrap_or_else(|| "background tool".to_owned());
-            Some(json!({"kind": if monitor { "monitor" } else { "task" }, "label": label, "id": id}))
+            Some(
+                json!({"kind": if monitor { "monitor" } else { "task" }, "label": label, "id": id}),
+            )
         }
         _ => None,
     }
@@ -131,9 +139,10 @@ pub fn cancelled_roster_task_work(task: &Value) -> Value {
     let task_id = str_field(task, "taskId").unwrap_or_default();
     let label = match compact_label(&task["description"], MAX_LABEL_LENGTH) {
         None => compact_label(&json!(task_id), MAX_LABEL_LENGTH),
-        Some(description) => {
-            compact_label(&json!(format!("{description} (id {task_id})")), MAX_LABEL_LENGTH)
-        }
+        Some(description) => compact_label(
+            &json!(format!("{description} (id {task_id})")),
+            MAX_LABEL_LENGTH,
+        ),
     }
     .unwrap_or_else(|| "background task".to_owned());
     let mut work = json!({"kind": kind, "label": label, "id": task_id});
@@ -285,7 +294,8 @@ impl LostWork {
                     .find(|candidate| candidate["id"] == item["providerThreadId"])
             })
             .flatten();
-        let resume_id = own_thread.and_then(|thread| str_field(&thread["nativeThreadRef"], "nativeId"));
+        let resume_id =
+            own_thread.and_then(|thread| str_field(&thread["nativeThreadRef"], "nativeId"));
         let Some(work) = cancelled_turn_item_work(item, resume_id) else {
             return;
         };
@@ -305,14 +315,20 @@ impl LostWork {
                     .cloned()
             });
         let mut work = work;
-        if roster_task.as_ref().is_some_and(|task| task["awaited"] == true) {
+        if roster_task
+            .as_ref()
+            .is_some_and(|task| task["awaited"] == true)
+        {
             work["awaited"] = json!(true);
         }
         self.record(awaiting, work);
         if let Some(native) = native_id {
             self.native_ids.insert(native);
         }
-        if let Some(task_id) = roster_task.as_ref().and_then(|task| str_field(task, "taskId")) {
+        if let Some(task_id) = roster_task
+            .as_ref()
+            .and_then(|task| str_field(task, "taskId"))
+        {
             self.native_ids.insert(task_id.to_owned());
         }
     }
@@ -425,7 +441,10 @@ impl LostWork {
         item: &Value,
     ) -> rusqlite::Result<Option<String>> {
         if let Some(run_id) = str_field(item, "runId")
-            && let Some(run) = self.runs.iter().find(|run| str_field(run, "id") == Some(run_id))
+            && let Some(run) = self
+                .runs
+                .iter()
+                .find(|run| str_field(run, "id") == Some(run_id))
         {
             return Ok(str_field(run, "providerInstanceId").map(str::to_owned));
         }
@@ -490,14 +509,19 @@ mod tests {
     #[test]
     fn labels_stay_bounded_and_keep_their_id() {
         let long = "x ".repeat(200);
-        let work = cancelled_roster_task_work(&json!({"taskId": "t1", "kind": "command", "description": long}));
+        let work = cancelled_roster_task_work(
+            &json!({"taskId": "t1", "kind": "command", "description": long}),
+        );
         let label = work["label"].as_str().unwrap();
         assert_eq!(label.encode_utf16().count(), MAX_LABEL_LENGTH);
         assert!(label.ends_with('…'));
-        let merged = merge_work(&[json!({"id": "a", "kind": "shell", "label": "ls"})], &[
-            json!({"id": "a", "kind": "shell", "label": "other"}),
-            json!({"id": "b", "kind": "task", "label": "t"}),
-        ]);
+        let merged = merge_work(
+            &[json!({"id": "a", "kind": "shell", "label": "ls"})],
+            &[
+                json!({"id": "a", "kind": "shell", "label": "other"}),
+                json!({"id": "b", "kind": "task", "label": "t"}),
+            ],
+        );
         assert_eq!(merged.len(), 2);
     }
 }

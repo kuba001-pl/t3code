@@ -537,29 +537,6 @@ pub(crate) async fn search(cache_dir: &Path, input: &Value) -> Result<Value, Val
     Ok(json!({"agents": agents}))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn package_specs() {
-        assert!(npx_package("@scope/agent@1.2.3"));
-        assert!(npx_package("agent@v1.2.3-beta.1"));
-        assert!(!npx_package("agent@latest"));
-        assert!(uvx_package("agent==1.0.0"));
-        assert!(!uvx_package("agent"));
-    }
-
-    #[test]
-    fn ranks() {
-        let agent = json!({"id": "gemini-cli", "name": "Gemini CLI", "description": "Google", "authors": ["Google"]});
-        assert_eq!(search_rank(&agent, "gemini"), Some(10));
-        assert_eq!(search_rank(&agent, "cli"), Some(20));
-        assert_eq!(search_rank(&agent, "google"), Some(40));
-        assert_eq!(search_rank(&agent, "zzz"), None);
-    }
-}
-
 /// A platform directory a binary install unpacks into
 /// (`^(darwin|linux|windows)-(aarch64|x86_64)(-musl)?$`).
 fn platform_target_dir(name: &str) -> bool {
@@ -580,7 +557,11 @@ pub fn uninstall_managed_binary(
     settings: &Map<String, Value>,
     input: &Value,
 ) -> Result<Value, Value> {
-    let agent_id = input["agentId"].as_str().unwrap_or_default().trim().to_owned();
+    let agent_id = input["agentId"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
     if !matches_id(&agent_id) {
         return Err(operation_error(
             "install_failed",
@@ -637,5 +618,28 @@ pub fn uninstall_managed_binary(
             "install_failed",
             &format!("Could not remove managed binaries for ACP Registry agent {agent_id}."),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_specs() {
+        assert!(npx_package("@scope/agent@1.2.3"));
+        assert!(npx_package("agent@v1.2.3-beta.1"));
+        assert!(!npx_package("agent@latest"));
+        assert!(uvx_package("agent==1.0.0"));
+        assert!(!uvx_package("agent"));
+    }
+
+    #[test]
+    fn ranks() {
+        let agent = json!({"id": "gemini-cli", "name": "Gemini CLI", "description": "Google", "authors": ["Google"]});
+        assert_eq!(search_rank(&agent, "gemini"), Some(10));
+        assert_eq!(search_rank(&agent, "cli"), Some(20));
+        assert_eq!(search_rank(&agent, "google"), Some(40));
+        assert_eq!(search_rank(&agent, "zzz"), None);
     }
 }

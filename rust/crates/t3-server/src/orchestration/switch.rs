@@ -65,7 +65,10 @@ pub(super) fn is_handoff_source(run: &Value) -> bool {
 }
 
 /// `lastDeliveredRunForProviderThread`.
-pub(super) fn last_delivered_run<'a>(records: &'a Records, provider_thread_id: &str) -> Option<&'a Value> {
+pub(super) fn last_delivered_run<'a>(
+    records: &'a Records,
+    provider_thread_id: &str,
+) -> Option<&'a Value> {
     let accepted: Vec<&str> = records
         .provider_turns
         .iter()
@@ -80,7 +83,10 @@ pub(super) fn last_delivered_run<'a>(records: &'a Records, provider_thread_id: &
     })
 }
 
-pub(super) fn provider_threads(connection: &Connection, thread_id: &str) -> Result<Vec<Value>, Refusal> {
+pub(super) fn provider_threads(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<Vec<Value>, Refusal> {
     let mut statement = connection
         .prepare(
             "SELECT payload_json FROM orchestration_v2_projection_provider_threads

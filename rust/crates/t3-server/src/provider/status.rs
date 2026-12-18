@@ -472,8 +472,8 @@ impl Status {
                 .unwrap_or_default()
                 .to_owned();
             let mut snapshot = super::status_merge::merge(Some(&previous), snapshot);
-            let enriches = snapshot["enabled"] == true
-                && super::maintenance::package_managed(&driver);
+            let enriches =
+                snapshot["enabled"] == true && super::maintenance::package_managed(&driver);
             if enriches {
                 keep_known_latest_version(&previous, &mut snapshot);
             }
@@ -510,7 +510,12 @@ impl Status {
                 .flatten();
             tokio::spawn(async move {
                 let capabilities = super::maintenance::instance_capabilities(
-                    &id, &driver, &instance, &npm_cache, opencode_v2, requested,
+                    &id,
+                    &driver,
+                    &instance,
+                    &npm_cache,
+                    opencode_v2,
+                    requested,
                 )
                 .await;
                 super::maintenance::enrich(&mut snapshot, &capabilities, enable_checks, true).await;

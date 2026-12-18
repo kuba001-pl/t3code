@@ -770,16 +770,13 @@ fn codex_input(
             continue;
         }
         let audio = *send_audio.get_or_insert_with(|| {
-            super::status::cached_snapshot(
-                &providers.engine().config.caches_dir(),
-                instance_id,
-            )
-            .and_then(|snapshot| snapshot["models"].as_array().cloned())
-            .is_some_and(|models| {
-                models.iter().any(|candidate| {
-                    candidate["slug"] == model && candidate["supportsAudioInput"] == true
+            super::status::cached_snapshot(&providers.engine().config.caches_dir(), instance_id)
+                .and_then(|snapshot| snapshot["models"].as_array().cloned())
+                .is_some_and(|models| {
+                    models.iter().any(|candidate| {
+                        candidate["slug"] == model && candidate["supportsAudioInput"] == true
+                    })
                 })
-            })
         });
         if !audio {
             continue;
