@@ -291,7 +291,20 @@ async fn fetch_index(cache_dir: &Path) -> Result<Value, Value> {
         }
     })?;
     if !response.status().is_success() {
-        return Err(unavailable());
+        // The `AcpRegistryError` cause as a Defect encodes it, with the HTTP failure inside.
+        let mut error = unavailable();
+        error["cause"] = json!({
+            "cause": {
+                "message": format!(
+                    "StatusCode: non 2xx status code ({} GET {url})",
+                    response.status().as_u16()
+                ),
+                "name": "HttpClientError",
+            },
+            "message": error["message"],
+            "name": "AcpRegistryError",
+        });
+        return Err(error);
     }
     let bytes = response.bytes().await.map_err(|_| {
         operation_error(
@@ -360,6 +373,11 @@ async fn recent_index(cache_dir: &Path, max_age: Option<Duration>) -> Result<Val
             }
         }
     }
+}
+
+/// `refreshRegistry()` as `prepare` calls it: always a fresh fetch, falling back the same way.
+pub(crate) async fn recent_index_for_prepare(cache_dir: &Path) -> Result<Value, Value> {
+    recent_index(cache_dir, None).await
 }
 
 /// `resolveAcpRegistryPlatformTarget`.

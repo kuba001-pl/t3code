@@ -11,6 +11,7 @@ pub mod acp;
 pub mod acp_adapter;
 pub mod acp_flavor;
 pub(crate) mod acp_registry;
+pub(crate) mod acp_registry_install;
 pub(crate) mod acp_registry_manage;
 pub mod attachments;
 pub(crate) mod auth;

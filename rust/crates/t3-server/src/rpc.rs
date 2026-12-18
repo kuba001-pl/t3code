@@ -94,7 +94,8 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
         | "server.setAcpRegistryProvider"
         | "server.disableAcpRegistryProvider"
         | "server.logoutAcpRegistry"
-        | "server.uninstallAcpRegistryManagedBinary" => ("providers:manage", Kind::Unary),
+        | "server.uninstallAcpRegistryManagedBinary"
+        | "server.prepareAcpRegistryAgent" => ("providers:manage", Kind::Unary),
         _ => return None,
     })
 }
@@ -212,6 +213,25 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
         "server.searchAcpRegistry" => {
             let caches = state.orchestrator.engine.config.caches_dir();
             match crate::provider::acp_registry::search(&caches, &payload).await {
+                Ok(value) => success(value),
+                Err(error) => Reply::Exit(fail(error)),
+            }
+        }
+        "server.prepareAcpRegistryAgent" => {
+            let agent_id = payload["agentId"].as_str().unwrap_or_default().trim();
+            if !crate::provider::acp_registry::matches_id(agent_id) {
+                return Reply::Exit(die(
+                    "Expected a string matching the RegExp ^[a-z0-9][a-z0-9._-]*$\n  at [\"agentId\"]",
+                ));
+            }
+            let config = &state.orchestrator.engine.config;
+            match crate::provider::acp_registry_install::prepare(
+                &config.base_dir,
+                &config.caches_dir(),
+                &payload,
+            )
+            .await
+            {
                 Ok(value) => success(value),
                 Err(error) => Reply::Exit(fail(error)),
             }
