@@ -1224,6 +1224,12 @@ pub async fn list_issues(_api: &Api, target: &Target, input: &ListInput) -> Trac
     }))
 }
 
+/// Runs `read` once `gate` has a permit for it.
+async fn gated<T>(gate: &tokio::sync::Semaphore, read: impl Future<Output = T>) -> T {
+    let _permit = gate.acquire().await.expect("gate stays open");
+    read.await
+}
+
 pub async fn get_issue(_api: &Api, target: &Target) -> TrackerResult {
     let (number, path) = issue_path(target, "getIssue")?;
     let detail_path = format!(
@@ -1257,22 +1263,12 @@ pub async fn get_issue(_api: &Api, target: &Target) -> TrackerResult {
         Call::get("getIssue", paged(&format!("{path}/award_emoji"), 1)),
         |raw| Some(json_list(raw)?.iter().filter_map(award).collect::<Vec<_>>()),
     );
-    // Effect.all fails with the issue read's own refusal when the rows it joins fail alongside.
-    let rest = async {
-        tokio::try_join!(
-            viewer(target, "getIssue"),
-            notes_page(target, &path, 1, "getIssue", false),
-            activity(target, &path),
-            label_events,
-            linked(target, &path, "closed_by"),
-            linked(target, &path, "related_merge_requests"),
-            awards(target, number, "getIssue", None),
-            issue_awards,
-        )
-    };
-    let (issue_result, rest_result) = tokio::join!(issue_read, rest);
-    let (summary, body) = issue_result?;
+    // `Effect.all(..., { concurrency: 4 })`: reads start in order, four at a time, and the first
+    // failure ends the rest, so a missing issue never starts the later reads. The fair semaphore
+    // hands permits out in the order `try_join!` first polls the reads.
+    let gate = tokio::sync::Semaphore::new(4);
     let (
+        (summary, body),
         viewer_login,
         notes,
         system_events,
@@ -1281,7 +1277,17 @@ pub async fn get_issue(_api: &Api, target: &Target) -> TrackerResult {
         related,
         award_page,
         issue_awards,
-    ) = rest_result?;
+    ) = tokio::try_join!(
+        gated(&gate, issue_read),
+        gated(&gate, viewer(target, "getIssue")),
+        gated(&gate, notes_page(target, &path, 1, "getIssue", false)),
+        gated(&gate, activity(target, &path)),
+        gated(&gate, label_events),
+        gated(&gate, linked(target, &path, "closed_by")),
+        gated(&gate, linked(target, &path, "related_merge_requests")),
+        gated(&gate, awards(target, number, "getIssue", None)),
+        gated(&gate, issue_awards),
+    )?;
     let url = summary["url"].as_str().unwrap_or_default().to_owned();
     let mut events: Vec<Value> = system_events
         .into_iter()

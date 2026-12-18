@@ -86,9 +86,16 @@ pub(crate) async fn review_guide(state: &SharedState, reference: &Ref) -> Result
     );
     let guide = guide?;
     let detail = detail?;
+    let run_key = format!("{}/{}#{}", key.host, key.repository, key.number);
+    let run = guide_runs()
+        .lock()
+        .expect("guide runs")
+        .get(&run_key)
+        .cloned()
+        .unwrap_or(Value::Null);
     Ok(json!({
         "guide": guide,
-        "run": null,
+        "run": run,
         "currentHeadSha": detail["headSha"].as_str(),
     }))
 }
@@ -158,17 +165,94 @@ pub async fn generate_review_guide(state: &SharedState, reference: &Ref) -> Resu
         ));
     }
     super::pr_detail::forget(None);
-    let detail = super::pr_detail::detail(state, reference).await?;
-    if detail["headSha"].as_str().is_none() {
+    let (detail, stored) = tokio::join!(
+        super::pr_detail::detail(state, reference),
+        stored_guide(state, &key)
+    );
+    let detail = detail?;
+    let Some(head) = detail["headSha"].as_str().map(str::to_owned) else {
         return Err(details::operation_error(
             operation,
             "This host did not report the pull request's head commit.",
         ));
+    };
+    let stored = stored.unwrap_or(Value::Null);
+    let running = json!({"_tag": "Running", "headSha": head, "startedAt": crate::time::now_iso()});
+    let run_key = format!("{}/{}#{}", key.host, key.repository, key.number);
+    // Claim with the head read again, so a stale click cannot replace a newer head's run.
+    let latest = super::pr_detail::detail(state, reference).await?;
+    if latest["headSha"].as_str() != Some(head.as_str()) {
+        return Err(details::operation_error(
+            operation,
+            "The pull request changed while the guide was starting. Try again.",
+        ));
     }
-    Err(details::operation_error(
-        operation,
-        "Review guide generation is not supported by this server yet.",
-    ))
+    {
+        let mut runs = guide_runs().lock().expect("guide runs");
+        if let Some(existing) = runs
+            .get(&run_key)
+            .filter(|run| run["_tag"] == "Running" && run["headSha"] == head.as_str())
+        {
+            return Ok(json!({
+                "guide": stored,
+                "run": existing,
+                "currentHeadSha": head,
+                "started": false,
+            }));
+        }
+        runs.insert(run_key.clone(), running.clone());
+    }
+    let (task_state, task_reference, task_running) =
+        (state.clone(), reference.clone(), running.clone());
+    tokio::spawn(async move {
+        let detail = write_review_guide(&task_state, &task_reference).await;
+        let mut runs = guide_runs().lock().expect("guide runs");
+        if runs.get(&run_key) == Some(&task_running) {
+            runs.insert(
+                run_key,
+                json!({
+                    "_tag": "Failed",
+                    "headSha": task_running["headSha"],
+                    "failedAt": crate::time::now_iso(),
+                    "detail": detail,
+                }),
+            );
+        }
+    });
+    Ok(json!({"guide": stored, "run": running, "currentHeadSha": head, "started": true}))
+}
+
+/// The runs `PullRequestReviewGuideService` holds, by pull request; finished ones are dropped and
+/// failed ones kept.
+fn guide_runs() -> &'static std::sync::Mutex<std::collections::HashMap<String, Value>> {
+    static RUNS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Value>>> =
+        std::sync::OnceLock::new();
+    RUNS.get_or_init(Default::default)
+}
+
+/// `PullRequestReviewGuideService.write` as far as this server goes: it reads what the guide is
+/// written from, but a guide needs a coding agent investigating a checkout, which is not ported,
+/// so every run fails. Returns the failure's detail. Node checks out the head before choosing the
+/// model; that scratch checkout leaves nothing behind, so it is skipped here.
+async fn write_review_guide(state: &SharedState, reference: &Ref) -> String {
+    let _ = tokio::join!(
+        super::pr_activity::activity(state, reference),
+        super::pr_reads::stack(state, reference)
+    );
+    let settings = crate::server_config::read_settings(&state.config.settings_path());
+    let providers = crate::server_config::read_providers(&state.config.caches_dir(), &settings);
+    let ready = providers.iter().any(|provider| {
+        matches!(provider["driver"].as_str(), Some("codex" | "claudeAgent"))
+            && provider["enabled"] == true
+            && provider["installed"] == true
+            && provider["auth"]["status"] != "unauthenticated"
+            && provider["status"] != "error"
+    });
+    if ready {
+        "Review guide generation is not supported by this server yet.".to_owned()
+    } else {
+        "Review guides need a coding agent that can read the checkout. None is ready. Pick Codex or Claude as the review guide model in Settings → Source control & issues.".to_owned()
+    }
 }
 
 pub async fn dispatch(
