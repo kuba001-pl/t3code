@@ -47,7 +47,7 @@ pub fn capabilities() -> Value {
             "streamsPlanText": true, "emitsMessageCompleted": true},
         "tools": {"exposesToolItemIds": true, "emitsToolStarted": true, "emitsToolCompleted": true,
             "emitsToolOutput": true, "supportsMcpTools": true, "supportsDynamicToolCallbacks": false},
-        "approvals": {"supportsCommandApproval": true, "supportsFileReadApproval": false,
+        "approvals": {"supportsCommandApproval": true, "supportsFileReadApproval": true,
             "supportsFileChangeApproval": true, "supportsApplyPatchApproval": true,
             "approvalsHaveNativeRequestIds": true, "approvalCallbacksAreLiveOnly": true,
             "approvalsCanOriginateFromSubagents": false},

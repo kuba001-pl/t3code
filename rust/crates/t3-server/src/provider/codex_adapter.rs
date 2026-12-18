@@ -71,6 +71,8 @@ pub struct Pending {
 #[derive(Clone)]
 pub enum PendingKind {
     Approval,
+    /// `item/permissions/requestApproval`: the permissions Codex asked for.
+    Permissions(Value),
     UserInput,
 }
 
@@ -948,14 +950,29 @@ impl CodexTurn {
         params: &Value,
     ) -> Option<(Pending, Vec<Event>)> {
         match method {
-            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            "item/commandExecution/requestApproval"
+            | "item/fileChange/requestApproval"
+            | "item/permissions/requestApproval" => {
                 let item_id = params["itemId"].as_str()?.to_owned();
-                let command = method == "item/commandExecution/requestApproval";
-                let kind = if command { "command" } else { "file-change" };
-                let prompt = if command {
-                    command_approval_prompt(params)
-                } else {
-                    file_change_approval_prompt(params, self.file_changes.get(&item_id))
+                let (kind, prompt, pending_kind) = match method {
+                    "item/commandExecution/requestApproval" => (
+                        "command",
+                        command_approval_prompt(params),
+                        PendingKind::Approval,
+                    ),
+                    "item/fileChange/requestApproval" => (
+                        "file-change",
+                        file_change_approval_prompt(params, self.file_changes.get(&item_id)),
+                        PendingKind::Approval,
+                    ),
+                    _ => {
+                        let permissions = &params["permissions"];
+                        (
+                            permissions_request_kind(permissions),
+                            permissions_approval_prompt(permissions),
+                            PendingKind::Permissions(permissions.clone()),
+                        )
+                    }
                 };
                 let now = now_iso();
                 let request_id = ids::runtime_request(DRIVER, &self.ctx.provider_turn_id, &item_id);
@@ -1000,7 +1017,7 @@ impl CodexTurn {
                         request,
                         node,
                         turn_item: item,
-                        kind: PendingKind::Approval,
+                        kind: pending_kind,
                     },
                     events,
                 ))
@@ -1168,7 +1185,14 @@ pub fn answer_result(
     decision: Option<&str>,
     answers: Option<&Map<String, Value>>,
 ) -> Value {
-    match pending.kind {
+    match &pending.kind {
+        PendingKind::Permissions(permissions) => match decision {
+            Some("accept") => json!({"permissions": permissions, "scope": "turn"}),
+            Some("acceptForSession" | "acceptAlways") => {
+                json!({"permissions": permissions, "scope": "session"})
+            }
+            _ => json!({"permissions": {}, "scope": "turn"}),
+        },
         PendingKind::Approval => {
             let decision = match decision {
                 Some("accept") => "accept",
@@ -1200,8 +1224,96 @@ pub fn answer_result(
 pub fn cancelled_result(pending: &Pending) -> Value {
     match pending.kind {
         PendingKind::Approval => json!({"decision": "cancel"}),
+        PendingKind::Permissions(_) => json!({"permissions": {}, "scope": "turn"}),
         PendingKind::UserInput => json!({"answers": {}}),
     }
+}
+
+/// `providerRequestKindFromPermissions`: Codex is replacing the `read`/`write` lists with
+/// `entries`, which also carry globs and special paths.
+fn permissions_request_kind(permissions: &Value) -> &'static str {
+    let file_system = &permissions["fileSystem"];
+    let requests = |access: &str| {
+        file_system[access]
+            .as_array()
+            .is_some_and(|paths| !paths.is_empty())
+            || file_system["entries"]
+                .as_array()
+                .is_some_and(|entries| entries.iter().any(|entry| entry["access"] == access))
+    };
+    if requests("write") {
+        "file-change"
+    } else if requests("read") {
+        "file-read"
+    } else {
+        "command"
+    }
+}
+
+/// `codexFileSystemPathLabel`.
+fn file_system_path_label(path: &Value) -> String {
+    match path["type"].as_str() {
+        Some("path") => path["path"].as_str().unwrap_or_default().to_owned(),
+        Some("glob_pattern") => path["pattern"].as_str().unwrap_or_default().to_owned(),
+        _ => {
+            let special = &path["value"];
+            let joined = |parts: [Option<&str>; 2]| {
+                parts
+                    .into_iter()
+                    .flatten()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            };
+            match special["kind"].as_str() {
+                Some("root") => "/ (entire filesystem)".into(),
+                Some("slash_tmp") => "/tmp".into(),
+                Some("tmpdir") => "temporary directory".into(),
+                Some("minimal") => "minimal system paths".into(),
+                Some("project_roots") => {
+                    joined([Some("project roots"), special["subpath"].as_str()])
+                }
+                _ => {
+                    let label = joined([special["path"].as_str(), special["subpath"].as_str()]);
+                    if label.is_empty() {
+                        "unknown path".into()
+                    } else {
+                        label
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `codexPermissionsApprovalPrompt`: Codex may list a path both in the legacy lists and in
+/// `entries`.
+fn permissions_approval_prompt(permissions: &Value) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut add = |line: String| {
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    };
+    let file_system = &permissions["fileSystem"];
+    for access in ["read", "write"] {
+        for path in file_system[access].as_array().into_iter().flatten() {
+            if let Some(path) = path.as_str() {
+                add(format!("{access} {path}"));
+            }
+        }
+    }
+    for entry in file_system["entries"].as_array().into_iter().flatten() {
+        add(format!(
+            "{} {}",
+            entry["access"].as_str().unwrap_or_default(),
+            file_system_path_label(&entry["path"])
+        ));
+    }
+    if permissions["network"]["enabled"] == true {
+        add("network".into());
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// `codexCommandApprovalPrompt`.
