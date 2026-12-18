@@ -30,8 +30,8 @@ pub const CLIENT_NAME: &str = "T3 Code";
 /// The T3 Code version the TS server reports in `clientInfo`.
 pub const CLIENT_VERSION: &str = "0.1.15";
 
-/// `CodexProviderCapabilitiesV2`, reduced to what this port implements: no native subagent
-/// handling yet.
+/// `CodexProviderCapabilitiesV2`, reduced to what this port implements: subagent threads cannot
+/// be forked yet.
 pub fn capabilities() -> Value {
     json!({
         "sessions": {"supportsMultipleProviderThreadsPerSession": true, "supportsModelSwitchInSession": true,
@@ -51,11 +51,11 @@ pub fn capabilities() -> Value {
         "approvals": {"supportsCommandApproval": true, "supportsFileReadApproval": true,
             "supportsFileChangeApproval": true, "supportsApplyPatchApproval": true,
             "approvalsHaveNativeRequestIds": true, "approvalCallbacksAreLiveOnly": true,
-            "approvalsCanOriginateFromSubagents": false},
+            "approvalsCanOriginateFromSubagents": true},
         "planning": {"emitsPlanUpdated": true, "emitsTodoList": true, "emitsProposedPlan": true,
             "supportsStructuredQuestions": true, "planDeltasHaveItemIds": true},
-        "subagents": {"supportsSubagents": false, "exposesSubagentThreadIds": false,
-            "emitsSubagentLifecycle": false, "canWaitForSubagents": false, "canCloseSubagents": false,
+        "subagents": {"supportsSubagents": true, "exposesSubagentThreadIds": true,
+            "emitsSubagentLifecycle": true, "canWaitForSubagents": true, "canCloseSubagents": true,
             "canForkSubagentThread": false},
         "context": {"acceptsSystemContext": true, "acceptsDeveloperContext": true,
             "acceptsSyntheticUserContext": true, "canGenerateSummaries": true,
@@ -216,8 +216,11 @@ pub struct CodexSession {
     child_roots: Mutex<HashMap<String, String>>,
     /// The last root turn per root native thread: subagent work that outlives it still reports
     /// through it (subagent contexts stay in `activeTurns` after their parent turn ends).
-    last_roots: Mutex<HashMap<String, (Parent, Tag, Option<&'static str>)>>,
+    last_roots: Mutex<HashMap<String, LastRoot>>,
 }
+
+/// A root native thread's last turn and how it ended, once it has.
+type LastRoot = (Parent, Tag, Option<&'static str>);
 
 /// The models Codex reports per native thread (`subagentSelections`). A reroute names one turn;
 /// until new settings arrive, the thread's model is unknown.
@@ -352,11 +355,20 @@ impl CodexSession {
                     Some("subAgentActivity")
                         if matches!(item["kind"].as_str(), Some("started" | "interacted")) =>
                     {
-                        item["agentThreadId"].as_str().map(str::to_owned).into_iter().collect()
+                        item["agentThreadId"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .into_iter()
+                            .collect()
                     }
                     Some("collabAgentToolCall") => item["receiverThreadIds"]
                         .as_array()
-                        .map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                        .map(|ids| {
+                            ids.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
                         .unwrap_or_default(),
                     _ => Vec::new(),
                 };
@@ -364,7 +376,10 @@ impl CodexSession {
                     return;
                 }
                 let mut roots = lock(&self.child_roots);
-                let root = roots.get(thread).cloned().unwrap_or_else(|| thread.to_owned());
+                let root = roots
+                    .get(thread)
+                    .cloned()
+                    .unwrap_or_else(|| thread.to_owned());
                 for child in children {
                     if child != root {
                         roots.entry(child).or_insert_with(|| root.clone());
@@ -785,7 +800,10 @@ pub(crate) async fn open_session(
             let route = thread_id.and_then(|id| {
                 let root = lock(&session.child_roots).get(&id).cloned();
                 let routes = lock(&session.routes);
-                routes.get(&id).or_else(|| root.and_then(|root| routes.get(&root))).cloned()
+                routes
+                    .get(&id)
+                    .or_else(|| root.and_then(|root| routes.get(&root)))
+                    .cloned()
             });
             let message = match route {
                 Some(route) => match route.send(message) {
@@ -1644,7 +1662,13 @@ async fn run_turn(
         events.extend(turn.cancel_events(&request));
     }
     if ended.is_none() {
-        events.extend(finish_root_turn(&session, &mut turn, &native_thread_id, status, &completed_at));
+        events.extend(finish_root_turn(
+            &session,
+            &mut turn,
+            &native_thread_id,
+            status,
+            &completed_at,
+        ));
     }
     if settled_by_stop || run_settled(&engine, &started.run_id).await {
         // The command that stopped the run already settled it and captured its checkpoint.
@@ -1753,7 +1777,10 @@ async fn interrupt_lineage(session: &Arc<CodexSession>, root_native_thread_id: &
     for (thread, turn) in targets {
         let _ = session
             .client
-            .request("turn/interrupt", json!({"threadId": thread, "turnId": turn}))
+            .request(
+                "turn/interrupt",
+                json!({"threadId": thread, "turnId": turn}),
+            )
             .await;
     }
 }
@@ -1772,7 +1799,10 @@ fn spawn_model_lookup(
         let client = session.client.clone();
         let lookup = async {
             let read = client
-                .request("thread/read", json!({"threadId": native, "includeTurns": false}))
+                .request(
+                    "thread/read",
+                    json!({"threadId": native, "includeTurns": false}),
+                )
                 .await
                 .ok()
                 .filter(|response| {
@@ -1790,7 +1820,10 @@ fn spawn_model_lookup(
                 ));
             }
             let resumed = client
-                .request("thread/resume", json!({"threadId": native, "excludeTurns": true}))
+                .request(
+                    "thread/resume",
+                    json!({"threadId": native, "excludeTurns": true}),
+                )
                 .await
                 .ok()?;
             (resumed["thread"]["id"] == json!(native)).then(|| {
@@ -1801,7 +1834,8 @@ fn spawn_model_lookup(
                 )
             })
         };
-        let Ok(Some((model, effort, tier))) = tokio::time::timeout(Duration::from_secs(5), lookup).await
+        let Ok(Some((model, effort, tier))) =
+            tokio::time::timeout(Duration::from_secs(5), lookup).await
         else {
             return;
         };
@@ -1916,8 +1950,10 @@ impl CodexSession {
                 return Ok(());
             }
             let requests = targets.iter().map(|(thread, turn)| {
-                self.client
-                    .request("turn/interrupt", json!({"threadId": thread, "turnId": turn}))
+                self.client.request(
+                    "turn/interrupt",
+                    json!({"threadId": thread, "turnId": turn}),
+                )
             });
             let results = tokio::time::timeout(
                 Duration::from_secs(10),
@@ -1943,7 +1979,13 @@ impl CodexSession {
             let mut events = Vec::new();
             for (thread, turn) in &targets {
                 stopped.insert(turn.clone());
-                events.extend(self.complete_child_turn(thread, turn, "interrupted", &completed_at, &tag));
+                events.extend(self.complete_child_turn(
+                    thread,
+                    turn,
+                    "interrupted",
+                    &completed_at,
+                    &tag,
+                ));
             }
             write_by_thread(engine, events)
                 .await
@@ -1957,12 +1999,14 @@ impl CodexSession {
         match method {
             "turn/started" => {
                 let turn_id = params["turn"]["id"].as_str().unwrap_or_default();
-                let started_at = codex_adapter::codex_timestamp(params["turn"]["startedAt"].as_i64());
+                let started_at =
+                    codex_adapter::codex_timestamp(params["turn"]["startedAt"].as_i64());
                 lock(&self.usage)
                     .entry(thread.to_owned())
                     .or_default()
                     .begin(turn_id);
-                let events = lock(&self.subagents).child_turn_started(thread, turn_id, &started_at, tag);
+                let events =
+                    lock(&self.subagents).child_turn_started(thread, turn_id, &started_at, tag);
                 (events, Vec::new())
             }
             "turn/completed" => {
@@ -1977,7 +2021,10 @@ impl CodexSession {
                 };
                 let completed_at =
                     codex_adapter::codex_timestamp(params["turn"]["completedAt"].as_i64());
-                (self.complete_child_turn(thread, turn_id, status, &completed_at, tag), Vec::new())
+                (
+                    self.complete_child_turn(thread, turn_id, status, &completed_at, tag),
+                    Vec::new(),
+                )
             }
             "thread/settings/updated" | "model/rerouted" => {
                 let mut registry = lock(&self.subagents);

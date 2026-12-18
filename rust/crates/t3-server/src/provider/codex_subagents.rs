@@ -109,14 +109,20 @@ fn native_ref(native_id: &str) -> Value {
 
 /// `idAllocator.derive.subagentThread` for Codex: the hashed legacy id.
 pub fn subagent_thread_id(native_thread_id: &str) -> String {
-    let legacy = format!("thread:provider:{DRIVER}:native-thread:{}", ids::enc(native_thread_id));
+    let legacy = format!(
+        "thread:provider:{DRIVER}:native-thread:{}",
+        ids::enc(native_thread_id)
+    );
     let digest = Sha256::digest(legacy.as_bytes());
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     format!("thread:subagent:{}", &hex[..16])
 }
 
 pub fn provider_thread_id(native_thread_id: &str) -> String {
-    format!("provider-thread:provider:{DRIVER}:native-thread:{}", ids::enc(native_thread_id))
+    format!(
+        "provider-thread:provider:{DRIVER}:native-thread:{}",
+        ids::enc(native_thread_id)
+    )
 }
 
 /// `isOrchestrationV2WorkActive`.
@@ -171,7 +177,9 @@ impl Registry {
     }
 
     pub fn selected_model(&self, native_thread_id: &str) -> Option<String> {
-        self.selections.get(native_thread_id).map(|selection| selection.model.clone())
+        self.selections
+            .get(native_thread_id)
+            .map(|selection| selection.model.clone())
     }
 
     pub fn has_selection(&self, native_thread_id: &str) -> bool {
@@ -295,14 +303,21 @@ impl Registry {
     ) -> (Vec<Event>, bool) {
         let mut events = Vec::new();
         if model.is_some() && !self.selections.contains_key(native_thread_id) {
-            events.extend(self.update_selection(native_thread_id, model, reasoning_effort, None, tag));
+            events.extend(self.update_selection(
+                native_thread_id,
+                model,
+                reasoning_effort,
+                None,
+                tag,
+            ));
         }
         if self.subagents.contains_key(native_thread_id) {
             return (events, false);
         }
         let now = now_iso();
         let subagent_node_id = ids::provider_node(DRIVER, native_item_id);
-        let child_root_node_id = ids::provider_node(DRIVER, &format!("{native_item_id}:thread-root"));
+        let child_root_node_id =
+            ids::provider_node(DRIVER, &format!("{native_item_id}:thread-root"));
         let child_thread_id = subagent_thread_id(native_thread_id);
         let provider_thread = json!({
             "id": provider_thread_id(native_thread_id),
@@ -395,7 +410,12 @@ impl Registry {
             &now,
         );
         let turn_item_id = ids::provider_turn_item(DRIVER, native_item_id);
-        events.push(tag.event(&child_thread_id, "thread.created", None, child_thread.clone()));
+        events.push(tag.event(
+            &child_thread_id,
+            "thread.created",
+            None,
+            child_thread.clone(),
+        ));
         events.push(tag.event(
             &parent.thread_id,
             "node.updated",
@@ -545,7 +565,12 @@ impl Registry {
     }
 
     /// `registerSubagentThreads` for a completed `spawnAgent` call.
-    pub fn spawned(&mut self, parent: &Parent, item: &Value, tag: &Tag) -> (Vec<Event>, Vec<String>) {
+    pub fn spawned(
+        &mut self,
+        parent: &Parent,
+        item: &Value,
+        tag: &Tag,
+    ) -> (Vec<Event>, Vec<String>) {
         let mut events = Vec::new();
         let mut unknown = Vec::new();
         if item["tool"] != "spawnAgent" {
@@ -553,12 +578,15 @@ impl Registry {
         }
         let receivers: Vec<String> = item["receiverThreadIds"]
             .as_array()
-            .map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
             .unwrap_or_default();
         let model = item["model"].as_str().filter(|model| !model.is_empty());
-        let effort = item
-            .get("reasoningEffort")
-            .map(|effort| effort.as_str());
+        let effort = item.get("reasoningEffort").map(|effort| effort.as_str());
         let item_id = item["id"].as_str().unwrap_or_default();
         for (index, native) in receivers.iter().enumerate() {
             let (more, needs_model) = self.register(
@@ -614,7 +642,10 @@ impl Registry {
             .map(|(turn, child)| (child.order, child.native_thread_id.clone(), turn.clone()))
             .collect();
         turns.sort();
-        turns.into_iter().map(|(_, thread, turn)| (thread, turn)).collect()
+        turns
+            .into_iter()
+            .map(|(_, thread, turn)| (thread, turn))
+            .collect()
     }
 
     /// Whether `ancestor` spawned `native_thread_id`, directly or through other subagents
@@ -633,14 +664,23 @@ impl Registry {
     /// The root native thread a native thread belongs to.
     pub fn root_native_thread(&self, native_thread_id: &str) -> String {
         let mut native = native_thread_id.to_owned();
-        while let Some(parent) = self.subagents.get(&native).map(|s| s.parent.native_thread_id.clone()) {
+        while let Some(parent) = self
+            .subagents
+            .get(&native)
+            .map(|s| s.parent.native_thread_id.clone())
+        {
             native = parent;
         }
         native
     }
 
     /// `emitSubagentTaskUpdate`.
-    pub fn task_update(&mut self, native_thread_id: &str, input: &TaskUpdate, tag: &Tag) -> Vec<Event> {
+    pub fn task_update(
+        &mut self,
+        native_thread_id: &str,
+        input: &TaskUpdate,
+        tag: &Tag,
+    ) -> Vec<Event> {
         let Some(subagent) = self.subagents.get_mut(native_thread_id) else {
             return Vec::new();
         };
@@ -666,7 +706,10 @@ impl Registry {
         } else if !prior["completedAt"].is_null() {
             prior["completedAt"].clone()
         } else {
-            input.completed_at.clone().map_or_else(|| json!(now), Value::from)
+            input
+                .completed_at
+                .clone()
+                .map_or_else(|| json!(now), Value::from)
         };
         let mut task = prior;
         task["status"] = json!(status);
@@ -917,7 +960,8 @@ impl Registry {
                     let text = item["text"].as_str().unwrap_or_default().to_owned();
                     let emitted = child.final_texts.is_empty()
                         || (!text.is_empty()
-                            && (phase != Some("final_answer") || !child.final_texts.contains(&text)));
+                            && (phase != Some("final_answer")
+                                || !child.final_texts.contains(&text)));
                     child.final_texts.insert(text.clone());
                     if emitted {
                         final_answer = Some(text);
@@ -937,7 +981,10 @@ impl Registry {
             update.result = Some(Some(text));
             events.extend(self.task_update(&native_thread_id, &update, tag));
         }
-        if let Some(line) = progress.map(|line| line.trim().to_owned()).filter(|l| !l.is_empty()) {
+        if let Some(line) = progress
+            .map(|line| line.trim().to_owned())
+            .filter(|l| !l.is_empty())
+        {
             let current = self.subagents.get(&native_thread_id).map(|s| {
                 (
                     str_field(&s.task, "status").unwrap_or_default().to_owned(),
@@ -1124,7 +1171,10 @@ fn child_thread(
                 "rootThreadId": parent["lineage"]["rootThreadId"],
             }),
         ),
-        ("forkedFrom", json!({"type": "node", "nodeId": parent_node_id})),
+        (
+            "forkedFrom",
+            json!({"type": "node", "nodeId": parent_node_id}),
+        ),
         ("createdAt", json!(now)),
         ("updatedAt", json!(now)),
         ("archivedAt", Value::Null),
@@ -1199,8 +1249,18 @@ fn conversation_events(tag: &Tag, input: &ConversationMessage<'_>) -> Vec<Event>
         "attachments": [],
     });
     vec![
-        tag.event(input.thread_id, "message.updated", Some(input.root_node_id), message),
-        tag.event(input.thread_id, "turn-item.updated", Some(input.root_node_id), item),
+        tag.event(
+            input.thread_id,
+            "message.updated",
+            Some(input.root_node_id),
+            message,
+        ),
+        tag.event(
+            input.thread_id,
+            "turn-item.updated",
+            Some(input.root_node_id),
+            item,
+        ),
     ]
 }
 
