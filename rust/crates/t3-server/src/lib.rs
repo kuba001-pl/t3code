@@ -10,6 +10,7 @@ pub mod auth;
 pub mod config;
 pub mod device;
 pub mod environment;
+pub mod feedback;
 pub mod forge;
 pub mod host;
 pub mod http;

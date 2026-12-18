@@ -35,9 +35,14 @@ static PREFIXED: LazyLock<Regex> = LazyLock::new(|| {
 
 /// The T3 tool a provider's tool name refers to, if it is one of [`KNOWN_TOOLS`].
 pub fn resolve_t3_tool(tool_name: Option<&str>) -> Option<&'static str> {
+    resolve_t3_tool_among(tool_name, &KNOWN_TOOLS)
+}
+
+/// The tool among `tools` a provider's tool name refers to.
+pub fn resolve_t3_tool_among<'a>(tool_name: Option<&str>, tools: &[&'a str]) -> Option<&'a str> {
     let label = COMPLETE_SUFFIX.replace(tool_name?, "");
     let label = label.trim();
-    let known = |name: &str| KNOWN_TOOLS.iter().copied().find(|tool| *tool == name);
+    let known = |name: &str| tools.iter().copied().find(|tool| *tool == name);
     if let Some(captures) = MCP_NAME.captures(label) {
         let server = captures.get(1)?.as_str().to_lowercase();
         return SERVER_ALIASES
@@ -57,7 +62,7 @@ pub fn resolve_t3_tool(tool_name: Option<&str>) -> Option<&'static str> {
     if !label.to_lowercase().starts_with("t3-code-") {
         return None;
     }
-    KNOWN_TOOLS
+    tools
         .iter()
         .copied()
         .filter(|tool| label.ends_with(&format!("_{tool}")))
