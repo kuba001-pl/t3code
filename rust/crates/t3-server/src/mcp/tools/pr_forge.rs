@@ -6,7 +6,7 @@ use base64::Engine as _;
 use serde_json::{Map, Value, json};
 
 use super::pull_requests::{
-    Target, dispatch, forge_failure, links, project_identity, require_thread, resolve_target,
+    Target, forge_failure, links, project_identity, require_thread, resolve_target,
     text,
 };
 use super::{access, ok};
@@ -924,7 +924,7 @@ pub async fn ci_rerun(state: &SharedState, caller: &Caller, args: &Value) -> Too
             "threadId": thread_id,
         });
         // The rerun already happened, so a failed reopen only logs.
-        if dispatch(state, command, "PullRequestForgeError").await.is_err() {
+        if state.orchestrator.dispatch_server_json(command).await.is_err() {
             eprintln!("reopening a watch's checks after a rerun failed");
         }
     }

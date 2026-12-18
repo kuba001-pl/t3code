@@ -756,6 +756,10 @@ fn failure_message(failure: &Value) -> Option<String> {
         ),
         "IssueLinkFailedError" => "Could not change the issue link.".into(),
         "PullRequestLinkFailedError" => "Could not link the pull request.".into(),
+        "PullRequestWatchFailedError" => {
+            "Could not change whether the pull request is watched.".into()
+        }
+        "PullRequestWatchFromSubagentError" => "This thread is a subagent, so it cannot watch pull requests. Its parent thread owns the pull request: finish your task and report back instead.".into(),
         "PullRequestUnlinkFailedError" => "Could not unlink the pull request.".into(),
         "PullRequestListFailedError" => "Could not list the pull request.".into(),
         "PullRequestProjectNotFoundError" => format!(

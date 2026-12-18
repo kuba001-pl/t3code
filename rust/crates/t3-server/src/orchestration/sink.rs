@@ -575,6 +575,17 @@ static KEEP_RECORDED_RUN_FIELDS: std::sync::LazyLock<String> = std::sync::LazyLo
 
 /// `ProjectionStore.apply` for the event types this server emits.
 pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
+    if event.kind == "thread.pull-request-link-updated" {
+        // A link alone: the row takes it in place of the stored one.
+        let Ok(mut thread) = super::mutations::load_thread(connection, &event.thread_id) else {
+            return Ok(());
+        };
+        super::pr_watch::apply_link_update(&mut thread, &event.payload);
+        let mut synced = event.clone();
+        synced.kind = "thread.pull-request-synced";
+        synced.payload = super::mutations::canonical_thread(thread);
+        return apply(connection, &synced);
+    }
     if event.kind == "thread.visit-recorded" {
         // A partial payload: the row takes the visit merged into the stored thread.
         let Ok(mut thread) = super::mutations::load_thread(connection, &event.thread_id) else {
