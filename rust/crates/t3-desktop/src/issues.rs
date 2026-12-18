@@ -1517,6 +1517,7 @@ impl IssuesView {
         &self,
         narrow: bool,
         facet_focused: bool,
+        search_focused: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1598,9 +1599,13 @@ impl IssuesView {
             .pl(px(12.))
             .rounded(RADIUS)
             .border_1()
-            .border_color(theme.input)
+            .border_color(if search_focused {
+                theme.ring
+            } else {
+                theme.input
+            })
             .bg(field_bg(theme))
-            .shadow(shadow_xs(theme))
+            .shadow(field_shadow(search_focused, theme))
             .text_sm()
             .child(icon("search", px(16.), theme.muted_foreground))
             .child(
@@ -3025,14 +3030,15 @@ fn text_field(
         .into_any_element()
 }
 
-/// A field's shadow: the 3px inset focus ring while focused, else `shadow-xs/5`.
-fn field_shadow(focused: bool, theme: &Theme) -> Vec<gpui_kit::BoxShadow> {
+/// A field's shadow: the 3px inset focus ring while focused, else `shadow-xs/5`. GPUI insets from
+/// the border box and CSS from the padding box, so the spread counts the 1px border too.
+pub(crate) fn field_shadow(focused: bool, theme: &Theme) -> Vec<gpui_kit::BoxShadow> {
     if focused {
         vec![gpui_kit::BoxShadow {
             color: theme.ring.opacity(0.24),
             offset: gpui_kit::point(px(0.), px(0.)),
             blur_radius: px(0.),
-            spread_radius: px(3.),
+            spread_radius: px(4.),
             inset: true,
         }]
     } else {
@@ -4403,6 +4409,7 @@ impl Render for IssuesView {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
+        let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
         self.draft_focused = match self.editing {
             Some(Edit::Title) => self
                 .title_draft
@@ -4437,7 +4444,7 @@ impl Render for IssuesView {
                             .px(px(30.))
                             .pt(px(24.))
                             .pb_12()
-                            .child(self.toolbar(narrow, facet_focused, &theme, cx))
+                            .child(self.toolbar(narrow, facet_focused, search_focused, &theme, cx))
                             .child(self.list_body(&theme, now, cx)),
                     ),
             );

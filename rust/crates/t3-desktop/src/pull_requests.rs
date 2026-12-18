@@ -27,7 +27,7 @@ use crate::issues::{avatar, label_chip, page_button};
 use crate::menu;
 use crate::saved_views::SavedViewsHost as _;
 use crate::session::Session;
-use crate::settings::widgets::{field_bg, shadow_xs};
+use crate::settings::widgets::field_bg;
 use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
 use crate::ui::{icon, popup, theme, tip};
 
@@ -602,6 +602,7 @@ impl PullRequestsView {
         theme: &Theme,
         narrow: bool,
         facet_focused: bool,
+        search_focused: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let filter_count = self.filter_count();
@@ -680,9 +681,13 @@ impl PullRequestsView {
                     .pl(px(12.))
                     .rounded(RADIUS)
                     .border_1()
-                    .border_color(theme.input)
+                    .border_color(if search_focused {
+                        theme.ring
+                    } else {
+                        theme.input
+                    })
                     .bg(field_bg(theme))
-                    .shadow(shadow_xs(theme))
+                    .shadow(crate::issues::field_shadow(search_focused, theme))
                     .text_sm()
                     .child(icon("search", px(16.), theme.muted_foreground))
                     .child(
@@ -936,6 +941,7 @@ impl Render for PullRequestsView {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
+        let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
         let groups = self.groups();
         let loaded = self.answers.iter().any(Option::is_some);
         let sections: Vec<AnyElement> = groups
@@ -1053,7 +1059,7 @@ impl Render for PullRequestsView {
                             .px(px(30.))
                             .pt(px(24.))
                             .pb_8()
-                            .child(self.toolbar(&theme, narrow, facet_focused, cx))
+                            .child(self.toolbar(&theme, narrow, facet_focused, search_focused, cx))
                             .child(div().flex().flex_col().gap_3().children(sections))
                             .when(!loaded, |list| {
                                 list.child(
