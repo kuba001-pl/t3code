@@ -62,7 +62,6 @@ fn repository_selector(identity: &Value) -> Option<String> {
 /// What `locate` found: the thread, its project, and the pull request the input names.
 pub(super) struct Located {
     pub thread: Value,
-    pub project_id: String,
     pub workspace_root: String,
     pub target: Target,
     pub reference: Ref,
@@ -148,7 +147,6 @@ pub(super) async fn locate(state: &SharedState, caller: &Caller, args: &Value) -
             .as_str()
             .map_or(workspace_root, str::to_owned),
         thread,
-        project_id,
         target,
         reference,
     })

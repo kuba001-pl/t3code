@@ -390,14 +390,27 @@ fn context(cwd: &str, detail: &str) -> GitCommandError {
     }
 }
 
+tokio::task_local! {
+    /// Set around a push whose repository hooks must not run (`RepositoryHooks` "none").
+    pub static WITHOUT_HOOKS: bool;
+}
+
 async fn push_git(operation: &str, cwd: &str, args: &[&str]) -> Result<(), GitCommandError> {
+    let mut env = vec![("LANGUAGE".to_owned(), "C".to_owned())];
+    if WITHOUT_HOOKS.try_with(|off| *off).unwrap_or(false) {
+        env.extend([
+            ("GIT_CONFIG_COUNT".to_owned(), "1".to_owned()),
+            ("GIT_CONFIG_KEY_0".to_owned(), "core.hooksPath".to_owned()),
+            ("GIT_CONFIG_VALUE_0".to_owned(), "/dev/null".to_owned()),
+        ]);
+    }
     driver::exec(
         operation,
         cwd,
         args,
         Opts {
             timeout_ms: Some(u64::MAX / 4),
-            env: vec![("LANGUAGE".into(), "C".into())],
+            env,
             ..Opts::default()
         },
     )
