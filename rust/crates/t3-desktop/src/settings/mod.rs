@@ -392,6 +392,8 @@ pub enum Load {
 
 pub enum SettingsEvent {
     Close,
+    /// About's "Welcome page" row: the first-run page, shown again.
+    OpenWelcome,
     /// A destructive step the workspace's confirm dialog asks about first.
     Confirm {
         title: SharedString,

@@ -63,6 +63,11 @@ pub struct Workspace {
     pub issues: Option<Entity<crate::issues::IssuesView>>,
     /// The Pull requests page, likewise.
     pub pull_requests: Option<Entity<crate::pull_requests::PullRequestsView>>,
+    /// The first-run Welcome page (`/welcome`), over the whole window while it shows.
+    pub welcome: Entity<crate::welcome::WelcomeView>,
+    pub welcome_open: bool,
+    /// `FirstRunGate` decided for this connection.
+    first_run_decided: bool,
 }
 
 type ConfirmAction = dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
@@ -172,7 +177,27 @@ impl Workspace {
             });
         })
         .detach();
-        cx.observe(&session, |_, _, cx| cx.notify()).detach();
+        cx.observe(&session, |this, _, cx| {
+            this.check_first_run(cx);
+            cx.notify();
+        })
+        .detach();
+        let welcome = cx.new(|cx| crate::welcome::WelcomeView::new(session.clone(), cx));
+        cx.subscribe_in(
+            &welcome,
+            window,
+            |this, _, event: &crate::welcome::WelcomeEvent, window, cx| match event {
+                crate::welcome::WelcomeEvent::Done => {
+                    crate::welcome::complete_onboarding(cx);
+                    this.welcome_open = false;
+                    cx.notify();
+                }
+                crate::welcome::WelcomeEvent::OpenSettings(path) => {
+                    this.open_settings(path, window, cx);
+                }
+            },
+        )
+        .detach();
         cx.subscribe_in(
             &session,
             window,
@@ -255,6 +280,9 @@ impl Workspace {
             _custom_snooze_events: None,
             issues: None,
             pull_requests: None,
+            welcome,
+            welcome_open: false,
+            first_run_decided: false,
         }
     }
 
@@ -325,6 +353,11 @@ impl Workspace {
             window,
             |this, _, event: &SettingsEvent, window, cx| match event {
                 SettingsEvent::Close => this.close_settings(window, cx),
+                SettingsEvent::OpenWelcome => {
+                    this.close_settings(window, cx);
+                    this.welcome_open = true;
+                    cx.notify();
+                }
                 SettingsEvent::Confirm {
                     title,
                     description,
@@ -521,6 +554,35 @@ impl Workspace {
         if let Some((cwd, _)) = files.read(cx).workspace(cx) {
             self.session
                 .update(cx, |session, cx| session.open_in_editor(cwd, cx));
+        }
+    }
+
+    /// `FirstRunGate`: once the shell and the providers are in, a computer that has never
+    /// finished onboarding gets the Welcome page if it is fresh (no projects, at most one
+    /// thread); otherwise onboarding is recorded as done, like `persistCompletion`.
+    fn check_first_run(&mut self, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        if matches!(session.connection, Connection::Pairing { .. }) {
+            self.first_run_decided = false;
+            self.welcome_open = false;
+            return;
+        }
+        if self.first_run_decided
+            || session.client().is_none()
+            || !session.shell.synchronized
+            || session.providers.is_empty()
+        {
+            return;
+        }
+        self.first_run_decided = true;
+        let fresh = crate::welcome::is_fresh_workspace(session);
+        if crate::welcome::onboarding_completed(cx) {
+            return;
+        }
+        if fresh {
+            self.welcome_open = true;
+        } else {
+            crate::welcome::complete_onboarding(cx);
         }
     }
 
@@ -791,6 +853,9 @@ impl Render for Workspace {
             Connection::Pairing { error, busy } => root.child(self.pairing_screen(error, busy, cx)),
             Connection::Failed(message) if self.session.read(cx).client().is_none() => {
                 root.child(self.failed_screen(message, cx))
+            }
+            _ if self.welcome_open && self.session.read(cx).client().is_some() => {
+                root.child(self.welcome.clone())
             }
             Connection::Connecting if self.session.read(cx).client().is_none() => root.child(
                 div()

@@ -51,6 +51,7 @@ mod time;
 mod timeline;
 mod toast;
 mod ui;
+mod welcome;
 mod workspace;
 
 use gpui_kit::{

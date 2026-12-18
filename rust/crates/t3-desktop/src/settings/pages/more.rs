@@ -187,7 +187,9 @@ pub fn about(
         Row::new(title("welcome-page"))
             .description("See your agents, import projects, and set up your phone.")
             .control(
-                widgets::outline_button("welcome-open", None, "Open", false, theme).opacity(0.64),
+                widgets::outline_button("welcome-open", None, "Open", false, theme).on_click(
+                    cx.listener(|_, _, _, cx| cx.emit(super::super::SettingsEvent::OpenWelcome)),
+                ),
             )
             .render(theme),
     ];
