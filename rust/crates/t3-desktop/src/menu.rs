@@ -13,6 +13,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{
     Anchor, AnyElement, Bounds, Context, Div, ElementId, Hsla, InteractiveElement, IntoElement,
@@ -239,6 +240,8 @@ pub fn sub<T: HasSubmenus>(
         |_, _, _, _| {},
     )
     .absolute()
+    .top_0()
+    .left_0()
     .size_full();
     div()
         .relative()
@@ -260,6 +263,7 @@ pub fn search_field(input: &Entity<InputState>, focused: bool, theme: &Theme) ->
         .child(
             div()
                 .relative()
+                .top(px(-1.))
                 .pb(px(6.))
                 .border_b_1()
                 .border_color(if focused {
@@ -273,12 +277,15 @@ pub fn search_field(input: &Entity<InputState>, focused: bool, theme: &Theme) ->
                     theme.muted_foreground.opacity(0.55),
                 )))
                 .child(
-                    Input::new(input)
-                        .appearance(false)
-                        .h(px(26.))
-                        .pl(px(20.))
-                        .pr_0()
-                        .text_sm(),
+                    // Single-line inputs only come in 24 or 32px; the web's is `h-6.5`.
+                    div().h(px(26.)).flex().items_center().child(
+                        Input::new(input)
+                            .appearance(false)
+                            .small()
+                            .pl(px(20.))
+                            .pr_0()
+                            .text_sm(),
+                    ),
                 ),
         )
         .into_any_element()
