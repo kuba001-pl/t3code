@@ -53,6 +53,24 @@ impl Orchestrator {
     /// with the `shutdown` trigger: processes end, their sessions and approvals are released,
     /// and the runs they left are cancelled.
     pub async fn shutdown(&self) {
+        self.engine
+            .stopping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let settings = self.effective_settings();
+        match self
+            .engine
+            .read(move |connection| super::restart::prepare_for_shutdown(connection, &settings))
+            .await
+        {
+            Ok(effects) => {
+                for effect in effects {
+                    if let Err(error) = self.engine.write(Vec::new(), vec![effect]).await {
+                        eprintln!("shutdown: failed to prepare a restart continuation: {error}");
+                    }
+                }
+            }
+            Err(error) => eprintln!("shutdown: failed to read restart continuations: {error}"),
+        }
         self.providers.shutdown().await;
         match self.engine.read(worker::shutdown_session_events).await {
             Ok(events) if !events.is_empty() => {
@@ -67,9 +85,10 @@ impl Orchestrator {
     }
 
     async fn reconcile(&self, trigger: worker::Trigger) {
+        let settings = self.effective_settings();
         let pending = match self
             .engine
-            .read(move |connection| worker::reconcile(connection, trigger))
+            .read(move |connection| worker::reconcile(connection, trigger, &settings))
             .await
         {
             Ok(pending) => pending,
@@ -84,15 +103,10 @@ impl Orchestrator {
                 command_type: "provider-runtime.reconcile".into(),
                 thread_id: thread.thread_id.clone(),
             };
-            let events = thread.events;
+            let (events, effects) = (thread.events, thread.effects);
             if let Err(error) = self
                 .engine
-                .command(command, move |_| {
-                    Ok(Plan {
-                        events,
-                        effects: Vec::new(),
-                    })
-                })
+                .command(command, move |_| Ok(Plan { events, effects }))
                 .await
             {
                 eprintln!(
@@ -101,6 +115,13 @@ impl Orchestrator {
                 );
             }
         }
+    }
+
+    /// The decoded settings, defaults included, as `ServerSettingsService.getSettings` serves them.
+    fn effective_settings(&self) -> Map<String, Value> {
+        let config = &self.engine.config;
+        crate::host::settings::SettingsStore::new(config.settings_path(), config.secrets_dir())
+            .get()
     }
 
     fn settings(&self) -> Map<String, Value> {

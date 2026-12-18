@@ -29,6 +29,7 @@ pub mod opens;
 pub mod output;
 pub mod pr_watch;
 pub mod queued_start;
+pub mod restart;
 pub mod rollback;
 pub mod runtime;
 pub mod search;

@@ -241,13 +241,18 @@ pub struct Reconcile {
     pub thread_id: String,
     pub command_id: String,
     pub events: Vec<Event>,
+    pub effects: Vec<super::sink::Effect>,
 }
 
 /// `ProviderRuntimeRecoveryService.reconcileProjection`, reduced to what this server starts: runs
 /// left mid-flight are cancelled with their open work, their pending requests end, active
 /// provider threads go idle, live sessions are recorded as stopped, and each run says why it
 /// ended. At startup the previous process left them; at shutdown this one is leaving them.
-pub fn reconcile(connection: &Connection, trigger: Trigger) -> rusqlite::Result<Vec<Reconcile>> {
+pub fn reconcile(
+    connection: &Connection,
+    trigger: Trigger,
+    settings: &serde_json::Map<String, Value>,
+) -> rusqlite::Result<Vec<Reconcile>> {
     let now = now_iso();
     let payloads = |sql: &str, key: &str| -> rusqlite::Result<Vec<Value>> {
         let mut statement = connection.prepare(sql)?;
@@ -283,6 +288,19 @@ pub fn reconcile(connection: &Connection, trigger: Trigger) -> rusqlite::Result<
     };
     let mut out = Vec::new();
     for thread_id in threads {
+        let command_id = format!(
+            "command:runtime-reconcile:{}:{thread_id}:{now}",
+            trigger.name()
+        );
+        // Decided on the projection this reconcile is about to end.
+        let effects = match trigger {
+            Trigger::Startup => {
+                super::restart::continuation_effect(connection, &thread_id, &command_id, settings)?
+                    .into_iter()
+                    .collect()
+            }
+            Trigger::Shutdown => Vec::new(),
+        };
         let mut events = Vec::new();
         let mut lost = super::background_note::LostWork::load(connection, &thread_id)?;
         // Nodes of requests answered by a message stay open, with their cards.
@@ -537,14 +555,12 @@ pub fn reconcile(connection: &Connection, trigger: Trigger) -> rusqlite::Result<
             );
         }
         events.extend(lost.note_events(&thread_id, &now));
-        if !events.is_empty() {
+        if !events.is_empty() || !effects.is_empty() {
             out.push(Reconcile {
-                command_id: format!(
-                    "command:runtime-reconcile:{}:{thread_id}:{now}",
-                    trigger.name()
-                ),
+                command_id,
                 thread_id,
                 events,
+                effects,
             });
         }
     }
@@ -742,6 +758,13 @@ pub async fn run(orchestrator: Arc<Orchestrator>) {
     let owner = format!("rust-worker:{}", ids::uuid());
     loop {
         loop {
+            if orchestrator
+                .engine
+                .stopping
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return;
+            }
             let owner = owner.clone();
             let claimed = orchestrator
                 .engine
@@ -859,6 +882,9 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
             start_run(&orchestrator, &effect.thread_id, run_id, will_retry).await
         }
         "provider-turn.steer" => execute_steer(&orchestrator, &effect).await,
+        "provider-runtime.continue" => {
+            super::restart::continue_restarted_run(&orchestrator, &effect.thread_id, payload).await
+        }
         "runtime-request.respond" => orchestrator
             .providers
             .respond(
