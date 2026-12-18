@@ -214,6 +214,9 @@ pub struct CodexSession {
     subagents: Mutex<Registry>,
     /// The root native thread each native subagent thread reports through.
     child_roots: Mutex<HashMap<String, String>>,
+    /// The last root turn per root native thread: subagent work that outlives it still reports
+    /// through it (subagent contexts stay in `activeTurns` after their parent turn ends).
+    last_roots: Mutex<HashMap<String, (Parent, Tag, Option<&'static str>)>>,
 }
 
 /// The models Codex reports per native thread (`subagentSelections`). A reroute names one turn;
@@ -728,6 +731,7 @@ pub(crate) async fn open_session(
         usage: Mutex::new(HashMap::new()),
         subagents: Mutex::new(Registry::default()),
         child_roots: Mutex::new(HashMap::new()),
+        last_roots: Mutex::new(HashMap::new()),
     });
     let routed = Arc::downgrade(&session);
     let weak_providers = Arc::downgrade(providers);
@@ -783,17 +787,26 @@ pub(crate) async fn open_session(
                 let routes = lock(&session.routes);
                 routes.get(&id).or_else(|| root.and_then(|root| routes.get(&root))).cloned()
             });
-            match (route, message) {
-                (Some(route), message) => {
-                    let _ = route.send(message);
-                }
-                (None, Inbound::Request { id, .. }) => {
+            let message = match route {
+                Some(route) => match route.send(message) {
+                    Ok(()) => continue,
+                    Err(mpsc::error::SendError(message)) => message,
+                },
+                None => message,
+            };
+            match message {
+                Inbound::Request { id, .. } => {
                     let _ = session
                         .client
                         .respond_error(id, -32000, "No T3 Code turn is waiting for this request.")
                         .await;
                 }
-                (None, _) => {}
+                Inbound::Notification { method, params } => {
+                    if let Some(providers) = weak_providers.upgrade() {
+                        late_notification(&providers, &session, &method, &params).await;
+                    }
+                }
+                _ => {}
             }
         }
         // The app-server exited: forget it so the next turn starts another.
@@ -1445,6 +1458,7 @@ async fn run_turn(
         subagent: None,
     };
     lock(&session.subagents).set_root(root.clone());
+    lock(&session.last_roots).insert(native_thread_id.clone(), (root.clone(), tag.clone(), None));
     let mut flush_at: Option<tokio::time::Instant> = None;
     let mut plan_flush_at: Option<tokio::time::Instant> = None;
     let mut interrupting = false;
@@ -1639,6 +1653,15 @@ async fn run_turn(
         let settled = finalize(&engine, &started, status, events).await;
         writer.finish(settled, checkpoint_effects(&started)).await;
     }
+    if let Some(last) = lock(&session.last_roots).get_mut(&native_thread_id) {
+        last.2 = Some(status);
+    }
+    inbound.close();
+    while let Ok(message) = inbound.try_recv() {
+        if let Inbound::Notification { method, params } = message {
+            late_notification(&providers, &session, &method, &params).await;
+        }
+    }
     if status == "completed" && suggest {
         sample_prompt_suggestion(&providers, &client, &started, &native_thread_id, &turn.ctx).await;
     }
@@ -1658,6 +1681,48 @@ async fn run_turn(
         )
         .await;
     });
+}
+
+/// A subagent notification that arrives after its root turn ended: it reports through the
+/// root's last turn, as a subagent context outlives its parent turn.
+async fn late_notification(
+    providers: &Arc<Providers>,
+    session: &Arc<CodexSession>,
+    method: &str,
+    params: &Value,
+) {
+    let Some(thread) = params["threadId"].as_str() else {
+        return;
+    };
+    let root_native = lock(&session.subagents).root_native_thread(thread);
+    let Some((root, tag, ended)) = lock(&session.last_roots).get(&root_native).cloned() else {
+        return;
+    };
+    let (mut events, unknown) = if thread == root_native {
+        session.subagent_items(&root, method, params, &tag)
+    } else {
+        session.child_events(method, params, &tag)
+    };
+    if !method.ends_with("/delta") {
+        events.extend(lock(&session.subagents).flush_text());
+    }
+    let engine = providers.engine().clone();
+    let _ = write_by_thread(&engine, events).await;
+    for native in unknown {
+        spawn_model_lookup(&engine, session, native, tag.clone());
+    }
+    // A subagent turn that starts after its root was stopped or failed is stopped too.
+    if method == "turn/started"
+        && thread != root_native
+        && ended.is_some_and(|status| status != "completed")
+        && let Some(turn) = params["turn"]["id"].as_str()
+    {
+        let client = session.client.clone();
+        let request = json!({"threadId": thread, "turnId": turn});
+        tokio::spawn(async move {
+            let _ = client.request("turn/interrupt", request).await;
+        });
+    }
 }
 
 /// The root's provider turn completion with its reported model and usage.
@@ -1808,6 +1873,84 @@ impl CodexSession {
         }
     }
 
+    /// A child turn's end with its reported model and usage.
+    fn complete_child_turn(
+        &self,
+        thread: &str,
+        turn_id: &str,
+        status: &str,
+        completed_at: &str,
+        tag: &Tag,
+    ) -> Vec<Event> {
+        let (model, rerouted) = {
+            let mut reported = lock(&self.reported);
+            let rerouted = reported.rerouted_threads.contains(thread);
+            (reported.turn_model(thread, turn_id), rerouted)
+        };
+        let model = match model {
+            None if !rerouted => lock(&self.subagents).selected_model(thread),
+            model => model,
+        };
+        let usage = lock(&self.usage)
+            .entry(thread.to_owned())
+            .or_default()
+            .complete(turn_id, status == "completed", model.as_deref());
+        lock(&self.subagents).child_turn_completed(turn_id, status, completed_at, usage, model, tag)
+    }
+
+    /// `rollbackThread`'s first step: subagents can outlive the turn that spawned them, so their
+    /// live turns stop before the thread reverts. Ones that register meanwhile stop too.
+    pub(crate) async fn stop_subagents(
+        &self,
+        engine: &super::Engine,
+        native_thread_id: &str,
+    ) -> Result<(), ProviderError> {
+        let mut stopped: HashSet<String> = HashSet::new();
+        loop {
+            let targets: Vec<(String, String)> = lock(&self.subagents)
+                .lineage_turns(native_thread_id)
+                .into_iter()
+                .filter(|(_, turn)| !stopped.contains(turn))
+                .collect();
+            if targets.is_empty() {
+                return Ok(());
+            }
+            let requests = targets.iter().map(|(thread, turn)| {
+                self.client
+                    .request("turn/interrupt", json!({"threadId": thread, "turnId": turn}))
+            });
+            let results = tokio::time::timeout(
+                Duration::from_secs(10),
+                futures_util::future::join_all(requests),
+            )
+            .await
+            .map_err(|_| {
+                failed("Codex did not confirm stopping the thread's running subagents within 10 seconds; rollback was not applied.")
+            })?;
+            for ((_, turn), result) in targets.iter().zip(results) {
+                // Codex rejects the interrupt when the turn ended on its own meanwhile.
+                if let Err(error) = result
+                    && lock(&self.subagents).is_child_turn(turn)
+                {
+                    return Err(error.into());
+                }
+            }
+            let root = lock(&self.subagents).root_native_thread(native_thread_id);
+            let Some((_, tag, _)) = lock(&self.last_roots).get(&root).cloned() else {
+                return Ok(());
+            };
+            let completed_at = now_iso();
+            let mut events = Vec::new();
+            for (thread, turn) in &targets {
+                stopped.insert(turn.clone());
+                events.extend(self.complete_child_turn(thread, turn, "interrupted", &completed_at, &tag));
+            }
+            write_by_thread(engine, events)
+                .await
+                .map_err(|error| failed(format!("{error:?}")))?;
+        }
+    }
+
     /// Traffic on a native subagent's own thread.
     fn child_events(&self, method: &str, params: &Value, tag: &Tag) -> (Vec<Event>, Vec<String>) {
         let thread = params["threadId"].as_str().unwrap_or_default();
@@ -1834,22 +1977,7 @@ impl CodexSession {
                 };
                 let completed_at =
                     codex_adapter::codex_timestamp(params["turn"]["completedAt"].as_i64());
-                let (model, rerouted) = {
-                    let mut reported = lock(&self.reported);
-                    let rerouted = reported.rerouted_threads.contains(thread);
-                    (reported.turn_model(thread, turn_id), rerouted)
-                };
-                let model = match model {
-                    None if !rerouted => lock(&self.subagents).selected_model(thread),
-                    model => model,
-                };
-                let usage = lock(&self.usage)
-                    .entry(thread.to_owned())
-                    .or_default()
-                    .complete(turn_id, status == "completed", model.as_deref());
-                let events = lock(&self.subagents)
-                    .child_turn_completed(turn_id, status, &completed_at, usage, model, tag);
-                (events, Vec::new())
+                (self.complete_child_turn(thread, turn_id, status, &completed_at, tag), Vec::new())
             }
             "thread/settings/updated" | "model/rerouted" => {
                 let mut registry = lock(&self.subagents);

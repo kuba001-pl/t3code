@@ -610,11 +610,24 @@ impl Registry {
         let mut turns: Vec<(u64, String, String)> = self
             .turns
             .iter()
-            .filter(|(_, child)| self.root_native_thread(&child.native_thread_id) == root_native_thread_id)
+            .filter(|(_, child)| self.descends_from(&child.native_thread_id, root_native_thread_id))
             .map(|(turn, child)| (child.order, child.native_thread_id.clone(), turn.clone()))
             .collect();
         turns.sort();
         turns.into_iter().map(|(_, thread, turn)| (thread, turn)).collect()
+    }
+
+    /// Whether `ancestor` spawned `native_thread_id`, directly or through other subagents
+    /// (`isSubagentOfProviderThread`).
+    fn descends_from(&self, native_thread_id: &str, ancestor: &str) -> bool {
+        let mut native = native_thread_id;
+        while let Some(subagent) = self.subagents.get(native) {
+            native = &subagent.parent.native_thread_id;
+            if native == ancestor {
+                return true;
+            }
+        }
+        false
     }
 
     /// The root native thread a native thread belongs to.

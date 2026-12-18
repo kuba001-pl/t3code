@@ -333,6 +333,7 @@ pub(crate) async fn rollback_thread(
             "Cannot roll back Codex thread {native}: no recorded native turn IDs are available for the turns being removed."
         )));
     }
+    session.stop_subagents(providers.engine(), &native).await?;
     let client = session.client();
     let read = client
         .request(
