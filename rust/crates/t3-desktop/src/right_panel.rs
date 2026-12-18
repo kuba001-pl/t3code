@@ -788,6 +788,7 @@ impl RightPanel {
         }
         let available: Vec<usize> = (0..ACTIONS.len())
             .filter(|index| self.available(&ACTIONS[*index], cx))
+            .filter(|index| self.offered(&ACTIONS[*index], cx))
             .collect();
         match keys.key.as_str() {
             "down" | "up" => {
@@ -970,47 +971,51 @@ impl RightPanel {
 
     /// The add-surface menu (`MenuPopup` with `SurfaceMenuItem`s).
     fn add_menu(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let rows = ACTIONS.iter().enumerate().map(|(index, action)| {
-            let available = self.available(action, cx);
-            let surface = action.surface;
-            let hover = theme.accent;
-            div()
-                .id(("add-surface", index))
-                .flex()
-                .items_center()
-                .gap_2()
-                .h(px(28.))
-                .px_2()
-                .rounded(px(4.))
-                .text_sm()
-                .text_color(theme.foreground)
-                .when(!available, |row| row.opacity(0.64))
-                .when(available, |row| {
-                    row.cursor_pointer()
-                        .hover(move |style| style.bg(hover))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(launch) = surface {
-                                this.launch(launch, window, cx);
-                            }
-                        }))
-                })
-                .when(!available, |row| row.tooltip(tip(action.reason)))
-                .child(icon(
-                    action.icon,
-                    px(16.),
-                    theme.muted_foreground.opacity(0.8),
-                ))
-                .child(div().flex_1().min_w_0().truncate().child(action.label))
-                .child(
-                    div()
-                        .ml_auto()
-                        .pl_4()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.secondary_label)
-                        .child(action.shortcut),
-                )
-        });
+        let rows = ACTIONS
+            .iter()
+            .enumerate()
+            .filter(|(_, action)| self.offered(action, cx))
+            .map(|(index, action)| {
+                let available = self.available(action, cx);
+                let surface = action.surface;
+                let hover = theme.accent;
+                div()
+                    .id(("add-surface", index))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(28.))
+                    .px_2()
+                    .rounded(px(4.))
+                    .text_sm()
+                    .text_color(theme.foreground)
+                    .when(!available, |row| row.opacity(0.64))
+                    .when(available, |row| {
+                        row.cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(launch) = surface {
+                                    this.launch(launch, window, cx);
+                                }
+                            }))
+                    })
+                    .when(!available, |row| row.tooltip(tip(action.reason)))
+                    .child(icon(
+                        action.icon,
+                        px(16.),
+                        theme.muted_foreground.opacity(0.8),
+                    ))
+                    .child(div().flex_1().min_w_0().truncate().child(action.label))
+                    .child(
+                        div()
+                            .ml_auto()
+                            .pl_4()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.secondary_label)
+                            .child(action.shortcut),
+                    )
+            });
         popup(theme)
             .id("add-surface-menu")
             .min_w(px(160.))
@@ -1025,48 +1030,58 @@ impl RightPanel {
             .into_any_element()
     }
 
+    /// Subagents is listed only for a thread the server has (`isServerThread`), not a draft.
+    fn offered(&self, action: &Action, cx: &App) -> bool {
+        action.label != "Subagents"
+            || matches!(self.session.read(cx).selection, Selection::Thread(_))
+    }
+
     /// `RightPanelEmptyState`.
     fn launcher(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let hover = theme.accent.opacity(0.6);
-        let rows = ACTIONS.iter().enumerate().map(|(index, action)| {
-            let available = self.available(action, cx);
-            let surface = action.surface;
-            let highlighted = self.highlight == Some(index);
-            div()
-                .id(("surface", index))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .h(px(32.))
-                .px(px(10.))
-                .rounded(RADIUS)
-                .text_sm()
-                .text_color(theme.foreground)
-                .when(!available, |row| {
-                    row.opacity(0.5).tooltip(tip(action.reason))
-                })
-                .when(available, |row| {
-                    row.cursor_pointer()
-                        .when(highlighted, |row| row.bg(hover))
-                        .hover(move |style| style.bg(hover))
-                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                            if *hovered {
-                                this.highlight = Some(index);
-                            } else if this.highlight == Some(index) {
-                                this.highlight = None;
-                            }
-                            cx.notify();
-                        }))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(launch) = surface {
-                                this.launch(launch, window, cx);
-                            }
-                        }))
-                })
-                .child(icon(action.icon, px(16.), theme.foreground))
-                .child(div().flex_1().min_w_0().truncate().child(action.label))
-                .child(kbd(action.shortcut, theme))
-        });
+        let rows = ACTIONS
+            .iter()
+            .enumerate()
+            .filter(|(_, action)| self.offered(action, cx))
+            .map(|(index, action)| {
+                let available = self.available(action, cx);
+                let surface = action.surface;
+                let highlighted = self.highlight == Some(index);
+                div()
+                    .id(("surface", index))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(32.))
+                    .px(px(10.))
+                    .rounded(RADIUS)
+                    .text_sm()
+                    .text_color(theme.foreground)
+                    .when(!available, |row| {
+                        row.opacity(0.5).tooltip(tip(action.reason))
+                    })
+                    .when(available, |row| {
+                        row.cursor_pointer()
+                            .when(highlighted, |row| row.bg(hover))
+                            .hover(move |style| style.bg(hover))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    this.highlight = Some(index);
+                                } else if this.highlight == Some(index) {
+                                    this.highlight = None;
+                                }
+                                cx.notify();
+                            }))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(launch) = surface {
+                                    this.launch(launch, window, cx);
+                                }
+                            }))
+                    })
+                    .child(icon(action.icon, px(16.), theme.foreground))
+                    .child(div().flex_1().min_w_0().truncate().child(action.label))
+                    .child(kbd(action.shortcut, theme))
+            });
         div()
             .id("surface-launcher")
             .track_focus(&self.focus)
