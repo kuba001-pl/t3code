@@ -146,9 +146,11 @@ pub fn bar<T: 'static>(
             });
             deferred(
                 div().absolute().bottom(px(28.)).left_0().child(
+                    // `padding="compact"`: py-2 and a 12px inline inset.
                     popup(theme)
                         .id(ElementId::Name(format!("{id}-picker").into()))
-                        .p_1()
+                        .px_3()
+                        .py_2()
                         .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
                             set_open(this, None, cx);
                         }))

@@ -15,6 +15,7 @@
 use std::time::Duration;
 
 use gpui_kit::Focusable as _;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::text::TextView;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -181,6 +182,8 @@ pub struct IssuesView {
     editing: Option<Edit>,
     title_draft: Entity<InputState>,
     body_draft: Entity<TextareaState>,
+    /// Whether the open title or body editor holds focus (read each frame in `render`).
+    draft_focused: bool,
     body_preview: bool,
     saving: bool,
     write_task: Option<Task<()>>,
@@ -323,6 +326,7 @@ impl IssuesView {
             body_draft,
             body_preview: false,
             saving: false,
+            draft_focused: false,
             write_task: None,
             candidates_open: None,
             candidates_query,
@@ -3001,7 +3005,7 @@ fn edit_button(
 /// The title editor's field (`Input`), 32px with the focus ring of the web's.
 fn text_field(
     input: &Entity<InputState>,
-    _focused: bool,
+    focused: bool,
     disabled: bool,
     theme: &Theme,
 ) -> AnyElement {
@@ -3011,14 +3015,29 @@ fn text_field(
         .h(px(32.))
         .rounded(RADIUS)
         .border_1()
-        .border_color(theme.ring)
+        .border_color(if focused { theme.ring } else { theme.input })
         .bg(field_bg(theme))
-        .shadow(shadow_xs(theme))
+        .shadow(field_shadow(focused, theme))
         .text_sm()
         .text_color(theme.foreground)
         .when(disabled, |field| field.opacity(0.64))
         .child(Input::new(input).appearance(false).h(px(30.)).px(px(11.)))
         .into_any_element()
+}
+
+/// A field's shadow: the 3px inset focus ring while focused, else `shadow-xs/5`.
+fn field_shadow(focused: bool, theme: &Theme) -> Vec<gpui_kit::BoxShadow> {
+    if focused {
+        vec![gpui_kit::BoxShadow {
+            color: theme.ring.opacity(0.24),
+            offset: gpui_kit::point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(3.),
+            inset: true,
+        }]
+    } else {
+        shadow_xs(theme)
+    }
 }
 
 /// `matchesIssueFilterQuery`: any field holds the (lowercased) needle.
@@ -3430,7 +3449,7 @@ impl IssuesView {
     /// The title, or its editor (`editing === "title"`).
     fn title_row(&self, detail: &Value, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         if self.editing == Some(Edit::Title) {
-            let focused = false;
+            let focused = self.draft_focused;
             return div()
                 .mt_1()
                 .flex()
@@ -3450,6 +3469,10 @@ impl IssuesView {
                         crate::ui::ButtonKind::Primary,
                         theme,
                     )
+                    // `size="sm"`: 9px padding inside the 1px border.
+                    .px(px(9.))
+                    .border_1()
+                    .border_color(theme.primary)
                     .when(self.saving, |button| button.opacity(0.64))
                     .on_click(cx.listener(|this, _, window, cx| this.save_title(window, cx))),
                 )
@@ -3460,6 +3483,7 @@ impl IssuesView {
                         crate::ui::ButtonKind::Outline,
                         theme,
                     )
+                    .px(px(9.))
                     .when(self.saving, |button| button.opacity(0.64))
                     .on_click(cx.listener(|this, _, window, cx| this.cancel_edit(window, cx))),
                 )
@@ -3564,16 +3588,23 @@ impl IssuesView {
                 .items_center()
                 .justify_center()
                 .h(px(24.))
-                .px(px(10.))
+                .px(px(11.))
                 .rounded(px(6.))
-                .text_xs()
-                .line_height(px(16.))
+                .text_sm()
+                .line_height(px(20.))
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
                 .when(active, |toggle| {
                     toggle
                         .bg(crate::diff::header::segmented_active(theme))
                         .text_color(theme.foreground)
+                        .shadow(vec![gpui_kit::BoxShadow {
+                            color: gpui_kit::black().opacity(0.1),
+                            offset: gpui_kit::point(px(0.), px(1.)),
+                            blur_radius: px(2.),
+                            spread_radius: px(0.),
+                            inset: false,
+                        }])
                 })
                 .when(!active, |toggle| {
                     toggle
@@ -3607,27 +3638,30 @@ impl IssuesView {
             div()
                 .rounded(RADIUS)
                 .border_1()
-                .border_color(theme.input)
+                .border_color(if self.draft_focused {
+                    theme.ring
+                } else {
+                    theme.input
+                })
                 .bg(field_bg(theme))
-                .shadow(shadow_xs(theme))
+                .shadow(field_shadow(self.draft_focused, theme))
                 .text_sm()
                 .line_height(px(20.))
                 .child(
+                    // Small sizing pads the editor 8px by 2px; with 3px more it is the web's
+                    // `px-[11px] py-[5px]`.
                     Textarea::new(&self.body_draft)
                         .appearance(false)
-                        .px(px(11.))
-                        .py(px(7.)),
+                        .small()
+                        .px(px(3.))
+                        .py(px(3.)),
                 )
                 .into_any_element()
         };
-        let xs = |id: &'static str, label: &'static str, primary: bool| {
-            let hover = if primary {
-                theme.primary_hover
-            } else {
-                theme.accent
-            };
+        let cancel = {
+            let hover = theme.accent;
             div()
-                .id(id)
+                .id("issue-body-cancel")
                 .flex()
                 .items_center()
                 .h(px(24.))
@@ -3636,17 +3670,16 @@ impl IssuesView {
                 .text_xs()
                 .line_height(px(16.))
                 .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.foreground)
                 .cursor_pointer()
-                .when(primary, |button| {
-                    button
-                        .bg(theme.primary)
-                        .text_color(theme.primary_foreground)
-                })
-                .when(!primary, |button| button.text_color(theme.foreground))
                 .hover(move |style| style.bg(hover))
                 .when(self.saving, |button| button.opacity(0.64))
-                .child(label)
+                .child("Cancel")
         };
+        let save =
+            crate::settings::widgets::outline_button("issue-body-save", None, "Save", true, theme)
+                .px(px(7.))
+                .when(self.saving, |button| button.opacity(0.64));
         div()
             .flex()
             .flex_col()
@@ -3682,14 +3715,11 @@ impl IssuesView {
                     .justify_end()
                     .gap_2()
                     .child(
-                        xs("issue-body-cancel", "Cancel", false).on_click(
+                        cancel.on_click(
                             cx.listener(|this, _, window, cx| this.cancel_edit(window, cx)),
                         ),
                     )
-                    .child(
-                        xs("issue-body-save", "Save", true)
-                            .on_click(cx.listener(|this, _, _, cx| this.save_body(cx))),
-                    ),
+                    .child(save.on_click(cx.listener(|this, _, _, cx| this.save_body(cx)))),
             )
             .into_any_element()
     }
@@ -3854,31 +3884,8 @@ impl IssuesView {
                                 ),
                         )
                 }
-                Picker::Assignees => div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(avatar(key, 20., theme))
-                    .child(
-                        div()
-                            .flex_none()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(key.clone()),
-                    )
-                    .when_some(
-                        candidate["name"].as_str().filter(|name| !name.is_empty()),
-                        |row, name| {
-                            row.child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(theme.muted_foreground)
-                                    .child(name.to_owned()),
-                            )
-                        },
-                    ),
+                // `PullRequestActorLabel`: the 16px avatar and the login.
+                Picker::Assignees => actor(key, theme).flex_1().min_w_0(),
             };
             let pick = key.clone();
             body.push(
@@ -4396,6 +4403,15 @@ impl Render for IssuesView {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
+        self.draft_focused = match self.editing {
+            Some(Edit::Title) => self
+                .title_draft
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window),
+            Some(Edit::Body) => self.body_draft.read(cx).focus_handle(cx).is_focused(window),
+            None => false,
+        };
         let list = div()
             .flex()
             .flex_col()
