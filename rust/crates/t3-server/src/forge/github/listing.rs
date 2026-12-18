@@ -29,7 +29,6 @@ fn list_document() -> String {
     )
 }
 
-const STACK_MEMBERSHIP_DOCUMENT: &str = "query PullRequestStackMembership($owner:String!,$name:String!,$number:Int!){repository(owner:$owner name:$name){pullRequest(number:$number){stack{number size baseRefName}stackEntry{position}}}}";
 
 /// Search rejects `first` > 100 with EXCESSIVE_PAGINATION.
 pub const SEARCH_MAX_ROWS: u64 = 100;
@@ -829,13 +828,13 @@ pub async fn list_pull_requests(
     if stacks && !page.items.is_empty() {
         let enriched = futures_util::future::join_all(page.items.iter().map(|item| async {
             let (owner, name, number) = lookup(repository, item.number)?;
-            graphql(
+            super::aliased::request(
                 settings,
                 host,
                 "listPullRequestStackMemberships",
-                STACK_MEMBERSHIP_DOCUMENT,
+                &super::aliased::STACK_MEMBERSHIP,
+                super::aliased::Delay::Yield,
                 json!({"owner": owner, "name": name, "number": number}),
-                false,
             )
             .await
             .ok()

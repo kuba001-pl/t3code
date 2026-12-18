@@ -5,6 +5,7 @@
 //! Gaps: the GitHub App sign-in credential and secret-provider token references are not read
 //! (a saved literal token, the environment and `gh` are), and quota reserves are not tracked.
 
+pub mod aliased;
 pub mod documents;
 pub mod listing;
 pub mod pulls;
@@ -848,63 +849,73 @@ pub async fn graphql_tolerating(
     if let Some(errors) = answer.body["errors"].as_array().filter(|e| !e.is_empty())
         && !(answer.status == 200 && !answer.body["data"].is_null() && tolerated(errors))
     {
-        let described = errors
-            .iter()
-            .map(|e| {
-                let message = e["message"].as_str().unwrap_or_default();
-                match e["path"].as_array().filter(|p| !p.is_empty()) {
-                    None => message.to_owned(),
-                    Some(path) => format!(
-                        "{message} (at {})",
-                        path.iter()
-                            .map(|seg| match seg {
-                                Value::String(s) => s.clone(),
-                                other => other.to_string(),
-                            })
-                            .collect::<Vec<_>>()
-                            .join(".")
-                    ),
-                }
-            })
-            .collect::<Vec<_>>();
-        let lookup_only = errors.iter().all(|e| {
-            e["type"] == "NOT_FOUND"
-                && match e["path"].as_array() {
-                    None => true,
-                    Some(path) => {
-                        path.iter().skip(1).all(Value::is_number)
-                            || (path.len() == 2
-                                && path[0] == "repository"
-                                && matches!(
-                                    path[1].as_str(),
-                                    Some("issue" | "pullRequest" | "issueOrPullRequest")
-                                ))
-                    }
-                }
-        });
-        if lookup_only {
-            let repository_visible = errors.iter().all(|e| {
-                e["path"]
-                    .as_array()
-                    .is_some_and(|p| p.len() > 1 && p[0] == "repository")
-            });
-            return Err(GitHubError::NotFound {
-                host: normalize_host(host),
-                operation: operation.to_owned(),
-                github_errors: described,
-                credential: Some(answer.credential),
-                account: answer.account,
-                repository_visible,
-            });
-        }
-        return Err(GitHubError::Response {
-            host: normalize_host(host),
-            operation: operation.to_owned(),
-            status: answer.status,
-            messages: Some(described),
-        });
+        return Err(graphql_failure(host, operation, &answer, errors));
     }
     Ok(answer.body["data"].clone())
+}
+
+/// How T3's GraphQL client fails an answer carrying `errors` (`fromClientError`).
+pub(crate) fn graphql_failure(
+    host: &str,
+    operation: &str,
+    answer: &Answer,
+    errors: &[Value],
+) -> GitHubError {
+    let described = errors
+        .iter()
+        .map(|e| {
+            let message = e["message"].as_str().unwrap_or_default();
+            match e["path"].as_array().filter(|p| !p.is_empty()) {
+                None => message.to_owned(),
+                Some(path) => format!(
+                    "{message} (at {})",
+                    path.iter()
+                        .map(|seg| match seg {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(".")
+                ),
+            }
+        })
+        .collect::<Vec<_>>();
+    let lookup_only = errors.iter().all(|e| {
+        e["type"] == "NOT_FOUND"
+            && match e["path"].as_array() {
+                None => true,
+                Some(path) => {
+                    path.iter().skip(1).all(Value::is_number)
+                        || (path.len() == 2
+                            && path[0] == "repository"
+                            && matches!(
+                                path[1].as_str(),
+                                Some("issue" | "pullRequest" | "issueOrPullRequest")
+                            ))
+                }
+            }
+    });
+    if lookup_only {
+        let repository_visible = errors.iter().all(|e| {
+            e["path"]
+                .as_array()
+                .is_some_and(|p| p.len() > 1 && p[0] == "repository")
+        });
+        return GitHubError::NotFound {
+            host: normalize_host(host),
+            operation: operation.to_owned(),
+            github_errors: described,
+            credential: Some(answer.credential.clone()),
+            account: answer.account.clone(),
+            repository_visible,
+        };
+    }
+    GitHubError::Response {
+        host: normalize_host(host),
+        operation: operation.to_owned(),
+        status: answer.status,
+        messages: Some(described),
+    }
 }
 
 /// A REST read: the decoded body.
