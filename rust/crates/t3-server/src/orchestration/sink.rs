@@ -859,7 +859,8 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
             }
         }
         "provider-thread.updated" => {
-            apply_provider_thread(connection, p, &provider_thread_row(p).to_string())?;
+            let row = attribute_pending_background_tasks(connection, provider_thread_row(p), event)?;
+            apply_provider_thread(connection, p, &row.to_string())?;
         }
         "provider-turn.updated" => {
             // A terminal update without usage keeps usage an earlier report stored.
@@ -1170,6 +1171,63 @@ pub fn session_row(payload: &Value) -> Value {
             "lastError",
         ],
     )
+}
+
+/// `attributePendingBackgroundTasks`: adapters resend whole rosters without runs, so a task
+/// keeps the run it first appeared under, and a wait that needs the user keeps when it was marked.
+fn attribute_pending_background_tasks(
+    connection: &Connection,
+    mut row: Value,
+    event: &Event,
+) -> rusqlite::Result<Value> {
+    let needs_stamps = |tasks: &Value| {
+        tasks.as_array().is_some_and(|tasks| {
+            tasks.iter().any(|task| {
+                task.get("runId").is_none()
+                    || (task["needsUserAction"] == true && task.get("needsUserActionAt").is_none())
+            })
+        })
+    };
+    if !needs_stamps(&row["pendingBackgroundTasks"]) {
+        return Ok(row);
+    }
+    let previous = read_payload(
+        connection,
+        "orchestration_v2_projection_provider_threads",
+        "provider_thread_id",
+        str_field(&row, "id").unwrap_or_default(),
+    )?;
+    let known: Vec<Value> = previous
+        .as_ref()
+        .and_then(|previous| previous["pendingBackgroundTasks"].as_array().cloned())
+        .unwrap_or_default();
+    if let Some(tasks) = row["pendingBackgroundTasks"].as_array_mut() {
+        for task in tasks {
+            let prior = known.iter().find(|prior| prior["taskId"] == task["taskId"]);
+            let owner = match (task.get("runId"), prior) {
+                (Some(run), _) => Some(run.clone()),
+                (None, None) => event.run_id.clone().map(Value::from),
+                (None, Some(prior)) => prior.get("runId").cloned(),
+            };
+            let marked_at = (task["needsUserAction"] == true).then(|| {
+                task.get("needsUserActionAt")
+                    .cloned()
+                    .or_else(|| {
+                        prior
+                            .filter(|prior| prior["needsUserAction"] == true)
+                            .and_then(|prior| prior.get("needsUserActionAt").cloned())
+                    })
+                    .unwrap_or_else(|| json!(event.occurred_at))
+            });
+            if let Some(owner) = owner {
+                task["runId"] = owner;
+            }
+            if let Some(marked_at) = marked_at {
+                task["needsUserActionAt"] = marked_at;
+            }
+        }
+    }
+    Ok(row)
 }
 
 fn provider_thread_row(payload: &Value) -> Value {

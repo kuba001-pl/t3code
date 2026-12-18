@@ -360,15 +360,21 @@ impl Registry {
                 && frame["subtype"] == "task_started"
                 && frame["task_id"] == task
         });
-        let nested_notification = notification && self.nested.contains(task);
+        // Claude delivers a subagent-owned task's notice to that subagent, so no root turn replays it.
+        let pending_task = notification
+            && message["owned_by_subagent"] != true
+            && self.roster.wake_eligible(task);
+        let nested_notification = notification && !pending_task && self.nested.contains(task);
         let pending_subagent = notification
+            && !pending_task
             && !nested_notification
             && (self.by_task.get(task).is_some_and(Subagent::running) || started_held);
         let task_started = system("task_started");
         let known_started = task_started && self.by_task.contains_key(task);
         let resumed = known_started && !self.by_task.get(task).is_some_and(Subagent::running);
         let turn_start = system("init");
-        let evidence = pending_subagent
+        let evidence = pending_task
+            || pending_subagent
             || nested_notification
             || known_started
             || (task_started && !is_non_subagent_task(message))
@@ -384,7 +390,11 @@ impl Registry {
         {
             self.wake.detail = Some(summary.to_owned());
         }
-        if pending_subagent {
+        if pending_task {
+            let report = self.roster.wake_report(message);
+            self.wake.record(task, report);
+            self.roster.consume_wake_eligibility(task);
+        } else if pending_subagent {
             let registered = self.by_task.get(task);
             let label = registered
                 .and_then(|subagent| subagent.task["title"].as_str())

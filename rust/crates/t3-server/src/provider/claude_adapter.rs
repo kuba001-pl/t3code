@@ -756,6 +756,17 @@ impl ClaudeTurn {
             return Vec::new();
         }
         self.subagents.note_nested(message);
+        // The next tool round's request carries every notice held so far.
+        if !self.settled
+            && message["type"] == "user"
+            && message["parent_tool_use_id"].is_null()
+            && message["message"]["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result"))
+        {
+            let turn_id = self.ctx.provider_turn_id();
+            self.subagents.roster.round_carries_held(&turn_id);
+        }
         let mut events = Vec::new();
         if message["subtype"] != "task_started" {
             for held in self.subagents.take_releasable(message) {
@@ -799,9 +810,25 @@ impl ClaudeTurn {
             match message["subtype"].as_str() {
                 Some("background_tasks_changed") => return self.on_roster_frame(message),
                 Some("task_progress") => return self.on_task_frame(message),
-                Some("task_started" | "task_notification") => {
+                Some("task_started") => {
                     let mut events = self.on_task_frame(message);
                     events.extend(self.on_roster_frame(message));
+                    return events;
+                }
+                Some("task_notification") => {
+                    let task_id = message["task_id"].as_str().unwrap_or_default();
+                    let background = self.subagents.roster.known_opaque(task_id);
+                    let mut events = Vec::new();
+                    if !background {
+                        events.extend(self.on_task_frame(message));
+                    } else if !self.continuation {
+                        let report = self.subagents.roster.wake_report(message);
+                        self.subagents.wake.record(task_id, report);
+                    }
+                    events.extend(self.on_roster_frame(message));
+                    if background {
+                        self.subagents.roster.clear_tombstone(task_id);
+                    }
                     return events;
                 }
                 _ => {}

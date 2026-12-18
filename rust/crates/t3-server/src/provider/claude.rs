@@ -1446,6 +1446,11 @@ async fn run_turn(
     let mut finished = turn.finish(status, result.as_ref(), ledger);
     // Node captures a run's checkpoint when its ingestion ends, after its subagents settle.
     let held = turn.subagents.holds_run(&started.run_id);
+    // Background tasks outlive a failed turn while the process that ran it stays open.
+    let keeps_tasks = status == "completed"
+        || (status == "failed" && !session.process_gone.load(Ordering::Relaxed));
+    let turn_id = turn.ctx.provider_turn_id();
+    turn.subagents.roster.end_turn(&turn_id, keeps_tasks);
     started.provider_thread["pendingBackgroundTasks"] = turn.subagents.roster.published();
     started.provider_thread["nativeMetadata"] =
         lock(&active.provider_thread)["nativeMetadata"].clone();
@@ -1637,20 +1642,39 @@ fn read_between_turns(
                 let owned = settled_frame(&registry, stash.make_contiguous(), &message);
                 // A running subagent's end is applied to its finished turn and also wakes the root.
                 let notified = registry.running_notification(&message);
+                let system = |subtype: &str| {
+                    message["type"] == "system" && message["subtype"] == subtype
+                };
+                // A shell started or ended while no turn runs changes the roster
+                // (`applyBackgroundTaskRosterMessage` with no turn); a start is applied before
+                // the wake sees it, an end after it held the notice.
+                let shell_started = !owned
+                    && system("task_started")
+                    && super::claude_subagents::is_non_subagent_task(&message);
+                let mut events = Vec::new();
+                if shell_started && let Some(turn) = settled.as_mut() {
+                    turn.subagents = std::mem::take(&mut *registry);
+                    events.extend(turn.on_roster_frame(&message));
+                    *registry = std::mem::take(&mut turn.subagents);
+                }
                 let (hold, offers) = if owned {
                     (false, false)
                 } else {
                     registry.on_idle_frame(&message, stash.make_contiguous())
                 };
-                let mut events = Vec::new();
-                if let Some(turn) = settled.as_mut().filter(|_| owned || (notified && hold)) {
+                let applied_to_turn = owned || (notified && hold);
+                if let Some(turn) = settled.as_mut().filter(|_| applied_to_turn) {
                     turn.subagents = std::mem::take(&mut *registry);
                     turn.idle_frame = true;
-                    events = turn.on_message(&message);
+                    events.extend(turn.on_message(&message));
                     *registry = std::mem::take(&mut turn.subagents);
                     if !owned && let Some(uuid) = message["uuid"].as_str() {
                         registry.applied.insert(uuid.to_owned());
                     }
+                } else if system("task_notification") && let Some(turn) = settled.as_mut() {
+                    turn.subagents = std::mem::take(&mut *registry);
+                    events.extend(turn.on_roster_frame(&message));
+                    *registry = std::mem::take(&mut turn.subagents);
                 }
                 let closed = std::mem::take(&mut registry.newly_closed);
                 if hold {
