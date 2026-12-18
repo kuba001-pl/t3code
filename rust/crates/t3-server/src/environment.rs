@@ -181,6 +181,8 @@ fn capabilities() -> Value {
         "threadStop": true,
         // `issues.*` (forge/issues): clients show the Issues page and issue links only with it.
         "issues": true,
+        // `issues.linkedThreads`.
+        "issueLinkedThreads": true,
     })
 }
 

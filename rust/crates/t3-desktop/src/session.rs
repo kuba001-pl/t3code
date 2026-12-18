@@ -124,6 +124,7 @@ pub struct Session {
     /// Bumped whenever `providers` or `environment_label` change.
     pub config_version: u64,
     pub selection: Selection,
+    pub page: Page,
     pub thread: Entity<ThreadModel>,
     /// The permission mode a new thread starts in (the draft's "Full access" control).
     pub draft_runtime_mode: RuntimeMode,
@@ -156,6 +157,15 @@ pub struct OpenAddProject;
 
 /// Opens settings on a page path (`/settings/...`), from the sidebar footer and the palette.
 pub struct OpenSettings(pub &'static str);
+
+/// The main column's page: the chat (a thread or a draft) or a utility page the sidebar footer
+/// opens (`/issues`, `/pull-requests`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Page {
+    #[default]
+    Chat,
+    Issues,
+}
 
 impl EventEmitter<OpenSettings> for Session {}
 
@@ -197,6 +207,7 @@ impl Session {
             shell_version: 0,
             config_version: 0,
             selection: Selection::None,
+            page: Page::Chat,
             thread,
             draft_runtime_mode: RuntimeMode::FullAccess,
             draft_workspace: WorkspaceStrategy::Root { branch: None },
@@ -607,7 +618,16 @@ impl Session {
         }
     }
 
+    /// Opens a page; the chat comes back on the next thread or draft picked.
+    pub fn open_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.page = page;
+            cx.notify();
+        }
+    }
+
     pub fn select_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        self.open_page(Page::Chat, cx);
         if self.selection == Selection::Thread(id.clone()) {
             return;
         }
@@ -657,6 +677,7 @@ impl Session {
     }
 
     pub fn start_draft(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
+        self.page = Page::Chat;
         self.selection = Selection::Draft(project_id);
         self.notice = None;
         self.thread.update(cx, ThreadModel::close);

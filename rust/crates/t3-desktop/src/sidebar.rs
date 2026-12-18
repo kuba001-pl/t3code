@@ -43,15 +43,16 @@ pub struct Sidebar {
     /// hover style, because the swap changes layout.
     hovered: Option<ThreadId>,
     /// The session state cards show (shell, providers, selection); other changes don't redraw.
-    seen: (u64, u64, Selection),
+    seen: (u64, u64, Selection, crate::session::Page),
     _subscriptions: Vec<Subscription>,
 }
 
-fn session_key(session: &Session) -> (u64, u64, Selection) {
+fn session_key(session: &Session) -> (u64, u64, Selection, crate::session::Page) {
     (
         session.shell_version,
         session.config_version,
         session.selection.clone(),
+        session.page,
     )
 }
 
@@ -794,6 +795,39 @@ impl Sidebar {
                         }),
                 )
         });
+        if session.page != crate::session::Page::Chat {
+            // `isSidebarUtilityPage`: one Back button in place of the utility icons.
+            let session = self.session.clone();
+            return div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .px(px(8.))
+                .pb(px(8.))
+                .pt_1()
+                .child(
+                    div()
+                        .id("sidebar-back")
+                        .flex()
+                        .flex_1()
+                        .items_center()
+                        .gap_2()
+                        .h(px(32.))
+                        .px_2()
+                        .rounded(ROW_RADIUS)
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hover))
+                        .text_sm()
+                        .text_color(theme.sidebar_foreground)
+                        .on_click(move |_, _, cx| {
+                            session.update(cx, |session, cx| {
+                                session.open_page(crate::session::Page::Chat, cx);
+                            });
+                        })
+                        .child(icon("arrow-left", px(16.), theme.sidebar_icon))
+                        .child("Back"),
+                );
+        }
         div()
             .flex()
             .flex_none()
@@ -812,7 +846,14 @@ impl Sidebar {
             }))
             .child(item("git-pull-request-arrow", "Pull requests"))
             // Issues only when the server advertises them (`useIssuesSupported`).
-            .when(issues, |row| row.child(item("circle-dot", "Issues")))
+            .when(issues, |row| {
+                let session = self.session.clone();
+                row.child(item("circle-dot", "Issues").on_click(move |_, _, cx| {
+                    session.update(cx, |session, cx| {
+                        session.open_page(crate::session::Page::Issues, cx);
+                    });
+                }))
+            })
             .child(item("chart-no-axes-column", "Usage"))
             .children(undo)
     }

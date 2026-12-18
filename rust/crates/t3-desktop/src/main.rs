@@ -24,6 +24,7 @@ mod file_link;
 mod files;
 mod frames;
 mod highlight;
+mod issues;
 mod keybindings;
 mod mentions;
 mod model_name;

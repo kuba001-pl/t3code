@@ -59,6 +59,8 @@ pub struct Workspace {
     pub custom_snooze: Option<Entity<crate::custom_snooze::CustomSnooze>>,
     custom_snooze_return: Option<gpui_kit::FocusHandle>,
     _custom_snooze_events: Option<gpui_kit::Subscription>,
+    /// The Issues page, made the first time it opens and kept while the app runs.
+    pub issues: Option<Entity<crate::issues::IssuesView>>,
 }
 
 type ConfirmAction = dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
@@ -227,6 +229,7 @@ impl Workspace {
             custom_snooze: None,
             custom_snooze_return: None,
             _custom_snooze_events: None,
+            issues: None,
         }
     }
 
@@ -702,6 +705,14 @@ impl Render for Workspace {
             .right_panel
             .update(cx, |panel, cx| panel.width(window, cx));
         let connection = self.session.read(cx).connection.clone();
+        let page = self.session.read(cx).page;
+        if page == crate::session::Page::Issues && self.issues.is_none() {
+            let session = self.session.clone();
+            self.issues = Some(cx.new(|cx| crate::issues::IssuesView::new(session, window, cx)));
+        }
+        let issues = (page == crate::session::Page::Issues)
+            .then(|| self.issues.clone())
+            .flatten();
         let theme = theme(cx).clone();
         let root = div()
             .id("workspace")
@@ -809,56 +820,61 @@ impl Render for Workspace {
                     .text_color(theme.muted_foreground)
                     .child("Connecting…"),
             ),
-            _ => root.child(
-                div()
-                    .flex()
-                    .size_full()
-                    // Cached: a streamed token repaints the timeline, not the sidebar.
-                    .when(self.sidebar_open, |row| {
-                        row.child(
-                            self.sidebar.clone().cached(
-                                StyleRefinement::default()
-                                    .w(SIDEBAR_WIDTH)
-                                    .h_full()
-                                    .flex_none(),
-                            ),
-                        )
-                    })
-                    // The chat column: thread, then the terminal drawer across its width. A
-                    // maximized panel covers it.
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .h_full()
-                            .min_w_0()
-                            .when(panel_open && panel_maximized, Styled::hidden)
-                            .child(
-                                self.thread_view
-                                    .clone()
-                                    .cached(StyleRefinement::default().flex_1().min_h_0().w_full()),
+            _ => {
+                root.child(
+                    div()
+                        .flex()
+                        .size_full()
+                        // Cached: a streamed token repaints the timeline, not the sidebar.
+                        .when(self.sidebar_open, |row| {
+                            row.child(
+                                self.sidebar.clone().cached(
+                                    StyleRefinement::default()
+                                        .w(SIDEBAR_WIDTH)
+                                        .h_full()
+                                        .flex_none(),
+                                ),
                             )
-                            .child(self.terminal.clone()),
-                    )
-                    .when(panel_open, |row| {
-                        row.child(
-                            div()
-                                .h_full()
-                                .min_w_0()
-                                .border_l_1()
-                                .border_color(theme.border)
-                                .map(|panel| {
-                                    if panel_maximized {
-                                        panel.flex_1()
-                                    } else {
-                                        panel.flex_none().w(panel_width)
-                                    }
-                                })
-                                .child(self.right_panel.clone()),
-                        )
-                    }),
-            ),
+                        })
+                        .when_some(issues.clone(), |row, issues| {
+                            row.child(div().flex_1().min_w_0().h_full().child(issues))
+                        })
+                        // The chat column: thread, then the terminal drawer across its width. A
+                        // maximized panel covers it.
+                        .when(issues.is_none(), |row| {
+                            row.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .h_full()
+                                    .min_w_0()
+                                    .when(panel_open && panel_maximized, Styled::hidden)
+                                    .child(self.thread_view.clone().cached(
+                                        StyleRefinement::default().flex_1().min_h_0().w_full(),
+                                    ))
+                                    .child(self.terminal.clone()),
+                            )
+                        })
+                        .when(panel_open && issues.is_none(), |row| {
+                            row.child(
+                                div()
+                                    .h_full()
+                                    .min_w_0()
+                                    .border_l_1()
+                                    .border_color(theme.border)
+                                    .map(|panel| {
+                                        if panel_maximized {
+                                            panel.flex_1()
+                                        } else {
+                                            panel.flex_none().w(panel_width)
+                                        }
+                                    })
+                                    .child(self.right_panel.clone()),
+                            )
+                        }),
+                )
+            }
         }
         .children(self.settings_leaving.clone())
         .children(self.settings.clone())
