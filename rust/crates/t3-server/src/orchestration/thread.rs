@@ -152,6 +152,16 @@ fn run_fields(run: &Value) -> (&str, &str, bool) {
 
 static EMPTY: Vec<Value> = Vec::new();
 
+/// `visibleConversationItems`: drops rolled-back runs and cancelled queued messages.
+pub(crate) fn visible_items(runs: &[Value], attempts: &[Value], items: &[Value]) -> Vec<Value> {
+    let visible = visibility(runs.iter().map(run_fields), attempts, items);
+    items
+        .iter()
+        .filter(|item| visible.is_visible(item))
+        .cloned()
+        .collect()
+}
+
 fn local_visible_items(projection: &Value) -> Vec<&Value> {
     let runs = projection["runs"].as_array().unwrap_or(&EMPTY);
     let attempts = projection["attempts"].as_array().unwrap_or(&EMPTY);

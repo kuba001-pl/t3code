@@ -76,14 +76,147 @@ pub enum PendingKind {
     UserInput,
 }
 
-#[derive(Default)]
-struct TokenTotals {
+/// A token breakdown; `cache_creation` is absent when Codex does not report cache writes.
+#[derive(Clone, Copy, Default)]
+struct TokenBreakdown {
     input: i64,
     cached: i64,
-    cache_write: i64,
+    cache_creation: Option<i64>,
     output: i64,
     reasoning: i64,
+}
+
+impl TokenBreakdown {
+    fn of(usage: &Value) -> Self {
+        let int = |key: &str| usage[key].as_i64().unwrap_or(0);
+        Self {
+            input: int("inputTokens"),
+            cached: int("cachedInputTokens"),
+            cache_creation: usage["cacheWriteInputTokens"].as_i64(),
+            output: int("outputTokens"),
+            reasoning: int("reasoningOutputTokens"),
+        }
+    }
+
+    /// `codexTurnTokenUsageDelta`: `total` is thread-wide, `last` covers the newest response.
+    fn delta(previous: Option<Self>, current: Self, last: Self) -> Self {
+        let Some(previous) = previous.filter(|previous| {
+            current.input >= previous.input
+                && current.cached >= previous.cached
+                && current.output >= previous.output
+                && current.reasoning >= previous.reasoning
+        }) else {
+            return last;
+        };
+        Self {
+            input: current.input - previous.input,
+            cached: current.cached - previous.cached,
+            cache_creation: match (current.cache_creation, previous.cache_creation) {
+                (Some(current), Some(previous)) if current >= previous => Some(current - previous),
+                _ => None,
+            },
+            output: current.output - previous.output,
+            reasoning: current.reasoning - previous.reasoning,
+        }
+    }
+}
+
+struct TurnTokens {
+    sum: TokenBreakdown,
     observed: bool,
+}
+
+/// `CodexTurnTokenUsage.ts`, per native thread: the thread-wide total last reported and the live
+/// turn's usage.
+#[derive(Default)]
+pub struct TurnTokenUsageState {
+    baseline: Option<TokenBreakdown>,
+    active_turn_id: Option<String>,
+    by_turn_id: HashMap<String, TurnTokens>,
+}
+
+impl TurnTokenUsageState {
+    fn turn(&mut self, turn_id: &str) -> &mut TurnTokens {
+        self.by_turn_id
+            .entry(turn_id.to_owned())
+            .or_insert_with(|| TurnTokens {
+                sum: TokenBreakdown {
+                    cache_creation: Some(0),
+                    ..TokenBreakdown::default()
+                },
+                observed: false,
+            })
+    }
+
+    /// `beginTurnTokenUsage`.
+    pub fn begin(&mut self, turn_id: &str) {
+        if self.active_turn_id.as_deref() != Some(turn_id) {
+            self.by_turn_id.clear();
+            self.active_turn_id = Some(turn_id.to_owned());
+            self.turn(turn_id);
+        }
+    }
+
+    /// `accumulateCodexTurnTokenUsage`.
+    pub fn accumulate(&mut self, turn_id: &str, usage: &Value) {
+        let current = TokenBreakdown::of(&usage["total"]);
+        if self.active_turn_id.as_deref() != Some(turn_id) {
+            // Late updates for a finished turn only move the baseline.
+            self.baseline = Some(current);
+            return;
+        }
+        let delta =
+            TokenBreakdown::delta(self.baseline, current, TokenBreakdown::of(&usage["last"]));
+        self.baseline = Some(current);
+        let turn = self.turn(turn_id);
+        if delta.input > 0 || delta.cached > 0 || delta.output > 0 || delta.reasoning > 0 {
+            turn.observed = true;
+        }
+        turn.sum.input += delta.input;
+        turn.sum.cached += delta.cached;
+        turn.sum.output += delta.output;
+        turn.sum.reasoning += delta.reasoning;
+        turn.sum.cache_creation = match (turn.sum.cache_creation, delta.cache_creation) {
+            (Some(sum), Some(delta)) => Some(sum + delta),
+            _ => None,
+        };
+    }
+
+    /// `completeCodexTurnTokenUsage`: the turn's `turnTokenUsage`.
+    pub fn complete(&mut self, turn_id: &str, completed: bool, model: Option<&str>) -> Value {
+        let usage = self.by_turn_id.remove(turn_id);
+        if self.active_turn_id.as_deref() == Some(turn_id) {
+            self.active_turn_id = None;
+        }
+        let mut value = match usage {
+            Some(TurnTokens {
+                sum,
+                observed: true,
+            }) => {
+                // Codex counts cache reads and writes inside inputTokens.
+                let mut value = json!({
+                    "usageScope": "main_agent",
+                    "cachedInputTokens": sum.cached.min(sum.input),
+                });
+                if let Some(creation) = sum.cache_creation {
+                    value["cacheCreationTokens"] = json!(creation.min(sum.input));
+                }
+                value["reasoningTokens"] = json!(sum.reasoning.min(sum.output));
+                value["hasSubagents"] = json!(false);
+                value["usageStatus"] = json!(if completed { "complete" } else { "partial" });
+                value["inputTokens"] = json!(sum.input);
+                value["outputTokens"] = json!(sum.output);
+                value
+            }
+            _ => {
+                json!({"usageScope": "main_agent", "hasSubagents": false, "usageStatus": "unavailable"})
+            }
+        };
+        if let Some(model) = model {
+            value["models"] = json!([model]);
+        }
+        value
+    }
 }
 
 pub struct CodexTurn {
@@ -99,7 +232,8 @@ pub struct CodexTurn {
     plan: Option<(String, String, Option<Value>)>,
     /// Proposed plan ids by native item (`resolvePlanId`).
     proposed_plans: HashMap<String, String>,
-    tokens: TokenTotals,
+    /// The turn's `turnTokenUsage`, taken from the session's usage state before `finish`.
+    pub turn_token_usage: Value,
     pub turn_started_at: String,
     pub interrupted: bool,
     /// The model Codex reported running the turn (`reportedTurnModel`), when it reported one.
@@ -163,7 +297,7 @@ impl CodexTurn {
             open_tools: HashMap::new(),
             plan: None,
             proposed_plans: HashMap::new(),
-            tokens: TokenTotals::default(),
+            turn_token_usage: Value::Null,
             turn_started_at: now_iso(),
             interrupted: false,
             executed_model: None,
@@ -873,12 +1007,6 @@ impl CodexTurn {
     fn on_tokens(&mut self, usage: &Value) -> Vec<Event> {
         let last = &usage["last"];
         let int = |value: &Value| value.as_i64().unwrap_or(0).max(0);
-        self.tokens.input += int(&last["inputTokens"]);
-        self.tokens.cached += int(&last["cachedInputTokens"]);
-        self.tokens.cache_write += int(&last["cacheWriteInputTokens"]);
-        self.tokens.output += int(&last["outputTokens"]);
-        self.tokens.reasoning += int(&last["reasoningOutputTokens"]);
-        self.tokens.observed = true;
         let mut turn = self.provider_turn();
         turn["tokenUsage"] = json!({
             "usedTokens": int(&last["totalTokens"]),
@@ -1156,22 +1284,8 @@ impl CodexTurn {
         let mut turn = self.provider_turn();
         turn["status"] = json!(status);
         turn["completedAt"] = json!(completed_at);
-        turn["turnTokenUsage"] = if self.tokens.observed {
-            json!({
-                "usageScope": "main_agent",
-                "cachedInputTokens": self.tokens.cached,
-                "cacheCreationTokens": self.tokens.cache_write,
-                "reasoningTokens": self.tokens.reasoning,
-                "hasSubagents": false,
-                "usageStatus": "complete",
-                "inputTokens": self.tokens.input,
-                "outputTokens": self.tokens.output,
-            })
-        } else {
-            json!({"usageScope": "main_agent", "hasSubagents": false, "usageStatus": "unavailable"})
-        };
+        turn["turnTokenUsage"] = std::mem::take(&mut self.turn_token_usage);
         if let Some(model) = &self.executed_model {
-            turn["turnTokenUsage"]["models"] = json!([model]);
             turn["model"] = json!(model);
         }
         events.push(self.turn_event(turn));

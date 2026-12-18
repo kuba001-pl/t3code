@@ -1342,6 +1342,24 @@ pub fn decide_message_dispatch(
             } => decide_steer(connection, command, &target, force_restart, live_sessions),
         };
     }
+    // A scheduled fresh run is a side conversation, so it does not drop the fork's context.
+    let fresh_supersedes = command.extra.get("freshContext") == Some(&json!(true))
+        && command
+            .extra
+            .get("scheduledTaskId")
+            .is_none_or(Value::is_null);
+    if thread["lineage"]["sideChat"] != json!(true)
+        && let Some(transfer) = super::fork_dispatch::pending_fork_transfer(connection, thread_id)?
+    {
+        if fresh_supersedes {
+            return Err(Refusal(
+                "A fresh session can't start while a fork or merge is still being applied.".into(),
+            ));
+        }
+        return super::fork_dispatch::decide_fork_dispatch(
+            connection, command, &thread, &transfer, settings,
+        );
+    }
     // A thread created without a first message has no provider thread until its first send.
     if thread["activeProviderThreadId"].is_null()
         && super::mutations::runs(connection, thread_id)?.is_empty()
@@ -1452,9 +1470,9 @@ pub fn decide_message_dispatch(
         context: command.extra.get("context").filter(|c| c.is_object()),
     };
     let RunIds { run, node } = start.ids();
-    let (mut events, mut effects) = dispatch_preamble(connection, &thread, command, &now)?;
+    let (mut events, mut effects, visited) = dispatch_preamble(connection, &thread, command, &now)?;
     events.extend(super::switch::selection_event(
-        &thread,
+        &visited,
         &model_selection,
         &now,
     ));
@@ -1606,7 +1624,7 @@ fn decide_steer(
     let thread = super::mutations::load_thread(connection, thread_id)?;
     refuse_inactive_thread(&thread, thread_id)?;
     let now = crate::time::now_iso();
-    let (mut events, mut effects) = dispatch_preamble(connection, &thread, command, &now)?;
+    let (mut events, mut effects, _) = dispatch_preamble(connection, &thread, command, &now)?;
     let model_selection = match &command.model_selection {
         Some(selection) => serde_json::to_value(selection).map_err(json_error)?,
         None => super::or_null(&thread, "modelSelection"),
@@ -1648,7 +1666,7 @@ pub(super) fn dispatch_preamble(
     thread: &Value,
     command: &MessageDispatch,
     now: &str,
-) -> Result<(Vec<Event>, Vec<Effect>), Refusal> {
+) -> Result<(Vec<Event>, Vec<Effect>, Value), Refusal> {
     let thread_id = command.thread_id.as_str();
     let maintenance = super::titles::is_maintenance(&command.text, command.attachments.len());
     let (mut events, mut current) = dispatch_prefix(thread, thread_id, now, maintenance);
@@ -1667,7 +1685,7 @@ pub(super) fn dispatch_preamble(
         events.push(event);
         effects.push(effect);
     }
-    Ok((events, effects))
+    Ok((events, effects, current))
 }
 
 /// What any send does to the thread first: a read watermark (not for `/compact` or `/logout`),
@@ -1772,7 +1790,7 @@ fn decide_queue_message(
         })?
         .to_owned();
     let now = crate::time::now_iso();
-    let (mut events, preamble_effects) = dispatch_preamble(connection, &thread, command, &now)?;
+    let (mut events, preamble_effects, _) = dispatch_preamble(connection, &thread, command, &now)?;
     let queued = queued_runs(connection, thread_id)?;
     // Client messages resume held queues; server continuations and scheduled tasks do not.
     let user_sent = scheduled.is_none()

@@ -215,6 +215,8 @@ impl Providers {
                     streaming: streaming::Mode::Paragraph,
                     subagent: target.subagent,
                     delegated: target.subagent,
+                    native_fork: None,
+                    will_retry: false,
                 };
                 let (session, payload) = self
                     .open_session(

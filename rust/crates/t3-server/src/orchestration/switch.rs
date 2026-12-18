@@ -322,8 +322,8 @@ pub fn decide_switch_dispatch(
             str_field(thread, "projectId").unwrap_or_default(),
         )?,
     };
-    let (mut events, mut effects) = dispatch_preamble(connection, thread, command, &now)?;
-    events.extend(selection_event(thread, selection, &now));
+    let (mut events, mut effects, visited) = dispatch_preamble(connection, thread, command, &now)?;
+    events.extend(selection_event(&visited, selection, &now));
     let tag = |event: Event| event.run(Some(&run)).instance(Some(instance));
     events.push(
         Event::new(
