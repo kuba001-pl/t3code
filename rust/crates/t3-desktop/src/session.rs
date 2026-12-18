@@ -4,7 +4,7 @@
 //! Two entities, so a streamed token repaints only the timeline: [`Session`] (connection,
 //! config, shell, selection) and [`ThreadModel`] (the open thread's detail and list state).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::time::Duration;
 
@@ -84,6 +84,13 @@ pub struct DraftRestored {
 /// The app's session, for renderers that have only `App` (message chips).
 pub struct SessionHandle(pub Entity<Session>);
 
+#[derive(Clone, PartialEq)]
+pub struct PrObservation {
+    pub state: String,
+    /// Absent from an answer: the link's snapshot then decides.
+    pub is_draft: Option<bool>,
+}
+
 impl gpui_kit::Global for SessionHandle {}
 
 pub struct Session {
@@ -102,6 +109,9 @@ pub struct Session {
     pub keybindings: Option<Vec<Value>>,
     /// `settings.favorites` as `(provider instance, model slug)`, in the order they were added.
     pub favorites: Vec<(String, String)>,
+    /// `sharedPullRequestSummaryAtom` in miniature: the state each pull request URL last
+    /// answered with (list or detail, not branch status), which tints a thread's link badge.
+    pub observed_prs: HashMap<String, PrObservation>,
     /// `settings.snoozePresets`, when the server sent them (else the defaults apply).
     pub snooze_presets: Option<Value>,
     /// The server's whole settings document (`settings` on the config stream).
@@ -209,6 +219,7 @@ impl Session {
             capabilities: None,
             keybindings: None,
             favorites: Vec::new(),
+            observed_prs: HashMap::new(),
             snooze_presets: None,
             server_settings: Value::Null,
             server_config: Value::Null,
@@ -1593,6 +1604,21 @@ impl Session {
                 ),
             },
         );
+    }
+
+    /// Records a pull request answer (`{url, state, isDraft}`); repaints only on a change.
+    pub fn observe_pr(&mut self, pr: &Value, cx: &mut Context<Self>) {
+        let (Some(url), Some(state)) = (pr["url"].as_str(), pr["state"].as_str()) else {
+            return;
+        };
+        let observation = PrObservation {
+            state: state.to_owned(),
+            is_draft: pr["isDraft"].as_bool(),
+        };
+        if self.observed_prs.get(url) != Some(&observation) {
+            self.observed_prs.insert(url.to_owned(), observation);
+            cx.notify();
+        }
     }
 
     /// `config.scratchWorkspaceRoot`: absent while threads without a project are off.

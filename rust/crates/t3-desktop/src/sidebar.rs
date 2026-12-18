@@ -256,6 +256,13 @@ impl Sidebar {
             .iter()
             .find(|project| project.id == thread.project_id);
         let project_title = project.map_or("", |project| project.title.as_str());
+        // Answers are keyed by the project's repository; "No project" has none to match.
+        let observed_prs = (!project.is_some_and(|project| {
+            session.scratch_root().is_some_and(|root| {
+                project.workspace_root.trim_end_matches('/') == root.trim_end_matches('/')
+            })
+        }))
+        .then_some(&session.observed_prs);
         let title = if thread.title.trim().is_empty() {
             "New thread".to_owned()
         } else {
@@ -406,7 +413,7 @@ impl Sidebar {
                                     .truncate()
                                     .child(session.environment_label.clone().unwrap_or_default()),
                             )
-                            .children(self.link_badges(thread, theme))
+                            .children(self.link_badges(thread, observed_prs, theme))
                             .child(div().opacity(0.6).child(provider_icon(
                                 &thread.provider_instance_id,
                                 session,
@@ -749,7 +756,15 @@ impl Sidebar {
 
     /// `ThreadPullRequestBadgeControl` and `ThreadLinkedIssueBadgeControl` on the row's second
     /// line: the state glyph and the number (or `+n` for several).
-    fn link_badges(&self, thread: &ThreadShell, theme: &Theme) -> Vec<AnyElement> {
+    fn link_badges(
+        &self,
+        thread: &ThreadShell,
+        observed_prs: Option<&std::collections::HashMap<String, crate::session::PrObservation>>,
+        theme: &Theme,
+    ) -> Vec<AnyElement> {
+        let observed_for = |link: &Value| {
+            observed_prs.and_then(|seen| link["url"].as_str().and_then(|url| seen.get(url)))
+        };
         let badge = |glyph: &'static str, tone: gpui_kit::Hsla, text: String| {
             div()
                 .flex()
@@ -763,7 +778,7 @@ impl Sidebar {
                 .into_any_element()
         };
         let mut badges = Vec::new();
-        let prs: Vec<&Value> = thread
+        let mut prs: Vec<&Value> = thread
             .extra
             .get("pullRequests")
             .and_then(Value::as_array)
@@ -771,18 +786,33 @@ impl Sidebar {
             .flatten()
             .filter(|link| link["source"].as_str() != Some("stack-dismissed"))
             .collect();
+        // Without links the branch's pull request shows, once an answer for it has been seen.
+        if prs.is_empty() {
+            prs.extend(
+                thread
+                    .extra
+                    .get("branchPullRequest")
+                    .filter(|pr| observed_for(pr).is_some()),
+            );
+        }
         if let Some(first) = prs.first() {
+            // `summary ?? link.snapshot`: an answer seen this session wins over the snapshot.
             let snapshot = &first["snapshot"];
-            let state = if snapshot["isDraft"].as_bool() == Some(true) {
-                "draft"
-            } else {
-                snapshot["state"].as_str().unwrap_or("open")
-            };
-            let (glyph, tone) = crate::branch_toolbar::pr_state_glyph(state, theme);
-            let tone = if snapshot.is_object() {
-                tone
-            } else {
-                theme.muted_foreground
+            let observed = observed_for(first);
+            let state = observed
+                .map(|seen| seen.state.as_str())
+                .or_else(|| snapshot["state"].as_str());
+            let is_draft = observed
+                .and_then(|seen| seen.is_draft)
+                .or_else(|| snapshot["isDraft"].as_bool())
+                == Some(true);
+            let (glyph, tone) = match state {
+                Some("open") if is_draft => crate::branch_toolbar::pr_state_glyph("draft", theme),
+                Some(state) => crate::branch_toolbar::pr_state_glyph(state, theme),
+                None => (
+                    crate::branch_toolbar::pr_state_glyph("open", theme).0,
+                    theme.muted_foreground,
+                ),
             };
             let text = if prs.len() == 1 {
                 first["number"].as_u64().unwrap_or(0).to_string()

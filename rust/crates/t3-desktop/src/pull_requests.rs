@@ -212,6 +212,7 @@ impl PullRequestsView {
                     this.loading = false;
                     match result {
                         Some(Ok(answer)) => {
+                            this.observe(&answer, cx);
                             this.answers[index] = Some(answer);
                             this.error = None;
                         }
@@ -223,6 +224,15 @@ impl PullRequestsView {
             }));
         }
         cx.notify();
+    }
+
+    fn observe(&self, answer: &Value, cx: &mut Context<Self>) {
+        let entries = answer["entries"].as_array().into_iter().flatten();
+        self.session.update(cx, |session, cx| {
+            for entry in entries {
+                session.observe_pr(entry, cx);
+            }
+        });
     }
 
     /// "Load more pull requests": every group carries on from its hosts' cursors.
