@@ -73,6 +73,8 @@ pub struct Registry {
     pub(crate) tool_calls: HashMap<String, Tool>,
     /// `nestedSubagentTaskIds`.
     nested: HashSet<String>,
+    /// What background work owes the idle root.
+    pub(crate) wake: super::claude_wake::Wake,
 }
 
 /// One `updateClaudeSubagentNode` call.
@@ -339,6 +341,70 @@ impl Registry {
         }
     }
 
+    /// A frame read while no turn runs (the idle path of `handleSdkMessage`): whether it is held
+    /// for the wake, and whether it shows the wake began so a continuation is asked for.
+    pub fn on_idle_frame(&mut self, message: &Value, held: &[Value]) -> (bool, bool) {
+        let system = |subtype: &str| message["type"] == "system" && message["subtype"] == subtype;
+        let task = message["task_id"].as_str().unwrap_or_default();
+        let notification = system("task_notification");
+        let started_held = held.iter().any(|frame| {
+            frame["type"] == "system" && frame["subtype"] == "task_started" && frame["task_id"] == task
+        });
+        let nested_notification = notification && self.nested.contains(task);
+        let pending_subagent = notification
+            && !nested_notification
+            && (self.by_task.get(task).is_some_and(Subagent::running) || started_held);
+        let task_started = system("task_started");
+        let known_started = task_started && self.by_task.contains_key(task);
+        let resumed = known_started && !self.by_task.get(task).is_some_and(Subagent::running);
+        let turn_start = system("init");
+        let evidence = pending_subagent
+            || nested_notification
+            || known_started
+            || (task_started && !is_non_subagent_task(message))
+            || turn_start
+            || matches!(
+                message["type"].as_str(),
+                Some("assistant" | "user" | "result" | "rate_limit_event")
+            );
+        if !evidence {
+            return (false, false);
+        }
+        if notification && let Some(summary) = message["summary"].as_str().filter(|s| !s.is_empty()) {
+            self.wake.detail = Some(summary.to_owned());
+        }
+        if pending_subagent {
+            let registered = self.by_task.get(task);
+            let label = registered
+                .and_then(|subagent| subagent.task["title"].as_str())
+                .or_else(|| {
+                    held.iter()
+                        .find(|frame| frame["subtype"] == "task_started" && frame["task_id"] == task)
+                        .and_then(|frame| frame["description"].as_str())
+                })
+                .map(str::to_owned);
+            let report = super::notification::Report {
+                kind: "subagent",
+                label,
+                outcome: super::claude_wake::task_outcome(message["status"].as_str()),
+                child_thread_id: registered.map(|subagent| subagent.child_thread_id.clone()),
+                exit_code: None,
+            };
+            self.wake.record(task, report);
+        }
+        let held_notification = notification
+            || held.iter().any(|frame| frame["type"] == "system" && frame["subtype"] == "task_notification");
+        let native_wake_frame = held_notification
+            && matches!(message["type"].as_str(), Some("assistant" | "user"))
+            && message["parent_tool_use_id"].is_null();
+        let offers = pending_subagent
+            || resumed
+            || native_wake_frame
+            || turn_start
+            || message["type"] == "result";
+        (true, offers)
+    }
+
     pub fn note_nested(&mut self, message: &Value) {
         if message["type"] == "system"
             && message["subtype"] == "task_started"
@@ -415,6 +481,9 @@ impl ClaudeTurn {
                     .as_deref()
                     .and_then(|id| self.subagent_by_tool_use(id))
                     .map(Subagent::task_id);
+                if message["is_backgrounded"] == true && !self.subagents.nested.contains(&task_id) {
+                    self.subagents.wake.backgrounded.insert(task_id.clone());
+                }
                 // Nested subagents default to their owner's model.
                 let model = launch.model.or_else(|| {
                     owner
@@ -458,11 +527,21 @@ impl ClaudeTurn {
                 if self.ignored_tasks.contains(&task_id) {
                     return Vec::new();
                 }
-                let status = match message["status"].as_str() {
-                    Some("completed") => "completed",
-                    Some("stopped") => "cancelled",
-                    _ => "failed",
-                };
+                let status = super::claude_wake::task_outcome(message["status"].as_str());
+                // A backgrounded subagent's end wakes the root once its turn is over.
+                if self.subagents.wake.backgrounded.remove(&task_id) && !self.continuation {
+                    let registered = self.subagents.by_task.get(&task_id);
+                    let report = super::notification::Report {
+                        kind: "subagent",
+                        label: registered
+                            .and_then(|subagent| subagent.task["title"].as_str())
+                            .map(str::to_owned),
+                        outcome: status,
+                        child_thread_id: registered.map(|subagent| subagent.child_thread_id.clone()),
+                        exit_code: None,
+                    };
+                    self.subagents.wake.record(&task_id, report);
+                }
                 self.update_subagent(Update {
                     task_id,
                     tool_use_id,

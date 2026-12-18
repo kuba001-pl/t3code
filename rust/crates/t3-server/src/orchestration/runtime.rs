@@ -46,6 +46,16 @@ impl Orchestrator {
         self.reconcile(worker::Trigger::Startup).await;
         tokio::spawn(worker::run(self.clone()));
         tokio::spawn(self.clone().react_to_delegation());
+        if let Some(mut requests) = self.providers.continuations.take_receiver() {
+            let orchestrator = self.clone();
+            tokio::spawn(async move {
+                while let Some(command) = requests.recv().await {
+                    if let Err(error) = Box::pin(orchestrator.dispatch_server_json(command)).await {
+                        eprintln!("provider continuation dispatch failed: {error}");
+                    }
+                }
+            });
+        }
         Ok(())
     }
 

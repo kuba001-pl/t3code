@@ -886,6 +886,12 @@ pub(crate) async fn start_turn(
     };
     let mut turn = ClaudeTurn::new(ctx);
     turn.subagents = std::mem::take(&mut *lock(&session.subagents));
+    turn.continuation = start.provider_continuation;
+    if turn.continuation {
+        turn.subagents.wake.offered = false;
+    } else {
+        turn.subagents.wake.start_user_turn();
+    }
     turn.run_model_selection = start.run["modelSelection"].clone();
     turn.app_thread = {
         let thread_id = start.thread_id.clone();
@@ -905,24 +911,32 @@ pub(crate) async fn start_turn(
         events.push(phase_event(&start.thread_id, &session.payload, None));
     }
     events.push(turn.started_event());
+    // A continuation sends no prompt, so its budget and thread stay as they were.
+    let (sent_bytes, sent_pages) = if turn.continuation {
+        (0, 0)
+    } else {
+        (user_content.bytes, user_content.pages)
+    };
     let mut thread = started.provider_thread.clone();
     thread["nativeMetadata"] = json!({"title": start.thread_title,
-        "claudeAttachmentBudget": {"bytesUsed": used_bytes + user_content.bytes,
-            "pagesUsed": used_pages + user_content.pages}});
+        "claudeAttachmentBudget": {"bytesUsed": used_bytes + sent_bytes,
+            "pagesUsed": used_pages + sent_pages}});
     thread["goal"] = Value::Null;
     thread["pendingBackgroundTasks"] = json!([]);
     thread["updatedAt"] = json!(crate::time::now_iso());
     let thread = crate::orchestration::commands::canonical_provider_thread(thread);
-    events.push(
-        started
-            .tag(Event::new(
-                &start.thread_id,
-                "provider-thread.updated",
-                &crate::time::now_iso(),
-                thread.clone(),
-            ))
-            .driver(Some("claudeAgent")),
-    );
+    if !turn.continuation {
+        events.push(
+            started
+                .tag(Event::new(
+                    &start.thread_id,
+                    "provider-thread.updated",
+                    &crate::time::now_iso(),
+                    thread.clone(),
+                ))
+                .driver(Some("claudeAgent")),
+        );
+    }
     providers
         .engine()
         .write(events, Vec::new())
@@ -935,14 +949,16 @@ pub(crate) async fn start_turn(
         pending: Mutex::new(HashMap::new()),
     });
     *lock(&session.active) = Some(active.clone());
-    session
-        .client
-        .send(
-            &json!({"type": "user", "message": {"role": "user", "content": user_content.content},
-            "parent_tool_use_id": null, "uuid": ids::uuid()}),
-        )
-        .await
-        .map_err(|error| failed(error.to_string()))?;
+    if !turn.continuation {
+        session
+            .client
+            .send(
+                &json!({"type": "user", "message": {"role": "user", "content": user_content.content},
+                "parent_tool_use_id": null, "uuid": ids::uuid()}),
+            )
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+    }
     let mut final_thread = started.clone();
     final_thread.provider_thread = thread;
     tokio::spawn(run_turn(
@@ -1078,7 +1094,13 @@ async fn run_turn(
             message = async { match replay.pop_front() { Some(message) => Some(message), None => inbound.recv().await } } => match message {
                 None => break (if turn.interrupted { "interrupted" } else { "failed" }, None, None),
                 Some(message) => match message["type"].as_str() {
+                    // A task notification's own result ends no user turn; one that took turns
+                    // answered the notification, so its reports are spent.
+                    Some("result") if message["origin"]["kind"] == "task-notification" && !turn.continuation && message["num_turns"] == 0 => {}
                     Some("result") => {
+                        if message["origin"]["kind"] == "task-notification" && !turn.continuation {
+                            turn.subagents.wake.clear_reports();
+                        }
                         let status = if turn.interrupted {
                             "interrupted"
                         } else if message["is_error"] == true || message["subtype"] != "success" {
@@ -1297,7 +1319,23 @@ fn read_between_turns(
                 }
                 continue;
             }
-            lock(&session.stash).push_back(message);
+            let mut registry = lock(&session.subagents);
+            let mut stash = lock(&session.stash);
+            let (hold, offers) = registry.on_idle_frame(&message, stash.make_contiguous());
+            if hold {
+                stash.push_back(message);
+            }
+            if offers && !registry.wake.offered {
+                registry.wake.offered = true;
+                let message_id = format!(
+                    "message:thread:{}:ordinal:1:{}",
+                    ids::enc(&thread_id),
+                    ids::uuid()
+                );
+                providers
+                    .continuations
+                    .offer(registry.wake.continuation(&thread_id, &message_id));
+            }
         }
     });
 }

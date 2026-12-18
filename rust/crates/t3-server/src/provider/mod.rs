@@ -25,11 +25,13 @@ pub mod claude_adapter;
 mod claude_attachments;
 mod claude_auth;
 mod claude_subagents;
+mod claude_wake;
 pub mod codex;
 pub mod codex_adapter;
 mod codex_auth;
 mod codex_rewind;
 mod codex_subagents;
+pub(crate) mod continuations;
 pub mod cursor;
 pub mod cursor_adapter;
 mod cursor_auth;
@@ -45,6 +47,7 @@ pub mod muse;
 pub mod muse_adapter;
 pub(crate) mod muse_rpc;
 mod native_fork;
+pub(crate) mod notification;
 pub mod opencode;
 pub mod opencode_adapter;
 pub mod opencode_server;
@@ -266,6 +269,8 @@ pub struct Providers {
     pub(crate) auth: auth::AuthControllers,
     /// Run starts an interrupt can still cancel.
     pub(crate) starts: start_cancel::Starts,
+    /// Wake runs adapters ask for, dispatched by the orchestrator.
+    pub(crate) continuations: continuations::Continuations,
 }
 
 /// The steering message `providerTurnControl.steer` hands an adapter
@@ -312,6 +317,8 @@ pub(crate) struct RunStartContext {
     pub native_fork: Option<native_fork::NativeFork>,
     /// The worker retries this start if it fails before reaching the provider (`willRetry`).
     pub will_retry: bool,
+    /// The run a provider asked for to ingest work its agent started on its own.
+    pub provider_continuation: bool,
 }
 
 impl RunStartContext {
@@ -483,6 +490,8 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
             || !thread["delegatedFrom"].is_null(),
         native_fork,
         will_retry: false,
+        provider_continuation: message["createdBy"] == "agent"
+            && message["creationSource"] == "provider",
     })
 }
 
@@ -682,6 +691,7 @@ impl Providers {
             suggestions: Arc::default(),
             auth: auth::AuthControllers::default(),
             starts: start_cancel::Starts::default(),
+            continuations: continuations::Continuations::default(),
         }
     }
 

@@ -140,6 +140,9 @@ pub struct ClaudeTurn {
     /// The thread the turn runs on (`input.appThread`) and the run's model selection.
     pub app_thread: Value,
     pub run_model_selection: Value,
+    /// A continuation run (`isClaudeProviderContinuationTurn`): it sent no prompt and ingests a
+    /// held wake.
+    pub continuation: bool,
 }
 
 struct StreamUsage {
@@ -593,6 +596,7 @@ impl ClaudeTurn {
             ignored_tasks: std::collections::HashSet::new(),
             app_thread: Value::Null,
             run_model_selection: Value::Null,
+            continuation: false,
         }
     }
 
