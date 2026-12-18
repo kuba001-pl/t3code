@@ -441,6 +441,9 @@ impl Orchestrator {
                     "delegated_task.wake-policy" => {
                         super::delivery::decide_wake_policy(connection, cmd.value, &now)
                     }
+                    "handoff_request.record" => {
+                        super::handoff_request::decide_record(connection, cmd.value, &now)
+                    }
                     "prepared-run.retry" => commands::decide_prepared_retry(
                         connection,
                         cmd.thread_id,
@@ -1251,6 +1254,7 @@ const CLIENT_COMMANDS: &[&str] = &[
 
 /// Server-only commands this server decides; clients cannot send them.
 const SERVER_COMMANDS: &[&str] = &[
+    "handoff_request.record",
     "thread.pull-request-watch.sync",
     "thread.pull-request-watch.checks-reopen",
 ];

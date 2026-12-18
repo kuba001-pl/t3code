@@ -214,6 +214,8 @@ fn scopes(tag: &str, payload: &Value) -> Option<Vec<&'static str>> {
             }
         }
         "agentFeedback.answerRequest" => vec![OPERATE],
+        "threadHandoff.options" => vec![READ],
+        "threadHandoff.start" | "threadHandoff.cancel" | "threadHandoff.adopt" => vec![OPERATE],
         _ => return None,
     })
 }
@@ -398,6 +400,10 @@ async fn handle(
             "reason": "This server cannot commit a desktop app update.",
         })),
         "secrets.answerRequest" => answer_request(state, payload, RequestKind::Secret).await,
+        "threadHandoff.options"
+        | "threadHandoff.start"
+        | "threadHandoff.cancel"
+        | "threadHandoff.adopt" => thread_handoff(state, tag, payload).await,
         "agentFeedback.answerRequest" => {
             answer_request(state, payload, RequestKind::Feedback).await
         }
@@ -525,6 +531,100 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
         }
     });
     Reply::Feed(rx)
+}
+
+fn handoff_error(reason: &str, message: &str) -> Reply {
+    fail(json!({"_tag": "ThreadHandoffError", "reason": reason, "message": message}))
+}
+
+/// `ThreadHandoff.options` / `start` / `cancel` / `adopt`. This server links no environments, so
+/// nothing is offered, a move cannot start, and no thread arrives moved; a request card an agent
+/// made (`t3_thread_handoff`) can still be declined.
+async fn thread_handoff(state: &SharedState, tag: &str, payload: &Value) -> Reply {
+    let thread_id = payload["threadId"].as_str().unwrap_or_default().to_owned();
+    let id = thread_id.clone();
+    let loaded = state
+        .read(move |connection| {
+            let thread = crate::orchestration::sink::read_payload(
+                connection,
+                "orchestration_v2_projection_threads",
+                "thread_id",
+                &id,
+            )?;
+            let cards = crate::orchestration::handoff_request::pending_requests(connection, &id)?;
+            Ok(thread.map(|thread| (thread, cards)))
+        })
+        .await;
+    let Ok(Some((thread, cards))) = loaded else {
+        if tag != "threadHandoff.options" {
+            return handoff_error("not_found", "The thread was not found.");
+        }
+        // `options` keeps the projection failure as its cause.
+        return fail(json!({
+            "_tag": "ThreadHandoffError",
+            "reason": "not_found",
+            "message": "The thread was not found.",
+            "cause": {
+                "name": "OrchestratorProjectionError",
+                "message": format!("Failed to load orchestration projection for thread {thread_id}."),
+                "cause": {
+                    "name": "ProjectionStoreThreadNotFoundError",
+                    "message": format!("No orchestration projection exists for thread {thread_id}."),
+                },
+            },
+        }));
+    };
+    let refused = |message: &str| handoff_error("refused", message);
+    let current = thread["handoff"]["state"].as_str();
+    match tag {
+        "threadHandoff.options" => success(json!({"options": []})),
+        "threadHandoff.adopt" => {
+            refused("This thread was not moved here from a linked environment.")
+        }
+        "threadHandoff.start" => {
+            if !thread["archivedAt"].is_null() {
+                return refused("Unarchive the thread to move it.");
+            }
+            if let Some(current) = current
+                && matches!(current, "pending" | "departing" | "departed")
+            {
+                return refused(&format!("This thread's move is already {current}."));
+            }
+            if let Some(item) = payload["turnItemId"].as_str()
+                && !cards.iter().any(|card| card["id"] == item)
+            {
+                return refused("This request to move the thread was already answered.");
+            }
+            refused("That environment is not linked.")
+        }
+        _ => {
+            // A move only starts over a link, which this server never has.
+            let Some(item) = payload["turnItemId"].as_str() else {
+                return refused("This thread has no move to cancel.");
+            };
+            let Some(card) = cards.iter().find(|card| card["id"] == item) else {
+                return refused("This request to move the thread was already answered.");
+            };
+            let mut command = json!({
+                "type": "handoff_request.record",
+                "commandId": format!("handoff-request:{item}:declined"),
+                "threadId": thread_id,
+                "runId": card["runId"],
+                "nodeId": card["nodeId"],
+                "turnItemId": item,
+            });
+            for key in ["environmentId", "label", "projectId", "continuationPrompt"] {
+                if let Some(value) = card.get(key) {
+                    command[key] = value.clone();
+                }
+            }
+            command["handoffStatus"] = json!("declined");
+            match Box::pin(state.orchestrator.dispatch_server_json(command)).await {
+                Ok(_) => success(json!({})),
+                Err(error) => refused(&error.to_string()),
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

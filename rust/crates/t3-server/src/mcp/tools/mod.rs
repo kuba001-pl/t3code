@@ -35,6 +35,7 @@ pub mod search;
 pub mod secret;
 pub mod send;
 pub mod theme;
+pub mod thread_handoff;
 pub mod threads;
 pub mod transfer;
 pub mod worktree;
@@ -90,6 +91,7 @@ fn call<'a>(
             "t3_workflow_stop" => threads::workflow_stop(state, caller, &args).await,
             "t3_feedback" => feedback::submit(state, caller, &args).await,
             "request_secret" => secret::request(state, caller, &args).await,
+            "t3_thread_handoff" => thread_handoff::propose(state, caller, &args).await,
             "html_preview" => html::preview(state, caller, &args).await,
             "html_render" => html::render(state, caller, &args).await,
             "t3_thread_organize" => organize::organize(state, caller, &args).await,
