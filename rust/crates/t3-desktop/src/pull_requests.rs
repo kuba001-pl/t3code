@@ -18,6 +18,8 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 
+use gpui_kit::Focusable as _;
+
 use crate::assets::MONO_FONT;
 use crate::bridge;
 use crate::issues::{avatar, label_chip, page_button};
@@ -91,7 +93,7 @@ impl PullRequestsView {
             query: String::new(),
             debounce: None,
             state: "open",
-            order: "updated",
+            order: "ready",
             answers: [None, None, None],
             loading: false,
             error: None,
@@ -103,6 +105,9 @@ impl PullRequestsView {
             scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
         };
+        // The page opens with its search focused (`PullRequestSearchInput autoFocus`).
+        let handle = this.search.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
         this.load(cx);
         this
     }
@@ -112,9 +117,6 @@ impl PullRequestsView {
             json!({ "state": self.state, "involvement": involvement, "limit": PAGE_SIZE });
         if !self.query.is_empty() {
             input["query"] = json!(self.query);
-        }
-        if self.order == "created" {
-            input["sort"] = json!("created");
         }
         input
     }
@@ -212,10 +214,82 @@ impl PullRequestsView {
                 .cloned()
                 .collect();
             if !rows.is_empty() {
-                groups.push((index, rows));
+                groups.push((index, self.rank(index, rows)));
             }
         }
         groups
+    }
+
+    /// `sortPullRequestGroups`: merge readiness (the default), blocked on me, or recency.
+    fn rank(&self, group: usize, mut rows: Vec<Value>) -> Vec<Value> {
+        let recency = |a: &Value, b: &Value| {
+            b["updatedAt"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(a["updatedAt"].as_str().unwrap_or(""))
+        };
+        let open = |e: &Value| e["state"].as_str() == Some("open");
+        let draft = |e: &Value| e["isDraft"].as_bool() == Some(true);
+        fn field<'a>(e: &'a Value, key: &str) -> &'a str {
+            e[key].as_str().unwrap_or("")
+        }
+        let checks = |e: &Value| field(e, "checksState").to_owned();
+        let review = |e: &Value| field(e, "reviewDecision").to_owned();
+        let conflicting = |e: &Value| e["mergeability"].as_str() == Some("conflicting");
+        let size =
+            |e: &Value| e["additions"].as_u64().unwrap_or(0) + e["deletions"].as_u64().unwrap_or(0);
+        match self.order {
+            "ready" if self.query.is_empty() => {
+                let tier = |e: &Value| {
+                    if conflicting(e) {
+                        4
+                    } else if !open(e) {
+                        3
+                    } else if draft(e) {
+                        2
+                    } else if checks(e) == "passing" && review(e) == "approved" {
+                        0
+                    } else if checks(e) == "passing" {
+                        1
+                    } else {
+                        2
+                    }
+                };
+                rows.sort_by(|a, b| {
+                    tier(a)
+                        .cmp(&tier(b))
+                        .then_with(|| (size(b) > 0).cmp(&(size(a) > 0)))
+                        .then_with(|| size(a).cmp(&size(b)))
+                        .then_with(|| recency(a, b))
+                });
+            }
+            "blocked" if self.query.is_empty() && group < 2 => {
+                let tier = |e: &Value| {
+                    if group == 1 {
+                        return u8::from(!open(e));
+                    }
+                    if !open(e) {
+                        6
+                    } else if conflicting(e) {
+                        0
+                    } else if review(e) == "changes-requested" {
+                        1
+                    } else if checks(e) == "failing" {
+                        2
+                    } else if draft(e) {
+                        3
+                    } else if checks(e) == "passing" && review(e) == "approved" {
+                        5
+                    } else {
+                        4
+                    }
+                };
+                rows.sort_by(|a, b| tier(a).cmp(&tier(b)).then_with(|| recency(a, b)));
+            }
+            "updated" => rows.sort_by(recency),
+            _ => {}
+        }
+        rows
     }
 
     fn more(&self) -> bool {
@@ -324,20 +398,28 @@ impl PullRequestsView {
         let rows = match menu {
             Menu::Sort => vec![
                 item(
+                    "pr-sort-ready",
+                    "list-checks",
+                    "Merge readiness",
+                    self.order == "ready",
+                    cx,
+                    |this| this.order = "ready",
+                ),
+                item(
+                    "pr-sort-blocked",
+                    "lock",
+                    "Blocked on me",
+                    self.order == "blocked",
+                    cx,
+                    |this| this.order = "blocked",
+                ),
+                item(
                     "pr-sort-updated",
                     "clock",
                     "Recently updated",
                     self.order == "updated",
                     cx,
                     |this| this.order = "updated",
-                ),
-                item(
-                    "pr-sort-created",
-                    "calendar-arrow-down",
-                    "Newest",
-                    self.order == "created",
-                    cx,
-                    |this| this.order = "created",
                 ),
             ],
             Menu::Filters => vec![
@@ -815,7 +897,7 @@ impl Render for PullRequestsView {
                             })
                             .when(more, |list| {
                                 list.child(
-                                    div().flex().justify_center().child(
+                                    div().mt_3().flex().justify_center().child(
                                         crate::settings::widgets::outline_button(
                                             "pr-more",
                                             None,
