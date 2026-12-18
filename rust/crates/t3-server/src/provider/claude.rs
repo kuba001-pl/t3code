@@ -36,8 +36,8 @@ pub fn capabilities() -> Value {
             "canForkThread": false, "canForkFromTurn": false, "canForkWhileSourceRunning": false,
             "canForkFromSubagentThread": false, "exposesNativeThreadId": true},
         "turns": {"exposesNativeTurnId": false, "emitsTurnStarted": true, "emitsTurnCompleted": true,
-            "supportsInterrupt": true, "supportsNativeResume": true, "supportsActiveSteering": false,
-            "activeSteeringInterruptsTools": false, "activeSteeringDuringCompaction": false,
+            "supportsInterrupt": true, "supportsNativeResume": true, "supportsActiveSteering": true,
+            "activeSteeringInterruptsTools": false, "activeSteeringDuringCompaction": true,
             "supportsSteeringByInterruptRestart": false, "supportsQueuedMessages": true,
             "terminalStatusQuality": "strong"},
         "streaming": {"streamsAssistantText": true, "streamsReasoning": true, "streamsToolOutput": false,
@@ -51,8 +51,8 @@ pub fn capabilities() -> Value {
             "approvalsCanOriginateFromSubagents": false},
         "planning": {"emitsPlanUpdated": true, "emitsTodoList": true, "emitsProposedPlan": true,
             "supportsStructuredQuestions": true, "planDeltasHaveItemIds": false},
-        "subagents": {"supportsSubagents": false, "exposesSubagentThreadIds": false,
-            "emitsSubagentLifecycle": false, "canWaitForSubagents": false, "canCloseSubagents": false,
+        "subagents": {"supportsSubagents": true, "exposesSubagentThreadIds": false,
+            "emitsSubagentLifecycle": true, "canWaitForSubagents": false, "canCloseSubagents": false,
             "canForkSubagentThread": false},
         "context": {"acceptsSystemContext": true, "acceptsDeveloperContext": false,
             "acceptsSyntheticUserContext": true, "canGenerateSummaries": true,
@@ -341,10 +341,25 @@ pub struct ClaudeSession {
     stash: Mutex<std::collections::VecDeque<Value>>,
     /// Tells the between-turns reader a turn needs the stream back.
     turn_wanted: tokio::sync::Notify,
+    /// The session's subagents (`sessionSubagentsByTaskId`), lent to each turn while it runs.
+    subagents: Mutex<super::claude_subagents::Registry>,
+    /// The last finished turn: a running subagent's frames read while idle still belong to it.
+    settled: Mutex<Option<ClaudeTurn>>,
+    /// Checkpoints of ended runs whose background subagents still run, by run.
+    held_checkpoints: Mutex<HashMap<String, Vec<crate::orchestration::sink::Effect>>>,
 }
 
 impl ClaudeSession {
     /// Closes the CLI; the credential it held ends with it.
+    /// The held checkpoints of runs whose last subagent just settled.
+    fn release_checkpoints(&self, runs: Vec<String>) -> Vec<crate::orchestration::sink::Effect> {
+        let mut held = lock(&self.held_checkpoints);
+        runs.iter()
+            .filter_map(|run| held.remove(run))
+            .flatten()
+            .collect()
+    }
+
     async fn close(&self) {
         self.client.close().await;
         lock(&self.mcp).take();
@@ -355,6 +370,16 @@ struct ActiveTurn {
     provider_turn_id: String,
     interrupt: mpsc::UnboundedSender<()>,
     pending: Mutex<HashMap<String, Pending>>,
+    thread_id: String,
+    run_id: String,
+    instance_id: String,
+    /// Steers Claude has not started yet: prompt uuid and message id (`pendingSteers`).
+    steers: Mutex<Vec<(String, String)>>,
+    /// A steer was sent this turn (`steeredTurns`).
+    steered: std::sync::atomic::AtomicBool,
+    root_node_id: String,
+    /// The provider thread as the turn last published it; steers grow its attachment budget.
+    provider_thread: Mutex<Value>,
 }
 
 #[derive(Default)]
@@ -403,6 +428,105 @@ impl Sessions {
             .await
             .map_err(|error| failed(error.to_string()))?;
         Ok(true)
+    }
+
+    /// Sessions with a live CLI.
+    pub async fn live_ids(&self) -> Vec<String> {
+        self.by_session
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, session)| !session.process_gone.load(Ordering::Relaxed))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// `steerTurn`: the message goes to the running turn as a prompt Claude reads next.
+    pub async fn steer(
+        &self,
+        providers: &Providers,
+        provider_session_id: &str,
+        provider_turn_id: &str,
+        message: &super::SteerMessage,
+    ) -> Option<Result<(), String>> {
+        let session = self
+            .by_session
+            .lock()
+            .await
+            .get(provider_session_id)
+            .cloned()?;
+        let Some(active) = lock(&session.active)
+            .clone()
+            .filter(|active| active.provider_turn_id == provider_turn_id)
+        else {
+            return Some(Err(format!(
+                "Claude provider turn {provider_turn_id} is not the active turn."
+            )));
+        };
+        let (used_bytes, used_pages) = {
+            let thread = lock(&active.provider_thread);
+            let used = &thread["nativeMetadata"]["claudeAttachmentBudget"];
+            (
+                used["bytesUsed"].as_i64().unwrap_or(0),
+                used["pagesUsed"].as_i64().unwrap_or(0),
+            )
+        };
+        let user_content = match super::claude_attachments::user_content(
+            &providers.engine().config.attachments_dir(),
+            &message.text,
+            &message.attachments,
+            used_bytes,
+            used_pages,
+        ) {
+            Ok(content) => content,
+            Err(error) => return Some(Err(error)),
+        };
+        let content = user_content.content;
+        let uuid = ids::uuid();
+        lock(&active.steers).push((uuid.clone(), message.message_id.clone()));
+        active.steered.store(true, Ordering::Relaxed);
+        steer_status(
+            providers.engine(),
+            &active,
+            &message.message_id,
+            "pending",
+            false,
+        )
+        .await;
+        // The steer's bytes count against the session's attachment budget (`persistAttachmentBudget`).
+        let thread = {
+            let mut thread = lock(&active.provider_thread);
+            thread["nativeMetadata"]["claudeAttachmentBudget"] = json!({
+                "bytesUsed": used_bytes + user_content.bytes,
+                "pagesUsed": used_pages + user_content.pages,
+            });
+            thread["updatedAt"] = json!(crate::time::now_iso());
+            thread.clone()
+        };
+        let event = Event::new(
+            &active.thread_id,
+            "provider-thread.updated",
+            &crate::time::now_iso(),
+            thread,
+        )
+        .run(Some(&active.run_id))
+        .node(Some(&active.root_node_id))
+        .instance(Some(&active.instance_id))
+        .driver(Some("claudeAgent"));
+        if let Err(error) = providers.engine().write(vec![event], Vec::new()).await {
+            eprintln!("claude steer budget: {error}");
+        }
+        let sent = session
+            .client
+            .send(
+                &json!({"type": "user", "message": {"role": "user", "content": content},
+                "parent_tool_use_id": null, "priority": "next", "uuid": uuid}),
+            )
+            .await;
+        Some(sent.map_err(|error| {
+            lock(&active.steers).retain(|(id, _)| *id != uuid);
+            error.to_string()
+        }))
     }
 
     pub async fn interrupt(&self, provider_session_id: &str, provider_turn_id: &str) -> bool {
@@ -708,6 +832,9 @@ async fn open_session(
         suggests,
         stash: Mutex::new(std::collections::VecDeque::new()),
         turn_wanted: tokio::sync::Notify::new(),
+        subagents: Mutex::new(super::claude_subagents::Registry::default()),
+        settled: Mutex::new(None),
+        held_checkpoints: Mutex::new(HashMap::new()),
     }))
 }
 
@@ -881,31 +1008,73 @@ pub(crate) async fn start_turn(
         ),
         latest_plans: providers.claude.latest_plans.clone(),
     };
-    let turn = ClaudeTurn::new(ctx);
+    let mut turn = ClaudeTurn::new(ctx);
+    // A newer run takes the provider thread over, so the ended runs it still held stop
+    // ingesting and capture their checkpoints (`providerThreadOwnerLost`).
+    let released: Vec<_> = lock(&session.held_checkpoints)
+        .drain()
+        .flat_map(|(_, effects)| effects)
+        .collect();
+    if !released.is_empty() {
+        providers
+            .engine()
+            .write(Vec::new(), released)
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+    }
+    turn.subagents = std::mem::take(&mut *lock(&session.subagents));
+    turn.continuation = start.provider_continuation;
+    if turn.continuation {
+        turn.subagents.wake.offered = false;
+    } else {
+        turn.subagents.wake.start_user_turn();
+    }
+    turn.run_model_selection = start.run["modelSelection"].clone();
+    turn.app_thread = {
+        let thread_id = start.thread_id.clone();
+        providers
+            .engine()
+            .read(move |connection| {
+                Ok(crate::orchestration::mutations::load_thread(connection, &thread_id).ok())
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(Value::Null)
+    };
     // Claude answers the prompt at once (command lifecycle frames), so T3 records the cleared
     // phase before the turn it opened.
     if clears_phase {
         events.push(phase_event(&start.thread_id, &session.payload, None));
     }
     events.push(turn.started_event());
+    // A continuation sends no prompt, so its budget and thread stay as they were.
+    let (sent_bytes, sent_pages) = if turn.continuation {
+        (0, 0)
+    } else {
+        (user_content.bytes, user_content.pages)
+    };
     let mut thread = started.provider_thread.clone();
     thread["nativeMetadata"] = json!({"title": start.thread_title,
-        "claudeAttachmentBudget": {"bytesUsed": used_bytes + user_content.bytes,
-            "pagesUsed": used_pages + user_content.pages}});
+        "claudeAttachmentBudget": {"bytesUsed": used_bytes + sent_bytes,
+            "pagesUsed": used_pages + sent_pages}});
     thread["goal"] = Value::Null;
-    thread["pendingBackgroundTasks"] = json!([]);
+    thread["pendingBackgroundTasks"] = turn.subagents.roster.published();
     thread["updatedAt"] = json!(crate::time::now_iso());
     let thread = crate::orchestration::commands::canonical_provider_thread(thread);
-    events.push(
-        started
-            .tag(Event::new(
-                &start.thread_id,
-                "provider-thread.updated",
-                &crate::time::now_iso(),
-                thread.clone(),
-            ))
-            .driver(Some("claudeAgent")),
-    );
+    turn.provider_thread = thread.clone();
+    if !turn.continuation {
+        events.push(
+            started
+                .tag(Event::new(
+                    &start.thread_id,
+                    "provider-thread.updated",
+                    &crate::time::now_iso(),
+                    thread.clone(),
+                ))
+                .driver(Some("claudeAgent")),
+        );
+    }
     providers
         .engine()
         .write(events, Vec::new())
@@ -916,16 +1085,27 @@ pub(crate) async fn start_turn(
         provider_turn_id: turn.ctx.provider_turn_id(),
         interrupt: interrupt_tx,
         pending: Mutex::new(HashMap::new()),
+        thread_id: start.thread_id.clone(),
+        run_id: run_id.to_owned(),
+        instance_id: instance_id.clone(),
+        steers: Mutex::new(Vec::new()),
+        steered: std::sync::atomic::AtomicBool::new(false),
+        root_node_id: turn.ctx.root_node_id.clone(),
+        provider_thread: Mutex::new(thread.clone()),
     });
     *lock(&session.active) = Some(active.clone());
-    session
-        .client
-        .send(
-            &json!({"type": "user", "message": {"role": "user", "content": user_content.content},
-            "parent_tool_use_id": null, "uuid": ids::uuid()}),
-        )
-        .await
-        .map_err(|error| failed(error.to_string()))?;
+    // Frames answering this prompt are the turn's, not the idle reader's.
+    session.turn_wanted.notify_waiters();
+    if !turn.continuation {
+        session
+            .client
+            .send(
+                &json!({"type": "user", "message": {"role": "user", "content": user_content.content},
+                "parent_tool_use_id": null, "uuid": ids::uuid()}),
+            )
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+    }
     let mut final_thread = started.clone();
     final_thread.provider_thread = thread;
     tokio::spawn(run_turn(
@@ -1049,7 +1229,9 @@ async fn run_turn(
     let stopped = super::settled_by_command(&engine, &started.run_id);
     tokio::pin!(stopped);
     let mut settled_by_stop = false;
+    let mut held_result: Option<(Value, Option<(i64, i64)>)> = None;
     let (status, result, ledger) = loop {
+        turn.idle_frame = !replay.is_empty();
         let flush = async {
             match flush_at {
                 Some(at) => tokio::time::sleep_until(at).await,
@@ -1060,8 +1242,69 @@ async fn run_turn(
             // Frames read between turns come first; one is taken only when this branch is polled.
             message = async { match replay.pop_front() { Some(message) => Some(message), None => inbound.recv().await } } => match message {
                 None => break (if turn.interrupted { "interrupted" } else { "failed" }, None, None),
-                Some(message) => match message["type"].as_str() {
+                Some(message) => {
+                if !lock(&active.steers).is_empty() {
+                    let (accepted, dropped) = steer_acceptance(&message);
+                    for uuid in accepted {
+                        let found = {
+                            let mut steers = lock(&active.steers);
+                            steers.iter().position(|(id, _)| *id == uuid).map(|at| steers.remove(at).1)
+                        };
+                        if let Some(message_id) = found {
+                            // Claude answers this steer now; that answer's result ends the turn.
+                            if let Some((held, ledger)) = held_result.take() {
+                                turn.absorb_segment(&held, ledger);
+                            }
+                            writer.flush().await;
+                            steer_status(&engine, &active, &message_id, "completed", message["type"] != "result").await;
+                        }
+                    }
+                    if let Some(uuid) = dropped {
+                        let gone = {
+                            let mut steers = lock(&active.steers);
+                            let before = steers.len();
+                            steers.retain(|(id, _)| *id != uuid);
+                            steers.len() != before && steers.is_empty()
+                        };
+                        if gone && let Some((held, ledger)) = held_result.take() {
+                            break ("completed", Some(held), ledger);
+                        }
+                    }
+                }
+                match message["type"].as_str() {
+                    // A steer cuts the segment it interrupts short; the turn goes on for the steer.
+                    Some("result")
+                        if active.steered.load(Ordering::Relaxed)
+                            && !turn.interrupted
+                            && matches!(message["terminal_reason"].as_str(), Some("aborted_streaming" | "aborted_tools")) =>
+                    {
+                        let ledger = session.record_result(&providers, &message);
+                        if let Some((held, held_ledger)) = held_result.take() {
+                            turn.absorb_segment(&held, held_ledger);
+                        }
+                        writer.emit(turn.steer_abort(&message, ledger));
+                    }
+                    // Claude ends its native turn but still owes a steer it echoed it will read.
+                    Some("result")
+                        if !lock(&active.steers).is_empty()
+                            && !turn.interrupted
+                            && message["subtype"] == "success"
+                            && message["is_error"] != true
+                            && !steer_acceptance(&message).0.is_empty() =>
+                    {
+                        let ledger = session.record_result(&providers, &message);
+                        if let Some((held, held_ledger)) = held_result.take() {
+                            turn.absorb_segment(&held, held_ledger);
+                        }
+                        held_result = Some((message, ledger));
+                    }
+                    // A task notification's own result ends no user turn; one that took turns
+                    // answered the notification, so its reports are spent.
+                    Some("result") if message["origin"]["kind"] == "task-notification" && !turn.continuation && message["num_turns"] == 0 => {}
                     Some("result") => {
+                        if message["origin"]["kind"] == "task-notification" && !turn.continuation {
+                            turn.subagents.wake.clear_reports();
+                        }
                         let status = if turn.interrupted {
                             "interrupted"
                         } else if message["is_error"] == true || message["subtype"] != "success" {
@@ -1131,8 +1374,19 @@ async fn run_turn(
                             }
                         }
                     }
-                    _ => writer.emit(turn.on_message(&message)),
-                },
+                    _ => {
+                        writer.emit(turn.on_message(&message));
+                        let closed = std::mem::take(&mut turn.subagents.newly_closed);
+                        if !closed.is_empty() {
+                            writer.flush().await;
+                            let effects = session.release_checkpoints(closed);
+                            if !effects.is_empty() && let Err(error) = engine.write(Vec::new(), effects).await {
+                                eprintln!("claude held checkpoint: {error}");
+                            }
+                        }
+                    }
+                }
+                }
             },
             Some(()) = interrupts.recv() => {
                 turn.interrupted = true;
@@ -1163,7 +1417,26 @@ async fn run_turn(
         }
     };
     drop(inbound);
+    let (status, result, ledger) = match (result, held_result) {
+        (None, Some((held, held_ledger))) if status != "interrupted" => {
+            ("completed", Some(held), held_ledger)
+        }
+        (result, _) => (status, result, ledger),
+    };
     *lock(&session.active) = None;
+    // A steer still unread settles with the turn (`finalizeActiveTurn`'s dropped steers).
+    let unread: Vec<(String, String)> = std::mem::take(&mut *lock(&active.steers));
+    if !unread.is_empty() {
+        writer.flush().await;
+        for (_, message_id) in unread {
+            let status = if status == "completed" {
+                "completed"
+            } else {
+                "cancelled"
+            };
+            steer_status(&engine, &active, &message_id, status, false).await;
+        }
+    }
     let pending: Vec<Pending> = lock(&active.pending).drain().map(|(_, p)| p).collect();
     let mut terminal = Vec::new();
     for request in pending {
@@ -1171,6 +1444,12 @@ async fn run_turn(
     }
     let cursor_recorded = turn.native_message_cursor.is_some();
     let mut finished = turn.finish(status, result.as_ref(), ledger);
+    // Node captures a run's checkpoint when its ingestion ends, after its subagents settle.
+    let held = turn.subagents.holds_run(&started.run_id);
+    started.provider_thread["pendingBackgroundTasks"] = turn.subagents.roster.published();
+    started.provider_thread["nativeMetadata"] =
+        lock(&active.provider_thread)["nativeMetadata"].clone();
+    *lock(&session.subagents) = std::mem::take(&mut turn.subagents);
     if session.process_gone.load(Ordering::Relaxed) {
         // With no CLI left, the session shows the next turn's launch (`nextTurnLaunches`).
         let at = finished
@@ -1211,7 +1490,14 @@ async fn run_turn(
         writer.finish(terminal, Vec::new()).await;
     } else {
         let settled = finalize(&engine, &started, status, terminal).await;
-        writer.finish(settled, checkpoint_effects(&started)).await;
+        let effects = checkpoint_effects(&started);
+        let effects = if held {
+            lock(&session.held_checkpoints).insert(started.run_id.clone(), effects);
+            Vec::new()
+        } else {
+            effects
+        };
+        writer.finish(settled, effects).await;
     }
     if result.is_none() && !session.process_gone.load(Ordering::Relaxed) {
         // The CLI exited: the next turn resumes the session in a new process.
@@ -1223,17 +1509,81 @@ async fn run_turn(
             .await
             .remove(&provider_session_id);
     } else {
-        if status == "completed" && session.suggests {
-            read_between_turns(
-                providers.clone(),
-                session.clone(),
-                started.thread_id.clone(),
-                started.run_id.clone(),
-                generation,
-            );
-        }
+        turn.settled = true;
+        *lock(&session.settled) = Some(turn);
+        read_between_turns(
+            providers.clone(),
+            session.clone(),
+            started.thread_id.clone(),
+            started.run_id.clone(),
+            generation,
+            status == "completed" && session.suggests,
+        );
         schedule_idle_stop(providers.clone(), session, provider_session_id, generation);
     }
+}
+
+/// `emitSteerStatus`.
+async fn steer_status(
+    engine: &Arc<crate::orchestration::engine::Engine>,
+    active: &ActiveTurn,
+    message_id: &str,
+    status: &str,
+    at_prompt_start: bool,
+) {
+    let event = super::steer_item_update(
+        engine,
+        &active.thread_id,
+        &active.run_id,
+        message_id,
+        status,
+        at_prompt_start,
+        "claudeAgent",
+        &active.instance_id,
+    )
+    .await;
+    if let Some(event) = event
+        && let Err(error) = engine.write(vec![event], Vec::new()).await
+    {
+        eprintln!("claude steer status: {error}");
+    }
+}
+
+/// `claudeEchoedPromptUuids` and `claudePromptLifecycle`: prompts a frame shows Claude started,
+/// and prompts it dropped unread.
+fn steer_acceptance(message: &Value) -> (Vec<String>, Option<String>) {
+    if message["type"] == "command_lifecycle" {
+        let uuid = message["command_uuid"].as_str().map(str::to_owned);
+        return match message["state"].as_str() {
+            Some("started") => (uuid.into_iter().collect(), None),
+            Some("cancelled" | "discarded" | "refused") => (Vec::new(), uuid),
+            _ => (Vec::new(), None),
+        };
+    }
+    let echoed = match message["user_message_uuids"].as_array() {
+        Some(uuids) => uuids
+            .iter()
+            .filter_map(|uuid| uuid.as_str().map(str::to_owned))
+            .collect(),
+        None => message["user_message_uuid"]
+            .as_str()
+            .map(str::to_owned)
+            .into_iter()
+            .collect(),
+    };
+    (echoed, None)
+}
+
+/// `settledTurnForSubagentFrame` and the idle roster: frames the finished turn still owns.
+fn settled_frame(
+    registry: &super::claude_subagents::Registry,
+    held: &[Value],
+    message: &Value,
+) -> bool {
+    if message["type"] == "system" && message["subtype"] == "background_tasks_changed" {
+        return true;
+    }
+    registry.owned_by_running_subagent(message, held)
 }
 
 /// Reads the stream while no turn runs: Claude's `prompt_suggestion` arrives after `result` and
@@ -1244,6 +1594,7 @@ fn read_between_turns(
     thread_id: String,
     run_id: String,
     generation: u64,
+    suggest: bool,
 ) {
     let current =
         move |session: &ClaudeSession| session.turns.load(Ordering::Relaxed) == generation;
@@ -1274,12 +1625,55 @@ fn read_between_turns(
             };
             if message["type"] == "prompt_suggestion" {
                 let text = message["suggestion"].as_str().unwrap_or_default().trim();
-                if !text.is_empty() && lock(&session.active).is_none() {
+                if suggest && !text.is_empty() && lock(&session.active).is_none() {
                     providers.suggestions.set(&thread_id, &run_id, text);
                 }
                 continue;
             }
-            lock(&session.stash).push_back(message);
+            let (events, effects) = {
+                let mut registry = lock(&session.subagents);
+                let mut stash = lock(&session.stash);
+                let mut settled = lock(&session.settled);
+                let owned = settled_frame(&registry, stash.make_contiguous(), &message);
+                // A running subagent's end is applied to its finished turn and also wakes the root.
+                let notified = registry.running_notification(&message);
+                let (hold, offers) = if owned {
+                    (false, false)
+                } else {
+                    registry.on_idle_frame(&message, stash.make_contiguous())
+                };
+                let mut events = Vec::new();
+                if let Some(turn) = settled.as_mut().filter(|_| owned || (notified && hold)) {
+                    turn.subagents = std::mem::take(&mut *registry);
+                    turn.idle_frame = true;
+                    events = turn.on_message(&message);
+                    *registry = std::mem::take(&mut turn.subagents);
+                    if !owned && let Some(uuid) = message["uuid"].as_str() {
+                        registry.applied.insert(uuid.to_owned());
+                    }
+                }
+                let closed = std::mem::take(&mut registry.newly_closed);
+                if hold {
+                    stash.push_back(message);
+                }
+                if offers && !registry.wake.offered {
+                    registry.wake.offered = true;
+                    let message_id = format!(
+                        "message:thread:{}:ordinal:1:{}",
+                        ids::enc(&thread_id),
+                        ids::uuid()
+                    );
+                    providers
+                        .continuations
+                        .offer(registry.wake.continuation(&thread_id, &message_id));
+                }
+                (events, session.release_checkpoints(closed))
+            };
+            if !(events.is_empty() && effects.is_empty())
+                && let Err(error) = providers.engine().write(events, effects).await
+            {
+                eprintln!("claude idle subagent frame: {error}");
+            }
         }
     });
 }
