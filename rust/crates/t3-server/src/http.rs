@@ -748,10 +748,10 @@ async fn pull_request_diff(
         return auth_failure(failure);
     }
     let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
-        return schema_error("Expected a JSON body");
+        return schema_error();
     };
     let Ok(reference) = crate::forge::pr_reads::Ref::from_payload(&payload) else {
-        return schema_error("Expected a pull request reference");
+        return schema_error();
     };
     let cursor = payload["cursor"].as_str().filter(|c| !c.trim().is_empty());
     match crate::forge::pr_checks::diff(&state, &reference, cursor).await {
