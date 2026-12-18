@@ -345,10 +345,18 @@ pub struct ClaudeSession {
     subagents: Mutex<super::claude_subagents::Registry>,
     /// The last finished turn: a running subagent's frames read while idle still belong to it.
     settled: Mutex<Option<ClaudeTurn>>,
+    /// Checkpoints of ended runs whose background subagents still run, by run.
+    held_checkpoints: Mutex<HashMap<String, Vec<crate::orchestration::sink::Effect>>>,
 }
 
 impl ClaudeSession {
     /// Closes the CLI; the credential it held ends with it.
+    /// The held checkpoints of runs whose last subagent just settled.
+    fn release_checkpoints(&self, runs: Vec<String>) -> Vec<crate::orchestration::sink::Effect> {
+        let mut held = lock(&self.held_checkpoints);
+        runs.iter().filter_map(|run| held.remove(run)).flatten().collect()
+    }
+
     async fn close(&self) {
         self.client.close().await;
         lock(&self.mcp).take();
@@ -714,6 +722,7 @@ async fn open_session(
         turn_wanted: tokio::sync::Notify::new(),
         subagents: Mutex::new(super::claude_subagents::Registry::default()),
         settled: Mutex::new(None),
+        held_checkpoints: Mutex::new(HashMap::new()),
     }))
 }
 
@@ -888,6 +897,16 @@ pub(crate) async fn start_turn(
         latest_plans: providers.claude.latest_plans.clone(),
     };
     let mut turn = ClaudeTurn::new(ctx);
+    // A newer run takes the provider thread over, so the ended runs it still held stop
+    // ingesting and capture their checkpoints (`providerThreadOwnerLost`).
+    let released: Vec<_> = lock(&session.held_checkpoints).drain().flat_map(|(_, effects)| effects).collect();
+    if !released.is_empty() {
+        providers
+            .engine()
+            .write(Vec::new(), released)
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+    }
     turn.subagents = std::mem::take(&mut *lock(&session.subagents));
     turn.continuation = start.provider_continuation;
     if turn.continuation {
@@ -1177,7 +1196,17 @@ async fn run_turn(
                             }
                         }
                     }
-                    _ => writer.emit(turn.on_message(&message)),
+                    _ => {
+                        writer.emit(turn.on_message(&message));
+                        let closed = std::mem::take(&mut turn.subagents.newly_closed);
+                        if !closed.is_empty() {
+                            writer.flush().await;
+                            let effects = session.release_checkpoints(closed);
+                            if !effects.is_empty() && let Err(error) = engine.write(Vec::new(), effects).await {
+                                eprintln!("claude held checkpoint: {error}");
+                            }
+                        }
+                    }
                 },
             },
             Some(()) = interrupts.recv() => {
@@ -1217,6 +1246,8 @@ async fn run_turn(
     }
     let cursor_recorded = turn.native_message_cursor.is_some();
     let mut finished = turn.finish(status, result.as_ref(), ledger);
+    // Node captures a run's checkpoint when its ingestion ends, after its subagents settle.
+    let held = turn.subagents.holds_run(&started.run_id);
     started.provider_thread["pendingBackgroundTasks"] = turn.subagents.roster.published();
     *lock(&session.subagents) = std::mem::take(&mut turn.subagents);
     if session.process_gone.load(Ordering::Relaxed) {
@@ -1259,7 +1290,14 @@ async fn run_turn(
         writer.finish(terminal, Vec::new()).await;
     } else {
         let settled = finalize(&engine, &started, status, terminal).await;
-        writer.finish(settled, checkpoint_effects(&started)).await;
+        let effects = checkpoint_effects(&started);
+        let effects = if held {
+            lock(&session.held_checkpoints).insert(started.run_id.clone(), effects);
+            Vec::new()
+        } else {
+            effects
+        };
+        writer.finish(settled, effects).await;
     }
     if result.is_none() && !session.process_gone.load(Ordering::Relaxed) {
         // The CLI exited: the next turn resumes the session in a new process.
@@ -1337,45 +1375,49 @@ fn read_between_turns(
                 }
                 continue;
             }
-            let owned = {
+            let (events, effects) = {
                 let mut registry = lock(&session.subagents);
                 let mut stash = lock(&session.stash);
                 let mut settled = lock(&session.settled);
-                match settled.as_mut() {
-                    Some(turn) if settled_frame(&registry, stash.make_contiguous(), &message) => {
-                        turn.subagents = std::mem::take(&mut *registry);
-                        turn.idle_frame = true;
-                        let events = turn.on_message(&message);
-                        *registry = std::mem::take(&mut turn.subagents);
-                        Some(events)
+                let owned = settled_frame(&registry, stash.make_contiguous(), &message);
+                // A running subagent's end is applied to its finished turn and also wakes the root.
+                let notified = registry.running_notification(&message);
+                let (hold, offers) = if owned {
+                    (false, false)
+                } else {
+                    registry.on_idle_frame(&message, stash.make_contiguous())
+                };
+                let mut events = Vec::new();
+                if let Some(turn) = settled.as_mut().filter(|_| owned || (notified && hold)) {
+                    turn.subagents = std::mem::take(&mut *registry);
+                    turn.idle_frame = true;
+                    events = turn.on_message(&message);
+                    *registry = std::mem::take(&mut turn.subagents);
+                    if !owned && let Some(uuid) = message["uuid"].as_str() {
+                        registry.applied.insert(uuid.to_owned());
                     }
-                    _ => None,
                 }
+                let closed = std::mem::take(&mut registry.newly_closed);
+                if hold {
+                    stash.push_back(message);
+                }
+                if offers && !registry.wake.offered {
+                    registry.wake.offered = true;
+                    let message_id = format!(
+                        "message:thread:{}:ordinal:1:{}",
+                        ids::enc(&thread_id),
+                        ids::uuid()
+                    );
+                    providers
+                        .continuations
+                        .offer(registry.wake.continuation(&thread_id, &message_id));
+                }
+                (events, session.release_checkpoints(closed))
             };
-            if let Some(events) = owned {
-                if !events.is_empty()
-                    && let Err(error) = providers.engine().write(events, Vec::new()).await
-                {
-                    eprintln!("claude idle subagent frame: {error}");
-                }
-                continue;
-            }
-            let mut registry = lock(&session.subagents);
-            let mut stash = lock(&session.stash);
-            let (hold, offers) = registry.on_idle_frame(&message, stash.make_contiguous());
-            if hold {
-                stash.push_back(message);
-            }
-            if offers && !registry.wake.offered {
-                registry.wake.offered = true;
-                let message_id = format!(
-                    "message:thread:{}:ordinal:1:{}",
-                    ids::enc(&thread_id),
-                    ids::uuid()
-                );
-                providers
-                    .continuations
-                    .offer(registry.wake.continuation(&thread_id, &message_id));
+            if !(events.is_empty() && effects.is_empty())
+                && let Err(error) = providers.engine().write(events, effects).await
+            {
+                eprintln!("claude idle subagent frame: {error}");
             }
         }
     });

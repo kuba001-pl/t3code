@@ -716,7 +716,7 @@ impl ClaudeTurn {
         let owner = self
             .subagents
             .owner_run(message, self.subagent_by_tool_use_of(message))
-            .filter(|run| *run != self.ctx.run_id);
+            .filter(|run| *run != self.ctx.run_id || self.settled);
         if let Some(run) = &owner
             && self.subagents.closed_runs.contains(run)
         {

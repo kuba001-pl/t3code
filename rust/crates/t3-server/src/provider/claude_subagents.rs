@@ -79,6 +79,10 @@ pub struct Registry {
     pub(crate) roster: super::claude_roster::Roster,
     /// Ended runs whose last subagent settled: nothing more is recorded for them.
     pub(crate) closed_runs: HashSet<String>,
+    /// Runs closed since the session last captured their held checkpoints.
+    pub(crate) newly_closed: Vec<String>,
+    /// Task notifications already applied to a finished turn while idle, by frame uuid.
+    pub(crate) applied: HashSet<String>,
 }
 
 /// One `updateClaudeSubagentNode` call.
@@ -424,13 +428,42 @@ impl Registry {
         let Some(task) = task else {
             return false;
         };
-        let started_held = held.iter().any(|frame| {
+        let returned: Vec<&str> = message["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] == "tool_result")
+            .filter_map(|block| block["tool_use_id"].as_str())
+            .collect();
+        let held_starts = held.iter().filter(|frame| {
             frame["type"] == "system"
                 && frame["subtype"] == "task_started"
-                && (frame["task_id"] == task.as_str()
-                    || parent.is_some_and(|parent| frame["tool_use_id"] == parent))
+                && !is_non_subagent_task(frame)
         });
+        let mut started_held = false;
+        for start in held_starts {
+            let tool_use = start["tool_use_id"].as_str();
+            started_held |= start["task_id"] == task.as_str()
+                || tool_use.is_some_and(|id| Some(id) == parent || returned.contains(&id))
+                || (tool_use.is_none() && !returned.is_empty());
+        }
         !started_held && self.by_task.get(&task).is_some_and(Subagent::running)
+    }
+
+    /// A task notification for a running, non-nested subagent.
+    pub fn running_notification(&self, message: &Value) -> bool {
+        message["type"] == "system"
+            && message["subtype"] == "task_notification"
+            && message["task_id"].as_str().is_some_and(|task| {
+                !self.nested.contains(task) && self.by_task.get(task).is_some_and(Subagent::running)
+            })
+    }
+
+    /// A subagent the run launched still runs, so the run's ingestion (and checkpoint) waits.
+    pub fn holds_run(&self, run_id: &str) -> bool {
+        self.by_task
+            .values()
+            .any(|subagent| subagent.running() && subagent.task["runId"] == run_id)
     }
 
     /// The run a frame's subagent belongs to: a task frame's task (a start moves it to the
@@ -564,7 +597,10 @@ impl ClaudeTurn {
                 })
             }
             Some("task_notification") => {
-                if self.ignored_tasks.contains(&task_id) {
+                let applied = message["uuid"]
+                    .as_str()
+                    .is_some_and(|uuid| self.subagents.applied.remove(uuid));
+                if applied || self.ignored_tasks.contains(&task_id) {
                     return Vec::new();
                 }
                 let status = super::claude_wake::task_outcome(message["status"].as_str());
@@ -1201,7 +1237,8 @@ impl ClaudeTurn {
             })
         {
             self.subagents.by_task.insert(input.task_id, subagent);
-            self.subagents.closed_runs.insert(run);
+            self.subagents.closed_runs.insert(run.clone());
+            self.subagents.newly_closed.push(run);
             return events;
         }
         let normalize = |text: &str| text.trim().to_owned();
