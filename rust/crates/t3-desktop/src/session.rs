@@ -170,6 +170,15 @@ pub enum Page {
 
 impl EventEmitter<OpenSettings> for Session {}
 
+/// A pull request link clicked with `pullRequestLinksOpenInApp` on: the workspace shows it in
+/// the thread's right panel (`openChangeRequest`).
+pub struct OpenPullRequest {
+    pub thread_id: ThreadId,
+    pub url: String,
+}
+
+impl EventEmitter<OpenPullRequest> for Session {}
+
 /// A snooze menu's "Custom…": the workspace opens the custom snooze dialog for this thread.
 pub struct RequestCustomSnooze(pub ThreadId);
 

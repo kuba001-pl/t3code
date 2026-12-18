@@ -195,6 +195,28 @@ impl Workspace {
             },
         )
         .detach();
+        cx.subscribe(
+            &session,
+            |this, session, event: &crate::session::OpenPullRequest, cx| {
+                let project = session
+                    .read(cx)
+                    .shell
+                    .threads
+                    .get(&event.thread_id)
+                    .map(|thread| thread.project_id.clone());
+                let reference = project
+                    .and_then(|project| crate::pr_detail::PrRef::from_url(&project, &event.url));
+                let Some(reference) = reference else {
+                    cx.open_url(&event.url);
+                    return;
+                };
+                let thread_id = event.thread_id.clone();
+                session.update(cx, |session, cx| session.select_thread(thread_id, cx));
+                this.right_panel
+                    .update(cx, |panel, cx| panel.open_pull_request(&reference, cx));
+            },
+        )
+        .detach();
         cx.subscribe_in(
             &session,
             window,

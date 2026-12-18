@@ -39,6 +39,30 @@ const EXPLORER_WIDTH_KEY: &str = "fileExplorerWidth";
 const EXPANDED_KEY: &str = "fileTreeExpandedDirectories";
 /// `useProjectPathSearch` asks for 200 matches.
 const SEARCH_LIMIT: usize = 200;
+/// "Open with" actions, one per `EDITORS` entry but the file manager (`editor:<id>`).
+const OPEN_WITH: [&str; 21] = [
+    "editor:cursor",
+    "editor:trae",
+    "editor:kiro",
+    "editor:vscode",
+    "editor:vscode-insiders",
+    "editor:vscodium",
+    "editor:zed",
+    "editor:antigravity",
+    "editor:idea",
+    "editor:aqua",
+    "editor:clion",
+    "editor:datagrip",
+    "editor:dataspell",
+    "editor:goland",
+    "editor:phpstorm",
+    "editor:pycharm",
+    "editor:rider",
+    "editor:rubymine",
+    "editor:rustrover",
+    "editor:webstorm",
+    "editor:devin",
+];
 
 /// What the surface shows: the workspace (`None`) or a path, and the breadcrumb trail kept
 /// after moving up from a deeper path (`folderTrail`).
@@ -1182,13 +1206,27 @@ impl FilesPanel {
         });
     }
 
-    /// The tree's entry menu (`showEntryContextMenu`); "Open with" has no submenu here.
+    /// The tree's entry menu (`showEntryContextMenu`).
     pub fn open_row_menu(&mut self, row: Row, position: Point<Pixels>, cx: &mut Context<Self>) {
         use crate::context_menu::{Item, MenuState};
         let config = &self.session.read(cx).server_config;
         let file_manager = config["availableEditors"]
             .as_array()
             .is_some_and(|editors| editors.iter().any(|e| e == "file-manager"));
+        let editors: Vec<Item> = config["availableEditors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|editor| {
+                let action = OPEN_WITH
+                    .iter()
+                    .find(|action| Some(&action["editor:".len()..]) == editor.as_str())?;
+                Some(Item::new(
+                    action,
+                    view::editor_label(&action["editor:".len()..]),
+                ))
+            })
+            .collect();
         let mut items = Vec::new();
         if file_manager {
             items.push(Item::new("open", "Open").icon("pencil"));
@@ -1205,6 +1243,9 @@ impl FilesPanel {
                 };
                 items.push(Item::new("reveal-in-folder", label).icon("folder-tree"));
             }
+        }
+        if !editors.is_empty() {
+            items.push(Item::new("open-with", "Open with").submenu(editors));
         }
         if !row.dir {
             items.push(Item::new("download", "Download"));
@@ -1250,6 +1291,24 @@ impl FilesPanel {
                     } else {
                         "Unable to reveal file"
                     };
+                    self.session.update(cx, |session, cx| {
+                        session.rpc("shell.openInEditor", payload, cx, move |_, result, cx| {
+                            if result.is_err() {
+                                crate::toast::show(
+                                    crate::toast::Toast::new(crate::toast::Kind::Error, title)
+                                        .description(absolute),
+                                    cx,
+                                );
+                            }
+                        });
+                    });
+                }
+            }
+            editor if editor.starts_with("editor:") => {
+                if let Some(absolute) = self.absolute(&row.path) {
+                    let editor = &editor["editor:".len()..];
+                    let title = format!("Could not open in {}", view::editor_label(editor));
+                    let payload = serde_json::json!({ "cwd": absolute, "editor": editor });
                     self.session.update(cx, |session, cx| {
                         session.rpc("shell.openInEditor", payload, cx, move |_, result, cx| {
                             if result.is_err() {
@@ -1341,6 +1400,7 @@ impl FilesPanel {
                 let picked = self.row_menu.as_ref().and_then(|(menu, _)| {
                     menu.items
                         .iter()
+                        .flat_map(|item| std::iter::once(item).chain(&item.children))
                         .find(|item| item.id == id)
                         .map(|item| item.id)
                 });

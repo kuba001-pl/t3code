@@ -893,7 +893,11 @@ impl BranchToolbar {
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                     this.hover_pr(*hovered, cx);
                 }))
-                .on_click(move |_, _, cx| cx.open_url(&url))
+                .on_click(
+                    cx.listener(move |this, event: &gpui_kit::ClickEvent, _, cx| {
+                        this.open_pull_request(&url, event, cx);
+                    }),
+                )
                 .when(self.pr_tip, |badge| {
                     badge.child(
                         // `side="top" sideOffset={0}`: centred above the badge, kept inside the
@@ -916,6 +920,33 @@ impl BranchToolbar {
                 })
                 .into_any_element(),
         )
+    }
+
+    /// `useOpenPrLink`: in the thread's right panel unless `pullRequestLinksOpenInApp` is off or
+    /// a modifier asks for the browser (`shouldOpenPullRequestExternally`).
+    fn open_pull_request(
+        &mut self,
+        url: &str,
+        event: &gpui_kit::ClickEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let keys = event.modifiers();
+        let external = keys.platform || keys.control || keys.shift || keys.alt;
+        let in_app = crate::settings::store::client_value("pullRequestLinksOpenInApp", cx)
+            != Value::Bool(false);
+        let thread = match &self.session.read(cx).selection {
+            Selection::Thread(id) => Some(id.clone()),
+            _ => None,
+        };
+        match thread {
+            Some(thread_id) if in_app && !external => self.session.update(cx, |_, cx| {
+                cx.emit(crate::session::OpenPullRequest {
+                    thread_id,
+                    url: url.to_owned(),
+                });
+            }),
+            _ => cx.open_url(url),
+        }
     }
 
     fn hover_pr(&mut self, hovered: bool, cx: &mut Context<Self>) {

@@ -33,6 +33,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/auth/pairing-token", post(pairing_token))
         .route("/api/auth/pairing-links/revoke", post(revoke_pairing_link))
         .route("/api/orchestration/shell", get(orchestration_shell))
+        .route("/api/pull-requests/diff", post(pull_request_diff))
         .route("/ws", get(crate::ws::upgrade))
         .merge(crate::device::http::routes())
         .merge(crate::mcp::routes())
@@ -578,6 +579,29 @@ async fn orchestration_shell(
     match state.read(shell::read_shell_snapshot).await {
         Ok(snapshot) => json_response(StatusCode::OK, snapshot),
         Err(error) => internal_error("shell_snapshot_failed", error),
+    }
+}
+
+/// `EnvironmentPullRequestsHttpApi.diff`: a page of a pull request's patch
+/// (`PullRequestService.diff`), for the diff viewers.
+async fn pull_request_diff(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(failure) = authenticate(&state, &headers).await {
+        return auth_failure(failure);
+    }
+    let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
+        return schema_error("Expected a JSON body");
+    };
+    let Ok(reference) = crate::forge::pr_reads::Ref::from_payload(&payload) else {
+        return schema_error("Expected a pull request reference");
+    };
+    let cursor = payload["cursor"].as_str().filter(|c| !c.trim().is_empty());
+    match crate::forge::pr_checks::diff(&state, &reference, cursor).await {
+        Ok(result) => json_response(StatusCode::OK, result),
+        Err(error) => json_response(StatusCode::BAD_REQUEST, error),
     }
 }
 
