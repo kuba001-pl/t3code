@@ -390,24 +390,84 @@ fn context(cwd: &str, detail: &str) -> GitCommandError {
     }
 }
 
+/// `RepositoryHooks` for a push: "none" runs no hook; "approved-push" runs the repository's push
+/// hooks only while they are what the digest was taken from (`None`: nothing approved).
+#[derive(Clone, Debug)]
+pub enum HookPolicy {
+    None,
+    ApprovedPush(Option<String>),
+}
+
 tokio::task_local! {
-    /// Set around a push whose repository hooks must not run (`RepositoryHooks` "none").
-    pub static WITHOUT_HOOKS: bool;
+    /// Set around a push whose repository hooks are limited; unset runs them all.
+    pub static HOOKS: HookPolicy;
+}
+
+/// The driver's refusal when an approved push's hooks changed before it started.
+pub const HOOKS_CHANGED: &str =
+    "The repository's push hooks changed before the push started. Nothing was pushed.";
+
+/// `hookLimits` for a push: the hooks directory and the configured hooks turned off, or a
+/// refusal whose `cause` is the hooks as they are now.
+async fn hook_limits(
+    operation: &str,
+    cwd: &str,
+) -> Result<Option<(String, Vec<String>)>, GitCommandError> {
+    let Ok(policy) = HOOKS.try_with(Clone::clone) else {
+        return Ok(None);
+    };
+    let unreadable = |detail: String| GitCommandError::new(operation, "git", cwd, detail);
+    let none = |configured: &[super::push_hooks::ConfiguredHook]| {
+        Some((
+            "/dev/null".to_owned(),
+            configured.iter().map(|hook| hook.name.clone()).collect(),
+        ))
+    };
+    match policy {
+        HookPolicy::None => {
+            let configured = super::push_hooks::read_configured(cwd)
+                .await
+                .map_err(unreadable)?;
+            Ok(none(&configured))
+        }
+        HookPolicy::ApprovedPush(digest) => {
+            let read = super::push_hooks::read(cwd).await.map_err(unreadable)?;
+            let Some(run) = read.run else {
+                return Ok(none(&read.configured));
+            };
+            if Some(&run.digest) != digest.as_ref() {
+                return Err(GitCommandError {
+                    cause: Some(run.unapproved("")),
+                    ..GitCommandError::new(operation, "git", cwd, HOOKS_CHANGED)
+                });
+            }
+            let approved: Vec<&String> = run.commands.iter().map(|(name, _)| name).collect();
+            let off = read
+                .configured
+                .iter()
+                .filter(|hook| !approved.contains(&&hook.name))
+                .map(|hook| hook.name.clone())
+                .collect();
+            // The approved hooks run from where they were just read again.
+            Ok(Some((read.hooks_dir.display().to_string(), off)))
+        }
+    }
 }
 
 async fn push_git(operation: &str, cwd: &str, args: &[&str]) -> Result<(), GitCommandError> {
     let mut env = vec![("LANGUAGE".to_owned(), "C".to_owned())];
-    if WITHOUT_HOOKS.try_with(|off| *off).unwrap_or(false) {
-        env.extend([
-            ("GIT_CONFIG_COUNT".to_owned(), "1".to_owned()),
-            ("GIT_CONFIG_KEY_0".to_owned(), "core.hooksPath".to_owned()),
-            ("GIT_CONFIG_VALUE_0".to_owned(), "/dev/null".to_owned()),
-        ]);
+    let mut spawn_args: Vec<String> = Vec::new();
+    if let Some((hooks_path, off)) = hook_limits(operation, cwd).await? {
+        super::push_hooks::hooks_off_env(&off, &mut env);
+        spawn_args.push("-c".into());
+        spawn_args.push(format!("core.hooksPath={hooks_path}"));
     }
+    spawn_args.extend(args.iter().map(|a| (*a).to_owned()));
+    let args: Vec<&str> = spawn_args.iter().map(String::as_str).collect();
     driver::exec(
         operation,
         cwd,
-        args,
+        &args,
         Opts {
             timeout_ms: Some(u64::MAX / 4),
             env,

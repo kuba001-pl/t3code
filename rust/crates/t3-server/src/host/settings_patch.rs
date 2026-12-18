@@ -1001,6 +1001,73 @@ fn decode_struct(value: &mut Value, fields: &[(&str, Option<Value>)]) {
     object.extend(rest);
 }
 
+/// `McpServerName` (`agentTools.ts`)'s checks on the trimmed name, in order: every one it fails
+/// (a tool's parameters report them all; the settings patch, only the first).
+pub fn mcp_server_name_issues(raw: &str) -> Vec<String> {
+    let name = raw.trim();
+    let mut issues = Vec::new();
+    if name.is_empty() {
+        issues.push("Expected a non-blank string".to_owned());
+    }
+    if name.encode_utf16().count() > 48 {
+        issues.push("Expected a value with a length of at most 48".to_owned());
+    }
+    let mut chars = name.chars();
+    let pattern = chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+    if !pattern {
+        issues.push("Expected a string matching the RegExp ^[a-z][a-z0-9_-]*$".to_owned());
+    }
+    if matches!(name, "t3-code" | "t3-code-direct") {
+        issues.push(format!("\"{name}\" is reserved for T3 Code."));
+    }
+    issues
+}
+
+/// `McpServerName`: the trimmed name, or the first check it fails.
+fn decode_mcp_server_name(raw: &str) -> Result<&str, String> {
+    match mcp_server_name_issues(raw).into_iter().next() {
+        Some(issue) => Err(issue),
+        None => Ok(raw.trim()),
+    }
+}
+
+/// The patch's server names as `ServerSettingsPatch` decodes them: `mcpServers` keys are trimmed
+/// and a bad one fails the whole patch (the defect text Effect gives); a project's `mcpServers`
+/// (`ForwardCompatibleOptional`) with a bad name is dropped and otherwise kept as sent.
+pub fn decode_mcp_server_names(patch: &mut Map<String, Value>) -> Result<(), String> {
+    if let Some(Value::Object(servers)) = patch.get_mut("mcpServers") {
+        let mut decoded = Map::new();
+        for (key, value) in std::mem::take(servers) {
+            match decode_mcp_server_name(&key) {
+                Ok(name) => {
+                    decoded.insert(name.to_owned(), value);
+                }
+                Err(why) => {
+                    let at = serde_json::to_string(&key).unwrap_or_default();
+                    return Err(format!("{why}\n  at [\"patch\"][\"mcpServers\"][{at}]"));
+                }
+            }
+        }
+        *servers = decoded;
+    }
+    if let Some(Value::Object(projects)) = patch.get_mut("projectSettingsOverrides") {
+        for entry in projects.values_mut().filter_map(Value::as_object_mut) {
+            let readable = match entry.get("mcpServers") {
+                None => continue,
+                Some(Value::Object(servers)) => servers
+                    .iter()
+                    .all(|(key, value)| decode_mcp_server_name(key).is_ok() && value.is_object()),
+                Some(_) => false,
+            };
+            if !readable {
+                entry.remove("mcpServers");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn decode_mcp_server(server: &mut Value) {
     decode_struct(
         server,

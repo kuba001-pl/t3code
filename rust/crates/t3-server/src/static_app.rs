@@ -20,6 +20,11 @@ use crate::host::assets::serve::{http_date, matches_if_none_match, weak_file_eta
 const DEV_PROXIED_PATH_PREFIXES: [&str; 5] = ["/api", "/oauth", "/.well-known", "/ws", "/mcp"];
 const LOOPBACK_HOSTNAMES: [&str; 3] = ["127.0.0.1", "::1", "localhost"];
 
+/// An empty body of no declared size, so a HEAD answer carries no `content-length: 0`.
+fn empty_unsized() -> Body {
+    Body::from_stream(futures_util::stream::empty::<std::io::Result<Vec<u8>>>())
+}
+
 fn text(status: StatusCode, body: &'static str) -> Response {
     (status, [(header::CONTENT_TYPE, "text/plain")], body).into_response()
 }
@@ -147,7 +152,8 @@ fn unchanged(headers: &HeaderMap, etag: Option<&str>, modified_secs: Option<i64>
 
 pub async fn handle(State(state): State<SharedState>, request: Request) -> Response {
     if !matches!(*request.method(), Method::GET | Method::HEAD) {
-        return StatusCode::NOT_FOUND.into_response();
+        // Node's router answers an unmatched route with an empty body sent chunked.
+        return (StatusCode::NOT_FOUND, empty_unsized()).into_response();
     }
     // `requestUrl` parses as a WHATWG URL, which resolves `.`/`..` (and `%2e`) segments first.
     let pathname = url::Url::parse(&format!("http://x{}", request.uri().path())).map_or_else(
@@ -274,7 +280,7 @@ pub async fn handle(State(state): State<SharedState>, request: Request) -> Respo
         return builder
             .status(StatusCode::NOT_MODIFIED)
             .header(header::VARY, "Accept-Encoding")
-            .body(Body::empty())
+            .body(empty_unsized())
             .expect("static response");
     }
     let content_type = if is_html {

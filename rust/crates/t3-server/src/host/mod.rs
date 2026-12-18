@@ -11,8 +11,10 @@ pub mod host_resources;
 pub mod keybindings;
 pub mod lifecycle;
 pub mod local_servers;
+pub mod login_shell;
 pub mod mcp_gateway;
 pub mod relay_client;
+pub mod server_icons;
 pub mod settings;
 pub mod settings_patch;
 pub mod settings_secrets;
@@ -185,7 +187,8 @@ fn scopes(tag: &str, payload: &Value) -> Option<Vec<&'static str>> {
         | "server.getDatabaseStorage"
         | "server.getStorageCleanupReport"
         | "tools.list"
-        | "mcpGateway.servers" => vec![READ],
+        | "mcpGateway.servers"
+        | "mcpGateway.serverIcons" => vec![READ],
         "server.runStorageCleanup" | "server.upsertKeybinding" | "server.removeKeybinding" => {
             vec![SETTINGS_WRITE]
         }
@@ -266,8 +269,10 @@ async fn handle(
             let Some(patch) = payload.get("patch").and_then(Value::as_object) else {
                 return Err(die("Missing key\n  at [\"patch\"]"));
             };
+            let mut patch = patch.clone();
+            settings_patch::decode_mcp_server_names(&mut patch).map_err(die)?;
             let mutation = payload.get("providerInstanceMutation");
-            match host.settings.update(patch, mutation).await {
+            match host.settings.update(&patch, mutation).await {
                 Ok(next) => success(settings::update_result(
                     &next,
                     session.settings_client,
@@ -359,6 +364,9 @@ async fn handle(
             success(relay_client::resolve(&state.config.base_dir).await)
         }
         "mcpGateway.servers" => success(mcp_gateway::servers(&state.host.settings.get()).await),
+        "mcpGateway.serverIcons" => {
+            success(mcp_gateway::server_icons(&state.host.settings.get()).await)
+        }
         "tools.list" => match tools_list::list(state, payload).await {
             Ok(list) => success(list),
             Err(error) => fail(error),
@@ -646,8 +654,7 @@ async fn thread_handoff(state: &SharedState, tag: &str, payload: &Value) -> Repl
     }
 }
 
-/// The checks `SecretRequests.answer` makes before acting. Secret cards come only from an agent
-/// tool this server does not run yet, so a pending one belongs to a run no longer live here.
+/// `SecretRequests.answer`: the checks it makes, then the answer for a live run's pending card.
 async fn answer_secret_request(state: &SharedState, payload: &Value) -> Reply {
     let thread_id = payload
         .get("threadId")
@@ -711,20 +718,76 @@ async fn answer_secret_request(state: &SharedState, payload: &Value) -> Reply {
             }));
         }
         Ok(Some(None)) => "not_found",
-        Ok(Some(Some((_, run_id, node_id, actual_type, payload_json)))) => {
-            if actual_type != item_type || run_id.is_none() || node_id.is_none() {
+        Ok(Some(Some((owner, run_id, node_id, actual_type, payload_json)))) => {
+            if owner != thread_id
+                || actual_type != item_type
+                || run_id.is_none()
+                || node_id.is_none()
+            {
                 "not_found"
             } else {
                 let item: Value = serde_json::from_str(&payload_json).unwrap_or_default();
                 if item.get(status_key).and_then(Value::as_str) != Some("pending") {
                     "already_answered"
                 } else {
-                    "agent_stopped"
+                    let run_id = run_id.unwrap_or_default();
+                    match settle_secret_answer(state, &thread_id, &run_id, &item, payload).await {
+                        Ok(()) => return success(Value::Null),
+                        Err(reason) => reason,
+                    }
                 }
             }
         }
     };
     fail(json!({"_tag": error_tag, "reason": reason}))
+}
+
+/// A pending card's answer, while the run that asked is still live.
+async fn settle_secret_answer(
+    state: &SharedState,
+    thread_id: &str,
+    run_id: &str,
+    item: &Value,
+    payload: &Value,
+) -> Result<(), &'static str> {
+    let (tid, rid) = (thread_id.to_owned(), run_id.to_owned());
+    let (project_id, run) = state
+        .read(move |connection| {
+            use rusqlite::OptionalExtension;
+            let project: String = connection.query_row(
+                "SELECT project_id FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
+                [&tid],
+                |row| row.get(0),
+            )?;
+            let run: Option<String> = connection
+                .query_row(
+                    "SELECT payload_json FROM orchestration_v2_projection_runs WHERE run_id = ?1",
+                    [&rid],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok((project, run))
+        })
+        .await
+        .map_err(|_| "load_failed")?;
+    let status = run
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|run| run["status"].as_str().map(str::to_owned));
+    match status.as_deref() {
+        None | Some("completed" | "interrupted" | "failed" | "cancelled" | "rolled_back") => {
+            Err("agent_stopped")
+        }
+        Some(_) => {
+            crate::mcp::tools::secret::answer_locked(
+                state,
+                thread_id,
+                &project_id,
+                item,
+                &payload["answer"],
+            )
+            .await
+        }
+    }
 }
 
 #[cfg(test)]

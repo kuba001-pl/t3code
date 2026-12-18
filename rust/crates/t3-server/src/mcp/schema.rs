@@ -169,7 +169,11 @@ fn check_value(
     match schema["type"].as_str() {
         Some("string") => match value.as_str() {
             Some(text) => {
-                if text.trim().is_empty()
+                if rules.mcp_server_name.contains(&rule_path(path)) {
+                    for issue in crate::host::settings_patch::mcp_server_name_issues(text) {
+                        push(issues, path, issue);
+                    }
+                } else if text.trim().is_empty()
                     && !rules.non_blank.is_empty()
                     && rules.non_blank.contains(&rule_path(path))
                 {

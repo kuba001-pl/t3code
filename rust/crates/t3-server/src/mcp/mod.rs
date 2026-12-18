@@ -21,6 +21,7 @@ use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
 pub mod catalog;
+pub mod client_input;
 pub mod registry;
 pub mod schema;
 pub mod sessions;
@@ -127,6 +128,8 @@ pub struct Caller {
     pub direct_tools: bool,
     /// The origin this request reached.
     pub origin: Option<String>,
+    /// What the calling client can be asked through during this call.
+    pub input: client_input::InputSlot,
 }
 
 impl Caller {
@@ -145,6 +148,7 @@ impl Caller {
             exposure: None,
             direct_tools: false,
             origin: None,
+            input: client_input::InputSlot::default(),
         }
     }
 
@@ -171,6 +175,7 @@ impl Caller {
             exposure: None,
             direct_tools: false,
             origin: None,
+            input: client_input::InputSlot::default(),
         }
     }
 
@@ -237,7 +242,12 @@ const TOOLKITS: &[Toolkit] = &[crate::device::tools::TOOLKIT, tools::TOOLKIT];
 /// the tools each deferring provider session has loaded through `tool_search`.
 #[derive(Default)]
 pub struct McpState {
-    sessions: Mutex<HashSet<String>>,
+    /// Open sessions and the client capabilities each one's `initialize` gave.
+    sessions: Mutex<HashMap<String, OpenSession>>,
+    /// Server-to-client requests waiting for the client's reply.
+    pending: std::sync::Arc<client_input::Pending>,
+    /// `McpProviderSessions`' approval requests.
+    pub approvals: client_input::ApprovalRequests,
     forge: Mutex<HashMap<String, (Instant, bool)>>,
     loaded: Mutex<HashMap<String, HashSet<String>>>,
     /// Work this server's toolkits keep between calls (delegated tasks, scheduled tasks...).
@@ -286,17 +296,43 @@ pub fn routes() -> Router<SharedState> {
     Router::new().route(MCP_PATH, post(handle).get(no_stream).delete(end_session))
 }
 
-/// No server-initiated stream is offered.
-async fn no_stream() -> Response {
-    StatusCode::METHOD_NOT_ALLOWED.into_response()
+/// No standalone server-initiated stream is offered: requests to the client ride on the stream
+/// answering the call that asks them.
+async fn no_stream(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    if headers.contains_key(header::ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Err(response) = authenticate(&state, &headers).await {
+        return response;
+    }
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [(header::ALLOW, "POST, DELETE")],
+    )
+        .into_response()
 }
 
+/// `allowSessionTermination`: DELETE ends a known session and leaves its requests unanswered.
 async fn end_session(State(state): State<SharedState>, headers: HeaderMap) -> Response {
-    if let Some(id) = read_header(&headers, "mcp-session-id") {
-        locked(&state.mcp.sessions).remove(id.trim());
+    if headers.contains_key(header::ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
     }
-    StatusCode::ACCEPTED.into_response()
+    if let Err(response) = authenticate(&state, &headers).await {
+        return response;
+    }
+    let Some(id) = read_header(&headers, "mcp-session-id").map(str::trim) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if locked(&state.mcp.sessions).remove(id).is_none() {
+        return session_error(&Value::Null, StatusCode::NOT_FOUND, UNKNOWN_SESSION, None);
+    }
+    state.mcp.pending.end_session(id);
+    StatusCode::NO_CONTENT.into_response()
 }
+
+const UNKNOWN_SESSION: &str = "Unknown or expired MCP-Session-Id; send initialize without an MCP-Session-Id header to start a new session";
+const SESSION_REQUIRED: &str =
+    "MCP-Session-Id header is required; send initialize to start a session";
 
 fn unauthorized(presented: bool) -> Response {
     let challenge = if presented {
@@ -512,6 +548,108 @@ fn session_error(id: &Value, status: StatusCode, message: &str, tag: Option<&str
         .into_response()
 }
 
+/// An open session: the protocol its `initialize` settled and the client capabilities it gave.
+struct OpenSession {
+    protocol: &'static str,
+    capabilities: Value,
+}
+
+/// `_meta` keys of the sessionless protocol.
+const PROTOCOL_META: &str = "io.modelcontextprotocol/protocolVersion";
+const CAPABILITIES_META: &str = "io.modelcontextprotocol/clientCapabilities";
+const SERVER_INFO_META: &str = "io.modelcontextprotocol/serverInfo";
+/// `HEADER_MISMATCH_ERROR_CODE` / `UNSUPPORTED_PROTOCOL_VERSION_ERROR_CODE`.
+const HEADER_MISMATCH: i64 = -32020;
+const UNSUPPORTED_PROTOCOL: i64 = -32022;
+
+fn rejected(id: &Value, status: StatusCode, error: Value) -> Response {
+    (
+        status,
+        axum::Json(json!({"jsonrpc": "2.0", "id": id, "error": error})),
+    )
+        .into_response()
+}
+
+fn with_protocol(mut response: Response, protocol: &str) -> Response {
+    if let Ok(value) = HeaderValue::from_str(protocol) {
+        response.headers_mut().insert("mcp-protocol-version", value);
+    }
+    response
+}
+
+/// `decodeRoutingHeader`: printable ASCII as is, or `=?base64?...?=` UTF-8.
+fn decode_routing_header(value: &str) -> Option<String> {
+    match value
+        .strip_prefix("=?base64?")
+        .and_then(|rest| rest.strip_suffix("?="))
+    {
+        Some(encoded) => base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok()),
+        None => value
+            .chars()
+            .all(|c| c == '\t' || (' '..='~').contains(&c))
+            .then(|| value.to_owned()),
+    }
+}
+
+/// `selectHttpProtocol`'s checks for a sessionless request, in its order.
+fn check_stateless(headers: &HeaderMap, message: &Value) -> Result<(), (StatusCode, Value)> {
+    let mismatch = |message: &str| {
+        Err((
+            StatusCode::BAD_REQUEST,
+            json!({"code": HEADER_MISMATCH, "message": message}),
+        ))
+    };
+    let invalid = |message: &str| {
+        Err((
+            StatusCode::BAD_REQUEST,
+            json!({"code": -32602, "message": message}),
+        ))
+    };
+    let Some(version) = read_header(headers, "mcp-protocol-version") else {
+        return mismatch("MCP-Protocol-Version header is required");
+    };
+    let method = message.get("method").and_then(Value::as_str);
+    let cancellation = method == Some("notifications/cancelled") && message.get("id").is_none();
+    let meta = message["params"]
+        .get("_meta")
+        .filter(|meta| meta.is_object());
+    let claim = meta.and_then(|meta| meta.get(PROTOCOL_META));
+    if !cancellation && !claim.is_some_and(Value::is_string) {
+        return invalid("Required request metadata is missing");
+    }
+    if (!cancellation || claim.is_some()) && claim.and_then(Value::as_str) != Some(version) {
+        return mismatch("MCP-Protocol-Version header does not match request metadata");
+    }
+    if !cancellation && !meta.is_some_and(|meta| meta[CAPABILITIES_META].is_object()) {
+        return invalid(&format!("{CAPABILITIES_META} request metadata is required"));
+    }
+    if version != STATELESS_PROTOCOL {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({
+                "code": UNSUPPORTED_PROTOCOL,
+                "message": format!("Unsupported protocol version '{version}'"),
+                "data": {"supported": PROTOCOL_VERSIONS, "requested": version},
+            }),
+        ));
+    }
+    let Some(method) = method.filter(|method| read_header(headers, "mcp-method") == Some(*method))
+    else {
+        return mismatch("Mcp-Method header does not match request method");
+    };
+    if method == "tools/call" || method == "prompts/get" {
+        let name = message["params"]["name"].as_str();
+        let header = read_header(headers, "mcp-name").and_then(decode_routing_header);
+        if name.is_none() || header.as_deref() != name {
+            return mismatch("Mcp-Name header does not match request parameters");
+        }
+    }
+    Ok(())
+}
+
 async fn handle(State(state): State<SharedState>, headers: HeaderMap, body: String) -> Response {
     // The transport admits no browser origin; refuse it before credentials, as the spec asks.
     if headers.contains_key(header::ORIGIN) {
@@ -524,21 +662,110 @@ async fn handle(State(state): State<SharedState>, headers: HeaderMap, body: Stri
     let Ok(message) = serde_json::from_str::<Value>(&body) else {
         return rpc_error(&Value::Null, -32700, "Parse error");
     };
-    let Some(method) = message.get("method").and_then(Value::as_str) else {
-        return rpc_error(&Value::Null, -32600, "Invalid Request");
-    };
-    let Some(id) = message.get("id").cloned() else {
-        // A notification (`notifications/initialized`, cancellations): nothing to answer.
-        return StatusCode::ACCEPTED.into_response();
-    };
+    let id = message.get("id").cloned();
+    let reply_id = id
+        .clone()
+        .filter(|id| id.is_string() || id.is_number())
+        .unwrap_or(Value::Null);
+    let method = message.get("method").and_then(Value::as_str);
     let params = message.get("params").cloned().unwrap_or(Value::Null);
-    if method == "initialize" {
+    let protocol_header = read_header(&headers, "mcp-protocol-version");
+    let claimed = params
+        .get("_meta")
+        .is_some_and(|meta| meta.get(PROTOCOL_META).is_some());
+    let is_initialize = method == Some("initialize") && reply_id != Value::Null;
+    let stateless = claimed || (!is_initialize && protocol_header == Some(STATELESS_PROTOCOL));
+    let is_response = method.is_none()
+        && id
+            .as_ref()
+            .is_some_and(|id| !id.is_object() && !id.is_array() && !id.is_boolean())
+        && message.get("result").is_some() != message.get("error").is_some();
+
+    if stateless {
+        if let Err((status, error)) = check_stateless(&headers, &message) {
+            return rejected(&reply_id, status, error);
+        }
+        let (Some(method), Some(id)) = (method, id) else {
+            // Notifications (and stray replies) need no answer here.
+            return StatusCode::ACCEPTED.into_response();
+        };
+        if method != "tools/list" && method != "tools/call" {
+            return rejected(
+                &reply_id,
+                StatusCode::NOT_FOUND,
+                json!({"code": -32601, "message": format!("Method not found: {method}"), "_tag": "MethodNotFound"}),
+            );
+        }
+        with_request_flags(&state, &headers, &mut caller).await;
+        let meta = &params["_meta"];
+        let input = std::sync::Arc::new(client_input::ClientInput {
+            capabilities: meta[CAPABILITIES_META].clone(),
+            responses: params["inputResponses"].as_object().cloned(),
+            request_state: params["requestState"].as_str().map(str::to_owned),
+            ..Default::default()
+        });
+        caller.input = client_input::InputSlot(Some(input), None);
+        let server_info = json!({"name": "T3 Code", "version": SERVER_INFO_VERSION});
+        let result = match answer_request(&state, &caller, method, &params).await {
+            Ok(result) => result,
+            Err((code, message)) => return rpc_error(&id, code, message),
+        };
+        if let Some(request) = caller.input.take_request() {
+            let mut answer = serde_json::Map::new();
+            answer.insert("_meta".into(), json!({SERVER_INFO_META: server_info}));
+            answer.insert("resultType".into(), json!("input_required"));
+            if let Value::Object(request) = request {
+                answer.extend(request);
+            }
+            return rpc_result(&id, Value::Object(answer));
+        }
+        let mut answer = serde_json::Map::new();
+        let mut meta = serde_json::Map::new();
+        meta.insert(SERVER_INFO_META.into(), server_info);
+        let Value::Object(result) = result else {
+            return rpc_result(&id, result);
+        };
+        if let Some(Value::Object(own)) = result.get("_meta") {
+            meta.extend(own.clone());
+        }
+        answer.insert("_meta".into(), Value::Object(meta));
+        answer.insert("resultType".into(), json!("complete"));
+        if method == "tools/list" {
+            answer.insert("ttlMs".into(), json!(0));
+            answer.insert("cacheScope".into(), json!("private"));
+        }
+        answer.extend(result.into_iter().filter(|(key, _)| key != "_meta"));
+        return rpc_result(&id, Value::Object(answer));
+    }
+
+    let session = read_header(&headers, "mcp-session-id").map(str::trim);
+    let open = session.and_then(|session| {
+        locked(&state.mcp.sessions)
+            .get(session)
+            .map(|open| (open.protocol, open.capabilities.clone()))
+    });
+    if session.is_some() && open.is_none() {
+        return session_error(&reply_id, StatusCode::NOT_FOUND, UNKNOWN_SESSION, None);
+    }
+    if method.is_none() && !is_response {
+        return rpc_error(&Value::Null, -32600, "Invalid Request");
+    }
+    if is_initialize {
+        if session.is_some() {
+            return session_error(
+                &reply_id,
+                StatusCode::BAD_REQUEST,
+                "initialize must not include an MCP-Session-Id header",
+                Some("InvalidRequest"),
+            );
+        }
         let asked = params.get("protocolVersion").and_then(Value::as_str);
-        let version = asked
-            .filter(|v| PROTOCOL_VERSIONS.contains(v))
+        let version = PROTOCOL_VERSIONS
+            .into_iter()
+            .find(|v| asked == Some(*v))
             .unwrap_or(PROTOCOL_VERSIONS[0]);
         let mut response = rpc_result(
-            &id,
+            &reply_id,
             json!({
                 "protocolVersion": version,
                 "capabilities": {"logging": {}, "tools": {"listChanged": true}, "completions": {}},
@@ -546,63 +773,172 @@ async fn handle(State(state): State<SharedState>, headers: HeaderMap, body: Stri
             }),
         );
         let session = uuid::Uuid::new_v4().to_string();
-        locked(&state.mcp.sessions).insert(session.clone());
+        locked(&state.mcp.sessions).insert(
+            session.clone(),
+            OpenSession {
+                protocol: version,
+                capabilities: params.get("capabilities").cloned().unwrap_or(Value::Null),
+            },
+        );
         if let Ok(value) = HeaderValue::from_str(&session) {
             response.headers_mut().insert("mcp-session-id", value);
         }
-        if let Ok(value) = HeaderValue::from_str(version) {
-            response.headers_mut().insert("mcp-protocol-version", value);
-        }
-        return response;
+        return with_protocol(response, version);
     }
-    let stateless = read_header(&headers, "mcp-protocol-version") == Some(STATELESS_PROTOCOL);
-    if !stateless {
-        match read_header(&headers, "mcp-session-id").map(str::trim) {
-            None => {
-                return session_error(
-                    &id,
-                    StatusCode::BAD_REQUEST,
-                    "MCP-Session-Id header is required; send initialize to start a session",
-                    Some("InvalidRequest"),
-                );
-            }
-            Some(session) if !locked(&state.mcp.sessions).contains(session) => {
-                return session_error(
-                    &id,
-                    StatusCode::NOT_FOUND,
-                    "Unknown or expired MCP-Session-Id; send initialize without an MCP-Session-Id header to start a new session",
-                    None,
-                );
-            }
-            Some(_) => {}
+    let (Some(session), Some((protocol, capabilities))) = (session, open) else {
+        return session_error(
+            &reply_id,
+            StatusCode::BAD_REQUEST,
+            SESSION_REQUIRED,
+            Some("InvalidRequest"),
+        );
+    };
+    let accepted = || {
+        (
+            StatusCode::ACCEPTED,
+            [(header::CONTENT_TYPE, "application/json")],
+        )
+            .into_response()
+    };
+    if is_response {
+        // The client's reply to an `elicitation/create` this server sent mid-call.
+        if let Some(id) = &id {
+            state.mcp.pending.answer(session, id, message.clone());
         }
+        return accepted();
     }
+    let (Some(method), Some(id)) = (method, id) else {
+        return with_protocol(accepted(), protocol);
+    };
     with_request_flags(&state, &headers, &mut caller).await;
+    if method == "tools/call" {
+        return session_call(state, caller, session, protocol, capabilities, id, params).await;
+    }
+    let response = match answer_request(&state, &caller, method, &params).await {
+        Ok(result) => rpc_result(&id, result),
+        Err((code, message)) => rpc_error(&id, code, message),
+    };
+    with_protocol(response, protocol)
+}
+
+/// A request's result, or its JSON-RPC error code and message.
+async fn answer_request(
+    state: &SharedState,
+    caller: &Caller,
+    method: &str,
+    params: &Value,
+) -> Result<Value, (i64, String)> {
     match method {
-        "ping" => rpc_result(&id, json!({})),
+        "ping" => Ok(json!({})),
         "tools/list" => {
-            let tools: Vec<Value> = tools_for(&caller)
-                .filter(|tool| listed(&state, &caller, &tool.name))
+            let tools: Vec<Value> = tools_for(caller)
+                .filter(|tool| listed(state, caller, &tool.name))
                 .map(|tool| tool.tool.clone())
                 .collect();
-            rpc_result(&id, json!({"tools": tools}))
+            Ok(json!({"tools": tools}))
         }
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
-                return rpc_error(&id, -32602, "Invalid method parameters");
+                return Err((-32602, "Invalid method parameters".into()));
             };
             let args = match params.get("arguments") {
                 None | Some(Value::Null) => json!({}),
                 Some(args @ Value::Object(_)) => args.clone(),
-                Some(_) => return rpc_error(&id, -32602, "Invalid method parameters"),
+                Some(_) => return Err((-32602, "Invalid method parameters".into())),
             };
-            match call_tool(&state, &caller, name, args).await {
-                Ok(result) => rpc_result(&id, result),
-                Err(message) => rpc_error(&id, -32602, message),
+            call_tool(state, caller, name, args)
+                .await
+                .map_err(|message| (-32602, message))
+        }
+        _ => Err((-32601, format!("Method not found: {method}"))),
+    }
+}
+
+/// Aborts a call's task once nothing waits for its answer (the client went away).
+struct CallTask(tokio::task::JoinHandle<Value>);
+
+impl Drop for CallTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn sse_event(message: &Value) -> Result<String, std::convert::Infallible> {
+    Ok(format!("data: {message}\n\n"))
+}
+
+/// A session's `tools/call`: a JSON answer, unless the tool asks the client something first; then
+/// the answer is an event stream carrying those requests and, last, the call's result.
+async fn session_call(
+    state: SharedState,
+    mut caller: Caller,
+    session: &str,
+    protocol: &'static str,
+    capabilities: Value,
+    id: Value,
+    params: Value,
+) -> Response {
+    let (outgoing, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    caller.input = client_input::InputSlot(
+        Some(std::sync::Arc::new(client_input::ClientInput {
+            capabilities,
+            session: Some(client_input::SessionAsker {
+                outgoing,
+                pending: state.mcp.pending.clone(),
+            }),
+            ..Default::default()
+        })),
+        Some(session.to_owned()),
+    );
+    let mut task = CallTask(tokio::spawn(async move {
+        let answer = answer_request(&state, &caller, "tools/call", &params).await;
+        match answer {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Err((code, message)) => {
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
             }
         }
-        _ => rpc_error(&id, -32601, format!("Method not found: {method}")),
-    }
+    }));
+    let first = tokio::select! {
+        biased;
+        done = &mut task.0 => {
+            let message = done.unwrap_or_else(|_| json!({
+                "jsonrpc": "2.0", "id": Value::Null,
+                "error": {"code": -32603, "message": "Internal error"},
+            }));
+            return with_protocol(rpc_message(&message), protocol);
+        }
+        Some(first) = requests.recv() => first,
+    };
+    let events = futures_util::stream::unfold(
+        (Some(first), requests, task, false),
+        |(first, mut requests, mut task, finished)| async move {
+            if let Some(first) = first {
+                return Some((sse_event(&first), (None, requests, task, false)));
+            }
+            if finished {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                Some(request) = requests.recv() => {
+                    Some((sse_event(&request), (None, requests, task, false)))
+                }
+                done = &mut task.0 => {
+                    let message = done.ok()?;
+                    Some((sse_event(&message), (None, requests, task, true)))
+                }
+            }
+        },
+    );
+    with_protocol(
+        (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            axum::body::Body::from_stream(events),
+        )
+            .into_response(),
+        protocol,
+    )
 }
 
 /// Tools declared with the default `failureMode: "error"`: Effect's `McpServer` sends their
@@ -931,7 +1267,9 @@ async fn run_tool(
     let args = Value::Object(fields);
     for toolkit in TOOLKITS.iter().filter(|toolkit| (toolkit.enabled)(caller)) {
         if let Some(result) = (toolkit.call)(state, caller, name, args.clone()).await {
-            note_failure(caller, name, &result);
+            if !caller.input.has_request() {
+                note_failure(caller, name, &result);
+            }
             return Ok(tool_result(name, result));
         }
     }

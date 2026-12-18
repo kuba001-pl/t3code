@@ -217,13 +217,19 @@ pub async fn update_preferences(state: &SharedState, caller: &Caller, args: &Val
     ok(preferences(&saved))
 }
 
+/// Whether a saved value is there: settings keep a sensitive one in the secret store and read
+/// back only its redacted marker.
+fn holds_value(variable: &Value) -> bool {
+    variable["valueRedacted"] == true || variable["value"].as_str().is_some_and(|v| !v.is_empty())
+}
+
 /// A variable as the view shows it: a secret only as `{ stored }`.
 fn variable_values(variables: &Value) -> Value {
     let mut out = Map::new();
     for variable in variables.as_array().into_iter().flatten() {
         let name = str_field(variable, "name").unwrap_or_default().to_owned();
         let value = if variable["sensitive"] == true {
-            json!({"stored": variable["value"].as_str().is_some_and(|v| !v.is_empty())})
+            json!({"stored": holds_value(variable)})
         } else {
             variable["value"].clone()
         };
@@ -257,7 +263,7 @@ fn servers_view(servers: Option<&Value>) -> Value {
                 let mut shown = json!({"clientId": oauth["clientId"]});
                 if let Some(secret) = oauth.get("clientSecret").filter(|s| !s.is_null()) {
                     shown["clientSecret"] = if secret["sensitive"] == true {
-                        json!({"stored": secret["value"].as_str().is_some_and(|v| !v.is_empty())})
+                        json!({"stored": holds_value(secret)})
                     } else {
                         secret["value"].clone()
                     };
@@ -299,6 +305,7 @@ pub async fn read_servers(state: &SharedState, caller: &Caller, args: &Value) ->
 
 /// `mcpServerConfig`: the saved form of a server a tool call describes.
 fn server_config(
+    secrets: &std::path::Path,
     server: &Value,
     existing: Option<&Value>,
     project_id: Option<&str>,
@@ -334,7 +341,7 @@ fn server_config(
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|v| v["sensitive"] == true && v["value"].as_str().is_some_and(|s| !s.is_empty()))
+        .filter(|v| v["sensitive"] == true && holds_value(v))
         .filter_map(|v| str_field(v, "name"))
         .collect(),
         _ => Vec::new(),
@@ -359,9 +366,7 @@ fn server_config(
     let stored_oauth_secret = transport.is_some_and(|t| {
         t["type"] == "http"
             && t["oauth"]["clientSecret"]["sensitive"] == true
-            && t["oauth"]["clientSecret"]["value"]
-                .as_str()
-                .is_some_and(|v| !v.is_empty())
+            && holds_value(&t["oauth"]["clientSecret"])
     });
     if let Some(secret) = oauth_secret.filter(|s| !s.is_string()) {
         if secret.get("stored").is_some() && !stored_oauth_secret {
@@ -373,11 +378,10 @@ fn server_config(
             ));
         }
     }
-    let consume = |_: &Value| -> Result<String, Value> {
-        Err(failure(
-            "orchestration_error",
-            "Secret requests are not available on this server yet.",
-        ))
+    let consume = |secret: &Value| -> Result<String, Value> {
+        let secret_ref = secret["secretRef"].as_str().unwrap_or_default();
+        super::secret::consume(secrets, secret_ref, project_id.unwrap_or_default())
+            .map_err(|reason| invalid(super::secret::failure_message(reason)))
     };
     let mut variables = Vec::new();
     for (name, value) in &entries {
@@ -433,6 +437,7 @@ fn server_config(
 
 /// `projectServerEntry`: its own server, or with only `enabled`, a switch on the environment's.
 fn project_server_entry(
+    secrets: &std::path::Path,
     server: &Value,
     existing: Option<&Value>,
     inherited: Option<&Value>,
@@ -440,7 +445,7 @@ fn project_server_entry(
 ) -> Result<Value, Value> {
     let given = |key: &str| server.get(key).is_some_and(|v| !v.is_null());
     if given("command") || given("url") {
-        return server_config(server, existing, project_id);
+        return server_config(secrets, server, existing, project_id);
     }
     if given("args") || given("env") || given("headers") {
         return Err(invalid(
@@ -478,6 +483,7 @@ pub async fn update_server(state: &SharedState, caller: &Caller, args: &Value) -
         let entry = match server {
             None => None,
             Some(server) => Some(project_server_entry(
+                &state.config.secrets_dir(),
                 server,
                 servers.and_then(|s| s.get(&name)),
                 current.get("mcpServers").and_then(|s| s.get(&name)),
@@ -515,6 +521,7 @@ pub async fn update_server(state: &SharedState, caller: &Caller, args: &Value) -
     let config = match server {
         None => Value::Null,
         Some(server) => server_config(
+            &state.config.secrets_dir(),
             server,
             current.get("mcpServers").and_then(|s| s.get(&name)),
             caller_project.as_deref(),
