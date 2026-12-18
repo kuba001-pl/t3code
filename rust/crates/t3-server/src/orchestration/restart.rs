@@ -802,13 +802,16 @@ pub async fn continue_restarted_run(
         })
         .await
         .map_err(|error| error.to_string())?;
-    let Some(continuation) = decided else {
-        return Ok(());
-    };
-    Box::pin(orchestrator.dispatch_server_json(continuation.command))
-        .await
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+    if let Some(continuation) = decided {
+        Box::pin(orchestrator.dispatch_server_json(continuation.command))
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    // Declined child continuations still owe parent results; existing continuation runs settle
+    // them instead (`recoverDelegatedTask` with `sourceRunId`).
+    let source = str_field(request, "sourceRunId").unwrap_or_default();
+    Box::pin(orchestrator.finalize_child(thread_id, Some(source))).await;
+    Ok(())
 }
 
 /// The `message.dispatch` guard for a continuation (`dispatchMessage`): one that is stale (its
@@ -837,4 +840,83 @@ pub fn stale_continuation(
                 && !cancelled_before_start(run)
                 && ran_after(run, source)
         }))
+}
+
+fn thread_ids(connection: &Connection, sql: &str) -> rusqlite::Result<Vec<String>> {
+    let mut statement = connection.prepare(sql)?;
+    let mut ids: Vec<String> = statement
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    ids.dedup();
+    Ok(ids)
+}
+
+/// `getRecoveryThreadIds("subagent-results")`: app-owned delegated children whose task ended
+/// without its result reaching the parent.
+pub fn subagent_result_threads(connection: &Connection) -> rusqlite::Result<Vec<String>> {
+    thread_ids(
+        connection,
+        "SELECT child.thread_id FROM orchestration_v2_projection_threads AS child
+         WHERE CASE WHEN json_valid(child.payload_json) THEN
+           json_extract(child.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+           AND json_extract(child.payload_json, '$.lineage.parentThreadId') IS NOT NULL
+           AND json_extract(child.payload_json, '$.forkedFrom.type') = 'node'
+           ELSE 0 END
+           AND (EXISTS (
+             SELECT 1 FROM orchestration_v2_projection_runs AS requested
+             JOIN orchestration_v2_projection_subagents AS task
+               ON task.subagent_id = json_extract(requested.payload_json, '$.delegatedTaskId')
+             WHERE requested.thread_id = child.thread_id
+               AND requested.status IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
+               AND task.child_thread_id = child.thread_id
+               AND json_extract(task.payload_json, '$.origin') = 'app_owned'
+               AND json_extract(task.payload_json, '$.result') IS NULL
+           ) OR (
+             (SELECT status FROM orchestration_v2_projection_runs
+              WHERE thread_id = child.thread_id
+                AND NOT (status = 'queued' AND json_extract(payload_json, '$.queueHeld') IS 1)
+              ORDER BY ordinal DESC LIMIT 1
+             ) IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
+             AND NOT EXISTS (
+               SELECT 1 FROM orchestration_v2_projection_context_transfers
+               WHERE source_thread_id = child.thread_id
+                 AND target_thread_id = json_extract(child.payload_json, '$.lineage.parentThreadId')
+                 AND type = 'subagent_result'
+           )))",
+    )
+}
+
+/// `getRecoveryThreadIds("delegated-completions")`: threads with a reserved completion wake.
+pub fn delegated_completion_threads(connection: &Connection) -> rusqlite::Result<Vec<String>> {
+    thread_ids(
+        connection,
+        "SELECT DISTINCT thread_id FROM orchestration_v2_projection_runs
+         WHERE CASE WHEN json_valid(payload_json)
+           THEN json_type(payload_json, '$.delegatedCompletion.delivery') = 'object'
+           ELSE 0 END
+         ORDER BY thread_id",
+    )
+}
+
+/// The ended runs that carried a thread's current completion wakes; only these settle a cohort.
+pub fn terminal_delivery_runs(connection: &Connection, thread_id: &str) -> rusqlite::Result<Vec<String>> {
+    let runs = payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ?1
+         ORDER BY ordinal",
+        thread_id,
+    )?;
+    let open: HashSet<&str> = runs
+        .iter()
+        .filter_map(|run| str_field(&run["delegatedCompletion"]["delivery"], "messageId"))
+        .collect();
+    Ok(runs
+        .iter()
+        .filter(|run| {
+            super::delivery::task_terminal_status(str_field(run, "status").unwrap_or_default())
+                .is_some()
+                && str_field(run, "userMessageId").is_some_and(|id| open.contains(id))
+        })
+        .filter_map(|run| str_field(run, "id").map(str::to_owned))
+        .collect())
 }

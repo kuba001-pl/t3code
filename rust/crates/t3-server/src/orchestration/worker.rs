@@ -383,6 +383,28 @@ pub fn reconcile(
             .iter()
             .filter_map(|run| str_field(run, "id").map(str::to_owned))
             .collect();
+        // Delegated task rows, items and nodes stay open: the child settles them.
+        let tasks = super::delegation::subagents(connection, &thread_id).unwrap_or_default();
+        let app_owned = |task: &Value| {
+            task["origin"] == "app_owned"
+                && (!task["childThreadId"].is_null() || task.get("remoteChild").is_some())
+        };
+        let mut delegated_nodes: std::collections::HashSet<String> = tasks
+            .iter()
+            .filter(|task| app_owned(task))
+            .filter_map(|task| str_field(task, "id").map(str::to_owned))
+            .collect();
+        for item in payloads(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = ?1 AND type = 'subagent' AND status IN ('pending', 'running', 'waiting')",
+            &thread_id,
+        )? {
+            if super::background_note::is_app_owned_delegation(&item)
+                && let Some(id) = str_field(&item, "subagentId")
+            {
+                delegated_nodes.insert(id.to_owned());
+            }
+        }
         for run in runs {
             let run_id = str_field(&run, "id").unwrap_or_default().to_owned();
             let instance = str_field(&run, "providerInstanceId").map(str::to_owned);
@@ -415,7 +437,10 @@ pub fn reconcile(
                 &run_id,
             )? {
                 let id = str_field(&node, "id").map(str::to_owned);
-                if id.as_ref().is_some_and(|id| message_nodes.contains(id)) {
+                if id
+                    .as_ref()
+                    .is_some_and(|id| message_nodes.contains(id) || delegated_nodes.contains(id))
+                {
                     continue;
                 }
                 events.push(tag(
@@ -457,6 +482,19 @@ pub fn reconcile(
                 if node
                     .as_ref()
                     .is_some_and(|node| message_nodes.contains(node))
+                    || super::background_note::is_app_owned_delegation(&item)
+                    // Link, feedback and handoff cards wait on the user and answer by message.
+                    || matches!(
+                        str_field(&item, "type"),
+                        Some("link_request" | "feedback_request" | "handoff_request")
+                    )
+                    // The orchestrator queues a steer the provider never reported reading.
+                    || (item["type"] == "user_message"
+                        && item["status"] == "pending"
+                        && matches!(
+                            str_field(&item, "inputIntent"),
+                            Some("steer" | "promoted_queued_to_steer")
+                        ))
                 {
                     continue;
                 }
@@ -510,6 +548,32 @@ pub fn reconcile(
                 ),
                 root.as_deref(),
             ));
+        }
+        // Blocking waits die with their turn; child results wake the parent's continuation as
+        // async tasks.
+        for mut task in tasks {
+            let Some(run_id) = str_field(&task, "runId").map(str::to_owned) else {
+                continue;
+            };
+            if task["origin"] != "app_owned"
+                || !cut_runs.contains(&run_id)
+                || task["completionWake"] != "settled_only"
+                || !super::delivery::work_active(str_field(&task, "status").unwrap_or_default())
+            {
+                continue;
+            }
+            let node = str_field(&task, "id").map(str::to_owned);
+            let driver = str_field(&task, "driver").map(str::to_owned);
+            let instance = str_field(&task, "providerInstanceId").map(str::to_owned);
+            task["completionWake"] = json!("always");
+            task["updatedAt"] = json!(now);
+            events.push(
+                Event::new(&thread_id, "subagent.updated", &now, task)
+                    .run(Some(&run_id))
+                    .node(node.as_deref())
+                    .driver(driver.as_deref())
+                    .instance(instance.as_deref()),
+            );
         }
         events.extend(lost.cancel_stale_items(connection, &thread_id, &cut_runs, &now)?);
         for mut provider_thread in payloads(

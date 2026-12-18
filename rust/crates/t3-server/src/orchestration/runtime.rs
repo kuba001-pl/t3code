@@ -44,6 +44,7 @@ impl Orchestrator {
             .write_raw(|connection| Ok((worker::recover(connection)?, None)))
             .await?;
         self.reconcile(worker::Trigger::Startup).await;
+        self.recover_delegated_tasks().await;
         tokio::spawn(worker::run(self.clone()));
         tokio::spawn(self.clone().react_to_delegation());
         Ok(())
@@ -623,8 +624,44 @@ impl Orchestrator {
                     .unwrap_or_default()
                     .to_owned();
                 self.settle_wake(thread_id, &run_id).await;
-                self.finalize_child(thread_id).await;
+                self.finalize_child(thread_id, None).await;
             }
+        }
+    }
+
+    /// `recoverDelegatedTasks`: results and completion wakes the last process ended before
+    /// delivering are delivered now.
+    async fn recover_delegated_tasks(&self) {
+        let children = self
+            .engine
+            .read(super::restart::subagent_result_threads)
+            .await
+            .unwrap_or_else(|error| {
+                eprintln!("recovery: failed to read app-owned subagents: {error}");
+                Vec::new()
+            });
+        for child in children {
+            self.finalize_child(&child, None).await;
+        }
+        let threads = self
+            .engine
+            .read(super::restart::delegated_completion_threads)
+            .await
+            .unwrap_or_else(|error| {
+                eprintln!("recovery: failed to read delegated completion deliveries: {error}");
+                Vec::new()
+            });
+        for thread_id in threads {
+            let id = thread_id.clone();
+            let ended = self
+                .engine
+                .read(move |connection| super::restart::terminal_delivery_runs(connection, &id))
+                .await
+                .unwrap_or_default();
+            for run_id in ended {
+                self.settle_wake(&thread_id, &run_id).await;
+            }
+            self.offer_wakes(&thread_id).await;
         }
     }
 
@@ -650,7 +687,7 @@ impl Orchestrator {
 
     /// `syncDelegatedParentTask`: under the parent's lock, then the finished delegate's session
     /// is released and the parent's wake offered.
-    async fn finalize_child(&self, child_id: &str) {
+    pub(super) async fn finalize_child(&self, child_id: &str, settled_continuation_of: Option<&str>) {
         let id = child_id.to_owned();
         let parent = self
             .engine
@@ -671,7 +708,12 @@ impl Orchestrator {
         let id = child_id.to_owned();
         let finalized = self
             .engine
-            .read(move |connection| Ok(super::delivery::finalize(connection, &id)))
+            .read({
+                let settled = settled_continuation_of.map(str::to_owned);
+                move |connection| {
+                    Ok(super::delivery::finalize(connection, &id, settled.as_deref()))
+                }
+            })
             .await;
         let finalized = match finalized {
             Ok(Ok(Some(finalized))) => finalized,

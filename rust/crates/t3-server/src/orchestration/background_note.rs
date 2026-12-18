@@ -193,7 +193,7 @@ pub fn latest_started_run<'a>(runs: &'a [Value], provider_thread_id: &str) -> Op
 
 const BACKGROUND_TYPES: &str = "('command_execution', 'dynamic_tool', 'subagent')";
 
-fn is_app_owned_delegation(item: &Value) -> bool {
+pub fn is_app_owned_delegation(item: &Value) -> bool {
     item["type"] == "subagent"
         && item["origin"] == "app_owned"
         && (!item["childThreadId"].is_null() || item.get("remoteChild").is_some())
