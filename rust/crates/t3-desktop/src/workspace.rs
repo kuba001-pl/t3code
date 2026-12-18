@@ -5,7 +5,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyView, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, StyleRefinement, Styled,
-    Window, div, px, svg,
+    Window, div, px,
 };
 
 use crate::assets::UI_FONT;
@@ -15,7 +15,7 @@ use crate::right_panel::RightPanel;
 use crate::session::{Connection, Selection, Session};
 use crate::sidebar::Sidebar;
 use crate::terminal::drawer::{ConfirmClose, TerminalDrawer, ToggleTerminal};
-use crate::theme::{RADIUS, RADIUS_2XL, RADIUS_XL, SIDEBAR_WIDTH};
+use crate::theme::SIDEBAR_WIDTH;
 use crate::thread_view::ThreadView;
 use crate::ui::{ButtonKind, button, icon, theme};
 use crate::{
@@ -535,132 +535,82 @@ impl Workspace {
             .update(cx, |session, cx| session.pair(url, pairing, cx));
     }
 
-    /// Modeled on the web app's pairing page (`/pair`): the same card, copy and controls, plus
-    /// the server URL a native client needs (a pairing link fills it in).
+    /// The web's pairing page (`PairingRouteSurface` in a `StandalonePage`), plus the server URL
+    /// a native client needs (a pairing link fills it in).
     fn pairing_screen(
         &self,
         error: Option<SharedString>,
         busy: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        use crate::standalone;
         let theme = theme(cx).clone();
-        let field = |label: &'static str, input: &Entity<InputState>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.foreground)
-                        .child(label),
-                )
-                .child(Input::new(input))
+        let input = |state: &Entity<InputState>| {
+            standalone::field(Input::new(state).appearance(false).px_0().h(px(30.)), &theme)
         };
-        div()
-            .flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(
+        standalone::page(
+            &theme,
+            vec![
+                standalone::header(
+                    "Pair with this environment",
+                    "Enter a pairing token to start a session with this environment.",
+                    &theme,
+                )
+                .into_any_element(),
                 div()
+                    .mt_6()
                     .flex()
                     .flex_col()
-                    .w(px(576.))
-                    .p_6()
-                    .rounded(RADIUS_2XL)
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.card)
+                    .gap_4()
+                    .child(standalone::labelled(
+                        "Server URL",
+                        input(&self.server_input),
+                        &theme,
+                    ))
+                    .child(standalone::labelled(
+                        "Pairing token",
+                        input(&self.pairing_input),
+                        &theme,
+                    ))
+                    .children(error.map(|error| standalone::error_alert(error, &theme)))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_lg()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(
-                                svg()
-                                    .path("icons/t3-wordmark.svg")
-                                    .w(px(21.))
-                                    .h(px(12.6))
-                                    .text_color(theme.foreground),
-                            )
-                            .child(div().text_color(theme.muted_foreground).child("Code")),
-                    )
-                    .child(
-                        div()
-                            .mt_6()
-                            .text_xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Pair with this environment"),
-                    )
-                    .child(
-                        div()
-                            .mt_2()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(
-                                "Enter a pairing token to start a session with this environment.",
-                            ),
-                    )
-                    .child(div().mt_6().child(field("Server URL", &self.server_input)))
-                    .child(
-                        div()
-                            .mt_4()
-                            .child(field("Pairing token", &self.pairing_input)),
-                    )
-                    .children(error.map(|error| {
-                        div()
-                            .mt_4()
-                            .px_3()
-                            .py_2()
-                            .rounded(RADIUS)
-                            .bg(theme.destructive.opacity(0.12))
-                            .text_xs()
-                            .text_color(theme.error_foreground)
-                            .child(error)
-                    }))
-                    .child(
-                        div()
-                            .mt_4()
                             .flex()
                             .gap_2()
                             .child(
                                 button(
                                     "pair",
-                                    if busy { "Pairing…" } else { "Continue" },
+                                    if busy { "Pairing..." } else { "Continue" },
                                     ButtonKind::Primary,
                                     &theme,
                                 )
+                                .when(busy, |button| button.opacity(0.64))
                                 .on_click(cx.listener(|this, _, _, cx| this.pair(cx))),
                             )
                             .child(
-                                button("reload", "Reload app", ButtonKind::Outline, &theme)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.session.update(cx, Session::retry);
-                                    })),
+                                crate::settings::widgets::outline_button(
+                                    "reload",
+                                    None,
+                                    "Reload app",
+                                    false,
+                                    &theme,
+                                )
+                                .when(busy, |button| button.opacity(0.64))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.session.update(cx, Session::retry);
+                                })),
                             ),
                     )
+                    .into_any_element(),
+                standalone::note(&theme)
+                    .mt_6()
                     .child(
-                        div()
-                            .mt_6()
-                            .p_3()
-                            .rounded(RADIUS_XL)
-                            .border_1()
-                            .border_color(theme.border)
-                            .text_xs()
-                            .line_height(px(20.))
-                            .text_color(theme.muted_foreground)
-                            .child(
-                                "This environment accepts one-time pairing tokens. Pairing links \
-                                 fill in the server URL, or you can paste the token here.",
-                            ),
-                    ),
-            )
+                        "This environment accepts one-time pairing tokens. Pairing links fill in \
+                         the server URL, or you can paste the token here.",
+                    )
+                    .into_any_element(),
+            ],
+        )
     }
 
     fn failed_screen(
@@ -746,7 +696,7 @@ impl Render for Workspace {
             crate::session::Page::Chat => None,
         };
         let theme = theme(cx).clone();
-        let root = div()
+        let root = crate::assets::emoji_fallbacks(div())
             .id("workspace")
             .relative()
             .size_full()

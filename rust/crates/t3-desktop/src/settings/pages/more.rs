@@ -169,7 +169,6 @@ pub fn about(
                         "iPhone and iPad",
                         "App Store",
                         "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824",
-                        &super::store_qr::APP_STORE,
                         theme,
                         cx,
                     ))
@@ -180,7 +179,6 @@ pub fn about(
                         "Android",
                         "Google Play",
                         "https://play.google.com/store/apps/details?id=com.t3tools.t3code",
-                        &super::store_qr::GOOGLE_PLAY,
                         theme,
                         cx,
                     )),
@@ -896,7 +894,6 @@ fn store_button(
     label: &'static str,
     store: &'static str,
     url: &'static str,
-    code: &'static [&'static str],
     theme: &Theme,
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
@@ -939,7 +936,11 @@ fn store_button(
                                     .p(px(6.))
                                     .rounded(px(10.))
                                     .bg(gpui_kit::white())
-                                    .child(super::store_qr::code(code, 128., 1, gpui_kit::black())),
+                                    .children(
+                                        crate::qr::encode_text(url, crate::qr::Ecc::Medium).map(|code| {
+                                            crate::qr::element(code, 128., 1, gpui_kit::black())
+                                        }),
+                                    ),
                             )
                             .child(
                                 widgets::outline_button(

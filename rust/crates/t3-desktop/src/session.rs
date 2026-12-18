@@ -263,7 +263,11 @@ impl Session {
             Ok(base) if !credential.is_empty() => base,
             _ => {
                 self.connection = Connection::Pairing {
-                    error: Some("Enter the server URL and a pairing link or code.".into()),
+                    error: Some(if credential.is_empty() {
+                        "Enter a pairing token to continue.".into()
+                    } else {
+                        "Enter the server URL, or paste a pairing link.".into()
+                    }),
                     busy: false,
                 };
                 cx.notify();
@@ -1741,8 +1745,9 @@ where
 
 fn pairing_error(error: &http::HttpRequestError) -> String {
     match error {
-        http::HttpRequestError::Status { status, .. } if status.as_u16() == 401 => {
-            "That pairing code was not accepted. Mint a new one and try again.".into()
+        // `PrimaryEnvironmentPairingCredentialRejectedError`.
+        http::HttpRequestError::Status { status, .. } if matches!(status.as_u16(), 400 | 401) => {
+            "Invalid pairing token. Check the token and try again.".into()
         }
         other => format!("Pairing failed: {other}"),
     }
