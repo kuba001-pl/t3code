@@ -3171,24 +3171,21 @@ impl IssuesView {
                 );
                 let mut rows = vec![
                     menu::search_field(&self.facet_query, focused, theme),
-                    menu::radio_row(
-                        "issue-assignee-anyone",
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(menu::glyph("layers", theme.foreground))
-                            .child("Anyone"),
-                        self.assignee.is_none(),
-                        theme,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.assignee.take().is_some() {
-                            this.load(cx);
-                        }
-                        cx.notify();
-                    }))
-                    .into_any_element(),
+                    // The web's radio group holds "" for no filter, which it tints but never
+                    // checks.
+                    menu::row("issue-assignee-anyone", theme)
+                        .when(self.assignee.is_none(), |row| {
+                            row.bg(theme.foreground.opacity(0.08))
+                        })
+                        .child(menu::glyph("layers", theme.foreground))
+                        .child("Anyone")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.assignee.take().is_some() {
+                                this.load(cx);
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element(),
                 ];
                 for actor in &visible {
                     let login = actor["login"].as_str().unwrap_or_default().to_owned();
@@ -3199,13 +3196,15 @@ impl IssuesView {
                         menu::radio_row(
                             SharedString::from(format!("issue-assignee-{login}")),
                             div()
+                                .flex()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
-                                .child(login.clone())
+                                .child(div().flex_none().child(login.clone()))
                                 .when_some(name, |row, name| {
                                     row.child(
                                         div()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_color(theme.muted_foreground)
                                             .child(format!("\u{a0}· {name}")),
                                     )

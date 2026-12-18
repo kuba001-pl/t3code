@@ -6,7 +6,8 @@
 //! hovers through [`MenuState::hover`], and renders [`render`] while it is open. An item with
 //! children opens them beside itself on hover, Right or Enter (`openSubmenu`).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui_kit::prelude::FluentBuilder as _;
@@ -66,8 +67,8 @@ pub struct MenuState {
     pub open: Option<usize>,
     /// The highlight inside the open submenu, while the keyboard is there.
     pub child_highlight: Option<usize>,
-    /// The open submenu's trigger row from its last paint, which the submenu attaches to.
-    trigger: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Each submenu trigger row's bounds from its last paint, which its submenu attaches to.
+    triggers: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     /// Whether the pointer is over the submenu, so a press there is not outside the menu.
     over_child: Rc<Cell<bool>>,
 }
@@ -97,7 +98,7 @@ impl MenuState {
             highlight: None,
             open: None,
             child_highlight: None,
-            trigger: Rc::default(),
+            triggers: Rc::default(),
             over_child: Rc::default(),
         }
     }
@@ -288,7 +289,7 @@ pub fn render(
         let open = hover.clone();
         let id = item.id;
         let parent = !item.children.is_empty();
-        let trigger = state.trigger.clone();
+        let triggers = state.triggers.clone();
         row(("context-menu-item", index), item, highlighted, theme)
             .when(!item.disabled, |row| {
                 row.on_hover(move |hovered, window, cx| {
@@ -315,21 +316,24 @@ pub fn render(
                         .mr(px(-2.))
                         .ml_auto(),
                     )
-                    .when(state.open == Some(index), |row| {
-                        row.child(
-                            canvas(
-                                move |bounds, _, _| trigger.set(Some(bounds)),
-                                |_, _, _, _| {},
-                            )
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full(),
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                triggers.borrow_mut().insert(index, bounds);
+                            },
+                            |_, _, _, _| {},
                         )
-                    })
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    )
             })
     });
-    let submenu = state.open.zip(state.trigger.get()).map(|(open, bounds)| {
+    let opened = state
+        .open
+        .and_then(|open| Some((open, *state.triggers.borrow().get(&open)?)));
+    let submenu = opened.map(|(open, bounds)| {
         let over = state.over_child.clone();
         let children = state.items[open]
             .children
