@@ -634,26 +634,25 @@ impl PrDetail {
         let success = theme.success_foreground;
         let toggle = key.clone();
         let hover = theme.foreground;
-        let resolve =
-            {
-                let can_resolve = detail["capabilities"]["review"]["resolve"] == true
-                    && detail["viewerPermissions"]["resolve"] != false
-                    && thread["canResolve"] != false;
-                can_resolve.then(|| {
-                    let id = thread["id"].as_str().unwrap_or_default().to_owned();
-                    xs_button(
-                        ElementId::Name(format!("pr-tl-resolve-{id}").into()),
-                        None,
-                        Some(if resolved { "Unresolve" } else { "Resolve" }.into()),
-                        Kind::Ghost,
-                        theme,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_resolution(id.clone(), !resolved, cx)
-                    }))
-                    .into_any_element()
-                })
-            };
+        let resolve = {
+            let can_resolve = detail["capabilities"]["review"]["resolve"] == true
+                && detail["viewerPermissions"]["resolve"] != false
+                && thread["canResolve"] != false;
+            can_resolve.then(|| {
+                let id = thread["id"].as_str().unwrap_or_default().to_owned();
+                xs_button(
+                    ElementId::Name(format!("pr-tl-resolve-{id}").into()),
+                    None,
+                    Some(if resolved { "Unresolve" } else { "Resolve" }.into()),
+                    Kind::Ghost,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_resolution(id.clone(), !resolved, cx);
+                }))
+                .into_any_element()
+            })
+        };
         row()
             .child(actor_marker(
                 Some(&item.root["author"]),

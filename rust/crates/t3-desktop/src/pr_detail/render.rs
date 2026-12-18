@@ -97,7 +97,7 @@ pub(super) fn xs_button(
         .rounded(RADIUS)
         .border_1()
         .border_color(border)
-        .when_some(bg, |b, bg| b.bg(bg))
+        .when_some(bg, Styled::bg)
         .when(
             kind == Kind::Outline || kind == Kind::DestructiveOutline,
             |b| b.shadow(shadow_xs(theme)),
@@ -459,7 +459,7 @@ impl PrDetail {
                 .into_any_element()
             }
         });
-        let primary_control = primary.and_then(|primary| match primary {
+        let primary_control = primary.map(|primary| match primary {
             Primary::Merge => {
                 let armed = self.armed == Some("merge");
                 let label = if pending == Some("merge") {
@@ -469,17 +469,15 @@ impl PrDetail {
                 } else {
                     logic::merge_method_label(&method).to_owned()
                 };
-                Some(
-                    xs_button(
-                        "pr-merge",
-                        Some(if armed { "check" } else { "git-merge" }),
-                        Some(label.into()),
-                        Kind::Primary,
-                        theme,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.confirm_or_arm("merge", cx)))
-                    .into_any_element(),
+                xs_button(
+                    "pr-merge",
+                    Some(if armed { "check" } else { "git-merge" }),
+                    Some(label.into()),
+                    Kind::Primary,
+                    theme,
                 )
+                .on_click(cx.listener(|this, _, _, cx| this.confirm_or_arm("merge", cx)))
+                .into_any_element()
             }
             Primary::EnableAutoMerge => {
                 let armed = self.armed == Some("enable-auto-merge");
@@ -490,32 +488,61 @@ impl PrDetail {
                 } else {
                     logic::auto_merge_label(&method).to_owned()
                 };
-                Some(
-                    xs_button(
-                        "pr-auto-merge",
-                        Some(if armed { "check" } else { "git-merge" }),
-                        Some(label.into()),
-                        Kind::Primary,
-                        theme,
-                    )
-                    .on_click(
-                        cx.listener(|this, _, _, cx| this.confirm_or_arm("enable-auto-merge", cx)),
-                    )
-                    .into_any_element(),
-                )
-            }
-            Primary::Ready => Some(
                 xs_button(
-                    "pr-ready",
-                    Some("git-pull-request-arrow"),
-                    Some("Ready for review".into()),
+                    "pr-auto-merge",
+                    Some(if armed { "check" } else { "git-merge" }),
+                    Some(label.into()),
                     Kind::Primary,
                     theme,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.perform("ready", cx)))
+                .on_click(
+                    cx.listener(|this, _, _, cx| this.confirm_or_arm("enable-auto-merge", cx)),
+                )
+                .into_any_element()
+            }
+            Primary::Ready => xs_button(
+                "pr-ready",
+                Some("git-pull-request-arrow"),
+                Some("Ready for review".into()),
+                Kind::Primary,
+                theme,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.perform("ready", cx)))
+            .into_any_element(),
+            Primary::AutoMergeArmed => div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .h(px(24.))
+                .px(px(7.))
+                .rounded(RADIUS)
+                .bg(
+                    Hsla::from(gpui_kit::rgb(0x2b7fff)).opacity(if theme.is_dark() {
+                        0.16
+                    } else {
+                        0.08
+                    }),
+                )
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.info_foreground)
+                .child(icon("git-merge", px(14.), theme.info_foreground))
+                .child("Auto-merge")
                 .into_any_element(),
-            ),
-            Primary::AutoMergeArmed => Some(
+            Primary::Resolve => xs_button(
+                "pr-resolve-conflicts",
+                Some("triangle-alert"),
+                Some("Resolve conflicts".into()),
+                Kind::DestructiveOutline,
+                theme,
+            )
+            .opacity(0.64)
+            .tooltip(tip(
+                "Resolving conflicts in a thread is not available here yet",
+            ))
+            .into_any_element(),
+            Primary::Merged | Primary::Closed => {
+                let (glyph, ink) = self.state_glyph(theme);
                 div()
                     .flex()
                     .items_center()
@@ -523,57 +550,18 @@ impl PrDetail {
                     .h(px(24.))
                     .px(px(7.))
                     .rounded(RADIUS)
-                    .bg(
-                        Hsla::from(gpui_kit::rgb(0x2b7fff)).opacity(if theme.is_dark() {
-                            0.16
-                        } else {
-                            0.08
-                        }),
-                    )
+                    .border_1()
+                    .border_color(theme.border)
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.info_foreground)
-                    .child(icon("git-merge", px(14.), theme.info_foreground))
-                    .child("Auto-merge")
-                    .into_any_element(),
-            ),
-            Primary::Resolve => Some(
-                xs_button(
-                    "pr-resolve-conflicts",
-                    Some("triangle-alert"),
-                    Some("Resolve conflicts".into()),
-                    Kind::DestructiveOutline,
-                    theme,
-                )
-                .opacity(0.64)
-                .tooltip(tip(
-                    "Resolving conflicts in a thread is not available here yet",
-                ))
-                .into_any_element(),
-            ),
-            Primary::Merged | Primary::Closed => {
-                let (glyph, ink) = self.state_glyph(theme);
-                Some(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .h(px(24.))
-                        .px(px(7.))
-                        .rounded(RADIUS)
-                        .border_1()
-                        .border_color(theme.border)
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ink)
-                        .child(icon(glyph, px(14.), ink))
-                        .child(if primary == Primary::Merged {
-                            "Merged"
-                        } else {
-                            "Closed"
-                        })
-                        .into_any_element(),
-                )
+                    .text_color(ink)
+                    .child(icon(glyph, px(14.), ink))
+                    .child(if primary == Primary::Merged {
+                        "Merged"
+                    } else {
+                        "Closed"
+                    })
+                    .into_any_element()
             }
         });
         let checkout_open = self.menu == Some(Menu::Checkout);
@@ -633,7 +621,7 @@ impl PrDetail {
                         cx.notify();
                     }))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_menu(Menu::Actions, window, cx)
+                        this.toggle_menu(Menu::Actions, window, cx);
                     }))
                     .child(icon("ellipsis", px(16.), theme.muted_foreground)),
             )
@@ -834,7 +822,7 @@ impl PrDetail {
                     None,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.perform(if draft { "ready" } else { "draft" }, cx)
+                    this.perform(if draft { "ready" } else { "draft" }, cx);
                 }))
                 .into_any_element(),
             );
@@ -902,7 +890,7 @@ impl PrDetail {
             item("pr-menu-copy-number", "copy", "Copy PR number".into(), None)
                 .child(shortcut("Ctrl+Shift+K"))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.copy(number.clone(), "PR number copied", cx)
+                    this.copy(number.clone(), "PR number copied", cx);
                 }))
                 .into_any_element(),
         );
@@ -1098,7 +1086,7 @@ impl PrDetail {
                             .on_click(cx.listener({
                                 let checkout = checkout.clone();
                                 move |this, _, _, cx| {
-                                    this.copy(checkout.clone(), "Checkout command copied", cx)
+                                    this.copy(checkout.clone(), "Checkout command copied", cx);
                                 }
                             }))
                             .child(checkout),
@@ -1148,7 +1136,7 @@ impl PrDetail {
                                     .on_click(cx.listener({
                                         let head = head.clone();
                                         move |this, _, _, cx| {
-                                            this.copy(head.clone(), "Branch name copied", cx)
+                                            this.copy(head.clone(), "Branch name copied", cx);
                                         }
                                     }))
                                     .child(head),
@@ -1278,6 +1266,7 @@ impl PrDetail {
             .child(status)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn section_heading(
         &self,
         id: &'static str,
@@ -1427,7 +1416,7 @@ impl PrDetail {
                                 .size(px(20.))
                                 .rounded_full()
                                 .when(index > 0, |a| a.ml(px(-6.)))
-                                .when_some(ring, |a, ring| a.bg(ring))
+                                .when_some(ring, Styled::bg)
                                 .tooltip(tip(label))
                                 .child(avatar(&login, 16., theme).bg(
                                     crate::settings::widgets::over(theme.muted, theme.background),
@@ -1652,7 +1641,7 @@ impl PrDetail {
                     cx.notify();
                 }))
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_menu(Menu::CommentFilter, window, cx)
+                    this.toggle_menu(Menu::CommentFilter, window, cx);
                 })),
             )
             .children(filter_open.then(|| {
@@ -1680,7 +1669,7 @@ impl PrDetail {
                             .child(label)
                     };
                 let bots = check_row("pr-filter-bots", "Bot comments", self.show_bots, |this| {
-                    this.show_bots = !this.show_bots
+                    this.show_bots = !this.show_bots;
                 });
                 let resolved = check_row(
                     "pr-filter-resolved",
@@ -1855,7 +1844,7 @@ impl PrDetail {
                 cx.notify();
             },
             Rc::new(move |this: &mut Self, content, reacted, cx| {
-                this.set_reaction(Some(subject.clone()), content, reacted, cx)
+                this.set_reaction(Some(subject.clone()), content, reacted, cx);
             }),
         )
     }
@@ -1879,29 +1868,28 @@ impl PrDetail {
                 None => path.to_owned(),
             });
         let outdated = thread.is_some_and(|t| t["isOutdated"] == true);
-        let resolve =
-            thread.and_then(|thread| {
-                let can_resolve = detail["capabilities"]["review"]["resolve"] == true
-                    && detail["viewerPermissions"]["resolve"] != false
-                    && thread["canResolve"] != false;
-                can_resolve.then(|| {
-                    let id = thread["id"].as_str().unwrap_or_default().to_owned();
-                    let resolved = thread["isResolved"] == true;
-                    let busy = self.resolving.as_deref() == Some(id.as_str());
-                    xs_button(
-                        ElementId::Name(format!("pr-resolve-{id}").into()),
-                        None,
-                        Some(if resolved { "Unresolve" } else { "Resolve" }.into()),
-                        Kind::Ghost,
-                        theme,
-                    )
-                    .when(busy, |b| b.opacity(0.64))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_resolution(id.clone(), !resolved, cx)
-                    }))
-                    .into_any_element()
-                })
-            });
+        let resolve = thread.and_then(|thread| {
+            let can_resolve = detail["capabilities"]["review"]["resolve"] == true
+                && detail["viewerPermissions"]["resolve"] != false
+                && thread["canResolve"] != false;
+            can_resolve.then(|| {
+                let id = thread["id"].as_str().unwrap_or_default().to_owned();
+                let resolved = thread["isResolved"] == true;
+                let busy = self.resolving.as_deref() == Some(id.as_str());
+                xs_button(
+                    ElementId::Name(format!("pr-resolve-{id}").into()),
+                    None,
+                    Some(if resolved { "Unresolve" } else { "Resolve" }.into()),
+                    Kind::Ghost,
+                    theme,
+                )
+                .when(busy, |b| b.opacity(0.64))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_resolution(id.clone(), !resolved, cx);
+                }))
+                .into_any_element()
+            })
+        });
         let location = path.map(|path| {
             div().px_3().child(
                 div()
@@ -2378,7 +2366,7 @@ impl PrDetail {
                                 }))
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
-                                        this.toggle_menu(Menu::Verdict, window, cx)
+                                        this.toggle_menu(Menu::Verdict, window, cx);
                                     },
                                 )),
                             )
@@ -2698,7 +2686,7 @@ impl Render for PrDetail {
                     &theme,
                     window,
                     cx,
-                    |this, id, cx| this.link_thread(id, cx),
+                    PrDetail::link_thread,
                     |this, _| this.picker = None,
                 )
             }))

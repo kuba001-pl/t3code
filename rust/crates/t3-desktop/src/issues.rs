@@ -6,9 +6,11 @@
 //! The Filters menu (`IssueFiltersMenu`) holds the state, involvement, project, label and
 //! assignee filters, and the Views menu keeps named sets of them (`SavedViewsMenu`).
 //!
-//! Not ported: editing the title, body, labels and assignees, reaction picking, "Load older
-//! comments" paging, comment audiences, the pickers' busy spinner, and the panel's resize handle
-//! and tab context menu.
+//! The panel edits the title and description, changes labels and assignees through their
+//! pickers (written when a picker closes), reacts, and reads older comments a page at a time.
+//!
+//! Not ported: comment audiences, the description editor's completions, the pickers' busy
+//! spinner and loading ghosts, and the panel's resize handle and tab context menu.
 
 use std::time::Duration;
 
@@ -108,6 +110,20 @@ struct Candidates {
     search: Vec<Value>,
 }
 
+/// What the panel is editing in place.
+#[derive(Clone, Copy, PartialEq)]
+enum Edit {
+    Title,
+    Body,
+}
+
+/// The panel's candidate pickers (`IssueLabelPicker`, `IssueAssigneePicker`).
+#[derive(Clone, Copy, PartialEq)]
+enum Picker {
+    Labels,
+    Assignees,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Menu {
     Sort,
@@ -162,6 +178,30 @@ pub struct IssuesView {
     linked_open: bool,
     activity_open: bool,
     linked_threads: usize,
+    editing: Option<Edit>,
+    title_draft: Entity<InputState>,
+    body_draft: Entity<TextareaState>,
+    body_preview: bool,
+    saving: bool,
+    write_task: Option<Task<()>>,
+    candidates_open: Option<Picker>,
+    candidates_query: Entity<InputState>,
+    /// `issues.candidates` for the shown issue's scope.
+    issue_candidates: Option<Result<Value, String>>,
+    /// The tracker's own people search: the text and what it found.
+    issue_people: Option<(String, Result<Vec<Value>, String>)>,
+    issue_candidates_task: Option<Task<()>>,
+    people_task: Option<Task<()>>,
+    /// Rows toggled since the picker opened: the key and whether it is now picked.
+    picks: Vec<(String, bool)>,
+    over_candidates_trigger: bool,
+    /// The reaction bar whose picker is open.
+    reacting: Option<String>,
+    /// Older comments read so far, and the cursor past them (`None` until a page is read).
+    older: Vec<Value>,
+    older_next: Option<Option<String>>,
+    loading_older: bool,
+    older_task: Option<Task<()>>,
     comment: Entity<TextareaState>,
     sending: bool,
     picker: Option<Entity<InputState>>,
@@ -180,7 +220,36 @@ impl IssuesView {
                 .placeholder("Leave a comment")
         });
         let facet_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let title_draft = cx.new(|cx| InputState::new(window, cx));
+        let body_draft = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(6, 20)
+                .placeholder("Description")
+        });
+        let candidates_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let subscriptions = vec![
+            cx.subscribe_in(
+                &title_draft,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.save_title(window, cx);
+                    }
+                },
+            ),
+            cx.subscribe(&candidates_query, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                    if this.candidates_open == Some(Picker::Assignees) {
+                        this.facet_debounce = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(250))
+                                .await;
+                            let _ = this.update(cx, IssuesView::search_issue_people);
+                        }));
+                    }
+                }
+            }),
             cx.subscribe(&facet_query, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -189,7 +258,7 @@ impl IssuesView {
                             cx.background_executor()
                                 .timer(Duration::from_millis(250))
                                 .await;
-                            let _ = this.update(cx, |this, cx| this.search_people(cx));
+                            let _ = this.update(cx, IssuesView::search_people);
                         }));
                     }
                 }
@@ -249,6 +318,25 @@ impl IssuesView {
             linked_open: true,
             activity_open: true,
             linked_threads: 0,
+            editing: None,
+            title_draft,
+            body_draft,
+            body_preview: false,
+            saving: false,
+            write_task: None,
+            candidates_open: None,
+            candidates_query,
+            issue_candidates: None,
+            issue_people: None,
+            issue_candidates_task: None,
+            people_task: None,
+            picks: Vec::new(),
+            over_candidates_trigger: false,
+            reacting: None,
+            older: Vec::new(),
+            older_next: None,
+            loading_older: false,
+            older_task: None,
             comment,
             sending: false,
             picker: None,
@@ -359,6 +447,10 @@ impl IssuesView {
             return;
         }
         self.selected = Some(reference);
+        self.editing = None;
+        self.candidates_open = None;
+        self.reacting = None;
+        self.forget_older();
         // The list row stands in until the detail answers (`listEntry`).
         self.detail = Some(entry);
         self.detail_error = None;
@@ -396,6 +488,8 @@ impl IssuesView {
                 this.detail_loading = false;
                 match result {
                     Some((Ok(detail), threads)) => {
+                        // A fresh read starts the comment pages again (`createIssueCommentPager`).
+                        this.forget_older();
                         this.detail = Some(detail);
                         this.detail_error = None;
                         this.linked_threads = threads
@@ -409,6 +503,411 @@ impl IssuesView {
                 cx.notify();
             });
         }));
+        cx.notify();
+    }
+
+    fn forget_older(&mut self) {
+        self.older.clear();
+        self.older_next = None;
+        self.loading_older = false;
+        self.older_task = None;
+    }
+
+    /// The cursor of the next older page: past the pages read, else the detail's own.
+    fn older_cursor(&self) -> Option<String> {
+        match &self.older_next {
+            Some(next) => next.clone(),
+            None => self
+                .detail
+                .as_ref()
+                .and_then(|detail| detail["commentsCursor"].as_str())
+                .map(str::to_owned),
+        }
+    }
+
+    /// `pager.loadOlder`: `issues.comments` past the cursor, prepended to what is shown.
+    fn load_older(&mut self, cx: &mut Context<Self>) {
+        let (Some(reference), Some(client), Some(cursor)) = (
+            self.selected.clone(),
+            self.session.read(cx).client().cloned(),
+            self.older_cursor(),
+        ) else {
+            return;
+        };
+        if self.loading_older || self.detail_loading {
+            return;
+        }
+        let mut input = reference.input();
+        input["cursor"] = json!(cursor);
+        self.loading_older = true;
+        let request =
+            bridge::spawn(async move { client.call::<Value>("issues.comments", input).await });
+        self.older_task = Some(cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |this, cx| {
+                this.loading_older = false;
+                match result {
+                    Some(Ok(page)) => {
+                        let mut older: Vec<Value> =
+                            page["comments"].as_array().cloned().unwrap_or_default();
+                        older.retain(|comment| {
+                            !this.older.iter().any(|held| held["id"] == comment["id"])
+                        });
+                        older.append(&mut this.older);
+                        this.older = older;
+                        this.older_next = Some(page["nextCursor"].as_str().map(str::to_owned));
+                    }
+                    _ => failed("Older comments could not be read", String::new(), cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// `issueWriteAccess`, for a viewer holding the write scope.
+    fn may(&self, detail: &Value, what: &str) -> bool {
+        detail["writable"] != false
+            && detail["capabilities"][what] == true
+            && (what == "reactions" || detail["viewerPermissions"][what] == true)
+    }
+
+    fn start_edit(&mut self, edit: Edit, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(detail) = self.detail.as_ref() else {
+            return;
+        };
+        if edit == Edit::Title {
+            let title = detail["title"].as_str().unwrap_or_default().to_owned();
+            self.title_draft
+                .update(cx, |input, cx| input.set_value(title, window, cx));
+            let handle = self.title_draft.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        } else {
+            let body = detail["body"].as_str().unwrap_or_default().to_owned();
+            self.body_draft
+                .update(cx, |input, cx| input.set_value(body, window, cx));
+            self.body_preview = false;
+            let handle = self.body_draft.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        }
+        self.editing = Some(edit);
+        cx.notify();
+    }
+
+    fn cancel_edit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.saving {
+            self.editing = None;
+            cx.notify();
+        }
+    }
+
+    fn save_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.title_draft.read(cx).value().trim().to_owned();
+        let current = self
+            .detail
+            .as_ref()
+            .and_then(|detail| detail["title"].as_str())
+            .unwrap_or_default();
+        if next.is_empty() || next == current {
+            self.cancel_edit(window, cx);
+            return;
+        }
+        self.write(
+            json!({ "title": next }),
+            "The issue could not be updated",
+            true,
+            cx,
+        );
+    }
+
+    fn save_body(&mut self, cx: &mut Context<Self>) {
+        let next = self.body_draft.read(cx).value().to_string();
+        self.write(
+            json!({ "body": next }),
+            "The issue could not be updated",
+            true,
+            cx,
+        );
+    }
+
+    /// `issues.update` with `patch`, then the detail and the list read again.
+    fn write(&mut self, patch: Value, failure: &'static str, edit: bool, cx: &mut Context<Self>) {
+        let (Some(reference), Some(client)) = (
+            self.selected.clone(),
+            self.session.read(cx).client().cloned(),
+        ) else {
+            return;
+        };
+        if edit && self.saving {
+            return;
+        }
+        let mut input = reference.input();
+        if let (Some(input), Some(patch)) = (input.as_object_mut(), patch.as_object()) {
+            input.extend(patch.clone());
+        }
+        if edit {
+            self.saving = true;
+        }
+        let request =
+            bridge::spawn(async move { client.call::<Value>("issues.update", input).await });
+        self.write_task = Some(cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |this, cx| {
+                if edit {
+                    this.saving = false;
+                }
+                match result {
+                    Some(Ok(_)) => {
+                        if edit {
+                            this.editing = None;
+                        }
+                        this.load_detail(true, cx);
+                        this.load(cx);
+                    }
+                    Some(Err(error)) => failed(failure, error.to_string(), cx),
+                    None => failed(failure, "The tracker refused it.".into(), cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// `issues.react` on the issue, or on one comment.
+    fn react(
+        &mut self,
+        subject: Option<String>,
+        content: &'static str,
+        reacted: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(reference), Some(client)) = (
+            self.selected.clone(),
+            self.session.read(cx).client().cloned(),
+        ) else {
+            return;
+        };
+        let mut input = reference.input();
+        if let Some(subject) = subject {
+            input["subjectId"] = json!(subject);
+        }
+        input["content"] = json!(content);
+        input["reacted"] = json!(reacted);
+        let request =
+            bridge::spawn(async move { client.call::<Value>("issues.react", input).await });
+        self.write_task = Some(cx.spawn(async move |this, cx| {
+            let result = request.await;
+            // `ReactionBar` reports a failure without the reason.
+            let _ = this.update(cx, |this, cx| match result {
+                Some(Ok(_)) => this.load_detail(true, cx),
+                _ => failed("The reaction could not be saved", String::new(), cx),
+            });
+        }));
+    }
+
+    fn toggle_candidates(&mut self, picker: Picker, window: &mut Window, cx: &mut Context<Self>) {
+        if self.candidates_open == Some(picker) {
+            self.close_candidates(cx);
+            return;
+        }
+        if self.candidates_open.is_some() {
+            self.close_candidates(cx);
+        }
+        let (Some(reference), Some(client)) = (
+            self.selected.clone(),
+            self.session.read(cx).client().cloned(),
+        ) else {
+            return;
+        };
+        self.candidates_open = Some(picker);
+        self.picks.clear();
+        self.issue_people = None;
+        self.candidates_query.update(cx, |input, cx| {
+            input.set_value(String::new(), window, cx);
+            input.set_placeholder(
+                if picker == Picker::Labels {
+                    "Search labels"
+                } else {
+                    "Search people"
+                },
+                window,
+                cx,
+            );
+        });
+        let handle = self.candidates_query.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        let mut input = reference.input();
+        if let Some(input) = input.as_object_mut() {
+            input.remove("key");
+        }
+        let request =
+            bridge::spawn(async move { client.call::<Value>("issues.candidates", input).await });
+        self.issue_candidates = None;
+        self.issue_candidates_task = Some(cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |this, cx| {
+                this.issue_candidates = Some(match result {
+                    Some(Ok(answer)) => Ok(answer),
+                    Some(Err(error)) => Err(error.to_string()),
+                    None => Err(String::new()),
+                });
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// The tracker's own people search for the typed text (`assigneeSearch`).
+    fn search_issue_people(&mut self, cx: &mut Context<Self>) {
+        let query = self.candidates_query.read(cx).value().trim().to_owned();
+        let searchable =
+            matches!(&self.issue_candidates, Some(Ok(answer)) if answer["assigneeSearch"] == true);
+        let (Some(reference), Some(client)) = (
+            self.selected.clone(),
+            self.session.read(cx).client().cloned(),
+        ) else {
+            return;
+        };
+        if !searchable || query.is_empty() || query.chars().count() > CANDIDATES_QUERY_MAX {
+            self.issue_people = None;
+            self.people_task = None;
+            cx.notify();
+            return;
+        }
+        let mut input = reference.input();
+        if let Some(input) = input.as_object_mut() {
+            input.remove("key");
+        }
+        input["query"] = json!(query);
+        let request =
+            bridge::spawn(async move { client.call::<Value>("issues.candidates", input).await });
+        self.people_task = Some(cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |this, cx| {
+                let found = match result {
+                    Some(Ok(answer)) => {
+                        Ok(answer["assignees"].as_array().cloned().unwrap_or_default())
+                    }
+                    Some(Err(error)) => Err(error.to_string()),
+                    None => Err(String::new()),
+                };
+                this.issue_people = Some((query, found));
+                cx.notify();
+            });
+        }));
+    }
+
+    /// What the issue holds now: label names or assignee logins.
+    fn applied(&self, picker: Picker) -> Vec<String> {
+        let Some(detail) = &self.detail else {
+            return Vec::new();
+        };
+        let (list, field) = match picker {
+            Picker::Labels => (&detail["labels"], "name"),
+            Picker::Assignees => (&detail["assignees"], "login"),
+        };
+        list.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item[field].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    fn picked(&self, picker: Picker, key: &str) -> bool {
+        self.picks
+            .iter()
+            .find(|(held, _)| held == key)
+            .map(|(_, picked)| *picked)
+            .unwrap_or_else(|| self.applied(picker).iter().any(|held| held == key))
+    }
+
+    fn toggle_pick(&mut self, key: String, cx: &mut Context<Self>) {
+        let Some(picker) = self.candidates_open else {
+            return;
+        };
+        let next = !self.picked(picker, &key);
+        self.picks.retain(|(held, _)| *held != key);
+        self.picks.push((key, next));
+        cx.notify();
+    }
+
+    /// The open picker's rows: each candidate's key and the candidate.
+    fn candidate_rows(&self, cx: &gpui_kit::App) -> Vec<(String, Value)> {
+        let (Some(picker), Some(Ok(answer))) = (self.candidates_open, &self.issue_candidates)
+        else {
+            return Vec::new();
+        };
+        let query = self.candidates_query.read(cx).value().trim().to_owned();
+        let needle = query.to_lowercase();
+        match picker {
+            Picker::Labels => answer["labels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|label| matches_query(&needle, &[&label["name"], &label["description"]]))
+                .map(|label| {
+                    (
+                        label["name"].as_str().unwrap_or_default().to_owned(),
+                        label.clone(),
+                    )
+                })
+                .collect(),
+            Picker::Assignees => {
+                let searched = match &self.issue_people {
+                    Some((held, Ok(people))) if *held == query => people.clone(),
+                    _ => Vec::new(),
+                };
+                let known = answer["assignees"].as_array().cloned().unwrap_or_default();
+                assignee_choices(&known, None, &query, &searched)
+                    .into_iter()
+                    .map(|actor| {
+                        (
+                            actor["login"].as_str().unwrap_or_default().to_owned(),
+                            actor,
+                        )
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// Closing a picker writes what it changed (`issueWriteAfterPicks`).
+    fn close_candidates(&mut self, cx: &mut Context<Self>) {
+        let Some(picker) = self.candidates_open.take() else {
+            return;
+        };
+        let applied = self.applied(picker);
+        let mut next = applied.clone();
+        for (key, picked) in std::mem::take(&mut self.picks) {
+            let held = next.iter().position(|item| *item == key);
+            match (picked, held) {
+                (true, None) => next.push(key),
+                (false, Some(index)) => {
+                    next.remove(index);
+                }
+                _ => {}
+            }
+        }
+        let mut sorted_next = next.clone();
+        sorted_next.sort();
+        let mut sorted_applied = applied;
+        sorted_applied.sort();
+        if sorted_next != sorted_applied {
+            match picker {
+                Picker::Labels => self.write(
+                    json!({ "labels": next }),
+                    "Could not change labels",
+                    false,
+                    cx,
+                ),
+                Picker::Assignees => self.write(
+                    json!({ "assignees": next }),
+                    "Could not change assignees",
+                    false,
+                    cx,
+                ),
+            }
+        }
         cx.notify();
     }
 
@@ -520,11 +1019,69 @@ impl IssuesView {
                     .projects
                     .get(rest.parse().unwrap_or(0))
                 {
-                    let id = project.id.to_string();
+                    let id = project.id.clone();
                     self.toggle_hidden(id, cx);
                 }
             }
             "view-save" => saved_views::open_editor(self, None, rest.to_owned(), window, cx),
+            // `edit title|body [text]`: opens the editor, with the draft replaced when given.
+            "edit" => {
+                let (what, text) = rest.split_once(' ').unwrap_or((rest, ""));
+                self.start_edit(
+                    if what == "body" {
+                        Edit::Body
+                    } else {
+                        Edit::Title
+                    },
+                    window,
+                    cx,
+                );
+                if !text.is_empty() {
+                    if what == "body" {
+                        self.body_draft
+                            .update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
+                    } else {
+                        self.title_draft
+                            .update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
+                    }
+                }
+            }
+            "edit-save" => match self.editing {
+                Some(Edit::Title) => self.save_title(window, cx),
+                Some(Edit::Body) => self.save_body(cx),
+                None => {}
+            },
+            "edit-preview" => {
+                self.body_preview = !self.body_preview;
+                cx.notify();
+            }
+            "edit-cancel" => self.cancel_edit(window, cx),
+            // `pick labels|assignees`, then `pick-row <n>` and `pick-close`.
+            "pick" => {
+                let picker = if rest == "assignees" {
+                    Picker::Assignees
+                } else {
+                    Picker::Labels
+                };
+                self.toggle_candidates(picker, window, cx);
+            }
+            "pick-row" => {
+                let rows = self.candidate_rows(cx);
+                if let Some((key, _)) = rows.get(rest.parse().unwrap_or(0)) {
+                    let key = key.clone();
+                    self.toggle_pick(key, cx);
+                }
+            }
+            "pick-close" => self.close_candidates(cx),
+            "react-open" => {
+                self.reacting = Some(if rest.is_empty() {
+                    "issue-react".into()
+                } else {
+                    rest.to_owned()
+                });
+                cx.notify();
+            }
+            "older" => self.load_older(cx),
             "view-confirm" => saved_views::save(self, cx),
             _ => {}
         }
@@ -891,55 +1448,6 @@ pub(crate) fn reaction_emoji(content: &str) -> &'static str {
     }
 }
 
-/// `ReactionBar`: the pills, then the add-reaction pill.
-pub(crate) fn reactions(id: &str, list: &Value, theme: &Theme) -> gpui_kit::Div {
-    let pill = |key: String| {
-        div()
-            .id(ElementId::Name(key.into()))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_1()
-            .h(px(24.))
-            .px_2()
-            .rounded_full()
-            .border_1()
-            .text_xs()
-            .line_height(px(16.))
-    };
-    let pills = list.as_array().into_iter().flatten().map(|reaction| {
-        let reacted = reaction["viewerHasReacted"].as_bool() == Some(true);
-        let content = reaction["content"].as_str().unwrap_or_default();
-        pill(format!("{id}-{content}"))
-            .when(reacted, |pill| {
-                pill.border_color(theme.primary.opacity(0.6))
-                    .bg(theme.primary.opacity(0.1))
-                    .text_color(theme.foreground)
-            })
-            .when(!reacted, |pill| {
-                pill.border_color(theme.border.opacity(0.7))
-                    .bg(theme.muted.opacity(0.4))
-                    .text_color(theme.muted_foreground)
-            })
-            .child(reaction_emoji(content))
-            .child(reaction["count"].as_u64().unwrap_or(0).to_string())
-    });
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap_1()
-        .children(pills)
-        .child(
-            pill(format!("{id}-add"))
-                .px(px(6.))
-                .border_color(theme.border.opacity(0.7))
-                .text_color(theme.muted_foreground)
-                .cursor_pointer()
-                .child(icon("smile-plus", px(14.), theme.muted_foreground)),
-        )
-}
-
 // --- rendering ---------------------------------------------------------------------------------
 
 impl IssuesView {
@@ -1061,8 +1569,8 @@ impl IssuesView {
                             .absolute()
                             .top(px(36.))
                             // `align="end"` for Filters.
-                            .when(menu == Menu::Filters, |slot| slot.right_0())
-                            .when(menu != Menu::Filters, |slot| slot.left_0())
+                            .when(menu == Menu::Filters, Styled::right_0)
+                            .when(menu != Menu::Filters, Styled::left_0)
                             .child(self.menu_popup(menu, theme, facet_focused, cx)),
                     )
                     .with_priority(1)
@@ -1732,7 +2240,7 @@ impl IssuesView {
         theme: &Theme,
         toggle: fn(&mut Self),
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
         div()
             .id(id)
             .flex()
@@ -1909,18 +2417,7 @@ impl IssuesView {
                             .on_click(cx.listener(|this, _, _, cx| this.load_detail(true, cx))),
                     ),
             )
-            .child(
-                div()
-                    .mt_1()
-                    .flex()
-                    .items_center()
-                    .min_h(px(24.))
-                    .text_base()
-                    .line_height(px(22.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.foreground)
-                    .child(detail["title"].as_str().unwrap_or_default().to_owned()),
-            )
+            .child(self.title_row(detail, theme, cx))
             .child(
                 div()
                     .mt_2()
@@ -1935,36 +2432,7 @@ impl IssuesView {
                     .child(dot(theme))
                     .child(format!("opened {opened}")),
             );
-        let body = detail["body"].as_str().unwrap_or_default().to_owned();
-        let description = div()
-            .child(self.section(
-                "issue-description",
-                "Description".into(),
-                self.description_open,
-                theme,
-                |this| this.description_open = !this.description_open,
-                cx,
-            ))
-            .when(self.description_open, |section| {
-                section.child(
-                    div()
-                        .px_4()
-                        .pb_4()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(if body.trim().is_empty() {
-                            div()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child("No description provided.")
-                                .into_any_element()
-                        } else {
-                            markdown("issue-body", &body, theme)
-                        })
-                        .child(reactions("issue", &detail["reactions"], theme)),
-                )
-            });
+        let description = self.description(detail, theme, cx);
         let field = |icon_name: &'static str, label: &'static str, value: AnyElement| {
             div()
                 .flex()
@@ -2013,12 +2481,17 @@ impl IssuesView {
                     .flex_wrap()
                     .items_center()
                     .gap_1()
+                    .when(labels.is_empty(), |row| {
+                        row.child(div().text_color(theme.muted_foreground).child("None"))
+                    })
                     .children(
                         labels
                             .iter()
                             .filter_map(|label| label_chip(label, true, theme)),
                     )
-                    .child(icon_button("issue-labels", "tag", "Change labels", theme))
+                    .when(detail["capabilities"]["labels"] == true, |row| {
+                        row.child(self.candidate_picker(Picker::Labels, detail, theme, cx))
+                    })
                     .into_any_element(),
             ))
             .child(field(
@@ -2029,13 +2502,13 @@ impl IssuesView {
                     .flex_wrap()
                     .items_center()
                     .gap(px(6.))
+                    .when(assignees.is_empty(), |row| {
+                        row.child(div().text_color(theme.muted_foreground).child("None"))
+                    })
                     .children(assignees.iter().map(|login| actor(login, theme)))
-                    .child(icon_button(
-                        "issue-assignees",
-                        "user-plus",
-                        "Change assignees",
-                        theme,
-                    ))
+                    .when(detail["capabilities"]["assignees"] == true, |row| {
+                        row.child(self.candidate_picker(Picker::Assignees, detail, theme, cx))
+                    })
                     .into_any_element(),
             ));
         let linked = detail["linkedPullRequests"]
@@ -2102,7 +2575,12 @@ impl IssuesView {
                     ))
                 })
         });
-        let comments = detail["comments"].as_array().cloned().unwrap_or_default();
+        let mut comments = self.older.clone();
+        for comment in detail["comments"].as_array().into_iter().flatten() {
+            if !comments.iter().any(|held| held["id"] == comment["id"]) {
+                comments.push(comment.clone());
+            }
+        }
         let events = detail["events"].as_array().cloned().unwrap_or_default();
         let count = detail["commentCount"]
             .as_u64()
@@ -2179,16 +2657,20 @@ impl IssuesView {
                     comment["body"].as_str().unwrap_or_default(),
                     theme,
                 ))
-                .child(reactions(
-                    &format!("comment-{index}"),
+                .children(self.reaction_bar(
+                    format!("issue-react-{index}"),
+                    comment["id"].as_str().map(str::to_owned),
                     &comment["reactions"],
+                    detail,
                     theme,
+                    cx,
                 ))
                 .into_any_element();
             activity.push((at, card));
         }
         activity.sort_by(|a, b| a.0.cmp(&b.0));
-        let older = detail["commentsCursor"].is_string();
+        let older = self.older_cursor().is_some();
+        let can_load_older = !self.loading_older && !self.detail_loading;
         let activity_section = div()
             .child(self.section(
                 "issue-activity",
@@ -2207,15 +2689,23 @@ impl IssuesView {
                         .flex_col()
                         .gap_3()
                         .when(older, |list| {
-                            list.child(div().flex().child(
-                                crate::settings::widgets::outline_button(
-                                    "issue-older",
-                                    None,
-                                    "Load older comments",
-                                    false,
-                                    theme,
+                            list.child(
+                                div().flex().child(
+                                    crate::settings::widgets::outline_button(
+                                        "issue-older",
+                                        None,
+                                        if self.loading_older {
+                                            "Loading…"
+                                        } else {
+                                            "Load older comments"
+                                        },
+                                        false,
+                                        theme,
+                                    )
+                                    .when(!can_load_older, |button| button.opacity(0.64))
+                                    .on_click(cx.listener(|this, _, _, cx| this.load_older(cx))),
                                 ),
-                            ))
+                            )
                         })
                         .children(activity.into_iter().map(|(_, element)| element)),
                 )
@@ -2451,7 +2941,7 @@ pub(crate) fn link_picker<T: 'static>(
                         .child(
                             div()
                                 .flex_1()
-                                .child(Input::new(&input).appearance(false).px_0()),
+                                .child(Input::new(input).appearance(false).px_0()),
                         ),
                 )
                 .child(
@@ -2484,6 +2974,53 @@ pub(crate) fn link_picker<T: 'static>(
 }
 
 /// `issueEventSentence`; a reference names its source after the sentence.
+/// `PullRequestEditButton`: a ghost pencil shown while its group is hovered.
+fn edit_button(
+    id: &'static str,
+    label: &'static str,
+    group: &'static str,
+    theme: &Theme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let hover = theme.accent;
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(24.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .opacity(0.)
+        .group_hover(group, |style| style.opacity(1.))
+        .hover(move |style| style.bg(hover).opacity(1.))
+        .tooltip(tip(label))
+        .child(icon("pencil", px(12.), theme.muted_foreground))
+}
+
+/// The title editor's field (`Input`), 32px with the focus ring of the web's.
+fn text_field(
+    input: &Entity<InputState>,
+    _focused: bool,
+    disabled: bool,
+    theme: &Theme,
+) -> AnyElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .h(px(32.))
+        .rounded(RADIUS)
+        .border_1()
+        .border_color(theme.ring)
+        .bg(field_bg(theme))
+        .shadow(shadow_xs(theme))
+        .text_sm()
+        .text_color(theme.foreground)
+        .when(disabled, |field| field.opacity(0.64))
+        .child(Input::new(input).appearance(false).h(px(30.)).px(px(11.)))
+        .into_any_element()
+}
+
 /// `matchesIssueFilterQuery`: any field holds the (lowercased) needle.
 fn matches_query(needle: &str, fields: &[&Value]) -> bool {
     needle.is_empty()
@@ -2684,7 +3221,7 @@ impl IssuesView {
         !projects.is_empty()
             && projects
                 .iter()
-                .all(|project| hidden.contains(&project.id.to_string()))
+                .all(|project| hidden.contains(&project.id.clone()))
     }
 
     fn toggle_hidden(&mut self, id: String, cx: &mut Context<Self>) {
@@ -2890,6 +3427,516 @@ impl IssuesView {
         cx.notify();
     }
 
+    /// The title, or its editor (`editing === "title"`).
+    fn title_row(&self, detail: &Value, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        if self.editing == Some(Edit::Title) {
+            let focused = false;
+            return div()
+                .mt_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        this.cancel_edit(window, cx);
+                    }
+                }))
+                .child(text_field(&self.title_draft, focused, self.saving, theme))
+                .child(
+                    crate::ui::button(
+                        "issue-title-save",
+                        "Save",
+                        crate::ui::ButtonKind::Primary,
+                        theme,
+                    )
+                    .when(self.saving, |button| button.opacity(0.64))
+                    .on_click(cx.listener(|this, _, window, cx| this.save_title(window, cx))),
+                )
+                .child(
+                    crate::ui::button(
+                        "issue-title-cancel",
+                        "Cancel",
+                        crate::ui::ButtonKind::Outline,
+                        theme,
+                    )
+                    .when(self.saving, |button| button.opacity(0.64))
+                    .on_click(cx.listener(|this, _, window, cx| this.cancel_edit(window, cx))),
+                )
+                .into_any_element();
+        }
+        div()
+            .group("issue-title")
+            .mt_1()
+            .flex()
+            .items_start()
+            .gap_1()
+            .min_h(px(24.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_base()
+                    .line_height(px(22.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .child(detail["title"].as_str().unwrap_or_default().to_owned()),
+            )
+            .when(self.may(detail, "edit"), |row| {
+                row.child(
+                    edit_button("issue-edit-title", "Edit title", "issue-title", theme).on_click(
+                        cx.listener(|this, _, window, cx| this.start_edit(Edit::Title, window, cx)),
+                    ),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The Description section: the body or its editor, and the issue's reactions.
+    fn description(&self, detail: &Value, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let editing = self.editing == Some(Edit::Body);
+        let head = self
+            .section(
+                "issue-description",
+                "Description".into(),
+                self.description_open,
+                theme,
+                |this| this.description_open = !this.description_open,
+                cx,
+            )
+            .group("issue-description-head")
+            .when(self.may(detail, "edit") && !editing, |head| {
+                head.child(div().flex_1()).child(
+                    edit_button(
+                        "issue-edit-body",
+                        "Edit description",
+                        "issue-description-head",
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.description_open = true;
+                        this.start_edit(Edit::Body, window, cx);
+                    })),
+                )
+            });
+        let body = detail["body"].as_str().unwrap_or_default().to_owned();
+        let content = if editing {
+            self.body_editor(theme, cx)
+        } else if body.trim().is_empty() {
+            markdown("issue-body", "_No description provided._", theme)
+        } else {
+            markdown("issue-body", &body, theme)
+        };
+        div()
+            .child(head)
+            .when(self.description_open, |section| {
+                section.child(
+                    div()
+                        .px_4()
+                        .pb_4()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(content)
+                        .children(self.reaction_bar(
+                            "issue-react".into(),
+                            None,
+                            &detail["reactions"],
+                            detail,
+                            theme,
+                            cx,
+                        )),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// `PullRequestMarkdownEditor`: Write and Preview, the field, Cancel and Save.
+    fn body_editor(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let draft = self.body_draft.read(cx).value().to_string();
+        let toggle = |preview: bool, label: &'static str, cx: &mut Context<Self>| {
+            let active = self.body_preview == preview;
+            let hover = theme.foreground;
+            div()
+                .id(label)
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(24.))
+                .px(px(10.))
+                .rounded(px(6.))
+                .text_xs()
+                .line_height(px(16.))
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .when(active, |toggle| {
+                    toggle
+                        .bg(crate::diff::header::segmented_active(theme))
+                        .text_color(theme.foreground)
+                })
+                .when(!active, |toggle| {
+                    toggle
+                        .text_color(theme.muted_foreground)
+                        .hover(move |style| style.text_color(hover))
+                })
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.body_preview = preview;
+                    cx.notify();
+                }))
+        };
+        let field = if self.body_preview {
+            div()
+                .rounded(RADIUS)
+                .border_1()
+                .border_color(theme.border.opacity(0.6))
+                .px_3()
+                .py_2()
+                .child(if draft.trim().is_empty() {
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Nothing to preview.")
+                        .into_any_element()
+                } else {
+                    markdown("issue-body-preview", &draft, theme)
+                })
+                .into_any_element()
+        } else {
+            div()
+                .rounded(RADIUS)
+                .border_1()
+                .border_color(theme.input)
+                .bg(field_bg(theme))
+                .shadow(shadow_xs(theme))
+                .text_sm()
+                .line_height(px(20.))
+                .child(
+                    Textarea::new(&self.body_draft)
+                        .appearance(false)
+                        .px(px(11.))
+                        .py(px(7.)),
+                )
+                .into_any_element()
+        };
+        let xs = |id: &'static str, label: &'static str, primary: bool| {
+            let hover = if primary {
+                theme.primary_hover
+            } else {
+                theme.accent
+            };
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .h(px(24.))
+                .px(px(8.))
+                .rounded(RADIUS)
+                .text_xs()
+                .line_height(px(16.))
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .when(primary, |button| {
+                    button
+                        .bg(theme.primary)
+                        .text_color(theme.primary_foreground)
+                })
+                .when(!primary, |button| button.text_color(theme.foreground))
+                .hover(move |style| style.bg(hover))
+                .when(self.saving, |button| button.opacity(0.64))
+                .child(label)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let keys = &event.keystroke;
+                if keys.key == "escape" {
+                    cx.stop_propagation();
+                    this.cancel_edit(window, cx);
+                } else if keys.key == "enter"
+                    && (keys.modifiers.control || keys.modifiers.platform)
+                    && !keys.modifiers.shift
+                {
+                    cx.stop_propagation();
+                    this.save_body(cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .self_start()
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .rounded(RADIUS)
+                    .bg(crate::diff::header::segmented_track(theme))
+                    .child(toggle(false, "Write", cx))
+                    .child(toggle(true, "Preview", cx)),
+            )
+            .child(field)
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        xs("issue-body-cancel", "Cancel", false).on_click(
+                            cx.listener(|this, _, window, cx| this.cancel_edit(window, cx)),
+                        ),
+                    )
+                    .child(
+                        xs("issue-body-save", "Save", true)
+                            .on_click(cx.listener(|this, _, _, cx| this.save_body(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// `IssueReactionBar`: the pills, and the add pill with its picker.
+    fn reaction_bar(
+        &self,
+        id: String,
+        subject: Option<String>,
+        list: &Value,
+        detail: &Value,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let open = self.reacting.as_deref() == Some(id.as_str());
+        crate::reactions::bar(
+            &id,
+            list,
+            self.may(detail, "reactions"),
+            open,
+            theme,
+            cx,
+            |this: &mut Self, open, cx| {
+                this.reacting = open;
+                cx.notify();
+            },
+            std::rc::Rc::new(move |this: &mut Self, content, reacted, cx| {
+                this.react(subject.clone(), content, reacted, cx);
+            }),
+        )
+    }
+
+    /// `PullRequestCandidatePicker`: the trigger, and while open its searchable list.
+    fn candidate_picker(
+        &self,
+        picker: Picker,
+        detail: &Value,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (glyph, label, capability) = match picker {
+            Picker::Labels => ("tag", "Change labels", "labels"),
+            Picker::Assignees => ("user-plus", "Change assignees", "assignees"),
+        };
+        let allowed = self.may(detail, capability);
+        let open = self.candidates_open == Some(picker);
+        let id = match picker {
+            Picker::Labels => "issue-labels",
+            Picker::Assignees => "issue-assignees",
+        };
+        let trigger = if allowed {
+            icon_button(id, glyph, label, theme)
+                .when(open, |button| button.bg(theme.accent))
+                .on_hover(cx.listener(|this, hovered: &bool, _, _| {
+                    this.over_candidates_trigger = *hovered;
+                }))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.toggle_candidates(picker, window, cx);
+                }))
+        } else {
+            let reason: &'static str = if detail["writable"] == false {
+                "This issue is outside every project's own scope, so it is read-only here."
+            } else if picker == Picker::Labels {
+                "Changing labels needs triage access on this tracker."
+            } else {
+                "Changing assignees needs triage access on this tracker."
+            };
+            icon_button(id, glyph, reason, theme).opacity(0.64)
+        };
+        div()
+            .relative()
+            .flex_none()
+            .child(trigger)
+            .when(open, |slot| {
+                slot.child(
+                    deferred(
+                        div()
+                            .absolute()
+                            .top(px(28.))
+                            .left_0()
+                            .child(self.candidate_list(picker, theme, cx)),
+                    )
+                    .with_priority(1),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn candidate_list(&self, picker: Picker, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let query = self.candidates_query.read(cx).value().trim().to_owned();
+        // The field takes focus when the picker opens and keeps it while it is open.
+        let focused = true;
+        let rows = self.candidate_rows(cx);
+        let (empty, no_match, error_label, truncated_label) = match picker {
+            Picker::Labels => (
+                "This tracker has no labels.",
+                "No label matches that.",
+                "The labels could not be read.",
+                "More labels exist than are listed here.",
+            ),
+            Picker::Assignees => (
+                "Nobody can be assigned here.",
+                "Nobody matches that.",
+                "The people could not be read.",
+                "More people exist than are listed here.",
+            ),
+        };
+        let searching = picker == Picker::Assignees
+            && !query.is_empty()
+            && matches!(&self.issue_candidates, Some(Ok(answer)) if answer["assigneeSearch"] == true)
+            && !matches!(&self.issue_people, Some((held, _)) if *held == query);
+        let note = |text: String| {
+            div()
+                .p_2()
+                .text_xs()
+                .line_height(px(16.))
+                .text_color(theme.muted_foreground)
+                .child(text)
+                .into_any_element()
+        };
+        let mut body: Vec<AnyElement> = Vec::new();
+        match &self.issue_candidates {
+            None => body.push(note("Loading…".into())),
+            Some(Err(error)) => body.push(note(format!("{error_label} {error}"))),
+            Some(Ok(_)) if rows.is_empty() && !searching => {
+                body.push(note(if query.is_empty() { empty } else { no_match }.into()));
+            }
+            Some(Ok(_)) => {}
+        }
+        for (index, (key, candidate)) in rows.iter().enumerate() {
+            let picked = self.picked(picker, key);
+            let content = match picker {
+                Picker::Labels => {
+                    let dot = candidate["color"]
+                        .as_str()
+                        .and_then(menu::label_color)
+                        .unwrap_or(theme.muted_foreground);
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_none().size(px(8.)).rounded_full().bg(dot))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().flex_none().child(key.clone()))
+                                .when_some(
+                                    candidate["description"].as_str().filter(|d| !d.is_empty()),
+                                    |row, description| {
+                                        row.child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!("\u{a0}· {description}")),
+                                        )
+                                    },
+                                ),
+                        )
+                }
+                Picker::Assignees => div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(avatar(key, 20., theme))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(key.clone()),
+                    )
+                    .when_some(
+                        candidate["name"].as_str().filter(|name| !name.is_empty()),
+                        |row, name| {
+                            row.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(theme.muted_foreground)
+                                    .child(name.to_owned()),
+                            )
+                        },
+                    ),
+            };
+            let pick = key.clone();
+            body.push(
+                menu::row(("issue-candidate", index), theme)
+                    .child(content)
+                    .when(picked, |row| {
+                        row.child(icon("check", px(14.), theme.foreground))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_pick(pick.clone(), cx)))
+                    .into_any_element(),
+            );
+        }
+        if matches!(&self.issue_candidates, Some(Ok(answer)) if answer["truncated"] == true) {
+            body.push(
+                div()
+                    .px_2()
+                    .py(px(6.))
+                    .text_xs()
+                    .line_height(px(16.))
+                    .text_color(theme.muted_foreground)
+                    .child(truncated_label)
+                    .into_any_element(),
+            );
+        }
+        popup(theme)
+            .id("issue-candidates")
+            .w(px(288.))
+            .p_1()
+            .text_sm()
+            .line_height(px(20.))
+            .text_color(theme.foreground)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.close_candidates(cx);
+                }
+            }))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if !this.over_candidates_trigger {
+                    this.close_candidates(cx);
+                }
+            }))
+            .child(menu::search_field_sized(
+                &self.candidates_query,
+                focused,
+                None,
+                theme,
+            ))
+            .child(
+                div()
+                    .id("issue-candidates-list")
+                    .max_h(px(288.))
+                    .overflow_y_scroll()
+                    .children(body),
+            )
+            .into_any_element()
+    }
+
     /// `IssueFiltersMenu`.
     fn filters_menu(
         &self,
@@ -2959,7 +4006,7 @@ impl IssuesView {
                 } else {
                     String::new()
                 };
-                let every: Vec<String> = projects.iter().map(|p| p.id.to_string()).collect();
+                let every: Vec<String> = projects.iter().map(|p| p.id.clone()).collect();
                 let mut rows = Vec::new();
                 if searchable {
                     rows.push(menu::search_field(&self.facet_query, focused, theme));
@@ -3006,7 +4053,7 @@ impl IssuesView {
                     rows.push(menu::disabled_row("No matching projects.", theme));
                 }
                 for project in visible {
-                    let id = project.id.to_string();
+                    let id = project.id.clone();
                     let shown = !hidden.contains(&id);
                     let glyph = crate::project_icon::project_icon(
                         Some(project),
@@ -3394,7 +4441,7 @@ impl Render for IssuesView {
                     &theme,
                     window,
                     cx,
-                    |this, id, cx| this.link_thread(id, cx),
+                    IssuesView::link_thread,
                     |this, _| this.picker = None,
                 )
             }))

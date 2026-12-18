@@ -118,7 +118,7 @@ impl PullRequestsView {
                         cx.background_executor()
                             .timer(Duration::from_millis(250))
                             .await;
-                        let _ = this.update(cx, |this, cx| this.search_hosted(cx));
+                        let _ = this.update(cx, PullRequestsView::search_hosted);
                     }));
                 }
             }),
@@ -646,8 +646,8 @@ impl PullRequestsView {
                             .absolute()
                             .top(px(36.))
                             // `align="end"` for Filters.
-                            .when(menu == Menu::Filters, |slot| slot.right_0())
-                            .when(menu != Menu::Filters, |slot| slot.left_0())
+                            .when(menu == Menu::Filters, Styled::right_0)
+                            .when(menu != Menu::Filters, Styled::left_0)
                             .child(self.menu_popup(menu, theme, facet_focused, cx)),
                     )
                     .with_priority(1)
@@ -661,7 +661,7 @@ impl PullRequestsView {
             .child(
                 div()
                     .flex()
-                    .when(narrow, |search| search.w_full())
+                    .when(narrow, Styled::w_full)
                     .when(!narrow, |search| {
                         search.flex_1().flex_basis(px(0.)).min_w_0()
                     })
@@ -1094,7 +1094,7 @@ impl Render for PullRequestsView {
                     div()
                         .flex_none()
                         .h_full()
-                        .when(maximized, |slot| slot.flex_1())
+                        .when(maximized, Styled::flex_1)
                         .when(!maximized, |slot| slot.w(panel_width))
                         .border_l_1()
                         .border_color(theme.border)
@@ -1106,6 +1106,7 @@ impl Render for PullRequestsView {
 
 /// `PullRequestFilterOption`: value, label, glyph.
 type FilterOption = menu::Choice;
+type AuthorFacet = (Value, usize, usize);
 
 /// `STATE_TABS`.
 const STATE_OPTIONS: [FilterOption; 4] = [
@@ -1268,8 +1269,9 @@ impl PullRequestsView {
             + self.labels.len()
     }
 
-    /// `collectPullRequestListFacets` over every loaded row.
-    fn facets(&self) -> (Vec<(Value, usize, usize)>, Vec<(Value, usize)>) {
+    /// `collectPullRequestListFacets` over every loaded row: authors (with how many are
+    /// open and in all), then labels with their counts.
+    fn facets(&self) -> (Vec<AuthorFacet>, Vec<(Value, usize)>) {
         let mut authors: Vec<(Value, usize, usize)> = Vec::new();
         let mut labels: Vec<(Value, usize)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -1651,7 +1653,7 @@ impl PullRequestsView {
             .shell
             .projects
             .iter()
-            .map(|project| (project.id.to_string(), project.title.clone()))
+            .map(|project| (project.id.clone(), project.title.clone()))
             .collect();
         let current = self
             .project
@@ -1660,11 +1662,7 @@ impl PullRequestsView {
         let lead = match current {
             Some((id, title)) => {
                 let session = self.session.read(cx);
-                let shell = session
-                    .shell
-                    .projects
-                    .iter()
-                    .find(|p| p.id.to_string() == *id);
+                let shell = session.shell.projects.iter().find(|p| p.id.clone() == *id);
                 crate::project_icon::project_icon(shell, title, px(14.), theme)
             }
             None => menu::glyph("layers", theme.muted_foreground.opacity(0.8)),
@@ -1702,11 +1700,7 @@ impl PullRequestsView {
                     let checked = self.project.as_deref() == Some(id.as_str());
                     let glyph = {
                         let session = self.session.read(cx);
-                        let shell = session
-                            .shell
-                            .projects
-                            .iter()
-                            .find(|p| p.id.to_string() == id);
+                        let shell = session.shell.projects.iter().find(|p| p.id.clone() == id);
                         crate::project_icon::project_icon(shell, &title, px(14.), theme)
                     };
                     rows.push(

@@ -433,7 +433,7 @@ pub fn dialog<T: SavedViewsHost>(
             inset: false,
         }])
         .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation()
+            cx.stop_propagation();
         })
         .child(
             div()

@@ -319,8 +319,18 @@ pub fn radio_sub<T: HasSubmenus>(
 /// it has focus.
 pub fn search_field(input: &Entity<InputState>, focused: bool, theme: &Theme) -> AnyElement {
     // The native field's intrinsic width (`size=20`) is what widens these submenus on the web.
+    search_field_sized(input, focused, Some(px(256.)), theme)
+}
+
+/// [`search_field`] at a given width, or filling its popup (`ComboboxSearchInput`).
+pub fn search_field_sized(
+    input: &Entity<InputState>,
+    focused: bool,
+    width: Option<Pixels>,
+    theme: &Theme,
+) -> AnyElement {
     div()
-        .w(px(256.))
+        .when_some(width, Styled::w)
         .px_2()
         .pt(px(6.))
         .pb_1()

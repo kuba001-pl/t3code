@@ -688,12 +688,10 @@ impl PrDetail {
         });
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = request.await;
+            // `ReactionBar` reports a failure without the reason.
             let _ = this.update(cx, |this, cx| match result {
                 Some(Ok(_)) => this.load(false, cx),
-                Some(Err(error)) => {
-                    toast_error("Could not update the reaction", error.to_string(), cx)
-                }
-                None => toast_error("Could not update the reaction", String::new(), cx),
+                _ => toast_error("The reaction could not be saved", String::new(), cx),
             });
         }));
     }
