@@ -32,7 +32,7 @@ pub fn capabilities() -> Value {
         "sessions": {"supportsMultipleProviderThreadsPerSession": false, "supportsModelSwitchInSession": true,
             "supportsProviderSwitchingViaHandoff": true, "supportsRuntimeModeSwitchInSession": false,
             "pendingRequestsSurviveRestart": false},
-        "threads": {"canCreateEmptyThread": true, "canReadThreadSnapshot": false, "canRollbackThread": false,
+        "threads": {"canCreateEmptyThread": true, "canReadThreadSnapshot": false, "canRollbackThread": true,
             "canForkThread": false, "canForkFromTurn": false, "canForkWhileSourceRunning": false,
             "canForkFromSubagentThread": false, "exposesNativeThreadId": true},
         "turns": {"exposesNativeTurnId": false, "emitsTurnStarted": true, "emitsTurnCompleted": true,
@@ -49,8 +49,8 @@ pub fn capabilities() -> Value {
             "supportsFileChangeApproval": true, "supportsApplyPatchApproval": false,
             "approvalsHaveNativeRequestIds": true, "approvalCallbacksAreLiveOnly": true,
             "approvalsCanOriginateFromSubagents": false},
-        "planning": {"emitsPlanUpdated": false, "emitsTodoList": false, "emitsProposedPlan": false,
-            "supportsStructuredQuestions": false, "planDeltasHaveItemIds": false},
+        "planning": {"emitsPlanUpdated": true, "emitsTodoList": true, "emitsProposedPlan": true,
+            "supportsStructuredQuestions": true, "planDeltasHaveItemIds": false},
         "subagents": {"supportsSubagents": false, "exposesSubagentThreadIds": false,
             "emitsSubagentLifecycle": false, "canWaitForSubagents": false, "canCloseSubagents": false,
             "canForkSubagentThread": false},
@@ -59,7 +59,7 @@ pub fn capabilities() -> Value {
             "canConsumeHandoffSummaries": true, "supportsDeltaHandoff": true,
             "supportsFullThreadHandoff": true, "maxRecommendedHandoffChars": null},
         "checkpointing": {"appCanCheckpointFilesystem": true, "supportsNestedCheckpointScopes": true,
-            "providerCanRollbackConversation": false, "providerRollbackReturnsSnapshot": false,
+            "providerCanRollbackConversation": true, "providerRollbackReturnsSnapshot": true,
             "providerCanReadConversationSnapshot": false},
         "identity": {"nativeThreadIds": "strong", "nativeTurnIds": "weak", "nativeItemIds": "strong",
             "nativeRequestIds": "strong"},
@@ -291,6 +291,9 @@ fn session_args(
     args.push("--include-partial-messages".into());
     args.push(format!("--add-dir={}", start.cwd));
     args.push(format!("--add-dir={attachments}"));
+    if let Some(head) = conversation_head(start) {
+        args.push(format!("--resume-session-at={head}"));
+    }
     if !resume {
         args.push(format!("--session-id={native_id}"));
     }
@@ -300,6 +303,15 @@ fn session_args(
         r#"{"showThinkingSummaries":true}"#.into(),
     ]);
     args
+}
+
+/// `getNativeConversationHeadId`: the message a rewound conversation resumes at.
+fn conversation_head(start: &RunStartContext) -> Option<&str> {
+    let head = &start.provider_thread["nativeConversationHeadRef"];
+    if head["driver"] != claude_adapter::DRIVER {
+        return None;
+    }
+    head["nativeId"].as_str()
 }
 
 pub struct ClaudeSession {
@@ -352,6 +364,7 @@ pub struct Sessions {
     ledgers: Mutex<HashMap<String, claude_adapter::Ledger>>,
     /// Context windows Claude Code reported, per instance and model.
     windows: Mutex<HashMap<(String, String), i64>>,
+    latest_plans: claude_adapter::LatestPlans,
 }
 
 impl Sessions {
@@ -360,7 +373,7 @@ impl Sessions {
         provider_session_id: &str,
         request_id: &str,
         decision: Option<&str>,
-        _answers: Option<&Map<String, Value>>,
+        answers: Option<&Map<String, Value>>,
     ) -> Result<bool, ProviderError> {
         let Some(session) = self
             .by_session
@@ -381,7 +394,11 @@ impl Sessions {
             .client
             .respond(
                 &pending.control_id,
-                claude_adapter::permission_result(&pending, decision),
+                if pending.user_input {
+                    claude_adapter::user_input_result(&pending, answers)
+                } else {
+                    claude_adapter::permission_result(&pending, decision)
+                },
             )
             .await
             .map_err(|error| failed(error.to_string()))?;
@@ -437,6 +454,41 @@ impl Sessions {
             session.close().await;
         }
         taken.into_iter().map(|(id, _)| id).collect()
+    }
+
+    /// A rewind closes the thread's CLI (`closeLiveQueryForNativeThread`); the next turn resumes
+    /// the session in a new process at the kept head. Refused while a turn runs.
+    pub async fn close_for_rewind(
+        &self,
+        provider_session_id: &str,
+        provider_thread_id: &str,
+    ) -> Result<Vec<Event>, ProviderError> {
+        let Some(session) = self
+            .by_session
+            .lock()
+            .await
+            .get(provider_session_id)
+            .cloned()
+        else {
+            return Ok(Vec::new());
+        };
+        if let Some(active) = lock(&session.active).clone() {
+            return Err(failed(format!(
+                "Cannot roll back Claude provider thread {provider_thread_id} while provider turn {} is active.",
+                active.provider_turn_id
+            )));
+        }
+        if session.process_gone.swap(true, Ordering::Relaxed) {
+            return Ok(Vec::new());
+        }
+        session.close().await;
+        *lock(&session.phase) = Some("launch");
+        // The session shows the next turn's launch (`nextTurnLaunches`).
+        Ok(vec![phase_event(
+            &session.thread_id,
+            &session.payload,
+            Some("launch"),
+        )])
     }
 
     /// `provider-session.detach`: a Claude session serves one thread, so detaching releases its
@@ -496,6 +548,7 @@ async fn open_session(
     payload: Value,
     native_id: String,
     resume: bool,
+    reported: Option<&'static str>,
 ) -> Result<Arc<ClaudeSession>, ProviderError> {
     let base = launch_base(&instance_config(providers.engine(), start.instance_id()));
     let open_phase = if resume { "resume" } else { "launch" };
@@ -505,9 +558,12 @@ async fn open_session(
             Vec::new(),
         )
     };
-    write(open_phase)
-        .await
-        .map_err(|error| failed(error.to_string()))?;
+    // `reportStartupPhase` skips the phase the session already shows.
+    if reported != Some(open_phase) {
+        write(open_phase)
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+    }
     // `prepareMcpSession` before the process opens; an issued credential that no process
     // ends up holding is revoked with the failed open.
     let prepared = start.prepare_mcp(providers, false);
@@ -672,18 +728,34 @@ pub(crate) async fn start_turn(
         .await
         .get(&provider_session_id)
         .cloned();
-    let live = previous
-        .clone()
-        .filter(|session| !session.process_gone.load(Ordering::Relaxed));
-    let recorded = previous
+    let thread_native = start.provider_thread["nativeThreadRef"]["nativeId"].as_str();
+    // A rewind to the thread start gives the thread a new, empty native session.
+    let reset = previous
         .as_ref()
-        .map(|session| session.native_id.clone())
-        .or_else(|| {
-            start.provider_thread["nativeThreadRef"]["nativeId"]
-                .as_str()
-                .map(str::to_owned)
-        });
-    let resume = live.is_none() && recorded.is_some();
+        .is_some_and(|session| thread_native.is_some_and(|native| native != session.native_id));
+    let head = conversation_head(&start);
+    // A pinned head decides where a fresh process resumes.
+    let live = previous.clone().filter(|session| {
+        !reset && head.is_none() && !session.process_gone.load(Ordering::Relaxed)
+    });
+    if let Some(stale) = previous
+        .as_ref()
+        .filter(|session| live.is_none() && !session.process_gone.load(Ordering::Relaxed))
+    {
+        stale.process_gone.store(true, Ordering::Relaxed);
+        stale.close().await;
+    }
+    let recorded = if reset {
+        thread_native.map(str::to_owned)
+    } else {
+        previous
+            .as_ref()
+            .map(|session| session.native_id.clone())
+            .or_else(|| thread_native.map(str::to_owned))
+    };
+    let resume = live.is_none()
+        && recorded.is_some()
+        && (!reset || head.is_some() || start.provider_turn_ordinal > 1);
     let native_id = recorded.unwrap_or_else(ids::uuid);
     let payload = previous.as_ref().map_or_else(
         || session_payload(&start, &provider_session_id),
@@ -751,7 +823,9 @@ pub(crate) async fn start_turn(
     let session = match live {
         Some(session) => session,
         None => {
-            let session = open_session(providers, &start, payload, native_id, resume).await?;
+            let reported = previous.as_ref().and_then(|session| *lock(&session.phase));
+            let session =
+                open_session(providers, &start, payload, native_id, resume, reported).await?;
             providers
                 .claude
                 .by_session
@@ -805,6 +879,7 @@ pub(crate) async fn start_turn(
             start.model(),
             &start.run["modelSelection"]["options"],
         ),
+        latest_plans: providers.claude.latest_plans.clone(),
     };
     let turn = ClaudeTurn::new(ctx);
     // Claude answers the prompt at once (command lifecycle frames), so T3 records the cleared
@@ -958,7 +1033,7 @@ async fn run_turn(
     active: Arc<ActiveTurn>,
     mut interrupts: mpsc::UnboundedReceiver<()>,
     mut turn: ClaudeTurn,
-    started: Started,
+    mut started: Started,
     provider_session_id: String,
     generation: u64,
 ) {
@@ -1016,8 +1091,23 @@ async fn run_turn(
                         let control_id = message["request_id"].as_str().unwrap_or_default().to_owned();
                         let request = &message["request"];
                         match request["subtype"].as_str() {
+                            Some("can_use_tool") if request["tool_name"] == "ExitPlanMode" => {
+                                if let Some(markdown) = claude_adapter::proposed_plan(&request["input"]) {
+                                    let tool_use_id = request["tool_use_id"].as_str().unwrap_or_default();
+                                    writer.emit(turn.plan_projection(tool_use_id, "proposed_plan", Vec::new(), &markdown));
+                                }
+                                let _ = client
+                                    .respond(&control_id, json!({"behavior": "deny",
+                                        "message": "The client captured your proposed plan. Stop here and wait for the user's feedback or implementation request in a later turn.",
+                                        "toolUseID": request["tool_use_id"]}))
+                                    .await;
+                            }
                             Some("can_use_tool") => {
-                                let (pending, events) = turn.begin_approval(&control_id, request);
+                                let (pending, events) = if request["tool_name"] == "AskUserQuestion" {
+                                    turn.begin_user_input(&control_id, request)
+                                } else {
+                                    turn.begin_approval(&control_id, request)
+                                };
                                 let request_id = str_field(&pending.request, "id").unwrap_or_default().to_owned();
                                 lock(&active.pending).insert(request_id, pending);
                                 writer.emit(events);
@@ -1079,6 +1169,7 @@ async fn run_turn(
     for request in pending {
         terminal.extend(turn.cancel_events(&request));
     }
+    let cursor_recorded = turn.native_message_cursor.is_some();
     let mut finished = turn.finish(status, result.as_ref(), ledger);
     if session.process_gone.load(Ordering::Relaxed) {
         // With no CLI left, the session shows the next turn's launch (`nextTurnLaunches`).
@@ -1092,6 +1183,13 @@ async fn run_turn(
         );
     }
     terminal.extend(finished);
+    // A stopped turn that wrote to the transcript moved past the pinned head.
+    if status == "completed" || cursor_recorded {
+        let head = &mut started.provider_thread["nativeConversationHeadRef"];
+        if !head.is_null() {
+            *head = Value::Null;
+        }
+    }
     let mut thread = started.provider_thread.clone();
     thread["updatedAt"] = json!(crate::time::now_iso());
     // A closed query leaves no active turn on the thread.

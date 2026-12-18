@@ -15,6 +15,7 @@ use crate::time::now_iso;
 /// What the rewind needs from the thread.
 pub struct RollbackTarget<'a> {
     pub thread_id: &'a str,
+    pub project_id: &'a str,
     pub cwd: &'a str,
     pub model: &'a str,
     pub provider_thread: &'a Value,
@@ -23,6 +24,50 @@ pub struct RollbackTarget<'a> {
     pub subagent: bool,
     /// Whether the conversation moves (some runs are discarded and the provider ever started).
     pub rewind: bool,
+    /// The provider turn kept as the conversation head; none rewinds to the thread start.
+    pub target_turn: Option<&'a Value>,
+    /// The provider thread's turns still in its conversation.
+    pub provider_thread_turns: &'a [Value],
+}
+
+/// `claudeTurnCursor`: the turn's last root assistant message, unless it never recorded one.
+fn claude_turn_cursor(turn: &Value) -> Option<&str> {
+    let reference = &turn["nativeTurnRef"];
+    if reference["driver"] != "claudeAgent" {
+        return None;
+    }
+    reference["nativeId"]
+        .as_str()
+        .filter(|native| !native.starts_with("turn:"))
+}
+
+/// `resolveClaudeRollbackResumeSessionAt`: the message the kept conversation ends at.
+fn claude_rewind_cursor(target: &RollbackTarget<'_>) -> Result<Option<String>, ProviderError> {
+    let provider_thread = target.provider_thread;
+    let provider_thread_id = str_field(provider_thread, "id").unwrap_or_default();
+    let Some(turn) = target.target_turn else {
+        return Ok(
+            str_field(&provider_thread["nativeMetadata"], "forkHeadMessageId").map(str::to_owned),
+        );
+    };
+    if let Some(cursor) = claude_turn_cursor(turn) {
+        return Ok(Some(cursor.to_owned()));
+    }
+    let ordinal = turn["ordinal"].as_i64().unwrap_or_default();
+    let later = target.provider_thread_turns.iter().any(|other| {
+        other["ordinal"].as_i64().unwrap_or_default() > ordinal
+            && matches!(
+                other["status"].as_str(),
+                Some("completed" | "interrupted" | "failed" | "cancelled")
+            )
+    });
+    if !later {
+        return Ok(None);
+    }
+    Err(failed(format!(
+        "Cannot roll back Claude thread {provider_thread_id} to provider turn {}: no SDK assistant message cursor was recorded for that turn.",
+        str_field(turn, "id").unwrap_or_default()
+    )))
 }
 
 impl Providers {
@@ -34,7 +79,102 @@ impl Providers {
     ) -> Result<(Vec<Event>, Value), ProviderError> {
         let provider_thread = target.provider_thread;
         let driver = str_field(provider_thread, "driver").unwrap_or("acpRegistry");
-        if matches!(driver, "codex" | "claudeAgent" | "cursor") {
+        if driver == "codex" {
+            if !target.rewind {
+                // `sessions.open` only: the shared app-server serves the thread's next turn.
+                let instance_id =
+                    str_field(provider_thread, "providerInstanceId").unwrap_or_default();
+                super::codex::open_session(self, instance_id, target.cwd, target.model).await?;
+                return Ok((Vec::new(), provider_thread.clone()));
+            }
+            // Opening the session for the thread prepares its MCP credential (`ensureThreadAttached`).
+            let access = super::mcp::access(
+                &crate::server_config::read_settings(&self.engine.config.settings_path()),
+                target.project_id,
+            );
+            self.mcp.prepare(&crate::mcp::sessions::CredentialRequest {
+                thread_id: target.thread_id,
+                provider_instance_id: str_field(provider_thread, "providerInstanceId")
+                    .unwrap_or_default(),
+                browser_tools: access.browser,
+                device_tools: access.device,
+                background_wait: false,
+                subagent: target.subagent,
+            });
+            let snapshot = super::codex_rewind::rollback_thread(
+                self,
+                super::codex_rewind::Rewind {
+                    thread_id: target.thread_id,
+                    cwd: target.cwd,
+                    model: target.model,
+                    provider_thread,
+                    target_turn: target.target_turn,
+                    provider_thread_turns: target.provider_thread_turns,
+                },
+            )
+            .await?;
+            return Ok((Vec::new(), snapshot));
+        }
+        if driver == "claudeAgent" {
+            if !target.rewind {
+                return Ok((Vec::new(), provider_thread.clone()));
+            }
+            let instance_id = str_field(provider_thread, "providerInstanceId").unwrap_or_default();
+            let provider_thread_id = str_field(provider_thread, "id").unwrap_or_default();
+            let provider_session_id = str_field(provider_thread, "providerSessionId")
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    super::session_id_for("claudeAgent", instance_id, target.thread_id)
+                });
+            let closed = self
+                .claude
+                .close_for_rewind(&provider_session_id, provider_thread_id)
+                .await?;
+            let cursor = claude_rewind_cursor(&target)?;
+            let now = now_iso();
+            if target.target_turn.is_none() && cursor.is_none() {
+                // Nothing native to keep: the thread starts over in a new, empty session.
+                let native = ids::uuid();
+                return Ok((
+                    closed,
+                    json!({
+                        "id": format!(
+                            "provider-thread:provider:claudeAgent:native-thread:{}",
+                            ids::enc(&native)
+                        ),
+                        "driver": "claudeAgent",
+                        "providerInstanceId": instance_id,
+                        "providerSessionId": provider_session_id,
+                        "appThreadId": provider_thread["appThreadId"],
+                        "ownerNodeId": provider_thread["ownerNodeId"],
+                        "nativeThreadRef": {"driver": "claudeAgent", "nativeId": native,
+                            "strength": "strong"},
+                        "nativeConversationHeadRef": null,
+                        "status": "idle",
+                        "firstRunOrdinal": null,
+                        "lastRunOrdinal": null,
+                        "handoffIds": provider_thread["handoffIds"],
+                        "forkedFrom": provider_thread["forkedFrom"],
+                        "createdAt": now,
+                        "updatedAt": now,
+                    }),
+                ));
+            }
+            let mut snapshot = provider_thread.clone();
+            if let Some(metadata) = snapshot["nativeMetadata"].as_object_mut() {
+                // The rewound history may no longer hold the turns that carried app notes.
+                metadata.remove("claudeDeliveredAppContext");
+            }
+            snapshot["providerSessionId"] = json!(provider_session_id);
+            snapshot["nativeConversationHeadRef"] = cursor.map_or(
+                Value::Null,
+                |cursor| json!({"driver": "claudeAgent", "nativeId": cursor, "strength": "weak"}),
+            );
+            snapshot["status"] = json!("idle");
+            snapshot["updatedAt"] = json!(now);
+            return Ok((closed, snapshot));
+        }
+        if driver == "cursor" {
             return Err(failed(format!(
                 "Rewinding a {driver} conversation is not supported by this server yet"
             )));

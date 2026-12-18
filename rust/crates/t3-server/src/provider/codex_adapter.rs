@@ -21,6 +21,8 @@ pub const DRIVER: &str = "codex";
 
 /// Text deltas are coalesced into one update per item per interval.
 pub const TEXT_FLUSH_INTERVAL_MS: u64 = 50;
+/// Proposed-plan deltas coalesce on a slower clock (`CODEX_PLAN_DELTA_FLUSH_INTERVAL_MS`).
+pub const PLAN_FLUSH_INTERVAL_MS: u64 = 400;
 
 /// What a turn needs to name and attribute its events.
 #[derive(Clone)]
@@ -42,6 +44,8 @@ pub struct CodexContext {
 enum TextKind {
     Assistant,
     Reasoning,
+    /// A proposed plan (`item/plan/delta`, the `plan` item).
+    Plan,
 }
 
 struct Text {
@@ -67,6 +71,8 @@ pub struct Pending {
 #[derive(Clone)]
 pub enum PendingKind {
     Approval,
+    /// `item/permissions/requestApproval`: the permissions Codex asked for.
+    Permissions(Value),
     UserInput,
 }
 
@@ -91,6 +97,8 @@ pub struct CodexTurn {
     /// Tool items still running, with their last turn item and node.
     open_tools: HashMap<String, (Value, Value)>,
     plan: Option<(String, String, Option<Value>)>,
+    /// Proposed plan ids by native item (`resolvePlanId`).
+    proposed_plans: HashMap<String, String>,
     tokens: TokenTotals,
     pub turn_started_at: String,
     pub interrupted: bool,
@@ -154,6 +162,7 @@ impl CodexTurn {
             texts: Vec::new(),
             open_tools: HashMap::new(),
             plan: None,
+            proposed_plans: HashMap::new(),
             tokens: TokenTotals::default(),
             turn_started_at: now_iso(),
             interrupted: false,
@@ -267,7 +276,16 @@ impl CodexTurn {
     }
 
     pub fn has_dirty_text(&self) -> bool {
-        self.texts.iter().any(|(_, text)| text.dirty)
+        self.texts
+            .iter()
+            .any(|(_, text)| text.dirty && text.kind != TextKind::Plan)
+    }
+
+    /// Whether a proposed plan has deltas since its last update.
+    pub fn has_dirty_plan(&self) -> bool {
+        self.texts
+            .iter()
+            .any(|(_, text)| text.dirty && text.kind == TextKind::Plan)
     }
 
     /// Routes one notification for this turn.
@@ -302,6 +320,16 @@ impl CodexTurn {
                     key,
                     TextKind::Reasoning,
                     item_id,
+                    params["delta"].as_str().unwrap_or_default(),
+                );
+                Vec::new()
+            }
+            "item/plan/delta" => {
+                let item_id = params["itemId"].as_str().unwrap_or_default().to_owned();
+                self.append(
+                    item_id.clone(),
+                    TextKind::Plan,
+                    &item_id,
                     params["delta"].as_str().unwrap_or_default(),
                 );
                 Vec::new()
@@ -342,8 +370,17 @@ impl CodexTurn {
         }
     }
 
-    /// Emits every text with deltas since its last update.
+    /// Emits every assistant and reasoning text with deltas since its last update.
     pub fn flush_text(&mut self) -> Vec<Event> {
+        self.flush(false)
+    }
+
+    /// Emits every proposed plan with deltas since its last update.
+    pub fn flush_plans(&mut self) -> Vec<Event> {
+        self.flush(true)
+    }
+
+    fn flush(&mut self, plans: bool) -> Vec<Event> {
         // Stopped text is written once, cut off, when the turn settles.
         if self.interrupted {
             return Vec::new();
@@ -351,7 +388,9 @@ impl CodexTurn {
         let dirty: Vec<String> = self
             .texts
             .iter()
-            .filter(|(_, text)| text.dirty && !text.completed)
+            .filter(|(_, text)| {
+                text.dirty && !text.completed && (text.kind == TextKind::Plan) == plans
+            })
             .map(|(key, _)| key.clone())
             .collect();
         dirty
@@ -441,6 +480,47 @@ impl CodexTurn {
                 vec![
                     self.event("node.updated", Some(&node_id), node),
                     self.event("message.updated", Some(&node_id), message),
+                    self.event("turn-item.updated", Some(&node_id), item),
+                ]
+            }
+            TextKind::Plan => {
+                let plan_id = self
+                    .proposed_plans
+                    .entry(native_item_id.clone())
+                    .or_insert_with(|| ids::plan(&self.ctx.thread_id, DRIVER, &self.ctx.run_id))
+                    .clone();
+                let node = self.base_node(
+                    &native_item_id,
+                    &node_id,
+                    "plan",
+                    status,
+                    &started_at,
+                    &completed_at,
+                );
+                // A finished proposal stays active until Implement consumes it.
+                let plan = json!({
+                    "id": plan_id,
+                    "threadId": self.ctx.thread_id,
+                    "runId": self.ctx.run_id,
+                    "nodeId": node_id,
+                    "kind": "proposed_plan",
+                    "status": "active",
+                    "markdown": text,
+                });
+                let item = self.base_item(
+                    &native_item_id,
+                    &item_id,
+                    &node_id,
+                    status,
+                    &started_at,
+                    &completed_at,
+                    &now,
+                    json!({"type": "proposed_plan", "planId": plan_id, "markdown": text,
+                        "streaming": streaming}),
+                );
+                vec![
+                    self.event("node.updated", Some(&node_id), node),
+                    self.event("plan.updated", Some(&node_id), plan),
                     self.event("turn-item.updated", Some(&node_id), item),
                 ]
             }
@@ -600,6 +680,28 @@ impl CodexTurn {
                     }
                     Some(Value::Object(extra))
                 })
+            }
+            "plan" => {
+                self.started_at(&id);
+                if !completed {
+                    return Vec::new();
+                }
+                let text = item["text"].as_str().unwrap_or_default();
+                if !self.texts.iter().any(|(key, _)| *key == id) {
+                    let started_at = self.started_at(&id);
+                    self.texts.push((
+                        id.clone(),
+                        Text {
+                            kind: TextKind::Plan,
+                            native_item_id: id.clone(),
+                            started_at,
+                            text: String::new(),
+                            dirty: false,
+                            completed: false,
+                        },
+                    ));
+                }
+                self.write_text(&id, true, (!text.is_empty()).then_some(text))
             }
             "mcpToolCall" | "dynamicToolCall" => self.tool_item(&id, item, |_, status| {
                 let tool_name = if item["type"] == "mcpToolCall" {
@@ -848,14 +950,29 @@ impl CodexTurn {
         params: &Value,
     ) -> Option<(Pending, Vec<Event>)> {
         match method {
-            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            "item/commandExecution/requestApproval"
+            | "item/fileChange/requestApproval"
+            | "item/permissions/requestApproval" => {
                 let item_id = params["itemId"].as_str()?.to_owned();
-                let command = method == "item/commandExecution/requestApproval";
-                let kind = if command { "command" } else { "file-change" };
-                let prompt = if command {
-                    command_approval_prompt(params)
-                } else {
-                    file_change_approval_prompt(params, self.file_changes.get(&item_id))
+                let (kind, prompt, pending_kind) = match method {
+                    "item/commandExecution/requestApproval" => (
+                        "command",
+                        command_approval_prompt(params),
+                        PendingKind::Approval,
+                    ),
+                    "item/fileChange/requestApproval" => (
+                        "file-change",
+                        file_change_approval_prompt(params, self.file_changes.get(&item_id)),
+                        PendingKind::Approval,
+                    ),
+                    _ => {
+                        let permissions = &params["permissions"];
+                        (
+                            permissions_request_kind(permissions),
+                            permissions_approval_prompt(permissions),
+                            PendingKind::Permissions(permissions.clone()),
+                        )
+                    }
                 };
                 let now = now_iso();
                 let request_id = ids::runtime_request(DRIVER, &self.ctx.provider_turn_id, &item_id);
@@ -900,7 +1017,7 @@ impl CodexTurn {
                         request,
                         node,
                         turn_item: item,
-                        kind: PendingKind::Approval,
+                        kind: pending_kind,
                     },
                     events,
                 ))
@@ -1001,7 +1118,18 @@ impl CodexTurn {
             .map(|(key, _)| key.clone())
             .collect();
         for key in open {
-            events.extend(self.write_text(&key, status != "interrupted", None));
+            let plan = self
+                .texts
+                .iter()
+                .any(|(k, text)| *k == key && text.kind == TextKind::Plan);
+            if plan && status != "completed" {
+                // A plan cut off by a stopped or failed turn ends interrupted.
+                let interrupted = std::mem::replace(&mut self.interrupted, true);
+                events.extend(self.write_text(&key, false, None));
+                self.interrupted = interrupted;
+            } else {
+                events.extend(self.write_text(&key, status != "interrupted", None));
+            }
         }
         if status != "completed" {
             let now = now_iso();
@@ -1057,7 +1185,14 @@ pub fn answer_result(
     decision: Option<&str>,
     answers: Option<&Map<String, Value>>,
 ) -> Value {
-    match pending.kind {
+    match &pending.kind {
+        PendingKind::Permissions(permissions) => match decision {
+            Some("accept") => json!({"permissions": permissions, "scope": "turn"}),
+            Some("acceptForSession" | "acceptAlways") => {
+                json!({"permissions": permissions, "scope": "session"})
+            }
+            _ => json!({"permissions": {}, "scope": "turn"}),
+        },
         PendingKind::Approval => {
             let decision = match decision {
                 Some("accept") => "accept",
@@ -1089,8 +1224,96 @@ pub fn answer_result(
 pub fn cancelled_result(pending: &Pending) -> Value {
     match pending.kind {
         PendingKind::Approval => json!({"decision": "cancel"}),
+        PendingKind::Permissions(_) => json!({"permissions": {}, "scope": "turn"}),
         PendingKind::UserInput => json!({"answers": {}}),
     }
+}
+
+/// `providerRequestKindFromPermissions`: Codex is replacing the `read`/`write` lists with
+/// `entries`, which also carry globs and special paths.
+fn permissions_request_kind(permissions: &Value) -> &'static str {
+    let file_system = &permissions["fileSystem"];
+    let requests = |access: &str| {
+        file_system[access]
+            .as_array()
+            .is_some_and(|paths| !paths.is_empty())
+            || file_system["entries"]
+                .as_array()
+                .is_some_and(|entries| entries.iter().any(|entry| entry["access"] == access))
+    };
+    if requests("write") {
+        "file-change"
+    } else if requests("read") {
+        "file-read"
+    } else {
+        "command"
+    }
+}
+
+/// `codexFileSystemPathLabel`.
+fn file_system_path_label(path: &Value) -> String {
+    match path["type"].as_str() {
+        Some("path") => path["path"].as_str().unwrap_or_default().to_owned(),
+        Some("glob_pattern") => path["pattern"].as_str().unwrap_or_default().to_owned(),
+        _ => {
+            let special = &path["value"];
+            let joined = |parts: [Option<&str>; 2]| {
+                parts
+                    .into_iter()
+                    .flatten()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            };
+            match special["kind"].as_str() {
+                Some("root") => "/ (entire filesystem)".into(),
+                Some("slash_tmp") => "/tmp".into(),
+                Some("tmpdir") => "temporary directory".into(),
+                Some("minimal") => "minimal system paths".into(),
+                Some("project_roots") => {
+                    joined([Some("project roots"), special["subpath"].as_str()])
+                }
+                _ => {
+                    let label = joined([special["path"].as_str(), special["subpath"].as_str()]);
+                    if label.is_empty() {
+                        "unknown path".into()
+                    } else {
+                        label
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `codexPermissionsApprovalPrompt`: Codex may list a path both in the legacy lists and in
+/// `entries`.
+fn permissions_approval_prompt(permissions: &Value) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut add = |line: String| {
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    };
+    let file_system = &permissions["fileSystem"];
+    for access in ["read", "write"] {
+        for path in file_system[access].as_array().into_iter().flatten() {
+            if let Some(path) = path.as_str() {
+                add(format!("{access} {path}"));
+            }
+        }
+    }
+    for entry in file_system["entries"].as_array().into_iter().flatten() {
+        add(format!(
+            "{} {}",
+            entry["access"].as_str().unwrap_or_default(),
+            file_system_path_label(&entry["path"])
+        ));
+    }
+    if permissions["network"]["enabled"] == true {
+        add("network".into());
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// `codexCommandApprovalPrompt`.
