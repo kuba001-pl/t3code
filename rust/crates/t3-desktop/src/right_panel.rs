@@ -16,6 +16,7 @@ use serde_json::{Map, Value};
 use crate::device_panel::DevicePanel;
 use crate::diff::DiffPanel;
 use crate::files::{FilesEvent, FilesPanel, Target};
+use crate::pr_detail::{PrDetail, PrRef};
 use crate::session::{Selection, Session};
 use crate::settings::widgets::kbd;
 use crate::terminal::drawer::{PanelChange, TerminalDrawer};
@@ -42,6 +43,8 @@ pub enum Surface {
     Files,
     /// A workspace file or folder (`file:<path>`).
     File(SharedString),
+    /// A pull request (`pull-request:<project>:[<host>:]<repository>:<number>`).
+    PullRequest(SharedString),
 }
 
 impl Surface {
@@ -52,8 +55,51 @@ impl Surface {
             Surface::Device => "device",
             Surface::Terminal(id) => id,
             Surface::Files => "files",
-            Surface::File(id) => id,
+            Surface::File(id) | Surface::PullRequest(id) => id,
         }
+    }
+
+    /// `pullRequestSurfaceId`; a thread's own panel leaves the environment out.
+    pub fn pull_request(reference: &PrRef) -> Self {
+        let host = reference
+            .host
+            .as_deref()
+            .map(|host| format!("{}:", encode_component(&host.to_lowercase())))
+            .unwrap_or_default();
+        Surface::PullRequest(
+            format!(
+                "pull-request:{}:{host}{}:{}",
+                encode_component(&reference.project_id),
+                encode_component(&reference.repository),
+                reference.number
+            )
+            .into(),
+        )
+    }
+
+    /// The pull request a `pull-request:` id names.
+    fn pull_request_ref(&self) -> Option<PrRef> {
+        let Surface::PullRequest(id) = self else {
+            return None;
+        };
+        let parts: Vec<String> = id
+            .strip_prefix("pull-request:")?
+            .split(':')
+            .map(crate::chips::percent_decode)
+            .collect();
+        let (project_id, host, repository, number) = match parts.as_slice() {
+            [project, repository, number] => (project, None, repository, number),
+            [project, host, repository, number] => {
+                (project, Some(host.clone()), repository, number)
+            }
+            _ => return None,
+        };
+        Some(PrRef {
+            project_id: project_id.clone(),
+            host,
+            repository: repository.clone(),
+            number: number.parse().ok()?,
+        })
     }
 
     /// A file tab's workspace path.
@@ -75,6 +121,10 @@ impl Surface {
             "files" => Some(Surface::Files),
             _ if id.starts_with("file:") => Some(Surface::File(id.to_owned().into())),
             _ if id.starts_with("terminal:") => Some(Surface::Terminal(id.to_owned().into())),
+            _ if id.starts_with("pull-request:") => {
+                let surface = Surface::PullRequest(id.to_owned().into());
+                surface.pull_request_ref().map(|_| surface)
+            }
             _ => None,
         }
     }
@@ -190,6 +240,21 @@ pub struct RightPanel {
     pub terminal_available: bool,
     /// A confirm dialog is up (set by the workspace).
     pub modal_open: bool,
+    /// Pull request tabs' panels, by thread and surface id, made when first shown.
+    pull_requests: HashMap<(String, SharedString), Entity<PrDetail>>,
+}
+
+/// `encodeURIComponent`.
+fn encode_component(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 impl Focusable for RightPanel {
@@ -263,7 +328,42 @@ impl RightPanel {
             terminal_open: false,
             terminal_available: false,
             modal_open: false,
+            pull_requests: HashMap::new(),
         }
+    }
+
+    /// `openPullRequest`: the pull request's tab, added or brought forward, and the panel open.
+    pub fn open_pull_request(&mut self, reference: &PrRef, cx: &mut Context<Self>) {
+        self.open(Surface::pull_request(reference), cx);
+    }
+
+    /// The pull request tab's panel for this thread, made on first show.
+    fn pull_request_panel(
+        &mut self,
+        surface: &Surface,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<PrDetail>> {
+        let Surface::PullRequest(id) = surface else {
+            return None;
+        };
+        let key = (self.thread_key(cx)?, id.clone());
+        if let Some(panel) = self.pull_requests.get(&key) {
+            return Some(panel.clone());
+        }
+        let reference = surface.pull_request_ref()?;
+        let thread_id = match &self.session.read(cx).selection {
+            Selection::Thread(id) => Some(id.clone()),
+            _ => None,
+        };
+        let session = self.session.clone();
+        let panel = cx.new(|cx| {
+            let mut panel = PrDetail::new(session, reference, None, thread_id, window, cx);
+            panel.embedded = true;
+            panel
+        });
+        self.pull_requests.insert(key, panel.clone());
+        Some(panel)
     }
 
     /// The saved tabs; a Terminal tab comes back only while the drawer still holds it.
@@ -595,6 +695,9 @@ impl RightPanel {
 
     /// Closing the last tab closes the panel (`isOpen: surfaces.length > 0 && isOpen`).
     fn remove_surface(&mut self, surface: &Surface, cx: &mut Context<Self>) {
+        if let (Surface::PullRequest(id), Some(key)) = (surface, self.thread_key(cx)) {
+            self.pull_requests.remove(&(key, id.clone()));
+        }
         let surface = surface.clone();
         self.update_state(cx, |state| {
             let index = state.surfaces.iter().position(|s| *s == surface);
@@ -760,6 +863,26 @@ impl RightPanel {
                 "square-terminal",
                 self.terminal.read(cx).panel_title(id, cx),
             ),
+            // `PullRequestSurfaceIcon`: the state's glyph once read, else a muted one.
+            Surface::PullRequest(id) => {
+                let shown = self
+                    .thread_key(cx)
+                    .and_then(|key| self.pull_requests.get(&(key, id.clone())))
+                    .filter(|panel| panel.read(cx).is_read());
+                let glyph = match shown {
+                    Some(panel) => {
+                        let (glyph, ink) = panel.read(cx).state_glyph(theme);
+                        tint = Some(ink);
+                        glyph
+                    }
+                    None => "git-pull-request",
+                };
+                let number = surface
+                    .pull_request_ref()
+                    .map(|reference| reference.number)
+                    .unwrap_or_default();
+                (glyph, format!("#{number}").into())
+            }
         };
         let preview = self.state(cx).and_then(|state| state.preview.as_ref()) == Some(&surface);
         let group: SharedString = format!("right-panel-tab-{surface:?}").into();
@@ -1175,6 +1298,9 @@ impl Render for RightPanel {
             .child(add_trigger)
             .child(self.controls(state.maximized, &theme, cx));
         let body = match &state.active {
+            Some(surface @ Surface::PullRequest(_)) => self
+                .pull_request_panel(surface, window, cx)
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Some(Surface::Diff) => self.diff.clone().into_any_element(),
             Some(Surface::Device) => self.device.clone().into_any_element(),
             Some(Surface::Files | Surface::File(_)) => self.files.clone().into_any_element(),
@@ -1219,5 +1345,36 @@ impl Render for RightPanel {
                         .on_mouse_down(MouseButton::Left, cx.listener(Self::on_handle_down)),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pull_request_links_become_tabs_that_survive_a_reload() {
+        let link = "https://GitHub.com/acme/widgets/pull/7#discussion_r1";
+        let github = PrRef::from_url("p 1", link).expect("github");
+        assert_eq!(
+            (
+                github.host.as_deref(),
+                github.repository.as_str(),
+                github.number
+            ),
+            (Some("github.com"), "acme/widgets", 7)
+        );
+        let link = "https://gitlab.example/a/b/c/-/merge_requests/12?x=1";
+        let gitlab = PrRef::from_url("p", link).expect("gitlab");
+        assert_eq!((gitlab.repository.as_str(), gitlab.number), ("a/b/c", 12));
+        assert!(PrRef::from_url("p", "https://github.com/acme/widgets/issues/7").is_none());
+
+        let surface = Surface::pull_request(&github);
+        assert_eq!(
+            surface.id(),
+            "pull-request:p%201:github.com:acme%2Fwidgets:7"
+        );
+        let restored = Surface::from_id(surface.id()).expect("restored");
+        assert_eq!(restored.pull_request_ref(), Some(github));
     }
 }

@@ -789,7 +789,54 @@ impl Sidebar {
             } else {
                 format!("+{}", prs.len())
             };
-            badges.push(badge(glyph, tone, text));
+            // One pull request opens it (`handlePrClick`): in the row's right panel while a
+            // thread is shown, else on the git host. Several open the Linked items list on the
+            // web, which is not ported, so that badge stays a label.
+            match first["url"].as_str().filter(|_| prs.len() == 1) {
+                Some(url) => {
+                    let url = url.to_owned();
+                    let thread_id = thread.id.clone();
+                    let session = self.session.clone();
+                    badges.push(
+                        div()
+                            .id(SharedString::from(format!("thread-pr-badge-{thread_id}")))
+                            .cursor_pointer()
+                            // `InlineButton`: underlined on hover.
+                            .hover(Styled::underline)
+                            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(move |event, _, cx| {
+                                cx.stop_propagation();
+                                let keys = event.modifiers();
+                                let external =
+                                    keys.platform || keys.control || keys.shift || keys.alt;
+                                let in_app = crate::settings::store::client_value(
+                                    "pullRequestLinksOpenInApp",
+                                    cx,
+                                ) != Value::Bool(false);
+                                let on_thread = {
+                                    let session = session.read(cx);
+                                    session.page == crate::session::Page::Chat
+                                        && matches!(session.selection, Selection::Thread(_))
+                                };
+                                if in_app && !external && on_thread {
+                                    session.update(cx, |_, cx| {
+                                        cx.emit(crate::session::OpenPullRequest {
+                                            thread_id: thread_id.clone(),
+                                            url: url.clone(),
+                                        });
+                                    });
+                                } else {
+                                    cx.open_url(&url);
+                                }
+                            })
+                            .child(badge(glyph, tone, text))
+                            .into_any_element(),
+                    );
+                }
+                None => badges.push(badge(glyph, tone, text)),
+            }
         }
         let issues: Vec<&Value> = thread
             .extra

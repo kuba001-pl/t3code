@@ -33,6 +33,30 @@ pub struct PrRef {
 }
 
 impl PrRef {
+    /// `parsePullRequestUrl` for a project's link: GitHub's `/<owner>/<repo>/pull/<n>` or
+    /// GitLab's `/<group>/<repo>/-/merge_requests/<n>`, with any anchor or query left off.
+    pub fn from_url(project_id: &str, url: &str) -> Option<Self> {
+        let rest = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))?;
+        let rest = rest.split(['#', '?']).next()?;
+        let (host, path) = rest.split_once('/')?;
+        let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+        let (repository, number) = match parts.as_slice() {
+            [owner, repo, "pull", number, ..] => (format!("{owner}/{repo}"), number),
+            [scope @ .., "-", "merge_requests", number] if scope.len() >= 2 => {
+                (scope.join("/"), number)
+            }
+            _ => return None,
+        };
+        Some(Self {
+            project_id: project_id.to_owned(),
+            host: Some(host.to_lowercase()),
+            repository,
+            number: number.parse().ok()?,
+        })
+    }
+
     pub fn of(entry: &Value) -> Option<Self> {
         Some(Self {
             project_id: entry["projectId"].as_str()?.to_owned(),
@@ -119,6 +143,8 @@ pub struct PrDetail {
     guides_enabled: bool,
     pub tab: Tab,
     pub maximized: bool,
+    /// Shown as a thread's right panel tab, under the panel's own tab strip.
+    pub embedded: bool,
     /// The header folded to one row (`condensedByTab`), from the active tab's scroll.
     condensed: bool,
     /// The comment whose reaction picker is open.
@@ -160,6 +186,44 @@ pub struct PrDetail {
 impl EventEmitter<PrDetailEvent> for PrDetail {}
 
 impl PrDetail {
+    /// `pullRequestPanelContext(...) === "thread"`: shown in the panel of a thread of the same
+    /// project that links this pull request.
+    pub(crate) fn in_thread_context(&self, cx: &gpui_kit::App) -> bool {
+        if !self.embedded {
+            return false;
+        }
+        let session = self.session.read(cx);
+        let Some(thread) = self
+            .thread_id
+            .as_ref()
+            .and_then(|id| session.shell.threads.get(id))
+        else {
+            return false;
+        };
+        if thread.project_id != self.reference.project_id {
+            return false;
+        }
+        let repository = self.reference.repository.to_lowercase();
+        thread
+            .extra
+            .get("pullRequests")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|link| link["source"].as_str() != Some("stack-dismissed"))
+            .any(|link| {
+                link["number"].as_u64() == Some(self.reference.number)
+                    && link["repository"]
+                        .as_str()
+                        .is_some_and(|linked| linked.to_lowercase() == repository)
+            })
+    }
+
+    /// Whether the detail has answered (a tab shows its state glyph from then on).
+    pub fn is_read(&self) -> bool {
+        self.detail.is_some()
+    }
+
     pub fn new(
         session: Entity<Session>,
         reference: PrRef,
@@ -208,6 +272,7 @@ impl PrDetail {
             guides_enabled,
             tab: Tab::Summary,
             maximized: false,
+            embedded: false,
             condensed: false,
             reacting: None,
             resolving: None,

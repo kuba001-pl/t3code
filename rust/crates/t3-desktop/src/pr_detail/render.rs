@@ -265,7 +265,7 @@ impl PrDetail {
             )
     }
 
-    fn state_glyph(&self, theme: &Theme) -> (&'static str, Hsla) {
+    pub(crate) fn state_glyph(&self, theme: &Theme) -> (&'static str, Hsla) {
         let shown = self.shown();
         let draft = shown.is_some_and(|d| d["isDraft"].as_bool() == Some(true));
         let state = self.state();
@@ -642,7 +642,8 @@ impl PrDetail {
             .gap_1()
             .children(approve)
             .children(primary_control)
-            .child(checkout)
+            // `context === "page"`: a thread's own pull request is already checked out there.
+            .when(!self.in_thread_context(cx), |row| row.child(checkout))
             .child(more)
             .into_any_element()
     }
@@ -2669,7 +2670,9 @@ impl Render for PrDetail {
             .size_full()
             .bg(theme.background)
             .font_family(UI_FONT)
-            .child(self.tab_strip(&theme, cx))
+            .when(!self.embedded, |panel| {
+                panel.child(self.tab_strip(&theme, cx))
+            })
             .child(header)
             .child(
                 div()
