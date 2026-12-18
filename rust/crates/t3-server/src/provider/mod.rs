@@ -1585,6 +1585,13 @@ impl Providers {
         {
             return result;
         }
+        if let Some(result) = self
+            .claude
+            .steer(self, provider_session_id, provider_turn_id, message)
+            .await
+        {
+            return result;
+        }
         let attachments_dir = self.engine.config.attachments_dir();
         if let Some(result) = self
             .pi
@@ -1632,6 +1639,7 @@ impl Providers {
     pub async fn live_session_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.sessions.lock().await.keys().cloned().collect();
         ids.extend(self.codex.live_ids().await);
+        ids.extend(self.claude.live_ids().await);
         ids.extend(self.cursor.live_ids().await);
         ids.extend(self.opencode.live_ids().await);
         ids.extend(self.pi.live_ids().await);

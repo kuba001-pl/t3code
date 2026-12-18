@@ -36,8 +36,8 @@ pub fn capabilities() -> Value {
             "canForkThread": false, "canForkFromTurn": false, "canForkWhileSourceRunning": false,
             "canForkFromSubagentThread": false, "exposesNativeThreadId": true},
         "turns": {"exposesNativeTurnId": false, "emitsTurnStarted": true, "emitsTurnCompleted": true,
-            "supportsInterrupt": true, "supportsNativeResume": true, "supportsActiveSteering": false,
-            "activeSteeringInterruptsTools": false, "activeSteeringDuringCompaction": false,
+            "supportsInterrupt": true, "supportsNativeResume": true, "supportsActiveSteering": true,
+            "activeSteeringInterruptsTools": false, "activeSteeringDuringCompaction": true,
             "supportsSteeringByInterruptRestart": false, "supportsQueuedMessages": true,
             "terminalStatusQuality": "strong"},
         "streaming": {"streamsAssistantText": true, "streamsReasoning": true, "streamsToolOutput": false,
@@ -370,6 +370,16 @@ struct ActiveTurn {
     provider_turn_id: String,
     interrupt: mpsc::UnboundedSender<()>,
     pending: Mutex<HashMap<String, Pending>>,
+    thread_id: String,
+    run_id: String,
+    instance_id: String,
+    /// Steers Claude has not started yet: prompt uuid and message id (`pendingSteers`).
+    steers: Mutex<Vec<(String, String)>>,
+    /// A steer was sent this turn (`steeredTurns`).
+    steered: std::sync::atomic::AtomicBool,
+    root_node_id: String,
+    /// The provider thread as the turn last published it; steers grow its attachment budget.
+    provider_thread: Mutex<Value>,
 }
 
 #[derive(Default)]
@@ -418,6 +428,83 @@ impl Sessions {
             .await
             .map_err(|error| failed(error.to_string()))?;
         Ok(true)
+    }
+
+    /// Sessions with a live CLI.
+    pub async fn live_ids(&self) -> Vec<String> {
+        self.by_session
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, session)| !session.process_gone.load(Ordering::Relaxed))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// `steerTurn`: the message goes to the running turn as a prompt Claude reads next.
+    pub async fn steer(
+        &self,
+        providers: &Providers,
+        provider_session_id: &str,
+        provider_turn_id: &str,
+        message: &super::SteerMessage,
+    ) -> Option<Result<(), String>> {
+        let session = self.by_session.lock().await.get(provider_session_id).cloned()?;
+        let Some(active) = lock(&session.active)
+            .clone()
+            .filter(|active| active.provider_turn_id == provider_turn_id)
+        else {
+            return Some(Err(format!(
+                "Claude provider turn {provider_turn_id} is not the active turn."
+            )));
+        };
+        let (used_bytes, used_pages) = {
+            let thread = lock(&active.provider_thread);
+            let used = &thread["nativeMetadata"]["claudeAttachmentBudget"];
+            (used["bytesUsed"].as_i64().unwrap_or(0), used["pagesUsed"].as_i64().unwrap_or(0))
+        };
+        let user_content = match super::claude_attachments::user_content(
+            &providers.engine().config.attachments_dir(),
+            &message.text,
+            &message.attachments,
+            used_bytes,
+            used_pages,
+        ) {
+            Ok(content) => content,
+            Err(error) => return Some(Err(error)),
+        };
+        let content = user_content.content;
+        let uuid = ids::uuid();
+        lock(&active.steers).push((uuid.clone(), message.message_id.clone()));
+        active.steered.store(true, Ordering::Relaxed);
+        steer_status(providers.engine(), &active, &message.message_id, "pending", false).await;
+        // The steer's bytes count against the session's attachment budget (`persistAttachmentBudget`).
+        let thread = {
+            let mut thread = lock(&active.provider_thread);
+            thread["nativeMetadata"]["claudeAttachmentBudget"] = json!({
+                "bytesUsed": used_bytes + user_content.bytes,
+                "pagesUsed": used_pages + user_content.pages,
+            });
+            thread["updatedAt"] = json!(crate::time::now_iso());
+            thread.clone()
+        };
+        let event = Event::new(&active.thread_id, "provider-thread.updated", &crate::time::now_iso(), thread)
+            .run(Some(&active.run_id))
+            .node(Some(&active.root_node_id))
+            .instance(Some(&active.instance_id))
+            .driver(Some("claudeAgent"));
+        if let Err(error) = providers.engine().write(vec![event], Vec::new()).await {
+            eprintln!("claude steer budget: {error}");
+        }
+        let sent = session
+            .client
+            .send(&json!({"type": "user", "message": {"role": "user", "content": content},
+                "parent_tool_use_id": null, "priority": "next", "uuid": uuid}))
+            .await;
+        Some(sent.map_err(|error| {
+            lock(&active.steers).retain(|(id, _)| *id != uuid);
+            error.to_string()
+        }))
     }
 
     pub async fn interrupt(&self, provider_session_id: &str, provider_turn_id: &str) -> bool {
@@ -976,6 +1063,13 @@ pub(crate) async fn start_turn(
         provider_turn_id: turn.ctx.provider_turn_id(),
         interrupt: interrupt_tx,
         pending: Mutex::new(HashMap::new()),
+        thread_id: start.thread_id.clone(),
+        run_id: run_id.to_owned(),
+        instance_id: instance_id.clone(),
+        steers: Mutex::new(Vec::new()),
+        steered: std::sync::atomic::AtomicBool::new(false),
+        root_node_id: turn.ctx.root_node_id.clone(),
+        provider_thread: Mutex::new(thread.clone()),
     });
     *lock(&session.active) = Some(active.clone());
     // Frames answering this prompt are the turn's, not the idle reader's.
@@ -1113,6 +1207,7 @@ async fn run_turn(
     let stopped = super::settled_by_command(&engine, &started.run_id);
     tokio::pin!(stopped);
     let mut settled_by_stop = false;
+    let mut held_result: Option<(Value, Option<(i64, i64)>)> = None;
     let (status, result, ledger) = loop {
         turn.idle_frame = !replay.is_empty();
         let flush = async {
@@ -1125,7 +1220,62 @@ async fn run_turn(
             // Frames read between turns come first; one is taken only when this branch is polled.
             message = async { match replay.pop_front() { Some(message) => Some(message), None => inbound.recv().await } } => match message {
                 None => break (if turn.interrupted { "interrupted" } else { "failed" }, None, None),
-                Some(message) => match message["type"].as_str() {
+                Some(message) => {
+                if !lock(&active.steers).is_empty() {
+                    let (accepted, dropped) = steer_acceptance(&message);
+                    for uuid in accepted {
+                        let found = {
+                            let mut steers = lock(&active.steers);
+                            steers.iter().position(|(id, _)| *id == uuid).map(|at| steers.remove(at).1)
+                        };
+                        if let Some(message_id) = found {
+                            // Claude answers this steer now; that answer's result ends the turn.
+                            if let Some((held, ledger)) = held_result.take() {
+                                turn.absorb_segment(&held, ledger);
+                            }
+                            writer.flush().await;
+                            steer_status(&engine, &active, &message_id, "completed", message["type"] != "result").await;
+                        }
+                    }
+                    if let Some(uuid) = dropped {
+                        let gone = {
+                            let mut steers = lock(&active.steers);
+                            let before = steers.len();
+                            steers.retain(|(id, _)| *id != uuid);
+                            steers.len() != before && steers.is_empty()
+                        };
+                        if gone && let Some((held, ledger)) = held_result.take() {
+                            break ("completed", Some(held), ledger);
+                        }
+                    }
+                }
+                match message["type"].as_str() {
+                    // A steer cuts the segment it interrupts short; the turn goes on for the steer.
+                    Some("result")
+                        if active.steered.load(Ordering::Relaxed)
+                            && !turn.interrupted
+                            && matches!(message["terminal_reason"].as_str(), Some("aborted_streaming" | "aborted_tools")) =>
+                    {
+                        let ledger = session.record_result(&providers, &message);
+                        if let Some((held, held_ledger)) = held_result.take() {
+                            turn.absorb_segment(&held, held_ledger);
+                        }
+                        writer.emit(turn.steer_abort(&message, ledger));
+                    }
+                    // Claude ends its native turn but still owes a steer it echoed it will read.
+                    Some("result")
+                        if !lock(&active.steers).is_empty()
+                            && !turn.interrupted
+                            && message["subtype"] == "success"
+                            && message["is_error"] != true
+                            && !steer_acceptance(&message).0.is_empty() =>
+                    {
+                        let ledger = session.record_result(&providers, &message);
+                        if let Some((held, held_ledger)) = held_result.take() {
+                            turn.absorb_segment(&held, held_ledger);
+                        }
+                        held_result = Some((message, ledger));
+                    }
                     // A task notification's own result ends no user turn; one that took turns
                     // answered the notification, so its reports are spent.
                     Some("result") if message["origin"]["kind"] == "task-notification" && !turn.continuation && message["num_turns"] == 0 => {}
@@ -1213,7 +1363,8 @@ async fn run_turn(
                             }
                         }
                     }
-                },
+                }
+                }
             },
             Some(()) = interrupts.recv() => {
                 turn.interrupted = true;
@@ -1244,7 +1395,20 @@ async fn run_turn(
         }
     };
     drop(inbound);
+    let (status, result, ledger) = match (result, held_result) {
+        (None, Some((held, held_ledger))) if status != "interrupted" => ("completed", Some(held), held_ledger),
+        (result, _) => (status, result, ledger),
+    };
     *lock(&session.active) = None;
+    // A steer still unread settles with the turn (`finalizeActiveTurn`'s dropped steers).
+    let unread: Vec<(String, String)> = std::mem::take(&mut *lock(&active.steers));
+    if !unread.is_empty() {
+        writer.flush().await;
+        for (_, message_id) in unread {
+            let status = if status == "completed" { "completed" } else { "cancelled" };
+            steer_status(&engine, &active, &message_id, status, false).await;
+        }
+    }
     let pending: Vec<Pending> = lock(&active.pending).drain().map(|(_, p)| p).collect();
     let mut terminal = Vec::new();
     for request in pending {
@@ -1255,6 +1419,7 @@ async fn run_turn(
     // Node captures a run's checkpoint when its ingestion ends, after its subagents settle.
     let held = turn.subagents.holds_run(&started.run_id);
     started.provider_thread["pendingBackgroundTasks"] = turn.subagents.roster.published();
+    started.provider_thread["nativeMetadata"] = lock(&active.provider_thread)["nativeMetadata"].clone();
     *lock(&session.subagents) = std::mem::take(&mut turn.subagents);
     if session.process_gone.load(Ordering::Relaxed) {
         // With no CLI left, the session shows the next turn's launch (`nextTurnLaunches`).
@@ -1327,6 +1492,50 @@ async fn run_turn(
         );
         schedule_idle_stop(providers.clone(), session, provider_session_id, generation);
     }
+}
+
+/// `emitSteerStatus`.
+async fn steer_status(
+    engine: &Arc<crate::orchestration::engine::Engine>,
+    active: &ActiveTurn,
+    message_id: &str,
+    status: &str,
+    at_prompt_start: bool,
+) {
+    let event = super::steer_item_update(
+        engine,
+        &active.thread_id,
+        &active.run_id,
+        message_id,
+        status,
+        at_prompt_start,
+        "claudeAgent",
+        &active.instance_id,
+    )
+    .await;
+    if let Some(event) = event
+        && let Err(error) = engine.write(vec![event], Vec::new()).await
+    {
+        eprintln!("claude steer status: {error}");
+    }
+}
+
+/// `claudeEchoedPromptUuids` and `claudePromptLifecycle`: prompts a frame shows Claude started,
+/// and prompts it dropped unread.
+fn steer_acceptance(message: &Value) -> (Vec<String>, Option<String>) {
+    if message["type"] == "command_lifecycle" {
+        let uuid = message["command_uuid"].as_str().map(str::to_owned);
+        return match message["state"].as_str() {
+            Some("started") => (uuid.into_iter().collect(), None),
+            Some("cancelled" | "discarded" | "refused") => (Vec::new(), uuid),
+            _ => (Vec::new(), None),
+        };
+    }
+    let echoed = match message["user_message_uuids"].as_array() {
+        Some(uuids) => uuids.iter().filter_map(|uuid| uuid.as_str().map(str::to_owned)).collect(),
+        None => message["user_message_uuid"].as_str().map(str::to_owned).into_iter().collect(),
+    };
+    (echoed, None)
 }
 
 /// `settledTurnForSubagentFrame` and the idle roster: frames the finished turn still owns.

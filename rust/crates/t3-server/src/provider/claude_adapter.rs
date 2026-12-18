@@ -152,6 +152,10 @@ pub struct ClaudeTurn {
     pub(crate) idle_frame: bool,
     /// Finished: it only takes the frames a running subagent sends while the root is idle.
     pub(crate) settled: bool,
+    /// Usage of the segments steers cut short (`steeredSegmentUsage`).
+    steered_segments: Vec<Value>,
+    /// Their ledger growth (`steeredLedgerUsage`); unknown once one segment's is.
+    steered_ledger: Option<(i64, i64)>,
 }
 
 struct StreamUsage {
@@ -257,6 +261,60 @@ fn reported_model_slug(reported: &str) -> String {
 }
 
 /// `normalizeClaudeTurnTokenUsage` for a turn without steered segments or subagents.
+fn add_ledger(left: Option<(i64, i64)>, right: Option<(i64, i64)>) -> Option<(i64, i64)> {
+    Some((left?.0 + right?.0, left?.1 + right?.1))
+}
+
+/// `withEarlierSegmentUsage`: each SDK result reports only its own segment, so the billed
+/// counts of the segments steers cut short are added to the final one.
+fn with_earlier_segments(result: &Value, segments: &[Value]) -> Value {
+    if segments.is_empty() {
+        return result.clone();
+    }
+    let add_known = |last: &Value, earlier: Vec<&Value>| {
+        let counts: Vec<i64> = std::iter::once(last)
+            .chain(earlier)
+            .filter_map(token_count)
+            .collect();
+        if counts.is_empty() {
+            last.clone()
+        } else {
+            json!(counts.iter().sum::<i64>())
+        }
+    };
+    let mut merged = result.clone();
+    let usage = &result["usage"];
+    let mut total = usage.as_object().cloned().unwrap_or_default();
+    for field in [
+        "input_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        "output_tokens",
+    ] {
+        total.insert(
+            field.into(),
+            add_known(&usage[field], segments.iter().map(|s| &s[field]).collect()),
+        );
+    }
+    let mut details = usage["output_tokens_details"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    details.insert(
+        "thinking_tokens".into(),
+        add_known(
+            &usage["output_tokens_details"]["thinking_tokens"],
+            segments
+                .iter()
+                .map(|s| &s["output_tokens_details"]["thinking_tokens"])
+                .collect(),
+        ),
+    );
+    total.insert("output_tokens_details".into(), Value::Object(details));
+    merged["usage"] = Value::Object(total);
+    merged
+}
+
 pub fn turn_token_usage(
     result: Option<&Value>,
     status: &str,
@@ -610,6 +668,8 @@ impl ClaudeTurn {
             event_run: None,
             idle_frame: false,
             settled: false,
+            steered_segments: Vec::new(),
+            steered_ledger: Some((0, 0)),
         }
     }
 
@@ -1818,6 +1878,26 @@ impl ClaudeTurn {
         self.context_usage(&usage)
     }
 
+    /// A result whose usage joins the steered segments (`absorbHeldResult`).
+    pub fn absorb_segment(&mut self, result: &Value, ledger: Option<(i64, i64)>) {
+        self.steered_segments.push(result["usage"].clone());
+        self.steered_ledger = add_ledger(self.steered_ledger, ledger);
+    }
+
+    /// The result of a segment a steer aborted: its streamed reply is cut off.
+    pub fn steer_abort(&mut self, result: &Value, ledger: Option<(i64, i64)>) -> Vec<Event> {
+        let events = if result["terminal_reason"] == "aborted_streaming" {
+            let interrupted = std::mem::replace(&mut self.interrupted, true);
+            let events = self.close_text_segments();
+            self.interrupted = interrupted;
+            events
+        } else {
+            Vec::new()
+        };
+        self.absorb_segment(result, ledger);
+        events
+    }
+
     pub fn finish(
         &mut self,
         status: &str,
@@ -1853,8 +1933,14 @@ impl ClaudeTurn {
             .clone()
             .unwrap_or_else(|| self.ctx.native_turn_id());
         turn["nativeTurnRef"] = native_ref(&cursor, "weak");
+        let merged = result.map(|result| with_earlier_segments(result, &self.steered_segments));
+        let ledger = if result.is_some() {
+            add_ledger(self.steered_ledger, ledger)
+        } else {
+            ledger
+        };
         turn["turnTokenUsage"] = turn_token_usage(
-            result,
+            merged.as_ref(),
             status,
             &self.root_models,
             ledger,
