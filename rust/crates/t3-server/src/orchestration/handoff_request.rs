@@ -80,9 +80,10 @@ pub fn decide_record(connection: &Connection, command: &Value, now: &str) -> Res
     item.insert("nodeId".into(), node_id.clone());
     item.insert(
         "providerThreadId".into(),
-        existing
-            .as_ref()
-            .map_or_else(|| run["providerThreadId"].clone(), |e| e["providerThreadId"].clone()),
+        existing.as_ref().map_or_else(
+            || run["providerThreadId"].clone(),
+            |e| e["providerThreadId"].clone(),
+        ),
     );
     item.insert("providerTurnId".into(), provider_turn);
     item.insert("nativeItemRef".into(), Value::Null);
@@ -142,7 +143,9 @@ pub fn pending_requests(connection: &Connection, thread_id: &str) -> rusqlite::R
     let mut out = Vec::new();
     for text in rows {
         let item = super::parse_payload(&text?)?;
-        if item["handoffStatus"] == "pending" && !item["runId"].is_null() && !item["nodeId"].is_null()
+        if item["handoffStatus"] == "pending"
+            && !item["runId"].is_null()
+            && !item["nodeId"].is_null()
         {
             out.push(item);
         }

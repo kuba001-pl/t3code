@@ -32,6 +32,11 @@ pub fn router(state: SharedState) -> Router {
         )
         .route("/api/auth/pairing-token", post(pairing_token))
         .route("/api/auth/pairing-links/revoke", post(revoke_pairing_link))
+        .route("/api/auth/clients/revoke", post(revoke_client))
+        .route(
+            "/api/auth/clients/revoke-others",
+            post(revoke_other_clients),
+        )
         .route("/api/orchestration/shell", get(orchestration_shell))
         .route("/ws", get(crate::ws::upgrade))
         .merge(crate::device::http::routes())
@@ -39,6 +44,7 @@ pub fn router(state: SharedState) -> Router {
         .merge(crate::host::assets::routes())
         .fallback(crate::static_app::handle)
         .layer(middleware::from_fn_with_state(state.clone(), cors))
+        .layer(middleware::from_fn(crate::http_compression::compress))
         .with_state(state)
 }
 
@@ -65,11 +71,9 @@ fn request_invalid(reason: &str) -> Response {
 }
 
 /// What Effect's HttpApi answers for a request that fails its schema.
-fn schema_error(message: &str) -> Response {
-    json_response(
-        StatusCode::BAD_REQUEST,
-        json!({"_tag": "HttpApiSchemaError", "message": message}),
-    )
+/// `HttpApiSchemaError`: Effect's HTTP API answers a request it cannot decode with an empty 400.
+fn schema_error() -> Response {
+    StatusCode::BAD_REQUEST.into_response()
 }
 
 fn scope_required(scope: &str) -> Response {
@@ -175,7 +179,7 @@ async fn browser_session(
         .ok()
         .and_then(|body| body.get("credential")?.as_str().map(str::to_owned))
     else {
-        return schema_error("Expected { readonly credential: string }");
+        return schema_error();
     };
     let previous = authenticate(&state, &headers)
         .await
@@ -251,7 +255,7 @@ async fn oauth_token(
 ) -> Response {
     let form: HashMap<String, String> = match serde_urlencoded_pairs(&body) {
         Some(form) => form,
-        None => return schema_error("Expected a form-urlencoded token exchange request"),
+        None => return schema_error(),
     };
     let field = |name: &str| form.get(name).map(String::as_str);
     // `AuthTokenExchangeRequest`: trimmed, non-blank strings, and a known device type. A row
@@ -268,7 +272,7 @@ async fn oauth_token(
             !matches!(kind, "desktop" | "mobile" | "tablet" | "bot" | "unknown")
         })
     {
-        return schema_error("Invalid token exchange request");
+        return schema_error();
     }
     // `parseOAuthScope` then `filter(Schema.is(AuthGrantScope))`: unknown scopes are dropped.
     let requested_scopes = match text("scope") {
@@ -308,7 +312,7 @@ async fn oauth_token(
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("DPoP"));
             return no_store(response);
         }
-        _ => return schema_error("Unsupported subject_token_type"),
+        _ => return schema_error(),
     }
     let credential = text("subject_token").unwrap_or_default().to_owned();
     let client = client_metadata(
@@ -444,14 +448,14 @@ async fn pairing_token(
         {
             input
         }
-        _ => return schema_error("Expected AuthCreatePairingCredentialInput"),
+        _ => return schema_error(),
     };
     if input.get("access").is_some()
         || input.get("purpose").is_some()
         || input.get("bindToSessionKey").is_some()
     {
         // MCP approval codes, peer links and session-key binding are not implemented yet.
-        return schema_error("Only plain pairing credentials are supported by this server");
+        return schema_error();
     }
     let label = input
         .get("label")
@@ -479,12 +483,12 @@ async fn pairing_token(
             // An unknown scope fails the `AuthGrantScopes` schema; an empty or repeated list
             // decodes and is refused after.
             match scopes {
-                None => return schema_error("Expected AuthCreatePairingCredentialInput"),
+                None => return schema_error(),
                 Some(scopes) if !scopes.is_empty() && unique(&scopes) => scopes,
                 Some(_) => return request_invalid("invalid_scope"),
             }
         }
-        Some(_) => return schema_error("scopes must be an array"),
+        Some(_) => return schema_error(),
     };
     // A session may only hand out scopes it holds.
     if let Some(missing) = scopes.iter().find(|scope| !session.has_scope(scope)) {
@@ -534,7 +538,7 @@ async fn revoke_pairing_link(
         .ok()
         .and_then(|input| input.get("id")?.as_str().map(str::to_owned))
     else {
-        return schema_error("Expected AuthRevokePairingLinkInput");
+        return schema_error();
     };
     let inner = state.clone();
     let result = state
@@ -559,13 +563,164 @@ async fn revoke_pairing_link(
     }
 }
 
+/// `proofKeyThumbprintOf`: the T3 Connect device key a session was issued to.
+fn proof_key_of(
+    connection: &rusqlite::Connection,
+    session_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    use rusqlite::OptionalExtension as _;
+    connection
+        .query_row(
+            "SELECT proof_key_thumbprint FROM auth_sessions
+             WHERE session_id = ?1 AND proof_key_thumbprint IS NOT NULL",
+            [session_id],
+            |row| row.get(0),
+        )
+        .optional()
+}
+
+/// `PairingGrantStore.revokeUnspentLinks`: only T3 Connect mints bind a proof key, so bound links
+/// are that key's connect credentials.
+fn revoke_unspent_links(
+    connection: &rusqlite::Connection,
+    proof_key: Option<&str>,
+    keep: Option<&str>,
+    include_unbound: bool,
+    now: &str,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        "UPDATE auth_pairing_links SET revoked_at = ?1
+         WHERE revoked_at IS NULL AND consumed_at IS NULL
+           AND ((proof_key_thumbprint IS NOT NULL
+                 AND (?2 IS NULL OR proof_key_thumbprint = ?2)
+                 AND proof_key_thumbprint IS NOT ?3)
+             OR (proof_key_thumbprint IS NULL AND ?4 = 1))",
+        rusqlite::params![now, proof_key, keep, i64::from(include_unbound)],
+    )
+}
+
+/// `EnvironmentAuth.revokeClientSession`: a T3 Connect device would mint itself a new session right
+/// away, so its device trust goes with it, unless it is the caller's own device.
+fn revoke_client_session(
+    connection: &rusqlite::Connection,
+    current: &str,
+    target: &str,
+) -> rusqlite::Result<bool> {
+    let now = time::now_iso();
+    let revoke_session = |session: &str| -> rusqlite::Result<bool> {
+        Ok(connection.execute(
+            "UPDATE auth_sessions SET revoked_at = ?1 WHERE session_id = ?2 AND revoked_at IS NULL",
+            rusqlite::params![now, session],
+        )? > 0)
+    };
+    let Some(target_key) = proof_key_of(connection, target)? else {
+        return revoke_session(target);
+    };
+    if proof_key_of(connection, current)?.as_deref() == Some(target_key.as_str()) {
+        return revoke_session(target);
+    }
+    revoke_unspent_links(connection, Some(&target_key), None, false, &now)?;
+    let removed = connection.execute(
+        "DELETE FROM auth_connect_devices WHERE proof_key_thumbprint = ?1",
+        [&target_key],
+    )? > 0;
+    let sessions = connection.execute(
+        "UPDATE auth_sessions SET revoked_at = ?1
+         WHERE proof_key_thumbprint = ?2 AND revoked_at IS NULL",
+        rusqlite::params![now, target_key],
+    )?;
+    Ok(removed || sessions > 0)
+}
+
+/// `POST /api/auth/clients/revoke` (`revokeClient`): `{revoked}`; the caller cannot revoke itself.
+async fn revoke_client(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let session = match authenticate(&state, &headers).await {
+        Ok(session) => session,
+        Err(failure) => return auth_failure(failure),
+    };
+    if !session.has_scope("access:write") {
+        return scope_required("access:write");
+    }
+    let Some(target) = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|input| input.get("sessionId")?.as_str().map(str::to_owned))
+    else {
+        return schema_error();
+    };
+    if target == session.session_id {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            json!({
+                "_tag": "EnvironmentOperationForbiddenError",
+                "code": "operation_forbidden",
+                "reason": "current_session_revoke_not_allowed",
+                "traceId": trace_id(),
+            }),
+        );
+    }
+    let inner = state.clone();
+    let current = session.session_id.clone();
+    let result = state
+        .write(move |connection| {
+            let revoked = revoke_client_session(connection, &current, &target)?;
+            if revoked {
+                inner.auth.notify_access_changed();
+            }
+            Ok(revoked)
+        })
+        .await;
+    match result {
+        Ok(revoked) => json_response(StatusCode::OK, json!({ "revoked": revoked })),
+        Err(error) => internal_error("client_session_revoke_failed", error),
+    }
+}
+
+/// `POST /api/auth/clients/revoke-others` (`revokeOtherClients`): every other session, trusted
+/// T3 Connect device and unspent pairing link goes; `{revokedCount}` counts sessions.
+async fn revoke_other_clients(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    let session = match authenticate(&state, &headers).await {
+        Ok(session) => session,
+        Err(failure) => return auth_failure(failure),
+    };
+    if !session.has_scope("access:write") {
+        return scope_required("access:write");
+    }
+    let inner = state.clone();
+    let current = session.session_id.clone();
+    let result = state
+        .write(move |connection| {
+            let now = time::now_iso();
+            let keep = proof_key_of(connection, &current)?;
+            revoke_unspent_links(connection, None, keep.as_deref(), true, &now)?;
+            connection.execute(
+                "DELETE FROM auth_connect_devices WHERE proof_key_thumbprint IS NOT ?1",
+                [&keep],
+            )?;
+            let revoked = connection.execute(
+                "UPDATE auth_sessions SET revoked_at = ?1 WHERE session_id <> ?2 AND revoked_at IS NULL",
+                rusqlite::params![now, current],
+            )?;
+            inner.auth.notify_access_changed();
+            Ok(revoked)
+        })
+        .await;
+    match result {
+        Ok(count) => json_response(StatusCode::OK, json!({ "revokedCount": count })),
+        Err(error) => internal_error("client_session_revoke_failed", error),
+    }
+}
+
 async fn orchestration_shell(
     State(state): State<SharedState>,
     headers: HeaderMap,
     Query(_query): Query<HashMap<String, String>>,
 ) -> Response {
     if auth::header(&headers, t3_protocol::http::ORCHESTRATION_PROTOCOL_HEADER) != Some("2") {
-        return schema_error("Missing x-t3-orchestration-protocol: 2");
+        return schema_error();
     }
     let session = match authenticate(&state, &headers).await {
         Ok(session) => session,

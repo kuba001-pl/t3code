@@ -1184,7 +1184,11 @@ fn output_schema(command: &MessageDispatch) -> Result<Option<Value>, Refusal> {
 }
 
 /// `projectionStore.hasRunInterruptRequest`: a Stop reached the run.
-fn run_interrupted(connection: &Connection, thread_id: &str, run_id: &str) -> Result<bool, Refusal> {
+fn run_interrupted(
+    connection: &Connection,
+    thread_id: &str,
+    run_id: &str,
+) -> Result<bool, Refusal> {
     connection
         .query_row(
             "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items
@@ -1214,8 +1218,13 @@ fn continued_output_schema(
     let Some(run_id) = continued_run_id(command) else {
         return Ok(None);
     };
-    let run = read_payload(connection, "orchestration_v2_projection_runs", "run_id", run_id)
-        .map_err(sql)?;
+    let run = read_payload(
+        connection,
+        "orchestration_v2_projection_runs",
+        "run_id",
+        run_id,
+    )
+    .map_err(sql)?;
     Ok(run
         .and_then(|run| run.get("outputSchema").cloned())
         .filter(Value::is_object))
@@ -1244,11 +1253,19 @@ fn stamp_continuation(
         .extra
         .get("restartContinuationOfRunId")
         .and_then(Value::as_str)
-        && let Some(task) =
-            read_payload(connection, "orchestration_v2_projection_runs", "run_id", source)
-                .map_err(sql)?
-                .filter(|run| str_field(run, "threadId") == Some(thread_id))
-                .and_then(|run| run.get("delegatedTaskId").filter(|t| t.is_string()).cloned())
+        && let Some(task) = read_payload(
+            connection,
+            "orchestration_v2_projection_runs",
+            "run_id",
+            source,
+        )
+        .map_err(sql)?
+        .filter(|run| str_field(run, "threadId") == Some(thread_id))
+        .and_then(|run| {
+            run.get("delegatedTaskId")
+                .filter(|t| t.is_string())
+                .cloned()
+        })
     {
         run["delegatedTaskId"] = task;
         stamped = true;

@@ -243,7 +243,7 @@ async fn avcc_stream(
     });
     Response::builder()
         .header(header::CONTENT_TYPE, "application/octet-stream")
-        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CACHE_CONTROL, "no-store, no-transform")
         .body(body)
         .expect("stream response")
 }
@@ -291,7 +291,7 @@ async fn mjpeg_stream(
             header::CONTENT_TYPE,
             format!("multipart/x-mixed-replace; boundary={MJPEG_BOUNDARY}"),
         )
-        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CACHE_CONTROL, "no-store, no-transform")
         .body(body)
         .expect("stream response")
 }
@@ -414,7 +414,7 @@ async fn local_frames(
     });
     Response::builder()
         .header(header::CONTENT_TYPE, "application/x-ndjson")
-        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CACHE_CONTROL, "no-store, no-transform")
         .body(body)
         .expect("stream response")
 }
@@ -525,7 +525,7 @@ async fn screenshot(
         Ok(frame) => (
             [
                 (header::CONTENT_TYPE, "image/png"),
-                (header::CACHE_CONTROL, "no-store"),
+                (header::CACHE_CONTROL, "no-store, no-transform"),
             ],
             frame.png,
         )

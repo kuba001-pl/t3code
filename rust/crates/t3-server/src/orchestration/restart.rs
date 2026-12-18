@@ -14,8 +14,8 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Map, Value, json};
 
 use super::background_note::{
-    awaiting_provider_thread_id, cancelled_roster_task_work, cancelled_turn_item_work,
-    merge_work, never_started,
+    awaiting_provider_thread_id, cancelled_roster_task_work, cancelled_turn_item_work, merge_work,
+    never_started,
 };
 use super::delivery::ran_after;
 use super::runtime::Orchestrator;
@@ -137,7 +137,8 @@ impl Records {
             .collect();
         for run in &mut self.runs {
             let status = str_field(run, "status").unwrap_or_default();
-            let started = status == "running" || (status == "starting" && !run["startedAt"].is_null());
+            let started =
+                status == "running" || (status == "starting" && !run["startedAt"].is_null());
             let Some(id) = str_field(run, "id") else {
                 continue;
             };
@@ -209,7 +210,9 @@ fn is_note_source(source: &Value, attempt_cancelled: impl Fn(Option<&str>) -> bo
 fn is_restart_note_source(source: &Value, turns: &[Value]) -> bool {
     is_note_source(source, |attempt| {
         turns.iter().any(|turn| {
-            attempt.is_some() && str_field(turn, "runAttemptId") == attempt && turn["status"] == "cancelled"
+            attempt.is_some()
+                && str_field(turn, "runAttemptId") == attempt
+                && turn["status"] == "cancelled"
         })
     })
 }
@@ -250,7 +253,10 @@ fn blocked(records: &Records, source: &Value, now_ms: i64, settled: bool) -> boo
     {
         return true;
     }
-    let turn = latest_turn_for_attempt(&records.provider_turns, str_field(source, "activeAttemptId"));
+    let turn = latest_turn_for_attempt(
+        &records.provider_turns,
+        str_field(source, "activeAttemptId"),
+    );
     if !settled
         && turn.is_some_and(|turn| {
             matches!(
@@ -340,10 +346,9 @@ pub fn continuation_run(records: &Records, now_ms: i64) -> Option<Value> {
     if str_field(&records.thread, "providerInstanceId") != instance {
         return None;
     }
-    let provider_thread = records
-        .provider_threads
-        .iter()
-        .find(|thread| !run["providerThreadId"].is_null() && thread["id"] == run["providerThreadId"])?;
+    let provider_thread = records.provider_threads.iter().find(|thread| {
+        !run["providerThreadId"].is_null() && thread["id"] == run["providerThreadId"]
+    })?;
     let native = &provider_thread["nativeThreadRef"];
     let pt_status = str_field(provider_thread, "status");
     if provider_thread["appThreadId"] != records.thread["id"]
@@ -452,7 +457,12 @@ pub fn continuation_effect(
         }
     }
     let run_id = str_field(&run, "id").unwrap_or_default();
-    Ok(Some(effect(command_id, thread_id, run_id, process_loss_count)))
+    Ok(Some(effect(
+        command_id,
+        thread_id,
+        run_id,
+        process_loss_count,
+    )))
 }
 
 /// `ProviderRuntimeRecoveryService.prepareForShutdown`: before sessions close, each thread whose
@@ -580,7 +590,9 @@ fn continuation_note(source: &Value, records: &Records) -> (Vec<Value>, bool) {
     while let Some(previous_id) = str_field(current, "restartContinuationOfRunId") {
         let id = str_field(current, "id").unwrap_or_default();
         let attempt = str_field(current, "activeAttemptId");
-        if completed_runs.contains(id) || (attempt.is_some() && completed_attempts.contains(&attempt)) {
+        if completed_runs.contains(id)
+            || (attempt.is_some() && completed_attempts.contains(&attempt))
+        {
             break;
         }
         let Some(previous) = runs_by_id.get(previous_id) else {
@@ -598,7 +610,11 @@ fn continuation_note(source: &Value, records: &Records) -> (Vec<Value>, bool) {
 
 /// `restartStopRequested`: a Stop from the user, or from the parent that delegated the task,
 /// that the restart cut short.
-fn stop_requested(connection: &Connection, records: &Records, source: &Value) -> rusqlite::Result<bool> {
+fn stop_requested(
+    connection: &Connection,
+    records: &Records,
+    source: &Value,
+) -> rusqlite::Result<bool> {
     let thread_id = str_field(&records.thread, "id").unwrap_or_default();
     let stopped = |thread: &str, run: &str| -> rusqlite::Result<bool> {
         connection.query_row(
@@ -614,8 +630,11 @@ fn stop_requested(connection: &Connection, records: &Records, source: &Value) ->
     }
     let lineage = &records.thread["lineage"];
     let forked = &records.thread["forkedFrom"];
-    let task_id = str_field(source, "delegatedTaskId")
-        .or_else(|| (forked["type"] == "node").then(|| str_field(forked, "nodeId")).flatten());
+    let task_id = str_field(source, "delegatedTaskId").or_else(|| {
+        (forked["type"] == "node")
+            .then(|| str_field(forked, "nodeId"))
+            .flatten()
+    });
     let (Some(parent), Some(task_id)) = (str_field(lineage, "parentThreadId"), task_id) else {
         return Ok(false);
     };
@@ -672,7 +691,12 @@ fn decide_continuation(
     let now_ms = crate::time::now_ms();
     if !(is_restart_continuation_source(source, turns)
         || continuation_failed_before_prompt(source, turns))
-        || blocked(&records, source, now_ms, is_restart_note_source(source, turns))
+        || blocked(
+            &records,
+            source,
+            now_ms,
+            is_restart_note_source(source, turns),
+        )
     {
         return Ok(None);
     }
@@ -705,7 +729,10 @@ fn decide_continuation(
             break;
         }
         chain += 1;
-        run = records.runs.iter().find(|candidate| candidate["id"] == previous);
+        run = records
+            .runs
+            .iter()
+            .find(|candidate| candidate["id"] == previous);
     }
     let exhausted = match process_loss_count {
         None => chain >= MAX_CONTINUATION_CHAIN,
@@ -781,12 +808,15 @@ pub async fn continue_restarted_run(
     thread_id: &str,
     request: &Value,
 ) -> Result<(), String> {
-    let source_run_id = str_field(request, "sourceRunId").unwrap_or_default().to_owned();
+    let source_run_id = str_field(request, "sourceRunId")
+        .unwrap_or_default()
+        .to_owned();
     let process_loss_count = request["processLossCount"].as_i64();
     let provider_exit = request["cause"] == "provider_exit";
     let config = &orchestrator.engine.config;
     let settings =
-        crate::host::settings::SettingsStore::new(config.settings_path(), config.secrets_dir()).get();
+        crate::host::settings::SettingsStore::new(config.settings_path(), config.secrets_dir())
+            .get();
     let thread = thread_id.to_owned();
     let decided = orchestrator
         .engine
@@ -899,7 +929,10 @@ pub fn delegated_completion_threads(connection: &Connection) -> rusqlite::Result
 }
 
 /// The ended runs that carried a thread's current completion wakes; only these settle a cohort.
-pub fn terminal_delivery_runs(connection: &Connection, thread_id: &str) -> rusqlite::Result<Vec<String>> {
+pub fn terminal_delivery_runs(
+    connection: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<Vec<String>> {
     let runs = payloads(
         connection,
         "SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ?1

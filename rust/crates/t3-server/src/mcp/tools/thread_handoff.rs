@@ -35,7 +35,8 @@ pub async fn propose(state: &SharedState, caller: &Caller, args: &Value) -> Tool
     // The card belongs to the turn that asks, as a link or secret request does.
     let runs = read_runs(state, &thread_id).await?;
     let Some(run) = latest_active_run(&runs).filter(|run| {
-        !run["rootNodeId"].is_null() && run["providerInstanceId"] == scope.provider_instance_id.as_str()
+        !run["rootNodeId"].is_null()
+            && run["providerInstanceId"] == scope.provider_instance_id.as_str()
     }) else {
         return Err(refused(
             "Asking to move a thread requires an active run of that thread's own agent.",
@@ -49,7 +50,11 @@ pub async fn propose(state: &SharedState, caller: &Caller, args: &Value) -> Tool
             suggestion.insert("projectId".into(), json!(project));
         }
     }
-    let record = |item_id: &str, run_id: &Value, node_id: &Value, fields: &serde_json::Map<String, Value>, status: &str| {
+    let record = |item_id: &str,
+                  run_id: &Value,
+                  node_id: &Value,
+                  fields: &serde_json::Map<String, Value>,
+                  status: &str| {
         let mut command = json!({
             "type": "handoff_request.record",
             "commandId": format!("handoff-request:{item_id}:{status}"),

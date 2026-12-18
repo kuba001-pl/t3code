@@ -690,7 +690,11 @@ impl Orchestrator {
 
     /// `syncDelegatedParentTask`: under the parent's lock, then the finished delegate's session
     /// is released and the parent's wake offered.
-    pub(super) async fn finalize_child(&self, child_id: &str, settled_continuation_of: Option<&str>) {
+    pub(super) async fn finalize_child(
+        &self,
+        child_id: &str,
+        settled_continuation_of: Option<&str>,
+    ) {
         let id = child_id.to_owned();
         let parent = self
             .engine
@@ -714,7 +718,11 @@ impl Orchestrator {
             .read({
                 let settled = settled_continuation_of.map(str::to_owned);
                 move |connection| {
-                    Ok(super::delivery::finalize(connection, &id, settled.as_deref()))
+                    Ok(super::delivery::finalize(
+                        connection,
+                        &id,
+                        settled.as_deref(),
+                    ))
                 }
             })
             .await;

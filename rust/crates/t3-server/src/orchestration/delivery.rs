@@ -956,7 +956,11 @@ pub fn finalize(
         }
         if child_awaits_restart_continuation(
             connection,
-            if runs.is_empty() { &controls.runs } else { &runs },
+            if runs.is_empty() {
+                &controls.runs
+            } else {
+                &runs
+            },
             &child_run,
             settled_continuation_of,
         )? {

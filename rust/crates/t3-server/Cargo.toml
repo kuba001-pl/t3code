@@ -55,6 +55,9 @@ fancy-regex = "0.16"
 flate2 = "1"
 encoding_rs = "0.8"
 jpeg-encoder = { version = "0.7", features = ["simd"] }
+# HTTP response compression (`layerHttpCompression`: zstd, br, gzip, deflate).
+brotli = "7"
+zstd = "0.11"
 
 [dev-dependencies]
 async-trait = "0.1"

@@ -13,6 +13,7 @@ pub mod environment;
 pub mod forge;
 pub mod host;
 pub mod http;
+pub mod http_compression;
 pub mod mcp;
 pub mod orchestration;
 pub mod ownership;
