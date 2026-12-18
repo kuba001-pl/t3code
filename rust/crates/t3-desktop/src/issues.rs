@@ -119,7 +119,7 @@ impl IssuesView {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search issues"));
         let comment = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(2, 9)
+                .auto_grow(1, 9)
                 .submit_on_enter(true)
                 .placeholder("Leave a comment")
         });
@@ -690,7 +690,7 @@ fn page_button(
         .text_color(theme.foreground)
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .child(icon(icon_name, px(16.), theme.foreground))
+        .child(icon(icon_name, px(16.), theme.muted_foreground).mx(px(-2.)))
         .children(label.map(|label| SharedString::from(label.to_owned())))
 }
 
@@ -810,6 +810,7 @@ fn reactions(id: &str, list: &Value, theme: &Theme) -> gpui_kit::Div {
         .children(pills)
         .child(
             pill(format!("{id}-add"))
+                .px(px(6.))
                 .border_color(theme.border.opacity(0.7))
                 .text_color(theme.muted_foreground)
                 .cursor_pointer()
@@ -897,7 +898,9 @@ impl IssuesView {
                     page_button(id, icon_name, Some(&label), theme)
                         .when(open, |button| button.bg(theme.accent))
                         .when(chevron, |button| {
-                            button.child(icon("chevron-down", px(14.), theme.muted_foreground))
+                            button.child(
+                                icon("chevron-down", px(14.), theme.muted_foreground).mx(px(-2.)),
+                            )
                         })
                         .on_hover(cx.listener(move |this, hovered, _, cx| track(this, hovered, cx)))
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -936,7 +939,8 @@ impl IssuesView {
                     Input::new(&self.search)
                         .appearance(false)
                         .h(px(32.))
-                        .px(px(8.)),
+                        .pl(px(4.))
+                        .pr(px(11.)),
                 ),
             )
             .map(|search| {
@@ -1713,10 +1717,12 @@ impl IssuesView {
                                 this.toggle_menu(Menu::State, window, cx);
                             }))
                     })
-                    .child(icon(glyph, px(14.), ink))
+                    .child(icon(glyph, px(14.), ink).mx(px(-2.)))
                     .child(state_name)
                     .when(can_set_state, |button| {
-                        button.child(icon("chevron-down", px(12.), theme.muted_foreground))
+                        button.child(
+                            icon("chevron-down", px(12.), theme.muted_foreground).mx(px(-2.)),
+                        )
                     }),
             )
             .children(state_open.then(|| {
@@ -1870,6 +1876,7 @@ impl IssuesView {
                     div()
                         .flex_1()
                         .min_w_0()
+                        .ml_2()
                         .text_color(theme.foreground)
                         .child(value),
                 )
@@ -2169,7 +2176,7 @@ impl IssuesView {
             .right_0()
             .bottom_0()
             .px_3()
-            .pb_4()
+            .pb_5()
             .child(
                 div()
                     .flex()
@@ -2181,13 +2188,15 @@ impl IssuesView {
                     } else {
                         theme.foreground.opacity(0.08)
                     })
-                    .bg(theme.card)
+                    .bg(crate::composer::mix(theme.card, theme.background, 0.8))
                     .when(theme.shadow, Styled::shadow_sm)
                     .child(
                         div()
                             .px(px(10.))
                             .pt_3()
+                            .pb_1()
                             .text_sm()
+                            .line_height(px(24.))
                             .child(Textarea::new(&self.comment).appearance(false)),
                     )
                     .child(
@@ -2203,7 +2212,12 @@ impl IssuesView {
     }
 
     /// `ThreadLinkPicker` in a dialog: search, then the active threads.
-    fn picker_dialog(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn picker_dialog(
+        &self,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let input = self.picker.clone()?;
         let threads = self.picker_threads(cx);
         let rows: Vec<AnyElement> = threads
@@ -2244,72 +2258,80 @@ impl IssuesView {
             })
             .collect();
         let empty = rows.is_empty();
-        Some(
-            div()
-                .id("issue-link-backdrop")
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(crate::ui::backdrop(theme))
-                .on_mouse_down(
-                    gpui_kit::MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.picker = None;
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    popup(theme)
-                        .id("issue-link-picker")
-                        .w(px(448.))
-                        .rounded(RADIUS_2XL)
-                        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation()
-                        })
-                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                            if event.keystroke.key == "escape" {
-                                this.picker = None;
-                                cx.notify();
-                            }
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .px(px(18.))
-                                .h(px(48.))
-                                .text_sm()
-                                .child(icon("search", px(16.), theme.muted_foreground))
-                                .child(
+        let viewport = window.viewport_size();
+        // The dialog covers the window, sidebar included (`DialogPopup` renders at the root).
+        let overlay = div()
+            .id("issue-link-backdrop")
+            .w(viewport.width)
+            .h(viewport.height)
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(crate::ui::backdrop(theme))
+            .on_mouse_down(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.picker = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                popup(theme)
+                    .id("issue-link-picker")
+                    .w(px(448.))
+                    .rounded(RADIUS_2XL)
+                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation()
+                    })
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "escape" {
+                            this.picker = None;
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px(px(18.))
+                            .h(px(48.))
+                            .text_sm()
+                            .child(icon("search", px(16.), theme.muted_foreground))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&input).appearance(false).px_0()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .pb_2()
+                            .max_h(px(320.))
+                            .flex()
+                            .flex_col()
+                            .when(empty, |list| {
+                                list.child(
                                     div()
-                                        .flex_1()
-                                        .child(Input::new(&input).appearance(false).px_0()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .px_2()
-                                .pb_2()
-                                .max_h(px(320.))
-                                .flex()
-                                .flex_col()
-                                .when(empty, |list| {
-                                    list.child(
-                                        div()
-                                            .py_6()
-                                            .text_center()
-                                            .text_sm()
-                                            .text_color(theme.foreground)
-                                            .child("No active threads found."),
-                                    )
-                                })
-                                .children(rows),
-                        ),
-                )
-                .into_any_element(),
+                                        .py_6()
+                                        .text_center()
+                                        .text_sm()
+                                        .text_color(theme.foreground)
+                                        .child("No active threads found."),
+                                )
+                            })
+                            .children(rows),
+                    ),
+            );
+        Some(
+            deferred(
+                gpui_kit::anchored()
+                    .position(gpui_kit::point(px(0.), px(0.)))
+                    .child(overlay),
+            )
+            .with_priority(2)
+            .into_any_element(),
         )
     }
 }
@@ -2408,7 +2430,7 @@ impl Render for IssuesView {
             .when(panel, |page| {
                 page.child(self.panel(width, &theme, now, window, cx))
             })
-            .children(self.picker_dialog(&theme, cx))
+            .children(self.picker_dialog(&theme, window, cx))
     }
 }
 
