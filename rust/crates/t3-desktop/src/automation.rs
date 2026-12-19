@@ -529,6 +529,10 @@ fn run(
                 .update(cx, |toolbar, cx| toolbar.pick(index, cx));
         }
         "palette" => workspace.toggle_palette(window, cx),
+        "welcome" => {
+            workspace.welcome_open = true;
+            cx.notify();
+        }
         // `settings [/settings/path]`: opens settings there; `settings-close` closes them.
         "settings" => {
             let path = if rest.is_empty() {

@@ -21,8 +21,14 @@ use crate::ui::icon;
 thread_local! {
     /// Loaded favicons by `getProjectFaviconResourceKey` (root and chosen path); `None` once the
     /// server said the project has none. Filled by `Session::load_favicons`.
-    static FAVICONS: RefCell<HashMap<String, Option<Arc<gpui_kit::Image>>>> =
-        RefCell::default();
+    static FAVICONS: RefCell<HashMap<String, Option<Favicon>>> = RefCell::default();
+}
+
+/// A decoded favicon and its width over height (1 when the format's size isn't read).
+#[derive(Clone)]
+pub struct Favicon {
+    pub image: Arc<gpui_kit::Image>,
+    pub aspect: f32,
 }
 
 /// The favicon cache key for a project.
@@ -39,11 +45,11 @@ pub fn favicon_known(key: &str) -> bool {
     FAVICONS.with(|cache| cache.borrow().contains_key(key))
 }
 
-pub fn set_favicon(key: String, image: Option<Arc<gpui_kit::Image>>) {
+pub fn set_favicon(key: String, image: Option<Favicon>) {
     FAVICONS.with(|cache| cache.borrow_mut().insert(key, image));
 }
 
-fn favicon(project: &ProjectShell) -> Option<Arc<gpui_kit::Image>> {
+fn favicon(project: &ProjectShell) -> Option<Favicon> {
     FAVICONS.with(|cache| cache.borrow().get(&favicon_key(project)).cloned().flatten())
 }
 
@@ -150,11 +156,15 @@ pub fn project_icon_with(
         return icon(name, size, tone(color)).into_any_element();
     }
     // `ProjectFaviconImage`: `size-3.5 rounded-[25%] object-contain`.
-    if let Some(image) = project.and_then(favicon) {
-        return gpui_kit::img(gpui_kit::ImageSource::Image(image))
+    if let Some(favicon) = project.and_then(favicon) {
+        // The web rounds the square box and the contained image sits inside it, so a letterboxed
+        // image keeps only the part of the corner that reaches it; GPUI rounds the drawn image.
+        let short = f32::from(size) / favicon.aspect.max(1. / favicon.aspect);
+        let inset = (f32::from(size) - short) / 2.;
+        return gpui_kit::img(gpui_kit::ImageSource::Image(favicon.image))
             .size(size)
             .flex_none()
-            .rounded(size * 0.25)
+            .rounded(px((f32::from(size) * 0.25 - inset).max(0.)))
             .object_fit(gpui_kit::ObjectFit::Contain)
             .when(dimmed, |image| image.grayscale(true).opacity(0.4))
             .into_any_element();

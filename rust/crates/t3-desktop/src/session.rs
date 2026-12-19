@@ -1684,7 +1684,11 @@ impl Session {
                     }
                     let bytes = response.bytes().await.ok()?.to_vec();
                     let format = favicon_format(&bytes)?;
-                    Some(std::sync::Arc::new(gpui_kit::Image::from_bytes(format, bytes)))
+                    let aspect = favicon_aspect(&bytes).unwrap_or(1.);
+                    Some(crate::project_icon::Favicon {
+                        image: std::sync::Arc::new(gpui_kit::Image::from_bytes(format, bytes)),
+                        aspect,
+                    })
                 });
                 cx.spawn(async move |this, cx| {
                     let image = fetch.await.flatten();
@@ -2208,6 +2212,22 @@ fn parse_favorites(settings: &Value) -> Vec<(String, String)> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Width over height from a PNG, GIF or JPEG header.
+fn favicon_aspect(bytes: &[u8]) -> Option<f32> {
+    let (width, height) = if bytes.starts_with(b"\x89PNG") && bytes.len() >= 24 {
+        let be = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap_or([0; 4]));
+        (be(16), be(20))
+    } else if bytes.starts_with(b"GIF") && bytes.len() >= 10 {
+        let le = |at: usize| u32::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
+        (le(6), le(8))
+    } else {
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg)
+            .into_dimensions()
+            .ok()?
+    };
+    (width > 0 && height > 0).then(|| width as f32 / height as f32)
 }
 
 /// The image format of favicon bytes (`PROJECT_FAVICON_EXTENSIONS` that GPUI can draw).
