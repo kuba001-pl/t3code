@@ -1722,18 +1722,35 @@ async fn late_notification(
     let Some((root, tag, ended)) = lock(&session.last_roots).get(&root_native).cloned() else {
         return;
     };
-    let (mut events, unknown) = if thread == root_native {
-        session.subagent_items(&root, method, params, &tag)
-    } else {
-        session.child_events(method, params, &tag)
-    };
-    if !method.ends_with("/delta") {
-        events.extend(lock(&session.subagents).flush_text());
-    }
-    let engine = providers.engine().clone();
-    let _ = write_by_thread(&engine, events).await;
-    for native in unknown {
-        spawn_model_lookup(&engine, session, native, tag.clone());
+    // The root's run ingests its lineage's work until the last child settles; Node's consumer
+    // ends there, and an ended root turn's own item starts have no context to land in.
+    let ingest = lock(&session.subagents).lineage_active(&root_native)
+        && !(thread == root_native && method == "item/started");
+    if ingest {
+        let child_turn_ended = method == "turn/completed"
+            && thread != root_native
+            && params["turn"]["id"]
+                .as_str()
+                .is_some_and(|turn| lock(&session.subagents).is_child_turn(turn));
+        let (mut events, unknown) = if thread == root_native {
+            session.subagent_items(&root, method, params, &tag)
+        } else {
+            session.child_events(method, params, &tag)
+        };
+        if !method.ends_with("/delta") {
+            events.extend(lock(&session.subagents).flush_text());
+        }
+        let engine = providers.engine().clone();
+        let _ = write_by_thread(&engine, events).await;
+        for native in unknown {
+            spawn_model_lookup(&engine, session, native, tag.clone());
+        }
+        if child_turn_ended
+            && ended == Some("completed")
+            && let Some(wake) = lock(&session.subagents).completion_wake(thread)
+        {
+            providers.continuations.offer(wake);
+        }
     }
     // A subagent turn that starts after its root was stopped or failed is stopped too.
     if method == "turn/started"
