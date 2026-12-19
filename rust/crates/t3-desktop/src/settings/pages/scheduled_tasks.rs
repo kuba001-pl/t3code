@@ -129,10 +129,10 @@ pub fn page(
                         theme,
                     ));
             } else {
-                let zone = zone_label(value["timeZone"].as_str());
+                let zone = value["timeZone"].as_str();
                 let rows = tasks
                     .iter()
-                    .map(|task| task_row(view, task, zone.as_deref(), theme, cx))
+                    .map(|task| task_row(view, task, zone, theme, cx))
                     .collect();
                 body = body.child(widgets::group(rows, theme));
             }
@@ -424,36 +424,45 @@ fn time_of_day(text: &str) -> String {
         };
         format!("{hour}:{minutes:02} {suffix}")
     } else {
-        format!("{hours:02}:{minutes:02}")
+        format!("{hours}:{minutes:02}")
     }
 }
 
-/// `scheduleTimeZoneLabel` for the server's zone: "UTC", or its GMT offset when the server runs
-/// in this machine's zone (CLDR's names, "Poland Time" or "EST", are not available here).
-fn zone_label(time_zone: Option<&str>) -> Option<String> {
+/// ICU's en-US names per IANA zone, generated with `Intl.DateTimeFormat`: zone, `shortGeneric`,
+/// `short` in January and July, and the UTC offsets in minutes then.
+const TIME_ZONES: &str = include_str!("time_zones.tsv");
+
+/// `scheduleTimeZoneLabel`: "UTC", the instant's short name when there is a run time ("GMT+1",
+/// "EDT"), else the generic one ("Poland Time", "ET").
+fn zone_label(time_zone: Option<&str>, run_at: Option<&str>) -> Option<String> {
     let zone = time_zone?;
     if matches!(zone, "Etc/UTC" | "UTC" | "GMT") {
         return Some("UTC".into());
     }
-    let local = std::fs::read_link("/etc/localtime").ok()?;
-    if !local
-        .to_string_lossy()
-        .ends_with(&format!("zoneinfo/{zone}"))
-    {
+    let row = TIME_ZONES
+        .lines()
+        .find(|line| line.split('\t').next() == Some(zone))?;
+    let fields: Vec<&str> = row.split('\t').collect();
+    let [_, generic, january, july, _, july_offset] = fields[..] else {
         return None;
-    }
-    let offset = crate::time::local_offset();
-    let (sign, offset) = if offset < 0 {
-        ('-', -offset)
-    } else {
-        ('+', offset)
     };
-    let (hours, minutes) = (offset / 3600, offset % 3600 / 60);
-    Some(match (hours, minutes) {
-        (0, 0) => "GMT".into(),
-        (hours, 0) => format!("GMT{sign}{hours}"),
-        (hours, minutes) => format!("GMT{sign}{hours}:{minutes:02}"),
-    })
+    let Some(run_at) = run_at.and_then(crate::time::parse_iso) else {
+        return Some(generic.to_owned());
+    };
+    if january == july {
+        return Some(january.to_owned());
+    }
+    // Without the zone's rules, the season decides: this machine's offset when the server shares
+    // its zone, else the run's month (April to October is the July side).
+    let local = std::fs::read_link("/etc/localtime")
+        .is_ok_and(|path| path.to_string_lossy().ends_with(&format!("zoneinfo/{zone}")));
+    let summer = if local {
+        july_offset.parse::<i64>().ok() == Some(crate::time::local_offset() / 60)
+    } else {
+        let (_, month, _) = crate::time::civil_from_days(run_at.div_euclid(86_400));
+        (4..=10).contains(&month)
+    };
+    Some(if summer { july } else { january }.to_owned())
 }
 
 /// `scheduleLabel`.
@@ -608,7 +617,10 @@ fn task_row(
         .gap_2()
         .child(format!(
             "{} · {state}",
-            schedule_label(&task["schedule"], zone)
+            schedule_label(
+                &task["schedule"],
+                zone_label(zone, task["nextRunAt"].as_str()).as_deref()
+            )
         ))
         .children(status_badge.map(|(label, fg, bg)| badge_label(label, fg, bg)))
         .children(task["lastRunError"].as_str().map(|error| {
