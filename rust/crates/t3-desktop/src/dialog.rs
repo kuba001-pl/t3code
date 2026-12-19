@@ -2,10 +2,12 @@
 //! a centered `max-w-lg rounded-2xl` card with a title and description, and a footer with
 //! Cancel and Confirm.
 
-use gpui_kit::prelude::FluentBuilder as _;
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui_kit::{
-    AnyElement, App, BoxShadow, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, point, px,
+    AnyElement, App, BoxShadow, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, point, px,
 };
 
 use crate::theme::{RADIUS, RADIUS_2XL, Theme};
@@ -13,6 +15,36 @@ use crate::theme::{RADIUS, RADIUS_2XL, Theme};
 pub struct Confirm {
     pub title: SharedString,
     pub description: Option<SharedString>,
+}
+
+/// The footer buttons' focus. `visible` is `:focus-visible`: the ring shows once Tab moves focus,
+/// not when the dialog opens from a click.
+pub struct ConfirmFocus {
+    pub cancel: FocusHandle,
+    pub confirm: FocusHandle,
+    visible: Rc<Cell<bool>>,
+}
+
+impl ConfirmFocus {
+    pub fn new(cx: &mut App) -> Self {
+        Self {
+            cancel: cx.focus_handle(),
+            confirm: cx.focus_handle(),
+            visible: Rc::default(),
+        }
+    }
+}
+
+/// `focus-visible:ring-2 ring-inset ring-ring`; GPUI insets from the border box, so 2px clears
+/// the 1px border at spread 3.
+fn focus_ring(theme: &Theme) -> BoxShadow {
+    BoxShadow {
+        color: theme.primary,
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(3.),
+        inset: true,
+    }
 }
 
 /// `Button` at `size="default"` (`sm:h-8`, text-sm, medium).
@@ -45,11 +77,12 @@ fn footer_button(
 
 pub fn render(
     confirm: &Confirm,
+    focus: &ConfirmFocus,
     theme: &Theme,
     on_cancel: impl Fn(&mut Window, &mut App) + 'static,
     on_confirm: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let on_cancel = std::rc::Rc::new(on_cancel);
+    let on_cancel = Rc::new(on_cancel);
     let backdrop = crate::ui::backdrop(theme);
     let border = if theme.is_dark() {
         gpui_kit::white().opacity(0.08)
@@ -72,8 +105,18 @@ pub fn render(
     } else {
         theme.accent.opacity(0.5)
     };
+    let on_confirm = Rc::new(on_confirm);
     let cancel_backdrop = on_cancel.clone();
     let cancel_key = on_cancel.clone();
+    let confirm_key = on_confirm.clone();
+    let (cancel_focus, confirm_focus) = (focus.cancel.clone(), focus.confirm.clone());
+    let visible = focus.visible.clone();
+    let ring = |button: gpui_kit::Stateful<gpui_kit::Div>, handle: &FocusHandle| {
+        let shows = focus.visible.get();
+        button
+            .track_focus(handle)
+            .focus(move |style| if shows { style.shadow(vec![focus_ring(theme)]) } else { style })
+    };
     div()
         .id("confirm-dialog")
         .absolute()
@@ -87,10 +130,30 @@ pub fn render(
         .on_mouse_down(gpui_kit::MouseButton::Left, move |_, window, cx| {
             cancel_backdrop(window, cx);
         })
-        .on_key_down(move |event, window, cx| {
-            if event.keystroke.key == "escape" {
-                cancel_key(window, cx);
+        // The dialog keeps focus on its two buttons: Tab moves between them, Enter and Space
+        // press the focused one, Escape cancels.
+        .on_key_down(move |event, window, cx| match event.keystroke.key.as_str() {
+            "escape" => cancel_key(window, cx),
+            "tab" => {
+                visible.set(true);
+                let next = if cancel_focus.is_focused(window) {
+                    &confirm_focus
+                } else {
+                    &cancel_focus
+                };
+                window.focus(next, cx);
+                cx.stop_propagation();
+                window.refresh();
             }
+            "enter" | "space" => {
+                cx.stop_propagation();
+                if confirm_focus.is_focused(window) {
+                    confirm_key(window, cx);
+                } else {
+                    cancel_key(window, cx);
+                }
+            }
+            _ => {}
         })
         .child(
             div()
@@ -149,28 +212,32 @@ pub fn render(
                         .bg(theme.muted.opacity(0.72))
                         .rounded_b(RADIUS_2XL - px(1.))
                         .child(
-                            footer_button(
-                                "confirm-cancel",
-                                "Cancel",
-                                outline_bg,
-                                theme.input,
-                                theme.foreground,
-                                outline_hover,
+                            ring(
+                                footer_button(
+                                    "confirm-cancel",
+                                    "Cancel",
+                                    outline_bg,
+                                    theme.input,
+                                    theme.foreground,
+                                    outline_hover,
+                                ),
+                                &focus.cancel,
                             )
                             .on_click(move |_, window, cx| on_cancel(window, cx)),
                         )
                         .child(
-                            footer_button(
-                                "confirm-ok",
-                                "Confirm",
-                                confirm_bg,
-                                confirm_bg,
-                                confirm_fg,
-                                confirm_hover,
+                            ring(
+                                footer_button(
+                                    "confirm-ok",
+                                    "Confirm",
+                                    confirm_bg,
+                                    confirm_bg,
+                                    confirm_fg,
+                                    confirm_hover,
+                                ),
+                                &focus.confirm,
                             )
-                            .when(true, |button| {
-                                button.on_click(move |_, window, cx| on_confirm(window, cx))
-                            }),
+                            .on_click(move |_, window, cx| on_confirm(window, cx)),
                         ),
                 ),
         )

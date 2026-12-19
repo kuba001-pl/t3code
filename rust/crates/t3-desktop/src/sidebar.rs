@@ -119,17 +119,25 @@ impl Sidebar {
             .h(TOPBAR_HEIGHT)
             .pr_3()
             .when(backdrop, |header| {
+                // `SidebarStageBackdrop` slices its art from the left (`xMinYMin slice`), so a
+                // wider sidebar shows more of it: the art is 2000px wide and clipped here.
                 header.child(
-                    gpui_kit::img(if theme.is_dark() {
-                        "images/stage-dev-dark.png"
-                    } else {
-                        "images/stage-dev-light.png"
-                    })
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .w(px(255.33))
-                    .h(px(80.)),
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(80.))
+                        .overflow_hidden()
+                        .child(
+                            gpui_kit::img(if theme.is_dark() {
+                                "images/stage-dev-dark.png"
+                            } else {
+                                "images/stage-dev-light.png"
+                            })
+                            .w(px(2000.))
+                            .h(px(80.)),
+                        ),
                 )
             })
             .child(
@@ -237,7 +245,9 @@ impl Sidebar {
         theme: &Theme,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let active = session.selection == Selection::Thread(thread.id.clone());
+        // Only the chat route marks its thread (the PR and issues pages select none).
+        let active = session.selection == Selection::Thread(thread.id.clone())
+            && session.page == crate::session::Page::Chat;
         let indicator = ThreadIndicator::of(thread);
         let status = indicator_style(indicator, theme);
         // `shouldRecedeThreadListRow`: busy rows, and read rows with nothing new (an approval
@@ -446,7 +456,9 @@ impl Sidebar {
         theme: &Theme,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let active = session.selection == Selection::Thread(thread.id.clone());
+        // Only the chat route marks its thread (the PR and issues pages select none).
+        let active = session.selection == Selection::Thread(thread.id.clone())
+            && session.page == crate::session::Page::Chat;
         let hovered = self.hovered.as_ref() == Some(&thread.id);
         let lit = active || hovered;
         let project = session

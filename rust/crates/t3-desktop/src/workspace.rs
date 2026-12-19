@@ -34,6 +34,10 @@ pub struct Workspace {
     pub server_input: Entity<InputState>,
     pub pairing_input: Entity<InputState>,
     pub sidebar_open: bool,
+    /// A drag of the sidebar rail (`SidebarRail` with `useResizeDrag`).
+    sidebar_drag: Option<SidebarDrag>,
+    /// The page drawn last, to act on arriving at one.
+    last_page: crate::session::Page,
     pub right_panel: Entity<RightPanel>,
     pub terminal: Entity<TerminalDrawer>,
     /// Driven by the debug automation hook.
@@ -79,6 +83,9 @@ type ConfirmAction = dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>
 struct PendingConfirm {
     dialog: crate::dialog::Confirm,
     on_confirm: Box<ConfirmAction>,
+    focus: crate::dialog::ConfirmFocus,
+    /// What had focus before the dialog took it (Base UI returns focus there on close).
+    restore: Option<gpui_kit::FocusHandle>,
 }
 
 impl Workspace {
@@ -127,15 +134,18 @@ impl Workspace {
                     });
                     return;
                 }
-                this.confirm = Some(PendingConfirm {
-                    dialog: terminal_close_dialog(&event.labels),
-                    on_confirm: Box::new(move |this, window, cx| {
-                        this.terminal.update(cx, |drawer, cx| {
-                            drawer.close_target(&thread_id, &target, window, cx);
-                        });
-                    }),
-                });
-                cx.notify();
+                this.ask(
+                    PendingConfirmArgs {
+                        dialog: terminal_close_dialog(&event.labels),
+                        on_confirm: Box::new(move |this, window, cx| {
+                            this.terminal.update(cx, |drawer, cx| {
+                                drawer.close_target(&thread_id, &target, window, cx);
+                            });
+                        }),
+                    },
+                    window,
+                    cx,
+                );
             },
         )
         .detach();
@@ -262,6 +272,14 @@ impl Workspace {
         .detach();
         let activity = cx.new(|cx| crate::activity::Activity::new(session.clone(), window, cx));
         let toasts = crate::toast::stack(cx);
+        // `readInitialThreadSidebarWidth`: a stored width, at least 13rem.
+        if let Some(width) =
+            crate::settings::store::client_value("threadSidebarWidth", cx).as_f64()
+        {
+            crate::theme::set_sidebar_preferred_width(
+                (width as f32).max(crate::theme::SIDEBAR_MIN_WIDTH),
+            );
+        }
         Self {
             focus: cx.focus_handle(),
             session,
@@ -272,6 +290,8 @@ impl Workspace {
             server_input,
             pairing_input,
             sidebar_open: true,
+            sidebar_drag: None,
+            last_page: crate::session::Page::Chat,
             right_panel,
             terminal,
             branch_toolbar,
@@ -377,20 +397,23 @@ impl Workspace {
                     action,
                 } => {
                     let action = action.clone();
-                    this.confirm = Some(PendingConfirm {
-                        dialog: crate::dialog::Confirm {
-                            title: title.clone(),
-                            description: Some(description.clone()),
+                    this.ask(
+                        PendingConfirmArgs {
+                            dialog: crate::dialog::Confirm {
+                                title: title.clone(),
+                                description: Some(description.clone()),
+                            },
+                            on_confirm: Box::new(move |this, _, cx| {
+                                if let Some(settings) = this.settings.clone() {
+                                    settings.update(cx, |settings, cx| {
+                                        settings.run_confirmed(action.clone(), cx);
+                                    });
+                                }
+                            }),
                         },
-                        on_confirm: Box::new(move |this, _, cx| {
-                            if let Some(settings) = this.settings.clone() {
-                                settings.update(cx, |settings, cx| {
-                                    settings.run_confirmed(action.clone(), cx);
-                                });
-                            }
-                        }),
-                    });
-                    cx.notify();
+                        window,
+                        cx,
+                    );
                 }
             },
         ));
@@ -483,21 +506,24 @@ impl Workspace {
                 PaletteEvent::ConfirmDelete { thread_id, title } => {
                     this.close_palette(false, window, cx);
                     let thread_id = thread_id.clone();
-                    this.confirm = Some(PendingConfirm {
-                        dialog: crate::dialog::Confirm {
-                            title: format!("Delete thread \"{title}\"?").into(),
-                            description: Some(
-                                "This permanently clears conversation history for this thread."
-                                    .into(),
-                            ),
+                    this.ask(
+                        PendingConfirmArgs {
+                            dialog: crate::dialog::Confirm {
+                                title: format!("Delete thread \"{title}\"?").into(),
+                                description: Some(
+                                    "This permanently clears conversation history for this thread."
+                                        .into(),
+                                ),
+                            },
+                            on_confirm: Box::new(move |this, _, cx| {
+                                let thread_id = thread_id.clone();
+                                this.session
+                                    .update(cx, |session, cx| session.delete(thread_id, cx));
+                            }),
                         },
-                        on_confirm: Box::new(move |this, _, cx| {
-                            let thread_id = thread_id.clone();
-                            this.session
-                                .update(cx, |session, cx| session.delete(thread_id, cx));
-                        }),
-                    });
-                    cx.notify();
+                        window,
+                        cx,
+                    );
                 }
             },
         ));
@@ -536,6 +562,137 @@ impl Workspace {
     }
 
     /// `chat.newLocal`: a new thread in the current project.
+    /// `SidebarRail`: a 16px strip centred on the sidebar's edge. Dragging it resizes the
+    /// sidebar between 13rem and what leaves the main column 40rem, dragging it far enough in
+    /// collapses the sidebar, and a double click restores 16rem.
+    fn sidebar_rail(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = theme(cx);
+        let line = theme.sidebar_border;
+        let width = f32::from(crate::theme::sidebar_width(window));
+        div()
+            .id("sidebar-rail")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(width - 9.))
+            .w(px(16.))
+            .cursor_col_resize()
+            .group("sidebar-rail")
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(8.))
+                    .w(px(2.))
+                    .when(self.sidebar_drag.is_some(), |this| this.bg(line))
+                    .group_hover("sidebar-rail", move |style| style.bg(line)),
+            )
+            .when(self.sidebar_drag.is_none(), |rail| {
+                rail.tooltip(crate::ui::tip("Drag to resize sidebar"))
+            })
+            .on_mouse_down(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if event.click_count >= 2 {
+                        this.reset_sidebar_width(cx);
+                        return;
+                    }
+                    let width = f32::from(crate::theme::sidebar_width(window));
+                    this.sidebar_drag = Some(SidebarDrag {
+                        start_x: f32::from(event.position.x),
+                        start_width: width,
+                        width,
+                        collapse: false,
+                        moved: false,
+                    });
+                    cx.notify();
+                }),
+            )
+    }
+
+    /// Follows the pointer anywhere in the window while the rail is held.
+    fn sidebar_drag_listener(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let entity = cx.entity();
+        gpui_kit::canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let moved = entity.clone();
+                window.on_mouse_event(move |event: &gpui_kit::MouseMoveEvent, phase, window, cx| {
+                    if phase == gpui_kit::DispatchPhase::Bubble {
+                        moved.update(cx, |this, cx| {
+                            this.drag_sidebar(f32::from(event.position.x), window, cx);
+                        });
+                    }
+                });
+                let released = entity.clone();
+                window.on_mouse_event(move |_: &gpui_kit::MouseUpEvent, phase, _, cx| {
+                    if phase == gpui_kit::DispatchPhase::Bubble {
+                        released.update(cx, Self::finish_sidebar_drag);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
+    fn drag_sidebar(&mut self, x: f32, window: &Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.sidebar_drag.as_mut() else {
+            return;
+        };
+        let min = crate::theme::SIDEBAR_MIN_WIDTH;
+        let raw = drag.start_width + (x - drag.start_x);
+        drag.moved |= (x - drag.start_x).abs() > 2.;
+        drag.collapse = raw < min * (1. - SIDEBAR_COLLAPSE_DRAG_RATIO);
+        let next = raw.clamp(min, crate::theme::sidebar_max_width(window));
+        // `shouldAcceptWidth`: it grows only while the main column keeps 40rem.
+        let viewport = f32::from(window.viewport_size().width);
+        if next <= drag.width || viewport - next >= 640. {
+            drag.width = next;
+        }
+        crate::theme::set_sidebar_preferred_width(drag.width);
+        cx.notify();
+    }
+
+    fn finish_sidebar_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.sidebar_drag.take() else {
+            return;
+        };
+        // `commitSidebarWidth`: the width is stored even when the drag collapses the sidebar.
+        crate::theme::set_sidebar_preferred_width(drag.width);
+        if drag.moved || (drag.width - drag.start_width).abs() >= 0.5 {
+            crate::settings::store::set_client(
+                vec![("threadSidebarWidth".into(), serde_json::Value::from(drag.width))],
+                cx,
+            );
+        }
+        if drag.moved && drag.collapse {
+            self.set_sidebar_open(false, cx);
+        }
+        cx.notify();
+    }
+
+    fn set_sidebar_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.sidebar_open = open;
+        self.thread_view_entity.update(cx, |view, cx| {
+            view.sidebar_open = open;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// `resetSidebarWidth`: forgets the stored width.
+    fn reset_sidebar_width(&mut self, cx: &mut Context<Self>) {
+        crate::theme::set_sidebar_preferred_width(256.);
+        crate::settings::store::set_client(
+            vec![("threadSidebarWidth".into(), serde_json::Value::Null)],
+            cx,
+        );
+        cx.notify();
+    }
+
     fn new_local_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let project = self.session.read(cx).current_project(cx);
         if let Some(project) = project {
@@ -567,11 +724,31 @@ impl Workspace {
     }
 
     /// Answers the pending confirmation: Confirm runs its action, Cancel just dismisses.
+    /// Opens a confirmation. Like `AlertDialog` with no `dialog-action` button, Cancel takes
+    /// focus, so Enter cancels; Tab reaches Confirm.
+    fn ask(&mut self, args: PendingConfirmArgs, window: &mut Window, cx: &mut Context<Self>) {
+        let restore = window.focused(cx);
+        let focus = crate::dialog::ConfirmFocus::new(cx);
+        window.focus(&focus.cancel, cx);
+        self.confirm = Some(PendingConfirm {
+            dialog: args.dialog,
+            on_confirm: args.on_confirm,
+            focus,
+            restore,
+        });
+        cx.notify();
+    }
+
     pub fn answer_confirm(&mut self, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(pending) = self.confirm.take()
-            && accept
-        {
-            (pending.on_confirm)(self, window, cx);
+        if let Some(pending) = self.confirm.take() {
+            if let Some(handle) = pending.restore {
+                window.focus(&handle, cx);
+            } else {
+                window.focus(&self.focus, cx);
+            }
+            if accept {
+                (pending.on_confirm)(self, window, cx);
+            }
         }
         cx.notify();
     }
@@ -583,6 +760,7 @@ impl Workspace {
         let accept = cx.entity().downgrade();
         Some(crate::dialog::render(
             &pending.dialog,
+            &pending.focus,
             &theme,
             move |window, cx| {
                 let _ = cancel.update(cx, |this, cx| this.answer_confirm(false, window, cx));
@@ -808,6 +986,16 @@ impl Render for Workspace {
             self.pull_requests =
                 Some(cx.new(|cx| crate::pull_requests::PullRequestsView::new(session, window, cx)));
         }
+        if page != self.last_page {
+            self.last_page = page;
+            if let (crate::session::Page::PullRequests, Some(view)) =
+                (page, self.pull_requests.clone())
+            {
+                window.defer(cx, move |window, cx| {
+                    view.update(cx, |view, cx| view.focus_search(window, cx));
+                });
+            }
+        }
         let issues: Option<AnyView> = match page {
             crate::session::Page::Issues => self.issues.clone().map(Into::into),
             crate::session::Page::PullRequests => self.pull_requests.clone().map(Into::into),
@@ -855,13 +1043,7 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
-                this.sidebar_open = !this.sidebar_open;
-                let open = this.sidebar_open;
-                this.thread_view_entity.update(cx, |view, cx| {
-                    view.sidebar_open = open;
-                    cx.notify();
-                });
-                cx.notify();
+                this.set_sidebar_open(!this.sidebar_open, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleRightPanel, _, cx| {
                 this.toggle_right_panel(cx);
@@ -940,8 +1122,13 @@ impl Render for Workspace {
                     div()
                         .flex()
                         .size_full()
-                        // Cached: a streamed token repaints the timeline, not the sidebar.
-                        .when(self.sidebar_open, |row| {
+                        .relative()
+                        // Cached: a streamed token repaints the timeline, not the sidebar. A drag
+                        // past the collapse point shows it collapsed until the pointer lets go.
+                        .when(
+                            self.sidebar_open
+                                && !self.sidebar_drag.as_ref().is_some_and(|drag| drag.collapse),
+                            |row| {
                             row.child(
                                 self.sidebar.clone().cached(
                                     StyleRefinement::default()
@@ -950,7 +1137,8 @@ impl Render for Workspace {
                                         .flex_none(),
                                 ),
                             )
-                        })
+                        },
+                        )
                         .when_some(issues.clone(), |row, issues| {
                             row.child(div().flex_1().min_w_0().h_full().child(issues))
                         })
@@ -987,6 +1175,12 @@ impl Render for Workspace {
                                     })
                                     .child(self.right_panel.clone()),
                             )
+                        })
+                        .when(self.sidebar_open, |row| {
+                            row.child(self.sidebar_rail(window, cx))
+                        })
+                        .when(self.sidebar_drag.is_some(), |row| {
+                            row.child(self.sidebar_drag_listener(cx))
                         }),
                 )
             }
@@ -1007,6 +1201,24 @@ impl Render for Workspace {
         )
     }
 }
+
+struct PendingConfirmArgs {
+    dialog: crate::dialog::Confirm,
+    on_confirm: Box<ConfirmAction>,
+}
+
+/// A sidebar rail drag: where it started, the width it accepted last, and whether letting go
+/// collapses the sidebar (`collapseOnResize`: dragged under a quarter of the minimum).
+struct SidebarDrag {
+    start_x: f32,
+    start_width: f32,
+    width: f32,
+    collapse: bool,
+    moved: bool,
+}
+
+/// `SIDEBAR_COLLAPSE_DRAG_RATIO`.
+const SIDEBAR_COLLAPSE_DRAG_RATIO: f32 = 0.75;
 
 /// `confirmTerminalClose`: one terminal by name, or a count with every name listed.
 fn terminal_close_dialog(labels: &[String]) -> crate::dialog::Confirm {

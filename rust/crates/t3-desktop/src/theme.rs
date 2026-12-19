@@ -61,13 +61,34 @@ pub fn selection() -> Hsla {
     alpha(0x34_6b_f1, 0.3)
 }
 
-/// 16rem.
-pub const SIDEBAR_WIDTH: Pixels = px(256.);
+/// `THREAD_SIDEBAR_MIN_WIDTH` (13rem).
+pub const SIDEBAR_MIN_WIDTH: f32 = 208.;
+/// `THREAD_MAIN_CONTENT_MIN_WIDTH` (40rem).
+const MAIN_CONTENT_MIN_WIDTH: f32 = 640.;
 
-/// `clampThreadSidebarWidth`: 16rem, narrowed down to 13rem so the main column keeps 40rem.
+/// The width the sidebar was dragged to (or 16rem), before the window clamps it. Read by
+/// every view that lays out around the sidebar, so it lives outside any one entity.
+static SIDEBAR_PREFERRED: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(256f32.to_bits());
+
+pub fn sidebar_preferred_width() -> f32 {
+    f32::from_bits(SIDEBAR_PREFERRED.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+pub fn set_sidebar_preferred_width(width: f32) {
+    SIDEBAR_PREFERRED.store(width.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `resolveThreadSidebarMaximumWidth`: the main column keeps 40rem.
+pub fn sidebar_max_width(window: &gpui_kit::Window) -> f32 {
+    (f32::from(window.viewport_size().width).floor() - MAIN_CONTENT_MIN_WIDTH)
+        .max(SIDEBAR_MIN_WIDTH)
+}
+
+/// `clampThreadSidebarWidth`: the preferred width, between 13rem and the room the main column
+/// leaves.
 pub fn sidebar_width(window: &gpui_kit::Window) -> Pixels {
-    let room = window.viewport_size().width.floor() - px(640.);
-    SIDEBAR_WIDTH.min(room.max(px(208.)))
+    px(sidebar_preferred_width().clamp(SIDEBAR_MIN_WIDTH, sidebar_max_width(window)))
 }
 /// `--workspace-topbar-height`.
 pub const TOPBAR_HEIGHT: Pixels = px(52.);
