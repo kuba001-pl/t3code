@@ -134,6 +134,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     crate::host::telemetry::start(&state);
     crate::host::storage::start_cleanup(&state);
     crate::scheduled_tasks::start(&state);
+    crate::workflows::start(&state);
     {
         // `loopbackUrlHostForAddress`: an unspecified bind address reads as 127.0.0.1.
         let host = if address.ip().is_unspecified() {

@@ -188,6 +188,9 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
     {
         return reply;
     }
+    if let Some(reply) = crate::workflows::dispatch(state, session, tag, &payload).await {
+        return reply;
+    }
     let Some((scope, _kind)) = method(tag) else {
         eprintln!("rpc: {tag} is not implemented by this server");
         return Reply::Exit(die(format!("Unknown request tag: {tag}")));
