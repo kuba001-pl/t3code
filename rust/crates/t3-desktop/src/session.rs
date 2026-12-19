@@ -112,6 +112,8 @@ pub struct Session {
     /// `sharedPullRequestSummaryAtom` in miniature: the state each pull request URL last
     /// answered with (list or detail, not branch status), which tints a thread's link badge.
     pub observed_prs: HashMap<String, PrObservation>,
+    /// Project favicons being fetched, by `project_icon::favicon_key`.
+    favicon_loading: HashSet<String>,
     /// `settings.snoozePresets`, when the server sent them (else the defaults apply).
     pub snooze_presets: Option<Value>,
     /// The server's whole settings document (`settings` on the config stream).
@@ -212,6 +214,7 @@ impl Session {
             },
             server_url: None,
             client: None,
+            favicon_loading: HashSet::new(),
             media: None,
             providers: Vec::new(),
             environment_label: None,
@@ -621,6 +624,7 @@ impl Session {
         }
         if changed {
             self.shell_version += 1;
+            self.load_favicons(cx);
         }
         if changed && self.selection == Selection::None && self.shell.synchronized {
             // Like the web app's root route: open a new thread in the latest project.
@@ -1626,6 +1630,76 @@ impl Session {
         self.server_config["scratchWorkspaceRoot"].as_str()
     }
 
+    /// `projectFaviconUrlAtom`: a signed `project-favicon` URL per project, then its bytes. A
+    /// URL ending in `project-favicon-missing` means the project has none (the monogram stays).
+    fn load_favicons(&mut self, cx: &mut Context<Self>) {
+        let Some((base, token)) = self.media.clone() else {
+            return;
+        };
+        let wanted: Vec<(String, Value)> = self
+            .shell
+            .projects
+            .iter()
+            .filter(|project| !self.is_scratch_project(project))
+            .map(|project| (crate::project_icon::favicon_key(project), project))
+            .filter(|(key, _)| {
+                !crate::project_icon::favicon_known(key) && !self.favicon_loading.contains(key)
+            })
+            .map(|(key, project)| {
+                let mut resource = json!({"_tag": "project-favicon", "cwd": project.workspace_root});
+                if let Some(path) = project.extra.get("faviconPath").and_then(Value::as_str) {
+                    resource["path"] = json!(path);
+                }
+                (key, json!({ "resource": resource }))
+            })
+            .collect();
+        for (key, payload) in wanted {
+            self.favicon_loading.insert(key.clone());
+            let (base, token) = (base.clone(), token.clone());
+            self.rpc("assets.createUrl", payload, cx, move |this, result, cx| {
+                let url = result
+                    .ok()
+                    .and_then(|value| value["relativeUrl"].as_str().map(str::to_owned));
+                let Some(url) = url.filter(|url| {
+                    let path = url.split(['?', '#']).next().unwrap_or_default();
+                    !path.ends_with("/project-favicon-missing")
+                }) else {
+                    this.favicon_loading.remove(&key);
+                    crate::project_icon::set_favicon(key, None);
+                    return;
+                };
+                let Ok(url) = base.join(&url) else {
+                    this.favicon_loading.remove(&key);
+                    return;
+                };
+                let fetch = bridge::spawn(async move {
+                    let response = reqwest::Client::new()
+                        .get(url)
+                        .bearer_auth(token)
+                        .send()
+                        .await
+                        .ok()?;
+                    if !response.status().is_success() {
+                        return None;
+                    }
+                    let bytes = response.bytes().await.ok()?.to_vec();
+                    let format = favicon_format(&bytes)?;
+                    Some(std::sync::Arc::new(gpui_kit::Image::from_bytes(format, bytes)))
+                });
+                cx.spawn(async move |this, cx| {
+                    let image = fetch.await.flatten();
+                    let _ = this.update(cx, |this, cx| {
+                        this.favicon_loading.remove(&key);
+                        crate::project_icon::set_favicon(key, image);
+                        this.shell_version += 1;
+                        cx.notify();
+                    });
+                })
+                .detach();
+            });
+        }
+    }
+
     /// `isScratchProject`: the "No project" project lives at the scratch workspace root.
     pub fn is_scratch_project(&self, project: &t3_client::t3_protocol::shell::ProjectShell) -> bool {
         self.scratch_root().is_some_and(|root| {
@@ -2134,4 +2208,22 @@ fn parse_favorites(settings: &Value) -> Vec<(String, String)> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The image format of favicon bytes (`PROJECT_FAVICON_EXTENSIONS` that GPUI can draw).
+fn favicon_format(bytes: &[u8]) -> Option<gpui_kit::ImageFormat> {
+    use gpui_kit::ImageFormat;
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]);
+    if head.trim_start().starts_with("<svg") || head.trim_start().starts_with("<?xml") {
+        return Some(ImageFormat::Svg);
+    }
+    Some(match image::guess_format(bytes).ok()? {
+        image::ImageFormat::Png => ImageFormat::Png,
+        image::ImageFormat::Jpeg => ImageFormat::Jpeg,
+        image::ImageFormat::Gif => ImageFormat::Gif,
+        image::ImageFormat::WebP => ImageFormat::Webp,
+        image::ImageFormat::Bmp => ImageFormat::Bmp,
+        image::ImageFormat::Ico => ImageFormat::Ico,
+        _ => return None,
+    })
 }

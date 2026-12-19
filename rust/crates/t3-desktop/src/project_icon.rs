@@ -1,8 +1,15 @@
-//! A project's mark: its chosen Lucide icon, or the two-letter monogram tile the web app derives
-//! from the name (`apps/web/src/projectIdentity.ts`, `packages/shared/src/projectMonogram.ts`).
+//! A project's mark: its chosen Lucide icon, its favicon, or the two-letter monogram tile the web
+//! app derives from the name (`ProjectFavicon.tsx`, `apps/web/src/projectIdentity.ts`,
+//! `packages/shared/src/projectMonogram.ts`).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, FontWeight, Hsla, IntoElement, ParentElement, Pixels, Styled, div, px, rgb,
+    AnyElement, FontWeight, Hsla, IntoElement, ParentElement, Pixels, Styled, StyledImage as _,
+    div, px, rgb,
 };
 use serde_json::Value;
 use t3_client::t3_protocol::shell::ProjectShell;
@@ -10,6 +17,35 @@ use t3_client::t3_protocol::shell::ProjectShell;
 use crate::assets::MONO_FONT;
 use crate::theme::Theme;
 use crate::ui::icon;
+
+thread_local! {
+    /// Loaded favicons by `getProjectFaviconResourceKey` (root and chosen path); `None` once the
+    /// server said the project has none. Filled by `Session::load_favicons`.
+    static FAVICONS: RefCell<HashMap<String, Option<Arc<gpui_kit::Image>>>> =
+        RefCell::default();
+}
+
+/// The favicon cache key for a project.
+pub fn favicon_key(project: &ProjectShell) -> String {
+    let path = project
+        .extra
+        .get("faviconPath")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    format!("{}\u{0}{path}", project.workspace_root)
+}
+
+pub fn favicon_known(key: &str) -> bool {
+    FAVICONS.with(|cache| cache.borrow().contains_key(key))
+}
+
+pub fn set_favicon(key: String, image: Option<Arc<gpui_kit::Image>>) {
+    FAVICONS.with(|cache| cache.borrow_mut().insert(key, image));
+}
+
+fn favicon(project: &ProjectShell) -> Option<Arc<gpui_kit::Image>> {
+    FAVICONS.with(|cache| cache.borrow().get(&favicon_key(project)).cloned().flatten())
+}
 
 /// `PROJECT_ICON_COLORS` order; each is Tailwind `-600` (light) and `-400` (dark).
 const COLORS: &[(&str, u32, u32)] = &[
@@ -112,6 +148,16 @@ pub fn project_icon_with(
             theme,
         );
         return icon(name, size, tone(color)).into_any_element();
+    }
+    // `ProjectFaviconImage`: `size-3.5 rounded-[25%] object-contain`.
+    if let Some(image) = project.and_then(favicon) {
+        return gpui_kit::img(gpui_kit::ImageSource::Image(image))
+            .size(size)
+            .flex_none()
+            .rounded(size * 0.25)
+            .object_fit(gpui_kit::ObjectFit::Contain)
+            .when(dimmed, |image| image.grayscale(true).opacity(0.4))
+            .into_any_element();
     }
     let color = palette(COLORS[color_index(title)].0, theme);
     let (tile, color) = if dimmed {

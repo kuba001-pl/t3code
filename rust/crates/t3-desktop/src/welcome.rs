@@ -546,7 +546,7 @@ impl Render for WelcomeView {
                     }),
             )
             .when(!more_open, |trigger| {
-                // `opacity-60 grayscale`: GPUI has no CSS filter, so colour marks keep their hue.
+                // `opacity-60 grayscale`.
                 trigger.child(
                     div()
                         .flex()
@@ -558,9 +558,9 @@ impl Render for WelcomeView {
                                 .available
                                 .iter()
                                 .take(6)
-                                .map(|p| driver_icon(&p.driver, px(14.), &theme)),
+                                .map(|p| crate::ui::driver_icon_gray(&p.driver, px(14.), &theme)),
                         )
-                        .child(driver_icon("acpRegistry", px(14.), &theme)),
+                        .child(crate::ui::driver_icon_gray("acpRegistry", px(14.), &theme)),
                 )
             })
             .child(div().flex_1())
