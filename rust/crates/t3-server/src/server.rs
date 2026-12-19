@@ -144,8 +144,13 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         };
         let (base_dir, secrets_dir) = (config.base_dir.clone(), config.secrets_dir());
         tokio::spawn(async move {
-            crate::host::connect_tunnel::start_if_origin_confirmed(&base_dir, &secrets_dir, &host, port)
-                .await;
+            crate::host::connect_tunnel::start_if_origin_confirmed(
+                &base_dir,
+                &secrets_dir,
+                &host,
+                port,
+            )
+            .await;
         });
     }
     crate::orchestration::settlement::start(&state);

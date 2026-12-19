@@ -136,7 +136,11 @@ fn with_share(thread: &Value, share: Value, now: &str) -> Value {
 }
 
 /// `decideGuestShareCommand`; `None` when the thread is unchanged.
-pub fn decide_command(thread: &Value, command: &Value, now: &str) -> Result<Option<Value>, Refusal> {
+pub fn decide_command(
+    thread: &Value,
+    command: &Value,
+    now: &str,
+) -> Result<Option<Value>, Refusal> {
     let share = thread.get("guestShare").cloned().unwrap_or(Value::Null);
     let text = |key: &str| str_field(command, key).unwrap_or_default();
     let inactive_thread = !is_null(thread, "archivedAt") || !is_null(thread, "deletedAt");
@@ -163,7 +167,9 @@ pub fn decide_command(thread: &Value, command: &Value, now: &str) -> Result<Opti
                 now,
             )))
         }
-        "thread.guest-share.close" => Ok((!share.is_null()).then(|| with_share(thread, Value::Null, now))),
+        "thread.guest-share.close" => {
+            Ok((!share.is_null()).then(|| with_share(thread, Value::Null, now)))
+        }
         "thread.guest-share.redeem" => {
             if inactive_thread
                 || share.is_null()
@@ -193,7 +199,10 @@ pub fn decide_command(thread: &Value, command: &Value, now: &str) -> Result<Opti
             {
                 return Err(Refusal(BUSY.into()));
             }
-            let new_files = command["attachments"].as_array().cloned().unwrap_or_default();
+            let new_files = command["attachments"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
             let pending_bytes: i64 = pending_attachments(&share)
                 .into_iter()
                 .chain(new_files.iter())
@@ -359,7 +368,10 @@ pub fn cancelled_send_event(thread_id: &str, now: &str, thread: Value) -> Event 
 }
 
 /// `ProjectionStore.findGuestShareThreadId`: the thread whose current share has this id.
-pub fn find_share_thread_id(connection: &Connection, share_id: &str) -> rusqlite::Result<Option<String>> {
+pub fn find_share_thread_id(
+    connection: &Connection,
+    share_id: &str,
+) -> rusqlite::Result<Option<String>> {
     use rusqlite::OptionalExtension;
     connection
         .query_row(
@@ -409,7 +421,9 @@ mod tests {
 
     #[test]
     fn trimming_keeps_pending_messages_and_the_newest_resolved_ones() {
-        let mut list: Vec<Value> = (0..25).map(|i| json!({"id": i, "status": "sent"})).collect();
+        let mut list: Vec<Value> = (0..25)
+            .map(|i| json!({"id": i, "status": "sent"}))
+            .collect();
         list.insert(0, json!({"id": "p", "status": "pending"}));
         let kept = trim_resolved(list);
         assert_eq!(kept.len(), 21);

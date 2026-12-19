@@ -229,9 +229,16 @@ fn initialize_result_valid(result: &serde_json::Value) -> bool {
         parent.get(key).is_none_or(check)
     };
     let flags = |value: &Value, keys: &[&str]| {
-        value.is_object() && keys.iter().all(|key| optional(value, key, &Value::is_boolean))
+        value.is_object()
+            && keys
+                .iter()
+                .all(|key| optional(value, key, &Value::is_boolean))
     };
-    let strings = |value: &Value| value.as_array().is_some_and(|all| all.iter().all(Value::is_string));
+    let strings = |value: &Value| {
+        value
+            .as_array()
+            .is_some_and(|all| all.iter().all(Value::is_string))
+    };
     let icon = |value: &Value| {
         value["src"].is_string()
             && optional(value, "mimeType", &Value::is_string)
@@ -245,16 +252,22 @@ fn initialize_result_valid(result: &serde_json::Value) -> bool {
         && result["protocolVersion"].is_string()
         && object(capabilities)
         && optional(capabilities, "experimental", &|value| {
-            value.as_object().is_some_and(|all| all.values().all(Value::is_object))
+            value
+                .as_object()
+                .is_some_and(|all| all.values().all(Value::is_object))
         })
         && optional(capabilities, "extensions", &object)
         && optional(capabilities, "logging", &object)
         && optional(capabilities, "completions", &object)
-        && optional(capabilities, "prompts", &|value| flags(value, &["listChanged"]))
+        && optional(capabilities, "prompts", &|value| {
+            flags(value, &["listChanged"])
+        })
         && optional(capabilities, "resources", &|value| {
             flags(value, &["subscribe", "listChanged"])
         })
-        && optional(capabilities, "tools", &|value| flags(value, &["listChanged"]))
+        && optional(capabilities, "tools", &|value| {
+            flags(value, &["listChanged"])
+        })
         && object(info)
         && info["name"].is_string()
         && info["version"].is_string()

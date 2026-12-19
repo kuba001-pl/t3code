@@ -89,7 +89,12 @@ pub(crate) fn agent_server(
         .and_then(Value::as_object)
         .unwrap_or(&empty);
     let project = project_id
-        .and_then(|id| settings.get("projectSettingsOverrides")?.get(id)?.get("mcpServers"))
+        .and_then(|id| {
+            settings
+                .get("projectSettingsOverrides")?
+                .get(id)?
+                .get("mcpServers")
+        })
         .and_then(Value::as_object);
     let server = merge_mcp_servers(environment, project).remove(name)?;
     let enabled = overrides

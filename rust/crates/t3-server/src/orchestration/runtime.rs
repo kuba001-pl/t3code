@@ -461,7 +461,13 @@ impl Orchestrator {
                         super::secret_request::decide_record(connection, cmd.value, &now)
                     }
                     kind if super::guest_share::COMMANDS.contains(&kind) => {
-                        super::guest_share::decide(connection, cmd.id, cmd.thread_id, cmd.value, &now)
+                        super::guest_share::decide(
+                            connection,
+                            cmd.id,
+                            cmd.thread_id,
+                            cmd.value,
+                            &now,
+                        )
                     }
                     "prepared-run.retry" => commands::decide_prepared_retry(
                         connection,

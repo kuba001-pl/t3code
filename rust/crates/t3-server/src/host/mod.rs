@@ -434,9 +434,7 @@ async fn handle(
                 Some(_) => return Err(die("Expected string\n  at [\"threadId\"]")),
             };
             if thread_id.is_empty() {
-                return Err(die(
-                    "Expected a non-blank string\n  at [\"threadId\"]",
-                ));
+                return Err(die("Expected a non-blank string\n  at [\"threadId\"]"));
             }
             match crate::guest::create(state, &thread_id).await {
                 Ok(result) => success(result),

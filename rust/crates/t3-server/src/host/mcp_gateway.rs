@@ -700,8 +700,7 @@ pub async fn provider_sign_in(state: &SharedState, tag: &str, payload: &Value) -
         if let Some(server) = gateway_target(state, &input).await {
             match oauth::start(&server).await {
                 Ok(url) => {
-                    let attempt =
-                        NEXT_ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let attempt = NEXT_ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     lock_owners().insert(key, attempt);
                     return success(json!({"authorizationUrl": url, "signedInAt": null}));
                 }
@@ -741,7 +740,9 @@ pub async fn provider_sign_in(state: &SharedState, tag: &str, payload: &Value) -
 }
 
 fn lock_owners() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, u64>> {
-    OWNERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    OWNERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// One server's transport as agents reach it: `${NAME}` references expanded.

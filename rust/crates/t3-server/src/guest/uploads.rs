@@ -41,7 +41,10 @@ pub fn host_image_type(path: &str) -> Option<&'static str> {
         && path.as_bytes()[0].is_ascii_alphabetic()
         && path.as_bytes()[1] == b':'
         && matches!(path.as_bytes()[2], b'\\' | b'/');
-    let network = path.starts_with("//") || path.starts_with("\\\\") || path.starts_with("/\\") || path.starts_with("\\/");
+    let network = path.starts_with("//")
+        || path.starts_with("\\\\")
+        || path.starts_with("/\\")
+        || path.starts_with("\\/");
     if !(path.starts_with('/') || windows_drive || network) || network {
         return None;
     }
@@ -116,12 +119,21 @@ pub fn destination_host_path(source: &str) -> Option<String> {
         }
         rest.split(['?', '#']).next().unwrap_or_default().to_owned()
     } else {
-        source.split(['?', '#']).next().unwrap_or_default().to_owned()
+        source
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .to_owned()
     };
     let decoded = percent_decode(&path);
     // `/C:/x` is the Windows drive path `C:/x`.
     let b = decoded.as_bytes();
-    if b.len() >= 4 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' && matches!(b[3], b'/' | b'\\') {
+    if b.len() >= 4
+        && b[0] == b'/'
+        && b[1].is_ascii_alphabetic()
+        && b[2] == b':'
+        && matches!(b[3], b'/' | b'\\')
+    {
         return Some(decoded[1..].to_owned());
     }
     Some(decoded)
@@ -169,7 +181,11 @@ fn safe_name(name: &str, fallback: &str) -> String {
         units += width;
         out.push(c);
     }
-    if out.is_empty() { fallback.to_owned() } else { out }
+    if out.is_empty() {
+        fallback.to_owned()
+    } else {
+        out
+    }
 }
 
 /// `classifyGuestUploads`: supported images as images, anything else that is not an image as a
@@ -184,21 +200,38 @@ fn classify(uploads: &[Upload]) -> Result<Vec<Value>, Access> {
     }
     let mut drafts = Vec::new();
     for upload in uploads {
-        let raw = upload.content_type.split(';').next().unwrap_or_default().trim().to_lowercase();
-        let mime_type = if raw.is_empty() { "application/octet-stream".to_owned() } else { raw };
+        let raw = upload
+            .content_type
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        let mime_type = if raw.is_empty() {
+            "application/octet-stream".to_owned()
+        } else {
+            raw
+        };
         if upload.bytes.is_empty() {
             return Err(Access::UnsupportedFile);
         }
         if mime_type.starts_with("image/") {
             if !SUPPORTED_IMAGES.contains(&mime_type.as_str())
-                || !matches_image_signature(&mime_type, &upload.bytes[..HEADER_BYTES.min(upload.bytes.len())])
+                || !matches_image_signature(
+                    &mime_type,
+                    &upload.bytes[..HEADER_BYTES.min(upload.bytes.len())],
+                )
             {
                 return Err(Access::UnsupportedFile);
             }
             drafts.push(json!({"type": "image", "name": safe_name(&upload.name, "image"), "mimeType": mime_type, "sizeBytes": upload.bytes.len()}));
             continue;
         }
-        let mime_type = if mime_type.len() <= 100 { mime_type } else { "application/octet-stream".into() };
+        let mime_type = if mime_type.len() <= 100 {
+            mime_type
+        } else {
+            "application/octet-stream".into()
+        };
         drafts.push(json!({"type": "file", "name": safe_name(&upload.name, "file"), "mimeType": mime_type, "sizeBytes": upload.bytes.len()}));
     }
     Ok(drafts)
@@ -211,7 +244,10 @@ pub fn attachment_path(dir: &Path, attachment: &Value) -> Option<PathBuf> {
     let relative = match str_field(attachment, "type")? {
         "image" => format!(
             "{id}{}",
-            mime::infer_image_extension(str_field(attachment, "mimeType").unwrap_or_default(), Some(name))
+            mime::infer_image_extension(
+                str_field(attachment, "mimeType").unwrap_or_default(),
+                Some(name)
+            )
         ),
         "file" => format!("{id}{}", store::attachment_file_extension(name)),
         _ => return None,
@@ -230,13 +266,18 @@ pub fn remove(paths: &[PathBuf]) {
 
 /// `storeUploads`: checks the files and stores them as the thread's attachments, so a message can
 /// wait longer than the day the pending-upload sweep allows.
-pub async fn store(dir: &Path, thread_id: &str, uploads: &[Upload]) -> Result<(Vec<Value>, Vec<PathBuf>), Access> {
+pub async fn store(
+    dir: &Path,
+    thread_id: &str,
+    uploads: &[Upload],
+) -> Result<(Vec<Value>, Vec<PathBuf>), Access> {
     let drafts = classify(uploads)?;
     let mut attachments = Vec::new();
     let mut stored = Vec::new();
     for (mut draft, upload) in drafts.into_iter().zip(uploads) {
-        let extension = (draft["type"] == json!("file"))
-            .then(|| store::attachment_file_extension(str_field(&draft, "name").unwrap_or_default()));
+        let extension = (draft["type"] == json!("file")).then(|| {
+            store::attachment_file_extension(str_field(&draft, "name").unwrap_or_default())
+        });
         let Some(id) = store::create_id(thread_id, extension.as_deref()) else {
             remove(&stored);
             return Err(Access::Rejected);
@@ -274,8 +315,17 @@ mod tests {
         assert_eq!(host_image_type("/tmp/a.PNG"), Some("image/png"));
         assert_eq!(host_image_type("//server/share/a.png"), None);
         assert_eq!(host_image_type("a.png"), None);
-        assert_eq!(destination_host_path("file:///tmp/a%20b.png").as_deref(), Some("/tmp/a b.png"));
-        assert_eq!(destination_host_path("/tmp/x.png?v=1").as_deref(), Some("/tmp/x.png"));
-        assert_eq!(image_sources("see ![x](/tmp/a.png) and <img src='/tmp/b.png'>"), vec!["/tmp/a.png", "/tmp/b.png"]);
+        assert_eq!(
+            destination_host_path("file:///tmp/a%20b.png").as_deref(),
+            Some("/tmp/a b.png")
+        );
+        assert_eq!(
+            destination_host_path("/tmp/x.png?v=1").as_deref(),
+            Some("/tmp/x.png")
+        );
+        assert_eq!(
+            image_sources("see ![x](/tmp/a.png) and <img src='/tmp/b.png'>"),
+            vec!["/tmp/a.png", "/tmp/b.png"]
+        );
     }
 }

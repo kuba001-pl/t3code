@@ -363,7 +363,9 @@ pub async fn dispatch(
         return Some(reply);
     }
     if tag == "workflows.subscribe"
-        && payload.get("changes").is_some_and(|changes| !changes.is_boolean())
+        && payload
+            .get("changes")
+            .is_some_and(|changes| !changes.is_boolean())
     {
         return Some(die("Expected boolean\n  at [\"changes\"]"));
     }

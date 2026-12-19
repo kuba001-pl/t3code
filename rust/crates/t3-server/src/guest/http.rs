@@ -151,9 +151,8 @@ async fn read_json(request: Request) -> Result<Option<Value>, Access> {
 }
 
 async fn redeem(State(state): State<SharedState>, request: Request) -> Response {
-    let body = match read_json(request).await {
-        Ok(Some(body)) => body,
-        _ => return bad_request(),
+    let Ok(Some(body)) = read_json(request).await else {
+        return bad_request();
     };
     let (Some(credential), Some(name)) = (trimmed(&body["credential"]), trimmed(&body["name"]))
     else {
@@ -198,7 +197,9 @@ fn decode_submit(share: &Value, text: &Value) -> Option<(String, String)> {
 }
 
 /// A message as JSON (text only), or as multipart form data with `file` parts.
-async fn read_submission(request: Request) -> Result<Option<(String, String, Vec<Upload>)>, Access> {
+async fn read_submission(
+    request: Request,
+) -> Result<Option<(String, String, Vec<Upload>)>, Access> {
     let content_type = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -391,9 +392,15 @@ async fn stream(State(state): State<SharedState>, request: Request) -> Response 
         Ok(authorized) => authorized,
         Err(error) => return error_response(error),
     };
-    let thread_id = str_field(&authorized.thread, "id").unwrap_or_default().to_owned();
-    let share_id = str_field(&authorized.share, "id").unwrap_or_default().to_owned();
-    let share_host = str_field(&authorized.share, "host").unwrap_or_default().to_owned();
+    let thread_id = str_field(&authorized.thread, "id")
+        .unwrap_or_default()
+        .to_owned();
+    let share_id = str_field(&authorized.share, "id")
+        .unwrap_or_default()
+        .to_owned();
+    let share_host = str_field(&authorized.share, "host")
+        .unwrap_or_default()
+        .to_owned();
     let expires_at = str_field(&authorized.share, "expiresAt")
         .and_then(crate::time::parse_iso)
         .unwrap_or_default();
@@ -420,7 +427,10 @@ async fn stream(State(state): State<SharedState>, request: Request) -> Response 
     // Read once; a provider configured mid-share shows after the guest reconnects.
     let providers = state.orchestrator.providers.status.providers();
     let view_of = move |thread: &Value| {
-        super::share_view(thread, &super::thread_model(&thread["modelSelection"], &providers))
+        super::share_view(
+            thread,
+            &super::thread_model(&thread["modelSelection"], &providers),
+        )
     };
     let Some(initial_view) = view_of(thread) else {
         return error_response(Access::Inactive);
@@ -454,7 +464,8 @@ async fn stream(State(state): State<SharedState>, request: Request) -> Response 
         }}),
     ];
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(64);
-    let mut live = crate::orchestration::live::thread(published, thread_id, snapshot.snapshot_sequence);
+    let mut live =
+        crate::orchestration::live::thread(published, thread_id, snapshot.snapshot_sequence);
     tokio::spawn(async move {
         let share = share_id.clone();
         let task = async {
@@ -595,7 +606,13 @@ fn html_render_file_name(title: &str) -> String {
 fn download_disposition(file_name: &str) -> String {
     let sanitized: String = file_name
         .chars()
-        .map(|c| if c.is_control() || c == '"' || c == '\\' { '_' } else { c })
+        .map(|c| {
+            if c.is_control() || c == '"' || c == '\\' {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
     let ascii: String = sanitized
         .chars()
@@ -642,7 +659,14 @@ async fn render(State(state): State<SharedState>, request: Request) -> Response 
                 ("content-type", "text/html; charset=utf-8".into()),
                 ("cache-control", "no-store".into()),
                 ("x-content-type-options", "nosniff".into()),
-                ("content-disposition", download_disposition(&html_render_file_name(&title)).replacen("attachment", "inline", 1)),
+                (
+                    "content-disposition",
+                    download_disposition(&html_render_file_name(&title)).replacen(
+                        "attachment",
+                        "inline",
+                        1,
+                    ),
+                ),
                 ("content-security-policy", FILE_CSP.into()),
             ],
         ),
@@ -657,7 +681,9 @@ async fn attachment(State(state): State<SharedState>, request: Request) -> Respo
     };
     match super::attachment(&state, &session, &id).await {
         Ok((path, attachment)) => {
-            let mime = str_field(&attachment, "mimeType").unwrap_or_default().to_lowercase();
+            let mime = str_field(&attachment, "mimeType")
+                .unwrap_or_default()
+                .to_lowercase();
             let image = str_field(&attachment, "type") == Some("image")
                 && ["image/gif", "image/jpeg", "image/png", "image/webp"].contains(&mime.as_str());
             let mut headers = vec![
@@ -666,7 +692,12 @@ async fn attachment(State(state): State<SharedState>, request: Request) -> Respo
                 ("content-security-policy", FILE_CSP.to_owned()),
             ];
             if image {
-                headers.push(("content-type", str_field(&attachment, "mimeType").unwrap_or_default().to_owned()));
+                headers.push((
+                    "content-type",
+                    str_field(&attachment, "mimeType")
+                        .unwrap_or_default()
+                        .to_owned(),
+                ));
             } else {
                 headers.push(("content-type", "application/octet-stream".to_owned()));
                 headers.push((

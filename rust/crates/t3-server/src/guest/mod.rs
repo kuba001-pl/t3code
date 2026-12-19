@@ -194,7 +194,11 @@ fn is_null(value: &Value, key: &str) -> bool {
 }
 
 /// `authorize`: the token against the live share: same id, not expired, Connect still serving it.
-pub async fn authorize(state: &SharedState, token: &str, invite: bool) -> Result<Authorized, Access> {
+pub async fn authorize(
+    state: &SharedState,
+    token: &str,
+    invite: bool,
+) -> Result<Authorized, Access> {
     let key = signing_key(state);
     let claims = if invite {
         let Some((share_id, signature)) = split_token(token) else {
@@ -281,7 +285,11 @@ pub async fn create(state: &SharedState, thread_id: &str) -> Result<Value, &'sta
 }
 
 /// `redeem`: spends an invite and returns the session token and the share id.
-pub async fn redeem(state: &SharedState, credential: &str, name: &str) -> Result<(String, String), Access> {
+pub async fn redeem(
+    state: &SharedState,
+    credential: &str,
+    name: &str,
+) -> Result<(String, String), Access> {
     let Authorized { thread, share } = authorize(state, credential, true).await?;
     let thread_id = str_field(&thread, "id").unwrap_or_default().to_owned();
     let share_id = str_field(&share, "id").unwrap_or_default().to_owned();
@@ -483,7 +491,10 @@ fn sent_replies(share_id: &str) -> Vec<String> {
 
 /// `endsShareFor`: the event ends the share's stream.
 pub fn ends_share(event: &Value, share_id: &str) -> bool {
-    let kind = event.get("type").and_then(Value::as_str).unwrap_or_default();
+    let kind = event
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     if kind == "thread.archived" || kind == "thread.deleted" {
         return true;
     }
@@ -514,7 +525,9 @@ pub fn thread_of(event: &Value) -> Option<&Value> {
 /// An item of the shared thread, read after the session check.
 async fn thread_item(state: &SharedState, session: &str, item_id: &str) -> Result<Value, Access> {
     let authorized = authorize(state, session, false).await?;
-    let thread_id = str_field(&authorized.thread, "id").unwrap_or_default().to_owned();
+    let thread_id = str_field(&authorized.thread, "id")
+        .unwrap_or_default()
+        .to_owned();
     let id = item_id.to_owned();
     state
         .read(move |connection| {
@@ -550,13 +563,19 @@ pub async fn history(state: &SharedState, session: &str) -> Result<Value, Access
 }
 
 /// `render`: the file of an HTML render in the shared thread, and its title.
-pub async fn render(state: &SharedState, session: &str, item_id: &str) -> Result<(PathBuf, String), Access> {
+pub async fn render(
+    state: &SharedState,
+    session: &str,
+    item_id: &str,
+) -> Result<(PathBuf, String), Access> {
     let item = thread_item(state, session, item_id).await?;
     if str_field(&item, "type") != Some("dynamic_tool") {
         return Err(Access::Unavailable);
     }
     let tool = str_field(&item, "toolName").unwrap_or_default();
-    if !(tool == "html_render" || tool.ends_with("__html_render")) || item["output"]["isError"] == json!(true) {
+    if !(tool == "html_render" || tool.ends_with("__html_render"))
+        || item["output"]["isError"] == json!(true)
+    {
         return Err(Access::Unavailable);
     }
     let render = &item["output"]["htmlRender"];
@@ -570,14 +589,19 @@ pub async fn render(state: &SharedState, session: &str, item_id: &str) -> Result
     {
         return Err(Access::Unavailable);
     }
-    let path = crate::host::assets::store::resolve_by_id(&state.config.attachments_dir(), attachment_id)
-        .ok_or(Access::Unavailable)?;
+    let path =
+        crate::host::assets::store::resolve_by_id(&state.config.attachments_dir(), attachment_id)
+            .ok_or(Access::Unavailable)?;
     Ok((path, title))
 }
 
 /// `attachment`: a file in the shared thread or one of the share's messages, never a dismissed
 /// one's.
-pub async fn attachment(state: &SharedState, session: &str, attachment_id: &str) -> Result<(PathBuf, Value), Access> {
+pub async fn attachment(
+    state: &SharedState,
+    session: &str,
+    attachment_id: &str,
+) -> Result<(PathBuf, Value), Access> {
     let Authorized { thread, share } = authorize(state, session, false).await?;
     let from_share = share["messages"]
         .as_array()
@@ -625,7 +649,11 @@ pub async fn attachment(state: &SharedState, session: &str, attachment_id: &str)
 }
 
 /// `media`: an image on the host that an agent reply the guest sees shows, and its type.
-pub async fn media(state: &SharedState, session: &str, path: &str) -> Result<(PathBuf, &'static str), Access> {
+pub async fn media(
+    state: &SharedState,
+    session: &str,
+    path: &str,
+) -> Result<(PathBuf, &'static str), Access> {
     let Authorized { share, .. } = authorize(state, session, false).await?;
     let mime = uploads::host_image_type(path).ok_or(Access::Unavailable)?;
     let share_id = str_field(&share, "id").unwrap_or_default();

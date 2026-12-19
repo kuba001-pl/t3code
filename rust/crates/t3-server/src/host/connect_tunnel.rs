@@ -120,8 +120,14 @@ pub async fn start_if_origin_confirmed(base_dir: &Path, secrets_dir: &Path, host
         }
     };
     let outputs = [
-        child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Send + Unpin>),
-        child.stderr.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Send + Unpin>),
+        child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Send + Unpin>),
+        child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Send + Unpin>),
     ];
     *ACTIVE.lock().expect("tunnel") = Some(Active {
         child,
