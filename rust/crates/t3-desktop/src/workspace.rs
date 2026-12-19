@@ -29,6 +29,7 @@ pub struct Workspace {
     #[cfg_attr(not(automation), allow(dead_code))]
     pub composer: Entity<Composer>,
     sidebar: AnyView,
+    sidebar_entity: Entity<Sidebar>,
     thread_view: AnyView,
     thread_view_entity: Entity<ThreadView>,
     pub server_input: Entity<InputState>,
@@ -38,6 +39,8 @@ pub struct Workspace {
     sidebar_drag: Option<SidebarDrag>,
     /// The page drawn last, to act on arriving at one.
     last_page: crate::session::Page,
+    /// Below 768px the sidebar is a sheet over the page (`openMobile`), closed by navigation.
+    sidebar_sheet: Option<SidebarSheet>,
     pub right_panel: Entity<RightPanel>,
     pub terminal: Entity<TerminalDrawer>,
     /// Driven by the debug automation hook.
@@ -196,6 +199,14 @@ impl Workspace {
             cx.notify();
         })
         .detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, _, _: &crate::session::SelectionChanged, window, cx| {
+                this.close_sidebar_sheet(window, cx);
+            },
+        )
+        .detach();
         let welcome = cx.new(|cx| crate::welcome::WelcomeView::new(session.clone(), cx));
         cx.subscribe_in(
             &welcome,
@@ -284,7 +295,8 @@ impl Workspace {
             focus: cx.focus_handle(),
             session,
             composer,
-            sidebar: AnyView::from(sidebar),
+            sidebar: AnyView::from(sidebar.clone()),
+            sidebar_entity: sidebar,
             thread_view: AnyView::from(thread_view.clone()),
             thread_view_entity: thread_view,
             server_input,
@@ -292,6 +304,7 @@ impl Workspace {
             sidebar_open: true,
             sidebar_drag: None,
             last_page: crate::session::Page::Chat,
+            sidebar_sheet: None,
             right_panel,
             terminal,
             branch_toolbar,
@@ -676,11 +689,79 @@ impl Workspace {
 
     fn set_sidebar_open(&mut self, open: bool, cx: &mut Context<Self>) {
         self.sidebar_open = open;
-        self.thread_view_entity.update(cx, |view, cx| {
-            view.sidebar_open = open;
-            cx.notify();
-        });
         cx.notify();
+    }
+
+    fn open_sidebar_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sheet = SidebarSheet {
+            focus: cx.focus_handle(),
+            restore: window.focused(cx),
+        };
+        self.sidebar_sheet = Some(sheet);
+        // `Sheet` focuses its first tab stop, the sidebar toggle.
+        let toggle = self.sidebar_entity.read(cx).toggle_focus.clone();
+        window.focus(&toggle, cx);
+        self.sidebar_entity.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    fn close_sidebar_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sheet) = self.sidebar_sheet.take() else {
+            return;
+        };
+        if sheet.focus.contains_focused(window, cx)
+            && let Some(handle) = sheet.restore
+        {
+            window.focus(&handle, cx);
+        }
+        cx.notify();
+    }
+
+    /// The mobile `Sheet`: `bg-background/60` over the page (no backdrop blur in GPUI) and the
+    /// sidebar from the left edge, `border-e`; a press outside or Escape closes it.
+    fn sidebar_sheet_layer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = theme(cx);
+        let focus = self
+            .sidebar_sheet
+            .as_ref()
+            .map(|sheet| sheet.focus.clone())
+            .unwrap_or_else(|| cx.focus_handle());
+        div()
+            .id("sidebar-sheet")
+            .absolute()
+            .inset_0()
+            .track_focus(&focus)
+            .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    this.close_sidebar_sheet(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .id("sidebar-sheet-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(theme.background.opacity(0.6))
+                    .on_mouse_down(
+                        gpui_kit::MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.close_sidebar_sheet(window, cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("sidebar-sheet-popup")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .bottom_0()
+                    .occlude()
+                    .child(self.sidebar.clone().cached(
+                        StyleRefinement::default()
+                            .w(crate::theme::sidebar_width(window))
+                            .h_full(),
+                    )),
+            )
     }
 
     /// `resetSidebarWidth`: forgets the stored width.
@@ -1020,6 +1101,7 @@ impl Render for Workspace {
         }
         if page != self.last_page {
             self.last_page = page;
+            self.close_sidebar_sheet(window, cx);
             if let (crate::session::Page::PullRequests, Some(view)) =
                 (page, self.pull_requests.clone())
             {
@@ -1027,6 +1109,17 @@ impl Render for Workspace {
                     view.update(cx, |view, cx| view.focus_search(window, cx));
                 });
             }
+        }
+        let mobile = crate::theme::is_mobile(window);
+        let inline_sidebar = self.sidebar_open && !mobile;
+        if self.thread_view_entity.read(cx).sidebar_open != inline_sidebar {
+            let view = self.thread_view_entity.clone();
+            window.defer(cx, move |_, cx| {
+                view.update(cx, |view, cx| {
+                    view.sidebar_open = inline_sidebar;
+                    cx.notify();
+                });
+            });
         }
         let issues: Option<AnyView> = match page {
             crate::session::Page::Issues => self.issues.clone().map(Into::into),
@@ -1074,8 +1167,16 @@ impl Render for Workspace {
                     cx.stop_propagation();
                 }
             }))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
-                this.set_sidebar_open(!this.sidebar_open, cx);
+            .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
+                if crate::theme::is_mobile(window) {
+                    if this.sidebar_sheet.is_some() {
+                        this.close_sidebar_sheet(window, cx);
+                    } else {
+                        this.open_sidebar_sheet(window, cx);
+                    }
+                } else {
+                    this.set_sidebar_open(!this.sidebar_open, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleRightPanel, _, cx| {
                 this.toggle_right_panel(cx);
@@ -1161,7 +1262,7 @@ impl Render for Workspace {
                         // Cached: a streamed token repaints the timeline, not the sidebar. A drag
                         // past the collapse point shows it collapsed until the pointer lets go.
                         .when(
-                            self.sidebar_open
+                            inline_sidebar
                                 && !self.sidebar_drag.as_ref().is_some_and(|drag| drag.collapse),
                             |row| {
                             row.child(
@@ -1211,8 +1312,11 @@ impl Render for Workspace {
                                     .child(self.right_panel.clone()),
                             )
                         })
-                        .when(self.sidebar_open, |row| {
+                        .when(inline_sidebar, |row| {
                             row.child(self.sidebar_rail(window, cx))
+                        })
+                        .when(mobile && self.sidebar_sheet.is_some(), |row| {
+                            row.child(self.sidebar_sheet_layer(window, cx))
                         })
                         .when(self.sidebar_drag.is_some(), |row| {
                             row.child(self.sidebar_drag_listener(cx))
@@ -1235,6 +1339,11 @@ impl Render for Workspace {
                 .size_0(),
         )
     }
+}
+
+struct SidebarSheet {
+    focus: gpui_kit::FocusHandle,
+    restore: Option<gpui_kit::FocusHandle>,
 }
 
 struct PendingConfirmArgs {

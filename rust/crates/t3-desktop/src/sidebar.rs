@@ -47,6 +47,8 @@ pub struct Sidebar {
     /// Linked issues' live states for the row badges (`useSidebarLinkedIssueState`), by
     /// `tracker host scope key`; `None` while the read is in flight or failed.
     issue_states: std::collections::HashMap<String, Option<Value>>,
+    /// The header's toggle, focused when the mobile sheet opens (the sheet's first tab stop).
+    pub toggle_focus: gpui_kit::FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -78,6 +80,7 @@ impl Sidebar {
         ];
         let seen = session_key(session.read(cx));
         Self {
+            toggle_focus: cx.focus_handle(),
             session,
             search,
             settled_open: false,
@@ -95,7 +98,7 @@ impl Sidebar {
         }
     }
 
-    fn header(&self, theme: &Theme) -> impl IntoElement {
+    fn header(&self, theme: &Theme, mobile: bool) -> impl IntoElement {
         // Debug builds wear the web app's "Dev" stage art (`SidebarStageBackdrop.tsx`), as the
         // web app's dev builds do; release builds draw the plain header.
         let backdrop = cfg!(debug_assertions);
@@ -151,10 +154,20 @@ impl Sidebar {
                     .rounded(ROW_RADIUS)
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
+                    .track_focus(&self.toggle_focus)
+                    .focus_visible(move |style| {
+                        let mut ring = crate::dialog::focus_ring(theme);
+                        // On the stage art the control is `variant="media-navigation"`: a white ring.
+                        if backdrop {
+                            ring.color = gpui_kit::white();
+                        }
+                        style.shadow(vec![ring])
+                    })
                     .child(icon("panel-left-close", px(16.), control))
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSidebar), cx)),
             )
-            .child(
+            // `SidebarBrand` is `hidden md:flex`.
+            .when(!mobile, |header| header.child(
                 div()
                     .ml(px(4.))
                     .flex()
@@ -170,7 +183,7 @@ impl Sidebar {
                             .text_color(brand),
                     )
                     .child(div().text_color(brand_muted).child("Code")),
-            )
+            ))
     }
 
     fn search_row(&self, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {
@@ -1290,11 +1303,15 @@ impl Render for Sidebar {
             .flex_col()
             .w(crate::theme::sidebar_width(window))
             .h_full()
-            .bg(theme.sidebar)
+            .bg(if crate::theme::is_mobile(window) {
+                crate::theme::sidebar_sheet_surface(&theme)
+            } else {
+                theme.sidebar
+            })
             .text_color(theme.sidebar_foreground)
             .border_r_1()
             .border_color(theme.sidebar_border)
-            .child(self.header(&theme))
+            .child(self.header(&theme, crate::theme::is_mobile(window)))
             .child(self.search_row(&theme, cx))
             .child(div().h(px(8.)).flex_none())
             .child(list)

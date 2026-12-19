@@ -88,7 +88,26 @@ pub fn sidebar_max_width(window: &gpui_kit::Window) -> f32 {
 /// `clampThreadSidebarWidth`: the preferred width, between 13rem and the room the main column
 /// leaves.
 pub fn sidebar_width(window: &gpui_kit::Window) -> Pixels {
+    if is_mobile(window) {
+        return window.viewport_size().width - px(12.);
+    }
     px(sidebar_preferred_width().clamp(SIDEBAR_MIN_WIDTH, sidebar_max_width(window)))
+}
+
+/// The mobile sheet's `bg-sidebar surface-grain`. The sheet is portaled out of the app shell, so
+/// it takes the root `--sidebar` (`--card` in dark) with the grain's lift (measured 21 over 17).
+pub fn sidebar_sheet_surface(theme: &Theme) -> Hsla {
+    if theme.is_dark() {
+        theme.card.blend(gpui_kit::white().opacity(0.016))
+    } else {
+        theme.sidebar
+    }
+}
+
+/// `SIDEBAR_MOBILE_QUERY` (`max-width: 767px`): the sidebar leaves the row and opens as a sheet
+/// `100vw - 0.75rem` wide.
+pub fn is_mobile(window: &gpui_kit::Window) -> bool {
+    window.viewport_size().width < px(768.)
 }
 /// `--workspace-topbar-height`.
 pub const TOPBAR_HEIGHT: Pixels = px(52.);

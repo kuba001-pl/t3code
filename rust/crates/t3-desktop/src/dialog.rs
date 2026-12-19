@@ -46,7 +46,7 @@ impl ConfirmFocus {
 
 /// `focus-visible:ring-2 ring-inset ring-ring`; GPUI insets from the border box, so 2px clears
 /// the 1px border at spread 3.
-fn focus_ring(theme: &Theme) -> BoxShadow {
+pub fn focus_ring(theme: &Theme) -> BoxShadow {
     BoxShadow {
         color: theme.primary,
         offset: point(px(0.), px(0.)),
