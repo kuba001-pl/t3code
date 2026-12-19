@@ -1882,4 +1882,27 @@ mod tests {
         assert_eq!(command_item_output(&blank_stdout).as_deref(), Some("e"));
         assert_eq!(command_item_output(&json!({})), None);
     }
+    #[test]
+    #[ignore]
+    fn zz_fuzz_against_node() {
+        let path = std::env::var("TOUT_CASES").unwrap();
+        let cases: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let mut failures = 0;
+        for (n, case) in cases.iter().enumerate() {
+            let max = case["max"].as_u64().unwrap() as usize;
+            let chunks: Vec<&str> = case["chunks"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
+            let eager = feed_max(&chunks, max);
+            let lazy = chunks.iter().fold(TerminalOutputScreenState::default(), |s, c| append_terminal_output_screen(&s, c, max));
+            let (stext, struncated) = format_terminal_output(&lazy, max);
+            let got = (eager.text.as_str(), eager.state.truncated(), terminal_output_resume_text(&eager.state), stext.as_str(), struncated, terminal_output_resume_text(&lazy));
+            let want = (case["text"].as_str().unwrap(), case["truncated"].as_bool().unwrap(), case["resume"].as_str().unwrap().to_owned(), case["stext"].as_str().unwrap(), case["struncated"].as_bool().unwrap(), case["sresume"].as_str().unwrap().to_owned());
+            if got != want {
+                failures += 1;
+                if failures <= 3 {
+                    eprintln!("case {n} max {max} chunks {chunks:?}\n got {got:?}\nwant {want:?}");
+                }
+            }
+        }
+        assert_eq!(failures, 0, "of {}", cases.len());
+    }
 }

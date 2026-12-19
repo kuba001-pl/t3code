@@ -225,6 +225,16 @@ impl Registry {
         }
     }
 
+    /// [`Self::approval_subagent_node`] with the turn that subagent hangs off.
+    pub fn approval_owner(&self, native_turn_id: &str) -> Option<(String, Parent)> {
+        let node = self.approval_subagent_node(native_turn_id)?;
+        let subagent = self
+            .subagents
+            .values()
+            .find(|subagent| subagent.subagent_node_id == node)?;
+        Some((node, subagent.parent.clone()))
+    }
+
     /// `updateSubagentSelection`: `effort`/`tier` are `None` when the report leaves them out.
     pub fn update_selection(
         &mut self,
