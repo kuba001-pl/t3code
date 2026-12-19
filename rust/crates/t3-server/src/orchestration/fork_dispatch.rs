@@ -307,7 +307,10 @@ fn own_history_items(
 }
 
 /// `readInheritedHandoffItems`: the history `thread` shows from its fork ancestors, oldest first.
-pub(crate) fn inherited_history_items(connection: &Connection, thread: &Value) -> Result<Vec<Value>, Refusal> {
+pub(crate) fn inherited_history_items(
+    connection: &Connection,
+    thread: &Value,
+) -> Result<Vec<Value>, Refusal> {
     let mut segments: Vec<Vec<Value>> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     seen.insert(str_field(thread, "id").unwrap_or_default().to_owned());
@@ -537,9 +540,9 @@ pub fn decide_fork_dispatch(
         }
     }
     let portable = if execution == Some(Execution::Portable) {
-        let items = fork_history_items(connection, &source, &source_run, thread)?;
+        let items = fork_history_items(connection, &source, source_run, thread)?;
         let covered = visible_delta_run_ordinals(&source.runs, &items);
-        let from_instance = str_field(&source_run, "providerInstanceId").unwrap_or_default();
+        let from_instance = str_field(source_run, "providerInstanceId").unwrap_or_default();
         Some(handoff::prepare_provider_handoff(
             &ProviderHandoff {
                 id: handoff_turn::handoff_id(thread_id, from_instance, &instance),
@@ -548,7 +551,7 @@ pub fn decide_fork_dispatch(
                 target_run_id: &run_id,
                 transfer_id: json!(transfer_id),
                 from_provider_thread_ids: vec![
-                    str_field(&source_provider_thread, "id")
+                    str_field(source_provider_thread, "id")
                         .unwrap_or_default()
                         .to_owned(),
                 ],
@@ -570,7 +573,8 @@ pub fn decide_fork_dispatch(
             .filter(|run| str_field(run, "status") != Some("queued"))
             .filter_map(|run| str_field(run, "id").map(str::to_owned))
             .collect();
-        let unattached = !has_source && str_field(&source.thread, "historyOrigin") == Some("v1_import");
+        let unattached =
+            !has_source && str_field(&source.thread, "historyOrigin") == Some("v1_import");
         // Inherited fork rows go first, so the cap truncates them first.
         let mut items = if without_source {
             inherited_history_items(connection, &source.thread)?
@@ -579,7 +583,11 @@ pub fn decide_fork_dispatch(
         };
         if !run_ids.is_empty() || unattached {
             let rows = turn_items_of_runs(connection, source_id, &run_ids, unattached)?;
-            items.extend(super::thread::visible_items(&source.runs, &source.attempts, &rows));
+            items.extend(super::thread::visible_items(
+                &source.runs,
+                &source.attempts,
+                &rows,
+            ));
         }
         let covered = visible_delta_run_ordinals(&source.runs, &items);
         let from_instance = str_field(transfer, "sourceProviderInstanceId").unwrap_or(&instance);
@@ -784,7 +792,10 @@ pub fn decide_fork_dispatch(
 }
 
 /// `pendingMergeBackTransfersForThread`.
-pub fn pending_merge_backs(connection: &Connection, thread_id: &str) -> Result<Vec<Value>, Refusal> {
+pub fn pending_merge_backs(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<Vec<Value>, Refusal> {
     Ok(payloads(
         connection,
         "SELECT payload_json FROM orchestration_v2_projection_context_transfers
@@ -861,10 +872,13 @@ pub fn prepare_merge_back(
             .and_then(crate::time::parse_iso)
             .unwrap_or(0)
     };
-    let Some(latest) = pending.iter().fold(None::<&Value>, |latest, transfer| match latest {
-        Some(latest) if updated(transfer) < updated(latest) => Some(latest),
-        _ => Some(transfer),
-    }) else {
+    let Some(latest) = pending
+        .iter()
+        .fold(None::<&Value>, |latest, transfer| match latest {
+            Some(latest) if updated(transfer) < updated(latest) => Some(latest),
+            _ => Some(transfer),
+        })
+    else {
         return Ok(None);
     };
     let transfer = latest.clone();

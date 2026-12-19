@@ -104,8 +104,7 @@ pub fn resolve_copied_cursor(
         return copied;
     }
     for source in sources {
-        let Some(source_cursor) = resolve_copied_cursor(config_dir, &source, cursor, &seen)
-        else {
+        let Some(source_cursor) = resolve_copied_cursor(config_dir, &source, cursor, &seen) else {
             continue;
         };
         let copy = entries.iter().find(|entry| {
@@ -129,7 +128,11 @@ fn index_of(entries: &[&Value], id: &str) -> Option<usize> {
     entries
         .iter()
         .position(|entry| entry["uuid"] == id)
-        .or_else(|| entries.iter().position(|entry| source_uuid(entry) == Some(id)))
+        .or_else(|| {
+            entries
+                .iter()
+                .position(|entry| source_uuid(entry) == Some(id))
+        })
 }
 
 /// `Hd` without compaction relinking: the conversation chain from its newest leaf to the root.
@@ -158,7 +161,9 @@ fn conversation_chain<'a>(entries: &[&'a Value]) -> Vec<&'a Value> {
         .copied()
         .filter(|entry| counts(entry) && !parents.contains(entry["uuid"].as_str().unwrap_or("")))
         .collect();
-    leaves.sort_by_key(|entry| std::cmp::Reverse(order.get(entry["uuid"].as_str().unwrap_or("")).copied()));
+    leaves.sort_by_key(|entry| {
+        std::cmp::Reverse(order.get(entry["uuid"].as_str().unwrap_or("")).copied())
+    });
     let mut seen: HashSet<&str> = HashSet::new();
     let mut head = None;
     for leaf in leaves {
@@ -174,7 +179,9 @@ fn conversation_chain<'a>(entries: &[&'a Value]) -> Vec<&'a Value> {
                 break;
             }
             walked.push(uuid);
-            current = entry["parentUuid"].as_str().and_then(|parent| by_uuid.get(parent).copied());
+            current = entry["parentUuid"]
+                .as_str()
+                .and_then(|parent| by_uuid.get(parent).copied());
         }
         if head.is_some() {
             break;
@@ -193,7 +200,9 @@ fn conversation_chain<'a>(entries: &[&'a Value]) -> Vec<&'a Value> {
             break;
         }
         chain.push(entry);
-        current = entry["parentUuid"].as_str().and_then(|parent| by_uuid.get(parent).copied());
+        current = entry["parentUuid"]
+            .as_str()
+            .and_then(|parent| by_uuid.get(parent).copied());
     }
     chain.reverse();
     chain
@@ -330,7 +339,8 @@ pub fn fork_session(
     if uuid::Uuid::parse_str(session_id).is_err() {
         return Err(format!("Invalid sessionId: {session_id}"));
     }
-    let path = locate(config_dir, session_id).ok_or_else(|| format!("Session {session_id} not found"))?;
+    let path =
+        locate(config_dir, session_id).ok_or_else(|| format!("Session {session_id} not found"))?;
     let text = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
     let mut transcript: Vec<Value> = Vec::new();
     let mut history_suppressed = false;
@@ -348,12 +358,14 @@ pub fn fork_session(
         } else if kind == "atis-latch" && own && entry["atis"].is_string() {
             atis = Some(entry["atis"].clone());
         } else if kind == "tools-used" && own && entry["tools"].is_array() {
-            tools_used = Some(json!(entry["tools"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|tool| tool.as_str().is_some_and(|tool| !tool.is_empty()))
-                .collect::<Vec<_>>()));
+            tools_used = Some(json!(
+                entry["tools"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|tool| tool.as_str().is_some_and(|tool| !tool.is_empty()))
+                    .collect::<Vec<_>>()
+            ));
         } else if kind == "content-replacement" && own && entry["replacements"].is_array() {
             replacements.extend(
                 entry["replacements"]
@@ -370,7 +382,10 @@ pub fn fork_session(
             relocated = Some(cwd.to_owned());
         }
     }
-    let mut kept: Vec<&Value> = transcript.iter().filter(|entry| entry["isSidechain"] != true).collect();
+    let mut kept: Vec<&Value> = transcript
+        .iter()
+        .filter(|entry| entry["isSidechain"] != true)
+        .collect();
     if kept.is_empty() {
         return Err(format!("Session {session_id} has no messages to fork"));
     }
@@ -378,16 +393,24 @@ pub fn fork_session(
         let chain = conversation_chain(&kept);
         let mut first: HashMap<&str, usize> = HashMap::new();
         for (index, entry) in kept.iter().enumerate() {
-            first.entry(entry["uuid"].as_str().unwrap_or("")).or_insert(index);
+            first
+                .entry(entry["uuid"].as_str().unwrap_or(""))
+                .or_insert(index);
         }
         let last_in_chain = chain
             .iter()
             .filter_map(|entry| first.get(entry["uuid"].as_str().unwrap_or("")).copied())
             .max();
         let mut ordered: Vec<&Value> = chain.clone();
-        ordered.extend(kept[last_in_chain.map_or(0, |index| index + 1)..].iter().copied());
+        ordered.extend(
+            kept[last_in_chain.map_or(0, |index| index + 1)..]
+                .iter()
+                .copied(),
+        );
         let boundary = match index_of(&ordered, up_to) {
-            Some(index) => first.get(ordered[index]["uuid"].as_str().unwrap_or("")).copied(),
+            Some(index) => first
+                .get(ordered[index]["uuid"].as_str().unwrap_or(""))
+                .copied(),
             None => index_of(&kept, up_to),
         }
         .ok_or_else(|| format!("Message {up_to} not found in session {session_id}"))?;
@@ -395,9 +418,18 @@ pub fn fork_session(
     }
     let new_ids: HashMap<String, String> = kept
         .iter()
-        .map(|entry| (entry["uuid"].as_str().unwrap_or_default().to_owned(), ids::uuid()))
+        .map(|entry| {
+            (
+                entry["uuid"].as_str().unwrap_or_default().to_owned(),
+                ids::uuid(),
+            )
+        })
         .collect();
-    let messages: Vec<&Value> = kept.iter().copied().filter(|entry| entry["type"] != "progress").collect();
+    let messages: Vec<&Value> = kept
+        .iter()
+        .copied()
+        .filter(|entry| entry["type"] != "progress")
+        .collect();
     if messages.is_empty() {
         return Err(format!("Session {session_id} has no messages to fork"));
     }
@@ -409,8 +441,10 @@ pub fn fork_session(
     let now = crate::time::now_iso();
     let mut out: Vec<Value> = Vec::new();
     if history_suppressed {
-        out.push(json!({"type": "history-suppression", "sessionId": forked_id,
-            "cause": "fork_inherit", "ts": crate::time::now_iso()}));
+        out.push(
+            json!({"type": "history-suppression", "sessionId": forked_id,
+            "cause": "fork_inherit", "ts": crate::time::now_iso()}),
+        );
     }
     let mut head_message_id = None;
     for (index, entry) in messages.iter().enumerate() {
@@ -451,10 +485,12 @@ pub fn fork_session(
             && let Some(names) = entry["attachment"]["nameOnlyAnnouncements"].as_array()
         {
             let mut attachment = entry["attachment"].clone();
-            attachment["nameOnlyAnnouncements"] = json!(names
-                .iter()
-                .filter_map(|name| name.as_str().and_then(|name| new_ids.get(name)))
-                .collect::<Vec<_>>());
+            attachment["nameOnlyAnnouncements"] = json!(
+                names
+                    .iter()
+                    .filter_map(|name| name.as_str().and_then(|name| new_ids.get(name)))
+                    .collect::<Vec<_>>()
+            );
             copy.insert("attachment".into(), attachment);
         }
         if let Some(delivered) = source_uuid(entry).and_then(|id| new_ids.get(id)) {
@@ -493,8 +529,10 @@ pub fn fork_session(
         out.push(Value::Object(copy));
     }
     if !replacements.is_empty() {
-        out.push(json!({"type": "content-replacement", "sessionId": forked_id,
-            "replacements": replacements, "uuid": ids::uuid(), "timestamp": now}));
+        out.push(
+            json!({"type": "content-replacement", "sessionId": forked_id,
+            "replacements": replacements, "uuid": ids::uuid(), "timestamp": now}),
+        );
     }
     if let Some(atis) = atis {
         out.push(json!({"type": "atis-latch", "sessionId": forked_id, "atis": atis}));
@@ -509,8 +547,10 @@ pub fn fork_session(
         "{} (fork)",
         source_title(&text).unwrap_or_else(|| "Forked session".to_owned())
     );
-    out.push(json!({"type": "custom-title", "sessionId": forked_id, "customTitle": title,
-        "uuid": ids::uuid(), "timestamp": now}));
+    out.push(
+        json!({"type": "custom-title", "sessionId": forked_id, "customTitle": title,
+        "uuid": ids::uuid(), "timestamp": now}),
+    );
     let mut body = String::new();
     for entry in &out {
         body.push_str(&entry.to_string());
@@ -538,4 +578,71 @@ fn write_private(path: &Path, body: &str) -> std::io::Result<()> {
         options.mode(0o600);
     }
     options.open(path)?.write_all(body.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SOURCE: &str = "11111111-1111-4111-8111-111111111111";
+
+    fn entry(kind: &str, uuid: &str, parent: Option<&str>, text: &str) -> Value {
+        json!({"parentUuid": parent, "isSidechain": false, "sessionId": SOURCE, "type": kind,
+            "message": {"role": kind, "content": text}, "uuid": uuid,
+            "timestamp": "2026-01-01T00:00:00.000Z", "slug": "kept-out"})
+    }
+
+    /// A fork bounded at the first answer copies that conversation, renumbered and pointing back
+    /// at its originals, and the next fork of the copy still finds the original cursor.
+    #[test]
+    fn fork_copies_the_bounded_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("projects").join("-repo");
+        std::fs::create_dir_all(&project).unwrap();
+        let lines = [
+            entry("user", "u1", None, "first prompt\nsecond line"),
+            json!({"type": "progress", "uuid": "p1", "parentUuid": "u1", "sessionId": SOURCE}),
+            entry("assistant", "a1", Some("p1"), "first answer"),
+            entry("user", "u2", Some("a1"), "later prompt"),
+            entry("assistant", "a2", Some("u2"), "later answer"),
+        ];
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(project.join(format!("{SOURCE}.jsonl")), text).unwrap();
+
+        let forked = fork_session(dir.path(), SOURCE, Some("a1")).unwrap();
+        let path = project.join(format!("{}.jsonl", forked.session_id));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let copied = parse_lines(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(copied.len(), 3);
+        let (user, assistant, title) = (&copied[0], &copied[1], &copied[2]);
+        assert_eq!(
+            user["forkedFrom"],
+            json!({"sessionId": SOURCE, "messageUuid": "u1"})
+        );
+        assert_eq!(assistant["forkedFrom"]["messageUuid"], "a1");
+        assert_ne!(user["uuid"], "u1");
+        assert_eq!(user["parentUuid"], Value::Null);
+        // The progress entry is left out, so the answer hangs off the copied prompt.
+        assert_eq!(assistant["parentUuid"], user["uuid"]);
+        assert_eq!(assistant["sessionId"], json!(forked.session_id));
+        assert!(assistant.get("slug").is_none());
+        assert_ne!(assistant["timestamp"], "2026-01-01T00:00:00.000Z");
+        assert_eq!(user["timestamp"], "2026-01-01T00:00:00.000Z");
+        assert_eq!(
+            forked.head_message_id.as_deref(),
+            assistant["uuid"].as_str()
+        );
+        assert_eq!(title["type"], "custom-title");
+        assert_eq!(title["customTitle"], "first prompt second line (fork)");
+
+        let copy_of_a1 =
+            resolve_copied_cursor(dir.path(), &forked.session_id, "a1", &HashSet::new());
+        assert_eq!(copy_of_a1.as_deref(), assistant["uuid"].as_str());
+        assert!(fork_session(dir.path(), SOURCE, Some("missing")).is_err());
+    }
 }

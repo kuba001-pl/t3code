@@ -859,7 +859,8 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
             }
         }
         "provider-thread.updated" => {
-            let row = attribute_pending_background_tasks(connection, provider_thread_row(p), event)?;
+            let row =
+                attribute_pending_background_tasks(connection, provider_thread_row(p), event)?;
             apply_provider_thread(connection, p, &row.to_string())?;
         }
         "provider-turn.updated" => {

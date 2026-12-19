@@ -563,7 +563,12 @@ pub struct ForkDelta<'a> {
 
 /// `prepareForkDelta`: a merge-back's fork rows, summarized and kept as history.
 pub fn prepare_fork_delta(input: &ForkDelta<'_>, items: &[Value]) -> Value {
-    let coverage = coverage(input.source_thread_id, input.covered.0, input.covered.1, items);
+    let coverage = coverage(
+        input.source_thread_id,
+        input.covered.0,
+        input.covered.1,
+        items,
+    );
     let messages: Vec<Value> = items
         .iter()
         .filter_map(|item| historical_message(&limit_command_output(item)))
@@ -614,8 +619,9 @@ pub fn side_chat_context(parent_thread_id: &str, items: &[Value]) -> String {
     let framing = "You are in a side chat beside the main thread. The main thread may still be running in the same worktree. Answer the user's questions; do not continue or redo the main thread's task.";
     let header = "Main thread activity since this side chat's starting point:";
     let truncated = "- Earlier items truncated.";
-    let footer =
-        format!("Use t3_thread_read on thread {parent_thread_id} to see the main thread's live state.");
+    let footer = format!(
+        "Use t3_thread_read on thread {parent_thread_id} to see the main thread's live state."
+    );
     let utf16 = |text: &str| text.encode_utf16().count();
     let fixed = [framing, "", header, truncated, "", &footer].join("\n");
     let mut remaining = SIDE_CHAT_CONTEXT_MAX_CHARS.saturating_sub(utf16(&fixed));

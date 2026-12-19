@@ -82,7 +82,10 @@ impl Handoffs {
             .map(|delivery| delivery.marked(status, Some(run_id), &now))
             .unwrap_or_default();
         if status == "inline"
-            && let Some(side_chat) = self.side_chat.as_ref().filter(|_| !self.native_thread_id.is_empty())
+            && let Some(side_chat) = self
+                .side_chat
+                .as_ref()
+                .filter(|_| !self.native_thread_id.is_empty())
         {
             let mut record = side_chat.clone();
             record["toProviderThreadId"] = start.provider_thread["id"].clone();
@@ -156,7 +159,7 @@ impl Providers {
         let provider_thread = start.provider_thread.clone();
         let text = start.text.clone();
         let native = native.to_owned();
-        let native_thread_id = native.to_owned();
+        let native_thread_id = native.clone();
         let (events, recovery_item, planned, context_usage, side_chat) = self
             .engine
             .write_raw(move |connection| {
@@ -173,7 +176,9 @@ impl Providers {
                 let (side_chats, mut handoffs): (Vec<Value>, Vec<Value>) =
                     turn::pending_for_run(&records, &run, &records.provider_thread_ids)
                         .into_iter()
-                        .partition(|handoff| side_chat_thread && handoff::is_side_chat_context(handoff));
+                        .partition(|handoff| {
+                            side_chat_thread && handoff::is_side_chat_context(handoff)
+                        });
                 // Carried until a provider turn accepts it; a fresh session starts without it.
                 let side_chat = side_chats
                     .into_iter()

@@ -126,7 +126,11 @@ impl Roster {
     }
 
     fn remember(&mut self, task_id: &str, tool_use_id: &str) {
-        match self.tool_use_ids.iter_mut().find(|(task, _)| task == task_id) {
+        match self
+            .tool_use_ids
+            .iter_mut()
+            .find(|(task, _)| task == task_id)
+        {
             Some(entry) => entry.1 = tool_use_id.to_owned(),
             None => self
                 .tool_use_ids
@@ -192,7 +196,11 @@ impl Roster {
                 && previous.is_none_or(|previous| previous["command"].is_null())
                 && is_sleep_timer(task["command"].as_str())
         };
-        match self.tasks.iter_mut().find(|existing| existing["taskId"] == id) {
+        match self
+            .tasks
+            .iter_mut()
+            .find(|existing| existing["taskId"] == id)
+        {
             Some(existing) => *existing = task.clone(),
             None => self.tasks.push(task.clone()),
         }
@@ -589,7 +597,10 @@ impl ClaudeTurn {
                 if let Some(task) = notified {
                     match &mut roster.held {
                         Some((held_turn, tasks)) if *held_turn == turn_id => {
-                            match tasks.iter_mut().find(|held| held["taskId"] == task["taskId"]) {
+                            match tasks
+                                .iter_mut()
+                                .find(|held| held["taskId"] == task["taskId"])
+                            {
                                 Some(held) => *held = task,
                                 None => tasks.push(task),
                             }

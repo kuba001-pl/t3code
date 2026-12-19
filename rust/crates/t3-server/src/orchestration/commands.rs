@@ -1653,7 +1653,12 @@ pub fn decide_message_dispatch(
             payload["status"] = json!("superseded");
             payload["error"] = json!(format!("Superseded by merge-back transfer {merge_id}."));
             payload["updatedAt"] = json!(now);
-            events.push(tag(Event::new(thread_id, "context-transfer.updated", &now, payload)));
+            events.push(tag(Event::new(
+                thread_id,
+                "context-transfer.updated",
+                &now,
+                payload,
+            )));
         }
         let mut payload = merge.transfer.clone();
         payload["targetProviderInstanceId"] = json!(instance_id);
@@ -1666,7 +1671,12 @@ pub fn decide_message_dispatch(
         payload["error"] = Value::Null;
         payload["updatedAt"] = json!(now);
         payload["consumedAt"] = json!(now);
-        events.push(tag(Event::new(thread_id, "context-transfer.updated", &now, payload)));
+        events.push(tag(Event::new(
+            thread_id,
+            "context-transfer.updated",
+            &now,
+            payload,
+        )));
     }
     let mut run_events = start.events(None);
     if let Some(merge) = &merge

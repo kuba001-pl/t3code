@@ -361,9 +361,8 @@ impl Registry {
                 && frame["task_id"] == task
         });
         // Claude delivers a subagent-owned task's notice to that subagent, so no root turn replays it.
-        let pending_task = notification
-            && message["owned_by_subagent"] != true
-            && self.roster.wake_eligible(task);
+        let pending_task =
+            notification && message["owned_by_subagent"] != true && self.roster.wake_eligible(task);
         let nested_notification = notification && !pending_task && self.nested.contains(task);
         let pending_subagent = notification
             && !pending_task

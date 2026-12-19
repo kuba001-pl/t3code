@@ -100,6 +100,9 @@ pub struct Pending {
     pub turn_item: Value,
     /// An `AskUserQuestion` waiting for answers rather than an approval decision.
     pub user_input: bool,
+    pub tool_name: String,
+    /// The CLI's `permission_suggestions`, granted for the session on `acceptForSession`.
+    pub suggestions: Value,
 }
 
 pub struct ClaudeTurn {
@@ -1137,6 +1140,20 @@ impl ClaudeTurn {
                         .find(|s| s.message_id == message_id && s.kind == kind && !s.completed)
                         .map(|s| s.key.clone())
                         .unwrap_or_else(|| self.open_segment(&message_id, kind));
+                    let Some(segment) = self.segments.iter_mut().find(|s| s.key == key) else {
+                        continue;
+                    };
+                    let text = if text.is_empty() {
+                        segment.text.clone()
+                    } else {
+                        text
+                    };
+                    // Empty thinking (the default display) gets no item (`emitEmpty: false`).
+                    if text.is_empty() {
+                        segment.completed = true;
+                        segment.dirty = false;
+                        continue;
+                    }
                     events.extend(self.write_segment(&key, true, Some(text)));
                 }
                 _ => {}
@@ -1681,6 +1698,8 @@ impl ClaudeTurn {
                 node,
                 turn_item: item,
                 user_input: false,
+                tool_name: request["tool_name"].as_str().unwrap_or_default().to_owned(),
+                suggestions: request["permission_suggestions"].clone(),
             },
             events,
         )
@@ -1762,6 +1781,8 @@ impl ClaudeTurn {
                 node,
                 turn_item: item,
                 user_input: true,
+                tool_name: request["tool_name"].as_str().unwrap_or_default().to_owned(),
+                suggestions: request["permission_suggestions"].clone(),
             },
             events,
         )
@@ -2087,22 +2108,58 @@ pub fn user_input_result(pending: &Pending, answers: Option<&Map<String, Value>>
         "toolUseID": pending.tool_use_id})
 }
 
-/// The `can_use_tool` answer for the user's decision (`toPermissionResult`).
-pub fn permission_result(pending: &Pending, decision: Option<&str>) -> Value {
+/// The `can_use_tool` answer for the user's decision (`permissionResultFromDecision`).
+pub fn permission_result(
+    pending: &Pending,
+    decision: Option<&str>,
+    feedback: Option<&str>,
+) -> Value {
     if pending.user_input {
         return user_input_result(pending, None);
     }
     match decision {
         Some("accept") => json!({"behavior": "allow", "updatedInput": pending.input,
             "toolUseID": pending.tool_use_id, "decisionClassification": "user_temporary"}),
-        Some("acceptForSession" | "acceptAlways") => json!({"behavior": "allow",
+        Some("acceptForSession") => json!({"behavior": "allow",
             "updatedInput": pending.input, "toolUseID": pending.tool_use_id,
-            "decisionClassification": "user_permanent"}),
-        Some("decline") => json!({"behavior": "deny", "message": "User declined tool execution.",
-            "toolUseID": pending.tool_use_id}),
-        _ => json!({"behavior": "deny", "message": "User cancelled tool execution.",
-            "toolUseID": pending.tool_use_id}),
+            "decisionClassification": "user_permanent",
+            "updatedPermissions": session_permission_updates(pending)}),
+        _ => {
+            let cancel = decision == Some("cancel");
+            let message = match feedback.map(str::trim).filter(|f| !f.is_empty()) {
+                Some(feedback) => format!("The user declined this tool call and said:\n{feedback}"),
+                None if cancel => "User cancelled tool execution.".to_owned(),
+                None => "User declined tool execution.".to_owned(),
+            };
+            let mut result = json!({"behavior": "deny", "message": message,
+                "toolUseID": pending.tool_use_id, "decisionClassification": "user_reject"});
+            if cancel {
+                result["interrupt"] = json!(true);
+            }
+            result
+        }
     }
+}
+
+/// `toSessionPermissionUpdates`.
+fn session_permission_updates(pending: &Pending) -> Value {
+    let updates: Vec<Value> = pending
+        .suggestions
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .map(|suggestion| {
+            let mut update = suggestion.clone();
+            update.insert("destination".into(), json!("session"));
+            Value::Object(update)
+        })
+        .collect();
+    if updates.is_empty() {
+        return json!([{"type": "addRules", "rules": [{"toolName": pending.tool_name}],
+            "behavior": "allow", "destination": "session"}]);
+    }
+    Value::Array(updates)
 }
 
 #[cfg(test)]
@@ -2211,7 +2268,7 @@ mod tests {
         assert_eq!(pending.turn_item["prompt"], "printf hi > a");
         assert_eq!(pending.turn_item["reason"], "writes a file");
         assert_eq!(
-            permission_result(&pending, Some("accept"))["behavior"],
+            permission_result(&pending, Some("accept"), None)["behavior"],
             "allow"
         );
     }

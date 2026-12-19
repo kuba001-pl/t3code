@@ -1460,6 +1460,7 @@ impl Providers {
         provider_session_id: &str,
         request_id: &str,
         decision: Option<&str>,
+        feedback: Option<&str>,
         answers: Option<&Map<String, Value>>,
     ) -> Result<(), ProviderError> {
         if self
@@ -1468,7 +1469,7 @@ impl Providers {
             .await?
             || self
                 .claude
-                .respond(provider_session_id, request_id, decision, answers)
+                .respond(provider_session_id, request_id, decision, feedback, answers)
                 .await?
             || self
                 .pi
@@ -1786,37 +1787,41 @@ impl Providers {
         let id = thread_id.to_owned();
         let target = self
             .engine
-            .read(move |connection| -> rusqlite::Result<Option<(String, String)>> {
-                let Some(thread) = read_payload(
-                    connection,
-                    "orchestration_v2_projection_threads",
-                    "thread_id",
-                    &id,
-                )?
-                else {
-                    return Ok(None);
-                };
-                let Some(active) = str_field(&thread, "activeProviderThreadId") else {
-                    return Ok(None);
-                };
-                let provider_thread = read_payload(
-                    connection,
-                    "orchestration_v2_projection_provider_threads",
-                    "provider_thread_id",
-                    active,
-                )?;
-                Ok(provider_thread.and_then(|candidate| {
-                    Some((
-                        str_field(&candidate, "providerSessionId")?.to_owned(),
-                        str_field(&candidate["nativeThreadRef"], "nativeId")?.to_owned(),
-                    ))
-                }))
-            })
+            .read(
+                move |connection| -> rusqlite::Result<Option<(String, String)>> {
+                    let Some(thread) = read_payload(
+                        connection,
+                        "orchestration_v2_projection_threads",
+                        "thread_id",
+                        &id,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(active) = str_field(&thread, "activeProviderThreadId") else {
+                        return Ok(None);
+                    };
+                    let provider_thread = read_payload(
+                        connection,
+                        "orchestration_v2_projection_provider_threads",
+                        "provider_thread_id",
+                        active,
+                    )?;
+                    Ok(provider_thread.and_then(|candidate| {
+                        Some((
+                            str_field(&candidate, "providerSessionId")?.to_owned(),
+                            str_field(&candidate["nativeThreadRef"], "nativeId")?.to_owned(),
+                        ))
+                    }))
+                },
+            )
             .await
             .ok()
             .flatten();
         if let Some((session, native)) = target {
-            self.claude.apply_thread_title(&session, &native, title).await;
+            self.claude
+                .apply_thread_title(&session, &native, title)
+                .await;
         }
     }
 

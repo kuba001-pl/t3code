@@ -955,6 +955,7 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
                 str_field(payload, "providerSessionId").unwrap_or_default(),
                 str_field(payload, "requestId").unwrap_or_default(),
                 str_field(payload, "decision"),
+                str_field(payload, "feedback"),
                 payload.get("answers").and_then(Value::as_object),
             )
             .await
@@ -1084,7 +1085,10 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
         "provider-session.apply-thread-title" => {
             orchestrator
                 .providers
-                .apply_thread_title(&effect.thread_id, str_field(payload, "title").unwrap_or_default())
+                .apply_thread_title(
+                    &effect.thread_id,
+                    str_field(payload, "title").unwrap_or_default(),
+                )
                 .await;
             Ok(())
         }

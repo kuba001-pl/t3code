@@ -43,7 +43,7 @@ pub fn capabilities() -> Value {
         "streaming": {"streamsAssistantText": true, "streamsReasoning": true, "streamsToolOutput": false,
             "streamsPlanText": false, "emitsMessageCompleted": true},
         "tools": {"exposesToolItemIds": true, "emitsToolStarted": true, "emitsToolCompleted": true,
-            "emitsToolOutput": true, "supportsMcpTools": true, "supportsDynamicToolCallbacks": false,
+            "emitsToolOutput": true, "supportsMcpTools": true, "supportsDynamicToolCallbacks": true,
             "supportsBackgroundWait": true},
         "approvals": {"supportsCommandApproval": true, "supportsFileReadApproval": true,
             "supportsFileChangeApproval": true, "supportsApplyPatchApproval": false,
@@ -354,9 +354,8 @@ impl ClaudeSession {
         }
         let renamed = tokio::time::timeout(
             Duration::from_secs(10),
-            self.client.control(
-                json!({"subtype": "rename_session", "title": title, "source": "host"}),
-            ),
+            self.client
+                .control(json!({"subtype": "rename_session", "title": title, "source": "host"})),
         )
         .await
         .is_ok_and(|answer| answer.is_ok());
@@ -451,7 +450,12 @@ impl Sessions {
         awaited: bool,
         needs_user_action: bool,
     ) -> Option<tokio::sync::oneshot::Receiver<(Vec<String>, Option<&'static str>)>> {
-        let session = self.by_session.lock().await.get(provider_session_id).cloned()?;
+        let session = self
+            .by_session
+            .lock()
+            .await
+            .get(provider_session_id)
+            .cloned()?;
         let (reply, answer) = tokio::sync::oneshot::channel();
         lock(&session.waits).push(WaitRequest {
             task_ids,
@@ -468,6 +472,7 @@ impl Sessions {
         provider_session_id: &str,
         request_id: &str,
         decision: Option<&str>,
+        feedback: Option<&str>,
         answers: Option<&Map<String, Value>>,
     ) -> Result<bool, ProviderError> {
         let Some(session) = self
@@ -492,7 +497,7 @@ impl Sessions {
                 if pending.user_input {
                     claude_adapter::user_input_result(&pending, answers)
                 } else {
-                    claude_adapter::permission_result(&pending, decision)
+                    claude_adapter::permission_result(&pending, decision, feedback)
                 },
             )
             .await
@@ -619,8 +624,19 @@ impl Sessions {
 
     /// `applyThreadTitle`: a live session takes a renamed thread's title at once; any other picks
     /// it up when its next turn starts.
-    pub async fn apply_thread_title(&self, provider_session_id: &str, native_id: &str, title: &str) {
-        let Some(session) = self.by_session.lock().await.get(provider_session_id).cloned() else {
+    pub async fn apply_thread_title(
+        &self,
+        provider_session_id: &str,
+        native_id: &str,
+        title: &str,
+    ) {
+        let Some(session) = self
+            .by_session
+            .lock()
+            .await
+            .get(provider_session_id)
+            .cloned()
+        else {
             return;
         };
         if session.native_id != native_id || session.process_gone.load(Ordering::Relaxed) {
@@ -933,15 +949,21 @@ fn fork_session(
 ) -> Result<super::claude_fork::Forked, String> {
     let source = &fork.source_provider_thread;
     let source_id = str_field(source, "id").unwrap_or_default();
-    let source_native = str_field(&source["nativeThreadRef"], "nativeId")
-        .ok_or_else(|| format!("Provider thread {source_id} is missing a native Claude session id."))?;
+    let source_native = str_field(&source["nativeThreadRef"], "nativeId").ok_or_else(|| {
+        format!("Provider thread {source_id} is missing a native Claude session id.")
+    })?;
     let base = launch_base(&instance_config(providers.engine(), start.instance_id()));
-    let config_dir = super::claude_fork::config_dir(&base.env)
-        .ok_or("Claude has no config directory.")?;
+    let config_dir =
+        super::claude_fork::config_dir(&base.env).ok_or("Claude has no config directory.")?;
     let recorded = fork_up_to_message_id(fork)?;
     let up_to = recorded.map(|cursor| {
-        super::claude_fork::resolve_copied_cursor(&config_dir, source_native, &cursor, &HashSet::new())
-            .unwrap_or(cursor)
+        super::claude_fork::resolve_copied_cursor(
+            &config_dir,
+            source_native,
+            &cursor,
+            &HashSet::new(),
+        )
+        .unwrap_or(cursor)
     });
     super::claude_fork::fork_session(&config_dir, source_native, up_to.as_deref())
 }
@@ -960,7 +982,10 @@ fn fork_up_to_message_id(fork: &super::native_fork::NativeFork) -> Result<Option
         .filter(|turn| turn["providerThreadId"] == source["id"])
         .collect();
     turns.sort_by_key(|turn| turn["ordinal"].as_i64().unwrap_or(0));
-    let Some(boundary) = turns.iter().position(|turn| str_field(turn, "id") == Some(turn_id)) else {
+    let Some(boundary) = turns
+        .iter()
+        .position(|turn| str_field(turn, "id") == Some(turn_id))
+    else {
         return Err(format!(
             "Cannot fork Claude thread from provider turn {turn_id}: source turn was not found in provider thread {source_id}."
         ));
@@ -1042,8 +1067,7 @@ pub(crate) async fn start_turn(
         }
     }
     if let Some((fork, native)) = &forked {
-        start.provider_thread["nativeThreadRef"] =
-            json!({"driver": claude_adapter::DRIVER, "nativeId": native.session_id, "strength": "strong"});
+        start.provider_thread["nativeThreadRef"] = json!({"driver": claude_adapter::DRIVER, "nativeId": native.session_id, "strength": "strong"});
         // Native forks keep document and image history, so they inherit the source's full budget.
         let mut metadata = Map::new();
         if let Some(head) = &native.head_message_id {
@@ -1053,8 +1077,11 @@ pub(crate) async fn start_turn(
         if !budget.is_null() {
             metadata.insert("claudeAttachmentBudget".into(), budget.clone());
         }
-        start.provider_thread["nativeMetadata"] =
-            if metadata.is_empty() { Value::Null } else { Value::Object(metadata) };
+        start.provider_thread["nativeMetadata"] = if metadata.is_empty() {
+            Value::Null
+        } else {
+            Value::Object(metadata)
+        };
     }
     let start = start;
     let thread_native = start.provider_thread["nativeThreadRef"]["nativeId"].as_str();
@@ -1637,7 +1664,7 @@ async fn run_turn(
                 turn.interrupted = true;
                 let pending: Vec<Pending> = lock(&active.pending).drain().map(|(_, p)| p).collect();
                 for request in pending {
-                    let _ = client.respond(&request.control_id, claude_adapter::permission_result(&request, Some("cancel"))).await;
+                    let _ = client.respond(&request.control_id, claude_adapter::permission_result(&request, Some("cancel"), None)).await;
                     writer.emit(turn.cancel_events(&request));
                 }
                 let _ = client.control(json!({"subtype": "interrupt"})).await;
@@ -1921,9 +1948,8 @@ fn read_between_turns(
                 let owned = settled_frame(&registry, stash.make_contiguous(), &message);
                 // A running subagent's end is applied to its finished turn and also wakes the root.
                 let notified = registry.running_notification(&message);
-                let system = |subtype: &str| {
-                    message["type"] == "system" && message["subtype"] == subtype
-                };
+                let system =
+                    |subtype: &str| message["type"] == "system" && message["subtype"] == subtype;
                 // A shell started or ended while no turn runs changes the roster
                 // (`applyBackgroundTaskRosterMessage` with no turn); a start is applied before
                 // the wake sees it, an end after it held the notice.
@@ -1950,7 +1976,9 @@ fn read_between_turns(
                     if !owned && let Some(uuid) = message["uuid"].as_str() {
                         registry.applied.insert(uuid.to_owned());
                     }
-                } else if system("task_notification") && let Some(turn) = settled.as_mut() {
+                } else if system("task_notification")
+                    && let Some(turn) = settled.as_mut()
+                {
                     turn.subagents = std::mem::take(&mut *registry);
                     events.extend(turn.on_roster_frame(&message));
                     *registry = std::mem::take(&mut turn.subagents);
