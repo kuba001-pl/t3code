@@ -693,6 +693,38 @@ impl Workspace {
         cx.notify();
     }
 
+    /// `chat.new` and the sidebar's New thread button: with one project group (or none), or
+    /// with Shift, a new thread in the current project; otherwise the palette's project picker.
+    /// "No project" counts as a group once it exists (`groupScratchProjects`).
+    pub fn new_thread(&mut self, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let has_scratch = session
+            .shell
+            .projects
+            .iter()
+            .any(|project| session.is_scratch_project(project));
+        let groups = session.pickable_projects().count() + usize::from(has_scratch);
+        if shift || groups <= 1 {
+            if session.current_project(cx).is_some() {
+                self.new_local_thread(window, cx);
+                return;
+            }
+            if groups == 0 {
+                return;
+            }
+        }
+        self.open_new_thread_in(window, cx);
+    }
+
+    fn open_new_thread_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_none() {
+            self.toggle_palette(window, cx);
+        }
+        if let Some(palette) = self.palette.clone() {
+            palette.update(cx, |palette, cx| palette.open_new_thread_in(window, cx));
+        }
+    }
+
     fn new_local_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let project = self.session.read(cx).current_project(cx);
         if let Some(project) = project {
@@ -1068,6 +1100,9 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings("/settings/general", window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::NewThread, window, cx| {
+                this.new_thread(false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &NewLocalThread, window, cx| {
                 this.new_local_thread(window, cx);

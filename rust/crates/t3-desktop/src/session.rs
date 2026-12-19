@@ -1626,6 +1626,21 @@ impl Session {
         self.server_config["scratchWorkspaceRoot"].as_str()
     }
 
+    /// `isScratchProject`: the "No project" project lives at the scratch workspace root.
+    pub fn is_scratch_project(&self, project: &t3_client::t3_protocol::shell::ProjectShell) -> bool {
+        self.scratch_root().is_some_and(|root| {
+            project.workspace_root.trim_end_matches('/') == root.trim_end_matches('/')
+        })
+    }
+
+    /// The projects "New thread in..." offers: every project but "No project".
+    pub fn pickable_projects(&self) -> impl Iterator<Item = &t3_client::t3_protocol::shell::ProjectShell> {
+        self.shell
+            .projects
+            .iter()
+            .filter(|project| !self.is_scratch_project(project))
+    }
+
     /// `useScratchProject`: `projects.ensureScratch` finds or creates the "No project" project,
     /// then the draft moves to it.
     pub fn start_scratch(&mut self, cx: &mut Context<Self>) {

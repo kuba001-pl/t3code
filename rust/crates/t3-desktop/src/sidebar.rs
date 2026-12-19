@@ -223,15 +223,16 @@ impl Sidebar {
                         row.child(icon_button("projects", "folder"))
                     })
                     .child(
-                        icon_button("new-thread", "square-pen").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.session.update(cx, |session, cx| {
-                                    if let Some(project) = session.current_project(cx) {
-                                        session.start_draft(project, cx);
-                                    }
-                                });
+                        // `handleNewThread`: what `chat.new` does; Shift keeps the current project.
+                        icon_button("new-thread", "square-pen").on_click(
+                            |event: &gpui_kit::ClickEvent, window, cx| {
+                                if event.modifiers().shift {
+                                    window.dispatch_action(Box::new(crate::NewLocalThread), cx);
+                                } else {
+                                    window.dispatch_action(Box::new(crate::NewThread), cx);
+                                }
                             },
-                        )),
+                        ),
                     ),
             )
     }

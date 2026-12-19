@@ -72,6 +72,7 @@ actions!(
         CloseRightPanelSurface,
         ToggleDiff,
         TogglePalette,
+        NewThread,
         NewLocalThread,
         NewScratchThread,
         SettleThread,
