@@ -821,6 +821,18 @@ fn dispatch_error(command: &Value, error: &CommitError) -> Value {
             "message": refusal.0,
             "name": "OrchestratorProviderSelectionBusyError",
         });
+    } else if let CommitError::Refused(refusal) = error
+        && let Some(thread_id) = refusal
+            .0
+            .strip_prefix("No orchestration projection exists for thread ")
+            .and_then(|rest| rest.strip_suffix('.'))
+    {
+        // The thread read failed before any decision: T3's `OrchestratorProjectionError`.
+        wire["cause"] = json!({
+            "name": "OrchestratorProjectionError",
+            "message": format!("Failed to load orchestration projection for thread {thread_id}."),
+            "cause": {"name": "ProjectionStoreThreadNotFoundError", "message": refusal.0},
+        });
     } else if let CommitError::Refused(refusal) = error {
         wire["cause"] = json!({
             "cause": refusal.0,

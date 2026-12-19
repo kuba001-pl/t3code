@@ -52,6 +52,7 @@ pub fn router(state: SharedState) -> Router {
         .merge(crate::mcp::routes())
         .merge(crate::mcp_oauth::routes())
         .merge(crate::host::assets::routes())
+        .merge(crate::guest::http::routes())
         .fallback(crate::static_app::handle)
         .layer(middleware::from_fn_with_state(state.clone(), cors))
         .layer(middleware::from_fn(crate::http_compression::compress))

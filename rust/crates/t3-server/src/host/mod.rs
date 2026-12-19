@@ -7,6 +7,7 @@ pub mod agent_mcp;
 pub mod assets;
 pub mod background;
 pub mod checks;
+pub mod connect_tunnel;
 pub mod host_resources;
 pub mod keybindings;
 pub mod lifecycle;
@@ -224,6 +225,8 @@ fn scopes(tag: &str, payload: &Value) -> Option<Vec<&'static str>> {
         }
         "agentFeedback.answerRequest" => vec![OPERATE],
         "threadHandoff.options" => vec![READ],
+        // A guest link hands thread access to someone outside, like a pairing link.
+        "guestShare.create" => vec![ACCESS_WRITE, READ],
         "threadHandoff.start" | "threadHandoff.cancel" | "threadHandoff.adopt" => vec![OPERATE],
         _ => return None,
     })
@@ -416,6 +419,25 @@ async fn handle(
             "reason": "This server cannot commit a desktop app update.",
         })),
         "secrets.answerRequest" => answer_secret_request(state, payload).await,
+        "guestShare.create" => {
+            let thread_id = match payload.get("threadId") {
+                None => return Err(die("Missing key\n  at [\"threadId\"]")),
+                Some(Value::String(id)) => {
+                    use crate::orchestration::search::js;
+                    js::string(js::trim(&js::u16s(id)))
+                }
+                Some(_) => return Err(die("Expected string\n  at [\"threadId\"]")),
+            };
+            if thread_id.is_empty() {
+                return Err(die(
+                    "Expected a non-blank string\n  at [\"threadId\"]",
+                ));
+            }
+            match crate::guest::create(state, &thread_id).await {
+                Ok(result) => success(result),
+                Err(reason) => fail(json!({"_tag": "GuestShareCreateError", "reason": reason})),
+            }
+        }
         "threadHandoff.options"
         | "threadHandoff.start"
         | "threadHandoff.cancel"

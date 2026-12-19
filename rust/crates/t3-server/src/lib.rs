@@ -12,6 +12,7 @@ pub mod device;
 pub mod environment;
 pub mod feedback;
 pub mod forge;
+pub mod guest;
 pub mod host;
 pub mod http;
 pub mod http_compression;
