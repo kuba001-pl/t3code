@@ -826,13 +826,14 @@ async fn orchestration_shell(
     headers: HeaderMap,
     Query(_query): Query<HashMap<String, String>>,
 ) -> Response {
-    if auth::header(&headers, t3_protocol::http::ORCHESTRATION_PROTOCOL_HEADER) != Some("2") {
-        return schema_error();
-    }
+    // Authentication runs before the header is decoded, as Effect's HttpApi security does.
     let session = match authenticate(&state, &headers).await {
         Ok(session) => session,
         Err(failure) => return auth_failure(failure),
     };
+    if auth::header(&headers, t3_protocol::http::ORCHESTRATION_PROTOCOL_HEADER) != Some("2") {
+        return schema_error();
+    }
     if !session.has_scope("orchestration:read") {
         return scope_required("orchestration:read");
     }

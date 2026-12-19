@@ -458,8 +458,13 @@ async fn stream(State(state): State<SharedState>, request: Request) -> Response 
     tokio::spawn(async move {
         let share = share_id.clone();
         let task = async {
-            for frame in &opening {
-                if tx.send(sse_frame(frame)).await.is_err() {
+            // The heartbeat's first tick goes out at once, between the view and the snapshot.
+            for frame in [
+                sse_frame(&opening[0]),
+                Bytes::from_static(b": ping\n\n"),
+                sse_frame(&opening[1]),
+            ] {
+                if tx.send(frame).await.is_err() {
                     return;
                 }
             }
