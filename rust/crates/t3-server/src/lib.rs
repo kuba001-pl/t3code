@@ -12,6 +12,7 @@ pub mod device;
 pub mod environment;
 pub mod feedback;
 pub mod forge;
+pub mod guest;
 pub mod host;
 pub mod http;
 pub mod http_compression;
@@ -33,6 +34,7 @@ pub mod static_app;
 pub mod terminal;
 pub mod time;
 pub mod vcs;
+pub mod workflows;
 pub mod workspace;
 pub mod ws;
 

@@ -788,8 +788,43 @@ pub fn create_pairing_link(
     label: Option<&str>,
     ttl_ms: i64,
 ) -> rusqlite::Result<PairingLink> {
+    insert_pairing_link(connection, scopes, subject, label, ttl_ms, None)
+}
+
+/// An app approval code (`issueOneTimeToken` with `mcpApproval`): `<LEVEL>-<code>`, subject
+/// `mcp-approval:<access>`, kept out of the pairing links clients list (no access change).
+pub fn create_mcp_approval_code(
+    connection: &Connection,
+    scopes: &[String],
+    access: &str,
+    prefix: &str,
+    label: Option<&str>,
+    ttl_ms: i64,
+) -> rusqlite::Result<PairingLink> {
+    insert_pairing_link(
+        connection,
+        scopes,
+        &format!("mcp-approval:{access}"),
+        label,
+        ttl_ms,
+        Some(prefix),
+    )
+}
+
+fn insert_pairing_link(
+    connection: &Connection,
+    scopes: &[String],
+    subject: &str,
+    label: Option<&str>,
+    ttl_ms: i64,
+    approval_prefix: Option<&str>,
+) -> rusqlite::Result<PairingLink> {
     let id = uuid::Uuid::new_v4().to_string();
-    let credential = generate_pairing_code();
+    let code = generate_pairing_code();
+    let credential = match approval_prefix {
+        Some(prefix) => format!("{prefix}-{code}"),
+        None => code,
+    };
     let created_at = time::now_ms();
     let expires_at = created_at + ttl_ms;
     connection.execute(

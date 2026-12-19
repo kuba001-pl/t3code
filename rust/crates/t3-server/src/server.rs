@@ -134,6 +134,25 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     crate::host::telemetry::start(&state);
     crate::host::storage::start_cleanup(&state);
     crate::scheduled_tasks::start(&state);
+    crate::workflows::start(&state);
+    {
+        // `loopbackUrlHostForAddress`: an unspecified bind address reads as 127.0.0.1.
+        let host = if address.ip().is_unspecified() {
+            "127.0.0.1".to_owned()
+        } else {
+            address.ip().to_string()
+        };
+        let (base_dir, secrets_dir) = (config.base_dir.clone(), config.secrets_dir());
+        tokio::spawn(async move {
+            crate::host::connect_tunnel::start_if_origin_confirmed(
+                &base_dir,
+                &secrets_dir,
+                &host,
+                port,
+            )
+            .await;
+        });
+    }
     crate::orchestration::settlement::start(&state);
     state.orchestrator.start_run_end_reactions();
     crate::forge::pr_sync::start(&state);
@@ -204,6 +223,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server).await;
         }
     }
+    crate::host::connect_tunnel::stop().await;
     orchestrator.shutdown().await;
     drop(ownership);
     Ok(())

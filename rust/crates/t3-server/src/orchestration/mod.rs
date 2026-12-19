@@ -20,6 +20,7 @@ pub mod feedback_request;
 pub mod force_stop;
 pub mod fork_dispatch;
 pub mod groups;
+pub mod guest_share;
 pub mod handoff;
 pub mod handoff_request;
 pub mod handoff_turn;

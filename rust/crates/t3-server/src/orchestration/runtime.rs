@@ -460,6 +460,15 @@ impl Orchestrator {
                     "secret_request.record" => {
                         super::secret_request::decide_record(connection, cmd.value, &now)
                     }
+                    kind if super::guest_share::COMMANDS.contains(&kind) => {
+                        super::guest_share::decide(
+                            connection,
+                            cmd.id,
+                            cmd.thread_id,
+                            cmd.value,
+                            &now,
+                        )
+                    }
                     "prepared-run.retry" => commands::decide_prepared_retry(
                         connection,
                         cmd.thread_id,
@@ -1003,8 +1012,44 @@ impl Orchestrator {
                 let settings = self.settings();
                 self.engine
                     .command(owned, move |connection| {
+                        let mut c = c;
+                        // A guest send: the share marks it sent in the same commit, and the agent
+                        // gets the guest's text under their name. Clients cannot claim a guest.
+                        let guest_id = c
+                            .extra
+                            .get("guestMessageId")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let mut guest_sent = None;
+                        if let Some(guest_id) = guest_id {
+                            let thread = mutations::load_thread(connection, c.thread_id.as_str())?;
+                            let now = now_iso();
+                            let (updated, text, guest) =
+                                super::guest_share::decide_send(&thread, &guest_id, &now)?;
+                            c.text = text;
+                            c.extra.insert(
+                                "context".into(),
+                                json!({"version": 1, "records": [], "guest": guest}),
+                            );
+                            guest_sent = Some((updated, now));
+                        } else if let Some(context) = c.extra.get_mut("context") {
+                            super::guest_share::without_guest_attribution(context);
+                        }
                         let mut plan =
                             commands::decide_message_dispatch(connection, &c, &live, &settings)?;
+                        if let Some((updated, now)) = guest_sent {
+                            for event in &mut plan.events {
+                                if event.kind.starts_with("thread.")
+                                    && event.payload.get("id") == updated.get("id")
+                                {
+                                    event.payload["guestShare"] = updated["guestShare"].clone();
+                                }
+                            }
+                            plan.events.insert(
+                                0,
+                                super::guest_share::send_event(c.thread_id.as_str(), &now, updated),
+                            );
+                        }
                         let command = serde_json::to_value(&c).map_err(commands::json_error)?;
                         super::delegation::record_subagent_followup(
                             connection,
@@ -1283,6 +1328,9 @@ const SERVER_COMMANDS: &[&str] = &[
     "secret_request.record",
     "thread.pull-request-watch.sync",
     "thread.pull-request-watch.checks-reopen",
+    "thread.guest-share.open",
+    "thread.guest-share.redeem",
+    "thread.guest-message.submit",
 ];
 
 fn take_delegated_stop(plan: &mut Plan) -> Option<Effect> {
@@ -1349,6 +1397,7 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
             &["commandId", "threadId", "runId"]
         }
         "queued-run.edit" => &["commandId", "threadId", "runId", "text"],
+        "thread.guest-message.dismiss" => &["commandId", "threadId", "guestMessageId"],
         "thread.create" => &["commandId", "threadId", "projectId", "title"],
         _ => &["commandId", "threadId"],
     };

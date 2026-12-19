@@ -485,6 +485,266 @@ pub async fn sign_in(state: &SharedState, tag: &str, payload: &Value) -> Reply {
     }
 }
 
+/// `ProviderMcpSignInStartInput`'s ids, server and, for completion, `callbackUrl`.
+struct ProviderSignIn {
+    thread_id: String,
+    provider_thread_id: String,
+    server: String,
+    callback_url: Option<String>,
+}
+
+impl ProviderSignIn {
+    fn owner_key(&self) -> String {
+        format!(
+            "{}\u{0}{}\u{0}{}",
+            self.thread_id, self.provider_thread_id, self.server
+        )
+    }
+}
+
+fn decode_provider(payload: &Value, callback: bool) -> Result<ProviderSignIn, Reply> {
+    let Some(object) = payload.as_object() else {
+        return Err(die("Expected object"));
+    };
+    let field = |key: &str, max: Option<usize>| -> Result<String, Reply> {
+        let Some(value) = object.get(key) else {
+            return Err(die(format!("Missing key\n  at [\"{key}\"]")));
+        };
+        let Some(text) = value.as_str() else {
+            return Err(die(format!("Expected string\n  at [\"{key}\"]")));
+        };
+        let trimmed = crate::mcp_oauth::js_trim(text);
+        if trimmed.is_empty() {
+            return Err(die(format!(
+                "Expected a non-blank string\n  at [\"{key}\"]"
+            )));
+        }
+        if let Some(max) = max
+            && trimmed.encode_utf16().count() > max
+        {
+            return Err(die(format!(
+                "Expected a value with a length of at most {max}\n  at [\"{key}\"]"
+            )));
+        }
+        Ok(trimmed.to_owned())
+    };
+    Ok(ProviderSignIn {
+        thread_id: field("threadId", None)?,
+        provider_thread_id: field("providerThreadId", None)?,
+        server: field("server", Some(256))?,
+        callback_url: if callback {
+            Some(field("callbackUrl", Some(16_384))?)
+        } else {
+            None
+        },
+    })
+}
+
+/// Who runs each provider sign-in, fixed when it starts (`owners`).
+static OWNERS: LazyLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
+    LazyLock::new(Default::default);
+static NEXT_ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+async fn thread_exists(state: &SharedState, thread_id: &str) -> bool {
+    let id = thread_id.to_owned();
+    state
+        .read(move |connection| {
+            connection
+                .prepare("SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ?1")?
+                .exists([&id])
+        })
+        .await
+        .unwrap_or(false)
+}
+
+/// The card's provider thread: its instance and session, from the projection.
+async fn provider_thread(state: &SharedState, input: &ProviderSignIn) -> Option<Value> {
+    let (thread, provider) = (input.thread_id.clone(), input.provider_thread_id.clone());
+    state
+        .read(move |connection| {
+            use rusqlite::OptionalExtension;
+            connection
+                .query_row(
+                    "SELECT payload_json FROM orchestration_v2_projection_provider_threads
+                     WHERE thread_id = ?1 AND provider_thread_id = ?2",
+                    [&thread, &provider],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+        })
+        .await
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str(&text).ok())
+}
+
+/// `gatewayTarget`: the server, when T3 signs it in itself for the gateway rather than the agent.
+/// This server records no gateway routes, so it is the one current settings give the thread.
+async fn gateway_target(state: &SharedState, input: &ProviderSignIn) -> Option<Server> {
+    let current = state.host.settings.get_hydrated();
+    if current.get("mcpGatewayEnabled") != Some(&json!(true)) {
+        return None;
+    }
+    provider_thread(state, input).await?;
+    let id = input.thread_id.clone();
+    let thread: Value = state
+        .read(move |connection| {
+            use rusqlite::OptionalExtension;
+            connection
+                .query_row(
+                    "SELECT payload_json FROM orchestration_v2_projection_threads
+                     WHERE thread_id = ?1",
+                    [&id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+        })
+        .await
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str(&text).ok())?;
+    let transport = super::tools_list::agent_server(
+        &current,
+        thread["projectId"].as_str(),
+        thread.get("toolOverrides"),
+        &input.server,
+    )?;
+    if transport["type"] != "http" {
+        return None;
+    }
+    let server = expanded_server(&input.server, &transport).await;
+    (server.transport["type"] == "http"
+        && credential_destination(server.transport["url"].as_str().unwrap_or_default()).is_some())
+    .then_some(server)
+}
+
+const STOPPED: &str = "The agent session has ended. Send a message, then sign in again.";
+
+/// `resolve`'s refusal: no adapter here signs MCP servers in natively, so there is always one.
+async fn resolve_native(state: &SharedState, input: &ProviderSignIn) -> &'static str {
+    let Some(provider_thread) = provider_thread(state, input).await else {
+        return STOPPED;
+    };
+    let Some(session) = provider_thread["providerSessionId"].as_str() else {
+        return STOPPED;
+    };
+    if !state.orchestrator.providers.is_live(session).await {
+        return STOPPED;
+    }
+    "This agent can't sign MCP servers in from T3 Code."
+}
+
+/// `reopenThroughGateway`: an idle live session closes so the next message reopens it with the
+/// sign-in; a busy one picks it up when it next reopens.
+async fn reopen_through_gateway(state: &SharedState, input: &ProviderSignIn) {
+    let Some(provider_thread) = provider_thread(state, input).await else {
+        return;
+    };
+    let Some(session) = provider_thread["providerSessionId"].as_str() else {
+        return;
+    };
+    let providers = &state.orchestrator.providers;
+    if !providers.is_live(session).await {
+        return;
+    }
+    let (thread, session_id) = (input.thread_id.clone(), session.to_owned());
+    let busy = state
+        .read(move |connection| {
+            let working: bool = connection.query_row(
+                "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r
+                   JOIN orchestration_v2_projection_provider_threads p
+                     ON p.provider_thread_id = json_extract(r.payload_json, '$.providerThreadId')
+                   WHERE r.status IN ('preparing', 'starting', 'running', 'waiting')
+                     AND json_extract(p.payload_json, '$.providerSessionId') = ?1)
+                 OR EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_threads p
+                   WHERE json_extract(p.payload_json, '$.providerSessionId') = ?1
+                     AND json_array_length(json_extract(p.payload_json,
+                           '$.pendingBackgroundTasks')) > 0)
+                 OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests q
+                   WHERE q.thread_id = ?2 AND q.status = 'pending'
+                     AND json_extract(q.payload_json, '$.responseCapability.type') = 'live'
+                     AND json_extract(q.payload_json,
+                           '$.responseCapability.providerSessionId') = ?1)",
+                [&session_id, &thread],
+                |row| row.get(0),
+            )?;
+            Ok::<_, rusqlite::Error>(working)
+        })
+        .await
+        .unwrap_or(true);
+    if busy {
+        return;
+    }
+    providers.detach(&input.thread_id, session, false).await;
+}
+
+/// `provider.mcpSignIn.start` and `provider.mcpSignIn.complete` (`McpSignIn.start`/`complete`).
+pub async fn provider_sign_in(state: &SharedState, tag: &str, payload: &Value) -> Reply {
+    let complete = tag == "provider.mcpSignIn.complete";
+    let input = match decode_provider(payload, complete) {
+        Ok(input) => input,
+        Err(reply) => return reply,
+    };
+    // Reading a thread that isn't there fails, and a failure that isn't a sign-in refusal is
+    // reported as a generic line (`toSignInError`).
+    if !thread_exists(state, &input.thread_id).await {
+        let verb = if complete { "finish" } else { "start" };
+        return sign_in_error(
+            &input.server,
+            format!("Couldn't {verb} the sign-in to {}.", input.server),
+        );
+    }
+    let key = input.owner_key();
+    if !complete {
+        lock_owners().remove(&key);
+        if let Some(server) = gateway_target(state, &input).await {
+            match oauth::start(&server).await {
+                Ok(url) => {
+                    let attempt = NEXT_ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    lock_owners().insert(key, attempt);
+                    return success(json!({"authorizationUrl": url, "signedInAt": null}));
+                }
+                // Where the agent's own sign-in could still take it, Node falls back to that; no
+                // adapter here has one, so T3's own failure stands.
+                Err(error) => return sign_in_error(&input.server, error.detail),
+            }
+        }
+        return sign_in_error(&input.server, resolve_native(state, &input).await);
+    }
+    let attempt = lock_owners().get(&key).copied();
+    let forget = || {
+        let mut owners = lock_owners();
+        if owners.get(&key).copied() == attempt {
+            owners.remove(&key);
+        }
+    };
+    if attempt.is_none() {
+        return sign_in_error(&input.server, resolve_native(state, &input).await);
+    }
+    let Some(server) = gateway_target(state, &input).await else {
+        forget();
+        return sign_in_error(
+            &input.server,
+            format!("Start the sign-in to {} again.", input.server),
+        );
+    };
+    let secrets_dir = state.config.secrets_dir();
+    let callback_url = input.callback_url.clone().unwrap_or_default();
+    if let Err(error) = oauth::complete(&secrets_dir, &server, &callback_url).await {
+        return sign_in_error(&input.server, error.detail);
+    }
+    forget();
+    restore_notice(state, &input.server).await;
+    reopen_through_gateway(state, &input).await;
+    success(json!({"signedInAt": crate::time::now_iso()}))
+}
+
+fn lock_owners() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, u64>> {
+    OWNERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// One server's transport as agents reach it: `${NAME}` references expanded.
 async fn expanded_server(name: &str, transport: &Value) -> Server {
     let transport = expanded(&[(name.to_owned(), json!({"transport": transport}))])

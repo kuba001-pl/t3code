@@ -188,6 +188,9 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
     {
         return reply;
     }
+    if let Some(reply) = crate::workflows::dispatch(state, session, tag, &payload).await {
+        return reply;
+    }
     let Some((scope, _kind)) = method(tag) else {
         eprintln!("rpc: {tag} is not implemented by this server");
         return Reply::Exit(die(format!("Unknown request tag: {tag}")));
@@ -820,6 +823,18 @@ fn dispatch_error(command: &Value, error: &CommitError) -> Value {
         wire["cause"] = json!({
             "message": refusal.0,
             "name": "OrchestratorProviderSelectionBusyError",
+        });
+    } else if let CommitError::Refused(refusal) = error
+        && let Some(thread_id) = refusal
+            .0
+            .strip_prefix("No orchestration projection exists for thread ")
+            .and_then(|rest| rest.strip_suffix('.'))
+    {
+        // The thread read failed before any decision: T3's `OrchestratorProjectionError`.
+        wire["cause"] = json!({
+            "name": "OrchestratorProjectionError",
+            "message": format!("Failed to load orchestration projection for thread {thread_id}."),
+            "cause": {"name": "ProjectionStoreThreadNotFoundError", "message": refusal.0},
         });
     } else if let CommitError::Refused(refusal) = error {
         wire["cause"] = json!({

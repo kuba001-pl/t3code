@@ -72,6 +72,8 @@ const THREAD_KEYS: &[&str] = &[
 /// Commands whose plan may be empty; any other empty plan is refused.
 pub const MAY_BE_EMPTY: &[&str] = &[
     "thread.visit",
+    // Closing a share again, or after it ended, is not an error.
+    "thread.guest-share.close",
     "thread.group.set",
     "thread.stop",
     "queued-run.reorder",
@@ -1478,6 +1480,13 @@ pub fn decide_thread_mutation_with(
         other => return refuse(format!("{other} is not supported by this server yet.")),
     };
     events.push(thread_event(tid, event_type, now, updated.clone()));
+    // Archiving ends the guest share, so its waiting files go too.
+    effects.extend(super::guest_share::release_effect(
+        cmd.id,
+        tid,
+        &thread["guestShare"],
+        &updated["guestShare"],
+    ));
     if matches!(
         cmd.kind,
         "thread.metadata.update" | "thread.title.regeneration.complete"
@@ -2843,8 +2852,31 @@ pub fn decide_queued_cancel(
     now: &str,
 ) -> Result<Plan, Refusal> {
     let run = queued_run(connection, cmd)?;
+    let mut events = queued_cancel_events(connection, cmd.thread_id, &run, now)?;
+    // A cancelled guest send shows the guest it was dismissed, not sent with no reply coming.
+    let message = read_payload(
+        connection,
+        "orchestration_v2_projection_messages",
+        "message_id",
+        str_field(&run, "userMessageId").unwrap_or_default(),
+    )
+    .map_err(sql)?;
+    if let Some(guest) = message
+        .as_ref()
+        .and_then(|message| message.get("context"))
+        .and_then(|context| context.get("guest"))
+    {
+        let thread = load_thread(connection, cmd.thread_id)?;
+        if let Some(updated) = super::guest_share::after_cancelled_send(&thread, guest, now) {
+            events.push(super::guest_share::cancelled_send_event(
+                cmd.thread_id,
+                now,
+                updated,
+            ));
+        }
+    }
     Ok(Plan {
-        events: queued_cancel_events(connection, cmd.thread_id, &run, now)?,
+        events,
         effects: Vec::new(),
     })
 }

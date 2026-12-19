@@ -13,7 +13,7 @@ mod mime_db;
 mod persist;
 mod resolve;
 pub(crate) mod serve;
-mod signer;
+pub(crate) mod signer;
 pub(crate) mod store;
 mod tool_images;
 pub mod upload;
