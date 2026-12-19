@@ -128,6 +128,9 @@ pub fn scope_response(scopes: &[String]) -> (Vec<String>, Vec<String>) {
 pub enum SessionMethod {
     BrowserCookie,
     Bearer,
+    /// Listed like `EnvironmentAuthPolicy` does; clients only bind DPoP keys on hosts that
+    /// advertise `accessTokenRenewal`, which this server does not.
+    Dpop,
 }
 
 impl SessionMethod {
@@ -135,6 +138,7 @@ impl SessionMethod {
         match self {
             Self::BrowserCookie => "browser-session-cookie",
             Self::Bearer => "bearer-access-token",
+            Self::Dpop => "dpop-access-token",
         }
     }
 }
@@ -286,7 +290,11 @@ impl Auth {
         let descriptor = json!({
             "policy": policy,
             "bootstrapMethods": bootstrap_methods,
-            "sessionMethods": ["browser-session-cookie", "bearer-access-token"],
+            "sessionMethods": [
+                SessionMethod::BrowserCookie.as_str(),
+                SessionMethod::Bearer.as_str(),
+                SessionMethod::Dpop.as_str(),
+            ],
             "sessionCookieName": cookie_name,
             "serverUpdateScope": "environment:maintain",
         });
