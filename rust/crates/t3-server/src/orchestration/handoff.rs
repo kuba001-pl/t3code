@@ -496,6 +496,168 @@ pub fn prepare_provider_handoff(
     })
 }
 
+/// `compactText`: whitespace collapsed, cut to `max` UTF-16 units with an ellipsis.
+fn compact_text(text: &str, max: usize) -> String {
+    let compacted = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let units: Vec<u16> = compacted.encode_utf16().collect();
+    if units.len() <= max {
+        return compacted;
+    }
+    let mut end = max - 3;
+    if (0xd800..=0xdbff).contains(&units[end - 1]) {
+        end -= 1;
+    }
+    format!("{}...", String::from_utf16_lossy(&units[..end]))
+}
+
+/// `summarizeDeltaItem`: one line for a fork delta or side chat digest.
+pub fn summarize_delta_item(item: &Value) -> Option<String> {
+    let text = |key: &str| compact_text(str_field(item, key).unwrap_or_default(), 240);
+    Some(match str_field(item, "type")? {
+        "user_message" => format!("- User: {}", text("text")),
+        "assistant_message" => format!("- Assistant: {}", text("text")),
+        "command_execution" => format!("- Command: {}", text("input")),
+        "file_change" => {
+            let paths: Vec<&str> = item["changes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|change| str_field(change, "path"))
+                .collect();
+            let names = if paths.is_empty() {
+                str_field(item, "fileName").unwrap_or_default().to_owned()
+            } else {
+                paths.join(", ")
+            };
+            format!("- File change: {}", compact_text(&names, 240))
+        }
+        "checkpoint" => format!(
+            "- Checkpoint: {} files",
+            item["files"].as_array().map_or(0, Vec::len)
+        ),
+        "handoff" => format!(
+            "- Handoff: {}",
+            compact_text(
+                str_field(item, "summary")
+                    .or_else(|| str_field(item, "strategy"))
+                    .unwrap_or_default(),
+                240
+            )
+        ),
+        _ => return None,
+    })
+}
+
+/// What `prepareForkDelta` takes besides the delta items.
+pub struct ForkDelta<'a> {
+    pub id: String,
+    pub source_thread_id: &'a str,
+    pub target_thread_id: &'a str,
+    pub target_run_id: &'a str,
+    pub transfer_id: &'a str,
+    pub from_provider_thread_ids: Vec<String>,
+    pub to_provider_thread_id: &'a str,
+    pub covered: (i64, i64),
+    pub created_at: &'a str,
+}
+
+/// `prepareForkDelta`: a merge-back's fork rows, summarized and kept as history.
+pub fn prepare_fork_delta(input: &ForkDelta<'_>, items: &[Value]) -> Value {
+    let coverage = coverage(
+        input.source_thread_id,
+        input.covered.0,
+        input.covered.1,
+        items,
+    );
+    let messages: Vec<Value> = items
+        .iter()
+        .filter_map(|item| historical_message(&limit_command_output(item)))
+        .collect();
+    let selected = select_history(&messages, &coverage, 0, &[], byte_cap(token_cap()));
+    let lines: Vec<String> = items.iter().filter_map(summarize_delta_item).collect();
+    let mut summary = vec![
+        "Merge-back context from forked conversation.".to_owned(),
+        format!("Source thread: {}", input.source_thread_id),
+        format!("Target thread: {}", input.target_thread_id),
+        format!("Covered fork runs: {}-{}", input.covered.0, input.covered.1),
+        String::new(),
+        "Fork delta:".to_owned(),
+    ];
+    if lines.is_empty() {
+        summary.push("- No user-visible delta items.".to_owned());
+    } else {
+        summary.extend(lines);
+    }
+    json!({
+        "id": input.id,
+        "transferId": input.transfer_id,
+        "threadId": input.target_thread_id,
+        "targetRunId": input.target_run_id,
+        "fromProviderThreadIds": input.from_provider_thread_ids,
+        "toProviderThreadId": input.to_provider_thread_id,
+        "coveredRunOrdinals": {"from": input.covered.0, "to": input.covered.1},
+        "strategy": "fork_delta_summary",
+        "status": "ready",
+        "summaryMessageId": null,
+        "summaryText": summary.join("\n"),
+        "history": {
+            "messages": selected.messages,
+            "coverage": coverage,
+            "omittedItems": selected.omitted_items,
+            "omittedItemIds": selected.omitted_item_ids,
+        },
+        "createdByProviderInstanceId": null,
+        "createdAt": input.created_at,
+        "updatedAt": input.created_at,
+    })
+}
+
+const SIDE_CHAT_CONTEXT_MAX_CHARS: usize = 8_000;
+
+/// `makeSideChatContext`: the framing note and the parent's newest activity that fits the cap.
+pub fn side_chat_context(parent_thread_id: &str, items: &[Value]) -> String {
+    let framing = "You are in a side chat beside the main thread. The main thread may still be running in the same worktree. Answer the user's questions; do not continue or redo the main thread's task.";
+    let header = "Main thread activity since this side chat's starting point:";
+    let truncated = "- Earlier items truncated.";
+    let footer = format!(
+        "Use t3_thread_read on thread {parent_thread_id} to see the main thread's live state."
+    );
+    let utf16 = |text: &str| text.encode_utf16().count();
+    let fixed = [framing, "", header, truncated, "", &footer].join("\n");
+    let mut remaining = SIDE_CHAT_CONTEXT_MAX_CHARS.saturating_sub(utf16(&fixed));
+    let mut kept: Vec<String> = Vec::new();
+    let mut omitted = false;
+    for item in items.iter().rev() {
+        let Some(line) = summarize_delta_item(item) else {
+            continue;
+        };
+        if utf16(&line) + 1 > remaining {
+            omitted = true;
+            break;
+        }
+        remaining -= utf16(&line) + 1;
+        kept.insert(0, line);
+    }
+    let mut lines = vec![framing.to_owned()];
+    if !kept.is_empty() {
+        lines.push(String::new());
+        lines.push(header.to_owned());
+        if omitted {
+            lines.push(truncated.to_owned());
+        }
+        lines.extend(kept);
+    }
+    lines.push(String::new());
+    lines.push(footer);
+    lines.join("\n")
+}
+
+/// `isSideChatContextHandoff`: prepended to a side chat's prompt, never replayed as history.
+pub fn is_side_chat_context(handoff: &Value) -> bool {
+    str_field(handoff, "strategy") == Some("manual_context")
+        && handoff.get("transferId").is_some_and(|id| !id.is_null())
+}
+
 /// The stored key order of a context handoff (`OrchestrationV2ContextHandoff`).
 pub fn canonical(handoff: Value) -> Value {
     let mut handoff = super::commands::reorder(

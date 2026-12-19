@@ -24,6 +24,7 @@ pub mod claude;
 pub mod claude_adapter;
 mod claude_attachments;
 mod claude_auth;
+mod claude_fork;
 mod claude_roster;
 mod claude_subagents;
 mod claude_wake;
@@ -1459,6 +1460,7 @@ impl Providers {
         provider_session_id: &str,
         request_id: &str,
         decision: Option<&str>,
+        feedback: Option<&str>,
         answers: Option<&Map<String, Value>>,
     ) -> Result<(), ProviderError> {
         if self
@@ -1467,7 +1469,7 @@ impl Providers {
             .await?
             || self
                 .claude
-                .respond(provider_session_id, request_id, decision, answers)
+                .respond(provider_session_id, request_id, decision, feedback, answers)
                 .await?
             || self
                 .pi
@@ -1713,6 +1715,116 @@ impl Providers {
     }
 
     /// `providerSessions.isLive`.
+    /// `ThreadManagementService.awaitBackgroundTasks`: marks which of the thread's background
+    /// tasks its agent waits on. `Ok` carries `{matched, unmatched}`; `Err` the failure reason
+    /// (`ThreadManagementBackgroundWaitError`) and, for an unmatched wait, whether an id was listed.
+    pub async fn await_background_tasks(
+        &self,
+        thread_id: &str,
+        task_ids: &[String],
+        awaited: bool,
+        needs_user_action: bool,
+    ) -> Result<Value, (&'static str, Option<&'static str>)> {
+        let id = thread_id.to_owned();
+        let session = self
+            .engine
+            .read(move |connection| -> rusqlite::Result<Option<String>> {
+                let Some(thread) = read_payload(
+                    connection,
+                    "orchestration_v2_projection_threads",
+                    "thread_id",
+                    &id,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let Some(active) = str_field(&thread, "activeProviderThreadId") else {
+                    return Ok(None);
+                };
+                let provider_thread = read_payload(
+                    connection,
+                    "orchestration_v2_projection_provider_threads",
+                    "provider_thread_id",
+                    active,
+                )?;
+                Ok(provider_thread
+                    .filter(|candidate| {
+                        thread["deletedAt"].is_null()
+                            && str_field(candidate, "appThreadId") == Some(id.as_str())
+                    })
+                    .and_then(|candidate| {
+                        str_field(&candidate, "providerSessionId").map(str::to_owned)
+                    }))
+            })
+            .await
+            .map_err(|_| ("unavailable", None))?
+            .ok_or(("unavailable", None))?;
+        let needs_user_action = awaited && needs_user_action;
+        let answer = match self
+            .claude
+            .await_background_tasks(&session, task_ids.to_vec(), awaited, needs_user_action)
+            .await
+        {
+            Some(answer) => answer,
+            // Other live sessions have no wait this port can mark.
+            None if self.is_live(&session).await => return Err(("unsupported", None)),
+            None => return Err(("unavailable", None)),
+        };
+        let (matched, unmatched_kind) = tokio::time::timeout(Duration::from_secs(15), answer)
+            .await
+            .map_err(|_| ("failed", None))?
+            .map_err(|_| ("failed", None))?;
+        if awaited && matched.is_empty() {
+            return Err(("unmatched", unmatched_kind));
+        }
+        let unmatched: Vec<&String> = task_ids.iter().filter(|id| !matched.contains(id)).collect();
+        Ok(json!({"matched": matched, "unmatched": unmatched}))
+    }
+
+    /// `ProviderTurnControlService.applyThreadTitle`: best effort, for the thread's active provider
+    /// thread's live session.
+    pub async fn apply_thread_title(&self, thread_id: &str, title: &str) {
+        let id = thread_id.to_owned();
+        let target = self
+            .engine
+            .read(
+                move |connection| -> rusqlite::Result<Option<(String, String)>> {
+                    let Some(thread) = read_payload(
+                        connection,
+                        "orchestration_v2_projection_threads",
+                        "thread_id",
+                        &id,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(active) = str_field(&thread, "activeProviderThreadId") else {
+                        return Ok(None);
+                    };
+                    let provider_thread = read_payload(
+                        connection,
+                        "orchestration_v2_projection_provider_threads",
+                        "provider_thread_id",
+                        active,
+                    )?;
+                    Ok(provider_thread.and_then(|candidate| {
+                        Some((
+                            str_field(&candidate, "providerSessionId")?.to_owned(),
+                            str_field(&candidate["nativeThreadRef"], "nativeId")?.to_owned(),
+                        ))
+                    }))
+                },
+            )
+            .await
+            .ok()
+            .flatten();
+        if let Some((session, native)) = target {
+            self.claude
+                .apply_thread_title(&session, &native, title)
+                .await;
+        }
+    }
+
     pub async fn is_live(&self, provider_session_id: &str) -> bool {
         self.sessions.lock().await.contains_key(provider_session_id)
             || self.codex.is_live(provider_session_id).await

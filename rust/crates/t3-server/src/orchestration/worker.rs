@@ -955,6 +955,7 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
                 str_field(payload, "providerSessionId").unwrap_or_default(),
                 str_field(payload, "requestId").unwrap_or_default(),
                 str_field(payload, "decision"),
+                str_field(payload, "feedback"),
                 payload.get("answers").and_then(Value::as_object),
             )
             .await
@@ -1081,12 +1082,21 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
                 .await;
             Ok(())
         }
-        // No terminals, previews, scheduled tasks or session titles exist on this server.
+        "provider-session.apply-thread-title" => {
+            orchestrator
+                .providers
+                .apply_thread_title(
+                    &effect.thread_id,
+                    str_field(payload, "title").unwrap_or_default(),
+                )
+                .await;
+            Ok(())
+        }
+        // No terminals, previews or scheduled tasks exist on this server.
         "delegated-tasks.stop"
         | "terminal.cleanup"
         | "preview.cleanup"
-        | "scheduled-tasks.cleanup"
-        | "provider-session.apply-thread-title" => Ok(()),
+        | "scheduled-tasks.cleanup" => Ok(()),
         other => Err(format!("{other} effects are not supported by this server")),
     };
     let effect_id = effect.effect_id.clone();

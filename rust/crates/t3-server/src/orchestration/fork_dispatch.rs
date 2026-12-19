@@ -210,7 +210,7 @@ fn fork_source_run_ids(connection: &Connection, thread_id: &str) -> Result<Vec<S
         .unwrap_or_default())
 }
 
-fn turn_items_of_runs(
+pub(crate) fn turn_items_of_runs(
     connection: &Connection,
     thread_id: &str,
     run_ids: &[String],
@@ -307,7 +307,10 @@ fn own_history_items(
 }
 
 /// `readInheritedHandoffItems`: the history `thread` shows from its fork ancestors, oldest first.
-fn inherited_history_items(connection: &Connection, thread: &Value) -> Result<Vec<Value>, Refusal> {
+pub(crate) fn inherited_history_items(
+    connection: &Connection,
+    thread: &Value,
+) -> Result<Vec<Value>, Refusal> {
     let mut segments: Vec<Vec<Value>> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     seen.insert(str_field(thread, "id").unwrap_or_default().to_owned());
@@ -399,7 +402,8 @@ enum Execution {
     Portable,
 }
 
-/// `dispatchMessage` for a thread whose fork transfer is still pending (not a side chat).
+/// `dispatchMessage` for a thread whose fork transfer is still pending. A side chat also gets a
+/// framing note with the parent's activity since its starting point (`prepareSideChatContext`).
 #[allow(clippy::too_many_lines)]
 pub fn decide_fork_dispatch(
     connection: &Connection,
@@ -422,6 +426,9 @@ pub fn decide_fork_dispatch(
         .to_owned();
     let source_id = str_field(transfer, "sourceThreadId").unwrap_or_default();
     let source = Source::load(connection, source_id)?;
+    let side_chat = thread["lineage"]["sideChat"] == json!(true);
+    // Opened during the parent's first turn: the digest is the whole context.
+    let without_source = side_chat && str_field(&transfer["sourcePoint"], "runId").is_none();
     let source_run = str_field(&transfer["sourcePoint"], "runId")
         .and_then(|id| source.run(id))
         .cloned();
@@ -429,25 +436,28 @@ pub fn decide_fork_dispatch(
         .as_ref()
         .and_then(|run| source.provider_thread_for(run))
         .cloned();
-    let (Some(source_run), Some(source_provider_thread)) = (source_run, source_provider_thread)
-    else {
+    if !without_source && (source_run.is_none() || source_provider_thread.is_none()) {
         return Err(Refusal(format!(
             "Pending fork transfer {transfer_id} has no resolvable source provider thread."
         )));
-    };
+    }
     if transfer["sourceProviderInstanceId"].is_null() {
         return Err(Refusal(format!(
             "Pending fork transfer {transfer_id} has no source provider."
         )));
     }
-    let source_provider_turn_id = source.provider_turn_id_for(&source_run);
+    let source_provider_turn_id = source_run
+        .as_ref()
+        .and_then(|run| source.provider_turn_id_for(run));
     let driver = super::commands::instance_driver(settings, &instance);
     let ordinal = next_run_ordinal(connection, thread_id)?;
     let now = crate::time::now_iso();
     let run_id = ids::run(thread_id, ordinal);
     let session_id = crate::provider::session_id_for(&driver, &instance, thread_id);
     let capabilities = driver_capabilities(&driver).unwrap_or(Value::Null);
-    let source_ordinal = source_run["ordinal"].as_i64().unwrap_or(0);
+    let source_ordinal = source_run
+        .as_ref()
+        .map_or(i64::MIN, |run| run["ordinal"].as_i64().unwrap_or(0));
     let after_fork: Vec<&Value> = source
         .runs
         .iter()
@@ -480,7 +490,9 @@ pub fn decide_fork_dispatch(
         .provider_sessions
         .iter()
         .find(|session| {
-            session["id"] == source_provider_thread["providerSessionId"]
+            source_provider_thread
+                .as_ref()
+                .is_some_and(|thread| session["id"] == thread["providerSessionId"])
                 && str_field(session, "providerInstanceId") == Some(instance.as_str())
         })
         .and_then(|session| session.get("capabilities").filter(|c| c.is_object()))
@@ -494,8 +506,12 @@ pub fn decide_fork_dispatch(
     let has_native_turn_boundary =
         source_provider_turn.is_some_and(|turn| !turn["nativeTurnRef"].is_null());
     let source_busy = after_fork.iter().any(|run| is_active_run(run));
-    let native = matches!(
-        str_field(&source_run, "status"),
+    let has_source = source_run.is_some() && source_provider_thread.is_some();
+    let no_source = Value::Null;
+    let source_run = source_run.as_ref().unwrap_or(&no_source);
+    let source_provider_thread = source_provider_thread.as_ref().unwrap_or(&no_source);
+    let native = has_source && matches!(
+        str_field(source_run, "status"),
         Some("completed" | "waiting")
     ) && str_field(transfer, "sourceProviderInstanceId") == Some(instance.as_str())
         && str_field(&source_provider_thread["nativeThreadRef"], "strength") == Some("strong")
@@ -507,24 +523,26 @@ pub fn decide_fork_dispatch(
         && fork_capabilities["identity"]["nativeThreadIds"] == "strong"
         // Only these adapters fork a native conversation at turn start in this server.
         && matches!(driver.as_str(), "codex" | "claudeAgent");
-    let execution = if native {
-        Execution::Native
+    let execution = if !has_source {
+        None
+    } else if native {
+        Some(Execution::Native)
     } else {
         ensure_full_handoff(&fork_capabilities)?;
-        Execution::Portable
+        Some(Execution::Portable)
     };
     let provider_thread_id = ids::pending_provider_thread(&driver, &run_id);
     let mut forked_from = Value::Null;
-    if execution == Execution::Native {
+    if execution == Some(Execution::Native) {
         forked_from = json!({"providerThreadId": source_provider_thread["id"]});
         if let Some(turn) = &source_provider_turn_id {
             forked_from["providerTurnId"] = json!(turn);
         }
     }
-    let portable = if execution == Execution::Portable {
-        let items = fork_history_items(connection, &source, &source_run, thread)?;
+    let portable = if execution == Some(Execution::Portable) {
+        let items = fork_history_items(connection, &source, source_run, thread)?;
         let covered = visible_delta_run_ordinals(&source.runs, &items);
-        let from_instance = str_field(&source_run, "providerInstanceId").unwrap_or_default();
+        let from_instance = str_field(source_run, "providerInstanceId").unwrap_or_default();
         Some(handoff::prepare_provider_handoff(
             &ProviderHandoff {
                 id: handoff_turn::handoff_id(thread_id, from_instance, &instance),
@@ -533,7 +551,7 @@ pub fn decide_fork_dispatch(
                 target_run_id: &run_id,
                 transfer_id: json!(transfer_id),
                 from_provider_thread_ids: vec![
-                    str_field(&source_provider_thread, "id")
+                    str_field(source_provider_thread, "id")
                         .unwrap_or_default()
                         .to_owned(),
                 ],
@@ -548,6 +566,59 @@ pub fn decide_fork_dispatch(
     } else {
         None
     };
+    let side_chat_handoff = if side_chat {
+        // Queued messages have not reached the main thread yet.
+        let run_ids: Vec<String> = after_fork
+            .iter()
+            .filter(|run| str_field(run, "status") != Some("queued"))
+            .filter_map(|run| str_field(run, "id").map(str::to_owned))
+            .collect();
+        let unattached =
+            !has_source && str_field(&source.thread, "historyOrigin") == Some("v1_import");
+        // Inherited fork rows go first, so the cap truncates them first.
+        let mut items = if without_source {
+            inherited_history_items(connection, &source.thread)?
+        } else {
+            Vec::new()
+        };
+        if !run_ids.is_empty() || unattached {
+            let rows = turn_items_of_runs(connection, source_id, &run_ids, unattached)?;
+            items.extend(super::thread::visible_items(
+                &source.runs,
+                &source.attempts,
+                &rows,
+            ));
+        }
+        let covered = visible_delta_run_ordinals(&source.runs, &items);
+        let from_instance = str_field(transfer, "sourceProviderInstanceId").unwrap_or(&instance);
+        Some(json!({
+            "id": handoff_turn::handoff_id(thread_id, from_instance, &instance),
+            "transferId": transfer_id,
+            "threadId": thread_id,
+            "targetRunId": run_id,
+            "fromProviderThreadIds": [],
+            "toProviderThreadId": provider_thread_id,
+            "coveredRunOrdinals": {"from": covered.0, "to": covered.1},
+            "strategy": "manual_context",
+            "status": "ready",
+            "summaryMessageId": null,
+            "summaryText": handoff::side_chat_context(source_id, &items),
+            "createdByProviderInstanceId": null,
+            "createdAt": now,
+            "updatedAt": now,
+        }))
+    } else {
+        None
+    };
+    let handoff_ids: Vec<Value> = [&portable, &side_chat_handoff]
+        .into_iter()
+        .flatten()
+        .map(|handoff| handoff["id"].clone())
+        .collect();
+    // Without a source run, the side chat's digest is the fork's whole context.
+    let portable_context = portable
+        .as_ref()
+        .or(side_chat_handoff.as_ref().filter(|_| without_source));
     let mut provider_thread = json!({
         "id": provider_thread_id,
         "driver": driver,
@@ -560,7 +631,7 @@ pub fn decide_fork_dispatch(
         "status": "active",
         "firstRunOrdinal": ordinal,
         "lastRunOrdinal": ordinal,
-        "handoffIds": portable.as_ref().map_or_else(|| json!([]), |h| json!([h["id"]])),
+        "handoffIds": handoff_ids,
         "forkedFrom": forked_from,
         "createdAt": now,
         "updatedAt": now,
@@ -614,13 +685,15 @@ pub fn decide_fork_dispatch(
             payload,
         ))
     };
-    match &portable {
-        None => events.push(updated_transfer("pending", Value::Null, false)),
-        Some(handoff) => events.push(updated_transfer(
+    if execution == Some(Execution::Native) {
+        events.push(updated_transfer("pending", Value::Null, false));
+    }
+    if let Some(handoff) = portable_context {
+        events.push(updated_transfer(
             "resolved_portable",
             json!({"strategy": "portable_context", "contextHandoffId": handoff["id"]}),
             false,
-        )),
+        ));
     }
     events.push(
         Event::new(
@@ -631,7 +704,7 @@ pub fn decide_fork_dispatch(
         )
         .instance(Some(&instance)),
     );
-    if let Some(handoff) = &portable {
+    for handoff in [&portable, &side_chat_handoff].into_iter().flatten() {
         events.push(tag(Event::new(
             thread_id,
             "context-handoff.updated",
@@ -667,50 +740,28 @@ pub fn decide_fork_dispatch(
         .node(Some(&node))
         .instance(Some(&instance)),
     );
-    if let Some(handoff) = &portable {
-        let signal = ids::enc(&format!(
-            "context-handoff:{}",
-            str_field(handoff, "id").unwrap_or_default()
-        ));
+    // A side chat's "Context from" divider already marks its copied context.
+    if let Some(handoff) = portable.as_ref().filter(|_| !side_chat) {
         events.push(
-            Event::new(
+            HandoffItem {
                 thread_id,
-                "turn-item.updated",
-                &now,
-                json!({
-                    "id": ids::run_signal_item(&run, &signal),
-                    "threadId": thread_id,
-                    "runId": run,
-                    "nodeId": node,
-                    "providerThreadId": provider_thread_id,
-                    "providerTurnId": null,
-                    "nativeItemRef": null,
-                    "parentItemId": null,
-                    "ordinal": ordinal * 100 - 1,
-                    "status": "completed",
-                    "title": "Fork context",
-                    "startedAt": now,
-                    "completedAt": now,
-                    "updatedAt": now,
-                    "type": "handoff",
-                    "contextHandoffId": handoff["id"],
-                    "fromProviderThreadIds": handoff["fromProviderThreadIds"],
-                    "toProviderThreadId": handoff["toProviderThreadId"],
-                    "fromProviderInstanceIds": [source_run["providerInstanceId"]],
-                    "toProviderInstanceId": instance,
-                    "fromModelSelections": [source_run["modelSelection"]],
-                    "toModel": selection["model"],
-                    "strategy": handoff["strategy"],
-                    "summary": handoff["summaryText"],
-                }),
-            )
-            .run(Some(&run))
-            .node(Some(&node))
-            .instance(Some(&instance)),
+                run: &run,
+                node: &node,
+                provider_thread_id: &provider_thread_id,
+                ordinal,
+                title: "Fork context",
+                handoff,
+                source_runs: &[source_run],
+                instance: &instance,
+                model: &selection["model"],
+                now: &now,
+            }
+            .event(),
         );
     }
     let mut message_events = start.message_events();
-    if portable.is_none() {
+    // Side chats do not show the parent's runs.
+    if portable.is_none() && !side_chat {
         // `modelSwitchSince(projection, selection, sourceRun.modelSelection)`: the fork has no
         // runs of its own, so the source run's pick is the baseline.
         let from = &source_run["modelSelection"];
@@ -724,7 +775,7 @@ pub fn decide_fork_dispatch(
         }
     }
     events.extend(message_events);
-    if let Some(handoff) = &portable {
+    if let Some(handoff) = portable_context {
         events.push(updated_transfer(
             "consumed",
             json!({"strategy": "portable_context", "contextHandoffId": handoff["id"]}),
@@ -738,4 +789,249 @@ pub fn decide_fork_dispatch(
         request: json!({"type": "provider-turn.start", "runId": run}),
     });
     Ok(Plan { events, effects })
+}
+
+/// `pendingMergeBackTransfersForThread`.
+pub fn pending_merge_backs(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<Vec<Value>, Refusal> {
+    Ok(payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_context_transfers
+         WHERE target_thread_id = ?1 ORDER BY rowid ASC",
+        thread_id,
+    )?
+    .into_iter()
+    .filter(|transfer| {
+        str_field(transfer, "type") == Some("merge_back")
+            && str_field(transfer, "targetThreadId") == Some(thread_id)
+            && str_field(transfer, "status") == Some("pending")
+    })
+    .collect())
+}
+
+/// Merge-backs from more than one fork cannot be consumed by one run.
+pub fn refuse_mixed_merge_backs(thread_id: &str, pending: &[Value]) -> Result<(), Refusal> {
+    let sources: HashSet<&str> = pending
+        .iter()
+        .filter_map(|transfer| str_field(transfer, "sourceThreadId"))
+        .collect();
+    if sources.len() > 1 {
+        return Err(Refusal(format!(
+            "Thread {thread_id} has pending merge-back transfers from multiple forks."
+        )));
+    }
+    Ok(())
+}
+
+/// A merge-back the run consumes: its fork's rows as a `fork_delta_summary` handoff.
+pub struct MergeBack {
+    pub transfer: Value,
+    /// Older pending merge-backs from the same fork.
+    pub superseded: Vec<Value>,
+    pub source_run: Value,
+    pub handoff: Value,
+}
+
+/// `ensureContextHandoff` for a `fork_delta_context`.
+fn ensure_delta_handoff(capabilities: &Value) -> Result<(), Refusal> {
+    if !flag(capabilities, "context", "canConsumeHandoffSummaries") {
+        return Err(Refusal(
+            "providerInstanceId cannot consume handoff summaries".into(),
+        ));
+    }
+    if !flag(capabilities, "context", "acceptsSyntheticUserContext") {
+        return Err(Refusal(
+            "providerInstanceId cannot receive synthetic user context".into(),
+        ));
+    }
+    if !flag(capabilities, "context", "supportsDeltaHandoff") {
+        return Err(Refusal(
+            "providerInstanceId does not support delta handoff".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// `dispatchMessage` with a pending merge-back: the latest transfer, resolved to a fork delta
+/// handoff for run `run_id` on `provider_thread_id`.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_merge_back(
+    connection: &Connection,
+    thread_id: &str,
+    pending: Vec<Value>,
+    run_id: &str,
+    provider_thread_id: &str,
+    instance: &str,
+    capabilities: &Value,
+    now: &str,
+) -> Result<Option<MergeBack>, Refusal> {
+    let updated = |transfer: &Value| {
+        str_field(transfer, "updatedAt")
+            .and_then(crate::time::parse_iso)
+            .unwrap_or(0)
+    };
+    let Some(latest) = pending
+        .iter()
+        .fold(None::<&Value>, |latest, transfer| match latest {
+            Some(latest) if updated(transfer) < updated(latest) => Some(latest),
+            _ => Some(transfer),
+        })
+    else {
+        return Ok(None);
+    };
+    let transfer = latest.clone();
+    let transfer_id = str_field(&transfer, "id").unwrap_or_default().to_owned();
+    let superseded = pending
+        .iter()
+        .filter(|candidate| str_field(candidate, "id") != Some(transfer_id.as_str()))
+        .cloned()
+        .collect();
+    let source_id = str_field(&transfer, "sourceThreadId").unwrap_or_default();
+    let source = Source::load(connection, source_id)?;
+    let Some(source_run) = str_field(&transfer["sourcePoint"], "runId")
+        .and_then(|id| source.run(id))
+        .cloned()
+    else {
+        return Err(Refusal(format!(
+            "Pending merge-back transfer {transfer_id} has no resolvable source run."
+        )));
+    };
+    let Some(source_provider_thread) = source.provider_thread_for(&source_run).cloned() else {
+        return Err(Refusal(format!(
+            "Pending merge-back transfer {transfer_id} has no resolvable source provider thread."
+        )));
+    };
+    // Drivers whose capabilities only a live session reports are not checked here.
+    if !capabilities.is_null() {
+        ensure_delta_handoff(capabilities)?;
+    }
+    let through = source_run["ordinal"].as_i64().unwrap_or(0);
+    let source_runs: Vec<Value> = source
+        .runs
+        .iter()
+        .filter(|run| run["ordinal"].as_i64().unwrap_or(0) <= through)
+        .cloned()
+        .collect();
+    let run_ids: Vec<String> = source_runs
+        .iter()
+        .filter_map(|run| str_field(run, "id").map(str::to_owned))
+        .collect();
+    let rows = turn_items_of_runs(connection, source_id, &run_ids, false)?;
+    // `turnItemsSinceContextBoundary`: only rows from the fork's latest `/clear` on.
+    let mut records = Records::load(connection, source_id).map_err(sql)?;
+    records.runs = source_runs.clone();
+    let boundary = records.context_boundary();
+    let bounded: Vec<Value> = if boundary == 0 {
+        rows
+    } else {
+        let kept: HashSet<&str> = source_runs
+            .iter()
+            .filter(|run| run["ordinal"].as_i64().unwrap_or(0) >= boundary)
+            .filter_map(|run| str_field(run, "id"))
+            .collect();
+        rows.into_iter()
+            .filter(|item| str_field(item, "runId").is_some_and(|id| kept.contains(id)))
+            .collect()
+    };
+    let items = super::thread::visible_items(&source.runs, &source.attempts, &bounded);
+    let from_instance = str_field(&source_run, "providerInstanceId").unwrap_or_default();
+    let handoff = handoff::prepare_fork_delta(
+        &handoff::ForkDelta {
+            id: handoff_turn::handoff_id(thread_id, from_instance, instance),
+            source_thread_id: source_id,
+            target_thread_id: thread_id,
+            target_run_id: run_id,
+            transfer_id: &transfer_id,
+            from_provider_thread_ids: vec![
+                str_field(&source_provider_thread, "id")
+                    .unwrap_or_default()
+                    .to_owned(),
+            ],
+            to_provider_thread_id: provider_thread_id,
+            covered: visible_delta_run_ordinals(&source.runs, &items),
+            created_at: now,
+        },
+        &items,
+    );
+    Ok(Some(MergeBack {
+        transfer,
+        superseded,
+        source_run,
+        handoff,
+    }))
+}
+
+/// The "handoff" row a run shows ahead of its prompt (`handoffTurnItem`).
+pub struct HandoffItem<'a> {
+    pub thread_id: &'a str,
+    pub run: &'a str,
+    pub node: &'a str,
+    pub provider_thread_id: &'a str,
+    pub ordinal: i64,
+    pub title: &'a str,
+    pub handoff: &'a Value,
+    pub source_runs: &'a [&'a Value],
+    pub instance: &'a str,
+    pub model: &'a Value,
+    pub now: &'a str,
+}
+
+impl HandoffItem<'_> {
+    pub fn event(&self) -> Event {
+        let signal = ids::enc(&format!(
+            "context-handoff:{}",
+            str_field(self.handoff, "id").unwrap_or_default()
+        ));
+        let mut instances: Vec<&Value> = Vec::new();
+        let mut selections: Vec<&Value> = Vec::new();
+        for run in self.source_runs {
+            if !instances.contains(&&run["providerInstanceId"]) {
+                instances.push(&run["providerInstanceId"]);
+            }
+            let same = |other: &&Value| {
+                other["instanceId"] == run["modelSelection"]["instanceId"]
+                    && other["model"] == run["modelSelection"]["model"]
+            };
+            match selections.iter().position(same) {
+                Some(index) => selections[index] = &run["modelSelection"],
+                None => selections.push(&run["modelSelection"]),
+            }
+        }
+        Event::new(
+            self.thread_id,
+            "turn-item.updated",
+            self.now,
+            json!({
+                "id": ids::run_signal_item(self.run, &signal),
+                "threadId": self.thread_id,
+                "runId": self.run,
+                "nodeId": self.node,
+                "providerThreadId": self.provider_thread_id,
+                "providerTurnId": null,
+                "nativeItemRef": null,
+                "parentItemId": null,
+                "ordinal": self.ordinal * 100 - 1,
+                "status": "completed",
+                "title": self.title,
+                "startedAt": self.now,
+                "completedAt": self.now,
+                "updatedAt": self.now,
+                "type": "handoff",
+                "contextHandoffId": self.handoff["id"],
+                "fromProviderThreadIds": self.handoff["fromProviderThreadIds"],
+                "toProviderThreadId": self.handoff["toProviderThreadId"],
+                "fromProviderInstanceIds": instances,
+                "toProviderInstanceId": self.instance,
+                "fromModelSelections": selections,
+                "toModel": self.model,
+                "strategy": self.handoff["strategy"],
+                "summary": self.handoff["summaryText"],
+            }),
+        )
+        .run(Some(self.run))
+        .node(Some(self.node))
+        .instance(Some(self.instance))
+    }
 }

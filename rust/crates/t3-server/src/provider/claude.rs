@@ -4,7 +4,7 @@
 //! `interrupt`, `set_model`). One CLI process per thread, resumed by session id after it exits.
 //! The CLI is the user's own install and login; this server never reads its credentials.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,7 +33,7 @@ pub fn capabilities() -> Value {
             "supportsProviderSwitchingViaHandoff": true, "supportsRuntimeModeSwitchInSession": false,
             "pendingRequestsSurviveRestart": false},
         "threads": {"canCreateEmptyThread": true, "canReadThreadSnapshot": false, "canRollbackThread": true,
-            "canForkThread": false, "canForkFromTurn": false, "canForkWhileSourceRunning": false,
+            "canForkThread": true, "canForkFromTurn": true, "canForkWhileSourceRunning": true,
             "canForkFromSubagentThread": false, "exposesNativeThreadId": true},
         "turns": {"exposesNativeTurnId": false, "emitsTurnStarted": true, "emitsTurnCompleted": true,
             "supportsInterrupt": true, "supportsNativeResume": true, "supportsActiveSteering": true,
@@ -43,8 +43,8 @@ pub fn capabilities() -> Value {
         "streaming": {"streamsAssistantText": true, "streamsReasoning": true, "streamsToolOutput": false,
             "streamsPlanText": false, "emitsMessageCompleted": true},
         "tools": {"exposesToolItemIds": true, "emitsToolStarted": true, "emitsToolCompleted": true,
-            "emitsToolOutput": true, "supportsMcpTools": true, "supportsDynamicToolCallbacks": false,
-            "supportsBackgroundWait": false},
+            "emitsToolOutput": true, "supportsMcpTools": true, "supportsDynamicToolCallbacks": true,
+            "supportsBackgroundWait": true},
         "approvals": {"supportsCommandApproval": true, "supportsFileReadApproval": true,
             "supportsFileChangeApproval": true, "supportsApplyPatchApproval": false,
             "approvalsHaveNativeRequestIds": true, "approvalCallbacksAreLiveOnly": true,
@@ -108,19 +108,7 @@ pub fn launch_base(config: &Value) -> Launch {
 /// `readClaudeSettingsEnv(...).CLAUDE_CODE_ENTRYPOINT`: the user settings, then managed
 /// settings, the later file winning.
 fn settings_entrypoint(env: &[(String, String)]) -> Option<String> {
-    let config_dir = env
-        .iter()
-        .rev()
-        .find(|(name, _)| name == "CLAUDE_CONFIG_DIR")
-        .map(|(_, value)| PathBuf::from(value))
-        .or_else(|| {
-            std::env::var("CLAUDE_CONFIG_DIR")
-                .ok()
-                .map(|dir| dir.trim().to_owned())
-                .filter(|dir| !dir.is_empty())
-                .map(PathBuf::from)
-        })
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude")))?;
+    let config_dir = super::claude_fork::config_dir(env)?;
     let managed = if cfg!(target_os = "macos") {
         PathBuf::from("/Library/Application Support/ClaudeCode/managed-settings.json")
     } else {
@@ -331,6 +319,8 @@ pub struct ClaudeSession {
     process_gone: std::sync::atomic::AtomicBool,
     /// The ledger this process's next result grows from.
     ledger: Mutex<Option<claude_adapter::Ledger>>,
+    /// The process sent its first `init` (`receivedInit`).
+    received_init: std::sync::atomic::AtomicBool,
     /// This process's hold on the thread's MCP credential, released when the CLI ends.
     mcp: Mutex<Option<McpLease>>,
     /// The `SubagentStart` hook's callback id and the context it answers with.
@@ -347,6 +337,65 @@ pub struct ClaudeSession {
     settled: Mutex<Option<ClaudeTurn>>,
     /// Checkpoints of ended runs whose background subagents still run, by run.
     held_checkpoints: Mutex<HashMap<String, Vec<crate::orchestration::sink::Effect>>>,
+    /// `awaitBackgroundTasks` calls for whichever reader holds the roster: the running turn,
+    /// or the between-turns reader.
+    waits: Mutex<Vec<WaitRequest>>,
+    wait_ready: tokio::sync::Notify,
+    /// The title the native session last took (`appliedSessionTitles`); `claude --resume` shows it.
+    applied_title: Mutex<Option<String>>,
+}
+
+impl ClaudeSession {
+    /// `applySessionTitle`: renames the native session unless it already has `title`. A failed or
+    /// timed-out rename forgets the applied title so the next turn sends it again.
+    async fn apply_title(&self, title: &str) {
+        if lock(&self.applied_title).as_deref() == Some(title) {
+            return;
+        }
+        let renamed = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.client
+                .control(json!({"subtype": "rename_session", "title": title, "source": "host"})),
+        )
+        .await
+        .is_ok_and(|answer| answer.is_ok());
+        *lock(&self.applied_title) = renamed.then(|| title.to_owned());
+    }
+
+    /// `normalizeClaudeSessionTitle` of the applied title, for the provider thread's metadata.
+    fn shown_title(&self) -> Value {
+        lock(&self.applied_title)
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map_or(Value::Null, |title| json!(title))
+    }
+}
+
+/// One `t3_background_wait` call on this session's roster.
+pub struct WaitRequest {
+    pub task_ids: Vec<String>,
+    pub awaited: bool,
+    pub needs_user_action: bool,
+    /// The matched task ids and, when none matched, whether one was ever listed.
+    pub reply: tokio::sync::oneshot::Sender<(Vec<String>, Option<&'static str>)>,
+}
+
+/// Applies the waits queued for this roster; the provider thread is republished when one matched.
+fn apply_waits(session: &ClaudeSession, turn: &mut ClaudeTurn) -> Vec<Event> {
+    let waits = std::mem::take(&mut *lock(&session.waits));
+    let mut events = Vec::new();
+    for wait in waits {
+        let (matched, unmatched) =
+            turn.subagents
+                .roster
+                .await_tasks(&wait.task_ids, wait.awaited, wait.needs_user_action);
+        if !matched.is_empty() {
+            events.extend(turn.roster_update());
+        }
+        let _ = wait.reply.send((matched, unmatched));
+    }
+    events
 }
 
 impl ClaudeSession {
@@ -393,11 +442,37 @@ pub struct Sessions {
 }
 
 impl Sessions {
+    /// `awaitBackgroundTasks` on a live session; `None` when this adapter has no such session.
+    pub async fn await_background_tasks(
+        &self,
+        provider_session_id: &str,
+        task_ids: Vec<String>,
+        awaited: bool,
+        needs_user_action: bool,
+    ) -> Option<tokio::sync::oneshot::Receiver<(Vec<String>, Option<&'static str>)>> {
+        let session = self
+            .by_session
+            .lock()
+            .await
+            .get(provider_session_id)
+            .cloned()?;
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        lock(&session.waits).push(WaitRequest {
+            task_ids,
+            awaited,
+            needs_user_action,
+            reply,
+        });
+        session.wait_ready.notify_one();
+        Some(answer)
+    }
+
     pub async fn respond(
         &self,
         provider_session_id: &str,
         request_id: &str,
         decision: Option<&str>,
+        feedback: Option<&str>,
         answers: Option<&Map<String, Value>>,
     ) -> Result<bool, ProviderError> {
         let Some(session) = self
@@ -422,7 +497,7 @@ impl Sessions {
                 if pending.user_input {
                     claude_adapter::user_input_result(&pending, answers)
                 } else {
-                    claude_adapter::permission_result(&pending, decision)
+                    claude_adapter::permission_result(&pending, decision, feedback)
                 },
             )
             .await
@@ -545,6 +620,29 @@ impl Sessions {
             let _ = active.interrupt.send(());
         }
         true
+    }
+
+    /// `applyThreadTitle`: a live session takes a renamed thread's title at once; any other picks
+    /// it up when its next turn starts.
+    pub async fn apply_thread_title(
+        &self,
+        provider_session_id: &str,
+        native_id: &str,
+        title: &str,
+    ) {
+        let Some(session) = self
+            .by_session
+            .lock()
+            .await
+            .get(provider_session_id)
+            .cloned()
+        else {
+            return;
+        };
+        if session.native_id != native_id || session.process_gone.load(Ordering::Relaxed) {
+            return;
+        }
+        session.apply_title(title).await;
     }
 
     /// Server shutdown: every CLI is stopped and its session recorded stopped.
@@ -673,6 +771,7 @@ async fn open_session(
     native_id: String,
     resume: bool,
     reported: Option<&'static str>,
+    applied_title: Option<String>,
 ) -> Result<Arc<ClaudeSession>, ProviderError> {
     let base = launch_base(&instance_config(providers.engine(), start.instance_id()));
     let open_phase = if resume { "resume" } else { "launch" };
@@ -690,7 +789,7 @@ async fn open_session(
     }
     // `prepareMcpSession` before the process opens; an issued credential that no process
     // ends up holding is revoked with the failed open.
-    let prepared = start.prepare_mcp(providers, false);
+    let prepared = start.prepare_mcp(providers, true);
     let lease = prepared
         .as_ref()
         .map(|(credential, _)| providers.mcp.hold(credential));
@@ -827,6 +926,7 @@ async fn open_session(
         resumed: resume,
         process_gone: std::sync::atomic::AtomicBool::new(false),
         ledger: Mutex::new(ledger),
+        received_init: std::sync::atomic::AtomicBool::new(false),
         mcp: Mutex::new(lease),
         subagent_hook,
         suggests,
@@ -835,13 +935,92 @@ async fn open_session(
         subagents: Mutex::new(super::claude_subagents::Registry::default()),
         settled: Mutex::new(None),
         held_checkpoints: Mutex::new(HashMap::new()),
+        waits: Mutex::new(Vec::new()),
+        wait_ready: tokio::sync::Notify::new(),
+        applied_title: Mutex::new(applied_title),
     }))
+}
+
+/// `ClaudeAdapterV2.forkThread`: copies the source session up to the fork's boundary turn.
+fn fork_session(
+    providers: &Arc<Providers>,
+    start: &RunStartContext,
+    fork: &super::native_fork::NativeFork,
+) -> Result<super::claude_fork::Forked, String> {
+    let source = &fork.source_provider_thread;
+    let source_id = str_field(source, "id").unwrap_or_default();
+    let source_native = str_field(&source["nativeThreadRef"], "nativeId").ok_or_else(|| {
+        format!("Provider thread {source_id} is missing a native Claude session id.")
+    })?;
+    let base = launch_base(&instance_config(providers.engine(), start.instance_id()));
+    let config_dir =
+        super::claude_fork::config_dir(&base.env).ok_or("Claude has no config directory.")?;
+    let recorded = fork_up_to_message_id(fork)?;
+    let up_to = recorded.map(|cursor| {
+        super::claude_fork::resolve_copied_cursor(
+            &config_dir,
+            source_native,
+            &cursor,
+            &HashSet::new(),
+        )
+        .unwrap_or(cursor)
+    });
+    super::claude_fork::fork_session(&config_dir, source_native, up_to.as_deref())
+}
+
+/// `resolveClaudeForkUpToMessageId`: the boundary turn's SDK message cursor, or the source's
+/// head when the boundary is its last turn.
+fn fork_up_to_message_id(fork: &super::native_fork::NativeFork) -> Result<Option<String>, String> {
+    let Some(turn_id) = fork.provider_turn_id.as_deref() else {
+        return Ok(None);
+    };
+    let source = &fork.source_provider_thread;
+    let source_id = str_field(source, "id").unwrap_or_default();
+    let mut turns: Vec<&Value> = fork
+        .source_provider_turns
+        .iter()
+        .filter(|turn| turn["providerThreadId"] == source["id"])
+        .collect();
+    turns.sort_by_key(|turn| turn["ordinal"].as_i64().unwrap_or(0));
+    let Some(boundary) = turns
+        .iter()
+        .position(|turn| str_field(turn, "id") == Some(turn_id))
+    else {
+        return Err(format!(
+            "Cannot fork Claude thread from provider turn {turn_id}: source turn was not found in provider thread {source_id}."
+        ));
+    };
+    if let Some(native) = str_field(&turns[boundary]["nativeTurnRef"], "nativeId")
+        .filter(|native| !native.starts_with("turn:"))
+    {
+        return Ok(Some(native.to_owned()));
+    }
+    // The head only marks this boundary when no later turn, finished or still running, wrote after it.
+    if turns.len() == boundary + 1 {
+        let head = &source["nativeConversationHeadRef"];
+        if head.is_null() {
+            return Ok(None);
+        }
+        if head["driver"] != claude_adapter::DRIVER {
+            return Err(format!(
+                "Provider thread {source_id} has a non-Claude native conversation head reference."
+            ));
+        }
+        return head["nativeId"].as_str().map(|id| Some(id.to_owned())).ok_or_else(|| {
+            format!(
+                "Provider thread {source_id} has a Claude native conversation head reference without a native id."
+            )
+        });
+    }
+    Err(format!(
+        "Cannot fork Claude thread from prior provider turn {turn_id}: no SDK assistant message cursor was recorded for that turn."
+    ))
 }
 
 /// The `provider-turn.start` effect for a Claude run.
 pub(crate) async fn start_turn(
     providers: &Arc<Providers>,
-    start: RunStartContext,
+    mut start: RunStartContext,
     run_id: &str,
 ) -> Result<(), ProviderError> {
     let instance_id = start.instance_id().to_owned();
@@ -855,6 +1034,56 @@ pub(crate) async fn start_turn(
         .await
         .get(&provider_session_id)
         .cloned();
+    // A fork's first run forks the source's Claude session (`loadProviderThread`).
+    let mut forked = None;
+    if previous.is_none()
+        && start.provider_thread["nativeThreadRef"].is_null()
+        && let Some(fork) = start.native_fork.clone()
+    {
+        let attempt = fork
+            .eligible
+            .then(|| fork_session(providers, &start, &fork));
+        match attempt {
+            Some(Ok(native)) => forked = Some((fork, native)),
+            Some(Err(error)) => {
+                // `ProviderAdapterForkThreadError` wraps the cause, so the notice names the thread.
+                let failure = format!(
+                    "Failed to fork claudeAgent provider thread {}.",
+                    str_field(&fork.source_provider_thread, "id").unwrap_or_default()
+                );
+                if start.will_retry {
+                    return Err(failed(format!("{failure} {error}")));
+                }
+                eprintln!("provider: Starting a native fork in a fresh native session: {error}");
+                providers
+                    .native_fork_fallback(&mut start, &fork, Some(failure))
+                    .await?;
+            }
+            None => {
+                providers
+                    .native_fork_fallback(&mut start, &fork, None)
+                    .await?;
+            }
+        }
+    }
+    if let Some((fork, native)) = &forked {
+        start.provider_thread["nativeThreadRef"] = json!({"driver": claude_adapter::DRIVER, "nativeId": native.session_id, "strength": "strong"});
+        // Native forks keep document and image history, so they inherit the source's full budget.
+        let mut metadata = Map::new();
+        if let Some(head) = &native.head_message_id {
+            metadata.insert("forkHeadMessageId".into(), json!(head));
+        }
+        let budget = &fork.source_provider_thread["nativeMetadata"]["claudeAttachmentBudget"];
+        if !budget.is_null() {
+            metadata.insert("claudeAttachmentBudget".into(), budget.clone());
+        }
+        start.provider_thread["nativeMetadata"] = if metadata.is_empty() {
+            Value::Null
+        } else {
+            Value::Object(metadata)
+        };
+    }
+    let start = start;
     let thread_native = start.provider_thread["nativeThreadRef"]["nativeId"].as_str();
     // A rewind to the thread start gives the thread a new, empty native session.
     let reset = previous
@@ -882,7 +1111,7 @@ pub(crate) async fn start_turn(
     };
     let resume = live.is_none()
         && recorded.is_some()
-        && (!reset || head.is_some() || start.provider_turn_ordinal > 1);
+        && (!reset || head.is_some() || start.provider_turn_ordinal > 1 || forked.is_some());
     let native_id = recorded.unwrap_or_else(ids::uuid);
     let payload = previous.as_ref().map_or_else(
         || session_payload(&start, &provider_session_id),
@@ -919,6 +1148,7 @@ pub(crate) async fn start_turn(
         &canonical_session(shown),
         previous.is_none(),
     );
+    let forked_thread = forked.is_some();
     let (started, begun) = begin_run(
         &start,
         run_id,
@@ -931,11 +1161,24 @@ pub(crate) async fn start_turn(
                 .as_object()
                 .cloned()
                 .unwrap_or_default();
-            metadata.insert("title".into(), json!(title));
+            // A fork's thread is the one `forkThread` returned (`makeProviderThread`): no title,
+            // goal or background tasks yet.
+            if forked_thread {
+                if let Some(fields) = thread.as_object_mut() {
+                    fields.remove("goal");
+                    fields.remove("pendingBackgroundTasks");
+                }
+            } else {
+                metadata.insert("title".into(), json!(title));
+            }
             thread["nativeMetadata"] = Value::Object(metadata);
             handoffs.shape_running_thread(&start, thread, true);
         },
     );
+    let mut begun = begun;
+    if let Some((fork, _)) = &forked {
+        begun.insert(1, fork.consumed_event(&start, &started.provider_thread));
+    }
     events.extend(begun);
     providers
         .engine()
@@ -951,8 +1194,29 @@ pub(crate) async fn start_turn(
         Some(session) => session,
         None => {
             let reported = previous.as_ref().and_then(|session| *lock(&session.phase));
-            let session =
-                open_session(providers, &start, payload, native_id, resume, reported).await?;
+            // A new session's spawn applies the title; a resume keeps the session's stored one.
+            let applied_title = if resume {
+                previous
+                    .as_ref()
+                    .filter(|session| session.native_id == native_id)
+                    .and_then(|session| lock(&session.applied_title).clone())
+                    .or_else(|| {
+                        str_field(&start.provider_thread["nativeMetadata"], "title")
+                            .map(str::to_owned)
+                    })
+            } else {
+                Some(start.thread_title.clone())
+            };
+            let session = open_session(
+                providers,
+                &start,
+                payload,
+                native_id,
+                resume,
+                reported,
+                applied_title,
+            )
+            .await?;
             providers
                 .claude
                 .by_session
@@ -975,6 +1239,7 @@ pub(crate) async fn start_turn(
             *model = wanted;
         }
     }
+    session.apply_title(&start.thread_title).await;
     // Stop arrived while the CLI opened and already settled the run: the prompt is dropped.
     if run_settled(providers.engine(), run_id).await {
         schedule_idle_stop(providers.clone(), session, provider_session_id, generation);
@@ -1055,9 +1320,13 @@ pub(crate) async fn start_turn(
         (user_content.bytes, user_content.pages)
     };
     let mut thread = started.provider_thread.clone();
-    thread["nativeMetadata"] = json!({"title": start.thread_title,
+    let fork_head = thread["nativeMetadata"]["forkHeadMessageId"].clone();
+    thread["nativeMetadata"] = json!({"title": session.shown_title(),
         "claudeAttachmentBudget": {"bytesUsed": used_bytes + sent_bytes,
             "pagesUsed": used_pages + sent_pages}});
+    if !fork_head.is_null() {
+        thread["nativeMetadata"]["forkHeadMessageId"] = fork_head;
+    }
     thread["goal"] = Value::Null;
     thread["pendingBackgroundTasks"] = turn.subagents.roster.published();
     thread["updatedAt"] = json!(crate::time::now_iso());
@@ -1325,8 +1594,11 @@ async fn run_turn(
                         break (status, Some(message), ledger);
                     }
                     Some("system") if message["subtype"] == "init" => {
-                        // An older CLI's resume starts its ledger from zero.
-                        if session.resumed && !restores_model_ledger(message["claude_code_version"].as_str()) {
+                        // An older CLI's resume starts its ledger from zero, once per process.
+                        if !session.received_init.swap(true, Ordering::Relaxed)
+                            && session.resumed
+                            && !restores_model_ledger(message["claude_code_version"].as_str())
+                        {
                             *lock(&session.ledger) = Some(Vec::new());
                         }
                     }
@@ -1392,7 +1664,7 @@ async fn run_turn(
                 turn.interrupted = true;
                 let pending: Vec<Pending> = lock(&active.pending).drain().map(|(_, p)| p).collect();
                 for request in pending {
-                    let _ = client.respond(&request.control_id, claude_adapter::permission_result(&request, Some("cancel"))).await;
+                    let _ = client.respond(&request.control_id, claude_adapter::permission_result(&request, Some("cancel"), None)).await;
                     writer.emit(turn.cancel_events(&request));
                 }
                 let _ = client.control(json!({"subtype": "interrupt"})).await;
@@ -1407,6 +1679,9 @@ async fn run_turn(
             () = flush => {
                 flush_at = None;
                 writer.emit(turn.flush_text());
+            }
+            () = session.wait_ready.notified() => {
+                writer.emit(apply_waits(&session, &mut turn));
             }
         }
         if flush_at.is_none() && turn.has_dirty_text() {
@@ -1446,6 +1721,11 @@ async fn run_turn(
     let mut finished = turn.finish(status, result.as_ref(), ledger);
     // Node captures a run's checkpoint when its ingestion ends, after its subagents settle.
     let held = turn.subagents.holds_run(&started.run_id);
+    // Background tasks outlive a failed turn while the process that ran it stays open.
+    let keeps_tasks = status == "completed"
+        || (status == "failed" && !session.process_gone.load(Ordering::Relaxed));
+    let turn_id = turn.ctx.provider_turn_id();
+    turn.subagents.roster.end_turn(&turn_id, keeps_tasks);
     started.provider_thread["pendingBackgroundTasks"] = turn.subagents.roster.published();
     started.provider_thread["nativeMetadata"] =
         lock(&active.provider_thread)["nativeMetadata"].clone();
@@ -1619,6 +1899,37 @@ fn read_between_turns(
             let message = tokio::select! {
                 message = inbound.recv() => message,
                 () = &mut wanted => break,
+                () = session.wait_ready.notified() => {
+                    let events = {
+                        let mut registry = lock(&session.subagents);
+                        let mut settled = lock(&session.settled);
+                        match settled.as_mut() {
+                            Some(turn) => {
+                                turn.subagents = std::mem::take(&mut *registry);
+                                let events = apply_waits(&session, turn);
+                                *registry = std::mem::take(&mut turn.subagents);
+                                events
+                            }
+                            None => {
+                                for wait in std::mem::take(&mut *lock(&session.waits)) {
+                                    let answer = registry.roster.await_tasks(
+                                        &wait.task_ids,
+                                        wait.awaited,
+                                        wait.needs_user_action,
+                                    );
+                                    let _ = wait.reply.send(answer);
+                                }
+                                Vec::new()
+                            }
+                        }
+                    };
+                    if !events.is_empty()
+                        && let Err(error) = providers.engine().write(events, Vec::new()).await
+                    {
+                        eprintln!("claude background wait: {error}");
+                    }
+                    continue;
+                }
             };
             let Some(message) = message else {
                 break;
@@ -1637,20 +1948,40 @@ fn read_between_turns(
                 let owned = settled_frame(&registry, stash.make_contiguous(), &message);
                 // A running subagent's end is applied to its finished turn and also wakes the root.
                 let notified = registry.running_notification(&message);
+                let system =
+                    |subtype: &str| message["type"] == "system" && message["subtype"] == subtype;
+                // A shell started or ended while no turn runs changes the roster
+                // (`applyBackgroundTaskRosterMessage` with no turn); a start is applied before
+                // the wake sees it, an end after it held the notice.
+                let shell_started = !owned
+                    && system("task_started")
+                    && super::claude_subagents::is_non_subagent_task(&message);
+                let mut events = Vec::new();
+                if shell_started && let Some(turn) = settled.as_mut() {
+                    turn.subagents = std::mem::take(&mut *registry);
+                    events.extend(turn.on_roster_frame(&message));
+                    *registry = std::mem::take(&mut turn.subagents);
+                }
                 let (hold, offers) = if owned {
                     (false, false)
                 } else {
                     registry.on_idle_frame(&message, stash.make_contiguous())
                 };
-                let mut events = Vec::new();
-                if let Some(turn) = settled.as_mut().filter(|_| owned || (notified && hold)) {
+                let applied_to_turn = owned || (notified && hold);
+                if let Some(turn) = settled.as_mut().filter(|_| applied_to_turn) {
                     turn.subagents = std::mem::take(&mut *registry);
                     turn.idle_frame = true;
-                    events = turn.on_message(&message);
+                    events.extend(turn.on_message(&message));
                     *registry = std::mem::take(&mut turn.subagents);
                     if !owned && let Some(uuid) = message["uuid"].as_str() {
                         registry.applied.insert(uuid.to_owned());
                     }
+                } else if system("task_notification")
+                    && let Some(turn) = settled.as_mut()
+                {
+                    turn.subagents = std::mem::take(&mut *registry);
+                    events.extend(turn.on_roster_frame(&message));
+                    *registry = std::mem::take(&mut turn.subagents);
                 }
                 let closed = std::mem::take(&mut registry.newly_closed);
                 if hold {
