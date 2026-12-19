@@ -211,6 +211,62 @@ fn client() -> reqwest::Client {
         .expect("http client")
 }
 
+/// `initialize` goes through plain `fetch`, which follows redirects (20 at most), dropping the
+/// authorization header when one leaves the origin.
+fn following() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(20))
+        .build()
+        .expect("http client")
+}
+
+/// `InitializeResult`'s decode (Effect's `McpSchema`): optional fields absent or of their type, and
+/// objects checked one level into the capabilities.
+fn initialize_result_valid(result: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    let object = |value: &Value| value.is_object();
+    let optional = |parent: &Value, key: &str, check: &dyn Fn(&Value) -> bool| {
+        parent.get(key).is_none_or(check)
+    };
+    let flags = |value: &Value, keys: &[&str]| {
+        value.is_object() && keys.iter().all(|key| optional(value, key, &Value::is_boolean))
+    };
+    let strings = |value: &Value| value.as_array().is_some_and(|all| all.iter().all(Value::is_string));
+    let icon = |value: &Value| {
+        value["src"].is_string()
+            && optional(value, "mimeType", &Value::is_string)
+            && optional(value, "sizes", &strings)
+            && optional(value, "theme", &|theme| theme == "light" || theme == "dark")
+    };
+    let capabilities = &result["capabilities"];
+    let info = &result["serverInfo"];
+    object(result)
+        && optional(result, "_meta", &object)
+        && result["protocolVersion"].is_string()
+        && object(capabilities)
+        && optional(capabilities, "experimental", &|value| {
+            value.as_object().is_some_and(|all| all.values().all(Value::is_object))
+        })
+        && optional(capabilities, "extensions", &object)
+        && optional(capabilities, "logging", &object)
+        && optional(capabilities, "completions", &object)
+        && optional(capabilities, "prompts", &|value| flags(value, &["listChanged"]))
+        && optional(capabilities, "resources", &|value| {
+            flags(value, &["subscribe", "listChanged"])
+        })
+        && optional(capabilities, "tools", &|value| flags(value, &["listChanged"]))
+        && object(info)
+        && info["name"].is_string()
+        && info["version"].is_string()
+        && ["title", "description", "websiteUrl"]
+            .iter()
+            .all(|key| optional(info, key, &Value::is_string))
+        && optional(info, "icons", &|value| {
+            value.as_array().is_some_and(|all| all.iter().all(icon))
+        })
+        && optional(result, "instructions", &Value::is_string)
+}
+
 /// An image at this address as a data URL; anything else, or too large, is none. Redirects are
 /// followed only within the origin they came from.
 /// `headers` go only with requests to the address's own origin, which redirects keep to.
@@ -355,15 +411,10 @@ async fn advertised(client: &reqwest::Client, url: &url::Url, headers: &Headers)
     let result = async {
         let message = rpc_message(response, Some(1)).await?;
         let result = message.get("result")?;
-        if result["protocolVersion"] != PROTOCOL_VERSION {
+        if !initialize_result_valid(result) || result["protocolVersion"] != PROTOCOL_VERSION {
             return None;
         }
         let info = result.get("serverInfo");
-        if let Some(info) = info
-            && !(info["name"].is_string() && info["version"].is_string())
-        {
-            return None;
-        }
         let notified = post(
             serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
             session.as_deref(),
@@ -447,7 +498,7 @@ pub async fn icon_for(url: &str, headers: Option<&Headers>) -> Option<String> {
     let lookup = async {
         let client = client();
         if let Some(headers) = headers
-            && let Some(source) = advertised(&client, &destination, headers).await
+            && let Some(source) = advertised(&following(), &destination, headers).await
             && let Some(icon) = advertised_image(&client, &destination, &source, headers).await
         {
             return Some(icon);

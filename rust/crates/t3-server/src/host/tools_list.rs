@@ -75,6 +75,29 @@ fn merge_mcp_servers(
     merged
 }
 
+/// `resolveAgentTools(...).servers.find(name)`: the server a thread's agents get under `name`,
+/// when it is switched on for them.
+pub(crate) fn agent_server(
+    settings: &Map<String, Value>,
+    project_id: Option<&str>,
+    overrides: Option<&Value>,
+    name: &str,
+) -> Option<Value> {
+    let empty = Map::new();
+    let environment = settings
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    let project = project_id
+        .and_then(|id| settings.get("projectSettingsOverrides")?.get(id)?.get("mcpServers"))
+        .and_then(Value::as_object);
+    let server = merge_mcp_servers(environment, project).remove(name)?;
+    let enabled = overrides
+        .and_then(|o| o.get("mcpServers")?.get(name).cloned())
+        .unwrap_or_else(|| server.get("enabled").cloned().unwrap_or(json!(true)));
+    (enabled == json!(true)).then(|| server["transport"].clone())
+}
+
 pub(crate) fn transport_summary(transport: &Value) -> String {
     if transport["type"] == "stdio" {
         std::iter::once(transport["command"].as_str().unwrap_or_default())

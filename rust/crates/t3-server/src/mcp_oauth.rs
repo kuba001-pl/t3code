@@ -816,7 +816,7 @@ fn forwarded(
     })
 }
 
-fn mcp_client_scopes(access: &str) -> Vec<&'static str> {
+pub(crate) fn mcp_client_scopes(access: &str) -> Vec<&'static str> {
     match access {
         "read-only" => vec!["orchestration:read"],
         "full-access" => vec![
@@ -907,6 +907,18 @@ fn base64url_equal(left: &str, right: &str) -> bool {
         && URL_SAFE_NO_PAD.encode(&b) == right
         && a.len() == b.len()
         && a.iter().zip(&b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// `MCP_APPROVAL_CODE_PREFIXES`: the word an approval code starts with for each access level.
+pub(crate) fn approval_prefix(access: &str) -> Option<&'static str> {
+    Some(match access {
+        "read-only" => "READ",
+        "approval-required" => "SUPERVISED",
+        "auto-accept-edits" => "EDITS",
+        "auto" => "AUTO",
+        "full-access" => "FULL",
+        _ => return None,
+    })
 }
 
 /// `parseMcpApprovalCode`: an access level's prefix and a pairing code.

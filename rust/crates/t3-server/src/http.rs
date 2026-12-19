@@ -461,22 +461,32 @@ async fn pairing_token(
         }
         _ => return schema_error(),
     };
-    if input.get("access").is_some()
-        || input.get("purpose").is_some()
-        || input.get("bindToSessionKey").is_some()
-    {
-        // MCP approval codes, peer links and session-key binding are not implemented yet.
+    if input.get("purpose").is_some() || input.get("bindToSessionKey").is_some() {
+        // Peer links and session-key binding are not implemented yet.
         return schema_error();
     }
+    let access = match input.get("access") {
+        None => None,
+        Some(Value::String(access)) => match crate::mcp_oauth::approval_prefix(access) {
+            Some(prefix) => Some((access.clone(), prefix)),
+            None => return schema_error(),
+        },
+        Some(_) => return schema_error(),
+    };
     let label = input
         .get("label")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|label| !label.is_empty())
         .map(str::to_owned);
-    let scopes: Vec<String> = match input.get("scopes") {
-        None => auth::standard_scopes(),
-        Some(Value::Array(list)) => {
+    let scopes: Vec<String> = match (&access, input.get("scopes")) {
+        // An approval code carries its level's scopes, whatever else was asked for.
+        (Some((level, _)), _) => crate::mcp_oauth::mcp_client_scopes(level)
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        (None, None) => auth::standard_scopes(),
+        (None, Some(Value::Array(list))) => {
             let scopes: Option<Vec<String>> = list
                 .iter()
                 .map(|s| {
@@ -499,7 +509,7 @@ async fn pairing_token(
                 Some(_) => return request_invalid("invalid_scope"),
             }
         }
-        Some(_) => return schema_error(),
+        (None, Some(_)) => return schema_error(),
     };
     // A session may only hand out scopes it holds.
     if let Some(missing) = scopes.iter().find(|scope| !session.has_scope(scope)) {
@@ -508,14 +518,25 @@ async fn pairing_token(
     let inner = state.clone();
     let label_for_row = label.clone();
     let result = state
-        .write(move |connection| {
-            inner.auth.create_pairing_link(
-                connection,
-                &scopes,
-                "one-time-token",
-                label_for_row.as_deref(),
-                auth::PAIRING_TTL_MS,
-            )
+        .write({
+            let access = access.clone();
+            move |connection| match access {
+                Some((level, prefix)) => auth::create_mcp_approval_code(
+                    connection,
+                    &scopes,
+                    &level,
+                    prefix,
+                    label_for_row.as_deref(),
+                    auth::PAIRING_TTL_MS,
+                ),
+                None => inner.auth.create_pairing_link(
+                    connection,
+                    &scopes,
+                    "one-time-token",
+                    label_for_row.as_deref(),
+                    auth::PAIRING_TTL_MS,
+                ),
+            }
         })
         .await;
     match result {
@@ -525,6 +546,9 @@ async fn pairing_token(
                 body["label"] = json!(label);
             }
             body["expiresAt"] = json!(time::format_iso(link.expires_at_ms));
+            if let Some((level, _)) = access {
+                body["access"] = json!(level);
+            }
             no_store(json_response(StatusCode::OK, body))
         }
         Err(error) => internal_error("pairing_link_creation_failed", error),
