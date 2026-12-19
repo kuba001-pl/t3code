@@ -20,6 +20,10 @@ pub(crate) struct Handoffs {
     pub delivery: Option<Delivery>,
     /// The context usage the running provider thread carries (`contextUsageForHandoff`).
     pub context_usage: Value,
+    /// A side chat's framing note, prepended to its first prompt (`sideChatHandoff`).
+    pub side_chat: Option<Value>,
+    /// The native thread the prompt goes to.
+    pub native_thread_id: String,
 }
 
 impl Handoffs {
@@ -68,14 +72,30 @@ impl Handoffs {
         events.insert(at, event);
     }
 
-    /// The handoffs marked `status` (`pending` before the prompt, `inline` once it is sent).
+    /// The handoffs marked `status` (`pending` before the prompt, `inline` once it is sent). A
+    /// side chat's note is recorded only once its prompt is accepted.
     pub fn marked(&self, start: &RunStartContext, run_id: &str, status: &str) -> Vec<Event> {
-        let Some(delivery) = &self.delivery else {
-            return Vec::new();
-        };
         let now = now_iso();
-        delivery
-            .marked(status, Some(run_id), &now)
+        let mut handoffs = self
+            .delivery
+            .as_ref()
+            .map(|delivery| delivery.marked(status, Some(run_id), &now))
+            .unwrap_or_default();
+        if status == "inline"
+            && let Some(side_chat) = self.side_chat.as_ref().filter(|_| !self.native_thread_id.is_empty())
+        {
+            let mut record = side_chat.clone();
+            record["toProviderThreadId"] = start.provider_thread["id"].clone();
+            record["delivery"] = serde_json::json!({
+                "nativeThreadId": self.native_thread_id,
+                "status": "inline",
+                "runId": run_id,
+                "itemIds": [],
+            });
+            record["updatedAt"] = serde_json::json!(now);
+            handoffs.push(handoff::canonical(record));
+        }
+        handoffs
             .into_iter()
             .map(|handoff| {
                 Event::new(&start.thread_id, "context-handoff.updated", &now, handoff)
@@ -92,14 +112,23 @@ impl Handoffs {
         })
     }
 
-    /// The prompt text: inline history ahead of the user's message (`withInlineContext`).
+    /// The prompt text: inline history, then a side chat's note, ahead of the user's message
+    /// (`withInlineContext`).
     pub fn prompt(&self, text: &str) -> String {
-        match &self.delivery {
-            Some(delivery) if !handoff::is_slash_command("user", text) => {
-                handoff::with_inline_context(&delivery.context(), text)
-            }
-            _ => text.to_owned(),
+        if handoff::is_slash_command("user", text) {
+            return text.to_owned();
         }
+        let context: Vec<String> = [
+            self.delivery.as_ref().map(Delivery::context),
+            self.side_chat
+                .as_ref()
+                .and_then(|handoff| str_field(handoff, "summaryText").map(str::to_owned)),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|part| !part.is_empty())
+        .collect();
+        handoff::with_inline_context(&context.join("\n\n"), text)
     }
 }
 
@@ -127,7 +156,8 @@ impl Providers {
         let provider_thread = start.provider_thread.clone();
         let text = start.text.clone();
         let native = native.to_owned();
-        let (events, recovery_item, planned, context_usage) = self
+        let native_thread_id = native.to_owned();
+        let (events, recovery_item, planned, context_usage, side_chat) = self
             .engine
             .write_raw(move |connection| {
                 let records = Records::load(connection, &thread_id)?;
@@ -139,8 +169,16 @@ impl Providers {
                 )?
                 .unwrap_or(Value::Null);
                 let run_id = str_field(&run, "id").unwrap_or_default().to_owned();
-                let mut handoffs =
-                    turn::pending_for_run(&records, &run, &records.provider_thread_ids);
+                let side_chat_thread = thread["lineage"]["sideChat"] == serde_json::json!(true);
+                let (side_chats, mut handoffs): (Vec<Value>, Vec<Value>) =
+                    turn::pending_for_run(&records, &run, &records.provider_thread_ids)
+                        .into_iter()
+                        .partition(|handoff| side_chat_thread && handoff::is_side_chat_context(handoff));
+                // Carried until a provider turn accepts it; a fresh session starts without it.
+                let side_chat = side_chats
+                    .into_iter()
+                    .find(|handoff| handoff.get("delivery").is_none_or(Value::is_null))
+                    .filter(|_| run["freshContext"] != serde_json::json!(true));
                 let mut events = Vec::new();
                 let mut item = None;
                 if !truncates && turn::needs_recovery(&records, &provider_thread, &run, &thread) {
@@ -186,7 +224,7 @@ impl Providers {
                     can_inject,
                     &delivered,
                 );
-                Ok(((events, item, planned, usage), None))
+                Ok(((events, item, planned, usage, side_chat), None))
             })
             .await?;
         self.engine
@@ -201,6 +239,8 @@ impl Providers {
             recovery_item,
             delivery,
             context_usage,
+            side_chat,
+            native_thread_id,
         })
     }
 }

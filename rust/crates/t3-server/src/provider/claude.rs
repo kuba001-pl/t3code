@@ -319,6 +319,8 @@ pub struct ClaudeSession {
     process_gone: std::sync::atomic::AtomicBool,
     /// The ledger this process's next result grows from.
     ledger: Mutex<Option<claude_adapter::Ledger>>,
+    /// The process sent its first `init` (`receivedInit`).
+    received_init: std::sync::atomic::AtomicBool,
     /// This process's hold on the thread's MCP credential, released when the CLI ends.
     mcp: Mutex<Option<McpLease>>,
     /// The `SubagentStart` hook's callback id and the context it answers with.
@@ -908,6 +910,7 @@ async fn open_session(
         resumed: resume,
         process_gone: std::sync::atomic::AtomicBool::new(false),
         ledger: Mutex::new(ledger),
+        received_init: std::sync::atomic::AtomicBool::new(false),
         mcp: Mutex::new(lease),
         subagent_hook,
         suggests,
@@ -1564,8 +1567,11 @@ async fn run_turn(
                         break (status, Some(message), ledger);
                     }
                     Some("system") if message["subtype"] == "init" => {
-                        // An older CLI's resume starts its ledger from zero.
-                        if session.resumed && !restores_model_ledger(message["claude_code_version"].as_str()) {
+                        // An older CLI's resume starts its ledger from zero, once per process.
+                        if !session.received_init.swap(true, Ordering::Relaxed)
+                            && session.resumed
+                            && !restores_model_ledger(message["claude_code_version"].as_str())
+                        {
                             *lock(&session.ledger) = Some(Vec::new());
                         }
                     }

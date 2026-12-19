@@ -1469,9 +1469,7 @@ pub fn decide_message_dispatch(
             .extra
             .get("scheduledTaskId")
             .is_none_or(Value::is_null);
-    if thread["lineage"]["sideChat"] != json!(true)
-        && let Some(transfer) = super::fork_dispatch::pending_fork_transfer(connection, thread_id)?
-    {
+    if let Some(transfer) = super::fork_dispatch::pending_fork_transfer(connection, thread_id)? {
         if fresh_supersedes {
             return Err(Refusal(
                 "A fresh session can't start while a fork or merge is still being applied.".into(),
@@ -1508,6 +1506,13 @@ pub fn decide_message_dispatch(
         .unwrap_or_default()
         .to_owned();
     let fresh = command.extra.get("freshContext") == Some(&json!(true));
+    let merge_backs = super::fork_dispatch::pending_merge_backs(connection, thread_id)?;
+    super::fork_dispatch::refuse_mixed_merge_backs(thread_id, &merge_backs)?;
+    if fresh && !merge_backs.is_empty() {
+        return Err(Refusal(
+            "Send a message without /clear to apply the merged context first.".into(),
+        ));
+    }
     // Another provider continues from a handoff of what it has not seen; a fresh start needs none.
     if !fresh && str_field(&provider_thread, "providerInstanceId") != Some(instance_id.as_str()) {
         return super::switch::decide_switch_dispatch(
@@ -1572,6 +1577,32 @@ pub fn decide_message_dispatch(
         }
         provider_thread["updatedAt"] = json!(now);
     }
+    // The run consumes a pending merge-back as a handoff of the fork's rows.
+    let merge = if fresh {
+        None
+    } else {
+        let capabilities =
+            super::fork_dispatch::driver_capabilities(&instance_driver(settings, &instance_id))
+                .unwrap_or(Value::Null);
+        super::fork_dispatch::prepare_merge_back(
+            connection,
+            thread_id,
+            merge_backs,
+            &ids::run(thread_id, ordinal),
+            &provider_thread_id,
+            &instance_id,
+            &capabilities,
+            &now,
+        )?
+    };
+    if merge.is_some() {
+        if provider_thread["status"] != "error" {
+            provider_thread["status"] = json!("active");
+        }
+        if provider_thread["firstRunOrdinal"].is_null() {
+            provider_thread["firstRunOrdinal"] = json!(ordinal);
+        }
+    }
     let driver = str_field(&provider_thread, "driver").map(str::to_owned);
     let creation_source = enum_text(&command.creation_source).unwrap_or_else(|| "web".into());
     let start = RunStart {
@@ -1604,10 +1635,45 @@ pub fn decide_message_dispatch(
             &now,
             canonical_provider_thread(provider_thread),
         )
-        .driver(driver.as_deref())
+        // The handoff path writes the thread without its driver.
+        .driver(driver.as_deref().filter(|_| merge.is_none()))
         .instance(Some(&instance_id)),
     );
+    if let Some(merge) = &merge {
+        let tag = |event: Event| event.run(Some(&run)).instance(Some(&instance_id));
+        events.push(tag(Event::new(
+            thread_id,
+            "context-handoff.updated",
+            &now,
+            merge.handoff.clone(),
+        )));
+        let merge_id = str_field(&merge.transfer, "id").unwrap_or_default();
+        for superseded in &merge.superseded {
+            let mut payload = superseded.clone();
+            payload["status"] = json!("superseded");
+            payload["error"] = json!(format!("Superseded by merge-back transfer {merge_id}."));
+            payload["updatedAt"] = json!(now);
+            events.push(tag(Event::new(thread_id, "context-transfer.updated", &now, payload)));
+        }
+        let mut payload = merge.transfer.clone();
+        payload["targetProviderInstanceId"] = json!(instance_id);
+        payload["targetRunId"] = json!(run);
+        payload["status"] = json!("consumed");
+        payload["resolution"] = json!({
+            "strategy": "fork_delta_context",
+            "contextHandoffId": merge.handoff["id"],
+        });
+        payload["error"] = Value::Null;
+        payload["updatedAt"] = json!(now);
+        payload["consumedAt"] = json!(now);
+        events.push(tag(Event::new(thread_id, "context-transfer.updated", &now, payload)));
+    }
     let mut run_events = start.events(None);
+    if let Some(merge) = &merge
+        && let Some(created) = run_events.iter_mut().find(|e| e.kind == "run.created")
+    {
+        created.payload["contextHandoffId"] = merge.handoff["id"].clone();
+    }
     let trigger = json!({
         "createdBy": message_actor(command),
         "creationSource": creation_source,
@@ -1651,6 +1717,24 @@ pub fn decide_message_dispatch(
                 .run(Some(&run))
                 .node(Some(&node))
                 .instance(Some(&instance_id)),
+        );
+    }
+    if let Some(merge) = &merge {
+        events.push(
+            super::fork_dispatch::HandoffItem {
+                thread_id,
+                run: &run,
+                node: &node,
+                provider_thread_id: &provider_thread_id,
+                ordinal,
+                title: "Merge-back context",
+                handoff: &merge.handoff,
+                source_runs: &[&merge.source_run],
+                instance: &instance_id,
+                model: &model_selection["model"],
+                now: &now,
+            }
+            .event(),
         );
     }
     let mut message_events = start.message_events();
@@ -1900,6 +1984,11 @@ fn decide_queue_message(
     let thread_id = command.thread_id.as_str();
     let thread = super::mutations::load_thread(connection, thread_id)?;
     refuse_inactive_thread(&thread, thread_id)?;
+    if !super::fork_dispatch::pending_merge_backs(connection, thread_id)?.is_empty() {
+        return Err(Refusal(format!(
+            "Thread {thread_id} has a pending merge-back transfer; queued merge-back consumption is not implemented yet."
+        )));
+    }
     let fresh = command.extra.get("freshContext") == Some(&json!(true));
     let scheduled = command
         .extra
