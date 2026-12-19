@@ -2,7 +2,6 @@
 //! a centered `max-w-lg rounded-2xl` card with a title and description, and a footer with
 //! Cancel and Confirm.
 
-use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui_kit::{
@@ -17,12 +16,23 @@ pub struct Confirm {
     pub description: Option<SharedString>,
 }
 
-/// The footer buttons' focus. `visible` is `:focus-visible`: the ring shows once Tab moves focus,
-/// not when the dialog opens from a click.
+gpui_kit::actions!(confirm_dialog, [FocusOther]);
+
+const CONTEXT: &str = "ConfirmDialog";
+
+/// Tab inside the dialog: the window root binds Tab to its own focus traversal, which would
+/// leave the dialog, so a nearer context takes it.
+pub fn init(cx: &mut App) {
+    cx.bind_keys([
+        gpui_kit::KeyBinding::new("tab", FocusOther, Some(CONTEXT)),
+        gpui_kit::KeyBinding::new("shift-tab", FocusOther, Some(CONTEXT)),
+    ]);
+}
+
+/// The footer buttons' focus.
 pub struct ConfirmFocus {
     pub cancel: FocusHandle,
     pub confirm: FocusHandle,
-    visible: Rc<Cell<bool>>,
 }
 
 impl ConfirmFocus {
@@ -30,7 +40,6 @@ impl ConfirmFocus {
         Self {
             cancel: cx.focus_handle(),
             confirm: cx.focus_handle(),
-            visible: Rc::default(),
         }
     }
 }
@@ -110,12 +119,11 @@ pub fn render(
     let cancel_key = on_cancel.clone();
     let confirm_key = on_confirm.clone();
     let (cancel_focus, confirm_focus) = (focus.cancel.clone(), focus.confirm.clone());
-    let visible = focus.visible.clone();
+    let pressed_confirm = focus.confirm.clone();
     let ring = |button: gpui_kit::Stateful<gpui_kit::Div>, handle: &FocusHandle| {
-        let shows = focus.visible.get();
         button
             .track_focus(handle)
-            .focus(move |style| if shows { style.shadow(vec![focus_ring(theme)]) } else { style })
+            .focus_visible(|style| style.shadow(vec![focus_ring(theme)]))
     };
     div()
         .id("confirm-dialog")
@@ -132,22 +140,20 @@ pub fn render(
         })
         // The dialog keeps focus on its two buttons: Tab moves between them, Enter and Space
         // press the focused one, Escape cancels.
+        .key_context(CONTEXT)
+        .on_action(move |_: &FocusOther, window, cx| {
+            let next = if cancel_focus.is_focused(window) {
+                &confirm_focus
+            } else {
+                &cancel_focus
+            };
+            window.focus(next, cx);
+        })
         .on_key_down(move |event, window, cx| match event.keystroke.key.as_str() {
             "escape" => cancel_key(window, cx),
-            "tab" => {
-                visible.set(true);
-                let next = if cancel_focus.is_focused(window) {
-                    &confirm_focus
-                } else {
-                    &cancel_focus
-                };
-                window.focus(next, cx);
-                cx.stop_propagation();
-                window.refresh();
-            }
             "enter" | "space" => {
                 cx.stop_propagation();
-                if confirm_focus.is_focused(window) {
+                if pressed_confirm.is_focused(window) {
                     confirm_key(window, cx);
                 } else {
                     cancel_key(window, cx);
