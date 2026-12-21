@@ -7623,6 +7623,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "t3-device3d"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "rayon",
+ "serde_json",
+]
+
+[[package]]
 name = "t3-devices"
 version = "0.1.0"
 dependencies = [

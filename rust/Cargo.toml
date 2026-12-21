@@ -62,6 +62,12 @@ debug = false
 [profile.dev.package.t3-devices]
 opt-level = 3
 
+# The Device panel's software 3D renderer: per-pixel work, unusable unoptimized.
+[profile.dev.package.t3-device3d]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
 [profile.dev.package.fast_image_resize]
 opt-level = 3
 debug-assertions = false
