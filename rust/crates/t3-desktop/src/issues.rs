@@ -3649,15 +3649,20 @@ impl IssuesView {
                 .shadow(field_shadow(self.draft_focused, theme))
                 .text_sm()
                 .line_height(px(20.))
-                .child(
+                .child(crate::ui::resizable("issue-body-resize", (128., 254.), {
+                    let field = self.body_draft.clone();
                     // Small sizing pads the editor 8px by 2px; with 3px more it is the web's
                     // `px-[11px] py-[5px]`.
-                    Textarea::new(&self.body_draft)
-                        .appearance(false)
-                        .small()
-                        .px(px(3.))
-                        .py(px(3.)),
-                )
+                    move |height| {
+                        Textarea::new(&field)
+                            .appearance(false)
+                            .small()
+                            .px(px(3.))
+                            .py(px(3.))
+                            .when_some(height, Textarea::h)
+                            .into_any_element()
+                    }
+                }))
                 .into_any_element()
         };
         let cancel = {

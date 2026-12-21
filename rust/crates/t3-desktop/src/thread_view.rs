@@ -1130,6 +1130,8 @@ pub fn chat_markdown_style(theme: &Theme) -> gpui_kit::base::TextViewStyle {
     // No column rules: the web draws only row rules.
     // The kit sets tables a step smaller than the body; the web keeps them at 14px.
     let table_cell = StyleRefinement::default()
+        // `vertical-align: top`.
+        .justify_start()
         .py(px(7.2))
         .text_size(px(14.))
         .border_color(gpui_kit::transparent_black());

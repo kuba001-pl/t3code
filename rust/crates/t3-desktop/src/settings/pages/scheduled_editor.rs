@@ -2904,13 +2904,19 @@ pub fn render(
         .text_sm()
         .line_height(px(20.))
         .map(focus_ring(prompt_focused, theme))
-        .child(
-            Textarea::new(&prompt_state)
-                .appearance(false)
-                .small()
-                .px(px(3.))
-                .py(px(3.)),
-        );
+        .child(crate::ui::resizable(
+            "sched-prompt-resize",
+            (68., 254.),
+            move |height| {
+                Textarea::new(&prompt_state)
+                    .appearance(false)
+                    .small()
+                    .px(px(3.))
+                    .py(px(3.))
+                    .when_some(height, Textarea::h)
+                    .into_any_element()
+            },
+        ));
 
     let model = model_picker(view, &ctx, theme, cx);
     let schedule = schedule_section(view, &ctx, theme, window, cx);

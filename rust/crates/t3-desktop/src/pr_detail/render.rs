@@ -2539,12 +2539,17 @@ impl PrDetail {
                             .text_sm()
                             .line_height(px(20.))
                             // The field pads its own text; this sets it to the web's 10px by 4px.
-                            .child(
-                                Textarea::new(field)
-                                    .appearance(false)
-                                    .px(px(10.))
-                                    .py(px(4.)),
-                            ),
+                            .child(crate::ui::resizable("pr-comment-resize", (66., 254.), {
+                                let field = field.clone();
+                                move |height| {
+                                    Textarea::new(&field)
+                                        .appearance(false)
+                                        .px(px(10.))
+                                        .py(px(4.))
+                                        .when_some(height, Textarea::h)
+                                        .into_any_element()
+                                }
+                            })),
                     )
                     .child(footer),
             );

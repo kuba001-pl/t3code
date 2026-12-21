@@ -469,3 +469,130 @@ mod middle_truncate_tests {
         );
     }
 }
+
+/// A textarea's height once its corner was dragged (`textarea { resize: vertical }`).
+#[derive(Default)]
+struct ResizeState {
+    height: Option<f32>,
+    /// The pointer's y and the field's height when the drag began.
+    drag: Option<(f32, f32)>,
+    measured: std::rc::Rc<std::cell::Cell<f32>>,
+}
+
+const GRIP: Pixels = px(15.);
+
+/// A textarea with the browser's resize grip. `field` lays the textarea out at the height it is
+/// given, or at its content's height until the grip is dragged.
+pub fn resizable(
+    id: &'static str,
+    limits: (f32, f32),
+    field: impl FnOnce(Option<Pixels>) -> gpui_kit::AnyElement + 'static,
+) -> Resizable {
+    Resizable {
+        id,
+        limits,
+        field: Box::new(field),
+    }
+}
+
+type SizedField = Box<dyn FnOnce(Option<Pixels>) -> gpui_kit::AnyElement>;
+
+#[derive(gpui_kit::IntoElement)]
+pub struct Resizable {
+    id: &'static str,
+    limits: (f32, f32),
+    field: SizedField,
+}
+
+impl gpui_kit::RenderOnce for Resizable {
+    fn render(self, window: &mut gpui_kit::Window, cx: &mut App) -> impl gpui_kit::IntoElement {
+        let Self {
+            id,
+            limits: (min, max),
+            field,
+        } = self;
+        use gpui_kit::{InteractiveElement as _, MouseButton, MouseMoveEvent, MouseUpEvent};
+        let state = window.use_keyed_state(id, cx, |_, _| ResizeState::default());
+        let (height, dragging, measured) = {
+            let state = state.read(cx);
+            (state.height, state.drag.is_some(), state.measured.clone())
+        };
+        let follow = state.clone();
+        div()
+            .relative()
+            .child(field(height.map(px)))
+            .child(
+                gpui_kit::canvas(
+                    move |bounds, _, _| measured.set(bounds.size.height.into()),
+                    move |_, (), window, _| {
+                        if !dragging {
+                            return;
+                        }
+                        let moved = follow.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase.capture() {
+                                moved.update(cx, |state, cx| {
+                                    if event.pressed_button != Some(MouseButton::Left) {
+                                        state.drag = None;
+                                    } else if let Some((from, start)) = state.drag {
+                                        let height = start + f32::from(event.position.y) - from;
+                                        state.height = Some(height.clamp(min, max));
+                                    }
+                                    cx.notify();
+                                });
+                            }
+                        });
+                        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                            if phase.capture() {
+                                follow.update(cx, |state, cx| {
+                                    state.drag = None;
+                                    cx.notify();
+                                });
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .bottom_0()
+                    .size(GRIP)
+                    .cursor(gpui_kit::CursorStyle::ResizeUpDown)
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                        cx.stop_propagation();
+                        state.update(cx, |state, cx| {
+                            state.drag = Some((event.position.y.into(), state.measured.get()));
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        gpui_kit::canvas(
+                            |_, _, _| {},
+                            |bounds, (), window, _| {
+                                // Two diagonals, each with a light edge, as Chromium draws them.
+                                let at =
+                                    |x: f32, y: f32| bounds.origin + gpui_kit::point(px(x), px(y));
+                                for (color, shift) in
+                                    [(gpui_kit::black(), 0.), (gpui_kit::white(), 1.)]
+                                {
+                                    for start in [7.5, 11.25] {
+                                        let mut path = gpui_kit::PathBuilder::stroke(px(1.));
+                                        path.move_to(at(start + shift, 14.));
+                                        path.line_to(at(14., start + shift));
+                                        if let Ok(path) = path.build() {
+                                            window.paint_path(path, color.opacity(0.6));
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                        .size_full(),
+                    ),
+            )
+    }
+}
