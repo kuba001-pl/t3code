@@ -35,6 +35,9 @@ fn decode_upsert(payload: &Value) -> Result<Value, String> {
     for key in ["id", "commandId", "title", "prompt"] {
         trimmed(&mut input, key)?;
     }
+    if input["schedule"]["type"] == "interval" && input["schedule"].get("everyMs").is_none() {
+        return Err("Missing key\n  at [\"schedule\"][\"everyMs\"]".into());
+    }
     if input["schedule"]["type"] == "interval"
         && input["schedule"]["everyMs"]
             .as_f64()

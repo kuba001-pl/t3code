@@ -969,6 +969,7 @@ fn consume_mcp_approval_code(
     connection: &rusqlite::Connection,
     code: &str,
     access: &str,
+    peer_link: bool,
 ) -> Result<String, &'static str> {
     const UNKNOWN: &str = "That pairing code is unknown, expired, or already used.";
     const SCOPE: &str = "That pairing code cannot grant this access. It has not been used, so choose an access level it grants, or create a code with the standard scopes.";
@@ -986,7 +987,8 @@ fn consume_mcp_approval_code(
         parse_mcp_approval_code(code).map_or_else(|| code.to_owned(), |(_, code)| code)
     };
     let required = Value::from(mcp_client_scopes(access)).to_string();
-    let allowed = format!("{MCP_APPROVAL_SUBJECT_PREFIX}{access}");
+    let kind = if peer_link { "peer-link:" } else { "" };
+    let allowed = format!("{MCP_APPROVAL_SUBJECT_PREFIX}{kind}{access}");
     let now = crate::time::now_iso();
     let consumed: Option<(String, String)> = connection
         .query_row(
@@ -1134,10 +1136,11 @@ async fn approve(
                 return Err("Linking needs a plain pairing code, not an app approval code.".into());
             }
             let requested = access.clone();
+            let peer_link = authorization.client.peer_link;
             let inner = state.clone();
             let consumed = state
                 .write(move |connection| {
-                    let consumed = consume_mcp_approval_code(connection, &code, &requested);
+                    let consumed = consume_mcp_approval_code(connection, &code, &requested, peer_link);
                     if consumed.is_ok() {
                         inner.auth.notify_access_changed();
                     }

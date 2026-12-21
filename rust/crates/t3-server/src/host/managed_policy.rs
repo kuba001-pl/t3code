@@ -491,7 +491,7 @@ pub fn check_reachability(auth_policy: &str, host: Option<&str>) -> Result<(), S
 }
 
 /// `ManagedLimits.allowsRemoteClients`: anything off this machine may pair.
-fn allows_remote_clients(document: &Value) -> bool {
+pub fn allows_remote_clients(document: &Value) -> bool {
     document["limits"]["clients"]
         .as_array()
         .is_none_or(|clients| clients.iter().any(|client| client == "remote"))
@@ -577,6 +577,13 @@ pub fn ceiling_message(organization: &str, ceiling: &str) -> String {
         _ => "Full access",
     };
     format!("{organization} limits threads to {label}.")
+}
+
+/// `managedRuntimeModeDenial`: why `mode` is unavailable under the ceiling.
+pub fn runtime_mode_denial(mode: &str) -> Option<String> {
+    let (organization, ceiling) = runtime_mode_ceiling()?;
+    crate::mcp::tools::access::runtime_mode_above(mode, ceiling)
+        .then(|| ceiling_message(organization, ceiling))
 }
 
 /// Whether a refusal is `OrchestratorRuntimeModeAboveCeilingError`'s message.
