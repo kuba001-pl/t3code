@@ -282,6 +282,7 @@ fn session_args(
     native_id: &str,
     resume: bool,
     t3_mcp: bool,
+    tools: Option<&crate::mcp::sessions::McpTools>,
 ) -> Vec<String> {
     let mut args = stream_json_args();
     args.push("--thinking=adaptive".into());
@@ -314,10 +315,35 @@ fn session_args(
         args.push(format!("--session-id={native_id}"));
     }
     args.extend(["--thinking-display".into(), "summarized".into()]);
-    args.extend([
-        "--settings".into(),
-        r#"{"showThinkingSummaries":true}"#.into(),
-    ]);
+    // `claudeToolSwitchSettings`: the flag-settings layer outranks the user's and project's
+    // settings files, so skills and the agent's own servers switched off stay off.
+    let mut settings = Map::new();
+    if let Some(tools) = tools {
+        if !tools.disabled_skills.is_empty() {
+            settings.insert(
+                "skillOverrides".into(),
+                Value::Object(
+                    tools
+                        .disabled_skills
+                        .iter()
+                        .map(|name| (name.clone(), json!("off")))
+                        .collect(),
+                ),
+            );
+        }
+        if !tools.disabled_agent_mcp_servers.is_empty() {
+            settings.insert(
+                "deniedMcpServers".into(),
+                tools
+                    .disabled_agent_mcp_servers
+                    .iter()
+                    .map(|name| json!({"serverName": name}))
+                    .collect(),
+            );
+        }
+    }
+    settings.insert("showThinkingSummaries".into(), json!(true));
+    args.extend(["--settings".into(), Value::Object(settings).to_string()]);
     args
 }
 
@@ -829,6 +855,7 @@ async fn open_session(
         &native_id,
         resume,
         mcp_servers.is_some(),
+        prepared.as_ref().map(|(credential, _)| &credential.tools),
     );
     args.extend(base.launch_args.iter().cloned());
     let mut env = base.env.clone();
