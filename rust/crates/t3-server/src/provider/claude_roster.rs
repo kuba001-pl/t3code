@@ -93,6 +93,11 @@ impl Roster {
             || self.tombstones.contains(task_id)
     }
 
+    /// Its notification was replayed while no turn ran (`opaqueBackgroundTaskReplayTombstones`).
+    pub fn replayed(&self, task_id: &str) -> bool {
+        self.tombstones.contains(task_id)
+    }
+
     pub fn wake_eligible(&self, task_id: &str) -> bool {
         self.wake_eligible.contains(task_id)
     }

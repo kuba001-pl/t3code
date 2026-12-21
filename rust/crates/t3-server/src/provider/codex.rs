@@ -1690,6 +1690,7 @@ async fn run_turn(
                     .request("turn/interrupt", json!({"threadId": native_thread_id, "turnId": turn.ctx.native_turn_id}))
                     .await;
                 interrupt_lineage(&session, &native_thread_id).await;
+                terminate_terminals(&session, &native_thread_id, turn.terminals());
                 let pending: Vec<Pending> = lock(&active.pending).drain().map(|(_, p)| p).collect();
                 for request in pending {
                     let _ = client.respond(request.transport_id.clone(), codex_adapter::cancelled_result(&request)).await;
@@ -1705,6 +1706,7 @@ async fn run_turn(
                         .request("turn/interrupt", json!({"threadId": native_thread_id, "turnId": turn.ctx.native_turn_id}))
                         .await;
                     interrupt_lineage(&session, &native_thread_id).await;
+                    terminate_terminals(&session, &native_thread_id, turn.terminals());
                 }
             }
             () = lineage_wait => {
@@ -1945,6 +1947,60 @@ async fn interrupt_lineage(session: &Arc<CodexSession>, root_native_thread_id: &
             )
             .await;
     }
+}
+
+/// `terminateTrackedTerminals`: Codex keeps a stopped turn's commands running in their terminals
+/// unless each is ended. A terminal it did not end is looked up, as Node checks what is left.
+fn terminate_terminals(
+    session: &Arc<CodexSession>,
+    native_thread_id: &str,
+    processes: Vec<String>,
+) {
+    let session = session.clone();
+    let thread = native_thread_id.to_owned();
+    tokio::spawn(async move {
+        for process in processes {
+            let end = async {
+                let ended = session
+                    .client
+                    .request(
+                        "thread/backgroundTerminals/terminate",
+                        json!({"threadId": thread, "processId": process}),
+                    )
+                    .await?;
+                if ended["terminated"] == true {
+                    return Ok::<bool, super::acp::AcpError>(false);
+                }
+                let mut cursor = Value::Null;
+                loop {
+                    let mut request = json!({"threadId": thread});
+                    if !cursor.is_null() {
+                        request["cursor"] = cursor;
+                    }
+                    let page = session
+                        .client
+                        .request("thread/backgroundTerminals/list", request)
+                        .await?;
+                    let left = page["data"].as_array().is_some_and(|terminals| {
+                        terminals
+                            .iter()
+                            .any(|terminal| terminal["processId"] == process.as_str())
+                    });
+                    if left || page["nextCursor"].is_null() {
+                        return Ok(left);
+                    }
+                    cursor = page["nextCursor"].clone();
+                }
+            };
+            match tokio::time::timeout(Duration::from_secs(10), end).await {
+                Ok(Ok(false)) | Err(_) => {}
+                Ok(Ok(true)) => {
+                    eprintln!("codex: terminal {process} remained active after termination");
+                }
+                Ok(Err(error)) => eprintln!("codex: terminal {process} not ended: {error}"),
+            }
+        }
+    });
 }
 
 /// A native subagent's model, when no report named it yet (`registerSubagentThread`'s

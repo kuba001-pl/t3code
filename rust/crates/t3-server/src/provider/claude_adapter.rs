@@ -179,6 +179,11 @@ pub struct ClaudeTurn {
     steered_segments: Vec<Value>,
     /// Their ledger growth (`steeredLedgerUsage`); unknown once one segment's is.
     steered_ledger: Option<(i64, i64)>,
+    pub(crate) outcome: super::claude_outcome::Outcome,
+    /// Text still open is being cut off, not finished (`cutOffStreamedText`).
+    cutting_off: bool,
+    /// The last root reply's segment (`assistant.lastReply`).
+    last_reply: Option<String>,
 }
 
 struct StreamUsage {
@@ -478,7 +483,7 @@ fn merge_stream_usage(current: &Value, delta: &Value) -> Value {
     merged
 }
 
-fn native_ref(native_id: &str, strength: &str) -> Value {
+pub(crate) fn native_ref(native_id: &str, strength: &str) -> Value {
     json!({"driver": DRIVER, "nativeId": native_id, "strength": strength})
 }
 
@@ -639,6 +644,9 @@ impl ClaudeTurn {
             settled: false,
             steered_segments: Vec::new(),
             steered_ledger: Some((0, 0)),
+            outcome: super::claude_outcome::Outcome::default(),
+            cutting_off: false,
+            last_reply: None,
         }
     }
 
@@ -720,10 +728,6 @@ impl ClaudeTurn {
     /// Routes one stream-json message, replaying the subagent frames its task releases
     /// (`routeSdkMessage`).
     pub fn on_message(&mut self, message: &Value) -> Vec<Event> {
-        // Stop cuts the stream off: frames the CLI sends while closing are not the turn's.
-        if self.interrupted {
-            return Vec::new();
-        }
         self.subagents.note_nested(message);
         // The next tool round's request carries every notice held so far.
         if !self.settled
@@ -775,6 +779,11 @@ impl ClaudeTurn {
     }
 
     fn route_frame(&mut self, message: &Value, replayed: bool) -> Vec<Event> {
+        if !self.settled
+            && let Some(events) = self.on_condition(message)
+        {
+            return events;
+        }
         if message["type"] == "system" {
             match message["subtype"].as_str() {
                 Some("background_tasks_changed") => return self.on_roster_frame(message),
@@ -825,12 +834,22 @@ impl ClaudeTurn {
                 if let Some(uuid) = message["uuid"].as_str() {
                     self.native_message_cursor = Some(uuid.to_owned());
                 }
+                self.note_assistant_error(message);
+                let mut events = if message["message"]["model"] == "<synthetic>" {
+                    Vec::new()
+                } else {
+                    self.retry_recovered()
+                };
+                let text = root_text(&message["message"]);
+                if self.is_command_echo(message, &text) {
+                    return events;
+                }
                 let presentations = tool_presentations(message);
-                let mut events = self.on_assistant(
+                events.extend(self.on_assistant(
                     &message["message"],
                     message["uuid"].as_str(),
                     &presentations,
-                );
+                ));
                 // Tools Anthropic's API runs report in the reply itself.
                 events.extend(self.on_results(message));
                 events
@@ -923,7 +942,9 @@ impl ClaudeTurn {
                     usage: usage.clone(),
                     requested_at: Some(std::time::SystemTime::now()),
                 });
-                self.context_usage(&usage)
+                let mut events = self.retry_recovered();
+                events.extend(self.context_usage(&usage));
+                events
             }
             Some("message_delta") if !event["usage"].is_null() => {
                 let Some(stream) = self.stream_usage.as_mut() else {
@@ -1028,9 +1049,28 @@ impl ClaudeTurn {
         if snapshot["inputTokens"].as_i64().unwrap_or(0) <= 0 {
             return Vec::new();
         }
+        self.outcome.compaction_tokens = None;
         self.native_ref_strong = true;
         self.token_usage = Some(snapshot);
         vec![self.turn_event(self.provider_turn())]
+    }
+
+    /// The context size a compaction left (`emitContextUsage` with a count).
+    pub(crate) fn compacted_usage(&mut self, tokens: i64) -> Vec<Event> {
+        self.native_ref_strong = true;
+        self.token_usage = Some(json!({
+            "usedTokens": tokens,
+            "maxTokens": self.ctx.context_window.or(self.reported_window),
+            "updatedAt": now_iso(),
+        }));
+        vec![self.turn_event(self.provider_turn())]
+    }
+
+    /// The usage streamed before a compaction no longer measures the context.
+    pub(crate) fn forget_stream_usage(&mut self) {
+        if let Some(stream) = &mut self.stream_usage {
+            stream.usage = Value::Null;
+        }
     }
 
     fn on_assistant(
@@ -1056,6 +1096,7 @@ impl ClaudeTurn {
         let mut unstreamed = Vec::new();
         let mut streamed_any = false;
         // The snapshot's blocks complete before its usage is read; its tool calls start after.
+        self.last_reply = None;
         for block in message["content"].as_array().into_iter().flatten() {
             match block["type"].as_str() {
                 Some("text") if fresh => {
@@ -1075,6 +1116,7 @@ impl ClaudeTurn {
                         continue;
                     }
                     events.extend(self.write_segment(&key, true, Some(text)));
+                    self.last_reply = Some(key);
                 }
                 Some("thinking") => {
                     let kind = TextKind::Thinking;
@@ -1113,7 +1155,8 @@ impl ClaudeTurn {
             let snapshot = &message["usage"];
             match self.stream_usage.as_mut() {
                 Some(stream) if stream.message_id == message_id => {
-                    if message_input_tokens(&stream.usage) <= 0
+                    if !stream.usage.is_null()
+                        && message_input_tokens(&stream.usage) <= 0
                         && message_input_tokens(snapshot) > 0
                     {
                         let output = token_count(&snapshot["output_tokens"])
@@ -1154,6 +1197,14 @@ impl ClaudeTurn {
                     &Value::Null,
                 )
             });
+            // A permission request can start the call before its frame names and draws it.
+            if let Some(started) = self.tools.get_mut(&id).filter(|tool| !tool.completed) {
+                if started.presentation.is_null() {
+                    started.presentation = presentation;
+                    events.extend(self.tool_events(&id, "running"));
+                }
+                continue;
+            }
             if name == "TodoWrite" {
                 let steps = todo_steps(&block["input"]);
                 events.extend(self.plan_projection(&id, "todo_list", steps, ""));
@@ -1197,7 +1248,65 @@ impl ClaudeTurn {
                 completed: false,
             });
             events.extend(self.write_segment(uuid, true, Some(text)));
+            self.last_reply = Some(uuid.to_owned());
         }
+        events
+    }
+
+    /// The last reply again, as the run's answer so far or cut off (`publishAssistantArtifacts`).
+    fn republish_reply(&mut self, cut_off: bool) -> Vec<Event> {
+        let Some(key) = (if cut_off {
+            self.last_reply.take()
+        } else {
+            self.last_reply.clone()
+        }) else {
+            return Vec::new();
+        };
+        let cutting_off = std::mem::replace(&mut self.cutting_off, cut_off);
+        let mut events = self.write_segment(&key, true, None);
+        self.cutting_off = cutting_off;
+        if !cut_off && let Some(item) = events.last_mut() {
+            item.payload["phase"] = json!("final_answer");
+        }
+        events
+    }
+
+    /// Claude ended its native turn on this reply; the run goes on only for a steer.
+    pub(crate) fn answer_so_far(&mut self) -> Vec<Event> {
+        self.republish_reply(false)
+    }
+
+    /// Starts the call a permission request names, before its assistant frame arrives.
+    fn start_requested_tool(&mut self, id: &str, request: &Value) -> Vec<Event> {
+        let name = request["tool_name"].as_str().unwrap_or_default();
+        if name == "Agent" || self.tools.contains_key(id) {
+            if name == "Agent" {
+                self.remember_launch(id, &request["input"], None);
+            }
+            return Vec::new();
+        }
+        if self.subagents.tool_calls.contains_key(id) {
+            return Vec::new();
+        }
+        let tool = Tool {
+            name: name.to_owned(),
+            input: request["input"].clone(),
+            started_at: now_iso(),
+            completed: false,
+            presentation: Value::Null,
+            output: ToolOutput::default(),
+            non_execution_kind: None,
+            child: None,
+        };
+        self.tools.insert(id.to_owned(), tool);
+        self.tool_events(id, "running")
+    }
+
+    /// The call a permission request is about, for requests that show no card.
+    pub(crate) fn on_requested_tool(&mut self, request: &Value) -> Vec<Event> {
+        let mut events = self.close_text_segments();
+        let id = request["tool_use_id"].as_str().unwrap_or_default();
+        events.extend(self.start_requested_tool(id, request));
         events
     }
 
@@ -1434,7 +1543,7 @@ impl ClaudeTurn {
     }
 
     fn write_segment(&mut self, key: &str, completed: bool, text: Option<String>) -> Vec<Event> {
-        let cut_off = completed && self.interrupted;
+        let cut_off = completed && self.cutting_off;
         let Some(segment) = self.segments.iter_mut().find(|s| s.key == key) else {
             return Vec::new();
         };
@@ -1444,6 +1553,9 @@ impl ClaudeTurn {
         segment.dirty = false;
         segment.completed = completed;
         let kind = segment.kind;
+        if kind == TextKind::Text {
+            self.outcome.emitted = true;
+        }
         let started_at = segment.started_at.clone();
         let text = segment.text.clone();
         let now = now_iso();
@@ -1559,6 +1671,7 @@ impl ClaudeTurn {
         let input = request["input"].clone();
         let (_, kind) = classify(tool_name);
         let mut events = self.close_text_segments();
+        events.extend(self.start_requested_tool(&tool_use_id, request));
         let now = now_iso();
         let provider_turn_id = self.ctx.provider_turn_id();
         let request_id = ids::runtime_request(DRIVER, &provider_turn_id, &tool_use_id);
@@ -1684,6 +1797,7 @@ impl ClaudeTurn {
             .to_owned();
         let input = request["input"].clone();
         let mut events = self.close_text_segments();
+        events.extend(self.start_requested_tool(&tool_use_id, request));
         let now = now_iso();
         let provider_turn_id = self.ctx.provider_turn_id();
         let request_id = ids::runtime_request(DRIVER, &provider_turn_id, &tool_use_id);
@@ -1890,14 +2004,19 @@ impl ClaudeTurn {
             .stream_usage
             .as_ref()
             .map(|stream| stream.usage.clone())
+            .filter(|usage| !usage.is_null())
         else {
-            return Vec::new();
+            return self
+                .outcome
+                .compaction_tokens
+                .map_or_else(Vec::new, |tokens| self.compacted_usage(tokens));
         };
         self.context_usage(&usage)
     }
 
     /// A result whose usage joins the steered segments (`absorbHeldResult`).
     pub fn absorb_segment(&mut self, result: &Value, ledger: Option<(i64, i64)>) {
+        self.absorb_fallback();
         self.steered_segments.push(result["usage"].clone());
         self.steered_ledger = add_ledger(self.steered_ledger, ledger);
     }
@@ -1905,11 +2024,13 @@ impl ClaudeTurn {
     /// The result of a segment a steer aborted: its streamed reply is cut off.
     pub fn steer_abort(&mut self, result: &Value, ledger: Option<(i64, i64)>) -> Vec<Event> {
         let events = if result["terminal_reason"] == "aborted_streaming" {
-            let interrupted = std::mem::replace(&mut self.interrupted, true);
-            let events = self.close_text_segments();
-            self.interrupted = interrupted;
+            let cutting_off = std::mem::replace(&mut self.cutting_off, true);
+            let mut events = self.close_text_segments();
+            self.cutting_off = cutting_off;
+            events.extend(self.republish_reply(true));
             events
         } else {
+            self.last_reply = None;
             Vec::new()
         };
         self.absorb_segment(result, ledger);
@@ -1919,29 +2040,7 @@ impl ClaudeTurn {
     /// A `system_notice` row on the turn.
     pub fn notice(&self, key: &str, text: &str) -> Event {
         let native_id = format!("{key}:{}", self.ctx.provider_turn_id());
-        let now = now_iso();
-        self.event(
-            "turn-item.updated",
-            Some(&self.ctx.root_node_id),
-            json!({
-                "id": turn_item_id(&native_id),
-                "threadId": self.ctx.thread_id,
-                "runId": self.ctx.run_id,
-                "nodeId": self.ctx.root_node_id,
-                "providerThreadId": self.ctx.provider_thread_id,
-                "providerTurnId": self.ctx.provider_turn_id(),
-                "nativeItemRef": native_ref(&native_id, "weak"),
-                "parentItemId": null,
-                "ordinal": 0,
-                "type": "system_notice",
-                "status": "completed",
-                "title": text,
-                "message": text,
-                "startedAt": now,
-                "completedAt": now,
-                "updatedAt": now,
-            }),
-        )
+        self.notice_item(&native_id, "weak", text, text)
     }
 
     pub fn finish(
@@ -1950,23 +2049,39 @@ impl ClaudeTurn {
         result: Option<&Value>,
         ledger: Option<(i64, i64)>,
     ) -> Vec<Event> {
+        self.cutting_off = status != "completed";
         let mut events = self.close_text_segments();
-        if status != "completed" {
-            let open: Vec<String> = self
-                .tools
-                .iter()
-                .filter(|(_, tool)| !tool.completed)
-                .map(|(id, _)| id.clone())
-                .collect();
-            let stopped = if status == "interrupted" {
-                "interrupted"
-            } else {
-                status
-            };
-            for id in open {
-                events.extend(self.tool_events(&id, stopped));
-            }
+        events.extend(self.end_compaction(status, result));
+        // A call with no result by the end of a finished turn never ran.
+        let ended = if status == "completed" {
+            "failed"
+        } else {
+            status
+        };
+        let mut open: Vec<(String, String)> = self
+            .tools
+            .iter()
+            .filter(|(_, tool)| !tool.completed)
+            .map(|(id, tool)| (tool.started_at.clone(), id.clone()))
+            .collect();
+        open.sort();
+        for (_, id) in open {
+            events.extend(self.tool_events(&id, ended));
         }
+        if let Some((id, text)) = self.take_fallback() {
+            self.segments.push(Segment {
+                key: id.clone(),
+                kind: TextKind::Text,
+                message_id: id.clone(),
+                started_at: self.turn_started_at.clone(),
+                text: String::new(),
+                dirty: false,
+                completed: false,
+            });
+            self.cutting_off = false;
+            events.extend(self.write_segment(&id, true, Some(text)));
+        }
+        events.extend(self.end_retry(status));
         let completed_at = now_iso();
         let mut turn = self.provider_turn();
         if let Value::Object(turn) = &mut turn {
@@ -1994,6 +2109,20 @@ impl ClaudeTurn {
         );
         events.push(self.turn_event(turn));
         events
+    }
+}
+
+/// `textFromClaudeContent`.
+fn root_text(message: &Value) -> String {
+    match &message["content"] {
+        Value::String(text) => text.clone(),
+        content => content
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str())
+            .collect(),
     }
 }
 

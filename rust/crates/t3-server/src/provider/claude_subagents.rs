@@ -385,6 +385,9 @@ impl Registry {
         if !evidence {
             return (false, false);
         }
+        if super::claude_echo::is_root_turn_frame(message) {
+            self.wake.absorbed = false;
+        }
         if notification && let Some(summary) = message["summary"].as_str().filter(|s| !s.is_empty())
         {
             self.wake.detail = Some(summary.to_owned());

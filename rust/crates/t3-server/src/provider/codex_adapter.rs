@@ -241,6 +241,8 @@ pub struct CodexTurn {
     texts: Vec<(String, Text)>,
     /// Tool items still running, with their last turn item and node.
     open_tools: HashMap<String, (Value, Value)>,
+    /// The terminal each command runs in, by item id.
+    processes: HashMap<String, String>,
     plan: Option<(String, String, Option<Value>)>,
     /// Proposed plan ids by native item (`resolvePlanId`).
     proposed_plans: HashMap<String, String>,
@@ -307,6 +309,7 @@ impl CodexTurn {
             file_changes: HashMap::new(),
             texts: Vec::new(),
             open_tools: HashMap::new(),
+            processes: HashMap::new(),
             plan: None,
             proposed_plans: HashMap::new(),
             turn_token_usage: Value::Null,
@@ -523,6 +526,14 @@ impl CodexTurn {
                 },
             )),
         }
+    }
+
+    /// The process ids of the turn's running commands (`collectTrackedTerminals`).
+    pub fn terminals(&self) -> Vec<String> {
+        self.open_tools
+            .keys()
+            .filter_map(|id| self.processes.get(id).cloned())
+            .collect()
     }
 
     /// Emits every assistant and reasoning text with deltas since its last update.
@@ -760,27 +771,32 @@ impl CodexTurn {
                 }
                 events
             }
-            "commandExecution" => self.tool_item(&id, item, |turn, status| {
-                let mut extra = Map::new();
-                if item["status"] == "declined" {
-                    extra.insert("toolNonExecutionKind".into(), json!("declined"));
+            "commandExecution" => {
+                if let Some(process) = item["processId"].as_str() {
+                    self.processes.insert(id.clone(), process.to_owned());
                 }
-                extra.insert("type".into(), json!("command_execution"));
-                extra.insert("input".into(), item["command"].clone());
-                if !item["aggregatedOutput"].is_null() {
-                    extra.insert("output".into(), item["aggregatedOutput"].clone());
-                }
-                if !item["exitCode"].is_null() {
-                    extra.insert("exitCode".into(), item["exitCode"].clone());
-                }
-                let _ = status;
-                // Matches the continuation offered when it completes after the turn; a
-                // subagent's command wakes no one.
-                if !turn.ctx.child {
-                    extra.insert("completionWake".into(), json!("always"));
-                }
-                Some(Value::Object(extra))
-            }),
+                self.tool_item(&id, item, |turn, status| {
+                    let mut extra = Map::new();
+                    if item["status"] == "declined" {
+                        extra.insert("toolNonExecutionKind".into(), json!("declined"));
+                    }
+                    extra.insert("type".into(), json!("command_execution"));
+                    extra.insert("input".into(), item["command"].clone());
+                    if !item["aggregatedOutput"].is_null() {
+                        extra.insert("output".into(), item["aggregatedOutput"].clone());
+                    }
+                    if !item["exitCode"].is_null() {
+                        extra.insert("exitCode".into(), item["exitCode"].clone());
+                    }
+                    let _ = status;
+                    // Matches the continuation offered when it completes after the turn; a
+                    // subagent's command wakes no one.
+                    if !turn.ctx.child {
+                        extra.insert("completionWake".into(), json!("always"));
+                    }
+                    Some(Value::Object(extra))
+                })
+            }
             "fileChange" => {
                 let changes = item["changes"].as_array().cloned().unwrap_or_default();
                 let kinds = self.file_changes.entry(id.clone()).or_default();
@@ -988,25 +1004,35 @@ impl CodexTurn {
                 json!({"id": format!("step-{}", index + 1), "text": text, "status": status})
             })
             .collect();
-        let completed = !steps.is_empty() && steps.iter().all(|s| s["status"] == "completed");
+        let explanation = params["explanation"]
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
         let node_id = node_id(&native_id);
-        let plan = json!({
+        let mut plan = json!({
             "id": plan_id,
             "threadId": self.ctx.thread_id,
             "runId": self.run_json(),
             "nodeId": node_id,
-            "status": if completed { "completed" } else { "active" },
+            "status": "active",
             "kind": "todo_list",
             "steps": steps,
         });
+        if let Some(explanation) = explanation {
+            plan["explanation"] = json!(explanation);
+        }
         let stamped = with_plan_step_durations(&plan, previous.as_ref(), &now);
-        let status = if completed { "completed" } else { "running" };
-        let completed_at = if completed { json!(now) } else { Value::Null };
+        let mut extra = json!({"type": "todo_list", "planId": plan_id, "steps": plan["steps"]});
+        if let Some(explanation) = explanation {
+            extra["explanation"] = json!(explanation);
+        }
+        // Each update is a whole snapshot; nothing later completes the item.
+        let completed_at = json!(now);
         let node = self.base_node(
             &native_id,
             &node_id,
             "todo_list",
-            status,
+            "completed",
             &started_at,
             &completed_at,
         );
@@ -1014,11 +1040,11 @@ impl CodexTurn {
             &native_id,
             &turn_item_id(&native_id),
             &node_id,
-            status,
+            "completed",
             &started_at,
             &completed_at,
             &now,
-            json!({"type": "todo_list", "planId": plan_id, "steps": plan["steps"]}),
+            extra,
         );
         self.plan = Some((plan_id, started_at, Some(stamped.clone())));
         vec![
@@ -1286,28 +1312,6 @@ impl CodexTurn {
                 events.extend(self.write_text(&key, status != "interrupted", None));
             }
         }
-        if status != "completed" {
-            let now = now_iso();
-            let tools: Vec<(Value, Value)> = self.open_tools.drain().map(|(_, v)| v).collect();
-            let stopped = if status == "interrupted" {
-                "interrupted"
-            } else {
-                status
-            };
-            for (mut node, mut item) in tools {
-                node["status"] = json!(stopped);
-                node["completedAt"] = json!(now);
-                item["status"] = json!(stopped);
-                item["completedAt"] = json!(now);
-                item["updatedAt"] = json!(now);
-                if let Value::Object(item) = &mut item {
-                    item.remove("completionWake");
-                }
-                let node_id = node["id"].as_str().map(str::to_owned);
-                events.push(self.event("node.updated", node_id.as_deref(), node));
-                events.push(self.event("turn-item.updated", node_id.as_deref(), item));
-            }
-        }
         let mut turn = self.provider_turn();
         turn["status"] = json!(status);
         turn["completedAt"] = json!(completed_at);
@@ -1316,6 +1320,38 @@ impl CodexTurn {
             turn["model"] = json!(model);
         }
         events.push(self.turn_event(turn));
+        // Open calls end after the turn that ran them (`finalizeCodexTurn`). A finished turn leaves
+        // its commands and persistent tools running.
+        let now = now_iso();
+        let stopped = if status == "completed" {
+            "cancelled"
+        } else {
+            status
+        };
+        let mut tools: Vec<(String, (Value, Value))> = self.open_tools.drain().collect();
+        tools.sort_by(|(_, (left, _)), (_, (right, _))| {
+            left["startedAt"].as_str().cmp(&right["startedAt"].as_str())
+        });
+        for (id, (mut node, mut item)) in tools {
+            if status == "completed"
+                && (!matches!(item["type"].as_str(), Some("dynamic_tool" | "web_search"))
+                    || item["input"]["persistent"] == true)
+            {
+                self.open_tools.insert(id, (node, item));
+                continue;
+            }
+            node["status"] = json!(stopped);
+            node["completedAt"] = json!(now);
+            item["status"] = json!(stopped);
+            item["completedAt"] = json!(now);
+            item["updatedAt"] = json!(now);
+            if let Value::Object(item) = &mut item {
+                item.remove("completionWake");
+            }
+            let node_id = node["id"].as_str().map(str::to_owned);
+            events.push(self.event("node.updated", node_id.as_deref(), node));
+            events.push(self.event("turn-item.updated", node_id.as_deref(), item));
+        }
         events
     }
 }
