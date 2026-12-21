@@ -601,6 +601,15 @@ fn run(
             })
             .detach();
         }
+        // `sched-new`, `sched-template <index|title>`, `sched-edit <title>`,
+        // `sched-deliveries <title>`, `sched-save`, `sched-close`.
+        verb if verb.starts_with("sched-") => {
+            let settings = workspace.settings.clone().ok_or("settings closed")?;
+            let verb = verb.trim_start_matches("sched-").to_owned();
+            settings.update(cx, |settings, cx| {
+                crate::settings::scheduled_automation(settings, &verb, rest, cx)
+            })?;
+        }
         "settings-search" => {
             let settings = workspace.settings.clone().ok_or("settings closed")?;
             settings.update(cx, |settings, cx| settings.set_search(rest, window, cx));
