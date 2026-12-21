@@ -352,10 +352,7 @@ impl RightPanel {
             return Some(panel.clone());
         }
         let reference = surface.pull_request_ref()?;
-        let thread_id = match &self.session.read(cx).selection {
-            Selection::Thread(id) => Some(id.clone()),
-            _ => None,
-        };
+        let thread_id = self.session.read(cx).surface_thread_id();
         let session = self.session.clone();
         let panel = cx.new(|cx| {
             let mut panel = PrDetail::new(session, reference, None, thread_id, window, cx);
@@ -441,13 +438,9 @@ impl RightPanel {
         }
     }
 
-    /// The thread whose panel shows: a thread, or a draft's project.
+    /// The thread whose panel shows: a thread, or the thread a draft becomes.
     fn thread_key(&self, cx: &App) -> Option<String> {
-        match &self.session.read(cx).selection {
-            Selection::Thread(id) => Some(id.clone()),
-            Selection::Draft(project) => Some(format!("draft:{project}")),
-            Selection::None => None,
-        }
+        self.session.read(cx).surface_thread_id()
     }
 
     fn state(&self, cx: &App) -> Option<&PanelState> {
@@ -824,9 +817,7 @@ impl RightPanel {
 
     fn available(&self, action: &Action, cx: &App) -> bool {
         match action.surface {
-            Some(Launch::Device) => {
-                matches!(self.session.read(cx).selection, Selection::Thread(_))
-            }
+            Some(Launch::Device) => self.session.read(cx).surface_thread_id().is_some(),
             Some(Launch::Diff) => true,
             Some(Launch::Files) => self.files.read(cx).workspace(cx).is_some(),
             Some(Launch::Terminal) => self.terminal.read(cx).available(cx),

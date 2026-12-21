@@ -136,6 +136,9 @@ pub struct Session {
     /// Bumped whenever `providers` or `environment_label` change.
     pub config_version: u64,
     pub selection: Selection,
+    /// The thread a draft becomes on its first send, so its terminal and device sessions
+    /// carry over (`draftThread.threadId`).
+    draft_thread_id: ThreadId,
     pub page: Page,
     pub thread: Entity<ThreadModel>,
     /// The permission mode a new thread starts in (the draft's "Full access" control).
@@ -235,6 +238,7 @@ impl Session {
             shell_version: 0,
             config_version: 0,
             selection: Selection::None,
+            draft_thread_id: new_id(),
             page: Page::Chat,
             thread,
             draft_runtime_mode: RuntimeMode::FullAccess,
@@ -711,11 +715,23 @@ impl Session {
 
     pub fn start_draft(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
         self.page = Page::Chat;
+        if self.selection != Selection::Draft(project_id.clone()) {
+            self.draft_thread_id = new_id();
+        }
         self.selection = Selection::Draft(project_id);
         self.notice = None;
         self.thread.update(cx, ThreadModel::close);
         cx.emit(SelectionChanged);
         cx.notify();
+    }
+
+    /// The open thread, or the thread the open draft will become.
+    pub fn surface_thread_id(&self) -> Option<ThreadId> {
+        match &self.selection {
+            Selection::Thread(id) => Some(id.clone()),
+            Selection::Draft(_) => Some(self.draft_thread_id.clone()),
+            Selection::None => None,
+        }
     }
 
     /// The project for a new thread: the open thread's, else the first listed.
@@ -838,7 +854,7 @@ impl Session {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let thread_id = new_id();
+        let thread_id = self.draft_thread_id.clone();
         let title = crate::chips::title_seed(&text);
         let mut message_extra = Extra::new();
         if let Some(context) = context {
@@ -876,6 +892,11 @@ impl Session {
             let _ = this.update(cx, |this, cx| {
                 this.thread
                     .update(cx, |thread, cx| thread.set_busy(false, cx));
+                if let Some(Ok(launched)) = &result
+                    && this.draft_thread_id == launched.thread_id
+                {
+                    this.draft_thread_id = new_id();
+                }
                 match result {
                     // Open the new thread only if the user is still on the draft that made it.
                     Some(Ok(launched)) if this.selection == draft => {
