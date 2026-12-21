@@ -572,7 +572,7 @@ fn latest_unheld(runs: &[Value]) -> Option<&Value> {
 }
 
 /// `latestRestartContinuation`: a cut run continues as the run that names it.
-pub(super) fn restart_continuation<'a>(runs: &'a [Value], run: &'a Value) -> &'a Value {
+pub(crate) fn restart_continuation<'a>(runs: &'a [Value], run: &'a Value) -> &'a Value {
     let mut current = run;
     for _ in 0..runs.len() {
         match runs
@@ -627,26 +627,87 @@ pub async fn wait(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
         }
         Some(ms) => ms as u64,
     };
-    let requested = str_field(args, "runId").map(str::to_owned);
+    let requested = str_field(args, "runId");
+    let waited = wait_for_run(
+        state,
+        &thread_id,
+        requested,
+        &WaitOptions {
+            until_output: args["untilOutput"] == true,
+            until_delegated: args["untilDelegatedWorkSettled"] == true,
+            timeout_ms,
+        },
+    )
+    .await?;
+    let Some(run) = &waited.run else {
+        return ok(json!({
+            "threadId": thread_id, "runId": null, "status": "idle", "timedOut": false,
+        }));
+    };
+    let status = run_outcome(run);
+    let mut result = Map::new();
+    result.insert("threadId".into(), json!(thread_id));
+    result.insert("runId".into(), run["id"].clone());
+    result.insert("status".into(), status.clone());
+    result.insert("timedOut".into(), json!(waited.timed_out));
+    if waited.timed_out
+        && status != "waiting"
+        && wakes_caller(state, caller, &thread_id, run).await?
+    {
+        result.insert("next".into(), json!(RUNNING_TASK_NEXT));
+    }
+    if let Some(answer) = &waited.result_run {
+        result.insert(
+            "resultRun".into(),
+            json!({"runId": answer["id"], "status": run_outcome(answer)}),
+        );
+    }
+    if let Some(output) = run.get("output").filter(|o| !o.is_null()) {
+        result.insert("output".into(), output["value"].clone());
+    }
+    ok(Value::Object(result))
+}
+
+/// What [`wait_for_run`] waits for besides the run's end.
+pub(crate) struct WaitOptions {
+    pub until_output: bool,
+    pub until_delegated: bool,
+    pub timeout_ms: u64,
+}
+
+/// `ThreadManagementWaitResult`: no run when the thread has none.
+#[derive(Default)]
+pub(crate) struct Waited {
+    pub run: Option<Value>,
+    pub timed_out: bool,
+    pub result_run: Option<Value>,
+}
+
+/// `ThreadManagementService.waitForThread`.
+pub(crate) async fn wait_for_run(
+    state: &SharedState,
+    thread_id: &str,
+    requested: Option<&str>,
+    options: &WaitOptions,
+) -> Result<Waited, Value> {
     // Subscribed before the first read, so an update between them still wakes the wait.
     let mut updates = state.orchestrator.engine.subscribe();
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(options.timeout_ms);
     let mut target: Option<String> = None;
     let mut anchor_ordinal = 0;
-    let until_delegated = args["untilDelegatedWorkSettled"] == true;
     loop {
         let runs = rows(
             state,
             "SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ?1",
-            &thread_id,
+            thread_id,
         )
         .await?;
         if target.is_none() {
-            let selected = match &requested {
-                Some(id) => runs.iter().find(|run| run["id"] == id.as_str()),
+            let selected = match requested {
+                Some(id) => runs.iter().find(|run| run["id"] == *id),
                 None => latest_unheld(&runs),
             };
-            match (selected, &requested) {
+            match (selected, requested) {
                 (None, Some(id)) => {
                     return Err(failure(
                         "run_not_found",
@@ -654,9 +715,7 @@ pub async fn wait(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
                     ));
                 }
                 (None, None) => {
-                    return ok(json!({
-                        "threadId": thread_id, "runId": null, "status": "idle", "timedOut": false,
-                    }));
+                    return Ok(Waited::default());
                 }
                 (Some(run), _) => {
                     target = run["id"].as_str().map(str::to_owned);
@@ -691,20 +750,20 @@ pub async fn wait(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
         };
         target = current["id"].as_str().map(str::to_owned);
         let run = restart_continuation(&runs, &current).clone();
-        let owes_output = args["untilOutput"] == true
+        let owes_output = options.until_output
             && run["status"] == "completed"
             && run.get("outputSchema").is_some_and(|s| !s.is_null())
             && run.get("output").is_none_or(Value::is_null);
         let mut settled = terminal(run["status"].as_str().unwrap_or_default()) && !owes_output;
         let mut result_run = None;
-        if settled && until_delegated {
+        if settled && options.until_delegated {
             if requested.is_some()
                 && run["startedAt"].is_null()
                 && run.get("restartContinuationOfRunId").is_none()
             {
                 result_run = Some(run.clone());
             } else {
-                let (id, named) = (thread_id.clone(), requested.is_some());
+                let (id, named) = (thread_id.to_owned(), requested.is_some());
                 result_run = state
                     .read(move |connection| {
                         Ok(delegated_work_result(
@@ -722,28 +781,11 @@ pub async fn wait(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
         }
         let now = tokio::time::Instant::now();
         if settled || now >= deadline {
-            let status = run_outcome(&run);
-            let mut result = Map::new();
-            result.insert("threadId".into(), json!(thread_id));
-            result.insert("runId".into(), run["id"].clone());
-            result.insert("status".into(), status.clone());
-            result.insert("timedOut".into(), json!(!settled));
-            if !settled
-                && status != "waiting"
-                && wakes_caller(state, caller, &thread_id, &run).await?
-            {
-                result.insert("next".into(), json!(RUNNING_TASK_NEXT));
-            }
-            if let Some(answer) = &result_run {
-                result.insert(
-                    "resultRun".into(),
-                    json!({"runId": answer["id"], "status": run_outcome(answer)}),
-                );
-            }
-            if let Some(output) = run.get("output").filter(|o| !o.is_null()) {
-                result.insert("output".into(), output["value"].clone());
-            }
-            return ok(Value::Object(result));
+            return Ok(Waited {
+                run: Some(run),
+                timed_out: !settled,
+                result_run,
+            });
         }
         // Wake on this thread's next commit, or at the deadline.
         let _ = tokio::time::timeout_at(deadline, async {

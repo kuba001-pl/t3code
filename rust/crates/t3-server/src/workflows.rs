@@ -1,18 +1,22 @@
 //! The `workflows.*` RPCs (`ws.ts`) behind the Labs switch (`WorkflowRuntime.gate`).
 //!
-//! Node evaluates definition files as TypeScript modules and runs them on its workflow engine.
-//! This server cannot evaluate them, so it serves the two states that need no engine: off, and on
-//! with no definition that loads (`Workflows.disabled`). A definition file is listed with a
-//! problem saying it does not run here.
+//! T3's own engine runs definitions, in a Node process of its own (`workflow_worker`), and these
+//! RPCs go to it. This module decides when that process is needed and answers the two states that
+//! need no engine itself: off, and on with nothing to run (`Workflows.disabled`). So Node never
+//! starts on a server that uses no workflow.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use regex::Regex;
 use serde_json::{Value, json};
+use t3_protocol::rpc::Exit;
 
 use crate::SharedState;
 use crate::auth::Session;
 use crate::rpc::Reply;
+use crate::workflow_worker::{Phase, RETRY, Worker};
 use crate::workspace::wire::{die, fail, require, success};
 
 const READ: &str = "orchestration:read";
@@ -24,7 +28,8 @@ const OFF: &str = "Workflows are off on this server. Turn them on in its Setting
 const NONE_DEFINED: &str =
     "This server defines no workflows yet. Add a file to the workflows folder of its T3 home.";
 const NAMING: &str = "Name the file with letters, digits, dashes, underscores and dots, ending in .ts: for example release.ts.";
-const UNRUNNABLE: &str = "This server cannot run workflow definitions yet.";
+/// How long a change in the folder settles before it is looked at (`RELOAD_SETTLE`).
+const SETTLE: Duration = Duration::from_millis(300);
 
 fn definition_file(name: &str) -> bool {
     static PATTERN: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
@@ -83,21 +88,99 @@ pub async fn ensure_folder(state: &SharedState) {
     }
 }
 
-/// Keeps the folder there whenever the switch turns on, as each turn runs `make` again.
+/// Whether there is anything for the engine to do: a definition, or a run kept from before.
+async fn needed(state: &SharedState) -> bool {
+    if !enabled(state) {
+        return false;
+    }
+    if entries(&location(state))
+        .await
+        .iter()
+        .any(|name| definition_file(name))
+    {
+        return true;
+    }
+    state
+        .read(|connection| {
+            connection.query_row("SELECT EXISTS(SELECT 1 FROM workflow_runs)", [], |row| {
+                row.get(0)
+            })
+        })
+        .await
+        .unwrap_or(true)
+}
+
+/// The engine, started when it is needed. Once up it stays up while workflows are on, as T3's
+/// does, so removing the last definition does not take its history away.
+async fn engine(state: &SharedState) -> Phase {
+    let phase = state.workflows.watch().borrow().clone();
+    let up = matches!(&phase, Phase::Running(worker) if worker.is_alive());
+    let wanted = enabled(state) && (up || needed(state).await);
+    state.workflows.settle(state, wanted).await
+}
+
+/// Starts and stops the engine as the switch turns and the folder fills, and brings it back when
+/// it ends by itself.
 pub fn start(state: &SharedState) {
     let state = state.clone();
     let mut changes = state.host.settings.subscribe();
     tokio::spawn(async move {
-        ensure_folder(&state).await;
         loop {
-            match changes.recv().await {
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    ensure_folder(&state).await;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            ensure_folder(&state).await;
+            let phase = engine(&state).await;
+            // Only an idle switched-on server needs to hear about the first definition file: a
+            // running engine watches the folder itself.
+            let mut folder = match (&phase, enabled(&state)) {
+                (Phase::Idle, true) => watch_folder(&location(&state).directory),
+                _ => None,
+            };
+            // A file may have arrived before the watch did.
+            if folder.is_some() && needed(&state).await {
+                continue;
+            }
+            tokio::select! {
+                changed = changes.recv() => match changed {
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // Turned off, it is stopped instead: told too, it would answer its
+                        // watchers a second time.
+                        if enabled(&state) {
+                            state.workflows.settings_changed(&state);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                },
+                () = async {
+                    match folder.as_mut() {
+                        Some((_, events)) => { events.recv().await; }
+                        None => std::future::pending().await,
+                    }
+                } => tokio::time::sleep(SETTLE).await,
+                () = state.workflows.ended() => tokio::time::sleep(Duration::from_secs(1)).await,
+                () = tokio::time::sleep(RETRY), if matches!(phase, Phase::Failed(..))
+                    || (folder.is_none() && enabled(&state) && matches!(phase, Phase::Idle)) => {}
             }
         }
     });
+}
+
+type FolderWatch = (
+    notify::RecommendedWatcher,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+);
+
+fn watch_folder(directory: &Path) -> Option<FolderWatch> {
+    use notify::Watcher;
+    let (tx, events) = tokio::sync::mpsc::unbounded_channel();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if event.is_ok_and(|event| !event.kind.is_access()) {
+            let _ = tx.send(());
+        }
+    })
+    .ok()?;
+    watcher
+        .watch(directory, notify::RecursiveMode::NonRecursive)
+        .ok()?;
+    Some((watcher, events))
 }
 
 async fn entries(place: &Where) -> Vec<String> {
@@ -124,10 +207,6 @@ async fn entries(place: &Where) -> Vec<String> {
     names
 }
 
-fn unrunnable(name: &str) -> Value {
-    json!({"message": UNRUNNABLE, "file": name})
-}
-
 fn told(problem: &Value) -> String {
     let message = problem["message"].as_str().unwrap_or_default();
     match problem["file"].as_str() {
@@ -136,8 +215,9 @@ fn told(problem: &Value) -> String {
     }
 }
 
-/// `WorkflowDefinitions.read`, as `make` reports the folder it last loaded.
-async fn read(state: &SharedState) -> Value {
+/// `WorkflowDefinitions.read` with no engine up. With `down`, the engine could not start, which is
+/// then what is wrong with each file.
+async fn read(state: &SharedState, down: Option<&str>) -> Value {
     let place = location(state);
     let listed = entries(&place).await;
     let mut files = Vec::new();
@@ -146,7 +226,10 @@ async fn read(state: &SharedState) -> Value {
         let source = tokio::fs::read_to_string(place.directory.join(name))
             .await
             .unwrap_or_default();
-        let problem = unrunnable(name);
+        let problem = json!({
+            "message": down.unwrap_or("The workflow engine has not loaded it yet."),
+            "file": name,
+        });
         broken.push(problem.clone());
         files.push(json!({"name": name, "source": source, "workflows": [], "problems": [problem]}));
     }
@@ -203,16 +286,30 @@ fn refused(place: &Where, name: &str) -> Option<Value> {
     }
 }
 
-async fn save(state: &SharedState, name: &str) -> Value {
+async fn save(state: &SharedState, payload: &Value) -> Value {
     if !enabled(state) {
         return refusal(vec![json!({"message": OFF})]);
     }
-    let place = location(state);
-    if let Some(problem) = refused(&place, name) {
+    let name = payload["name"].as_str().unwrap_or_default();
+    if let Some(problem) = refused(&location(state), name) {
         return refusal(vec![problem]);
     }
-    // Node writes only a file whose draft loaded; none loads here.
-    refusal(vec![unrunnable(name)])
+    // Saving a definition is using one, and checking it takes the engine.
+    match state.workflows.settle(state, true).await {
+        Phase::Running(worker) => {
+            match worker
+                .call("workflows.saveDefinition", payload, json!({}))
+                .await
+            {
+                Exit::Success { value } => value,
+                Exit::Failure { .. } => refusal(vec![
+                    json!({"message": "The workflow engine stopped before it saved the file.", "file": name}),
+                ]),
+            }
+        }
+        Phase::Failed(problem, _) => refusal(vec![json!({"message": problem, "file": name})]),
+        Phase::Idle => refusal(vec![json!({"message": OFF})]),
+    }
 }
 
 async fn remove(state: &SharedState, name: &str) -> Value {
@@ -268,30 +365,60 @@ fn request_error(message: &str) -> Reply {
     fail(json!({"_tag": "WorkflowRequestError", "message": message}))
 }
 
-/// `workflows.subscribe` and `workflows.counts`: the engine-less frame, sent again on each turn of
-/// the switch, which hands a watcher the next service's stream.
-type Frame = for<'a> fn(&'a SharedState, bool) -> BoxFuture<'a>;
-type BoxFuture<'a> = std::pin::Pin<Box<dyn Future<Output = Value> + Send + 'a>>;
-
-fn follow(state: &SharedState, frame: Frame) -> Reply {
+/// `workflows.subscribe` and `workflows.counts`. A watcher outlives a turn of the switch and a
+/// restart of the engine: each one hands it the next one's stream (`gate.followed`).
+fn follow(state: &SharedState, tag: &'static str, payload: &Value) -> Reply {
     let (tx, rx) = tokio::sync::mpsc::channel(4);
-    let state = state.clone();
-    let mut changes = state.host.settings.subscribe();
+    let (state, payload) = (state.clone(), payload.clone());
     tokio::spawn(async move {
-        let mut on = enabled(&state);
+        let mut phases = state.workflows.watch();
+        let mut settings = state.host.settings.subscribe();
         loop {
-            if tx.send(vec![frame(&state, on).await]).await.is_err() {
-                return;
+            let phase = engine(&state).await;
+            phases.mark_unchanged();
+            let on = enabled(&state);
+            if let Phase::Running(worker) = &phase {
+                let mut stream = worker.subscribe(tag, &payload);
+                loop {
+                    tokio::select! {
+                        chunk = stream.chunks.recv() => match chunk {
+                            Some(values) => {
+                                if tx.send(values).await.is_err() {
+                                    return;
+                                }
+                            }
+                            None => break,
+                        },
+                        () = tx.closed() => return,
+                    }
+                }
+                if worker.is_alive() {
+                    continue;
+                }
+            } else {
+                let frame = idle_frame(&state, tag, on, &phase).await;
+                if tx.send(vec![frame]).await.is_err() {
+                    return;
+                }
             }
+            // Until the engine comes, goes, or the switch turns.
             loop {
-                match changes.recv().await {
-                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                tokio::select! {
+                    changed = phases.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        break;
+                    }
+                    changed = settings.recv() => {
+                        if matches!(changed, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                            return;
+                        }
                         if enabled(&state) != on {
-                            on = !on;
                             break;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    () = tx.closed() => return,
                 }
             }
         }
@@ -299,21 +426,26 @@ fn follow(state: &SharedState, frame: Frame) -> Reply {
     Reply::Feed(rx)
 }
 
-fn list_frame(state: &SharedState, on: bool) -> BoxFuture<'_> {
-    Box::pin(async move {
-        let mut list = json!({"workflows": [], "runs": [], "questions": []});
-        if on {
-            ensure_folder(state).await;
-            let definitions = read(state).await;
-            list["definition"] =
-                json!({"revision": definitions["revision"], "problem": definitions["problem"]});
-        }
-        list
-    })
+/// What a watcher sees while no engine is up.
+async fn idle_frame(state: &SharedState, tag: &str, on: bool, phase: &Phase) -> Value {
+    if tag == "workflows.counts" {
+        return json!({"needsYou": 0, "active": 0, "total": 0});
+    }
+    let mut list = json!({"workflows": [], "runs": [], "questions": []});
+    if on {
+        ensure_folder(state).await;
+        let definitions = read(state, down(phase)).await;
+        list["definition"] =
+            json!({"revision": definitions["revision"], "problem": definitions["problem"]});
+    }
+    list
 }
 
-fn counts_frame(_state: &SharedState, _on: bool) -> BoxFuture<'_> {
-    Box::pin(async { json!({"needsYou": 0, "active": 0, "total": 0}) })
+fn down(phase: &Phase) -> Option<&str> {
+    match phase {
+        Phase::Failed(problem, _) => Some(problem),
+        _ => None,
+    }
 }
 
 /// A string field, with the decode defect the workflow schemas give (no `got`).
@@ -369,22 +501,150 @@ pub async fn dispatch(
     {
         return Some(die("Expected boolean\n  at [\"changes\"]"));
     }
+    match tag {
+        "workflows.subscribe" => return Some(follow(state, "workflows.subscribe", payload)),
+        "workflows.counts" => return Some(follow(state, "workflows.counts", payload)),
+        "workflows.saveDefinition" => return Some(success(save(state, payload).await)),
+        _ => {}
+    }
+    let phase = engine(state).await;
+    if let Phase::Running(worker) = &phase {
+        return Some(ask(state, worker, session, tag, payload).await);
+    }
     let on = enabled(state);
     let text = |key: &str| payload[key].as_str().unwrap_or_default().to_owned();
     Some(match tag {
-        "workflows.subscribe" => follow(state, list_frame),
-        "workflows.counts" => follow(state, counts_frame),
         "workflows.getDefinition" => success(if on {
             ensure_folder(state).await;
-            read(state).await
+            read(state, down(&phase)).await
         } else {
             off_definitions(state)
         }),
-        "workflows.saveDefinition" => success(save(state, &text("name")).await),
         "workflows.deleteDefinition" => success(remove(state, &text("name")).await),
         _ if !on => request_error(OFF),
         "workflows.get" => request_error(&format!("Workflow run {} was not found.", text("runId"))),
         "workflows.about" => success(json!({"runs": [], "questions": []})),
-        _ => request_error(NONE_DEFINED),
+        _ => request_error(down(&phase).unwrap_or(NONE_DEFINED)),
     })
+}
+
+async fn ask(
+    state: &SharedState,
+    worker: &Arc<Worker>,
+    session: &Session,
+    tag: &str,
+    payload: &Value,
+) -> Reply {
+    let more = if tag == "workflows.answer" {
+        json!({"answeredBy": {
+            "label": crate::workflow_host::client_label(state, &session.session_id).await,
+            "sessionId": session.session_id,
+        }})
+    } else {
+        json!({})
+    };
+    Reply::Exit(worker.call(tag, payload, more).await)
+}
+
+/// The `t3_workflow` tool: its handler runs in the engine's process, with this caller. `Err` is
+/// the tool's own failure.
+pub async fn tool(
+    state: &SharedState,
+    caller: &crate::mcp::Caller,
+    arguments: &Value,
+) -> Result<Value, Value> {
+    let failure = |message: &str| crate::mcp::tools::failure("invalid_request", message);
+    let action = arguments["action"].as_str().unwrap_or_default();
+    // The engine checks this again; with none up, a refusal still comes before anything else.
+    if !matches!(action, "list" | "read" | "questions" | "store") {
+        let access = crate::mcp::tools::access::writing_caller(state, caller).await?;
+        let limits = &access.limits;
+        if limits.runtime_mode != "full-access" || limits.interaction_mode != "default" {
+            return Err(crate::mcp::tools::failure(
+                "capability_denied",
+                &format!(
+                    "Only a caller with full-access/default access can start or change workflow runs, or read hook paths, because that work picks its own modes. This caller is limited to {}/{}.",
+                    limits.runtime_mode, limits.interaction_mode
+                ),
+            ));
+        }
+    }
+    let worker = match engine(state).await {
+        Phase::Running(worker) => worker,
+        Phase::Failed(problem, _) => return Err(failure(&problem)),
+        Phase::Idle if !enabled(state) => return Err(failure(OFF)),
+        // `Workflows.disabled`: nothing is defined and nothing ran.
+        Phase::Idle => {
+            return match Some(action) {
+                Some("hooks") => Ok(json!({"hooks": []})),
+                Some("store") => Ok(json!({"entries": []})),
+                Some("questions") => Ok(json!({"questions": []})),
+                Some("list") if arguments["limit"].is_null() && arguments["before"].is_null() => {
+                    Ok(json!({"runs": []}))
+                }
+                Some("list") => Ok(json!({"runs": [], "more": false})),
+                Some("read") => Err(failure(&match arguments["runId"].as_str() {
+                    Some(run) => format!("Workflow run {run} was not found."),
+                    None => "This action needs `runId`.".into(),
+                })),
+                _ => Err(failure(NONE_DEFINED)),
+            };
+        }
+    };
+    let client = caller.client.as_ref().map(|client| {
+        json!({
+            "sessionId": client.session_id,
+            "label": client.label,
+            "access": client.access,
+            "linked": client.linked,
+        })
+    });
+    let mut scope = json!({
+        "environmentId": state.environment_id,
+        "capabilities": caller.capabilities,
+        "issuedAt": crate::time::now_ms(),
+        "requestNamespace": caller.request_namespace(),
+        "workflows": true,
+    });
+    if let Some(client) = client {
+        scope["client"] = client;
+    }
+    if let Some(thread) = &caller.thread {
+        scope["thread"] = json!({
+            "threadId": thread.thread_id,
+            "providerSessionId": thread.provider_session_id,
+            "providerInstanceId": thread.provider_instance_id,
+        });
+    }
+    match worker
+        .call(
+            "mcp.t3_workflow",
+            &json!({"scope": scope, "arguments": arguments}),
+            json!({}),
+        )
+        .await
+    {
+        Exit::Success { value } if value["isFailure"] == true => Err(value["value"].clone()),
+        Exit::Success { value } => Ok(value["value"].clone()),
+        Exit::Failure { .. } => Err(failure("The workflow engine could not answer.")),
+    }
+}
+
+/// `Workflows.deliver` for a request to a workflow's hook, as `{status, body, outcome}`.
+pub async fn deliver_hook(state: &SharedState, request: &Value) -> Value {
+    let not_found = json!({
+        "status": 404, "body": {"error": "hook_not_found"}, "outcome": "not_found",
+    });
+    match engine(state).await {
+        Phase::Running(worker) => match worker.call("hooks.deliver", request, json!({})).await {
+            Exit::Success { value } => value,
+            Exit::Failure { .. } => json!({
+                "status": 500, "body": {"error": "internal_error"}, "outcome": "error",
+            }),
+        },
+        Phase::Failed(..) => json!({
+            "status": 500, "body": {"error": "internal_error"}, "outcome": "error",
+        }),
+        Phase::Idle => not_found,
+    }
 }

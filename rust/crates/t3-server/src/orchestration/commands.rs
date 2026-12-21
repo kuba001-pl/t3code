@@ -416,8 +416,10 @@ pub fn decide_launch(
     let creation_source = enum_text(&launch.creation_source).unwrap_or_else(|| "web".into());
     let model_selection = serde_json::to_value(&launch.model_selection).map_err(json_error)?;
     // An agent's launch (`t3_thread_launch`) records the agent and keeps its title as given.
+    // The workflow engine's agent steps are the system's.
     let created_by = match launch.extra.get("createdBy").and_then(Value::as_str) {
         Some("agent") => "agent",
+        Some("system") => "system",
         _ => "user",
     };
     let now = crate::time::now_iso();
@@ -435,6 +437,7 @@ pub fn decide_launch(
         "worktreePath": strategy_worktree_path(&strategy),
         "pullRequests": [],
         "activeProviderThreadId": null,
+        "workflowRun": launch.extra.get("workflowRun"),
         "lineage": {"parentThreadId": null, "relationshipToParent": null, "rootThreadId": thread_id},
         "forkedFrom": null,
         "createdAt": now,
@@ -446,6 +449,13 @@ pub fn decide_launch(
         "snoozedAt": null,
         "lastVisitedAt": null,
     });
+    if thread["workflowRun"].is_null() {
+        if let Some(fields) = thread.as_object_mut() {
+            fields.shift_remove("workflowRun");
+        }
+    } else {
+        thread["lineage"]["workflowStep"] = json!(true);
+    }
     if launch.extra.get("titleRenamed") == Some(&json!(true)) {
         thread["titleRenamed"] = json!(true);
     }
@@ -1131,7 +1141,8 @@ pub fn decide_prepared_retry(
 pub(super) fn message_actor(command: &MessageDispatch) -> &'static str {
     match command.created_by {
         t3_protocol::common::Actor::Agent => "agent",
-        _ => "user",
+        t3_protocol::common::Actor::System => "system",
+        t3_protocol::common::Actor::User => "user",
     }
 }
 
