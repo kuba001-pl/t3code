@@ -18,6 +18,7 @@ pub mod http;
 pub mod http_compression;
 pub mod mcp;
 pub mod mcp_oauth;
+pub mod node_runtime;
 pub mod orchestration;
 pub mod ownership;
 pub mod pair;

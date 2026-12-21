@@ -1,9 +1,9 @@
 //! The Cursor SDK worker (`packages/provider-cursor/src/server/CursorAgentSdkProcessRunner.ts`).
 //! The Cursor Agent SDK only runs in Node, so every Grok Build session and text generation goes
 //! through one shared `__cursor-sdk-worker` process speaking NDJSON frames on stdio
-//! (`CursorAgentSdkWorkerProtocol.ts`). The worker is T3's own Node entry run with `node`: the
-//! Rust server starts `$T3CODE_CURSOR_NODE` (default `node`) on `$T3CODE_CURSOR_WORKER_ENTRY`.
-//! Idle, the worker exits.
+//! (`CursorAgentSdkWorkerProtocol.ts`). The worker is T3's own `CursorAgentSdkWorker.ts`, bundled
+//! with the SDK (`rust/node-worker`) and run on the bundled Node (`node_runtime`) the first time a
+//! session or text generation needs it. Idle, the worker exits.
 
 use std::collections::HashMap;
 use std::process::Stdio;
@@ -182,19 +182,26 @@ fn exit_failure(method: &str, code: Option<i32>, stderr: &str) -> WorkerFailure 
 
 impl Worker {
     async fn spawn() -> Result<Arc<Self>, WorkerFailure> {
-        let entry = std::env::var("T3CODE_CURSOR_WORKER_ENTRY")
+        // T3CODE_CURSOR_WORKER_ENTRY runs the worker from a Node server checkout (`bin.ts`/`bin.mjs`)
+        // instead of the bundled worker; the parity harness uses it to run Node's exact entry.
+        let (node, entry) = match std::env::var("T3CODE_CURSOR_WORKER_ENTRY")
             .ok()
             .filter(|entry| !entry.trim().is_empty())
-            .ok_or_else(|| {
-                WorkerFailure::new(
-                    "worker.launch",
-                    "Grok Build needs T3 Code's Cursor SDK worker: set T3CODE_CURSOR_WORKER_ENTRY to T3 Code's Node server entry (bin.mjs).",
-                )
-            })?;
+        {
+            Some(entry) => (None, std::path::PathBuf::from(entry)),
+            None => {
+                let runtime = crate::node_runtime::runtime()
+                    .map_err(|message| WorkerFailure::new("worker.launch", message))?;
+                let entry = runtime.worker("cursor-worker");
+                (Some(runtime.node), entry)
+            }
+        };
         let node = std::env::var("T3CODE_CURSOR_NODE")
             .ok()
             .filter(|node| !node.trim().is_empty())
-            .unwrap_or_else(|| "node".to_owned());
+            .map(std::path::PathBuf::from)
+            .or(node)
+            .unwrap_or_else(|| "node".into());
         let mut command = Command::new(node);
         command
             .arg(entry)
