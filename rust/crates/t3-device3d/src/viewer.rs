@@ -380,7 +380,7 @@ impl Viewer {
         .normalize();
         // Into the phone's own space: the inverse of its rotation.
         let inverse = Quat::from_axis_angle(vec3(0., 0., 1.), -self.orientation)
-            .mul(self.motion.rotation.invert());
+            .times(self.motion.rotation.invert());
         let origin = inverse.rotate(camera);
         let dir = inverse.rotate(dir);
         let model = &self.scene.model;
@@ -402,7 +402,7 @@ impl Viewer {
             let mut best: Option<(f32, Vec3)> = None;
             for &i in &self.scene.screen_meshes {
                 let mesh = &model.meshes[i];
-                for tri in mesh.indices.chunks_exact(3) {
+                for tri in mesh.indices.as_chunks::<3>().0 {
                     let [a, b, c] = [0, 1, 2].map(|k| mesh.positions[tri[k] as usize]);
                     if let Some(t) = ray_triangle(origin, dir, a, b, c)
                         && best.is_none_or(|(bt, _)| t < bt)

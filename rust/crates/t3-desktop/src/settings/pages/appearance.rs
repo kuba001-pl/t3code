@@ -497,7 +497,7 @@ fn theme_card(
                             description:
                                 "You can bring it back anytime by importing its JSON file.".into(),
                             action: ConfirmAction::Run(std::rc::Rc::new(move |_, cx| {
-                                remove(&id, cx)
+                                remove(&id, cx);
                             })),
                         });
                     }),

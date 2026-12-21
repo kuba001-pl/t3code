@@ -164,10 +164,11 @@ impl Model {
         self.textures.extend(other.textures.iter().cloned());
         self.materials.extend(other.materials.iter().map(|m| {
             let mut m = m.clone();
-            for slot in [&mut m.color_map, &mut m.metal_rough_map] {
-                if let Some(t) = slot {
-                    t.texture += t0;
-                }
+            for t in [&mut m.color_map, &mut m.metal_rough_map]
+                .into_iter()
+                .flatten()
+            {
+                t.texture += t0;
             }
             m
         }));
@@ -182,9 +183,9 @@ impl Model {
 /// sRGB 0..1 to linear (three's `SRGBToLinear`).
 pub fn srgb_to_linear(c: f32) -> f32 {
     if c < 0.04045 {
-        c * 0.0773993808
+        c * 0.077_399_38
     } else {
-        (c * 0.9478672986 + 0.0521327014).powf(2.4)
+        (c * 0.947_867_3 + 0.052_132_7).powf(2.4)
     }
 }
 

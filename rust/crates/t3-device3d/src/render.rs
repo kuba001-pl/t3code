@@ -289,7 +289,7 @@ fn prepare<'a>(job: &Job, model: &'a Model, width: f32, height: f32) -> Prepared
                 .and_then(|t| model.textures.get(t.texture))
                 .map(|t| (t.levels[0].width as f32, t.levels[0].height as f32, t));
             let uv1 = material.color_map.is_some_and(|t| t.uv1);
-            for t in mesh.indices.chunks_exact(3) {
+            for t in mesh.indices.as_chunks::<3>().0 {
                 let v = [base + t[0], base + t[1], base + t[2]];
                 let (a, b, c) = (
                     verts[v[0] as usize],
@@ -489,8 +489,8 @@ fn erf(x: f32) -> f32 {
     // Abramowitz and Stegun 7.1.26.
     let t = 1. / (1. + 0.3275911 * x.abs());
     let y = 1.
-        - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t
-            + 0.254829592)
+        - (((((1.061_405_4 * t - 1.453_152_1) * t) + 1.421_413_8) * t - 0.284_496_72) * t
+            + 0.254_829_6)
             * t
             * (-x * x).exp();
     y.copysign(x)

@@ -136,7 +136,7 @@ impl Motion {
                 at: now,
                 rotation: self.rotation,
                 velocity: self.velocity,
-                correction: rotation_vector(self.target.mul(projected.invert())),
+                correction: rotation_vector(self.target.times(projected.invert())),
             });
             return;
         }
@@ -182,7 +182,7 @@ impl Motion {
                 0.
             };
             for _ in 0..steps {
-                let mut error = rotation_vector(self.target.mul(self.rotation.invert()));
+                let mut error = rotation_vector(self.target.times(self.rotation.invert()));
                 if error.length_sq() > 1e-10 {
                     let axis = error.normalize();
                     let turns = ((drag.error.dot(axis) - error.length())
@@ -209,7 +209,7 @@ impl Motion {
         let steps = ((seconds / STEP_SECONDS).floor() as u32).min(240);
         let target = self.target;
         let integrate = |q: &mut Quat, speed: &mut Vec3, dt: f32| {
-            let error = rotation_vector(target.mul(q.invert()));
+            let error = rotation_vector(target.times(q.invert()));
             let acceleration = error * (FREQUENCY * FREQUENCY) + *speed * (-2. * DECAY);
             *speed = (*speed + acceleration * dt).clamp_length(9.);
             *q = q.premul(from_vector(*speed * dt)).normalize();
@@ -292,10 +292,10 @@ impl Motion {
         drag.x += x;
         drag.y += y;
         self.target = from_vector(vec3(drag.y * GAIN, drag.x * GAIN, 0.))
-            .mul(drag.start)
+            .times(drag.start)
             .normalize();
         let seconds = ((now - self.last_input) / 1000.) as f32;
-        self.gesture_velocity = rotation_vector(self.target.mul(previous.invert()));
+        self.gesture_velocity = rotation_vector(self.target.times(previous.invert()));
         if seconds > 0. && seconds < 0.1 {
             self.gesture_velocity =
                 (self.gesture_velocity * (1. / seconds)).clamp_length(FLICK_LIMIT);

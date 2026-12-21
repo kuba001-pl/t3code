@@ -913,7 +913,7 @@ impl Render for DeviceFloat {
                     if measured.replace(b).size != b.size {
                         let entity = entity.clone();
                         window.defer(cx, move |_, cx| {
-                            let _ = entity.update(cx, |this, cx| this.relayout(cx));
+                            let _ = entity.update(cx, DeviceFloat::relayout);
                         });
                     }
                 },

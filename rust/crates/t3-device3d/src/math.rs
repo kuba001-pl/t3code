@@ -141,7 +141,7 @@ impl Quat {
         }
     }
     /// `a.multiply(b)`: rotation `b`, then `a`.
-    pub fn mul(self, b: Self) -> Self {
+    pub fn times(self, b: Self) -> Self {
         let a = self;
         Self {
             x: a.x * b.w + a.w * b.x + a.y * b.z - a.z * b.y,
@@ -152,7 +152,7 @@ impl Quat {
     }
     /// `this.premultiply(q)`: `q * this`.
     pub fn premul(self, q: Self) -> Self {
-        q.mul(self)
+        q.times(self)
     }
     pub fn dot(self, o: Self) -> f32 {
         self.x * o.x + self.y * o.y + self.z * o.z + self.w * o.w
@@ -381,7 +381,7 @@ mod tests {
         let m = Mat4::rotation(y);
         let w = m.point(vec3(1., 0., 0.));
         assert!((w.z + 1.).abs() < 1e-5, "{w:?}");
-        let back = y.mul(y.invert());
+        let back = y.times(y.invert());
         assert!(back.angle_to(Quat::IDENTITY) < 1e-3);
     }
 }

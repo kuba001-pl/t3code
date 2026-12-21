@@ -368,14 +368,18 @@ pub fn load(data: &[u8]) -> Result<Model, GlbError> {
             };
             let (pos, _) = doc.floats(position as usize)?;
             let positions: Vec<Vec3> = pos
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|p| world.point(vec3(p[0], p[1], p[2])))
                 .collect();
             let normals = match attr("NORMAL") {
                 Some(n) => doc
                     .floats(n as usize)?
                     .0
-                    .chunks_exact(3)
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
                     .map(|n| world.normal(vec3(n[0], n[1], n[2])))
                     .collect(),
                 None => Vec::new(),
@@ -385,7 +389,9 @@ pub fn load(data: &[u8]) -> Result<Model, GlbError> {
                     Some(a) => doc
                         .floats(a as usize)?
                         .0
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|t| [t[0], t[1]])
                         .collect(),
                     None => Vec::new(),

@@ -366,7 +366,7 @@ impl Theme {
         let mut theme = Self::new(appearance);
         let set = |field: &mut Hsla, role: &str| {
             let color = crate::theme_palette::to_hex(crate::theme_palette::color(roles, role))
-                .and_then(|hex| u32::from_str_radix(&format!("{:f<9}", hex)[1..], 16).ok());
+                .and_then(|hex| u32::from_str_radix(&format!("{hex:f<9}")[1..], 16).ok());
             if let Some(value) = color {
                 *field = gpui_kit::rgba(value).into();
             }

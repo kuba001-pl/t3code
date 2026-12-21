@@ -69,7 +69,7 @@ fn main() {
     let bgra = t3_device3d::render::compose(&rendered, Some((&frame, fw, fh)));
     let compose_ms = started.elapsed().as_secs_f64() * 1000.;
     let mut rgba = bgra;
-    for p in rgba.chunks_exact_mut(4) {
+    for p in rgba.as_chunks_mut::<4>().0 {
         p.swap(0, 2);
     }
     image::save_buffer(

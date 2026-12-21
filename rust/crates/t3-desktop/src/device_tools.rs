@@ -633,7 +633,7 @@ impl DevicePanel {
                 false,
                 theme,
                 cx,
-                |this, on, cx| this.set_ax_overlay(on, cx),
+                DevicePanel::set_ax_overlay,
             )],
             false,
             theme,
