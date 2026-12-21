@@ -570,6 +570,7 @@ pub async fn update_server(state: &SharedState, caller: &Caller, args: &Value) -
     crate::host::mcp_gateway::server_saved(
         state,
         &hydrated,
+        caller.thread_id.as_deref(),
         &name,
         previous.as_ref(),
         next.as_ref(),

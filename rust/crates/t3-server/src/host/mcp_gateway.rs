@@ -482,7 +482,7 @@ pub async fn sign_in(state: &SharedState, tag: &str, payload: &Value) -> Reply {
                 return sign_in_error(&name, error.detail);
             }
             restore_notice(state, &name).await;
-            // This server relays no agent sessions through a gateway, so none reconnects here.
+            reconnect_offering(state, &name).await;
             success(json!({"signedInAt": crate::time::now_iso()}))
         }
         // Labs off doesn't block it: every sign-in needs a way out.
@@ -495,9 +495,62 @@ pub async fn sign_in(state: &SharedState, tag: &str, payload: &Value) -> Reply {
                 );
             };
             match oauth::sign_out(&secrets_dir, server).await {
-                Ok(()) => success(Value::Null),
+                Ok(()) => {
+                    // Open relays end, so each routed agent's next call finds no sign-in.
+                    state.orchestrator.providers.mcp.gateway.server_changed(&name);
+                    success(Value::Null)
+                }
                 Err(error) => sign_in_error(&name, error.detail),
             }
+        }
+    }
+}
+
+/// Live sessions offered the server connect it now, as after a thread's own sign-in. Each is best
+/// effort: one that can't still picks the sign-in up when it next opens.
+async fn reconnect_offering(state: &SharedState, name: &str) {
+    let secrets_dir = state.config.secrets_dir();
+    let gateway = &state.orchestrator.providers.mcp.gateway;
+    for thread_id in gateway.threads_offering(name) {
+        let id = thread_id.clone();
+        let provider_threads: Vec<Value> = state
+            .read(move |connection| {
+                let mut statement = connection.prepare(
+                    "SELECT payload_json FROM orchestration_v2_projection_provider_threads
+                     WHERE thread_id = ?1 ORDER BY rowid",
+                )?;
+                let rows = statement.query_map([&id], |row| row.get::<_, String>(0))?;
+                Ok(rows
+                    .filter_map(Result::ok)
+                    .filter_map(|text| serde_json::from_str::<Value>(&text).ok())
+                    .collect())
+            })
+            .await
+            .unwrap_or_default();
+        for provider_thread in provider_threads {
+            if provider_thread["providerSessionId"].as_str().is_none() {
+                continue;
+            }
+            // Only a session whose server this grant serves.
+            let Some(candidate) = gateway.sign_in_target(
+                &thread_id,
+                provider_thread["providerInstanceId"]
+                    .as_str()
+                    .unwrap_or_default(),
+                name,
+            ) else {
+                continue;
+            };
+            if !oauth::holds_token(&secrets_dir, &candidate) {
+                continue;
+            }
+            let input = ProviderSignIn {
+                thread_id: thread_id.clone(),
+                provider_thread_id: provider_thread["id"].as_str().unwrap_or_default().to_owned(),
+                server: name.to_owned(),
+                callback_url: None,
+            };
+            connect_signed_in(state, &input).await;
         }
     }
 }
@@ -595,44 +648,77 @@ async fn provider_thread(state: &SharedState, input: &ProviderSignIn) -> Option<
         .and_then(|text| serde_json::from_str(&text).ok())
 }
 
-/// `gatewayTarget`: the server, when T3 signs it in itself for the gateway rather than the agent.
-/// This server records no gateway routes, so it is the one current settings give the thread.
+/// `gatewayTarget`: the server, when T3 signs it in itself for the gateway rather than the agent:
+/// Labs on now, and the card's provider thread on the provider instance the gateway routed for.
 async fn gateway_target(state: &SharedState, input: &ProviderSignIn) -> Option<Server> {
     let current = state.host.settings.get_hydrated();
     if current.get("mcpGatewayEnabled") != Some(&json!(true)) {
         return None;
     }
-    provider_thread(state, input).await?;
-    let id = input.thread_id.clone();
-    let thread: Value = state
-        .read(move |connection| {
-            use rusqlite::OptionalExtension;
-            connection
-                .query_row(
-                    "SELECT payload_json FROM orchestration_v2_projection_threads
-                     WHERE thread_id = ?1",
-                    [&id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()
-        })
-        .await
-        .ok()
-        .flatten()
-        .and_then(|text| serde_json::from_str(&text).ok())?;
-    let transport = super::tools_list::agent_server(
-        &current,
-        thread["projectId"].as_str(),
-        thread.get("toolOverrides"),
+    let provider_thread = provider_thread(state, input).await?;
+    let routed = state.orchestrator.providers.mcp.gateway.sign_in_target(
+        &input.thread_id,
+        provider_thread["providerInstanceId"]
+            .as_str()
+            .unwrap_or_default(),
         &input.server,
-    )?;
-    if transport["type"] != "http" {
+    );
+    let thread = super::mcp_relay::thread_shell(state, &input.thread_id).await;
+    // A route was recorded when the session was prepared; the server must still be configured the
+    // same way now. One added since isn't routed yet: signed in, its session reopens with it.
+    let (candidate, was_routed) = match routed {
+        Some(routed) if super::mcp_relay::still_allows(&current, thread.as_ref(), &routed) => {
+            (routed, true)
+        }
+        _ => (
+            super::mcp_relay::candidate(&current, thread.as_ref(), &input.server)?,
+            false,
+        ),
+    };
+    if !super::mcp_relay::still_allows(&current, thread.as_ref(), &candidate) {
         return None;
     }
-    let server = expanded_server(&input.server, &transport).await;
+    let server = if was_routed {
+        candidate
+    } else {
+        expanded_server(&candidate.name, &candidate.transport).await
+    };
     (server.transport["type"] == "http"
         && credential_destination(server.transport["url"].as_str().unwrap_or_default()).is_some())
     .then_some(server)
+}
+
+/// `routeCurrent`: the thread's recorded route to the server still matches its current config.
+async fn route_current(state: &SharedState, input: &ProviderSignIn) -> bool {
+    let Some(provider_thread) = provider_thread(state, input).await else {
+        return false;
+    };
+    let Some(routed) = state.orchestrator.providers.mcp.gateway.sign_in_target(
+        &input.thread_id,
+        provider_thread["providerInstanceId"]
+            .as_str()
+            .unwrap_or_default(),
+        &input.server,
+    ) else {
+        return false;
+    };
+    let thread = super::mcp_relay::thread_shell(state, &input.thread_id).await;
+    super::mcp_relay::still_allows(&state.host.settings.get_hydrated(), thread.as_ref(), &routed)
+}
+
+/// `connectSignedIn`: a server already routed takes the new grant on its next request; one the
+/// session doesn't route (or routes as configured before) needs the session reopened through the
+/// gateway. No adapter here reconnects a server in place.
+async fn connect_signed_in(state: &SharedState, input: &ProviderSignIn) {
+    let routed = state
+        .orchestrator
+        .providers
+        .mcp
+        .gateway
+        .routes(&input.thread_id, &input.server);
+    if !routed || !route_current(state, input).await {
+        reopen_through_gateway(state, input).await;
+    }
 }
 
 const STOPPED: &str = "The agent session has ended. Send a message, then sign in again.";
@@ -752,7 +838,7 @@ pub async fn provider_sign_in(state: &SharedState, tag: &str, payload: &Value) -
     }
     forget();
     restore_notice(state, &input.server).await;
-    reopen_through_gateway(state, &input).await;
+    connect_signed_in(state, &input).await;
     success(json!({"signedInAt": crate::time::now_iso()}))
 }
 
@@ -865,39 +951,69 @@ pub async fn before_server_saved(
         })
 }
 
-/// `serverSaved`'s grant half: a removed or moved server's grant at its old address goes, unless
-/// a project's own server there still uses it. This server routes no agents through a gateway,
-/// so no relay ends and no sign-in notice is announced.
+/// `serverSaved`: a removed or moved server's grant at its old address goes, unless a project's
+/// own server there still uses it, and its open relays end. A server an agent just saved for its
+/// thread that T3 holds no grant for gets a Sign in notice (`requested`).
 pub async fn server_saved(
     state: &SharedState,
     current: &Map<String, Value>,
+    thread_id: Option<&str>,
     name: &str,
     previous: Option<&Value>,
     next: Option<&Value>,
 ) -> Result<(), String> {
     let secrets_dir = state.config.secrets_dir();
-    let Some(before) = previous.map(|config| &config["transport"]) else {
+    let before = previous.map(|config| &config["transport"]);
+    let after = next.map(|config| &config["transport"]);
+    if let Some(before) = before.filter(|before| before["type"] == "http") {
+        let moved = match after {
+            None => true,
+            Some(after) => !same_address(name, before, after).await,
+        };
+        if moved {
+            if !project_uses(&secrets_dir, current, name, before).await {
+                let previous = expanded_server(name, before).await;
+                oauth::sign_out(&secrets_dir, &previous)
+                    .await
+                    .map_err(|error| {
+                        format!(
+                            "Saved, but T3 Code couldn't sign out of the old address: {}",
+                            error.detail
+                        )
+                    })?;
+            }
+            state.orchestrator.providers.mcp.gateway.server_changed(name);
+        }
+    }
+    let (Some(thread_id), Some(after)) = (thread_id, after.filter(|after| after["type"] == "http"))
+    else {
         return Ok(());
     };
-    if before["type"] != "http" {
+    // The server this thread reaches under that name, a project's own one included: only the one
+    // just saved is announced.
+    let settings = state.host.settings.get_hydrated();
+    let thread = super::mcp_relay::thread_shell(state, thread_id).await;
+    let Some(candidate) = super::mcp_relay::candidate(&settings, thread.as_ref(), name) else {
         return Ok(());
-    }
-    let moved = match next.map(|config| &config["transport"]) {
-        None => true,
-        Some(after) => !same_address(name, before, after).await,
     };
-    if !moved || project_uses(&secrets_dir, current, name, before).await {
+    if candidate.transport["url"] != after["url"] {
         return Ok(());
     }
-    let previous = expanded_server(name, before).await;
-    oauth::sign_out(&secrets_dir, &previous)
+    let server = expanded_server(name, &candidate.transport).await;
+    if server.transport["type"] != "http"
+        || credential_destination(server.transport["url"].as_str().unwrap_or_default()).is_none()
+        || oauth::holds_token(&secrets_dir, &server)
+    {
+        return Ok(());
+    }
+    let status = tokio::time::timeout(GATEWAY_STATUS_WAIT, oauth::status(&secrets_dir, &server))
         .await
-        .map_err(|error| {
-            format!(
-                "Saved, but T3 Code couldn't sign out of the old address: {}",
-                error.detail
-            )
-        })
+        .ok()
+        .flatten();
+    if status == Some("signedOut") {
+        super::mcp_relay::announce(state, thread_id, name, true).await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
