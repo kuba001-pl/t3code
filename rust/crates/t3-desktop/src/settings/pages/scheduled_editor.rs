@@ -1229,6 +1229,15 @@ fn field(label_text: &str, hint: Option<&str>, control: impl IntoElement, theme:
         .into_any_element()
 }
 
+/// A `Field` around a Base UI select: its hidden form input is the last child, so `space-y-1.5`
+/// leaves 6px under the trigger too.
+fn select_field(label_text: &str, control: impl IntoElement, theme: &Theme) -> AnyElement {
+    div()
+        .pb(px(6.))
+        .child(field(label_text, None, control, theme))
+        .into_any_element()
+}
+
 /// `DialogPanel` between a header and a bordered footer: `p-6 pt-1`, scrolling.
 pub(super) fn panel(id: &str, content: impl IntoElement) -> AnyElement {
     div()
@@ -2273,9 +2282,8 @@ fn base_branch(
             },
         )
     });
-    field(
+    select_field(
         "Base branch",
-        None,
         div().relative().child(trigger).children(popup),
         theme,
     )
@@ -2581,7 +2589,7 @@ fn webhook_fields(
                 div()
                     .flex()
                     .gap_3()
-                    .child(cell(field("Encoding", None, encoding_select, theme)))
+                    .child(cell(select_field("Encoding", encoding_select, theme)))
                     .child(cell(field("Secret", None, secret, theme))),
             )
     });
@@ -2687,7 +2695,12 @@ pub fn render(
         window,
         cx,
     );
-    if fresh_title && let Some(state) = view.inputs.get(TITLE).cloned() {
+    // The dialog focuses its first tab stop: Runs on for a new task (no ring after a click), Name
+    // when editing, where Runs on is disabled.
+    if fresh_title
+        && editing
+        && let Some(state) = view.inputs.get(TITLE).cloned()
+    {
         state.update(cx, |state, cx| state.focus(window, cx));
     }
 
@@ -2843,7 +2856,7 @@ pub fn render(
                 theme.destructive,
             ))
         })
-        .child(field("Runs on", None, runs_on, theme))
+        .child(select_field("Runs on", runs_on, theme))
         .when(ctx.editing_missing, |form| {
             form.child(text_xs(
                 "This scheduled task no longer exists.",
@@ -2856,8 +2869,8 @@ pub fn render(
             div()
                 .flex()
                 .gap_3()
-                .child(cell(field("Project", None, project, theme)))
-                .child(cell(field("Workspace", None, workspace, theme))),
+                .child(cell(select_field("Project", project, theme)))
+                .child(cell(select_field("Workspace", workspace, theme))),
         )
         .children(workspace_detail)
         .child(field("Prompt", None, prompt, theme))
