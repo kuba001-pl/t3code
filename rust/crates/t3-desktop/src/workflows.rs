@@ -7,7 +7,7 @@
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext, Context, Entity, EventEmitter, Focusable, FontWeight,
+    AnyElement, App, AppContext, Context, Entity, EventEmitter, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, StyledText, Task, Window, div, px,
 };
@@ -17,7 +17,7 @@ use t3_client::StreamEvent;
 use crate::assets::{MONO_FONT, UI_FONT};
 use crate::bridge::{self, Pump};
 use crate::session::Session;
-use crate::settings::widgets::{fade, field, ghost_button, outline_button};
+use crate::settings::widgets::{fade, field, focus_ring, ghost_button, outline_button};
 use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
 use crate::ui::{ButtonKind, button, icon, theme};
 
@@ -245,7 +245,7 @@ impl WorkflowsView {
             .cloned()
     }
 
-    fn dirty(&self, cx: &gpui_kit::App) -> bool {
+    fn dirty(&self, cx: &App) -> bool {
         self.draft.as_ref().is_some_and(|draft| {
             let text = draft.editor.read(cx).value();
             !draft.exists || !same_text(&text, &draft.baseline)
@@ -291,9 +291,23 @@ impl WorkflowsView {
             let editor = cx.new(|cx| {
                 EditorState::new(window, cx)
                     .language(language)
-                    .line_number(true)
+                    .folding(false)
+                    .line_number(false)
+                    .active_line_only_when_focused(true)
                     .soft_wrap(false)
                     .default_value(shown)
+            });
+            let path = name.clone();
+            let parameter = crate::files::parameter_color(theme(cx));
+            editor.update(cx, |editor, cx| {
+                editor.set_highlighter_factory(
+                    std::rc::Rc::new(move |_| {
+                        crate::highlight::syntax_for_path(&path).map(|syntax| {
+                            Box::new(crate::highlight::FileHighlighter::new(syntax, parameter)) as _
+                        })
+                    }),
+                    cx,
+                );
             });
             cx.subscribe(&editor, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -401,6 +415,7 @@ impl WorkflowsView {
             div()
                 .id(id)
                 .text_sm()
+                .line_height(px(20.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if current {
                     theme.foreground
@@ -469,7 +484,7 @@ impl WorkflowsView {
                         .rounded(px(6.))
                         .cursor_pointer()
                         .hover(move |style| style.bg(hover))
-                        .child(icon("panel-left", px(16.), theme.foreground))
+                        .child(icon("panel-left", px(16.), theme.muted_foreground))
                         .on_click(|_, window, cx| {
                             window.dispatch_action(Box::new(crate::ToggleSidebar), cx);
                         }),
@@ -497,6 +512,11 @@ impl WorkflowsView {
             let single = self.single();
             let name = draft.name.clone();
             let can_save = dirty && !draft.saving;
+            let save_kind = if can_save {
+                ButtonKind::Primary
+            } else {
+                ButtonKind::PrimaryDisabled
+            };
             header = header.child(
                 div()
                     .flex()
@@ -506,6 +526,7 @@ impl WorkflowsView {
                     .children(status.map(|status| {
                         div()
                             .text_xs()
+                            .line_height(px(16.))
                             .text_color(theme.muted_foreground)
                             .child(status)
                     }))
@@ -519,6 +540,7 @@ impl WorkflowsView {
                                 theme,
                             )
                             .text_sm()
+                            .line_height(px(20.))
                             .px(px(10.))
                             .on_click(cx.listener(
                                 move |_, _, _, cx| {
@@ -534,17 +556,21 @@ impl WorkflowsView {
                         )
                     })
                     .child(
-                        button("workflow-save", "Save", ButtonKind::Primary, theme)
-                            .when(!can_save, |save| save.opacity(0.64).cursor_default())
-                            .when(can_save, |save| {
-                                save.on_click(cx.listener(|this, _, _, cx| this.save(cx)))
-                            }),
+                        button("workflow-save", "Save", save_kind, theme).when(can_save, |save| {
+                            save.on_click(cx.listener(|this, _, _, cx| this.save(cx)))
+                        }),
                     ),
             );
         }
         if self.enabled && !editing {
+            let (dark, ink) = (theme.is_dark(), theme.foreground);
+            // `Toggle variant="segmented"`.
+            let hover = if dark {
+                fade(theme.input, 0.32)
+            } else {
+                theme.background.opacity(0.55)
+            };
             let toggle = |id: &'static str, label: &'static str, on: bool| {
-                let hover = theme.accent;
                 div()
                     .id(id)
                     .flex()
@@ -555,11 +581,23 @@ impl WorkflowsView {
                     .px(px(6.))
                     .rounded(RADIUS)
                     .text_sm()
+                    .line_height(px(20.))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.foreground)
                     .cursor_pointer()
-                    .when(on, |toggle| toggle.bg(fade(theme.input, 0.64)))
-                    .when(!on, |toggle| toggle.hover(move |style| style.bg(hover)))
+                    .when(on, |toggle| {
+                        toggle.text_color(theme.foreground).map(|toggle| {
+                            if dark {
+                                toggle.bg(fade(theme.input, 0.72))
+                            } else {
+                                toggle.bg(theme.background).shadow_xs()
+                            }
+                        })
+                    })
+                    .when(!on, |toggle| {
+                        toggle
+                            .text_color(theme.muted_foreground)
+                            .hover(move |style| style.bg(hover).text_color(ink))
+                    })
                     .child(label)
             };
             header = header
@@ -567,6 +605,9 @@ impl WorkflowsView {
                     div()
                         .flex()
                         .gap(px(2.))
+                        .p(px(2.))
+                        .rounded(RADIUS)
+                        .bg(fade(theme.input, 0.4))
                         .child(toggle("workflows-queue", "Needs you", self.queue).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.queue = true;
@@ -662,6 +703,7 @@ impl WorkflowsView {
                         .px_4()
                         .py_2()
                         .text_xs()
+                        .line_height(px(16.))
                         .child(
                             div()
                                 .flex()
@@ -741,6 +783,7 @@ impl WorkflowsView {
         &self,
         definitions: &Value,
         theme: &Theme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let directory = definitions["directory"].as_str().unwrap_or_default();
@@ -761,6 +804,7 @@ impl WorkflowsView {
         let action = if self.single() {
             None
         } else if let Some(naming) = &self.naming {
+            let focused = naming.read(cx).focus_handle(cx).is_focused(window);
             Some(
                 div()
                     .flex()
@@ -775,15 +819,17 @@ impl WorkflowsView {
                         }
                     }))
                     .child(
-                        field(theme, Some(180.)).child(
-                            div().flex_1().min_w_0().child(
-                                Input::new(naming)
-                                    .appearance(false)
-                                    .px_0()
-                                    .h(px(26.))
-                                    .text_sm(),
+                        field(theme, Some(230.))
+                            .when(focused, |field| focus_ring(field, theme))
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(naming)
+                                        .appearance(false)
+                                        .px_0()
+                                        .h(px(26.))
+                                        .text_sm(),
+                                ),
                             ),
-                        ),
                     )
                     .child(
                         outline_button("workflow-create", None, "Create", false, theme)
@@ -826,6 +872,7 @@ impl WorkflowsView {
                 .p_6()
                 .text_center()
                 .text_sm()
+.line_height(px(20.))
                 .text_color(theme.muted_foreground)
                 .child("No workflows yet. Make the first file here, or ask an agent to write one in that folder.")
                 .into_any_element()
@@ -879,12 +926,14 @@ impl WorkflowsView {
                                         .truncate()
                                         .font_family(MONO_FONT)
                                         .text_sm()
+                                        .line_height(px(20.))
                                         .child(name),
                                 )
                                 .child(
                                     div()
                                         .truncate()
                                         .text_xs()
+                                        .line_height(px(16.))
                                         .text_color(theme.muted_foreground)
                                         .child(if workflows.is_empty() {
                                             "Defines no workflows".to_owned()
@@ -898,6 +947,7 @@ impl WorkflowsView {
                                 div()
                                     .flex_none()
                                     .text_xs()
+                                    .line_height(px(16.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.error_foreground)
                                     .child("Does not load"),
@@ -937,6 +987,7 @@ impl WorkflowsView {
                                             .flex_1()
                                             .min_w_0()
                                             .text_xs()
+                                            .line_height(px(16.))
                                             .text_color(theme.muted_foreground)
                                             .child(about),
                                     )
@@ -1005,20 +1056,67 @@ impl WorkflowsView {
             }))
             .child(
                 div()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .bg(crate::files::code_background(theme))
-                    .font_family(MONO_FONT)
-                    .text_size(px(crate::files::CODE_SIZE))
-                    .line_height(px(crate::files::LINE_HEIGHT))
-                    .child(
-                        Editor::new(&draft.editor)
-                            .appearance(false)
-                            .h(gpui_kit::relative(1.)),
-                    ),
+                    .child(code_editor(&draft.editor, theme, cx)),
             )
             .into_any_element()
     }
+}
+
+/// Pierre's editor: as tall as its lines until they fill the page, numbers on the left.
+fn code_editor(editor: &Entity<EditorState>, theme: &Theme, cx: &App) -> AnyElement {
+    use crate::files::{CODE_SIZE, CodeGutter, LINE_HEIGHT};
+    use gpui_kit::component::RopeExt as _;
+
+    // The library's own left padding of a code editor.
+    const EDITOR_PAD: f32 = 6.;
+    const PAD_Y: f32 = 8.;
+    let lines = editor.read(cx).text().lines_len();
+    let gutter = CodeGutter::new(theme, lines);
+    let state = editor.clone();
+    let numbers = gpui_kit::canvas(
+        |_, _, _| {},
+        move |bounds, (), window, cx| {
+            let state = state.read(cx);
+            let scroll = f32::from(state.scroll_offset().y);
+            let active = state
+                .focus_handle(cx)
+                .is_focused(window)
+                .then(|| state.cursor_position().line as usize);
+            let first = ((-scroll - PAD_Y) / LINE_HEIGHT).max(0.) as usize;
+            let shown = (f32::from(bounds.size.height) / LINE_HEIGHT) as usize + 2;
+            for line in first..(first + shown).min(lines) {
+                let y = bounds.top() + px(PAD_Y + scroll + line as f32 * LINE_HEIGHT);
+                gutter.paint_number(line, active == Some(line), bounds, y, window, cx);
+            }
+        },
+    )
+    .absolute()
+    .left_0()
+    .top_0()
+    .h_full()
+    .w(px(gutter.width));
+    div()
+        .relative()
+        .flex_shrink(1.)
+        .min_h_0()
+        .h(px(lines as f32 * LINE_HEIGHT + 2. * PAD_Y))
+        .overflow_hidden()
+        .bg(crate::files::code_background(theme))
+        .font_family(MONO_FONT)
+        .text_size(px(CODE_SIZE))
+        .line_height(px(LINE_HEIGHT))
+        .pl(px(gutter.text_start() - EDITOR_PAD))
+        .child(
+            Editor::new(editor)
+                .appearance(false)
+                .h(gpui_kit::relative(1.)),
+        )
+        .child(numbers)
+        .into_any_element()
 }
 
 /// Workflows are on for this server (Settings → Labs).
@@ -1030,6 +1128,7 @@ fn loading(text: &'static str, theme: &Theme) -> AnyElement {
     div()
         .p_6()
         .text_sm()
+        .line_height(px(20.))
         .text_color(theme.muted_foreground)
         .child(text)
         .into_any_element()
@@ -1045,6 +1144,7 @@ fn problem_list(title: &'static str, problems: &[Value], theme: &Theme) -> AnyEl
         .px_4()
         .py_2()
         .text_xs()
+        .line_height(px(16.))
         .child(
             div()
                 .font_weight(FontWeight::MEDIUM)
@@ -1099,6 +1199,7 @@ fn empty(title: &'static str, description: AnyElement, theme: &Theme) -> AnyElem
                 .child(
                     div()
                         .text_xl()
+                        .line_height(px(28.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(title),
                 )
@@ -1106,6 +1207,7 @@ fn empty(title: &'static str, description: AnyElement, theme: &Theme) -> AnyElem
                     div()
                         .mt_1()
                         .text_sm()
+                        .line_height(px(20.))
                         .text_color(theme.muted_foreground)
                         .child(description),
                 ),
@@ -1114,7 +1216,7 @@ fn empty(title: &'static str, description: AnyElement, theme: &Theme) -> AnyElem
 }
 
 impl Render for WorkflowsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
         let connected = self.session.read(cx).client().is_some();
         let body = if !self.enabled {
@@ -1145,7 +1247,7 @@ impl Render for WorkflowsView {
         } else if let Some(definitions) = self.definitions.clone() {
             match &self.draft {
                 Some(draft) => self.file_page(draft, &theme, cx),
-                None => self.definition_list(&definitions, &theme, cx),
+                None => self.definition_list(&definitions, &theme, window, cx),
             }
         } else if let Some(error) = &self.definitions_error {
             empty(

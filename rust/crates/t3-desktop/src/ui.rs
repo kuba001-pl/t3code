@@ -25,6 +25,8 @@ pub fn icon(name: &str, size: Pixels, color: Hsla) -> Svg {
 pub enum ButtonKind {
     /// `bg-primary`.
     Primary,
+    /// `bg-primary` with `disabled:opacity-64`.
+    PrimaryDisabled,
     /// `variant="outline"`.
     Outline,
 }
@@ -48,8 +50,8 @@ pub fn icon_button(
     theme: &Theme,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let ink = match kind {
-        ButtonKind::Primary => theme.primary_foreground,
-        ButtonKind::Outline => theme.foreground,
+        ButtonKind::Primary | ButtonKind::PrimaryDisabled => theme.primary_foreground,
+        ButtonKind::Outline => theme.muted_foreground,
     };
     let base = div()
         .id(id)
@@ -73,6 +75,16 @@ pub fn icon_button(
                 .text_color(theme.primary_foreground)
                 .hover(move |style| style.bg(hover))
         }
+        // CSS `opacity-64` fades the button as one picture; GPUI's `opacity` fades fill and label
+        // apart, which leaves the label brighter, so the mix is explicit.
+        ButtonKind::PrimaryDisabled => base
+            .bg(theme.background.blend(theme.primary.opacity(0.64)))
+            .text_color(
+                theme
+                    .background
+                    .blend(theme.primary_foreground.opacity(0.64)),
+            )
+            .cursor_default(),
         ButtonKind::Outline => {
             let hover = theme.accent;
             base.border_1()

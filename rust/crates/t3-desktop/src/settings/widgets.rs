@@ -418,7 +418,7 @@ pub fn outline_button(
     let icon_size = if small { 14. } else { 16. };
     outline_button_with(
         id,
-        icon_name.map(|name| icon(name, px(icon_size), theme.foreground).into_any_element()),
+        icon_name.map(|name| icon(name, px(icon_size), theme.muted_foreground).into_any_element()),
         label,
         small,
         theme,
@@ -665,6 +665,17 @@ pub fn field(theme: &Theme, width: Option<f32>) -> Div {
         .shadow(shadow_xs(theme))
         .text_sm()
         .text_color(theme.foreground)
+}
+
+/// `has-focus-visible:border-ring ring-[3px] ring-inset ring-ring/24` on a [`field`].
+pub fn focus_ring(field: Div, theme: &Theme) -> Div {
+    field.border_color(theme.ring).shadow(vec![BoxShadow {
+        color: theme.ring.opacity(0.24),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(4.),
+        inset: true,
+    }])
 }
 
 /// A scroll area inside the page scroller. GPUI scrolls every hovered scroll

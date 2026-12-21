@@ -1711,7 +1711,8 @@ impl DevicePanel {
             .rounded_full()
             .border_1()
             .border_color(theme.border.opacity(0.5))
-            .bg(theme.background.opacity(0.8))
+            // Opaque: GPUI paints the shadow under the box, which CSS clips away.
+            .bg(theme.background)
             .shadow_sm()
             .child(
                 rail_button("rail-home", "house", "Home", input)
@@ -2336,7 +2337,7 @@ impl DevicePanel {
         phone.wheel_timer = (!ended).then(|| {
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(1200))
+                    .timer(Duration::from_millis(1200))
                     .await;
                 let _ = this.update(cx, |this, cx| this.end_wheel(&id, cx));
             })

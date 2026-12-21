@@ -109,17 +109,7 @@ pub(super) fn input(
         .px(px(11.))
         .when(disabled, |field| field.opacity(0.64))
         // `has-focus-visible:border-ring ring-[3px] ring-inset ring-ring/24`.
-        .when(focused, |field| {
-            field
-                .border_color(theme.ring)
-                .shadow(vec![gpui_kit::BoxShadow {
-                    color: theme.ring.opacity(0.24),
-                    offset: gpui_kit::point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(4.),
-                    inset: true,
-                }])
-        })
+        .when(focused, |field| widgets::focus_ring(field, theme))
         .child(div().flex_1().min_w_0().child(field))
         .into_any_element()
 }

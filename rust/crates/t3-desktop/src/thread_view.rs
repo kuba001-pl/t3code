@@ -185,7 +185,7 @@ impl ThreadView {
                         .rounded(px(6.))
                         .cursor_pointer()
                         .hover(move |style| style.bg(hover))
-                        .child(icon("panel-left", px(16.), theme.foreground))
+                        .child(icon("panel-left", px(16.), theme.muted_foreground))
                         .on_click(|_, window, cx| {
                             window.dispatch_action(Box::new(ToggleSidebar), cx);
                         }),

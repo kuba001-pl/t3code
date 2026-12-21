@@ -1821,10 +1821,10 @@ pub(crate) fn recent_use(thread: &ThreadShell) -> i64 {
 }
 
 /// A simplified `scoreSearchTerms`: every query word has to start a word in some term (or,
-/// weaker, appear inside one); a term equal to the whole query ranks first.
+/// weaker, appear inside one); a name equal to the whole query ranks first.
 fn score(item: &Item, query: &str) -> Option<f32> {
     let terms: Vec<String> = item.terms.iter().map(|term| term.to_lowercase()).collect();
-    if terms.iter().any(|term| term == query) {
+    if terms.first().is_some_and(|name| name == query) {
         return Some(3.);
     }
     let mut total = 0.;
@@ -1885,7 +1885,14 @@ fn rank(groups: Vec<Group>, query: &str, limit: impl Fn(&str) -> usize) -> Vec<G
             ))
         })
         .collect();
-    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // `matchClass`: whole words and prefixes share a class, so such groups keep their order.
+    let class = |score: f32| match score {
+        s if s >= 1.5 => 3,
+        s if s >= 0.7 => 2,
+        s if s >= 0.4 => 1,
+        _ => 0,
+    };
+    ranked.sort_by_key(|(best, _)| std::cmp::Reverse(class(*best)));
     ranked.into_iter().map(|(_, group)| group).collect()
 }
 

@@ -121,6 +121,80 @@ pub fn parse_names(syntax: &SyntaxReference, text: &str, parameters: bool) -> Na
     highlights
 }
 
+/// The editor's highlighter: reads the whole file again after each edit.
+pub struct FileHighlighter {
+    syntax: &'static SyntaxReference,
+    names: Names,
+    parameter: gpui_kit::Hsla,
+}
+
+impl FileHighlighter {
+    /// `parameter` is the colour of a parameter's declaration, which the shared palette lacks.
+    pub fn new(syntax: &'static SyntaxReference, parameter: gpui_kit::Hsla) -> Self {
+        Self {
+            syntax,
+            names: Names::new(),
+            parameter,
+        }
+    }
+}
+
+impl gpui_kit::base::input::InputHighlighter for FileHighlighter {
+    fn language(&self) -> gpui_kit::SharedString {
+        self.syntax.name.clone().into()
+    }
+
+    fn update(
+        &mut self,
+        _: Option<gpui_kit::base::input::InputEdit>,
+        text: &gpui_kit::component::Rope,
+        _: bool,
+        _: &mut gpui_kit::Window,
+        _: &mut gpui_kit::Context<gpui_kit::base::input::EditorState>,
+    ) {
+        self.names = parse_names(self.syntax, &text.to_string(), true);
+    }
+
+    fn styles(
+        &self,
+        range: &Range<usize>,
+        resolver: &dyn HighlightStyleResolver,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        let from = self
+            .names
+            .partition_point(|(name, _)| name.end <= range.start);
+        let to = self
+            .names
+            .partition_point(|(name, _)| name.start < range.end);
+        let mut runs = Vec::with_capacity((to - from) * 2 + 1);
+        let mut cursor = range.start;
+        for (name_range, name) in &self.names[from..to] {
+            let (start, end) = (name_range.start.max(cursor), name_range.end.min(range.end));
+            if cursor < start {
+                runs.push((cursor..start, HighlightStyle::default()));
+            }
+            let style = if *name == "variable.parameter" {
+                Some(HighlightStyle {
+                    color: Some(self.parameter),
+                    ..Default::default()
+                })
+            } else {
+                resolver.style(name)
+            };
+            runs.push((start..end, style.unwrap_or_default()));
+            cursor = end;
+        }
+        if cursor < range.end {
+            runs.push((cursor..range.end, HighlightStyle::default()));
+        }
+        runs
+    }
+
+    fn fold_ranges(&self, _: &gpui_kit::component::Rope) -> Vec<gpui_kit::base::input::FoldRange> {
+        Vec::new()
+    }
+}
+
 /// Gap-free style runs for `0..len` from `names`, resolved against a palette.
 pub fn resolve(
     names: &[(Range<usize>, &'static str)],
@@ -208,6 +282,8 @@ fn semantic_name(scope: Scope) -> Option<&'static str> {
     } else if is("punctuation.definition.template-expression") {
         // `${` and `}` in a template literal, which the web's Highlights capture as special.
         "punctuation.special"
+    } else if is("meta.object-literal.key") {
+        "property"
     } else if is("variable.parameter") {
         "variable.parameter"
     } else if is("punctuation.separator.annotation.result") {
@@ -342,6 +418,8 @@ mod tests {
         let names = named("ts", "foo(1);\n");
         assert!(names.contains(&("(".to_owned(), "punctuation.bracket")));
         assert!(names.contains(&("1".to_owned(), "number")));
+        let names = named("ts", "const a = { key: 1 };\n");
+        assert!(names.contains(&("key".to_owned(), "property")), "{names:?}");
     }
 
     #[test]

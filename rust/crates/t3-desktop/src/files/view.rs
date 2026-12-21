@@ -78,6 +78,88 @@ pub fn code_background(theme: &Theme) -> Hsla {
     CodeColors::of(theme).bg
 }
 
+/// Pierre's line numbers: the caret line's sits on a band that stops 2px short of the text's.
+#[derive(Clone, Copy)]
+pub struct CodeGutter {
+    pub width: f32,
+    number: Hsla,
+    active: Hsla,
+    band: Hsla,
+}
+
+impl CodeGutter {
+    pub fn new(theme: &Theme, lines: usize) -> Self {
+        let digits = lines.max(1).to_string().len() as f32;
+        let colors = CodeColors::of(theme);
+        Self {
+            width: 25.4 + CH * digits,
+            number: colors.number,
+            active: colors.active_number,
+            band: colors.active_number_bg,
+        }
+    }
+
+    /// Where the code starts, from the gutter's left edge.
+    pub fn text_start(self) -> f32 {
+        self.width + CH
+    }
+
+    /// Paints the number of `line` (0-based) in the gutter's `bounds`, its row starting at `y`.
+    pub fn paint_number(
+        self,
+        line: usize,
+        active: bool,
+        bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+        y: gpui_kit::Pixels,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) {
+        if active {
+            window.paint_quad(gpui_kit::fill(
+                gpui_kit::Bounds::new(
+                    gpui_kit::point(bounds.left(), y),
+                    gpui_kit::size(bounds.size.width - px(2.), px(LINE_HEIGHT)),
+                ),
+                self.band,
+            ));
+        }
+        let text = SharedString::from((line + 1).to_string());
+        let run = TextRun {
+            len: text.len(),
+            font: gpui_kit::font(MONO_FONT),
+            color: if active { self.active } else { self.number },
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window
+            .text_system()
+            .shape_line(text, px(CODE_SIZE), &[run], None);
+        let x = bounds.right() - px(CH) - shaped.width;
+        let _ = shaped.paint(
+            gpui_kit::point(x, y),
+            px(LINE_HEIGHT),
+            gpui_kit::TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
+    }
+}
+
+/// The colour of a parameter's declaration in the editor.
+pub fn parameter_color(theme: &Theme) -> Hsla {
+    CodeColors::of(theme).parameter
+}
+
+/// The editor's colours over the app's syntax palette.
+fn code_palette(theme: &Theme, cx: &gpui_kit::App) -> impl HighlightStyleResolver + use<> {
+    EditorPalette {
+        inner: crate::diff::DiffPanel::palette(cx),
+        parameter: CodeColors::of(theme).parameter,
+    }
+}
+
 /// The diff's palette plus the editor's parameter colour.
 struct EditorPalette {
     inner: Arc<dyn HighlightStyleResolver>,
@@ -1004,12 +1086,8 @@ impl FilesPanel {
     ) -> AnyElement {
         let colors = CodeColors::of(theme);
         let wrap = self.word_wrap(cx);
-        let digits = text.lines.len().max(1).to_string().len() as f32;
-        let number_w = 25.4 + CH * digits;
-        let palette = EditorPalette {
-            inner: crate::diff::DiffPanel::palette(cx),
-            parameter: colors.parameter,
-        };
+        let number_w = CodeGutter::new(theme, text.lines.len()).width;
+        let palette = code_palette(theme, cx);
         let text = text.clone();
         let last = text.lines.len().saturating_sub(1);
         // The caret line shows while the editor has focus, as Pierre's editor draws it.
