@@ -2,6 +2,8 @@
 //! navigation with search (`SettingsSidebarNav`), the breadcrumb header and the pages.
 
 mod pages;
+pub use pages::appearance::set_halves;
+pub use pages::color_picker::{hex_to_hsv, hsv_to_hex};
 pub use pages::scheduled_automation;
 pub mod store;
 pub mod widgets;
@@ -401,6 +403,8 @@ pub enum SettingsEvent {
         description: SharedString,
         action: ConfirmAction,
     },
+    /// Opens the theme editor over the app.
+    EditTheme(crate::theme_editor::Session),
 }
 
 /// A deferred settings action, such as a confirmed step or a menu item.

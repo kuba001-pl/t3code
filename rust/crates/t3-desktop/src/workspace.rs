@@ -77,6 +77,7 @@ pub struct Workspace {
     /// The Pull requests page, likewise.
     pub pull_requests: Option<Entity<crate::pull_requests::PullRequestsView>>,
     pub workflows: Option<Entity<crate::workflows::WorkflowsView>>,
+    pub theme_editor: Option<Entity<crate::theme_editor::ThemeEditor>>,
     pub guest_share: Option<Entity<crate::guest_share::GuestShareDialog>>,
     /// The sidebar was open when Workflows collapsed it.
     sidebar_before_workflows: bool,
@@ -354,6 +355,7 @@ impl Workspace {
             custom_snooze_return: None,
             _custom_snooze_events: None,
             guest_share: None,
+            theme_editor: None,
             issues: None,
             pull_requests: None,
             workflows: None,
@@ -397,6 +399,39 @@ impl Workspace {
             },
         ));
         self.custom_snooze = Some(dialog);
+        cx.notify();
+    }
+
+    /// `ThemeEditorHost`: the editor over the app, which wears its draft until it closes.
+    pub fn open_theme_editor(
+        &mut self,
+        session: crate::theme_editor::Session,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::theme_editor::{ThemeEditor, ThemeEditorEvent};
+        if self.theme_editor.is_some() {
+            crate::set_appearance_mode(crate::appearance_mode(cx), cx);
+        }
+        let restore = window.focused(cx);
+        let editor = cx.new(|cx| ThemeEditor::new(session, window, cx));
+        cx.subscribe_in(
+            &editor,
+            window,
+            move |this, _, event: &ThemeEditorEvent, window, cx| {
+                this.theme_editor = None;
+                if let ThemeEditorEvent::Saved { id, activate: true } = event {
+                    crate::settings::set_halves(Some(id.clone()), Some(id.clone()), cx);
+                }
+                crate::set_appearance_mode(crate::appearance_mode(cx), cx);
+                if let Some(handle) = &restore {
+                    window.focus(handle, cx);
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+        self.theme_editor = Some(editor);
         cx.notify();
     }
 
@@ -461,6 +496,9 @@ impl Workspace {
             window,
             |this, _, event: &SettingsEvent, window, cx| match event {
                 SettingsEvent::Close => this.close_settings(window, cx),
+                SettingsEvent::EditTheme(session) => {
+                    this.open_theme_editor(session.clone(), window, cx);
+                }
                 SettingsEvent::OpenWelcome => {
                     this.close_settings(window, cx);
                     this.welcome_open = true;
@@ -1485,6 +1523,7 @@ impl Render for Workspace {
         }
         .children(self.settings_leaving.clone())
         .children(self.settings.clone())
+        .children(self.theme_editor.clone())
         .children(self.usage.clone())
         .children(self.palette_leaving.clone())
         .children(self.palette.clone())

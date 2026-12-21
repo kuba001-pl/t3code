@@ -501,6 +501,16 @@ fn run(
                 issues.update(cx, |issues, cx| issues.automation(verb, arg, window, cx));
             }
         }
+        // `theme-editor [name <text> | color <role> <css> | advanced [off] | pick <role> | css |
+        // save | close]`: opens the editor, then drives it.
+        "theme-editor" => {
+            if let Some(editor) = workspace.theme_editor.clone() {
+                editor.update(cx, |editor, cx| editor.automate(rest, window, cx));
+            } else {
+                let session = crate::theme_editor::Session::default();
+                workspace.open_theme_editor(session, window, cx);
+            }
+        }
         // `guest-share [create]`: opens Share with guest for the open thread, then drives it.
         "guest-share" => {
             if let Some(dialog) = workspace.guest_share.clone() {

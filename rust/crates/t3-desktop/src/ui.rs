@@ -36,6 +36,21 @@ pub fn button(
     kind: ButtonKind,
     theme: &Theme,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    icon_button(id, None, label, kind, theme)
+}
+
+/// `button` with a 16px glyph before its label.
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    glyph: Option<&'static str>,
+    label: impl Into<SharedString>,
+    kind: ButtonKind,
+    theme: &Theme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let ink = match kind {
+        ButtonKind::Primary => theme.primary_foreground,
+        ButtonKind::Outline => theme.foreground,
+    };
     let base = div()
         .id(id)
         .flex()
@@ -49,6 +64,7 @@ pub fn button(
         .text_sm()
         .font_weight(gpui_kit::FontWeight::MEDIUM)
         .cursor_pointer()
+        .children(glyph.map(|glyph| icon(glyph, px(16.), ink)))
         .child(label.into());
     match kind {
         ButtonKind::Primary => {

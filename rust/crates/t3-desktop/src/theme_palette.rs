@@ -259,6 +259,30 @@ pub fn to_hex(value: &str) -> Option<String> {
     Some(hex)
 }
 
+/// A colour in OKLab, which CSS gradients are drawn in.
+pub fn oklab(value: &str) -> [f32; 3] {
+    let Some((color, _)) = parse(value) else {
+        return [0.; 3];
+    };
+    let (sin, cos) = color.h.to_radians().sin_cos();
+    [
+        color.l as f32,
+        (color.c * cos) as f32,
+        (color.c * sin) as f32,
+    ]
+}
+
+/// The sRGB channels, 0 to 1, of an OKLab colour.
+pub fn oklab_to_srgb([l, a, b]: [f32; 3]) -> [f32; 3] {
+    let (a, b) = (f64::from(a), f64::from(b));
+    let color = Oklch {
+        l: f64::from(l),
+        c: a.hypot(b),
+        h: b.atan2(a).to_degrees(),
+    };
+    oklch_to_linear(color).map(|channel| (linear_to_channel(channel) / 255.) as f32)
+}
+
 fn rgb_of(value: &str, fallback: Rgb) -> Rgb {
     parse(value).map_or(fallback, |(color, _)| oklch_to_rgb(color))
 }

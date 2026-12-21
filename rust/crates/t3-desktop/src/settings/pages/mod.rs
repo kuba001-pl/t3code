@@ -2,9 +2,9 @@
 
 mod add_provider;
 mod agents;
-mod appearance;
+pub mod appearance;
 mod chat;
-mod color_picker;
+pub mod color_picker;
 mod connections;
 mod desktop_only;
 mod device_host_editor;
