@@ -57,6 +57,7 @@ enum Act {
     Appearance(AppearanceMode),
     /// Opens settings on a page path.
     Settings(&'static str),
+    Workflows,
     /// An action on the open thread (`useCommandPaletteThreadActions`).
     OnThread(ThreadId, ThreadAct),
     /// Local folder: browse from `addProjectBaseDirectory`.
@@ -753,6 +754,23 @@ impl Palette {
             None,
             Act::Open(View::AddProject),
         ));
+        if crate::workflows::is_enabled(session) {
+            items.push(plain_item(
+                "action:workflows",
+                "workflow",
+                "Open workflows",
+                &[
+                    "workflows",
+                    "workflow",
+                    "runs",
+                    "automation",
+                    "definitions",
+                    "schedule",
+                ],
+                None,
+                Act::Workflows,
+            ));
+        }
         items.push(plain_item(
             "action:settings",
             "settings",
@@ -1476,6 +1494,12 @@ impl Palette {
             Act::Settings(path) => {
                 cx.emit(PaletteEvent::OpenSettings(path));
                 return;
+            }
+            Act::Workflows => {
+                self.session.update(cx, |session, cx| {
+                    session.open_page(crate::session::Page::Workflows, cx);
+                });
+                false
             }
         };
         cx.emit(PaletteEvent::Close { focus_composer });

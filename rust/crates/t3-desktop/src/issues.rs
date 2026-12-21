@@ -4278,9 +4278,8 @@ impl IssuesView {
     }
 }
 
-/// `Empty` with an icon `EmptyMedia` (`ui/empty.tsx`): centred in the space left, a 36px tile
-/// with the issue glyph, a `text-xl` title, the description and the action. The tile's two tilted
-/// copies behind it are not drawn.
+/// `Empty` with an icon `EmptyMedia` (`ui/empty.tsx`): centred in the space left, the icon
+/// card, a `text-xl` title, the description and the action.
 fn page_empty(
     title: &'static str,
     description: Option<&'static str>,
@@ -4296,20 +4295,7 @@ fn page_empty(
         .gap_6()
         .p_12()
         .text_center()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .mb_6()
-                .size(px(36.))
-                .rounded(RADIUS)
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.card)
-                .shadow(shadow_xs(theme))
-                .child(icon("circle-dot", px(18.), theme.foreground)),
-        )
+        .child(crate::ui::empty_media("circle-dot", theme))
         .child(
             div()
                 .flex()

@@ -54,6 +54,7 @@ mod toast;
 mod ui;
 mod usage;
 mod welcome;
+mod workflows;
 mod workspace;
 
 use gpui_kit::{

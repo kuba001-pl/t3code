@@ -29,8 +29,8 @@ const ROW_PAD: f32 = 6.4;
 const LEVEL: f32 = 18.7;
 const ICON_GAP: f32 = 4.4;
 /// Pierre's editor: 13px code on 20px lines, `1ch` of the code font.
-const LINE_HEIGHT: f32 = 20.;
-const CODE_SIZE: f32 = 13.;
+pub const LINE_HEIGHT: f32 = 20.;
+pub const CODE_SIZE: f32 = 13.;
 const CH: f32 = 7.8;
 
 /// `EDITORS` labels (`packages/contracts/src/editor.ts`); the file manager is "Files" on Linux.
@@ -71,6 +71,11 @@ struct CodeColors {
     active_number: Hsla,
     /// `variable.parameter` in `@pierre/highlights`' theme.
     parameter: Hsla,
+}
+
+/// The code view's background.
+pub fn code_background(theme: &Theme) -> Hsla {
+    CodeColors::of(theme).bg
 }
 
 /// The diff's palette plus the editor's parameter colour.

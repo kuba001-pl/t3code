@@ -596,3 +596,67 @@ impl gpui_kit::RenderOnce for Resizable {
             )
     }
 }
+
+/// `EmptyMedia variant="icon"`: a 36px card with the glyph over two smaller tilted copies.
+pub fn empty_media(glyph: &str, theme: &Theme) -> gpui_kit::Div {
+    const SIZE: f32 = 36.;
+    const CORNER: f32 = 6.;
+    let (fill, line) = (theme.card, theme.border);
+    let copies = gpui_kit::canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            // `scale-84 ∓rotate-10 ∓translate-x-0.5` about the bottom corner, one pixel up.
+            for side in [-1_f32, 1.] {
+                let pivot = (if side < 0. { 0. } else { SIZE }, SIZE);
+                let (sin, cos) = (side * 10_f32).to_radians().sin_cos();
+                let at = |x: f32, y: f32| {
+                    let (x, y) = ((x - pivot.0) * 0.84, (y - pivot.1) * 0.84);
+                    bounds.origin
+                        + gpui_kit::point(
+                            px(pivot.0 + side * 2. + x * cos - y * sin),
+                            px(pivot.1 - 1. + x * sin + y * cos),
+                        )
+                };
+                let (near, far) = (0.5 + CORNER, SIZE - 0.5 - CORNER);
+                let mut outline = Vec::new();
+                for (cx, cy, from) in [
+                    (far, near, -90.),
+                    (far, far, 0.),
+                    (near, far, 90.),
+                    (near, near, 180.),
+                ] {
+                    for step in 0..=6_u8 {
+                        let angle = (from + f32::from(step) * 15_f32).to_radians();
+                        outline.push(at(cx + CORNER * angle.cos(), cy + CORNER * angle.sin()));
+                    }
+                }
+                for (builder, color) in [
+                    (gpui_kit::PathBuilder::fill(), fill),
+                    (gpui_kit::PathBuilder::stroke(px(0.84)), line),
+                ] {
+                    let mut path = builder;
+                    path.add_polygon(&outline, true);
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, color);
+                    }
+                }
+            }
+        },
+    )
+    .absolute()
+    .size_full();
+    div().relative().mb_6().size(px(SIZE)).child(copies).child(
+        div()
+            .relative()
+            .flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .rounded(px(CORNER + 2.))
+            .border_1()
+            .border_color(line)
+            .bg(fill)
+            .shadow(crate::settings::widgets::shadow_xs(theme))
+            .child(icon(glyph, px(18.), theme.foreground)),
+    )
+}

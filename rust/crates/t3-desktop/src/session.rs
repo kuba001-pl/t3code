@@ -181,6 +181,7 @@ pub enum Page {
     Chat,
     Issues,
     PullRequests,
+    Workflows,
 }
 
 impl EventEmitter<OpenSettings> for Session {}

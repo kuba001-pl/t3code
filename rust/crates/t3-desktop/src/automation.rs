@@ -501,6 +501,20 @@ fn run(
                 issues.update(cx, |issues, cx| issues.automation(verb, arg, window, cx));
             }
         }
+        // `workflows [definitions | file <name>]`.
+        "workflows" => {
+            workspace.session.update(cx, |session, cx| {
+                session.open_page(crate::session::Page::Workflows, cx);
+            });
+            let place = match rest.split_once(' ') {
+                Some(("file", name)) => crate::workflows::Place::File(name.to_owned()),
+                _ if rest == "definitions" => crate::workflows::Place::Definitions,
+                _ => crate::workflows::Place::Runs,
+            };
+            if let Some(view) = workspace.workflows.clone() {
+                view.update(cx, |view, cx| view.go(place, window, cx));
+            }
+        }
         // `prs [select <n> | menu <sort|filters|views|host> | search <text> | more]`.
         "prs" => {
             workspace.session.update(cx, |session, cx| {

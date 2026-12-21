@@ -76,6 +76,9 @@ pub struct Workspace {
     pub issues: Option<Entity<crate::issues::IssuesView>>,
     /// The Pull requests page, likewise.
     pub pull_requests: Option<Entity<crate::pull_requests::PullRequestsView>>,
+    pub workflows: Option<Entity<crate::workflows::WorkflowsView>>,
+    /// The sidebar was open when Workflows collapsed it.
+    sidebar_before_workflows: bool,
     /// The first-run Welcome page (`/welcome`), over the whole window while it shows.
     pub welcome: Entity<crate::welcome::WelcomeView>,
     pub welcome_open: bool,
@@ -343,6 +346,8 @@ impl Workspace {
             _custom_snooze_events: None,
             issues: None,
             pull_requests: None,
+            workflows: None,
+            sidebar_before_workflows: false,
             welcome,
             welcome_open: false,
             first_run_decided: false,
@@ -863,6 +868,49 @@ impl Workspace {
     }
 
     /// Answers the pending confirmation: Confirm runs its action, Cancel just dismisses.
+    fn make_workflows(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<crate::workflows::WorkflowsView> {
+        use crate::workflows::WorkflowsEvent;
+        let session = self.session.clone();
+        let view = cx.new(|cx| crate::workflows::WorkflowsView::new(session, cx));
+        cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &WorkflowsEvent, window, cx| match event {
+                WorkflowsEvent::OpenSettings(path) => this.open_settings(path, window, cx),
+                WorkflowsEvent::Confirm {
+                    title,
+                    description,
+                    action,
+                } => {
+                    let action = action.clone();
+                    this.ask(
+                        PendingConfirmArgs {
+                            dialog: crate::dialog::Confirm {
+                                title: title.clone(),
+                                description: Some(description.clone()),
+                            },
+                            on_confirm: Box::new(move |this, window, cx| {
+                                if let Some(view) = this.workflows.clone() {
+                                    view.update(cx, |view, cx| {
+                                        view.confirmed(action.clone(), window, cx);
+                                    });
+                                }
+                            }),
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            },
+        )
+        .detach();
+        view
+    }
+
     /// Opens a confirmation. Like `AlertDialog` with no `dialog-action` button, Cancel takes
     /// focus, so Enter cancels; Tab reaches Confirm.
     fn ask(&mut self, args: PendingConfirmArgs, window: &mut Window, cx: &mut Context<Self>) {
@@ -1125,7 +1173,18 @@ impl Render for Workspace {
             self.pull_requests =
                 Some(cx.new(|cx| crate::pull_requests::PullRequestsView::new(session, window, cx)));
         }
+        if page == crate::session::Page::Workflows && self.workflows.is_none() {
+            self.workflows = Some(self.make_workflows(window, cx));
+        }
         if page != self.last_page {
+            // Workflows takes the threads sidebar's width while it is open.
+            if page == crate::session::Page::Workflows {
+                self.sidebar_before_workflows = std::mem::take(&mut self.sidebar_open);
+            } else if self.last_page == crate::session::Page::Workflows
+                && std::mem::take(&mut self.sidebar_before_workflows)
+            {
+                self.sidebar_open = true;
+            }
             self.last_page = page;
             self.close_sidebar_sheet(window, cx);
             if let (crate::session::Page::PullRequests, Some(view)) =
@@ -1147,9 +1206,20 @@ impl Render for Workspace {
                 });
             });
         }
+        if let Some(workflows) = self.workflows.clone()
+            && workflows.read(cx).sidebar_open != inline_sidebar
+        {
+            window.defer(cx, move |_, cx| {
+                workflows.update(cx, |view, cx| {
+                    view.sidebar_open = inline_sidebar;
+                    cx.notify();
+                });
+            });
+        }
         let issues: Option<AnyView> = match page {
             crate::session::Page::Issues => self.issues.clone().map(Into::into),
             crate::session::Page::PullRequests => self.pull_requests.clone().map(Into::into),
+            crate::session::Page::Workflows => self.workflows.clone().map(Into::into),
             crate::session::Page::Chat => None,
         };
         if window.focused(cx).is_none() {
