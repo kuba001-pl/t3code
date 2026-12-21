@@ -159,9 +159,9 @@ pub fn decide_switch_dispatch(
     connection: &Connection,
     command: &MessageDispatch,
     thread: &Value,
-    _active: &Value,
     selection: &Value,
     settings: &serde_json::Map<String, Value>,
+    merge_backs: Vec<Value>,
 ) -> Result<Plan, Refusal> {
     let thread_id = command.thread_id.as_str();
     let instance = str_field(selection, "instanceId").unwrap_or_default();
@@ -211,7 +211,10 @@ pub fn decide_switch_dispatch(
     let target_last = target.as_ref().and_then(|target| {
         last_delivered_run(&records, str_field(target, "id").unwrap_or_default())
     });
+    // A pending merge-back needs the whole thread beside it (`requiresFullProviderSwitchContext`).
+    let full_context = !merge_backs.is_empty();
     let target_last_ordinal = target_last
+        .filter(|_| !full_context)
         .and_then(|run| run["ordinal"].as_i64())
         .unwrap_or(0);
     let covered: Vec<&Value> = match latest_source {
@@ -231,7 +234,7 @@ pub fn decide_switch_dispatch(
                 .collect()
         }
     };
-    let needs_full = ensured["nativeThreadRef"].is_null();
+    let needs_full = ensured["nativeThreadRef"].is_null() || full_context;
     let strategy = if needs_full {
         "full_thread_summary"
     } else {
@@ -278,6 +281,17 @@ pub fn decide_switch_dispatch(
         }
         _ => None,
     };
+    let capabilities = super::fork_dispatch::driver_capabilities(&driver).unwrap_or(Value::Null);
+    let merge = super::fork_dispatch::prepare_merge_back(
+        connection,
+        thread_id,
+        merge_backs,
+        &run_id,
+        &provider_thread_id,
+        instance,
+        &capabilities,
+        &now,
+    )?;
     let mut provider_thread = ensured.clone();
     if str_field(&provider_thread, "status") != Some("error") {
         provider_thread["status"] = json!("active");
@@ -367,6 +381,9 @@ pub fn decide_switch_dispatch(
             &now,
             prepared.clone(),
         )));
+    }
+    if let Some(merge) = &merge {
+        events.extend(merge.events(thread_id, &run, instance, &now));
     }
     let mut run_events = start.events(None);
     if let Some((prepared, _, _)) = &handoff {

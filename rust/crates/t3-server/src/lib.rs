@@ -32,6 +32,8 @@ pub mod server_config;
 pub mod settings_redaction;
 pub mod static_app;
 pub mod terminal;
+pub mod terminal_output;
+mod terminal_output_width;
 pub mod time;
 pub mod vcs;
 pub mod workflows;

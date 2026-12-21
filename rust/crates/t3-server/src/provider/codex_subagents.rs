@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::codex_adapter::{self, CodexContext, CodexTurn};
+use super::notification::{Report, background_work_notification};
 use crate::orchestration::sink::Event;
 use crate::orchestration::{ids, str_field};
 use crate::time::now_iso;
@@ -222,6 +223,16 @@ impl Registry {
                 None => return Some(subagent.subagent_node_id.clone()),
             }
         }
+    }
+
+    /// [`Self::approval_subagent_node`] with the turn that subagent hangs off.
+    pub fn approval_owner(&self, native_turn_id: &str) -> Option<(String, Parent)> {
+        let node = self.approval_subagent_node(native_turn_id)?;
+        let subagent = self
+            .subagents
+            .values()
+            .find(|subagent| subagent.subagent_node_id == node)?;
+        Some((node, subagent.parent.clone()))
     }
 
     /// `updateSubagentSelection`: `effort`/`tier` are `None` when the report leaves them out.
@@ -646,6 +657,15 @@ impl Registry {
             .into_iter()
             .map(|(_, thread, turn)| (thread, turn))
             .collect()
+    }
+
+    /// A child of the root on `root_native_thread_id` still has a live turn or an unsettled task.
+    pub fn lineage_active(&self, root_native_thread_id: &str) -> bool {
+        !self.lineage_turns(root_native_thread_id).is_empty()
+            || self.subagents.iter().any(|(native, subagent)| {
+                active(str_field(&subagent.task, "status").unwrap_or_default())
+                    && self.descends_from(native, root_native_thread_id)
+            })
     }
 
     /// Whether `ancestor` spawned `native_thread_id`, directly or through other subagents
@@ -1081,6 +1101,51 @@ impl Registry {
         update.completed_at = Some(completed_at.to_owned());
         events.extend(self.task_update(&child.native_thread_id, &update, tag));
         events
+    }
+
+    /// Codex does not wake a completed parent turn, leaving child results unread, so a direct
+    /// child that finishes after its root turn completed asks for a run of its own; grandchildren
+    /// report to their own parent.
+    pub fn completion_wake(&self, native_thread_id: &str) -> Option<Value> {
+        let subagent = self.subagents.get(native_thread_id)?;
+        if subagent.parent.subagent.is_some() {
+            return None;
+        }
+        let task = &subagent.task;
+        let outcome = match str_field(task, "status") {
+            Some("completed") => "completed",
+            Some("failed") => "failed",
+            _ => return None,
+        };
+        let label = [str_field(task, "title"), str_field(task, "prompt")]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|text| !text.is_empty())
+            .map(str::to_owned);
+        let header = format!(
+            "Subagent {outcome}: {}",
+            label
+                .clone()
+                .unwrap_or_else(|| str_field(task, "id").unwrap_or_default().to_owned())
+        );
+        let detail = match str_field(task, "result").filter(|result| !result.is_empty()) {
+            Some(result) => format!("{header}\n\nResult:\n{result}"),
+            None => header,
+        };
+        let notification = background_work_notification(&[Report {
+            kind: "subagent",
+            label,
+            outcome,
+            child_thread_id: Some(subagent.child_thread_id.clone()),
+            exit_code: None,
+        }])?;
+        Some(super::continuations::dispatch_command(
+            &subagent.parent.thread_id,
+            &detail,
+            notification,
+            "server",
+        ))
     }
 
     /// Child turns with deltas to write.
