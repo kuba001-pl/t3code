@@ -165,7 +165,7 @@ fn machine_kind() -> Option<&'static str> {
 /// sessionKeyPairing (no DPoP), storageCleanup, storageCleanupRun, projectWorktreeCleanup and
 /// settledWorktreeCleanup (worktree and file rules are not applied), hostPressure
 /// off Linux, usageLimitSources, providerWorkspaceSnapshotsOnDemand, modelCatalogRefresh,
-/// threadWorkspaceMoves, pullRequestStackActions, localServerStop, previewTunnelSetting, serverBrowser, environmentName
+/// threadWorkspaceMoves, pullRequestStackActions, previewTunnelSetting, serverBrowser, environmentName
 /// (read only at startup), voice, linked environments,
 /// mcpHostedApproval.
 fn capabilities() -> Value {
@@ -245,6 +245,9 @@ fn capabilities() -> Value {
     capabilities.extend(names.map(|name| (name.to_owned(), json!(true))));
     if cfg!(target_os = "linux") {
         capabilities.insert("hostPressure".into(), json!(true));
+    }
+    if !cfg!(windows) {
+        capabilities.insert("localServerStop".into(), json!(true));
     }
     capabilities.insert("wsAckWindow".into(), json!(crate::ws::MAX_ACK_WINDOW));
     // Clients seed Live Activities unless told that this server publishes none.

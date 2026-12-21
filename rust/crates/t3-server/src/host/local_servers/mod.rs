@@ -11,7 +11,9 @@ use serde_json::{Value, json};
 use crate::SharedState;
 use crate::auth::Session;
 use crate::rpc::Reply;
-use crate::workspace::wire::{die, require};
+use crate::workspace::wire::{die, error_defect, fail, require, success};
+
+use scanner::StopError;
 
 use parse::{CONFIGURED_LOCAL_SERVER_URLS_MAX_ITEMS, PREVIEW_URL_MAX_LENGTH, Server};
 
@@ -25,6 +27,21 @@ fn scanner() -> Arc<scanner::Scanner> {
         .clone()
 }
 
+/// `registerTerminalProcesses` and `unregisterTerminal`, which passes no processes.
+pub fn register_terminal(thread_id: &str, terminal_id: &str, processes: Vec<u32>) {
+    scanner().register_terminal(thread_id, terminal_id, processes);
+}
+
+fn scanner_for(state: &SharedState) -> Arc<scanner::Scanner> {
+    let scanner = scanner();
+    let orchestrator = state.orchestrator.clone();
+    scanner.set_agents_running(Arc::new(move || {
+        let orchestrator = orchestrator.clone();
+        Box::pin(async move { !orchestrator.providers.live_session_ids().await.is_empty() })
+    }));
+    scanner
+}
+
 /// Handles `subscribeDiscoveredLocalServers`.
 pub async fn dispatch(
     state: &SharedState,
@@ -32,6 +49,12 @@ pub async fn dispatch(
     tag: &str,
     payload: &Value,
 ) -> Option<Reply> {
+    if tag == "preview.stopLocalServer" {
+        if let Some(denied) = require(session, &["terminal:operate"]) {
+            return Some(denied);
+        }
+        return Some(stop(state, payload).await);
+    }
     if tag != "subscribeDiscoveredLocalServers" {
         return None;
     }
@@ -80,6 +103,59 @@ fn decode_configured_urls(payload: &Value) -> Result<Vec<String>, String> {
     Ok(urls)
 }
 
+async fn stop(state: &SharedState, payload: &Value) -> Reply {
+    let decoded =
+        decode_positive(payload, "pid", "greater than or equal to 1", None).and_then(|pid| {
+            Ok((
+                pid,
+                decode_positive(payload, "port", "greater than 0", Some(65_536))?,
+            ))
+        });
+    let (pid, port) = match decoded {
+        Ok(decoded) => decoded,
+        Err(defect) => return die(defect),
+    };
+    let stopped = match (u32::try_from(pid), u16::try_from(port)) {
+        (Ok(pid), Ok(port)) => scanner_for(state).stop_server(pid, port).await,
+        _ => Err(StopError::NotFound),
+    };
+    let (reason, cause) = match stopped {
+        Ok(()) => return success(Value::Null),
+        Err(StopError::NotFound) => ("not-found", None),
+        Err(StopError::SharedGroup) => ("shared-group", None),
+        Err(StopError::Unsupported) => ("unsupported", None),
+        Err(StopError::SignalFailed(cause)) => ("signal-failed", cause),
+    };
+    let mut error = json!({"_tag": "PreviewStopLocalServerError", "reason": reason});
+    if let Some(cause) = cause {
+        error["cause"] = error_defect(cause);
+    }
+    fail(error)
+}
+
+fn decode_positive(
+    payload: &Value,
+    key: &str,
+    minimum: &str,
+    below: Option<u64>,
+) -> Result<u64, String> {
+    let at = format!("\n  at [\"{key}\"]");
+    let value = payload.get(key).ok_or_else(|| format!("Missing key{at}"))?;
+    let number = value
+        .as_f64()
+        .ok_or_else(|| format!("Expected number{at}"))?;
+    if number.fract() != 0.0 || number.abs() > 9_007_199_254_740_991.0 {
+        return Err(format!("Expected an integer{at}"));
+    }
+    if number < 1.0 {
+        return Err(format!("Expected a value {minimum}{at}"));
+    }
+    if let Some(below) = below.filter(|below| number >= *below as f64) {
+        return Err(format!("Expected a value less than {below}{at}"));
+    }
+    Ok(number as u64)
+}
+
 fn server_list(servers: &[Server]) -> Value {
     json!({
         "servers": servers.iter().map(Server::to_json).collect::<Vec<_>>(),
@@ -90,7 +166,7 @@ fn server_list(servers: &[Server]) -> Value {
 
 fn subscribe(state: &SharedState, configured_urls: Vec<String>) -> Reply {
     let (tx, rx) = tokio::sync::mpsc::channel(8);
-    let scanner = scanner();
+    let scanner = scanner_for(state);
     let foreground: Arc<dyn Fn() -> bool + Send + Sync> = {
         let state = state.clone();
         Arc::new(move || should_run_opportunistic_work(&state))

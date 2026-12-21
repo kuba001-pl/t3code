@@ -363,6 +363,33 @@ struct ProcessTable {
     command: HashMap<u32, String>,
 }
 
+impl ProcessTable {
+    /// `pid` and everything below it.
+    fn descendants(&self, pid: u32) -> Vec<u32> {
+        let mut found = vec![pid];
+        let mut next = 0;
+        while let Some(parent) = found.get(next).copied() {
+            next += 1;
+            for child in self.children.get(&parent).into_iter().flatten() {
+                if !found.contains(child) {
+                    found.push(*child);
+                }
+            }
+        }
+        found
+    }
+}
+
+/// Tells the local server scanner which processes a terminal runs. Called with the session's
+/// state locked, so a poll cannot register a terminal that has just closed.
+fn register_processes(session: &Session, processes: Vec<u32>) {
+    crate::host::local_servers::register_terminal(
+        &session.thread_id,
+        &session.terminal_id,
+        processes,
+    );
+}
+
 fn read_process_table() -> ProcessTable {
     let mut table = ProcessTable {
         children: HashMap::new(),
@@ -861,6 +888,7 @@ impl Manager {
             state.master = None;
             state.killer = None;
             state.running_subprocess = false;
+            register_processes(&session, Vec::new());
             let sequence = state.advance();
             session.event(
                 "exited",
@@ -927,7 +955,18 @@ impl Manager {
                 let event = {
                     let mut state = lock(&session.state);
                     let Some(pid) = state.pid else { continue };
+                    if state.closed || state.status != "running" {
+                        continue;
+                    }
                     let (running_sub, label) = inspect_subprocess(&table, pid, &shell);
+                    register_processes(
+                        &session,
+                        if running_sub {
+                            table.descendants(pid)
+                        } else {
+                            Vec::new()
+                        },
+                    );
                     if state.running_subprocess == running_sub && state.child_label == label {
                         continue;
                     }
@@ -1280,6 +1319,7 @@ impl Manager {
             let killer = {
                 let mut state = lock(&session.state);
                 state.closed = true;
+                register_processes(&session, Vec::new());
                 state.writer = None;
                 state.killer.take()
             };
