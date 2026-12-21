@@ -168,7 +168,7 @@ pub async fn request(
                 }
             };
             let Some(batch) = taken else { break };
-            run(settings, host, operation, template, batch).await;
+            run(settings, host, operation, template, batch, false).await;
         }
     }
     rx.await.unwrap_or_else(|_| {
@@ -180,7 +180,43 @@ pub async fn request(
     })
 }
 
-async fn run(settings: &Value, host: &str, operation: &str, template: &Template, batch: Pending) {
+/// Every lookup in one request a user is waiting on (`batchN` of their count, `allowReserve`);
+/// the first slice that failed fails them all.
+pub async fn request_all(
+    settings: &Value,
+    host: &str,
+    operation: &str,
+    template: &Template,
+    lookups: Vec<Value>,
+) -> Result<Vec<Value>, GitHubError> {
+    let mut batch = Pending::default();
+    let mut answers = Vec::new();
+    for variables in lookups {
+        let (tx, rx) = oneshot::channel();
+        batch.slices.push(Slice {
+            canonical: String::new(),
+            variables,
+            operations: vec![operation.to_owned()],
+            replies: vec![tx],
+        });
+        answers.push(rx);
+    }
+    run(settings, host, operation, template, batch, true).await;
+    let mut out = Vec::new();
+    for answer in answers {
+        out.push(answer.await.expect("run answers every slice")?);
+    }
+    Ok(out)
+}
+
+async fn run(
+    settings: &Value,
+    host: &str,
+    operation: &str,
+    template: &Template,
+    batch: Pending,
+    interactive: bool,
+) {
     let mut variables = Map::new();
     for (i, slice) in batch.slices.iter().enumerate() {
         if let Some(fields) = slice.variables.as_object() {
@@ -201,7 +237,7 @@ async fn run(settings: &Value, host: &str, operation: &str, template: &Template,
                 "query": render(template, batch.slices.len()),
                 "variables": variables,
             })),
-            interactive: false,
+            interactive,
             graphql: true,
             accept: None,
         },
@@ -318,6 +354,15 @@ pub static STACK_MEMBERSHIP: Template = Template {
     variables: PULL_REQUEST_LOOKUP,
     root: "repository",
     body: "(owner:$owner name:$name){pullRequest(number:$number){stack{number size baseRefName}stackEntry{position}}}",
+    fragments: "",
+};
+
+pub static BRANCH_ACCESS: Template = Template {
+    kind: "query",
+    name: "PullRequestBranchAccess",
+    variables: PULL_REQUEST_LOOKUP,
+    root: "repository",
+    body: "(owner:$owner name:$name){pullRequest(number:$number){headRepository{viewerPermission}maintainerCanModify}}",
     fragments: "",
 };
 

@@ -284,6 +284,23 @@ fn refresh_reference(reference: &Value) -> Value {
     out
 }
 
+fn forget_reads() {
+    super::pr_reads::forget_previews();
+    super::pr_reads::forget_stats();
+    super::pr_reads::forget_stacks(None);
+    super::pr_detail::forget(None);
+    super::pr_activity::forget(None);
+}
+
+/// `refreshProjectState`: after an action that can move several pull requests at once. It is
+/// unscoped, as T3's is while its workspace index is not fresh; this server keeps no index.
+pub fn refresh_project_state() {
+    super::pr_reads::invalidate_all();
+    forget_reads();
+    super::pr_checks::forget_diffs(None);
+    emit_refresh(None, Some("turn"));
+}
+
 /// `invalidate` with `notifyReaders`.
 async fn invalidate(state: &SharedState, payload: &Value) {
     let reference = payload.get("reference").filter(|r| r.is_object());
@@ -293,11 +310,7 @@ async fn invalidate(state: &SharedState, payload: &Value) {
     let Some(reference) = reference else {
         super::pr_list::bump_listings();
         super::pr_list::forget_viewers();
-        super::pr_reads::forget_previews();
-        super::pr_reads::forget_stats();
-        super::pr_reads::forget_stacks(None);
-        super::pr_detail::forget(None);
-        super::pr_activity::forget(None);
+        forget_reads();
         emit_refresh(None, Some("invalidate"));
         return;
     };

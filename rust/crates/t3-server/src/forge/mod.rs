@@ -19,6 +19,7 @@ pub mod pr_dispatch;
 pub mod pr_linked;
 pub mod pr_list;
 pub mod pr_reads;
+pub mod pr_stack_actions;
 pub mod pr_sync;
 pub mod pr_thread;
 pub mod pr_watch_eval;
