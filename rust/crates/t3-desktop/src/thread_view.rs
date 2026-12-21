@@ -1149,6 +1149,8 @@ pub fn chat_markdown(
         .inline_code_style(inline_code_style(theme))
         .blockquote_style(blockquote_style(theme))
         .when(first_heading, |view| view.mt(px(-HEADING_TOP)))
+        // Hides the tables' outer 12px, so their rules end with the text column.
+        .overflow_x_hidden()
 }
 
 /// `ChatMarkdown` typography: 14px body with 10.4px paragraph gaps, semibold headings at
@@ -1159,6 +1161,7 @@ pub fn chat_markdown_style(theme: &Theme) -> gpui_kit::base::TextViewStyle {
     // column (`th:first-child { padding-left: 0 }`): the table hangs 12px out on each side.
     let mut table = StyleRefinement::default()
         .bg(gpui_kit::transparent_black())
+        .w_auto()
         .ml(px(-12.))
         .mr(px(-12.));
     table.border_widths.top = Some(px(0.).into());

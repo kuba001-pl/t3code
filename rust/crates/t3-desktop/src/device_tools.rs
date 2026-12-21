@@ -2,7 +2,7 @@
 //! accessibility frames its "Overlay element frames" switch polls (`deviceAxElementsAtom`).
 
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -130,8 +130,10 @@ pub struct ToolsState {
     inputs: Option<Inputs>,
     choice: Option<Choice>,
     /// The select a press outside just closed, so its own trigger does not reopen it.
-    closed: Option<Choice>,
+    closed: Option<(Choice, Instant)>,
     permission: &'static str,
+    /// The App ID field's placeholder: the app in front, which it then means.
+    app_hint: String,
     event_log: bool,
     /// Fields a successful action empties on the next render (`setValue("")`).
     clear: Vec<Field>,
@@ -149,6 +151,7 @@ impl Default for ToolsState {
             choice: None,
             closed: None,
             permission: "camera",
+            app_hint: "App ID".into(),
             event_log: false,
             clear: Vec::new(),
             submitted: Vec::new(),
@@ -178,6 +181,7 @@ impl DevicePanel {
                 let placeholder = placeholder.to_owned();
                 cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
             };
+            self.tools.app_hint = "App ID".into();
             self.tools.inputs = Some(Inputs {
                 platform: device.platform.clone(),
                 url: make("https://… or myapp://"),
@@ -191,6 +195,20 @@ impl DevicePanel {
                 longitude: make("Longitude"),
                 app_id: make("App ID"),
             });
+        }
+        let front = self
+            .detail
+            .as_ref()
+            .and_then(|(_, detail)| detail["foregroundApp"]["id"].as_str())
+            .unwrap_or("App ID")
+            .to_owned();
+        if let Some(inputs) = &self.tools.inputs
+            && self.tools.app_hint != front
+        {
+            inputs.app_id.update(cx, |input, cx| {
+                input.set_placeholder(front.clone(), window, cx);
+            });
+            self.tools.app_hint = front;
         }
         let clear = std::mem::take(&mut self.tools.clear);
         if let Some(inputs) = &self.tools.inputs {
@@ -359,7 +377,7 @@ impl DevicePanel {
                         let hover = theme.accent;
                         move |s| s.bg(hover)
                     })
-                    .child(icon("x", px(14.), theme.muted_foreground))
+                    .child(icon("x", px(14.), theme.muted_foreground.opacity(0.8)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.tools_open = false;
                         this.tools.choice = None;
@@ -481,7 +499,7 @@ impl DevicePanel {
             "Appearance",
             div()
                 .flex()
-                .gap(px(2.))
+                .map(|group| segmented(group, theme))
                 .child(self.toggle(
                     "tools-light",
                     "Light",
@@ -525,7 +543,7 @@ impl DevicePanel {
                 "Liquid Glass",
                 div()
                     .flex()
-                    .gap(px(2.))
+                    .map(|group| segmented(group, theme))
                     .child(self.toggle(
                         "tools-glass-clear",
                         "Clear",
@@ -738,7 +756,7 @@ impl DevicePanel {
                 &[],
                 None,
                 Some("Preset…"),
-                128.,
+                144.,
                 disabled,
                 theme,
                 cx,
@@ -778,8 +796,12 @@ impl DevicePanel {
                 div()
                     .flex()
                     .gap(px(6.))
-                    .child(self.field(Field::Latitude, disabled, None, theme))
-                    .child(self.field(Field::Longitude, disabled, None, theme))
+                    .children([Field::Latitude, Field::Longitude].map(|field| {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.field(field, disabled, theme))
+                    }))
                     .into_any_element(),
                 actions.into_any_element(),
             ],
@@ -834,7 +856,7 @@ impl DevicePanel {
         section(
             "Permissions",
             vec![
-                self.field(Field::AppId, disabled, foreground, theme),
+                self.field(Field::AppId, disabled, theme),
                 div()
                     .flex()
                     .flex_wrap()
@@ -859,7 +881,7 @@ impl DevicePanel {
                     .children(reset)
                     .into_any_element(),
             ],
-            false,
+            !ios,
             theme,
         )
     }
@@ -952,7 +974,7 @@ impl DevicePanel {
                     .flex_1()
                     .min_w_0()
                     .on_key_down(on_enter)
-                    .child(self.field(field, disabled, None, theme)),
+                    .child(self.field(field, disabled, theme)),
             )
             .child(self.outline(
                 ElementId::Name(format!("tools-submit-{field:?}").into()),
@@ -965,25 +987,18 @@ impl DevicePanel {
             .into_any_element()
     }
 
-    /// `Input size="compact" font="mono"`: 28px, text-xs.
-    fn field(
-        &self,
-        field: Field,
-        disabled: bool,
-        placeholder: Option<&str>,
-        theme: &Theme,
-    ) -> AnyElement {
+    /// `Input size="compact" font="mono"`: 28px inside its border, text-xs.
+    fn field(&self, field: Field, disabled: bool, theme: &Theme) -> AnyElement {
         let Some(inputs) = &self.tools.inputs else {
-            return div().h(px(28.)).into_any_element();
+            return div().h(px(30.)).into_any_element();
         };
         let state = inputs.get(field);
-        let _ = placeholder;
         div()
             .flex()
-            .flex_1()
+            .w_full()
             .min_w_0()
             .items_center()
-            .h(px(28.))
+            .h(px(30.))
             .px(px(9.))
             .rounded(RADIUS)
             .border_1()
@@ -1014,6 +1029,7 @@ impl DevicePanel {
         run: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> AnyElement {
         outline_button(id, None, label, true, theme)
+            .px(px(7.))
             .when(disabled, |b| b.opacity(0.64).cursor_default())
             .when(!disabled, |b| {
                 b.on_click(cx.listener(move |this, _, _, cx| run(this, cx)))
@@ -1031,6 +1047,7 @@ impl DevicePanel {
         run: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> AnyElement {
         ghost_button(id, None, Some(label.into()), 24., theme)
+            .px(px(7.))
             .when(disabled, |b| b.opacity(0.64).cursor_default())
             .when(!disabled, |b| {
                 b.on_click(cx.listener(move |this, _, _, cx| run(this, cx)))
@@ -1038,7 +1055,7 @@ impl DevicePanel {
             .into_any_element()
     }
 
-    /// `Toggle` in a default `ToggleGroup`: 32px, `bg-input/64` when pressed.
+    /// `Toggle` in a segmented `ToggleGroup`.
     #[allow(clippy::too_many_arguments)]
     fn toggle(
         &self,
@@ -1056,14 +1073,21 @@ impl DevicePanel {
             .flex()
             .items_center()
             .justify_center()
-            .h(px(32.))
-            .min_w(px(32.))
-            .px(px(7.))
-            .rounded(RADIUS)
+            .h(px(24.))
+            .px(px(11.))
+            .rounded(px(6.))
             .text_sm()
+            .line_height(px(20.))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.foreground)
-            .when(pressed, |t| t.bg(fade(theme.input, 0.64)))
+            .text_color(if pressed {
+                theme.foreground
+            } else {
+                theme.muted_foreground
+            })
+            .when(pressed, |t| {
+                t.bg(crate::diff::header::segmented_active(theme))
+                    .shadow(shadow_xs(theme))
+            })
             .when(disabled, |t| t.opacity(0.64))
             .when(!disabled, |t| {
                 t.cursor_pointer()
@@ -1173,7 +1197,9 @@ impl DevicePanel {
                 t.cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.tools.closed.take() == Some(choice) {
+                        if this.tools.closed.take().is_some_and(|(open, at)| {
+                            open == choice && at.elapsed() < Duration::from_millis(400)
+                        }) {
                             return;
                         }
                         this.tools.choice = (this.tools.choice != Some(choice)).then_some(choice);
@@ -1181,7 +1207,7 @@ impl DevicePanel {
                     }))
             })
             .child(div().flex_1().min_w_0().truncate().child(label))
-            .child(icon("chevron-down", px(14.), fade(theme.foreground, 0.7)).flex_none());
+            .child(icon("chevron-down", px(14.), theme.icon_muted.opacity(0.8)).flex_none());
         let popup = open.then(|| {
             let mut list = crate::ui::popup(theme)
                 .min_w(px(width))
@@ -1192,7 +1218,7 @@ impl DevicePanel {
                 .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
                     if this.tools.choice == Some(choice) {
                         this.tools.choice = None;
-                        this.tools.closed = Some(choice);
+                        this.tools.closed = Some((choice, Instant::now()));
                         cx.notify();
                     }
                 }));
@@ -1208,6 +1234,7 @@ impl DevicePanel {
                             false,
                             theme,
                         )
+                        .h(px(28.))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.tools.choice = None;
                             this.tools.preset = Some((latitude, longitude));
@@ -1229,9 +1256,11 @@ impl DevicePanel {
                             None,
                             *label,
                             selected,
-                            true,
+                            false,
                             theme,
                         )
+                        .h(px(28.))
+                        .when(selected, |row| row.bg(theme.accent))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.tools.choice = None;
                             cx.notify();
@@ -1259,6 +1288,15 @@ impl DevicePanel {
     }
 }
 
+/// The track of a segmented `ToggleGroup`.
+fn segmented(group: gpui_kit::Div, theme: &Theme) -> gpui_kit::Div {
+    group
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded(RADIUS)
+        .bg(theme.input.opacity(0.4))
+}
+
 /// `Section`: `px-3 py-2.5`, a muted heading and its rows `gap-2` apart.
 fn section(title: &str, children: Vec<AnyElement>, last: bool, theme: &Theme) -> AnyElement {
     div()
@@ -1271,6 +1309,7 @@ fn section(title: &str, children: Vec<AnyElement>, last: bool, theme: &Theme) ->
         .child(
             div()
                 .text_xs()
+                .line_height(px(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.muted_foreground)
                 .child(SharedString::from(title.to_owned())),
@@ -1291,6 +1330,7 @@ fn row(label: &str, control: AnyElement, theme: &Theme) -> AnyElement {
             div()
                 .flex_none()
                 .text_xs()
+                .line_height(px(16.))
                 .text_color(theme.muted_foreground)
                 .child(SharedString::from(label.to_owned())),
         )

@@ -540,6 +540,8 @@ impl DeviceFloat {
 
     /// The composer's height, measured by the thread view.
     pub fn set_composer_height(&mut self, height: f32, cx: &mut Context<Self>) {
+        // The web's composer overlay starts 8px above the composer.
+        let height = height + 8.;
         if self.composer_height != height {
             self.composer_height = height;
             self.relayout(cx);
@@ -817,7 +819,7 @@ impl DeviceFloat {
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .tooltip(tip(label))
-                .child(icon(glyph, px(14.), theme.foreground))
+                .child(icon(glyph, px(14.), theme.muted_foreground))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         };
         div()

@@ -494,7 +494,7 @@ pub fn ghost_button(
             icon(
                 name,
                 px(if square && height >= 28. { 16. } else { 14. }),
-                theme.foreground,
+                theme.muted_foreground,
             )
         }))
         .children(label)

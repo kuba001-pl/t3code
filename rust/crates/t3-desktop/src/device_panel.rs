@@ -9,6 +9,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -151,6 +152,8 @@ pub struct DevicePanel {
     /// A device action is running; the controls wait for it to settle.
     acting: bool,
     menu: Option<RailMenu>,
+    /// The menu a press outside just closed.
+    menu_closed: Option<(RailMenu, Instant)>,
     pointer_down: bool,
     focus: FocusHandle,
     view_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -280,6 +283,7 @@ impl DevicePanel {
             detail: None,
             acting: false,
             menu: None,
+            menu_closed: None,
             pointer_down: false,
             focus: cx.focus_handle(),
             view_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -318,6 +322,15 @@ impl DevicePanel {
     /// The tab's title: the shown device's name.
     pub fn tab_title(&self, cx: &App) -> Option<SharedString> {
         self.active_device(cx).map(|device| device.name.into())
+    }
+
+    /// The tab's icon: the shown device's platform.
+    pub fn platform_icon(&self, cx: &App) -> &'static str {
+        match self.active_device(cx).as_ref().map(|d| d.platform.as_str()) {
+            Some("android") => "android",
+            Some("ios") => "apple",
+            _ => "smartphone",
+        }
     }
 
     fn sync(&mut self, cx: &mut Context<Self>) {
@@ -1193,7 +1206,7 @@ fn icon_button(
         .justify_center()
         .size(px(28.))
         .rounded(RADIUS)
-        .when(disabled, |b| b.opacity(0.5))
+        .when(disabled, |b| b.opacity(0.64))
         .when(!disabled, |b| {
             b.cursor_pointer().hover(move |style| style.bg(hover))
         })
@@ -1597,10 +1610,18 @@ impl DevicePanel {
         };
         let appearance = setting("appearance");
         let text_size = setting("textSize");
-        let color = theme.foreground;
+        let color = theme.muted_foreground;
         let rail_button = |id: &'static str, name: &str, label: &str, enabled: bool| {
             icon_button(id, name, color, !enabled, theme).tooltip(tip(label.to_owned()))
         };
+        // `variant="secondary"` while pressed.
+        let rail_toggle =
+            |id: &'static str, name: &str, label: &str, enabled: bool, pressed: bool| {
+                let ink = if pressed { theme.foreground } else { color };
+                icon_button(id, name, ink, !enabled, theme)
+                    .when(pressed, |b| b.bg(theme.accent))
+                    .tooltip(tip(label.to_owned()))
+            };
         let divider = || {
             div()
                 .my_1()
@@ -1610,10 +1631,10 @@ impl DevicePanel {
                 .bg(theme.border.opacity(0.7))
         };
         let item = |id: SharedString, glyph: Option<&str>, label: &str, destructive: bool| {
-            let color = if destructive {
-                theme.error_foreground
+            let (color, ink) = if destructive {
+                (theme.error_foreground, theme.error_foreground)
             } else {
-                theme.foreground
+                (theme.foreground, theme.muted_foreground)
             };
             let hover = theme.accent;
             div()
@@ -1621,40 +1642,57 @@ impl DevicePanel {
                 .flex()
                 .items_center()
                 .gap_2()
-                .h(px(32.))
+                .h(px(28.))
                 .px(px(8.))
-                .rounded(RADIUS)
+                .rounded(px(6.))
                 .text_sm()
+                .line_height(px(20.))
                 .text_color(color)
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
-                .children(glyph.map(|glyph| icon(glyph, px(16.), color)))
+                .children(glyph.map(|glyph| {
+                    icon(glyph, px(16.), ink.opacity(0.8))
+                        .ml(px(-2.))
+                        .mr(px(-2.))
+                }))
                 .child(div().flex_1().whitespace_nowrap().child(label.to_owned()))
         };
-        // `MenuPopup side="left"`: beside its trigger, painted over the screen.
-        let popup = |align_end: bool| {
-            div()
-                .absolute()
-                .right(px(36.))
-                .when(align_end, Styled::bottom_0)
-                .when(!align_end, Styled::top_0)
+        let popup = || {
+            crate::ui::popup(theme)
                 .flex()
                 .flex_col()
+                .min_w(px(160.))
                 .p_1()
-                .rounded(RADIUS)
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.popover)
-                .shadow_md()
+                .occlude()
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.menu_closed = this.menu.take().map(|menu| (menu, Instant::now()));
+                    cx.notify();
+                }))
+        };
+        // `MenuPopup side="left"`: 4px beside its trigger, centred on it or ending with it.
+        let beside = |menu: gpui_kit::Div, rows: Option<u8>| {
+            div()
+                .absolute()
+                .right(px(32.))
+                .map(|place| match rows {
+                    Some(rows) => place.top(px(9. - 14. * f32::from(rows))),
+                    None => place.bottom_0(),
+                })
+                .child(menu)
         };
         let open = self.menu;
         let menu_trigger =
             |id: &'static str, glyph: &str, label: &str, menu: RailMenu, enabled: bool| {
-                rail_button(id, glyph, label, enabled)
+                icon_button(id, glyph, color, !enabled, theme)
                     .when(open == Some(menu), |b| b.bg(theme.accent))
+                    .when(open != Some(menu), |b| b.tooltip(tip(label.to_owned())))
                     .when(enabled, |b| {
                         b.on_click(cx.listener(move |this, _, _, cx| {
-                            this.menu = if this.menu == Some(menu) {
+                            // The press that closed the menu was on its own trigger.
+                            let closed = this.menu_closed.take().is_some_and(|(open, at)| {
+                                open == menu && at.elapsed() < Duration::from_millis(400)
+                            });
+                            this.menu = if closed || this.menu == Some(menu) {
                                 None
                             } else {
                                 Some(menu)
@@ -1663,7 +1701,6 @@ impl DevicePanel {
                         }))
                     })
             };
-        let pressed = theme.accent;
         let mut pill = div()
             .flex()
             .flex_col()
@@ -1686,8 +1723,7 @@ impl DevicePanel {
             .is_some_and(|p| p.device_id == device.id && p.keyboard);
         if device.platform == "android" {
             let rotate = (open == Some(RailMenu::Rotate)).then(|| {
-                popup(false)
-                    .min_w(px(128.))
+                popup()
                     .child(
                         item("rotate-portrait".into(), None, "Portrait", false).on_click(
                             cx.listener(|this, _, _, cx| {
@@ -1728,7 +1764,7 @@ impl DevicePanel {
                             RailMenu::Rotate,
                             !controls_disabled,
                         ))
-                        .children(rotate),
+                        .children(rotate.map(|menu| beside(menu, Some(2)))),
                 );
         } else {
             // `handle.rotate()`: the next of serve-sim's four orientations.
@@ -1742,7 +1778,7 @@ impl DevicePanel {
         }
         let next_dark = appearance.as_deref() != Some("dark");
         let sizes = (open == Some(RailMenu::TextSize)).then(|| {
-            let mut menu = popup(false).min_w(px(160.));
+            let mut menu = popup();
             for (value, label) in TEXT_SIZES {
                 let checked = text_size.as_deref() == Some(value);
                 menu = menu.child(
@@ -1759,8 +1795,7 @@ impl DevicePanel {
             menu
         });
         let more = (open == Some(RailMenu::More)).then(|| {
-            popup(true)
-                .min_w(px(200.))
+            popup()
                 .child(
                     item(
                         "menu-float".into(),
@@ -1774,7 +1809,7 @@ impl DevicePanel {
                     item("menu-close".into(), Some("x"), "Close device panel", false)
                         .on_click(cx.listener(|this, _, _, cx| this.close_device(false, cx))),
                 )
-                .child(div().my_1().h(px(1.)).bg(theme.border))
+                .child(div().my_1().mx_2().h(px(1.)).bg(theme.border))
                 .child(
                     item("menu-power".into(), Some("power"), "Power off device", true)
                         .on_click(cx.listener(|this, _, _, cx| this.close_device(true, cx))),
@@ -1815,16 +1850,21 @@ impl DevicePanel {
                         RailMenu::TextSize,
                         !controls_disabled && text_size.is_some(),
                     ))
-                    .children(sizes),
+                    .children(sizes.map(|menu| beside(menu, Some(4)))),
             )
             .child(
-                rail_button("rail-tools", "sliders-horizontal", "Device tools", true)
-                    .when(self.tools_open, |b| b.bg(pressed))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.tools_open = !this.tools_open;
-                        this.menu = None;
-                        cx.notify();
-                    })),
+                rail_toggle(
+                    "rail-tools",
+                    "sliders-horizontal",
+                    "Device tools",
+                    true,
+                    self.tools_open,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.tools_open = !this.tools_open;
+                    this.menu = None;
+                    cx.notify();
+                })),
             )
             .child(
                 rail_button(
@@ -1849,7 +1889,7 @@ impl DevicePanel {
                         RailMenu::More,
                         true,
                     ))
-                    .children(more),
+                    .children(more.map(|menu| beside(menu, None))),
             );
         let phone = self.phone_shown(device, cx);
         let reason = self.phone_unavailable(device);
@@ -1861,33 +1901,38 @@ impl DevicePanel {
         pill = pill
             .child(divider())
             .child(
-                icon_button("rail-3d", "box", color, !three_d, theme)
-                    .tooltip(tip(reason.clone().unwrap_or_else(|| "3D view".into())))
-                    .when(phone, |b| b.bg(pressed))
-                    .when(three_d, |b| {
-                        b.on_click(cx.listener(move |this, _, _, cx| {
-                            this.phone_view = Some(device_id.clone());
-                            this.menu = None;
-                            this.sync_phone(cx);
-                            cx.notify();
-                        }))
-                    }),
+                rail_toggle(
+                    "rail-3d",
+                    "box",
+                    reason.as_deref().unwrap_or("3D view"),
+                    three_d,
+                    phone,
+                )
+                .when(three_d, |b| {
+                    b.on_click(cx.listener(move |this, _, _, cx| {
+                        this.phone_view = Some(device_id.clone());
+                        this.menu = None;
+                        this.sync_phone(cx);
+                        cx.notify();
+                    }))
+                }),
             )
             .child(
-                rail_button("rail-flat", "smartphone", "Flat view", streaming)
-                    .when(!phone, |b| b.bg(pressed))
-                    .when(streaming, |b| {
+                rail_toggle("rail-flat", "smartphone", "Flat view", streaming, !phone).when(
+                    streaming,
+                    |b| {
                         b.on_click(cx.listener(|this, _, _, cx| {
                             this.phone_view = None;
                             this.menu = None;
                             this.sync_phone(cx);
                             cx.notify();
                         }))
-                    }),
+                    },
+                ),
             )
             .when(keyboard, |pill| {
                 pill.child(
-                    rail_button(
+                    rail_toggle(
                         "rail-keyboard",
                         "keyboard",
                         if keyboard_attached {
@@ -1896,8 +1941,8 @@ impl DevicePanel {
                             "Attach Magic Keyboard"
                         },
                         true,
+                        keyboard_attached,
                     )
-                    .when(keyboard_attached, |b| b.bg(pressed))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_keyboard(cx))),
                 )
             })

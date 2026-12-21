@@ -897,7 +897,7 @@ impl RightPanel {
                 (glyph, crate::files::model::name_of(path).to_owned().into())
             }
             Surface::Device => (
-                "smartphone",
+                self.device.read(cx).platform_icon(cx),
                 self.device
                     .read(cx)
                     .tab_title(cx)
