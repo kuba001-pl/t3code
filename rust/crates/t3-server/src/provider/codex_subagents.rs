@@ -668,6 +668,14 @@ impl Registry {
             })
     }
 
+    /// A subagent still runs, under the root on `root_native_thread_id` or anywhere.
+    pub fn has_running(&self, root_native_thread_id: Option<&str>) -> bool {
+        self.subagents.iter().any(|(native, subagent)| {
+            str_field(&subagent.task, "status") == Some("running")
+                && root_native_thread_id.is_none_or(|root| self.descends_from(native, root))
+        })
+    }
+
     /// Whether `ancestor` spawned `native_thread_id`, directly or through other subagents
     /// (`isSubagentOfProviderThread`).
     fn descends_from(&self, native_thread_id: &str, ancestor: &str) -> bool {

@@ -115,6 +115,11 @@ impl Roster {
         self.tombstones.contains(task_id)
     }
 
+    /// Shells still listed, or a notice only a later turn carries to the model.
+    pub fn has_pending_work(&self) -> bool {
+        !self.tasks.is_empty() || self.held.is_some()
+    }
+
     pub fn wake_eligible(&self, task_id: &str) -> bool {
         self.wake_eligible.contains(task_id)
     }

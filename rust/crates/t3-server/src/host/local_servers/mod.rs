@@ -17,6 +17,8 @@ use parse::{CONFIGURED_LOCAL_SERVER_URLS_MAX_ITEMS, PREVIEW_URL_MAX_LENGTH, Serv
 
 const READ: &str = "orchestration:read";
 
+pub(crate) use scanner::has_agent_server_for_threads;
+
 static SCANNER: OnceLock<Arc<scanner::Scanner>> = OnceLock::new();
 
 fn scanner() -> Arc<scanner::Scanner> {

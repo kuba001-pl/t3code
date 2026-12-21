@@ -22,6 +22,7 @@ use super::{
     ProviderError, Providers, RunStartContext, Started, Writer, begin_run, canonical_session,
     checkpoint_effects, failed, finalize, instance_config, lock, run_settled, session_events,
 };
+use crate::host::local_servers::has_agent_server_for_threads;
 use crate::mcp::sessions::McpProviderSessionConfig;
 use crate::orchestration::{ids, str_field};
 use crate::server_config::read_settings;
@@ -351,6 +352,7 @@ pub struct ClaudeSession {
     phase: Mutex<Option<&'static str>>,
     /// Turns started; the idle stop only fires if none started since.
     turns: AtomicU64,
+    last_activity: Mutex<tokio::time::Instant>,
     resumed: bool,
     /// The CLI was closed (Stop closes the query); the next turn resumes in a new process.
     process_gone: std::sync::atomic::AtomicBool,
@@ -1017,6 +1019,7 @@ async fn open_session(
         subagent_hook,
         suggests,
         stash: Mutex::new(std::collections::VecDeque::new()),
+        last_activity: Mutex::new(tokio::time::Instant::now()),
         turn_wanted: tokio::sync::Notify::new(),
         subagents: Mutex::new(super::claude_subagents::Registry::default()),
         settled: Mutex::new(None),
@@ -1548,6 +1551,7 @@ fn growth_of(result: &Value) -> Option<(i64, i64)> {
 impl ClaudeSession {
     /// What a frame changes when it arrives, however long a turn then holds it.
     fn arrived(&self, providers: &Providers, mut frame: Value) -> Value {
+        *lock(&self.last_activity) = tokio::time::Instant::now();
         if frame["type"] == "result" {
             if let Some((input, output)) = self.record_result(providers, &frame) {
                 frame[GROWTH] = json!([input, output]);
@@ -1568,6 +1572,22 @@ impl ClaudeSession {
             }
         }
         frame
+    }
+
+    /// `hasPendingBackgroundWork`: this process ends its shells and subagents with it.
+    fn has_pending_background_work(&self) -> bool {
+        if self.process_gone.load(Ordering::Relaxed) {
+            return false;
+        }
+        let subagents = lock(&self.subagents);
+        subagents.has_running()
+            || subagents.roster.has_pending_work()
+            || lock(&self.stash).iter().any(|frame| {
+                matches!(
+                    frame["type"].as_str(),
+                    Some("user" | "assistant" | "result")
+                )
+            })
     }
 
     /// Advances the ledger to this result's `modelUsage` and returns its growth.
@@ -1601,7 +1621,24 @@ fn schedule_idle_stop(
     generation: u64,
 ) {
     tokio::spawn(async move {
-        tokio::time::sleep(super::IDLE_TIMEOUT).await;
+        *lock(&session.last_activity) = tokio::time::Instant::now();
+        loop {
+            let quiet_until = *lock(&session.last_activity) + super::IDLE_TIMEOUT;
+            tokio::time::sleep_until(quiet_until).await;
+            if session.turns.load(Ordering::Relaxed) != generation {
+                return;
+            }
+            // Background work reports through this process, so each frame restarts the wait.
+            if lock(&session.last_activity).elapsed() < super::IDLE_TIMEOUT {
+                continue;
+            }
+            if !session.has_pending_background_work()
+                && !has_agent_server_for_threads(vec![session.thread_id.clone()]).await
+            {
+                break;
+            }
+            tokio::time::sleep(super::IDLE_TIMEOUT).await;
+        }
         stop_idle(&providers, &session, &provider_session_id, generation).await;
     });
 }

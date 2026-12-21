@@ -94,6 +94,7 @@ use tokio::sync::mpsc;
 
 use self::acp::{AcpClient, Inbound};
 use self::acp_adapter::{AcpTurn, PendingRequest, TurnContext};
+use crate::host::local_servers::has_agent_server_for_threads;
 use crate::orchestration::commands::{self, canonical_provider_thread, checkpoint_capture_effect};
 use crate::orchestration::engine::{Engine, Published};
 use crate::orchestration::sink::{Effect, Event, read_payload};
@@ -1857,6 +1858,13 @@ impl Providers {
 
     /// Stops a session that ran no turn since `generation` (`idle_timeout`).
     async fn stop_idle(&self, session: &Arc<Session>, generation: u64) {
+        while session.turns.load(Ordering::Relaxed) == generation
+            && lock(&session.active).is_none()
+            && has_agent_server_for_threads(vec![session.thread_id.clone()]).await
+        {
+            // Closing the session would kill a dev server its agent started.
+            tokio::time::sleep(IDLE_TIMEOUT).await;
+        }
         if session.turns.load(Ordering::Relaxed) != generation || lock(&session.active).is_some() {
             return;
         }

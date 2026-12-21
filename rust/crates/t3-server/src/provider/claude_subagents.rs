@@ -477,6 +477,10 @@ impl Registry {
             })
     }
 
+    pub fn has_running(&self) -> bool {
+        self.by_task.values().any(Subagent::running)
+    }
+
     /// A subagent the run launched still runs, so the run's ingestion (and checkpoint) waits.
     pub fn holds_run(&self, run_id: &str) -> bool {
         self.by_task

@@ -18,6 +18,7 @@ use super::{
     ProviderError, Providers, RunStartContext, Started, Writer, begin_run, canonical_session,
     checkpoint_effects, failed, finalize, lock, run_settled, session_events,
 };
+use crate::host::local_servers::has_agent_server_for_threads;
 use crate::orchestration::sink::Event;
 use crate::orchestration::{ids, str_field};
 use crate::time::now_iso;
@@ -1237,9 +1238,16 @@ fn schedule_idle_stop(
     generation: u64,
 ) {
     tokio::spawn(async move {
-        tokio::time::sleep(super::IDLE_TIMEOUT).await;
-        if session.turns.load(Ordering::SeqCst) != generation || lock(&session.active).is_some() {
-            return;
+        loop {
+            tokio::time::sleep(super::IDLE_TIMEOUT).await;
+            if session.turns.load(Ordering::SeqCst) != generation || lock(&session.active).is_some()
+            {
+                return;
+            }
+            // Closing the session would kill a dev server its agent started.
+            if !has_agent_server_for_threads(vec![session.thread_id.clone()]).await {
+                break;
+            }
         }
         {
             let mut sessions = providers.cursor.by_session.lock().await;

@@ -1356,7 +1356,7 @@ impl CodexTurn {
         tools.sort_by(|(_, (left, _)), (_, (right, _))| {
             left["startedAt"].as_str().cmp(&right["startedAt"].as_str())
         });
-        for (id, (mut node, mut item)) in tools {
+        for (id, (node, item)) in tools {
             if status == "completed"
                 && (!matches!(item["type"].as_str(), Some("dynamic_tool" | "web_search"))
                     || item["input"]["persistent"] == true)
@@ -1364,19 +1364,57 @@ impl CodexTurn {
                 self.open_tools.insert(id, (node, item));
                 continue;
             }
-            node["status"] = json!(stopped);
-            node["completedAt"] = json!(now);
-            item["status"] = json!(stopped);
-            item["completedAt"] = json!(now);
-            item["updatedAt"] = json!(now);
-            if let Value::Object(item) = &mut item {
-                item.remove("completionWake");
-            }
-            let node_id = node["id"].as_str().map(str::to_owned);
-            events.push(self.event("node.updated", node_id.as_deref(), node));
-            events.push(self.event("turn-item.updated", node_id.as_deref(), item));
+            events.extend(self.close_tool(node, item, stopped, &now));
         }
         events
+    }
+
+    fn close_tool(&self, mut node: Value, mut item: Value, status: &str, now: &str) -> Vec<Event> {
+        node["status"] = json!(status);
+        node["completedAt"] = json!(now);
+        item["status"] = json!(status);
+        item["completedAt"] = json!(now);
+        item["updatedAt"] = json!(now);
+        if let Value::Object(item) = &mut item {
+            item.remove("completionWake");
+        }
+        let node_id = node["id"].as_str().map(str::to_owned);
+        vec![
+            self.event("node.updated", node_id.as_deref(), node),
+            self.event("turn-item.updated", node_id.as_deref(), item),
+        ]
+    }
+
+    /// `turnHasRetainedBackgroundWork`: a command or persistent tool outlives this turn.
+    pub fn has_background_work(&self) -> bool {
+        self.open_tools.values().any(|(_, item)| {
+            item["type"] == "command_execution" || item["input"]["persistent"] == true
+        })
+    }
+
+    /// The turn's running commands with the process id Codex gave each, if any.
+    pub fn running_commands(&self) -> Vec<(String, Option<String>)> {
+        self.open_tools
+            .iter()
+            .filter(|(_, (_, item))| item["type"] == "command_execution")
+            .map(|(id, _)| (id.clone(), self.processes.get(id).cloned()))
+            .collect()
+    }
+
+    /// `terminalizeRunningCommandItems` for the commands `ids` names, in start order.
+    pub fn close_commands(&mut self, ids: &[String], status: &str) -> Vec<Event> {
+        let now = now_iso();
+        let mut tools: Vec<(Value, Value)> = ids
+            .iter()
+            .filter_map(|id| self.open_tools.remove(id))
+            .collect();
+        tools.sort_by(|(left, _), (right, _)| {
+            left["startedAt"].as_str().cmp(&right["startedAt"].as_str())
+        });
+        tools
+            .into_iter()
+            .flat_map(|(node, item)| self.close_tool(node, item, status, &now))
+            .collect()
     }
 }
 

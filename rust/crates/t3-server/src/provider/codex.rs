@@ -20,6 +20,7 @@ use super::{
     Event, ProviderError, Providers, RunStartContext, Writer, begin_run, canonical_session,
     checkpoint_effects, failed, finalize, instance_config, lock, run_settled, session_events,
 };
+use crate::host::local_servers::has_agent_server_for_threads;
 use crate::mcp::sessions::McpProviderSessionConfig;
 use crate::orchestration::str_field;
 use crate::server_config::read_settings;
@@ -223,6 +224,20 @@ pub struct CodexSession {
     /// MCP servers that failed to start and no turn has shown yet, by native thread
     /// (`mcpStartupFailures`).
     mcp_failures: Mutex<HashMap<String, Vec<McpStartupFailure>>>,
+    /// Completed root turns whose commands or persistent tools still run, by native turn
+    /// (`settledTurns`).
+    settled_turns: Mutex<HashMap<String, SettledTurn>>,
+    last_activity: Mutex<tokio::time::Instant>,
+}
+
+struct SettledTurn {
+    native_thread_id: String,
+    turn: CodexTurn,
+    /// Commands settled as cancelled because their shell had exited: a late result still lands
+    /// (`unknownOutcomeCommandItemsByTurn`).
+    unknown: HashSet<String>,
+    /// Commands whose end already woke the thread (`offeredContinuationItemsByTurn`).
+    offered: HashSet<String>,
 }
 
 struct McpStartupFailure {
@@ -532,6 +547,9 @@ impl CodexSession {
         if let Some(child) = lock(&self.subagents).turns.get(native_turn_id) {
             return Some(child.turn.ctx.thread_id.clone());
         }
+        if let Some(settled) = lock(&self.settled_turns).get(native_turn_id) {
+            return Some(settled.turn.ctx.thread_id.clone());
+        }
         lock(&self.last_roots)
             .values()
             .find(|(root, ..)| root.native_turn_id == native_turn_id)
@@ -823,6 +841,7 @@ pub(crate) async fn open_session(
 ) -> Result<Arc<CodexSession>, ProviderError> {
     let mut sessions = providers.codex.by_instance.lock().await;
     if let Some(session) = sessions.get(instance_id) {
+        *lock(&session.last_activity) = tokio::time::Instant::now();
         return Ok(session.clone());
     }
     let launch = launch(&instance_config(providers.engine(), instance_id));
@@ -875,6 +894,8 @@ pub(crate) async fn open_session(
         child_roots: Mutex::new(HashMap::new()),
         last_roots: Mutex::new(HashMap::new()),
         mcp_failures: Mutex::default(),
+        settled_turns: Mutex::new(HashMap::new()),
+        last_activity: Mutex::new(tokio::time::Instant::now()),
     });
     let routed = Arc::downgrade(&session);
     let weak_providers = Arc::downgrade(providers);
@@ -884,6 +905,7 @@ pub(crate) async fn open_session(
             let Some(session) = routed.upgrade() else {
                 break;
             };
+            *lock(&session.last_activity) = tokio::time::Instant::now();
             let thread_id = match &message {
                 Inbound::Notification { params, .. } | Inbound::Request { params, .. } => {
                     params["threadId"]
@@ -949,7 +971,14 @@ pub(crate) async fn open_session(
                 }
                 // Credentials end with the process that held them.
                 lock(&session.mcp).clear();
+                lock(&session.settled_turns).clear();
                 break;
+            }
+            if let Inbound::Notification { method, params } = &message
+                && let Some(providers) = weak_providers.upgrade()
+                && settled_item(&providers, &session, method, params).await
+            {
+                continue;
             }
             let route = thread_id.and_then(|id| {
                 let root = lock(&session.child_roots).get(&id).cloned();
@@ -1870,6 +1899,27 @@ async fn run_turn(
     if let Some(last) = lock(&session.last_roots).get_mut(&native_thread_id) {
         last.2 = Some(status);
     }
+    let turn_ctx = turn.ctx.clone();
+    if status == "completed" && turn.has_background_work() {
+        let runs_commands = !turn.running_commands().is_empty();
+        lock(&session.settled_turns).insert(
+            turn_ctx.native_turn_id.clone(),
+            SettledTurn {
+                native_thread_id: native_thread_id.clone(),
+                turn,
+                unknown: HashSet::new(),
+                offered: HashSet::new(),
+            },
+        );
+        if runs_commands {
+            tokio::spawn(settle_exited_commands(
+                engine.clone(),
+                session.clone(),
+                native_thread_id.clone(),
+                turn_ctx.native_turn_id.clone(),
+            ));
+        }
+    }
     inbound.close();
     while let Ok(message) = inbound.try_recv() {
         match message {
@@ -1889,16 +1939,16 @@ async fn run_turn(
         }
     }
     if status == "completed" && suggest {
-        sample_prompt_suggestion(&providers, &client, &started, &native_thread_id, &turn.ctx).await;
+        sample_prompt_suggestion(&providers, &client, &started, &native_thread_id, &turn_ctx).await;
     }
     // A turn that ended with the app-server gone leaves no route behind.
     if status == "failed" && lock(&session.routes).get(&native_thread_id).is_none() {
         lock(&session.loaded).remove(&native_thread_id);
     }
     let generation = lock(&session.thread_turns).get(&started.thread_id).copied();
+    *lock(&session.last_activity) = tokio::time::Instant::now();
     tokio::spawn(async move {
-        tokio::time::sleep(super::IDLE_TIMEOUT).await;
-        detach_idle(
+        release_when_idle(
             &providers,
             &session,
             &started,
@@ -1907,6 +1957,193 @@ async fn run_turn(
         )
         .await;
     });
+}
+
+/// An item of a completed turn whose commands outlived it. A command that ends wakes the thread
+/// once with its result, as Codex itself starts no turn for it.
+async fn settled_item(
+    providers: &Arc<Providers>,
+    session: &Arc<CodexSession>,
+    method: &str,
+    params: &Value,
+) -> bool {
+    if !method.starts_with("item/") {
+        return false;
+    }
+    let Some(native_turn) = params["turnId"].as_str() else {
+        return false;
+    };
+    let (events, wake) = {
+        let mut settled_turns = lock(&session.settled_turns);
+        let Some(settled) = settled_turns.get_mut(native_turn) else {
+            return false;
+        };
+        let events = settled.turn.on_notification(method, params);
+        let item = &params["item"];
+        let mut wake = None;
+        if method == "item/completed" {
+            let id = item["id"].as_str().unwrap_or_default();
+            settled.unknown.remove(id);
+            if item["type"] == "commandExecution" && settled.offered.insert(id.to_owned()) {
+                wake = command_wake(&settled.turn.ctx.thread_id, item);
+            }
+            if !settled.turn.has_background_work() && settled.unknown.is_empty() {
+                settled_turns.remove(native_turn);
+            }
+        }
+        (events, wake)
+    };
+    let _ = write_by_thread(providers.engine(), events).await;
+    if let Some(wake) = wake {
+        providers.continuations.offer(wake);
+    }
+    true
+}
+
+fn command_wake(thread_id: &str, item: &Value) -> Option<Value> {
+    let command = item["command"].as_str().unwrap_or_default();
+    let exit_code = item["exitCode"].as_i64();
+    let mut notification =
+        super::notification::background_work_notification(&[super::notification::Report {
+            kind: "command",
+            label: Some(command.to_owned()),
+            outcome: match exit_code {
+                Some(0) => "completed",
+                None => "unknown",
+                Some(_) => "failed",
+            },
+            child_thread_id: None,
+            exit_code,
+        }])?;
+    notification["detail"] = json!(command);
+    Some(super::continuations::dispatch_command(
+        thread_id,
+        &background_command_detail(command, exit_code, item["aggregatedOutput"].as_str()),
+        notification,
+        "server",
+    ))
+}
+
+const COMMAND_DETAIL_MAX_LENGTH: usize = 200;
+const COMMAND_DETAIL_OUTPUT_TAIL_MAX_LENGTH: usize = 1000;
+
+/// `codexBackgroundCommandDetail`: lengths count UTF-16 units and never split a character.
+fn background_command_detail(
+    command: &str,
+    exit_code: Option<i64>,
+    output: Option<&str>,
+) -> String {
+    let command = if command.encode_utf16().count() > COMMAND_DETAIL_MAX_LENGTH {
+        let mut units = 0;
+        let head: String = command
+            .chars()
+            .take_while(|char| {
+                units += char.len_utf16();
+                units <= COMMAND_DETAIL_MAX_LENGTH
+            })
+            .collect();
+        format!("{head}...")
+    } else {
+        command.to_owned()
+    };
+    let exit = exit_code.map_or(String::new(), |code| format!(" (exit {code})"));
+    let header = format!("Background command completed{exit}: {command}");
+    let output = output.unwrap_or_default().trim_end();
+    if output.is_empty() {
+        return header;
+    }
+    let mut units = 0;
+    let start = output
+        .char_indices()
+        .rev()
+        .take_while(|(_, char)| {
+            units += char.len_utf16();
+            units <= COMMAND_DETAIL_OUTPUT_TAIL_MAX_LENGTH
+        })
+        .last()
+        .map_or(0, |(index, _)| index);
+    let cut = if start > 0 { "..." } else { "" };
+    format!("{header}\n\nOutput tail:\n{cut}{}", &output[start..])
+}
+
+/// `settleExitedCommandItems`: Codex can end a turn without `item/completed` for a command whose
+/// shell already exited. Only a live terminal keeps a command running past its turn.
+async fn settle_exited_commands(
+    engine: Arc<super::Engine>,
+    session: Arc<CodexSession>,
+    native_thread_id: String,
+    native_turn_id: String,
+) {
+    let live = match tokio::time::timeout(
+        Duration::from_secs(10),
+        background_terminals(&session, &native_thread_id),
+    )
+    .await
+    {
+        Ok(Ok(live)) => live,
+        // Older Codex builds lack the list method.
+        Ok(Err(error)) => {
+            eprintln!("codex: background terminals not listed: {error}");
+            return;
+        }
+        Err(_) => return,
+    };
+    let events = {
+        let mut settled_turns = lock(&session.settled_turns);
+        let claimed: HashSet<String> = settled_turns
+            .values()
+            .flat_map(|settled| settled.turn.running_commands())
+            .filter_map(|(_, process)| process)
+            .collect();
+        let unclaimed_live = live.iter().any(|process| !claimed.contains(process));
+        let Some(settled) = settled_turns.get_mut(&native_turn_id) else {
+            return;
+        };
+        let exited: Vec<String> = settled
+            .turn
+            .running_commands()
+            .into_iter()
+            .filter(|(_, process)| match process {
+                Some(process) => !live.contains(process),
+                None => !unclaimed_live,
+            })
+            .map(|(id, _)| id)
+            .collect();
+        let events = settled.turn.close_commands(&exited, "cancelled");
+        settled.unknown.extend(exited);
+        events
+    };
+    let _ = write_by_thread(&engine, events).await;
+}
+
+/// The process ids of a thread's live terminals (`thread/backgroundTerminals/list`).
+async fn background_terminals(
+    session: &CodexSession,
+    native_thread_id: &str,
+) -> Result<HashSet<String>, super::acp::AcpError> {
+    let mut live = HashSet::new();
+    let mut cursor = Value::Null;
+    loop {
+        let mut request = json!({"threadId": native_thread_id});
+        if !cursor.is_null() {
+            request["cursor"] = cursor;
+        }
+        let page = session
+            .client
+            .request("thread/backgroundTerminals/list", request)
+            .await?;
+        live.extend(
+            page["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|terminal| terminal["processId"].as_str().map(str::to_owned)),
+        );
+        if page["nextCursor"].is_null() {
+            return Ok(live);
+        }
+        cursor = page["nextCursor"].clone();
+    }
 }
 
 /// A request from a subagent turn still running after its root turn ended: it is recorded under
@@ -1959,6 +2196,9 @@ async fn late_notification(
 ) {
     if method == "item/commandExecution/outputDelta" {
         session.output_delta(providers, params, None);
+        return;
+    }
+    if settled_item(providers, session, method, params).await {
         return;
     }
     let Some(thread) = params["threadId"].as_str() else {
@@ -2073,26 +2313,9 @@ fn terminate_terminals(
                 if ended["terminated"] == true {
                     return Ok::<bool, super::acp::AcpError>(false);
                 }
-                let mut cursor = Value::Null;
-                loop {
-                    let mut request = json!({"threadId": thread});
-                    if !cursor.is_null() {
-                        request["cursor"] = cursor;
-                    }
-                    let page = session
-                        .client
-                        .request("thread/backgroundTerminals/list", request)
-                        .await?;
-                    let left = page["data"].as_array().is_some_and(|terminals| {
-                        terminals
-                            .iter()
-                            .any(|terminal| terminal["processId"] == process.as_str())
-                    });
-                    if left || page["nextCursor"].is_null() {
-                        return Ok(left);
-                    }
-                    cursor = page["nextCursor"].clone();
-                }
+                Ok(background_terminals(&session, &thread)
+                    .await?
+                    .contains(&process))
             };
             match tokio::time::timeout(Duration::from_secs(10), end).await {
                 Ok(Ok(false)) | Err(_) => {}
@@ -2492,19 +2715,102 @@ async fn write_by_thread(
     engine.write(batch, Vec::new()).await
 }
 
-/// Unloads a thread that ran no turn for [`super::IDLE_TIMEOUT`] from the shared app-server
-/// (`thread/unsubscribe`) and records `provider-session.detached`; its next turn resumes it.
-async fn detach_idle(
+/// `ProviderSessionManager`'s idle release. The app-server closes once none of its threads ran a
+/// turn or reported anything for [`super::IDLE_TIMEOUT`]; while others are busy, only this thread
+/// is unloaded. Background work, and a dev server an agent started, would end with the process
+/// and keep it open.
+async fn release_when_idle(
     providers: &Providers,
-    session: &CodexSession,
+    session: &Arc<CodexSession>,
     started: &super::Started,
     native_thread_id: &str,
     generation: Option<u64>,
 ) {
     let thread_id = &started.thread_id;
-    if lock(&session.thread_turns).get(thread_id).copied() != generation {
-        return;
+    let mut unloaded = false;
+    tokio::time::sleep(super::IDLE_TIMEOUT).await;
+    loop {
+        if !unloaded && lock(&session.thread_turns).get(thread_id).copied() != generation {
+            return;
+        }
+        let quiet = lock(&session.last_activity).elapsed();
+        if lock(&session.turns).is_empty() && quiet >= super::IDLE_TIMEOUT {
+            let bound = lock(&session.bound).clone();
+            if session.has_pending_work(None) || has_agent_server_for_threads(bound).await {
+                tokio::time::sleep(super::IDLE_TIMEOUT).await;
+                continue;
+            }
+            if release_idle_session(providers, session, &started.instance_id).await {
+                return;
+            }
+            continue;
+        }
+        if unloaded {
+            // The busy thread's own turn end starts the next wait.
+            if !lock(&session.turns).is_empty() {
+                return;
+            }
+            tokio::time::sleep(super::IDLE_TIMEOUT.saturating_sub(quiet)).await;
+            continue;
+        }
+        if session.has_pending_work(Some(native_thread_id))
+            || has_agent_server_for_threads(vec![thread_id.clone()]).await
+        {
+            tokio::time::sleep(super::IDLE_TIMEOUT).await;
+            continue;
+        }
+        detach_idle(providers, session, started, native_thread_id).await;
+        unloaded = true;
     }
+}
+
+/// Closes the app-server unless a turn arrived meanwhile, and records the session `stopped` on
+/// every thread attached to it. False when a turn or activity kept it open.
+async fn release_idle_session(
+    providers: &Providers,
+    session: &Arc<CodexSession>,
+    instance_id: &str,
+) -> bool {
+    {
+        let mut sessions = providers.codex.by_instance.lock().await;
+        if !sessions
+            .get(instance_id)
+            .is_some_and(|live| Arc::ptr_eq(live, session))
+        {
+            return true;
+        }
+        if !lock(&session.turns).is_empty()
+            || lock(&session.last_activity).elapsed() < super::IDLE_TIMEOUT
+        {
+            return false;
+        }
+        sessions.remove(instance_id);
+    }
+    session.client.shutdown(Duration::from_secs(2)).await;
+    lock(&session.mcp).clear();
+    let mut payload = lock(&session.payload).clone();
+    payload["status"] = json!("stopped");
+    payload["updatedAt"] = json!(now_iso());
+    let threads = lock(&session.bound).clone();
+    let events = threads
+        .iter()
+        .flat_map(|thread| session_events(thread, "codex", instance_id, &payload, false))
+        .collect();
+    if let Err(error) = write_by_thread(providers.engine(), events).await {
+        eprintln!("codex: failed to record the idle stop: {error}");
+    }
+    true
+}
+
+/// Unloads an idle thread from the shared app-server (`thread/unsubscribe`) and records
+/// `provider-session.detached`; its next turn resumes it.
+async fn detach_idle(
+    providers: &Providers,
+    session: &CodexSession,
+    started: &super::Started,
+    native_thread_id: &str,
+) {
+    let thread_id = &started.thread_id;
     session.unload(native_thread_id, thread_id).await;
     let now = now_iso();
     let event = Event::new(
@@ -2525,6 +2831,14 @@ async fn detach_idle(
 }
 
 impl CodexSession {
+    /// `hasPendingBackgroundWork`, for one native thread's turns and subagents or for all.
+    fn has_pending_work(&self, native_thread_id: Option<&str>) -> bool {
+        lock(&self.settled_turns).values().any(|settled| {
+            settled.turn.has_background_work()
+                && native_thread_id.is_none_or(|native| native == settled.native_thread_id)
+        }) || lock(&self.subagents).has_running(native_thread_id)
+    }
+
     /// Unloads a thread from the app-server (`thread/unsubscribe`) and forgets it; its next turn
     /// attaches and resumes it.
     async fn unload(&self, native_thread_id: &str, thread_id: &str) {
