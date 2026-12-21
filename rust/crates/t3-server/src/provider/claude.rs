@@ -789,7 +789,7 @@ async fn open_session(
     }
     // `prepareMcpSession` before the process opens; an issued credential that no process
     // ends up holding is revoked with the failed open.
-    let prepared = start.prepare_mcp(providers, true);
+    let prepared = start.prepare_mcp(providers, true).await;
     let lease = prepared
         .as_ref()
         .map(|(credential, _)| providers.mcp.hold(credential));

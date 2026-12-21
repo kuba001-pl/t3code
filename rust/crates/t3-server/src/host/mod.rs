@@ -4,6 +4,7 @@
 
 pub mod access;
 pub mod agent_mcp;
+pub mod agent_tools;
 pub mod assets;
 pub mod background;
 pub mod checks;
@@ -15,6 +16,7 @@ pub mod local_servers;
 pub mod login_shell;
 pub mod mcp_client_oauth;
 pub mod mcp_gateway;
+pub mod mcp_relay;
 pub mod relay_client;
 pub mod server_icons;
 pub mod settings;

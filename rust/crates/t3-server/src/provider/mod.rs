@@ -325,7 +325,7 @@ pub(crate) struct RunStartContext {
 
 impl RunStartContext {
     /// `prepareMcpSession` for this run's thread: its credential, reused or issued now (`true`).
-    pub fn prepare_mcp(
+    pub async fn prepare_mcp(
         &self,
         providers: &Providers,
         background_wait: bool,
@@ -344,6 +344,7 @@ impl RunStartContext {
                 background_wait,
                 subagent: self.subagent,
             })
+            .await
     }
 
     pub fn instance_id(&self) -> &str {
@@ -1153,7 +1154,10 @@ impl Providers {
         relaunch: bool,
     ) -> Result<(Arc<Session>, Value), ProviderError> {
         let flavor = self.flavor(driver, instance_id)?;
-        let credential = start.prepare_mcp(self, false).map(|(config, _)| config);
+        let credential = start
+            .prepare_mcp(self, false)
+            .await
+            .map(|(config, _)| config);
         let context = acp_flavor::mcp_context(credential.as_ref(), &flavor);
         let cwd = PathBuf::from(&start.cwd);
         let mut env = flavor.env.clone();

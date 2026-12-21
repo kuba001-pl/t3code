@@ -19,7 +19,7 @@ use crate::workspace::wire::{die, fail, success};
 const GATEWAY_STATUS_WAIT: Duration = Duration::from_secs(10);
 /// `REFERENCE`: `${NAME}` and `${NAME:-default}` as in Claude Code's .mcp.json, `${env:NAME}` as in
 /// Cursor's.
-static REFERENCE: LazyLock<regex::Regex> = LazyLock::new(|| {
+pub(crate) static REFERENCE: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"\$\{(?:env:)?([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}").expect("pattern")
 });
 
@@ -59,10 +59,13 @@ fn site_mut<'a>(value: &'a mut Value, site: &[Value]) -> Option<&'a mut Value> {
 }
 
 /// `expandEnvironmentReferences` for one server: its transport with each reference replaced, or
-/// `None` when it names a variable that isn't set and has no default.
-fn expand_references(transport: &Value, lookup: &dyn Fn(&str) -> Option<String>) -> Option<Value> {
+/// the names it uses that aren't set and have no default.
+pub(crate) fn expand_references(
+    transport: &Value,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Value, Vec<String>> {
     let mut expanded = transport.clone();
-    let mut unset = false;
+    let mut unset: Vec<String> = Vec::new();
     for site in reference_sites(transport) {
         let Some(Value::String(text)) = site_mut(&mut expanded, &site) else {
             continue;
@@ -77,15 +80,35 @@ fn expand_references(transport: &Value, lookup: &dyn Fn(&str) -> Option<String>)
                         _ => fallback.as_str().to_owned(),
                     };
                 }
-                if variable.is_none() {
-                    unset = true;
+                if variable.is_none() && !unset.iter().any(|name| name == &captures[1]) {
+                    unset.push(captures[1].to_owned());
                 }
                 variable.unwrap_or_default()
             })
             .into_owned();
         *text = replaced;
     }
-    (!unset).then_some(expanded)
+    if unset.is_empty() {
+        Ok(expanded)
+    } else {
+        Err(unset)
+    }
+}
+
+/// The variable names a transport's values reference, each once.
+pub(crate) fn reference_names(transport: &Value) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for site in reference_sites(transport) {
+        let mut probe = transport.clone();
+        if let Some(Value::String(text)) = site_mut(&mut probe, &site) {
+            for captures in REFERENCE.captures_iter(text) {
+                if !names.iter().any(|name| name == &captures[1]) {
+                    names.push(captures[1].to_owned());
+                }
+            }
+        }
+    }
+    names
 }
 
 /// `McpSignIn.expanded`: servers as agents' sessions expand them, so T3 probes the address agents
@@ -93,15 +116,9 @@ fn expand_references(transport: &Value, lookup: &dyn Fn(&str) -> Option<String>)
 async fn expanded(saved: &[(String, Value)]) -> Vec<Value> {
     let mut names: Vec<String> = Vec::new();
     for (_, server) in saved {
-        let transport = &server["transport"];
-        for site in reference_sites(transport) {
-            let mut probe = transport.clone();
-            if let Some(Value::String(text)) = site_mut(&mut probe, &site) {
-                for captures in REFERENCE.captures_iter(text) {
-                    if !names.iter().any(|name| name == &captures[1]) {
-                        names.push(captures[1].to_owned());
-                    }
-                }
+        for name in reference_names(&server["transport"]) {
+            if !names.contains(&name) {
+                names.push(name);
             }
         }
     }

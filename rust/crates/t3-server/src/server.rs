@@ -114,6 +114,14 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
             registry: auth.thread_credentials.clone(),
             environment_id: environment_id.clone(),
             endpoint: crate::provider::mcp::endpoint(address),
+            tools: Some(crate::provider::mcp::ToolsSource {
+                settings: crate::host::settings::SettingsStore::new(
+                    config.settings_path(),
+                    config.secrets_dir(),
+                ),
+                secrets_dir: config.secrets_dir(),
+                db: db.clone(),
+            }),
         });
     orchestrator.start().await?;
     crate::workspace::projects::probe_scratch_root(&config.base_dir).await;
@@ -135,6 +143,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     crate::host::storage::start_cleanup(&state);
     crate::scheduled_tasks::start(&state);
     crate::workflows::start(&state);
+    crate::host::mcp_relay::watch_policy(&state);
     {
         // `loopbackUrlHostForAddress`: an unspecified bind address reads as 127.0.0.1.
         let host = if address.ip().is_unspecified() {

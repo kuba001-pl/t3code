@@ -1299,7 +1299,7 @@ pub(crate) async fn start_turn(
         }
         attached
     };
-    if let Some((credential, _)) = start.prepare_mcp(providers, true) {
+    if let Some((credential, _)) = start.prepare_mcp(providers, true).await {
         let mut leases = lock(&session.leases);
         if !leases.contains_key(&start.thread_id) {
             leases.insert(start.thread_id.clone(), providers.mcp.hold(&credential));

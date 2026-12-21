@@ -999,6 +999,7 @@ mod tests {
             endpoint: "http://127.0.0.1:1/mcp".into(),
             authorization_header: "Bearer x".into(),
             capabilities: vec![],
+            tools: Default::default(),
         };
         let context = mcp_context(Some(&session), &flavor);
         let stdio = context

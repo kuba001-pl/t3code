@@ -50,6 +50,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/ws", get(crate::ws::upgrade))
         .merge(crate::device::http::routes())
         .merge(crate::mcp::routes())
+        .merge(crate::host::mcp_relay::routes())
         .merge(crate::mcp_oauth::routes())
         .merge(crate::host::assets::routes())
         .merge(crate::guest::http::routes())

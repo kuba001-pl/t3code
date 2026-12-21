@@ -100,7 +100,8 @@ impl Providers {
                 device_tools: access.device,
                 background_wait: false,
                 subagent: target.subagent,
-            });
+            })
+            .await;
             let snapshot = super::codex_rewind::rollback_thread(
                 self,
                 super::codex_rewind::Rewind {

@@ -1029,7 +1029,7 @@ pub(crate) async fn start_turn(
             .await
             .map_err(|error| failed(error.to_string()))
     };
-    if attached && let Some((credential, _)) = start.prepare_mcp(providers, false) {
+    if attached && let Some((credential, _)) = start.prepare_mcp(providers, false).await {
         let lease = providers.mcp.hold(&credential);
         lock(&session.mcp).insert(start.thread_id.clone(), lease);
     }
@@ -2333,6 +2333,7 @@ mod tests {
             endpoint: "http://127.0.0.1:3773/mcp".into(),
             authorization_header: "Bearer TOKEN".into(),
             capabilities: vec![],
+            tools: Default::default(),
         };
         let config = thread_config(
             "t1",

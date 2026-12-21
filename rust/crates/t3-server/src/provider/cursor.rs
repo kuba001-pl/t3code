@@ -967,7 +967,7 @@ pub(crate) async fn start_turn(
         )));
     }
     let generation = session.turns.fetch_add(1, Ordering::SeqCst) + 1;
-    let prepared_mcp = start.prepare_mcp(providers, true);
+    let prepared_mcp = start.prepare_mcp(providers, true).await;
     if let Some((credential, _)) = &prepared_mcp {
         let mut held = lock(&session.mcp);
         if held.is_none() {

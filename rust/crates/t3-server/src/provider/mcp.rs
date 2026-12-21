@@ -12,13 +12,22 @@ use serde_json::{Map, Value};
 
 use super::lock;
 use crate::mcp::registry::Registry;
-use crate::mcp::sessions::{self, CredentialRequest, McpProviderSessionConfig};
+use crate::mcp::sessions::{self, CredentialRequest, McpProviderSessionConfig, McpTools};
 
 /// Where agents reach this server's `/mcp`.
 pub struct McpHost {
     pub registry: Arc<Registry>,
     pub environment_id: String,
     pub endpoint: String,
+    /// Where the user's tools are read from (`agentAccessSettings`); none in tests.
+    pub tools: Option<ToolsSource>,
+}
+
+/// Settings, secrets and threads, for the user's MCP servers and the gateway.
+pub struct ToolsSource {
+    pub settings: crate::host::settings::SettingsStore,
+    pub secrets_dir: std::path::PathBuf,
+    pub db: Arc<crate::persistence::Db>,
 }
 
 /// `endpoint` in `McpSessionRegistry`: the bound address, a wildcard bind reached on loopback.
@@ -59,9 +68,61 @@ pub fn access(settings: &Map<String, Value>, project_id: &str) -> Access {
     }
 }
 
+impl ToolsSource {
+    /// `agentAccessSettings`' tools and whether the gateway is on: the thread's project and
+    /// switches applied, references expanded. An unreadable thread withholds the servers.
+    async fn read(&self, thread_id: &str) -> (McpTools, bool) {
+        let settings = self.settings.get_hydrated();
+        let enabled = settings.get("mcpGatewayEnabled") == Some(&Value::Bool(true));
+        let db = self.db.clone();
+        let id = thread_id.to_owned();
+        let thread = tokio::task::spawn_blocking(move || {
+            db.read(|connection| {
+                use rusqlite::OptionalExtension;
+                connection
+                    .query_row(
+                        "SELECT project_id, payload_json FROM orchestration_v2_projection_threads
+                         WHERE thread_id = ?1",
+                        [&id],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    )
+                    .optional()
+            })
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten();
+        let Some((project_id, payload)) = thread else {
+            eprintln!(
+                "Could not resolve agent access; withholding user MCP servers. thread={thread_id}"
+            );
+            let tools = crate::host::agent_tools::resolve(&settings, None, None);
+            return (
+                McpTools {
+                    servers: Vec::new(),
+                    ..tools
+                },
+                enabled,
+            );
+        };
+        let overrides = serde_json::from_str::<Value>(&payload)
+            .ok()
+            .and_then(|thread| thread.get("toolOverrides").cloned());
+        let tools =
+            crate::host::agent_tools::resolve(&settings, Some(&project_id), overrides.as_ref());
+        (
+            crate::host::agent_tools::with_environment_references(thread_id, tools).await,
+            enabled,
+        )
+    }
+}
+
 #[derive(Default)]
 pub struct McpSessions {
     host: OnceLock<McpHost>,
+    /// Labs MCP gateway routes (`McpGateway`).
+    pub gateway: crate::host::mcp_relay::Gateway,
     /// The credential each thread's agents are given (`McpProviderSessions.read`).
     threads: Mutex<HashMap<String, McpProviderSessionConfig>>,
     /// Live processes holding a thread's credential: `(holder, credential id)`.
@@ -93,14 +154,20 @@ impl McpSessions {
     }
 
     /// `prepareMcpSession`: the thread's credential if it still resolves for this instance and
-    /// these capabilities, else the thread's old credentials revoked and a new one issued.
-    /// `true` with the config when it was issued now.
-    pub fn prepare(
+    /// these capabilities, else the thread's old credentials revoked and a new one issued. The
+    /// user's tools are re-read on every prepare, so a reopened process picks up an edit, and
+    /// routed through the gateway. `true` with the config when it was issued now.
+    pub async fn prepare(
         &self,
         request: &CredentialRequest<'_>,
     ) -> Option<(McpProviderSessionConfig, bool)> {
         let host = self.host.get()?;
+        let tools = match &host.tools {
+            Some(source) => Some((source.read(request.thread_id).await, source)),
+            None => None,
+        };
         let mut threads = lock(&self.threads);
+        let mut prepared = None;
         if let Some(existing) = threads.get(request.thread_id)
             && let Some(resolved) = host.registry.resolve(existing.token())
         {
@@ -112,18 +179,42 @@ impl McpSessions {
                 && has("background-wait") == request.background_wait
                 && resolved.subagent == request.subagent
             {
-                return Some((existing.clone(), false));
+                prepared = Some((existing.clone(), false));
             }
         }
-        host.registry.revoke_thread(request.thread_id);
-        let config = sessions::issue(
-            &host.registry,
-            &host.environment_id,
-            &host.endpoint,
-            request,
-        );
+        let (mut config, issued) = match prepared {
+            Some(prepared) => prepared,
+            None => {
+                // The old bearer's gateway routes end with it.
+                host.registry.revoke_thread(request.thread_id);
+                self.gateway.forget_thread(request.thread_id);
+                (
+                    sessions::issue(
+                        &host.registry,
+                        &host.environment_id,
+                        &host.endpoint,
+                        request,
+                    ),
+                    true,
+                )
+            }
+        };
+        if let Some(((tools, gateway_enabled), source)) = tools {
+            config.tools = self.gateway.route(
+                &crate::host::mcp_relay::RouteInput {
+                    enabled: gateway_enabled,
+                    provider_instance_id: request.provider_instance_id,
+                    thread_id: request.thread_id,
+                    credential_id: &config.provider_session_id,
+                    endpoint: &config.endpoint,
+                    authorization_header: &config.authorization_header,
+                    secrets_dir: &source.secrets_dir,
+                },
+                tools,
+            );
+        }
         threads.insert(request.thread_id.to_owned(), config.clone());
-        Some((config, true))
+        Some((config, issued))
     }
 
     /// Records that a live process holds `config`, until the lease drops.
@@ -170,6 +261,7 @@ impl McpSessions {
         match credential {
             Some(credential) => {
                 host.registry.revoke_provider_session(credential);
+                self.gateway.revoke_credential(credential);
                 if threads
                     .get(thread_id)
                     .is_some_and(|config| config.provider_session_id == credential)
@@ -179,6 +271,7 @@ impl McpSessions {
             }
             None => {
                 host.registry.revoke_thread(thread_id);
+                self.gateway.forget_thread(thread_id);
                 threads.remove(thread_id);
             }
         }
@@ -203,6 +296,7 @@ mod tests {
             registry: Arc::default(),
             environment_id: "env-1".into(),
             endpoint: "http://127.0.0.1:3773/mcp".into(),
+            tools: None,
         });
         sessions
     }
@@ -218,14 +312,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn credentials_are_reused_until_the_last_holder_ends() {
+    #[tokio::test]
+    async fn credentials_are_reused_until_the_last_holder_ends() {
         let sessions = sessions();
         let registry = sessions.host.get().unwrap().registry.clone();
-        let (first, issued) = sessions.prepare(&request("t1", "codex")).unwrap();
+        let (first, issued) = sessions.prepare(&request("t1", "codex")).await.unwrap();
         assert!(issued);
         let codex = sessions.hold(&first);
-        let (again, issued) = sessions.prepare(&request("t1", "codex")).unwrap();
+        let (again, issued) = sessions.prepare(&request("t1", "codex")).await.unwrap();
         assert!(!issued);
         assert_eq!(again, first);
         let second = sessions.hold(&again);
@@ -239,8 +333,8 @@ mod tests {
         assert!(sessions.read("t1").is_none());
 
         // Another instance replaces the thread's credential.
-        let (claude, _) = sessions.prepare(&request("t1", "codex")).unwrap();
-        let (other, issued) = sessions.prepare(&request("t1", "claudeAgent")).unwrap();
+        let (claude, _) = sessions.prepare(&request("t1", "codex")).await.unwrap();
+        let (other, issued) = sessions.prepare(&request("t1", "claudeAgent")).await.unwrap();
         assert!(issued);
         assert!(registry.resolve(claude.token()).is_none());
         assert!(registry.resolve(other.token()).is_some());
