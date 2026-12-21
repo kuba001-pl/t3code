@@ -185,8 +185,7 @@ impl Worker {
                 let mut calls = lock(&self.calls);
                 let task = tokio::spawn(async move {
                     let method = frame["method"].as_str().unwrap_or_default();
-                    let result =
-                        crate::workflow_host::answer(&state, method, &frame["args"]).await;
+                    let result = crate::workflow_host::answer(&state, method, &frame["args"]).await;
                     // Registered before this can run: the lock is held until it is.
                     lock(&worker.calls).hosted.remove(&id);
                     worker.send(match result {

@@ -58,9 +58,16 @@ pub fn runtime() -> Result<Runtime, String> {
 
 fn resolve() -> Result<Runtime, String> {
     let exe = std::env::current_exe().ok();
-    let unpacked = match exe.as_deref().map(|exe| unpack_appended(exe, &cache_root())) {
+    let unpacked = match exe
+        .as_deref()
+        .map(|exe| unpack_appended(exe, &cache_root()))
+    {
         Some(Ok(found)) => found,
-        Some(Err(error)) => return Err(format!("The bundled Node runtime could not be unpacked: {error}")),
+        Some(Err(error)) => {
+            return Err(format!(
+                "The bundled Node runtime could not be unpacked: {error}"
+            ));
+        }
         None => None,
     };
     let beside = exe
@@ -104,7 +111,9 @@ pub fn unpack_appended(exe: &Path, cache: &Path) -> io::Result<Option<PathBuf>> 
     }
     let payload_len = u64::from_le_bytes(footer[8..16].try_into().expect("8 bytes"));
     if payload_len > length - FOOTER as u64 {
-        return Err(io::Error::other("the payload length is past the start of the file"));
+        return Err(io::Error::other(
+            "the payload length is past the start of the file",
+        ));
     }
     let hash = hex(&footer[16..48]);
     let target = cache.join(&hash[..16]);
@@ -212,7 +221,9 @@ fn unpack(mut data: &[u8], into: &Path) -> io::Result<()> {
                 .components()
                 .any(|part| matches!(part, std::path::Component::ParentDir))
         {
-            return Err(io::Error::other("the payload names a path outside its folder"));
+            return Err(io::Error::other(
+                "the payload names a path outside its folder",
+            ));
         }
         let path = into.join(relative);
         match kind {
@@ -255,7 +266,13 @@ pub struct Bundled {
 
 /// Writes `out`: `exe` followed by the worker tree (and `node`, when given) as one compressed
 /// payload, which `runtime` unpacks on first use.
-pub fn bundle(exe: &Path, workers: &Path, node: Option<&Path>, out: &Path, level: i32) -> io::Result<Bundled> {
+pub fn bundle(
+    exe: &Path,
+    workers: &Path,
+    node: Option<&Path>,
+    out: &Path,
+    level: i32,
+) -> io::Result<Bundled> {
     let mut archive = Vec::new();
     if !workers.join("cursor-worker.mjs").is_file() {
         return Err(io::Error::other(format!(
@@ -313,7 +330,11 @@ mod tests {
         let out = dir.path().join("bundled");
         let sizes = bundle(&exe, &workers, Some(&node), &out, 3).unwrap();
         assert_eq!(sizes.executable, 21);
-        assert!(fs::read(&out).unwrap().starts_with(b"\x7fELF fake executable"));
+        assert!(
+            fs::read(&out)
+                .unwrap()
+                .starts_with(b"\x7fELF fake executable")
+        );
 
         let cache = dir.path().join("cache");
         assert_eq!(unpack_appended(&exe, &cache).unwrap(), None);
@@ -326,7 +347,8 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let tool = fs::metadata(unpacked.join("node-worker/node_modules/pkg/bin/tool")).unwrap();
+            let tool =
+                fs::metadata(unpacked.join("node-worker/node_modules/pkg/bin/tool")).unwrap();
             assert_eq!(tool.permissions().mode() & 0o777, 0o755);
             assert_eq!(
                 fs::read_link(unpacked.join("node-worker/node_modules/pkg/link")).unwrap(),

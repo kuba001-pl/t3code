@@ -83,15 +83,13 @@ async fn answered(state: &SharedState, method: &str, args: &Value) -> Answer {
                 .await
                 .map_err(tagged)
         }
-        "issues.resolveUrl" => {
-            crate::forge::issues::resolve_url(
-                state,
-                text(args, "url")?,
-                str_field(args, "projectId"),
-            )
-            .await
-            .map_err(tagged)
-        }
+        "issues.resolveUrl" => crate::forge::issues::resolve_url(
+            state,
+            text(args, "url")?,
+            str_field(args, "projectId"),
+        )
+        .await
+        .map_err(tagged),
         other => Err(error(format!("Unknown host call {other}."))),
     }
 }
@@ -176,11 +174,7 @@ async fn launch(state: &SharedState, args: &Value) -> Answer {
     Ok(json!({"threadId": launched.thread_id, "runs": runs}))
 }
 
-async fn rows(
-    state: &SharedState,
-    sql: &'static str,
-    id: &str,
-) -> Result<Vec<Value>, Value> {
+async fn rows(state: &SharedState, sql: &'static str, id: &str) -> Result<Vec<Value>, Value> {
     let id = id.to_owned();
     let payloads = state
         .read(move |connection| {
@@ -208,8 +202,8 @@ async fn send(state: &SharedState, args: &Value) -> Answer {
     }
     let message = text(args, "text")?;
     let schema = args.get("outputSchema").filter(|schema| !schema.is_null());
-    if let Some(problem) = schema
-        .and_then(|schema| crate::orchestration::output::request_problem(schema, message, 0))
+    if let Some(problem) =
+        schema.and_then(|schema| crate::orchestration::output::request_problem(schema, message, 0))
     {
         return Err(error(problem));
     }
@@ -316,14 +310,11 @@ async fn interrupt(state: &SharedState, args: &Value) -> Answer {
     };
     let run = match str_field(args, "runId") {
         Some(run_id) => {
-            let named = runs
-                .iter()
-                .find(|run| run["id"] == run_id)
-                .ok_or_else(|| {
-                    error(format!(
-                        "Run {run_id} does not belong to thread {thread_id}."
-                    ))
-                })?;
+            let named = runs.iter().find(|run| run["id"] == run_id).ok_or_else(|| {
+                error(format!(
+                    "Run {run_id} does not belong to thread {thread_id}."
+                ))
+            })?;
             restart_continuation(&runs, named)
         }
         None => match runs
@@ -401,9 +392,7 @@ async fn link_issue(state: &SharedState, args: &Value) -> Answer {
 async fn project(state: &SharedState, project_id: &str) -> Answer {
     let id = project_id.to_owned();
     let row = state
-        .read(move |connection| {
-            crate::orchestration::runtime::read_project_row(connection, &id)
-        })
+        .read(move |connection| crate::orchestration::runtime::read_project_row(connection, &id))
         .await
         .map_err(storage)?;
     let Some(mut project) = row.filter(|project| project["deletedAt"].is_null()) else {

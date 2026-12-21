@@ -37,6 +37,7 @@ pub mod terminal_output;
 mod terminal_output_width;
 pub mod time;
 pub mod vcs;
+pub mod workflow_cli;
 mod workflow_host;
 pub mod workflow_worker;
 pub mod workflows;

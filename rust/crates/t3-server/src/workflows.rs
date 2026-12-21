@@ -562,10 +562,13 @@ pub async fn tool(
         let access = crate::mcp::tools::access::writing_caller(state, caller).await?;
         let limits = &access.limits;
         if limits.runtime_mode != "full-access" || limits.interaction_mode != "default" {
-            return Err(crate::mcp::tools::failure("capability_denied", &format!(
-                "Only a caller with full-access/default access can start or change workflow runs, or read hook paths, because that work picks its own modes. This caller is limited to {}/{}.",
-                limits.runtime_mode, limits.interaction_mode
-            )));
+            return Err(crate::mcp::tools::failure(
+                "capability_denied",
+                &format!(
+                    "Only a caller with full-access/default access can start or change workflow runs, or read hook paths, because that work picks its own modes. This caller is limited to {}/{}.",
+                    limits.runtime_mode, limits.interaction_mode
+                ),
+            ));
         }
     }
     let worker = match engine(state).await {
