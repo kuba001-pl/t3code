@@ -47,6 +47,7 @@ mod standalone;
 mod table_copy;
 mod terminal;
 mod theme;
+mod theme_palette;
 mod thread_list;
 mod thread_view;
 mod time;
@@ -101,7 +102,13 @@ pub fn theme_half(appearance: Appearance, cx: &mut App) -> Option<String> {
 
 pub fn set_appearance(appearance: Appearance, cx: &mut App) {
     let theme = theme_half(appearance, cx)
-        .and_then(|id| Theme::named(&id, appearance))
+        .and_then(|id| {
+            Theme::named(&id, appearance).or_else(|| {
+                let saved = theme_palette::definition(&id, cx)?;
+                let roles = theme_palette::colors_for(&saved, appearance)?;
+                Some(Theme::from_roles(&roles, appearance))
+            })
+        })
         .unwrap_or_else(|| Theme::new(appearance));
     theme.apply_to_components(cx);
     cx.set_global(theme);

@@ -348,28 +348,27 @@ pub static THEMES: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock:
 });
 
 impl Theme {
-    /// A built-in theme's half for `appearance`: its roles over the standard tokens the roles
-    /// don't cover (status colors, the sidebar icon).
+    /// A built-in theme's half for `appearance`.
     pub fn named(id: &str, appearance: Appearance) -> Option<Self> {
-        let mode = match appearance {
-            Appearance::Dark => "dark",
-            Appearance::Light => "light",
-        };
         let roles = THEMES["themes"]
             .as_array()?
             .iter()
             .find(|theme| theme["id"] == id)?
             .get("modes")?
-            .get(mode)?
+            .get(crate::theme_palette::mode_key(appearance))?
             .as_object()?;
+        Some(Self::from_roles(roles, appearance))
+    }
+
+    /// A palette's roles over the standard tokens the roles don't cover (status colors, the
+    /// sidebar icon).
+    pub fn from_roles(roles: &crate::theme_palette::Colors, appearance: Appearance) -> Self {
         let mut theme = Self::new(appearance);
         let set = |field: &mut Hsla, role: &str| {
-            if let Some(value) = roles
-                .get(role)
-                .and_then(serde_json::Value::as_str)
-                .and_then(|value| u32::from_str_radix(value.trim_start_matches('#'), 16).ok())
-            {
-                *field = hex(value);
+            let color = crate::theme_palette::to_hex(crate::theme_palette::color(roles, role))
+                .and_then(|hex| u32::from_str_radix(&format!("{:f<9}", hex)[1..], 16).ok());
+            if let Some(value) = color {
+                *field = gpui_kit::rgba(value).into();
             }
         };
         set(&mut theme.background, "canvas");
@@ -404,6 +403,6 @@ impl Theme {
         set(&mut theme.sidebar_border, "sidebarBorder");
         set(&mut theme.secondary_label, "secondaryLabel");
         set(&mut theme.code_background, "codeBackground");
-        Some(theme)
+        theme
     }
 }
