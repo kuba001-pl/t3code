@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use super::paths;
 use crate::SharedState;
 use crate::vcs::driver::{self, Opts};
+use crate::vcs::writer::fold_latin_diacritics;
 
 const ICON_BACKGROUNDS: [&str; 15] = [
     "#dc2626", "#ea580c", "#d97706", "#16a34a", "#059669", "#0d9488", "#0891b2", "#0284c7",
@@ -16,17 +17,9 @@ const ICON_BACKGROUNDS: [&str; 15] = [
 const MAX_NAMED_FOLDER_ATTEMPTS: usize = 100;
 const PROJECT_TRACKED_FOLDERS_MAX: usize = 128;
 
-pub(crate) fn fold_latin(text: &str) -> String {
-    use icu_normalizer::DecomposingNormalizerBorrowed;
-    let nfd = DecomposingNormalizerBorrowed::new_nfd().normalize(text);
-    nfd.chars()
-        .filter(|c| !matches!(*c as u32, 0x0300..=0x036F))
-        .collect()
-}
-
 /// `newProjectFolderName`.
 pub fn new_project_folder_name(name: &str) -> String {
-    let lower = fold_latin(name).to_lowercase();
+    let lower = fold_latin_diacritics(name).to_lowercase();
     let mut slug = String::new();
     let mut dash = false;
     for c in lower.chars() {
@@ -125,7 +118,7 @@ fn dispatch_error(message: &str, cause_name: &str, cause_message: &str) -> Value
     })
 }
 
-async fn project_by_root(state: &SharedState, root: &str) -> Option<String> {
+pub(super) async fn project_by_root(state: &SharedState, root: &str) -> Option<String> {
     let root = root.to_owned();
     state
         .read(move |connection| {
@@ -198,6 +191,71 @@ pub fn scratch_root(db: &crate::persistence::Db) -> Option<String> {
         })
         .unwrap_or(false);
     Some(if known { target } else { root })
+}
+
+/// `folderForThread`: a new folder of the thread's own under the No project folder, or `None`
+/// for a project that is not No project.
+pub fn folder_for_thread(
+    db: &crate::persistence::Db,
+    project_id: &str,
+    thread_id: &str,
+    text: &str,
+) -> std::io::Result<Option<String>> {
+    let Some(root) = scratch_root(db) else {
+        return Ok(None);
+    };
+    let id = project_id.to_owned();
+    let workspace_root = db
+        .read(move |connection| crate::orchestration::runtime::read_project_row(connection, &id))
+        .ok()
+        .flatten()
+        .filter(|project| project["deletedAt"].is_null())
+        .and_then(|project| project["workspaceRoot"].as_str().map(str::to_owned));
+    if workspace_root.is_none_or(|own| paths::resolve(&[&own]) != paths::resolve(&[&root])) {
+        return Ok(None);
+    }
+    let date = crate::time::now_iso()[..10].to_owned();
+    let words = folder_words(text);
+    let id: String = thread_id
+        .to_lowercase()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    let folder_for = |part: &str| {
+        let name = [date.as_str(), &words, part]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        paths::join(&[&root, &name])
+    };
+    std::fs::create_dir_all(&root)?;
+    let full = folder_for(&id);
+    // Creating the folder claims its name; a racer moves on to the next one.
+    for attempt in 1.. {
+        let folder = match attempt {
+            1 => folder_for(&id[id.len().saturating_sub(8)..]),
+            2 => full.clone(),
+            _ => format!("{full}-{}", &uuid::Uuid::new_v4().to_string()[..8]),
+        };
+        match std::fs::create_dir(&folder) {
+            Ok(()) => return Ok(Some(folder)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+fn folder_words(text: &str) -> String {
+    let lower = fold_latin_diacritics(text).to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit()))
+        .filter(|word| !word.is_empty())
+        .take(5)
+        .collect();
+    let joined: String = words.join("-").chars().take(48).collect();
+    joined.trim_end_matches('-').to_owned()
 }
 
 /// `projects.ensureScratch`.
@@ -392,80 +450,6 @@ pub async fn create_new(state: &SharedState, name: &str) -> Result<Value, Value>
             ))
         }
     }
-}
-
-/// `projects.createFromThread` (`ThreadWorkspaceService.promote`).
-pub async fn create_from_thread(state: &SharedState, thread_id: &str) -> Result<Value, Value> {
-    let workspace_error = |reason: &str| dispatch_error(reason, "ThreadWorkspaceError", reason);
-    let id = thread_id.to_owned();
-    let thread = state
-        .read(move |connection| {
-            connection
-                .query_row(
-                    "SELECT project_id, title, json_extract(payload_json, '$.worktreePath') FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
-                    [id],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?)),
-                )
-                .map(Some)
-                .or_else(|e| if matches!(e, rusqlite::Error::QueryReturnedNoRows) { Ok(None) } else { Err(e) })
-        })
-        .await
-        .map_err(|_| workspace_error("Could not read the thread."))?;
-    let Some((project_id, title, worktree)) = thread else {
-        return Err(workspace_error("Thread not found."));
-    };
-    let project = project_row(state, &project_id).await;
-    let folder = worktree.or_else(|| {
-        project
-            .as_ref()
-            .and_then(|p| p["workspaceRoot"].as_str().map(str::to_owned))
-    });
-    let scratch_root = paths::resolve(&[&state.config.base_dir.to_string_lossy(), "scratch"]);
-    let scratch_available = driver::repository_root(&state.config.base_dir.to_string_lossy())
-        .await
-        .is_none();
-    let is_scratch = scratch_available
-        && project.as_ref().is_some_and(|p| {
-            p["workspaceRoot"].as_str().map(|r| paths::resolve(&[r])) == Some(scratch_root.clone())
-        });
-    let already = project
-        .as_ref()
-        .is_some_and(|p| p["workspaceRoot"].as_str() == folder.as_deref())
-        && !is_scratch;
-    let real = |p: &str| {
-        std::fs::canonicalize(p).map_or_else(|_| p.to_owned(), |r| r.to_string_lossy().into_owned())
-    };
-    let Some(folder) = folder.filter(|f| {
-        scratch_available
-            && real(&paths::dirname(f)) == real(&scratch_root)
-            && (is_scratch || already)
-    }) else {
-        return Err(workspace_error(
-            "Only a No project thread with its own folder can become a project.",
-        ));
-    };
-    let new_id = uuid::Uuid::new_v4().to_string();
-    let created = match project_by_root(state, &folder).await {
-        Some(existing) => existing,
-        None => state
-            .orchestrator
-            .mutate_project(json!({"type": "project.create", "commandId": format!("scratch-promotion-project:{new_id}"), "projectId": new_id, "title": title, "workspaceRoot": folder}))
-            .await
-            .map(|p| p["id"].as_str().unwrap_or(&new_id).to_owned())
-            .map_err(|_| workspace_error("Could not create the project."))?,
-    };
-    let command = json!({
-        "type": "thread.project.adopt-folder",
-        "commandId": format!("scratch-promotion:{}", uuid::Uuid::new_v4()),
-        "threadId": thread_id,
-        "projectId": created,
-    });
-    if state.orchestrator.dispatch_json(command).await.is_err() {
-        return Err(workspace_error(&format!(
-            "Could not move \"{title}\". Try again."
-        )));
-    }
-    Ok(json!({"projectId": created}))
 }
 
 fn folders_error(operation: &str, detail: String) -> Value {

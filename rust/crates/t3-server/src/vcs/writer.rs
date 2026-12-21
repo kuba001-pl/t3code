@@ -455,7 +455,7 @@ fn lowercase_conventional_description(subject: &str) -> String {
 }
 
 /// `foldLatinDiacritics`.
-fn fold_latin_diacritics(text: &str) -> String {
+pub(crate) fn fold_latin_diacritics(text: &str) -> String {
     let mut folded = String::new();
     for c in text.chars() {
         let replacement = match c {

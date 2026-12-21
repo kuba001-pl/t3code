@@ -521,7 +521,140 @@ fn tool_overrides_equal(left: Option<&Value>, right: Option<&Value>) -> bool {
     )
 }
 
-fn unfinished_work(connection: &Connection, thread_id: &str) -> Result<bool, Refusal> {
+/// `getWorkspaceMoveBlocker`'s answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveBlocker {
+    UnfinishedWork,
+    CheckpointCapture,
+}
+
+impl MoveBlocker {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::UnfinishedWork => "Finish or stop the thread's current work before moving it.",
+            Self::CheckpointCapture => {
+                "This thread is still saving a checkpoint. Try again after it finishes."
+            }
+        }
+    }
+}
+
+/// `getWorkspaceMoveBlocker`.
+pub fn workspace_move_blocker(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<Option<MoveBlocker>, Refusal> {
+    Ok(if unfinished_work(connection, thread_id)? {
+        Some(MoveBlocker::UnfinishedWork)
+    } else {
+        unsettled_capture(connection, thread_id)?.then_some(MoveBlocker::CheckpointCapture)
+    })
+}
+
+/// `hasUnsettledCheckpointCapture`.
+pub fn unsettled_capture(connection: &Connection, thread_id: &str) -> Result<bool, Refusal> {
+    connection
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox
+             WHERE thread_id = ?1 AND status IN ('pending', 'running')
+               AND effect_type = 'checkpoint.capture')",
+            [thread_id],
+            |row| row.get(0),
+        )
+        .map_err(sql)
+}
+
+/// `thread.workspace.move`'s checks; the answer is whether the thread's folder changes.
+fn check_workspace_move(
+    connection: &Connection,
+    cmd: &Cmd<'_>,
+    thread: &Value,
+) -> Result<bool, Refusal> {
+    let handoff = &thread["handoff"];
+    let label = str_field(handoff, "label").unwrap_or_default();
+    match str_field(handoff, "state") {
+        Some("departed") => {
+            return refuse(format!("This thread moved to {label}. Continue it there."));
+        }
+        Some("departing") => return refuse(format!("This thread is moving to {label}.")),
+        _ => {}
+    }
+    let worktree = or_null(thread, "worktreePath");
+    if thread["projectId"] != or_null(cmd.value, "expectedProjectId")
+        || worktree != or_null(cmd.value, "expectedWorktreePath")
+    {
+        return refuse("The thread's workspace changed. Try again.");
+    }
+    if !is_null(thread, "archivedAt") || thread["lineage"]["relationshipToParent"] == "subagent" {
+        return refuse("Only active threads outside a subagent session can change workspace.");
+    }
+    if str_field(handoff, "state") == Some("pending") {
+        return refuse("Cancel the current machine move before changing workspace.");
+    }
+    if let Some(blocker) = workspace_move_blocker(connection, cmd.thread_id)? {
+        return refuse(blocker.message());
+    }
+    let project_id = cmd.str("projectId").unwrap_or_default();
+    let Some(target) = super::runtime::read_project_row(connection, project_id)
+        .map_err(sql)?
+        .filter(|project| project["deletedAt"].is_null() && project["archivedAt"].is_null())
+    else {
+        return refuse("The destination project is unavailable.");
+    };
+    let cwd = cmd
+        .str("worktreePath")
+        .or_else(|| str_field(&target, "workspaceRoot"))
+        .unwrap_or_default();
+    if !std::path::Path::new(cwd).is_dir() {
+        return refuse(format!("The destination directory is unavailable: {cwd}"));
+    }
+    Ok(thread["projectId"] != project_id || worktree != or_null(cmd.value, "worktreePath"))
+}
+
+/// `dispatchThreadProjectAdoptFolder`: the thread joins the project that took over its folder.
+pub fn decide_adopt_folder(
+    connection: &Connection,
+    cmd: &Cmd<'_>,
+    now: &str,
+) -> Result<Plan, Refusal> {
+    let tid = cmd.thread_id;
+    let mut thread = load_thread(connection, tid)?;
+    if !is_null(&thread, "deletedAt") {
+        return refuse(format!("Thread {tid} is deleted."));
+    }
+    if unfinished_work(connection, tid)? {
+        return refuse(format!(
+            "Thread {tid} still has work in progress. Finish or stop it first."
+        ));
+    }
+    let project_id = cmd.str("projectId").unwrap_or_default();
+    let read = |id: &str| super::runtime::read_project_row(connection, id).map_err(sql);
+    let Some(target) = read(project_id)?.filter(|project| project["deletedAt"].is_null()) else {
+        return refuse(format!(
+            "Thread {tid} cannot move to missing project {project_id}."
+        ));
+    };
+    let current = read(str_field(&thread, "projectId").unwrap_or_default())?;
+    // The thread always lands in the project root, so the move must not change its folder.
+    let cwd = str_field(&thread, "worktreePath")
+        .or_else(|| str_field(current.as_ref()?, "workspaceRoot"));
+    let root = str_field(&target, "workspaceRoot");
+    if cwd != root {
+        return refuse(format!(
+            "Thread {tid} does not work in {}.",
+            root.unwrap_or_default()
+        ));
+    }
+    thread["projectId"] = json!(project_id);
+    thread["worktreePath"] = Value::Null;
+    thread["updatedAt"] = json!(now);
+    Ok(Plan {
+        events: vec![thread_event(tid, "thread.metadata-updated", now, thread)],
+        effects: Vec::new(),
+    })
+}
+
+pub fn unfinished_work(connection: &Connection, thread_id: &str) -> Result<bool, Refusal> {
     Ok(runs(connection, thread_id)?.iter().any(|run| {
         !matches!(
             run_status(run),
@@ -1036,10 +1169,13 @@ pub fn decide_thread_mutation_with(
             events.extend(cancel_message_request(connection, tid, request, now)?);
         }
     }
-    let workspace_changed = cmd.kind == "thread.metadata.update"
-        && cmd
+    let workspace_changed = match cmd.kind {
+        "thread.workspace.move" => check_workspace_move(connection, cmd, &thread)?,
+        "thread.metadata.update" => cmd
             .get("worktreePath")
-            .is_some_and(|path| *path != or_null(&thread, "worktreePath"));
+            .is_some_and(|path| *path != or_null(&thread, "worktreePath")),
+        _ => false,
+    };
     let tool_overrides_changed = cmd.kind == "thread.tool-overrides.set"
         && !tool_overrides_equal(cmd.get("toolOverrides"), thread.get("toolOverrides"));
     let mut selection_sessions = Vec::new();
@@ -1083,6 +1219,8 @@ pub fn decide_thread_mutation_with(
         "thread.archive" | "thread.settle" => true,
         // Agent sessions cannot switch runtime mode in place.
         "thread.runtime-mode.set" => true,
+        // A repaired project folder keeps the thread's path, but its sessions run in the old one.
+        "thread.workspace.move" => true,
         _ => workspace_changed || tool_overrides_changed,
     };
     let sessions = if detaching {
@@ -1399,6 +1537,16 @@ pub fn decide_thread_mutation_with(
             t["updatedAt"] = json!(now);
             "thread.metadata-updated"
         }
+        "thread.workspace.move" => {
+            t["projectId"] = or_null(cmd.value, "projectId");
+            t["worktreePath"] = or_null(cmd.value, "worktreePath");
+            if workspace_changed {
+                t["branch"] = Value::Null;
+                t["branchPullRequest"] = Value::Null;
+                t["updatedAt"] = json!(now);
+            }
+            "thread.metadata-updated"
+        }
         "thread.title.regeneration.complete" => {
             let request_id = cmd.str("requestId").unwrap_or_default();
             if str_field(&thread["titleRegeneration"], "requestId") == Some(request_id) {
@@ -1510,6 +1658,7 @@ pub fn decide_thread_mutation_with(
         let reason = match cmd.kind {
             "thread.archive" => "Thread archived.",
             "thread.settle" => "Thread settled.",
+            "thread.workspace.move" => "Workspace changed.",
             _ if workspace_changed => "Workspace changed.",
             "thread.runtime-mode.set" => "Runtime mode changed.",
             "thread.tool-overrides.set" => "Tools changed.",

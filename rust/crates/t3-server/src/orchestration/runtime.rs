@@ -139,6 +139,40 @@ impl Orchestrator {
         read_settings(&self.engine.config.settings_path())
     }
 
+    /// A No project thread works in a folder of its own, made before the thread exists.
+    async fn use_scratch_folder(
+        &self,
+        launch: &mut ThreadLaunch,
+        thread_id: &str,
+    ) -> Result<(), CommitError> {
+        let (db, project, thread) = (
+            self.engine.db.clone(),
+            launch.project_id.clone(),
+            thread_id.to_owned(),
+        );
+        let text = launch
+            .initial_message
+            .as_ref()
+            .map_or_else(|| launch.title.clone(), |message| message.text.clone());
+        let folder = tokio::task::spawn_blocking(move || {
+            crate::workspace::projects::folder_for_thread(&db, project.as_str(), &thread, &text)
+        })
+        .await
+        .map_err(|error| CommitError::Storage(error.to_string()))?
+        .map_err(|_| {
+            CommitError::Storage(
+                "Failed to create the folder for threads without a project.".into(),
+            )
+        })?;
+        if let Some(worktree_path) = folder {
+            launch.workspace_strategy = WorkspaceStrategy::ExistingWorktree {
+                worktree_path,
+                branch: None,
+            };
+        }
+        Ok(())
+    }
+
     /// `orchestration.launchThread`: commit the thread with its first run, answer with the
     /// projection, then prepare the workspace and release the run in the background.
     pub async fn launch(self: &Arc<Self>, launch: ThreadLaunch) -> Result<Launched, CommitError> {
@@ -164,6 +198,7 @@ impl Orchestrator {
                 )
             });
         let settings = self.settings();
+        let mut launch = launch;
         let had_receipt = {
             let command_id = launch.command_id.clone();
             self.engine
@@ -180,6 +215,9 @@ impl Orchestrator {
                 .await
                 .map_err(CommitError::from)?
         };
+        if !had_receipt && matches!(launch.workspace_strategy, WorkspaceStrategy::Root { .. }) {
+            self.use_scratch_folder(&mut launch, &thread_id).await?;
+        }
         let decided_thread = thread_id.clone();
         let launch_input = launch.clone();
         let created = self
@@ -415,6 +453,9 @@ impl Orchestrator {
                     "queued-run.edit" => mutations::decide_queued_edit(connection, &cmd, &now),
                     "queue.resume" | "queued-run.start" => {
                         mutations::decide_queue_resume(connection, &cmd, &now)
+                    }
+                    "thread.project.adopt-folder" => {
+                        mutations::decide_adopt_folder(connection, &cmd, &now)
                     }
                     "thread.stop" => commands::decide_thread_stop(
                         connection,
@@ -1181,14 +1222,8 @@ impl Orchestrator {
             .to_owned();
         // `ProjectOperationError` for `normalize-workspace`, around the root's own failure.
         let root_failure = |error: crate::workspace::paths::RootError| {
-            (
-                "Failed to mutate project.".to_owned(),
-                Some(json!({
-                    "name": "ProjectOperationError",
-                    "message": format!("Project operation 'normalize-workspace' failed for {project_id}."),
-                    "cause": error.defect(),
-                })),
-            )
+            let failure = ProjectFailure::Root(error.defect());
+            (failure.message(), failure.cause(&project_id))
         };
         let mut mutation = mutation;
         if kind == "project.create" {
@@ -1273,6 +1308,7 @@ const MUTATIONS: &[&str] = &[
     "thread.tool-overrides.set",
     "thread.mark-unread",
     "thread.metadata.update",
+    "thread.workspace.move",
     "thread.pull-request.link",
     "thread.pull-request.unlink",
     "thread.issue.link",
@@ -1358,6 +1394,8 @@ const SERVER_COMMANDS: &[&str] = &[
     "thread.guest-share.open",
     "thread.guest-share.redeem",
     "thread.guest-message.submit",
+    "thread.workspace.move",
+    "thread.project.adopt-folder",
 ];
 
 fn take_delegated_stop(plan: &mut Plan) -> Option<Effect> {
@@ -1491,6 +1529,8 @@ pub enum ProjectFailure {
     },
     /// `ProjectNotEmptyError`, naming the project.
     NotEmpty(String),
+    /// `ProjectOperationError` for `normalize-workspace`, with the root's own failure.
+    Root(Value),
     /// `ProjectOperationError`.
     Failed,
 }
@@ -1521,6 +1561,13 @@ impl ProjectFailure {
                 "ProjectNotEmptyError",
                 format!("Project {project_id} is not empty."),
             ),
+            Self::Root(cause) => {
+                return Some(json!({
+                    "name": "ProjectOperationError",
+                    "message": format!("Project operation 'normalize-workspace' failed for {project_id}."),
+                    "cause": cause,
+                }));
+            }
             Self::Failed => return None,
         };
         Some(json!({"name": name, "message": message}))

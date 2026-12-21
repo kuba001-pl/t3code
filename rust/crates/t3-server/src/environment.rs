@@ -165,7 +165,7 @@ fn machine_kind() -> Option<&'static str> {
 /// sessionKeyPairing (no DPoP), storageCleanup, storageCleanupRun, projectWorktreeCleanup and
 /// settledWorktreeCleanup (worktree and file rules are not applied), hostPressure
 /// off Linux, usageLimitSources, providerWorkspaceSnapshotsOnDemand, modelCatalogRefresh,
-/// threadWorkspaceMoves, pullRequestStackActions, previewTunnelSetting, serverBrowser, environmentName
+/// pullRequestStackActions, previewTunnelSetting, serverBrowser, environmentName
 /// (read only at startup), voice, linked environments,
 /// mcpHostedApproval.
 fn capabilities() -> Value {
@@ -223,6 +223,7 @@ fn capabilities() -> Value {
         "threadPullRequestLinking",
         "serverResolvedCommandContext",
         "threadStop",
+        "threadWorkspaceMoves",
         "environmentIcon",
         "projectCloneTracking",
         "projectOrganization",

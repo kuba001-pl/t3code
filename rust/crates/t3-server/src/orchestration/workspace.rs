@@ -1421,6 +1421,13 @@ impl Orchestrator {
         let Ok((Some((root, title)), accepted)) = read else {
             return Ok(());
         };
+        // `launch` runs a No project thread in a folder of its own.
+        if crate::workspace::projects::scratch_root(&self.engine.db)
+            .is_some_and(|scratch| crate::workspace::paths::resolve(&[&root]) == scratch)
+        {
+            launch.workspace_strategy = WorkspaceStrategy::Root { branch: None };
+            return Ok(());
+        }
         let repository = driver::repository_root(&root).await;
         if client && repository.is_none() && !chose_repositories {
             // A person's worktree request in a plain folder runs in the folder.
