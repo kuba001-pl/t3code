@@ -72,6 +72,7 @@ actions!(
         CloseRightPanelSurface,
         ToggleDiff,
         TogglePalette,
+        NewThread,
         NewLocalThread,
         NewScratchThread,
         SettleThread,
@@ -232,6 +233,7 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             assets::load_fonts(cx);
+            dialog::init(cx);
             set_appearance_mode(
                 match std::env::var("T3_DESKTOP_THEME").as_deref() {
                     Ok("light") => AppearanceMode::Light,

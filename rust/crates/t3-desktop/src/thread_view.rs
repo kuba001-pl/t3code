@@ -7,7 +7,6 @@
 
 use std::collections::HashSet;
 
-use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AnyView, App, Context, ElementId, Entity, FontWeight, InteractiveElement,
@@ -776,7 +775,7 @@ fn render_row(
                         },
                     )))
                     .into_any_element(),
-                px(8.),
+                px(6.),
             )
         }
         Row::Entry(item) => {
@@ -939,9 +938,11 @@ fn render_row(
             )
         }
     };
+    // `TimelineListFooter`: the last row ends 24px above the composer.
+    let last = ix + 1 == model.rows().len();
     content_lane(content)
         .when(ix == 0, |lane| lane.pt(px(24.)))
-        .pb(bottom)
+        .pb(bottom + if last { px(24.) } else { px(0.) })
         .into_any_element()
 }
 
@@ -964,12 +965,11 @@ fn user_message(item: &TurnItem, session: &Session, theme: &Theme) -> AnyElement
                 .line_height(BODY_LINE)
                 .text_color(theme.foreground)
                 .child(
-                    TextView::markdown(
+                    chat_markdown(
                         ElementId::Name(format!("user-{}", item.base.id).into()),
                         crate::chips::message_markdown(text, session),
+                        theme,
                     )
-                    .style(chat_markdown_style(theme))
-                    .inline_code_style(inline_code_style(theme))
                     .markdown_extensions(crate::code_block::message_extensions()),
                 ),
         )
@@ -987,9 +987,46 @@ pub fn blockquote_style(theme: &Theme) -> StyleRefinement {
         .text_color(ink)
 }
 
-/// `ChatMarkdown` typography: 14px body with 10.4px paragraph gaps, 18px semibold `h2`,
-/// borderless tables with a semibold header, 13px code blocks.
-pub fn chat_markdown_style(theme: &Theme) -> TextViewStyle {
+/// `.chat-markdown` block margins: `p, ul, ol, pre, table { margin: 0.65rem 0 }` and
+/// `h1..h6 { margin: 1.25rem 0 0.5rem }`, collapsing. The text view only puts gaps below blocks,
+/// so a heading's 20px top margin becomes the paragraph gap above it plus this.
+const PARAGRAPH_GAP: f32 = 10.4;
+const HEADING_TOP: f32 = 20. - PARAGRAPH_GAP;
+
+/// Whether `text` opens with an ATX heading, whose top margin `.chat-markdown > :first-child`
+/// drops.
+fn starts_with_heading(text: &str) -> bool {
+    let line = text.trim_start_matches(['\n', '\r']);
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    let hashes = line[indent..].len() - line[indent..].trim_start_matches('#').len();
+    indent < 4
+        && (1..=6).contains(&hashes)
+        && line[indent + hashes..]
+            .chars()
+            .next()
+            .is_none_or(|c| c == ' ' || c == '\t' || c == '\n')
+}
+
+/// `ChatMarkdown`: the chat's markdown view (assistant and user messages, file previews, issue
+/// bodies) with its typography, inline code and quotes. Callers add extensions and actions.
+pub fn chat_markdown(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    theme: &Theme,
+) -> gpui_kit::base::TextView {
+    let text = text.into();
+    let first_heading = starts_with_heading(&text);
+    gpui_kit::base::TextView::markdown(id, text)
+        .style(chat_markdown_style(theme))
+        .inline_code_style(inline_code_style(theme))
+        .blockquote_style(blockquote_style(theme))
+        .when(first_heading, |view| view.mt(px(-HEADING_TOP)))
+}
+
+/// `ChatMarkdown` typography: 14px body with 10.4px paragraph gaps, semibold headings at
+/// `line-height: 1.3`, borderless tables with a semibold header, 13px code blocks. Built on
+/// the colours `Theme::apply` gives the component theme, as the kit's own text view is.
+pub fn chat_markdown_style(theme: &Theme) -> gpui_kit::base::TextViewStyle {
     // Cells pad 12px on both sides but the web's first and last columns sit flush with the text
     // column (`th:first-child { padding-left: 0 }`): the table hangs 12px out on each side.
     let mut table = StyleRefinement::default()
@@ -1002,15 +1039,18 @@ pub fn chat_markdown_style(theme: &Theme) -> TextViewStyle {
     table.border_color = Some(table_rule(theme));
     table.border_widths.left = Some(px(0.).into());
     table.border_widths.right = Some(px(0.).into());
-    // Header cells pad 8.8px vertically, body cells 7.2px.
+    // Header cells pad 8.8px vertically, body cells 7.2px; the collapsed rule under the header
+    // takes half its width from each side, so the header row is 0.5px shorter.
     let table_head = StyleRefinement::default()
-        .py(px(1.6))
+        .py(px(1.35))
         .bg(gpui_kit::transparent_black())
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.foreground.opacity(0.9));
     // No column rules: the web draws only row rules.
+    // The kit sets tables a step smaller than the body; the web keeps them at 14px.
     let table_cell = StyleRefinement::default()
         .py(px(7.2))
+        .text_size(px(14.))
         .border_color(gpui_kit::transparent_black());
     let code_block = StyleRefinement::default()
         .bg(theme.code_background)
@@ -1019,18 +1059,40 @@ pub fn chat_markdown_style(theme: &Theme) -> TextViewStyle {
         .text_size(px(13.))
         .line_height(px(17.875))
         .font_family(MONO_FONT);
-    TextViewStyle::default()
-        .paragraph_gap(gpui_kit::rems(0.65))
-        .heading_font_size(|level, _| match level {
-            1 => px(20.),
-            2 => px(18.),
-            3 => px(16.),
-            _ => px(14.),
+    let heading_color = theme.foreground;
+    let muted = theme.muted_foreground;
+    gpui_kit::base::TextViewStyle::default()
+        .with_foreground(theme.foreground)
+        .with_muted_foreground(theme.muted_foreground)
+        .with_link(theme.info_foreground)
+        .with_link_hover(theme.info_foreground)
+        .with_selection(crate::theme::selection())
+        .with_code_background(theme.code_background)
+        .with_border(table_rule(theme))
+        .with_inline_code(gpui_kit::HighlightStyle {
+            background_color: Some(theme.accent),
+            ..Default::default()
         })
-        .code_block(code_block)
-        .table(table)
-        .table_head(table_head)
-        .table_cell(table_cell)
+        .with_paragraph_gap(gpui_kit::rems(PARAGRAPH_GAP / 16.))
+        .with_heading(move |level| {
+            let size = match level {
+                1 => 20.,
+                2 => 18.,
+                3 => 16.,
+                _ => 14.,
+            };
+            StyleRefinement::default()
+                .text_size(px(size))
+                .line_height(gpui_kit::relative(1.3))
+                .pt(px(HEADING_TOP))
+                .pb(px(PARAGRAPH_GAP))
+                .text_color(if level >= 6 { muted } else { heading_color })
+        })
+        .with_code_block(code_block)
+        .with_table(table)
+        .with_table_head(table_head)
+        .with_table_cell(table_cell)
+        .with_dark(theme.is_dark())
 }
 
 /// `color-mix(in srgb, var(--contrast-border) 60%, transparent)`; the text view draws its row
@@ -1060,12 +1122,13 @@ fn assistant_message(item: &TurnItem, terminal: bool, theme: &Theme) -> AnyEleme
         .line_height(BODY_LINE)
         .text_color(theme.foreground.opacity(0.9))
         .child(
-            TextView::markdown(ElementId::Name(item.base.id.clone().into()), text.clone())
-                .style(chat_markdown_style(theme))
-                .inline_code_style(inline_code_style(theme))
-                .blockquote_style(blockquote_style(theme))
-                .markdown_extensions(crate::code_block::extensions())
-                .table_actions(crate::table_copy::actions),
+            chat_markdown(
+                ElementId::Name(item.base.id.clone().into()),
+                text.clone(),
+                theme,
+            )
+            .markdown_extensions(crate::code_block::extensions())
+            .table_actions(crate::table_copy::actions),
         )
         // The footer (copy, fork, reply, time) shows on hover; its row keeps its space.
         .when(terminal, |message| {
@@ -1130,8 +1193,10 @@ fn toggle_line(
         .flex()
         .items_center()
         .gap_1()
-        .h(px(23.))
+        // `text-sm leading-relaxed`.
+        .h(BODY_LINE)
         .text_sm()
+        .line_height(BODY_LINE)
         .text_color(theme.muted_foreground)
         .cursor_pointer()
         .child(label)

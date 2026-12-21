@@ -47,6 +47,8 @@ pub struct Sidebar {
     /// Linked issues' live states for the row badges (`useSidebarLinkedIssueState`), by
     /// `tracker host scope key`; `None` while the read is in flight or failed.
     issue_states: std::collections::HashMap<String, Option<Value>>,
+    /// The header's toggle, focused when the mobile sheet opens (the sheet's first tab stop).
+    pub toggle_focus: gpui_kit::FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -78,6 +80,7 @@ impl Sidebar {
         ];
         let seen = session_key(session.read(cx));
         Self {
+            toggle_focus: cx.focus_handle(),
             session,
             search,
             settled_open: false,
@@ -95,7 +98,7 @@ impl Sidebar {
         }
     }
 
-    fn header(&self, theme: &Theme) -> impl IntoElement {
+    fn header(&self, theme: &Theme, mobile: bool) -> impl IntoElement {
         // Debug builds wear the web app's "Dev" stage art (`SidebarStageBackdrop.tsx`), as the
         // web app's dev builds do; release builds draw the plain header.
         let backdrop = cfg!(debug_assertions);
@@ -119,17 +122,25 @@ impl Sidebar {
             .h(TOPBAR_HEIGHT)
             .pr_3()
             .when(backdrop, |header| {
+                // `SidebarStageBackdrop` slices its art from the left (`xMinYMin slice`), so a
+                // wider sidebar shows more of it: the art is 2000px wide and clipped here.
                 header.child(
-                    gpui_kit::img(if theme.is_dark() {
-                        "images/stage-dev-dark.png"
-                    } else {
-                        "images/stage-dev-light.png"
-                    })
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .w(px(255.33))
-                    .h(px(80.)),
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(80.))
+                        .overflow_hidden()
+                        .child(
+                            gpui_kit::img(if theme.is_dark() {
+                                "images/stage-dev-dark.png"
+                            } else {
+                                "images/stage-dev-light.png"
+                            })
+                            .w(px(2000.))
+                            .h(px(80.)),
+                        ),
                 )
             })
             .child(
@@ -143,26 +154,38 @@ impl Sidebar {
                     .rounded(ROW_RADIUS)
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
+                    .track_focus(&self.toggle_focus)
+                    .focus_visible(move |style| {
+                        let mut ring = crate::dialog::focus_ring(theme);
+                        // On the stage art the control is `variant="media-navigation"`: a white ring.
+                        if backdrop {
+                            ring.color = gpui_kit::white();
+                        }
+                        style.shadow(vec![ring])
+                    })
                     .child(icon("panel-left-close", px(16.), control))
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSidebar), cx)),
             )
-            .child(
-                div()
-                    .ml(px(4.))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(
-                        svg()
-                            .path("icons/t3-wordmark.svg")
-                            .w(px(16.6))
-                            .h(px(10.))
-                            .text_color(brand),
-                    )
-                    .child(div().text_color(brand_muted).child("Code")),
-            )
+            // `SidebarBrand` is `hidden md:flex`.
+            .when(!mobile, |header| {
+                header.child(
+                    div()
+                        .ml(px(4.))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(
+                            svg()
+                                .path("icons/t3-wordmark.svg")
+                                .w(px(16.6))
+                                .h(px(10.))
+                                .text_color(brand),
+                        )
+                        .child(div().text_color(brand_muted).child("Code")),
+                )
+            })
     }
 
     fn search_row(&self, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {
@@ -215,15 +238,16 @@ impl Sidebar {
                         row.child(icon_button("projects", "folder"))
                     })
                     .child(
-                        icon_button("new-thread", "square-pen").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.session.update(cx, |session, cx| {
-                                    if let Some(project) = session.current_project(cx) {
-                                        session.start_draft(project, cx);
-                                    }
-                                });
+                        // `handleNewThread`: what `chat.new` does; Shift keeps the current project.
+                        icon_button("new-thread", "square-pen").on_click(
+                            |event: &gpui_kit::ClickEvent, window, cx| {
+                                if event.modifiers().shift {
+                                    window.dispatch_action(Box::new(crate::NewLocalThread), cx);
+                                } else {
+                                    window.dispatch_action(Box::new(crate::NewThread), cx);
+                                }
                             },
-                        )),
+                        ),
                     ),
             )
     }
@@ -237,7 +261,9 @@ impl Sidebar {
         theme: &Theme,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let active = session.selection == Selection::Thread(thread.id.clone());
+        // Only the chat route marks its thread (the PR and issues pages select none).
+        let active = session.selection == Selection::Thread(thread.id.clone())
+            && session.page == crate::session::Page::Chat;
         let indicator = ThreadIndicator::of(thread);
         let status = indicator_style(indicator, theme);
         // `shouldRecedeThreadListRow`: busy rows, and read rows with nothing new (an approval
@@ -446,7 +472,9 @@ impl Sidebar {
         theme: &Theme,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let active = session.selection == Selection::Thread(thread.id.clone());
+        // Only the chat route marks its thread (the PR and issues pages select none).
+        let active = session.selection == Selection::Thread(thread.id.clone())
+            && session.page == crate::session::Page::Chat;
         let hovered = self.hovered.as_ref() == Some(&thread.id);
         let lit = active || hovered;
         let project = session
@@ -1277,11 +1305,15 @@ impl Render for Sidebar {
             .flex_col()
             .w(crate::theme::sidebar_width(window))
             .h_full()
-            .bg(theme.sidebar)
+            .bg(if crate::theme::is_mobile(window) {
+                crate::theme::sidebar_sheet_surface(&theme)
+            } else {
+                theme.sidebar
+            })
             .text_color(theme.sidebar_foreground)
             .border_r_1()
             .border_color(theme.sidebar_border)
-            .child(self.header(&theme))
+            .child(self.header(&theme, crate::theme::is_mobile(window)))
             .child(self.search_row(&theme, cx))
             .child(div().h(px(8.)).flex_none())
             .child(list)

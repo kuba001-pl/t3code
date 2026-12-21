@@ -2,6 +2,7 @@
 //! navigation with search (`SettingsSidebarNav`), the breadcrumb header and the pages.
 
 mod pages;
+pub use pages::scheduled_automation;
 pub mod store;
 pub mod widgets;
 

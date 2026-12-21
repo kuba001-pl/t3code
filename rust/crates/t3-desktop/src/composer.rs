@@ -1928,7 +1928,8 @@ impl Render for Composer {
                 .when_else(
                     has_text && can_send,
                     |button| button.cursor_pointer().hover(move |style| style.bg(hover)),
-                    |button| button.opacity(0.5),
+                    // `disabled:opacity-64`.
+                    |button| button.opacity(0.64),
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
                 .child(icon("arrow-up", px(14.), theme.primary_foreground))

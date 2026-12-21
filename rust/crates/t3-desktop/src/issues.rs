@@ -17,7 +17,6 @@ use std::time::Duration;
 use gpui_kit::Focusable as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::text::TextView;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext, ClickEvent, Context, ElementId, Entity, FocusHandle, FontWeight, Hsla,
@@ -1427,10 +1426,7 @@ pub(crate) fn markdown(id: impl Into<ElementId>, text: &str, theme: &Theme) -> A
         .line_height(px(23.))
         .text_color(theme.foreground.opacity(0.9))
         .child(
-            TextView::markdown(id.into(), text.to_owned())
-                .style(crate::thread_view::chat_markdown_style(theme))
-                .inline_code_style(crate::thread_view::inline_code_style(theme))
-                .blockquote_style(crate::thread_view::blockquote_style(theme))
+            crate::thread_view::chat_markdown(id.into(), text.to_owned(), theme)
                 .markdown_extensions(crate::code_block::extensions())
                 .table_actions(crate::table_copy::actions),
         )

@@ -514,68 +514,67 @@ impl Render for WelcomeView {
         }
         let lists_agents = !groups.first_class.is_empty() || !groups.found.is_empty();
         let trigger_hover = theme.foreground;
-        let trigger = div()
-            .id("welcome-more")
-            .group("welcome-more")
-            .flex()
-            .items_center()
-            .gap_3()
-            .min_h(px(40.))
-            .w_full()
-            .rounded(px(6.))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.more_open = Some(!more_open);
-                cx.notify();
-            }))
-            .child(row_icon(icon("plus", px(16.), theme.muted_foreground)))
-            .child(
-                div()
-                    .text_sm()
-                    .line_height(px(20.))
-                    .text_color(if lists_agents {
-                        theme.muted_foreground
-                    } else {
-                        theme.foreground
-                    })
-                    .group_hover("welcome-more", move |style| style.text_color(trigger_hover))
-                    .child(if lists_agents {
-                        "Add more agents"
-                    } else {
-                        "Set up an agent"
-                    }),
-            )
-            .when(!more_open, |trigger| {
-                // `opacity-60 grayscale`: GPUI has no CSS filter, so colour marks keep their hue.
-                trigger.child(
+        let trigger =
+            div()
+                .id("welcome-more")
+                .group("welcome-more")
+                .flex()
+                .items_center()
+                .gap_3()
+                .min_h(px(40.))
+                .w_full()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.more_open = Some(!more_open);
+                    cx.notify();
+                }))
+                .child(row_icon(icon("plus", px(16.), theme.muted_foreground)))
+                .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .opacity(0.6)
-                        .children(
-                            groups
-                                .available
-                                .iter()
-                                .take(6)
-                                .map(|p| driver_icon(&p.driver, px(14.), &theme)),
-                        )
-                        .child(driver_icon("acpRegistry", px(14.), &theme)),
+                        .text_sm()
+                        .line_height(px(20.))
+                        .text_color(if lists_agents {
+                            theme.muted_foreground
+                        } else {
+                            theme.foreground
+                        })
+                        .group_hover("welcome-more", move |style| style.text_color(trigger_hover))
+                        .child(if lists_agents {
+                            "Add more agents"
+                        } else {
+                            "Set up an agent"
+                        }),
                 )
-            })
-            .child(div().flex_1())
-            .child(
-                icon(
-                    if more_open {
-                        "chevron-up"
-                    } else {
-                        "chevron-down"
-                    },
-                    px(16.),
-                    theme.muted_foreground,
-                )
-                .flex_none(),
-            );
+                .when(!more_open, |trigger| {
+                    // `opacity-60 grayscale`.
+                    trigger.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .opacity(0.6)
+                            .children(
+                                groups.available.iter().take(6).map(|p| {
+                                    crate::ui::driver_icon_gray(&p.driver, px(14.), &theme)
+                                }),
+                            )
+                            .child(crate::ui::driver_icon_gray("acpRegistry", px(14.), &theme)),
+                    )
+                })
+                .child(div().flex_1())
+                .child(
+                    icon(
+                        if more_open {
+                            "chevron-up"
+                        } else {
+                            "chevron-down"
+                        },
+                        px(16.),
+                        theme.muted_foreground,
+                    )
+                    .flex_none(),
+                );
         rows.push(trigger.into_any_element());
         if more_open {
             let cells: Vec<AnyElement> = groups

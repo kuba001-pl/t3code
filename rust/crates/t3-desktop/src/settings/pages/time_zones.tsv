@@ -1,0 +1,597 @@
+Africa/Abidjan	GMT	GMT	GMT	0	0
+Africa/Accra	GMT	GMT	GMT	0	0
+Africa/Addis_Ababa	Ethiopia Time	GMT+3	GMT+3	180	180
+Africa/Algiers	Algeria Time	GMT+1	GMT+1	60	60
+Africa/Asmara	Eritrea Time	GMT+3	GMT+3	180	180
+Africa/Asmera	Eritrea Time	GMT+3	GMT+3	180	180
+Africa/Bamako	GMT	GMT	GMT	0	0
+Africa/Bangui	Central African Republic Time	GMT+1	GMT+1	60	60
+Africa/Banjul	GMT	GMT	GMT	0	0
+Africa/Bissau	GMT	GMT	GMT	0	0
+Africa/Blantyre	Malawi Time	GMT+2	GMT+2	120	120
+Africa/Brazzaville	Congo - Brazzaville Time	GMT+1	GMT+1	60	60
+Africa/Bujumbura	Burundi Time	GMT+2	GMT+2	120	120
+Africa/Cairo	Egypt Time	GMT+2	GMT+3	120	180
+Africa/Casablanca	Morocco Time	GMT+1	GMT+1	60	60
+Africa/Ceuta	Ceuta Time	GMT+1	GMT+2	60	120
+Africa/Conakry	GMT	GMT	GMT	0	0
+Africa/Dakar	GMT	GMT	GMT	0	0
+Africa/Dar_es_Salaam	Tanzania Time	GMT+3	GMT+3	180	180
+Africa/Djibouti	Djibouti Time	GMT+3	GMT+3	180	180
+Africa/Douala	Cameroon Time	GMT+1	GMT+1	60	60
+Africa/El_Aaiun	Western Sahara Time	GMT+1	GMT+1	60	60
+Africa/Freetown	GMT	GMT	GMT	0	0
+Africa/Gaborone	Botswana Time	GMT+2	GMT+2	120	120
+Africa/Harare	Zimbabwe Time	GMT+2	GMT+2	120	120
+Africa/Johannesburg	South Africa Time	GMT+2	GMT+2	120	120
+Africa/Juba	South Sudan Time	GMT+2	GMT+2	120	120
+Africa/Kampala	Uganda Time	GMT+3	GMT+3	180	180
+Africa/Khartoum	Sudan Time	GMT+2	GMT+2	120	120
+Africa/Kigali	Rwanda Time	GMT+2	GMT+2	120	120
+Africa/Kinshasa	Kinshasa Time	GMT+1	GMT+1	60	60
+Africa/Lagos	Nigeria Time	GMT+1	GMT+1	60	60
+Africa/Libreville	Gabon Time	GMT+1	GMT+1	60	60
+Africa/Lome	GMT	GMT	GMT	0	0
+Africa/Luanda	Angola Time	GMT+1	GMT+1	60	60
+Africa/Lubumbashi	Lubumbashi Time	GMT+2	GMT+2	120	120
+Africa/Lusaka	Zambia Time	GMT+2	GMT+2	120	120
+Africa/Malabo	Equatorial Guinea Time	GMT+1	GMT+1	60	60
+Africa/Maputo	Mozambique Time	GMT+2	GMT+2	120	120
+Africa/Maseru	Lesotho Time	GMT+2	GMT+2	120	120
+Africa/Mbabane	Eswatini Time	GMT+2	GMT+2	120	120
+Africa/Mogadishu	Somalia Time	GMT+3	GMT+3	180	180
+Africa/Monrovia	GMT	GMT	GMT	0	0
+Africa/Nairobi	Kenya Time	GMT+3	GMT+3	180	180
+Africa/Ndjamena	Chad Time	GMT+1	GMT+1	60	60
+Africa/Niamey	Niger Time	GMT+1	GMT+1	60	60
+Africa/Nouakchott	GMT	GMT	GMT	0	0
+Africa/Ouagadougou	GMT	GMT	GMT	0	0
+Africa/Porto-Novo	Benin Time	GMT+1	GMT+1	60	60
+Africa/Sao_Tome	GMT	GMT	GMT	0	0
+Africa/Timbuktu	GMT	GMT	GMT	0	0
+Africa/Tripoli	Libya Time	GMT+2	GMT+2	120	120
+Africa/Tunis	Tunisia Time	GMT+1	GMT+1	60	60
+Africa/Windhoek	Namibia Time	GMT+2	GMT+2	120	120
+America/Adak	HAT	HAST	HADT	-600	-540
+America/Anchorage	AKT	AKST	AKDT	-540	-480
+America/Anguilla	AST	AST	AST	-240	-240
+America/Antigua	AST	AST	AST	-240	-240
+America/Araguaina	Araguaína Time	GMT-3	GMT-3	-180	-180
+America/Argentina/Buenos_Aires	Buenos Aires Time	GMT-3	GMT-3	-180	-180
+America/Argentina/Catamarca	Catamarca Time	GMT-3	GMT-3	-180	-180
+America/Argentina/ComodRivadavia	Catamarca Time	GMT-3	GMT-3	-180	-180
+America/Argentina/Cordoba	Córdoba Time	GMT-3	GMT-3	-180	-180
+America/Argentina/Jujuy	Jujuy Time	GMT-3	GMT-3	-180	-180
+America/Argentina/La_Rioja	La Rioja Time	GMT-3	GMT-3	-180	-180
+America/Argentina/Mendoza	Mendoza Time	GMT-3	GMT-3	-180	-180
+America/Argentina/Rio_Gallegos	Río Gallegos Time	GMT-3	GMT-3	-180	-180
+America/Argentina/Salta	Salta Time	GMT-3	GMT-3	-180	-180
+America/Argentina/San_Juan	San Juan Time	GMT-3	GMT-3	-180	-180
+America/Argentina/San_Luis	San Luis Time	GMT-3	GMT-3	-180	-180
+America/Argentina/Tucuman	Tucumán Time	GMT-3	GMT-3	-180	-180
+America/Argentina/Ushuaia	Ushuaia Time	GMT-3	GMT-3	-180	-180
+America/Aruba	AST	AST	AST	-240	-240
+America/Asuncion	Paraguay Time	GMT-3	GMT-3	-180	-180
+America/Atikokan	EST	EST	EST	-300	-300
+America/Atka	HAT	HAST	HADT	-600	-540
+America/Bahia	Bahia Time	GMT-3	GMT-3	-180	-180
+America/Bahia_Banderas	CST	CST	CST	-360	-360
+America/Barbados	AST	AST	AST	-240	-240
+America/Belem	Belém Time	GMT-3	GMT-3	-180	-180
+America/Belize	CST	CST	CST	-360	-360
+America/Blanc-Sablon	AST	AST	AST	-240	-240
+America/Boa_Vista	Boa Vista Time	GMT-4	GMT-4	-240	-240
+America/Bogota	Colombia Time	GMT-5	GMT-5	-300	-300
+America/Boise	MT	MST	MDT	-420	-360
+America/Buenos_Aires	Buenos Aires Time	GMT-3	GMT-3	-180	-180
+America/Cambridge_Bay	MT	MST	MDT	-420	-360
+America/Campo_Grande	Campo Grande Time	GMT-4	GMT-4	-240	-240
+America/Cancun	EST	EST	EST	-300	-300
+America/Caracas	Venezuela Time	GMT-4	GMT-4	-240	-240
+America/Catamarca	Catamarca Time	GMT-3	GMT-3	-180	-180
+America/Cayenne	French Guiana Time	GMT-3	GMT-3	-180	-180
+America/Cayman	EST	EST	EST	-300	-300
+America/Chicago	CT	CST	CDT	-360	-300
+America/Chihuahua	CST	CST	CST	-360	-360
+America/Ciudad_Juarez	MT	MST	MDT	-420	-360
+America/Coral_Harbour	EST	EST	EST	-300	-300
+America/Cordoba	Córdoba Time	GMT-3	GMT-3	-180	-180
+America/Costa_Rica	CST	CST	CST	-360	-360
+America/Coyhaique	Coyhaique Time	GMT-3	GMT-3	-180	-180
+America/Creston	MST	MST	MST	-420	-420
+America/Cuiaba	Cuiabá Time	GMT-4	GMT-4	-240	-240
+America/Curacao	AST	AST	AST	-240	-240
+America/Danmarkshavn	GMT	GMT	GMT	0	0
+America/Dawson	Dawson Time	GMT-7	GMT-7	-420	-420
+America/Dawson_Creek	MST	MST	MST	-420	-420
+America/Denver	MT	MST	MDT	-420	-360
+America/Detroit	ET	EST	EDT	-300	-240
+America/Dominica	AST	AST	AST	-240	-240
+America/Edmonton	MT	MST	MDT	-420	-360
+America/Eirunepe	Eirunepé Time	GMT-5	GMT-5	-300	-300
+America/El_Salvador	CST	CST	CST	-360	-360
+America/Ensenada	PT	PST	PDT	-480	-420
+America/Fort_Nelson	MST	MST	MST	-420	-420
+America/Fort_Wayne	ET	EST	EDT	-300	-240
+America/Fortaleza	Fortaleza Time	GMT-3	GMT-3	-180	-180
+America/Glace_Bay	AT	AST	ADT	-240	-180
+America/Godthab	Nuuk Time	GMT-2	GMT-1	-120	-60
+America/Goose_Bay	AT	AST	ADT	-240	-180
+America/Grand_Turk	ET	EST	EDT	-300	-240
+America/Grenada	AST	AST	AST	-240	-240
+America/Guadeloupe	AST	AST	AST	-240	-240
+America/Guatemala	CST	CST	CST	-360	-360
+America/Guayaquil	Ecuador Time	GMT-5	GMT-5	-300	-300
+America/Guyana	Guyana Time	GMT-4	GMT-4	-240	-240
+America/Halifax	AT	AST	ADT	-240	-180
+America/Havana	Cuba Time	GMT-5	GMT-4	-300	-240
+America/Hermosillo	Hermosillo Time	GMT-7	GMT-7	-420	-420
+America/Indiana/Indianapolis	ET	EST	EDT	-300	-240
+America/Indiana/Knox	CT	CST	CDT	-360	-300
+America/Indiana/Marengo	ET	EST	EDT	-300	-240
+America/Indiana/Petersburg	ET	EST	EDT	-300	-240
+America/Indiana/Tell_City	CT	CST	CDT	-360	-300
+America/Indiana/Vevay	ET	EST	EDT	-300	-240
+America/Indiana/Vincennes	ET	EST	EDT	-300	-240
+America/Indiana/Winamac	ET	EST	EDT	-300	-240
+America/Indianapolis	ET	EST	EDT	-300	-240
+America/Inuvik	MT	MST	MDT	-420	-360
+America/Iqaluit	ET	EST	EDT	-300	-240
+America/Jamaica	EST	EST	EST	-300	-300
+America/Jujuy	Jujuy Time	GMT-3	GMT-3	-180	-180
+America/Juneau	AKT	AKST	AKDT	-540	-480
+America/Kentucky/Louisville	ET	EST	EDT	-300	-240
+America/Kentucky/Monticello	ET	EST	EDT	-300	-240
+America/Knox_IN	CT	CST	CDT	-360	-300
+America/Kralendijk	AST	AST	AST	-240	-240
+America/La_Paz	Bolivia Time	GMT-4	GMT-4	-240	-240
+America/Lima	Peru Time	GMT-5	GMT-5	-300	-300
+America/Los_Angeles	PT	PST	PDT	-480	-420
+America/Louisville	ET	EST	EDT	-300	-240
+America/Lower_Princes	AST	AST	AST	-240	-240
+America/Maceio	Maceió Time	GMT-3	GMT-3	-180	-180
+America/Managua	CST	CST	CST	-360	-360
+America/Manaus	Manaus Time	GMT-4	GMT-4	-240	-240
+America/Marigot	AST	AST	AST	-240	-240
+America/Martinique	AST	AST	AST	-240	-240
+America/Matamoros	CT	CST	CDT	-360	-300
+America/Mazatlan	Mazatlán Time	GMT-7	GMT-7	-420	-420
+America/Mendoza	Mendoza Time	GMT-3	GMT-3	-180	-180
+America/Menominee	CT	CST	CDT	-360	-300
+America/Merida	CST	CST	CST	-360	-360
+America/Metlakatla	AKT	AKST	AKDT	-540	-480
+America/Mexico_City	CST	CST	CST	-360	-360
+America/Miquelon	St. Pierre & Miquelon Time	GMT-3	GMT-2	-180	-120
+America/Moncton	AT	AST	ADT	-240	-180
+America/Monterrey	CST	CST	CST	-360	-360
+America/Montevideo	Uruguay Time	GMT-3	GMT-3	-180	-180
+America/Montreal	ET	EST	EDT	-300	-240
+America/Montserrat	AST	AST	AST	-240	-240
+America/Nassau	ET	EST	EDT	-300	-240
+America/New_York	ET	EST	EDT	-300	-240
+America/Nipigon	ET	EST	EDT	-300	-240
+America/Nome	AKT	AKST	AKDT	-540	-480
+America/Noronha	Fernando de Noronha Time	GMT-2	GMT-2	-120	-120
+America/North_Dakota/Beulah	CT	CST	CDT	-360	-300
+America/North_Dakota/Center	CT	CST	CDT	-360	-300
+America/North_Dakota/New_Salem	CT	CST	CDT	-360	-300
+America/Nuuk	Nuuk Time	GMT-2	GMT-1	-120	-60
+America/Ojinaga	CT	CST	CDT	-360	-300
+America/Panama	EST	EST	EST	-300	-300
+America/Pangnirtung	ET	EST	EDT	-300	-240
+America/Paramaribo	Suriname Time	GMT-3	GMT-3	-180	-180
+America/Phoenix	MST	MST	MST	-420	-420
+America/Port-au-Prince	ET	EST	EDT	-300	-240
+America/Port_of_Spain	AST	AST	AST	-240	-240
+America/Porto_Acre	Rio Branco Time	GMT-5	GMT-5	-300	-300
+America/Porto_Velho	Porto Velho Time	GMT-4	GMT-4	-240	-240
+America/Puerto_Rico	AST	AST	AST	-240	-240
+America/Punta_Arenas	Punta Arenas Time	GMT-3	GMT-3	-180	-180
+America/Rainy_River	CT	CST	CDT	-360	-300
+America/Rankin_Inlet	CT	CST	CDT	-360	-300
+America/Recife	Recife Time	GMT-3	GMT-3	-180	-180
+America/Regina	CST	CST	CST	-360	-360
+America/Resolute	CT	CST	CDT	-360	-300
+America/Rio_Branco	Rio Branco Time	GMT-5	GMT-5	-300	-300
+America/Rosario	Córdoba Time	GMT-3	GMT-3	-180	-180
+America/Santa_Isabel	PT	PST	PDT	-480	-420
+America/Santarem	Santarém Time	GMT-3	GMT-3	-180	-180
+America/Santiago	Chile Time	GMT-3	GMT-4	-180	-240
+America/Santo_Domingo	AST	AST	AST	-240	-240
+America/Sao_Paulo	São Paulo Time	GMT-3	GMT-3	-180	-180
+America/Scoresbysund	Ittoqqortoormiit Time	GMT-2	GMT-1	-120	-60
+America/Shiprock	MT	MST	MDT	-420	-360
+America/Sitka	AKT	AKST	AKDT	-540	-480
+America/St_Barthelemy	AST	AST	AST	-240	-240
+America/St_Johns	St. John’s Time	GMT-3:30	GMT-2:30	-210	-150
+America/St_Kitts	AST	AST	AST	-240	-240
+America/St_Lucia	AST	AST	AST	-240	-240
+America/St_Thomas	AST	AST	AST	-240	-240
+America/St_Vincent	AST	AST	AST	-240	-240
+America/Swift_Current	CST	CST	CST	-360	-360
+America/Tegucigalpa	CST	CST	CST	-360	-360
+America/Thule	AT	AST	ADT	-240	-180
+America/Thunder_Bay	ET	EST	EDT	-300	-240
+America/Tijuana	PT	PST	PDT	-480	-420
+America/Toronto	ET	EST	EDT	-300	-240
+America/Tortola	AST	AST	AST	-240	-240
+America/Vancouver	PT	PST	PDT	-480	-420
+America/Virgin	AST	AST	AST	-240	-240
+America/Whitehorse	Whitehorse Time	GMT-7	GMT-7	-420	-420
+America/Winnipeg	CT	CST	CDT	-360	-300
+America/Yakutat	AKT	AKST	AKDT	-540	-480
+America/Yellowknife	MT	MST	MDT	-420	-360
+Antarctica/Casey	Casey Station Time	GMT+8	GMT+8	480	480
+Antarctica/Davis	Davis Time	GMT+7	GMT+7	420	420
+Antarctica/DumontDUrville	Dumont d’Urville Station Time	GMT+10	GMT+10	600	600
+Antarctica/Macquarie	Macquarie Island Time	GMT+11	GMT+10	660	600
+Antarctica/Mawson	Mawson Station Time	GMT+5	GMT+5	300	300
+Antarctica/McMurdo	McMurdo Station Time	GMT+13	GMT+12	780	720
+Antarctica/Palmer	Palmer Land Time	GMT-3	GMT-3	-180	-180
+Antarctica/Rothera	Rothera Station Time	GMT-3	GMT-3	-180	-180
+Antarctica/South_Pole	McMurdo Station Time	GMT+13	GMT+12	780	720
+Antarctica/Syowa	Showa Station Time	GMT+3	GMT+3	180	180
+Antarctica/Troll	Troll Station Time	GMT	GMT+2	0	120
+Antarctica/Vostok	Vostok Station Time	GMT+5	GMT+5	300	300
+Arctic/Longyearbyen	Svalbard & Jan Mayen Time	GMT+1	GMT+2	60	120
+Asia/Aden	Yemen Time	GMT+3	GMT+3	180	180
+Asia/Almaty	Almaty Time	GMT+5	GMT+5	300	300
+Asia/Amman	Jordan Time	GMT+3	GMT+3	180	180
+Asia/Anadyr	Anadyr Time	GMT+12	GMT+12	720	720
+Asia/Aqtau	Aktau Time	GMT+5	GMT+5	300	300
+Asia/Aqtobe	Aqtobe Time	GMT+5	GMT+5	300	300
+Asia/Ashgabat	Turkmenistan Time	GMT+5	GMT+5	300	300
+Asia/Ashkhabad	Turkmenistan Time	GMT+5	GMT+5	300	300
+Asia/Atyrau	Atyrau Time	GMT+5	GMT+5	300	300
+Asia/Baghdad	Iraq Time	GMT+3	GMT+3	180	180
+Asia/Bahrain	Bahrain Time	GMT+3	GMT+3	180	180
+Asia/Baku	Azerbaijan Time	GMT+4	GMT+4	240	240
+Asia/Bangkok	Thailand Time	GMT+7	GMT+7	420	420
+Asia/Barnaul	Barnaul Time	GMT+7	GMT+7	420	420
+Asia/Beirut	Lebanon Time	GMT+2	GMT+3	120	180
+Asia/Bishkek	Kyrgyzstan Time	GMT+6	GMT+6	360	360
+Asia/Brunei	Brunei Time	GMT+8	GMT+8	480	480
+Asia/Calcutta	India Time	GMT+5:30	GMT+5:30	330	330
+Asia/Chita	Chita Time	GMT+9	GMT+9	540	540
+Asia/Choibalsan	Ulaanbaatar Time	GMT+8	GMT+8	480	480
+Asia/Chongqing	China Time	GMT+8	GMT+8	480	480
+Asia/Chungking	China Time	GMT+8	GMT+8	480	480
+Asia/Colombo	Sri Lanka Time	GMT+5:30	GMT+5:30	330	330
+Asia/Dacca	Bangladesh Time	GMT+6	GMT+6	360	360
+Asia/Damascus	Syria Time	GMT+3	GMT+3	180	180
+Asia/Dhaka	Bangladesh Time	GMT+6	GMT+6	360	360
+Asia/Dili	Timor-Leste Time	GMT+9	GMT+9	540	540
+Asia/Dubai	United Arab Emirates Time	GMT+4	GMT+4	240	240
+Asia/Dushanbe	Tajikistan Time	GMT+5	GMT+5	300	300
+Asia/Famagusta	Famagusta Time	GMT+2	GMT+3	120	180
+Asia/Gaza	Gaza Time	GMT+2	GMT+3	120	180
+Asia/Harbin	China Time	GMT+8	GMT+8	480	480
+Asia/Hebron	Hebron Time	GMT+2	GMT+3	120	180
+Asia/Ho_Chi_Minh	Vietnam Time	GMT+7	GMT+7	420	420
+Asia/Hong_Kong	Hong Kong SAR China Time	GMT+8	GMT+8	480	480
+Asia/Hovd	Khovd Time	GMT+7	GMT+7	420	420
+Asia/Irkutsk	Irkutsk Time	GMT+8	GMT+8	480	480
+Asia/Istanbul	Türkiye Time	GMT+3	GMT+3	180	180
+Asia/Jakarta	Jakarta Time	GMT+7	GMT+7	420	420
+Asia/Jayapura	Jayapura Time	GMT+9	GMT+9	540	540
+Asia/Jerusalem	Israel Time	GMT+2	GMT+3	120	180
+Asia/Kabul	Afghanistan Time	GMT+4:30	GMT+4:30	270	270
+Asia/Kamchatka	Kamchatka Time	GMT+12	GMT+12	720	720
+Asia/Karachi	Pakistan Time	GMT+5	GMT+5	300	300
+Asia/Kashgar	Ürümqi Time	GMT+6	GMT+6	360	360
+Asia/Kathmandu	Nepal Time	GMT+5:45	GMT+5:45	345	345
+Asia/Katmandu	Nepal Time	GMT+5:45	GMT+5:45	345	345
+Asia/Khandyga	Khandyga Time	GMT+9	GMT+9	540	540
+Asia/Kolkata	India Time	GMT+5:30	GMT+5:30	330	330
+Asia/Krasnoyarsk	Krasnoyarsk Time	GMT+7	GMT+7	420	420
+Asia/Kuala_Lumpur	Malaysia Time	GMT+8	GMT+8	480	480
+Asia/Kuching	Kuching Time	GMT+8	GMT+8	480	480
+Asia/Kuwait	Kuwait Time	GMT+3	GMT+3	180	180
+Asia/Macao	Macao SAR China Time	GMT+8	GMT+8	480	480
+Asia/Macau	Macao SAR China Time	GMT+8	GMT+8	480	480
+Asia/Magadan	Magadan Time	GMT+11	GMT+11	660	660
+Asia/Makassar	Makassar Time	GMT+8	GMT+8	480	480
+Asia/Manila	Philippines Time	GMT+8	GMT+8	480	480
+Asia/Muscat	Oman Time	GMT+4	GMT+4	240	240
+Asia/Nicosia	Nicosia Time	GMT+2	GMT+3	120	180
+Asia/Novokuznetsk	Novokuznetsk Time	GMT+7	GMT+7	420	420
+Asia/Novosibirsk	Novosibirsk Time	GMT+7	GMT+7	420	420
+Asia/Omsk	Omsk Time	GMT+6	GMT+6	360	360
+Asia/Oral	Oral Time	GMT+5	GMT+5	300	300
+Asia/Phnom_Penh	Cambodia Time	GMT+7	GMT+7	420	420
+Asia/Pontianak	Pontianak Time	GMT+7	GMT+7	420	420
+Asia/Pyongyang	North Korea Time	GMT+9	GMT+9	540	540
+Asia/Qatar	Qatar Time	GMT+3	GMT+3	180	180
+Asia/Qostanay	Kostanay Time	GMT+5	GMT+5	300	300
+Asia/Qyzylorda	Kyzylorda Time	GMT+5	GMT+5	300	300
+Asia/Rangoon	Myanmar (Burma) Time	GMT+6:30	GMT+6:30	390	390
+Asia/Riyadh	Saudi Arabia Time	GMT+3	GMT+3	180	180
+Asia/Saigon	Vietnam Time	GMT+7	GMT+7	420	420
+Asia/Sakhalin	Sakhalin Time	GMT+11	GMT+11	660	660
+Asia/Samarkand	Samarkand Time	GMT+5	GMT+5	300	300
+Asia/Seoul	South Korea Time	GMT+9	GMT+9	540	540
+Asia/Shanghai	China Time	GMT+8	GMT+8	480	480
+Asia/Singapore	Singapore Time	GMT+8	GMT+8	480	480
+Asia/Srednekolymsk	Srednekolymsk Time	GMT+11	GMT+11	660	660
+Asia/Taipei	Taiwan Time	GMT+8	GMT+8	480	480
+Asia/Tashkent	Uzbekistan Time	GMT+5	GMT+5	300	300
+Asia/Tbilisi	Georgia Time	GMT+4	GMT+4	240	240
+Asia/Tehran	Iran Time	GMT+3:30	GMT+3:30	210	210
+Asia/Tel_Aviv	Israel Time	GMT+2	GMT+3	120	180
+Asia/Thimbu	Bhutan Time	GMT+6	GMT+6	360	360
+Asia/Thimphu	Bhutan Time	GMT+6	GMT+6	360	360
+Asia/Tokyo	Japan Time	GMT+9	GMT+9	540	540
+Asia/Tomsk	Tomsk Time	GMT+7	GMT+7	420	420
+Asia/Ujung_Pandang	Makassar Time	GMT+8	GMT+8	480	480
+Asia/Ulaanbaatar	Ulaanbaatar Time	GMT+8	GMT+8	480	480
+Asia/Ulan_Bator	Ulaanbaatar Time	GMT+8	GMT+8	480	480
+Asia/Urumqi	Ürümqi Time	GMT+6	GMT+6	360	360
+Asia/Ust-Nera	Ust-Nera Time	GMT+10	GMT+10	600	600
+Asia/Vientiane	Laos Time	GMT+7	GMT+7	420	420
+Asia/Vladivostok	Vladivostok Time	GMT+10	GMT+10	600	600
+Asia/Yakutsk	Yakutsk Time	GMT+9	GMT+9	540	540
+Asia/Yangon	Myanmar (Burma) Time	GMT+6:30	GMT+6:30	390	390
+Asia/Yekaterinburg	Yekaterinburg Time	GMT+5	GMT+5	300	300
+Asia/Yerevan	Armenia Time	GMT+4	GMT+4	240	240
+Atlantic/Azores	Azores Time	GMT-1	GMT+0	-60	0
+Atlantic/Bermuda	AT	AST	ADT	-240	-180
+Atlantic/Canary	Canaries Time	GMT+0	GMT+1	0	60
+Atlantic/Cape_Verde	Cape Verde Time	GMT-1	GMT-1	-60	-60
+Atlantic/Faeroe	Faroe Islands Time	GMT+0	GMT+1	0	60
+Atlantic/Faroe	Faroe Islands Time	GMT+0	GMT+1	0	60
+Atlantic/Jan_Mayen	Svalbard & Jan Mayen Time	GMT+1	GMT+2	60	120
+Atlantic/Madeira	Madeira Time	GMT+0	GMT+1	0	60
+Atlantic/Reykjavik	GMT	GMT	GMT	0	0
+Atlantic/South_Georgia	South Georgia & South Sandwich Islands Time	GMT-2	GMT-2	-120	-120
+Atlantic/St_Helena	GMT	GMT	GMT	0	0
+Atlantic/Stanley	Falkland Islands Time	GMT-3	GMT-3	-180	-180
+Australia/ACT	Sydney Time	GMT+11	GMT+10	660	600
+Australia/Adelaide	Adelaide Time	GMT+10:30	GMT+9:30	630	570
+Australia/Brisbane	Brisbane Time	GMT+10	GMT+10	600	600
+Australia/Broken_Hill	Broken Hill Time	GMT+10:30	GMT+9:30	630	570
+Australia/Canberra	Sydney Time	GMT+11	GMT+10	660	600
+Australia/Currie	Hobart Time	GMT+11	GMT+10	660	600
+Australia/Darwin	Darwin Time	GMT+9:30	GMT+9:30	570	570
+Australia/Eucla	Eucla Time	GMT+8:45	GMT+8:45	525	525
+Australia/Hobart	Hobart Time	GMT+11	GMT+10	660	600
+Australia/LHI	Lord Howe Island Time	GMT+11	GMT+10:30	660	630
+Australia/Lindeman	Lindeman Time	GMT+10	GMT+10	600	600
+Australia/Lord_Howe	Lord Howe Island Time	GMT+11	GMT+10:30	660	630
+Australia/Melbourne	Melbourne Time	GMT+11	GMT+10	660	600
+Australia/NSW	Sydney Time	GMT+11	GMT+10	660	600
+Australia/North	Darwin Time	GMT+9:30	GMT+9:30	570	570
+Australia/Perth	Perth Time	GMT+8	GMT+8	480	480
+Australia/Queensland	Brisbane Time	GMT+10	GMT+10	600	600
+Australia/South	Adelaide Time	GMT+10:30	GMT+9:30	630	570
+Australia/Sydney	Sydney Time	GMT+11	GMT+10	660	600
+Australia/Tasmania	Hobart Time	GMT+11	GMT+10	660	600
+Australia/Victoria	Melbourne Time	GMT+11	GMT+10	660	600
+Australia/West	Perth Time	GMT+8	GMT+8	480	480
+Australia/Yancowinna	Broken Hill Time	GMT+10:30	GMT+9:30	630	570
+Brazil/Acre	Rio Branco Time	GMT-5	GMT-5	-300	-300
+Brazil/DeNoronha	Fernando de Noronha Time	GMT-2	GMT-2	-120	-120
+Brazil/East	São Paulo Time	GMT-3	GMT-3	-180	-180
+Brazil/West	Manaus Time	GMT-4	GMT-4	-240	-240
+CET	Belgium Time	GMT+1	GMT+2	60	120
+CST6CDT	GMT-6	GMT-6	GMT-5	-360	-300
+Canada/Atlantic	AT	AST	ADT	-240	-180
+Canada/Central	CT	CST	CDT	-360	-300
+Canada/Eastern	ET	EST	EDT	-300	-240
+Canada/Mountain	MT	MST	MDT	-420	-360
+Canada/Newfoundland	St. John’s Time	GMT-3:30	GMT-2:30	-210	-150
+Canada/Pacific	PT	PST	PDT	-480	-420
+Canada/Saskatchewan	CST	CST	CST	-360	-360
+Canada/Yukon	Whitehorse Time	GMT-7	GMT-7	-420	-420
+Chile/Continental	Chile Time	GMT-3	GMT-4	-180	-240
+Chile/EasterIsland	Easter Island Time	GMT-5	GMT-6	-300	-360
+Cuba	Cuba Time	GMT-5	GMT-4	-300	-240
+EET	Greece Time	GMT+2	GMT+3	120	180
+EST	EST	EST	EST	-300	-300
+EST5EDT	GMT-5	GMT-5	GMT-4	-300	-240
+Egypt	Egypt Time	GMT+2	GMT+3	120	180
+Eire	Ireland Time	GMT	GMT+1	0	60
+Etc/GMT	GMT+0	UTC	UTC	0	0
+Etc/GMT+0	GMT	GMT	GMT	0	0
+Etc/GMT+1	GMT-1	GMT-1	GMT-1	-60	-60
+Etc/GMT+10	GMT-10	GMT-10	GMT-10	-600	-600
+Etc/GMT+11	GMT-11	GMT-11	GMT-11	-660	-660
+Etc/GMT+12	GMT-12	GMT-12	GMT-12	-720	-720
+Etc/GMT+2	GMT-2	GMT-2	GMT-2	-120	-120
+Etc/GMT+3	GMT-3	GMT-3	GMT-3	-180	-180
+Etc/GMT+4	GMT-4	GMT-4	GMT-4	-240	-240
+Etc/GMT+5	GMT-5	GMT-5	GMT-5	-300	-300
+Etc/GMT+6	GMT-6	GMT-6	GMT-6	-360	-360
+Etc/GMT+7	GMT-7	GMT-7	GMT-7	-420	-420
+Etc/GMT+8	GMT-8	GMT-8	GMT-8	-480	-480
+Etc/GMT+9	GMT-9	GMT-9	GMT-9	-540	-540
+Etc/GMT-0	GMT	GMT	GMT	0	0
+Etc/GMT-1	GMT+1	GMT+1	GMT+1	60	60
+Etc/GMT-10	GMT+10	GMT+10	GMT+10	600	600
+Etc/GMT-11	GMT+11	GMT+11	GMT+11	660	660
+Etc/GMT-12	GMT+12	GMT+12	GMT+12	720	720
+Etc/GMT-13	GMT+13	GMT+13	GMT+13	780	780
+Etc/GMT-14	GMT+14	GMT+14	GMT+14	840	840
+Etc/GMT-2	GMT+2	GMT+2	GMT+2	120	120
+Etc/GMT-3	GMT+3	GMT+3	GMT+3	180	180
+Etc/GMT-4	GMT+4	GMT+4	GMT+4	240	240
+Etc/GMT-5	GMT+5	GMT+5	GMT+5	300	300
+Etc/GMT-6	GMT+6	GMT+6	GMT+6	360	360
+Etc/GMT-7	GMT+7	GMT+7	GMT+7	420	420
+Etc/GMT-8	GMT+8	GMT+8	GMT+8	480	480
+Etc/GMT-9	GMT+9	GMT+9	GMT+9	540	540
+Etc/GMT0	GMT	GMT	GMT	0	0
+Etc/Greenwich	GMT	GMT	GMT	0	0
+Etc/UCT	GMT+0	UTC	UTC	0	0
+Etc/UTC	GMT+0	UTC	UTC	0	0
+Etc/Universal	GMT+0	UTC	UTC	0	0
+Etc/Zulu	GMT+0	UTC	UTC	0	0
+Europe/Amsterdam	Netherlands Time	GMT+1	GMT+2	60	120
+Europe/Andorra	Andorra Time	GMT+1	GMT+2	60	120
+Europe/Astrakhan	Astrakhan Time	GMT+4	GMT+4	240	240
+Europe/Athens	Greece Time	GMT+2	GMT+3	120	180
+Europe/Belfast	United Kingdom Time	GMT	GMT+1	0	60
+Europe/Belgrade	Serbia Time	GMT+1	GMT+2	60	120
+Europe/Berlin	Germany Time	GMT+1	GMT+2	60	120
+Europe/Bratislava	Slovakia Time	GMT+1	GMT+2	60	120
+Europe/Brussels	Belgium Time	GMT+1	GMT+2	60	120
+Europe/Bucharest	Romania Time	GMT+2	GMT+3	120	180
+Europe/Budapest	Hungary Time	GMT+1	GMT+2	60	120
+Europe/Busingen	Büsingen Time	GMT+1	GMT+2	60	120
+Europe/Chisinau	Moldova Time	GMT+2	GMT+3	120	180
+Europe/Copenhagen	Denmark Time	GMT+1	GMT+2	60	120
+Europe/Dublin	Ireland Time	GMT	GMT+1	0	60
+Europe/Gibraltar	Gibraltar Time	GMT+1	GMT+2	60	120
+Europe/Guernsey	Guernsey Time	GMT	GMT+1	0	60
+Europe/Helsinki	Finland Time	GMT+2	GMT+3	120	180
+Europe/Isle_of_Man	Isle of Man Time	GMT	GMT+1	0	60
+Europe/Istanbul	Türkiye Time	GMT+3	GMT+3	180	180
+Europe/Jersey	Jersey Time	GMT	GMT+1	0	60
+Europe/Kaliningrad	Kaliningrad Time	GMT+2	GMT+2	120	120
+Europe/Kiev	Ukraine Time	GMT+2	GMT+3	120	180
+Europe/Kirov	Kirov Time	GMT+3	GMT+3	180	180
+Europe/Kyiv	Ukraine Time	GMT+2	GMT+3	120	180
+Europe/Lisbon	Portugal Time	GMT+0	GMT+1	0	60
+Europe/Ljubljana	Slovenia Time	GMT+1	GMT+2	60	120
+Europe/London	United Kingdom Time	GMT	GMT+1	0	60
+Europe/Luxembourg	Luxembourg Time	GMT+1	GMT+2	60	120
+Europe/Madrid	Spain Time	GMT+1	GMT+2	60	120
+Europe/Malta	Malta Time	GMT+1	GMT+2	60	120
+Europe/Mariehamn	Åland Islands Time	GMT+2	GMT+3	120	180
+Europe/Minsk	Belarus Time	GMT+3	GMT+3	180	180
+Europe/Monaco	Monaco Time	GMT+1	GMT+2	60	120
+Europe/Moscow	Moscow Time	GMT+3	GMT+3	180	180
+Europe/Nicosia	Nicosia Time	GMT+2	GMT+3	120	180
+Europe/Oslo	Norway Time	GMT+1	GMT+2	60	120
+Europe/Paris	France Time	GMT+1	GMT+2	60	120
+Europe/Podgorica	Montenegro Time	GMT+1	GMT+2	60	120
+Europe/Prague	Czechia Time	GMT+1	GMT+2	60	120
+Europe/Riga	Latvia Time	GMT+2	GMT+3	120	180
+Europe/Rome	Italy Time	GMT+1	GMT+2	60	120
+Europe/Samara	Samara Time	GMT+4	GMT+4	240	240
+Europe/San_Marino	San Marino Time	GMT+1	GMT+2	60	120
+Europe/Sarajevo	Bosnia & Herzegovina Time	GMT+1	GMT+2	60	120
+Europe/Saratov	Saratov Time	GMT+4	GMT+4	240	240
+Europe/Simferopol	Simferopol Time	GMT+3	GMT+3	180	180
+Europe/Skopje	North Macedonia Time	GMT+1	GMT+2	60	120
+Europe/Sofia	Bulgaria Time	GMT+2	GMT+3	120	180
+Europe/Stockholm	Sweden Time	GMT+1	GMT+2	60	120
+Europe/Tallinn	Estonia Time	GMT+2	GMT+3	120	180
+Europe/Tirane	Albania Time	GMT+1	GMT+2	60	120
+Europe/Tiraspol	Moldova Time	GMT+2	GMT+3	120	180
+Europe/Ulyanovsk	Ulyanovsk Time	GMT+4	GMT+4	240	240
+Europe/Uzhgorod	Ukraine Time	GMT+2	GMT+3	120	180
+Europe/Vaduz	Liechtenstein Time	GMT+1	GMT+2	60	120
+Europe/Vatican	Vatican City Time	GMT+1	GMT+2	60	120
+Europe/Vienna	Austria Time	GMT+1	GMT+2	60	120
+Europe/Vilnius	Lithuania Time	GMT+2	GMT+3	120	180
+Europe/Volgograd	Volgograd Time	GMT+3	GMT+3	180	180
+Europe/Warsaw	Poland Time	GMT+1	GMT+2	60	120
+Europe/Zagreb	Croatia Time	GMT+1	GMT+2	60	120
+Europe/Zaporozhye	Ukraine Time	GMT+2	GMT+3	120	180
+Europe/Zurich	Switzerland Time	GMT+1	GMT+2	60	120
+GB	United Kingdom Time	GMT	GMT+1	0	60
+GB-Eire	United Kingdom Time	GMT	GMT+1	0	60
+GMT	GMT+0	UTC	UTC	0	0
+GMT+0	GMT+0	UTC	UTC	0	0
+GMT-0	GMT+0	UTC	UTC	0	0
+GMT0	GMT+0	UTC	UTC	0	0
+Greenwich	GMT	GMT	GMT	0	0
+HST	HST	HST	HST	-600	-600
+Hongkong	Hong Kong SAR China Time	GMT+8	GMT+8	480	480
+Iceland	GMT	GMT	GMT	0	0
+Indian/Antananarivo	Madagascar Time	GMT+3	GMT+3	180	180
+Indian/Chagos	British Indian Ocean Territory Time	GMT+6	GMT+6	360	360
+Indian/Christmas	Christmas Island Time	GMT+7	GMT+7	420	420
+Indian/Cocos	Cocos (Keeling) Islands Time	GMT+6:30	GMT+6:30	390	390
+Indian/Comoro	Comoros Time	GMT+3	GMT+3	180	180
+Indian/Kerguelen	French Southern Territories Time	GMT+5	GMT+5	300	300
+Indian/Mahe	Seychelles Time	GMT+4	GMT+4	240	240
+Indian/Maldives	Maldives Time	GMT+5	GMT+5	300	300
+Indian/Mauritius	Mauritius Time	GMT+4	GMT+4	240	240
+Indian/Mayotte	Mayotte Time	GMT+3	GMT+3	180	180
+Indian/Reunion	Réunion Time	GMT+4	GMT+4	240	240
+Iran	Iran Time	GMT+3:30	GMT+3:30	210	210
+Israel	Israel Time	GMT+2	GMT+3	120	180
+Jamaica	EST	EST	EST	-300	-300
+Japan	Japan Time	GMT+9	GMT+9	540	540
+Kwajalein	Kwajalein Atoll Time	GMT+12	GMT+12	720	720
+Libya	Libya Time	GMT+2	GMT+2	120	120
+MET	Belgium Time	GMT+1	GMT+2	60	120
+MST	MST	MST	MST	-420	-420
+MST7MDT	GMT-7	GMT-7	GMT-6	-420	-360
+Mexico/BajaNorte	PT	PST	PDT	-480	-420
+Mexico/BajaSur	Mazatlán Time	GMT-7	GMT-7	-420	-420
+Mexico/General	CST	CST	CST	-360	-360
+NZ	New Zealand Time	GMT+13	GMT+12	780	720
+NZ-CHAT	Chatham Islands Time	GMT+13:45	GMT+12:45	825	765
+Navajo	MT	MST	MDT	-420	-360
+PRC	China Time	GMT+8	GMT+8	480	480
+PST8PDT	GMT-8	GMT-8	GMT-7	-480	-420
+Pacific/Apia	Samoa Time	GMT+13	GMT+13	780	780
+Pacific/Auckland	New Zealand Time	GMT+13	GMT+12	780	720
+Pacific/Bougainville	Bougainville Time	GMT+11	GMT+11	660	660
+Pacific/Chatham	Chatham Islands Time	GMT+13:45	GMT+12:45	825	765
+Pacific/Chuuk	Chuuk Time	GMT+10	GMT+10	600	600
+Pacific/Easter	Easter Island Time	GMT-5	GMT-6	-300	-360
+Pacific/Efate	Vanuatu Time	GMT+11	GMT+11	660	660
+Pacific/Enderbury	Canton Island Time	GMT+13	GMT+13	780	780
+Pacific/Fakaofo	Tokelau Time	GMT+13	GMT+13	780	780
+Pacific/Fiji	Fiji Time	GMT+12	GMT+12	720	720
+Pacific/Funafuti	Tuvalu Time	GMT+12	GMT+12	720	720
+Pacific/Galapagos	Galápagos Islands Time	GMT-6	GMT-6	-360	-360
+Pacific/Gambier	Gambier Time	GMT-9	GMT-9	-540	-540
+Pacific/Guadalcanal	Solomon Islands Time	GMT+11	GMT+11	660	660
+Pacific/Guam	Guam Time	GMT+10	GMT+10	600	600
+Pacific/Honolulu	HST	HST	HST	-600	-600
+Pacific/Johnston	HST	HST	HST	-600	-600
+Pacific/Kanton	Canton Island Time	GMT+13	GMT+13	780	780
+Pacific/Kiritimati	Kiritimati Time	GMT+14	GMT+14	840	840
+Pacific/Kosrae	Kosrae Time	GMT+11	GMT+11	660	660
+Pacific/Kwajalein	Kwajalein Atoll Time	GMT+12	GMT+12	720	720
+Pacific/Majuro	Marshall Islands Time	GMT+12	GMT+12	720	720
+Pacific/Marquesas	Marquesas Islands Time	GMT-9:30	GMT-9:30	-570	-570
+Pacific/Midway	Midway Atoll Time	GMT-11	GMT-11	-660	-660
+Pacific/Nauru	Nauru Time	GMT+12	GMT+12	720	720
+Pacific/Niue	Niue Time	GMT-11	GMT-11	-660	-660
+Pacific/Norfolk	Norfolk Island Time	GMT+12	GMT+11	720	660
+Pacific/Noumea	New Caledonia Time	GMT+11	GMT+11	660	660
+Pacific/Pago_Pago	American Samoa Time	GMT-11	GMT-11	-660	-660
+Pacific/Palau	Palau Time	GMT+9	GMT+9	540	540
+Pacific/Pitcairn	Pitcairn Islands Time	GMT-8	GMT-8	-480	-480
+Pacific/Pohnpei	Pohnpei Time	GMT+11	GMT+11	660	660
+Pacific/Ponape	Pohnpei Time	GMT+11	GMT+11	660	660
+Pacific/Port_Moresby	Port Moresby Time	GMT+10	GMT+10	600	600
+Pacific/Rarotonga	Cook Islands Time	GMT-10	GMT-10	-600	-600
+Pacific/Saipan	Northern Mariana Islands Time	GMT+10	GMT+10	600	600
+Pacific/Samoa	American Samoa Time	GMT-11	GMT-11	-660	-660
+Pacific/Tahiti	Tahiti Time	GMT-10	GMT-10	-600	-600
+Pacific/Tarawa	Tarawa Time	GMT+12	GMT+12	720	720
+Pacific/Tongatapu	Tonga Time	GMT+13	GMT+13	780	780
+Pacific/Truk	Chuuk Time	GMT+10	GMT+10	600	600
+Pacific/Wake	Wake Island Time	GMT+12	GMT+12	720	720
+Pacific/Wallis	Wallis & Futuna Time	GMT+12	GMT+12	720	720
+Pacific/Yap	Chuuk Time	GMT+10	GMT+10	600	600
+Poland	Poland Time	GMT+1	GMT+2	60	120
+Portugal	Portugal Time	GMT+0	GMT+1	0	60
+ROC	Taiwan Time	GMT+8	GMT+8	480	480
+ROK	South Korea Time	GMT+9	GMT+9	540	540
+Singapore	Singapore Time	GMT+8	GMT+8	480	480
+Turkey	Türkiye Time	GMT+3	GMT+3	180	180
+UCT	GMT+0	UTC	UTC	0	0
+US/Alaska	AKT	AKST	AKDT	-540	-480
+US/Aleutian	HAT	HAST	HADT	-600	-540
+US/Arizona	MST	MST	MST	-420	-420
+US/Central	CT	CST	CDT	-360	-300
+US/East-Indiana	ET	EST	EDT	-300	-240
+US/Eastern	ET	EST	EDT	-300	-240
+US/Hawaii	HST	HST	HST	-600	-600
+US/Indiana-Starke	CT	CST	CDT	-360	-300
+US/Michigan	ET	EST	EDT	-300	-240
+US/Mountain	MT	MST	MDT	-420	-360
+US/Pacific	PT	PST	PDT	-480	-420
+US/Samoa	American Samoa Time	GMT-11	GMT-11	-660	-660
+UTC	GMT+0	UTC	UTC	0	0
+Universal	GMT+0	UTC	UTC	0	0
+W-SU	Moscow Time	GMT+3	GMT+3	180	180
+WET	Portugal Time	GMT+0	GMT+1	0	60
+Zulu	GMT+0	UTC	UTC	0	0

@@ -169,7 +169,7 @@ pub fn local_offset() -> i64 {
 }
 
 /// Whether the system locale writes times on a 12-hour clock. The desktop web app formats times
-/// with the host's locale (`timestampFormat: "locale"`), so `pl_PL` reads "09:00" and `en_US`
+/// with the host's locale (`timestampFormat: "locale"`), so `pl_PL` reads "9:00" and `en_US`
 /// "9:00 AM". The list is CLDR's locales whose default hour cycle is `h12`.
 pub fn hour12() -> bool {
     static HOUR12: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -215,8 +215,9 @@ pub fn clock(iso: &str) -> String {
     };
     let local = (at + local_offset()).rem_euclid(86_400);
     let (hour, minute) = (local / 3600, (local % 3600) / 60);
+    // `hour: "numeric"`: ICU drops the leading zero in 24-hour locales too ("9:05").
     if !hour12() {
-        return format!("{hour:02}:{minute:02}");
+        return format!("{hour}:{minute:02}");
     }
     let suffix = if hour < 12 { "AM" } else { "PM" };
     let hour12 = match hour % 12 {

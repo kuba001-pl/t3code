@@ -19,6 +19,8 @@ mod keybindings;
 mod maintenance;
 mod more;
 mod pairing_link;
+mod scheduled_deliveries;
+mod scheduled_editor;
 mod scheduled_tasks;
 pub use more::LICENSES_SEARCH_OPEN;
 mod provider_models;
@@ -891,4 +893,50 @@ pub fn request_error(error: &str) -> String {
             || "The environment request failed.".to_owned(),
             str::to_owned,
         )
+}
+
+/// The debug driver's `sched-*` verbs: open the task editor (new, from a template by index or
+/// title, or on a task by title), the Deliveries dialog on a task, save, or close the dialog.
+#[cfg_attr(not(automation), allow(dead_code))]
+pub fn scheduled_automation(
+    view: &mut SettingsView,
+    verb: &str,
+    rest: &str,
+    cx: &mut Context<SettingsView>,
+) -> Result<(), String> {
+    let task = |view: &SettingsView| {
+        let Some(super::Load::Ready(value)) = view.loaded(scheduled_tasks::KEY) else {
+            return Err("scheduled tasks not loaded".to_owned());
+        };
+        value["tasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|task| task["title"].as_str() == Some(rest))
+            .cloned()
+            .ok_or_else(|| format!("no task titled {rest}"))
+    };
+    match verb {
+        "new" => scheduled_editor::open(view, None, None, cx),
+        "template" => {
+            let index = rest
+                .parse::<usize>()
+                .ok()
+                .or_else(|| scheduled_tasks::TEMPLATES.iter().position(|t| t.2 == rest))
+                .ok_or("template <index|title>")?;
+            scheduled_editor::open(view, None, Some(index), cx);
+        }
+        "edit" => {
+            let task = task(view)?;
+            scheduled_editor::open(view, Some(task), None, cx);
+        }
+        "deliveries" => {
+            let task = task(view)?;
+            scheduled_deliveries::open(view, task, cx);
+        }
+        "save" => scheduled_editor::save(view, cx),
+        "close" => wizard::close(view, cx),
+        _ => return Err(format!("unknown sched verb {verb}")),
+    }
+    Ok(())
 }

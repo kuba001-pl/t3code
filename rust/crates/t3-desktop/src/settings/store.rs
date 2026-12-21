@@ -22,6 +22,8 @@ static LOCAL: LazyLock<Value> = LazyLock::new(|| {
         "theme": "system",
         "themeHalves": {},
         "typographyAdvanced": false,
+        // `chat_thread_sidebar_width`: the dragged sidebar width, unset until a drag.
+        "threadSidebarWidth": null,
     })
 });
 
