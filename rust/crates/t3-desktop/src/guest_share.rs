@@ -40,6 +40,11 @@ fn guest(theme: &Theme) -> (Hsla, Hsla) {
     (line, text.into())
 }
 
+/// `--guest-foreground`.
+pub fn ink(theme: &Theme) -> Hsla {
+    guest(theme).1
+}
+
 /// `--guest-surface`: a sent guest message's bubble.
 pub fn surface(theme: &Theme) -> Hsla {
     crate::composer::mix(guest(theme).0, theme.message_surface, 0.14)
@@ -348,7 +353,9 @@ impl Render for GuestShareDialog {
                             .children(match &self.state {
                                 Creating::Failed(message) => Some(
                                     div()
+                                        .mt_2()
                                         .text_xs()
+                                        .line_height(px(16.))
                                         .text_color(theme.destructive)
                                         .child(message.clone()),
                                 ),

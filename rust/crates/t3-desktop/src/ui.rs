@@ -61,7 +61,7 @@ pub fn icon_button(
         .justify_center()
         .gap_1p5()
         .h(px(28.))
-        .px(px(12.))
+        .px(px(if kind == ButtonKind::Outline { 9. } else { 10. }))
         .rounded(RADIUS)
         .text_sm()
         .font_weight(gpui_kit::FontWeight::MEDIUM)
@@ -86,10 +86,14 @@ pub fn icon_button(
             )
             .cursor_default(),
         ButtonKind::Outline => {
-            let hover = theme.accent;
+            let hover = if theme.is_dark() {
+                theme.input.opacity(0.64)
+            } else {
+                theme.accent
+            };
             base.border_1()
                 .border_color(theme.input)
-                .bg(theme.background)
+                .bg(crate::settings::widgets::field_bg(theme))
                 .text_color(theme.foreground)
                 .hover(move |style| style.bg(hover))
         }
@@ -121,6 +125,7 @@ pub fn indicator_style(
             "message-circle-question",
             theme.question_foreground,
         ),
+        ThreadIndicator::Request => ("Request", "user", crate::guest_share::ink(theme)),
         ThreadIndicator::Preparing => ("Setting up", "circle-dashed", theme.info_foreground),
         ThreadIndicator::Working => ("Working", "circle-dashed", theme.info_foreground),
         ThreadIndicator::Failed => ("Failed", "circle-alert", theme.error_foreground),

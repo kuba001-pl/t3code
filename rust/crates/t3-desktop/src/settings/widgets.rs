@@ -438,7 +438,8 @@ pub fn outline_button_with(
     } else {
         theme.accent
     };
-    let (height, pad) = if small { (24., 8.) } else { (28., 10.) };
+    // The web's padding counts the border in: 8px and 10px to the edge.
+    let (height, pad) = if small { (24., 7.) } else { (28., 9.) };
     div()
         .id(id)
         .flex()
