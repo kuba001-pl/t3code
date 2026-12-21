@@ -11,7 +11,7 @@ use crate::orchestration::engine::CommitError;
 use crate::orchestration::thread::{
     ThreadReadError, read_thread_projection_slice, read_thread_snapshot,
 };
-use crate::orchestration::{live, shell};
+use crate::orchestration::{live, shell, shell_trim};
 use crate::server_config;
 
 pub enum Reply {
@@ -63,6 +63,11 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
         | "server.getConfig"
         | "server.refreshProviders"
         | "orchestration.getArchivedShellSnapshot"
+        | "orchestration.getThreadFamily"
+        | "orchestration.getOlderSettledThreads"
+        | "orchestration.getThreadTitles"
+        | "orchestration.getThreadLinkMetadata"
+        | "orchestration.getWorktreeThreadIds"
         | "orchestration.getTurnDiff"
         | "orchestration.getFullThreadDiff"
         | "orchestration.getThreadProjection"
@@ -327,15 +332,23 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
         "orchestration.subscribeShell" => {
             // Subscribed before the snapshot read, so no commit falls between them.
             let published = state.orchestrator.engine.subscribe();
-            match state.read(shell::read_shell_snapshot).await {
+            let trims = shell_trim::Trims {
+                idle_subagents: payload["omitIdleSubagents"] == true,
+                older_settled: payload["omitOlderSettled"] == true,
+            };
+            match state
+                .read(move |connection| shell_trim::read_subscriber_snapshot(connection, trims))
+                .await
+            {
                 Ok(snapshot) => {
                     let after = snapshot["snapshotSequence"].as_i64().unwrap_or_default();
+                    let chains = shell_trim::Chains::of(&snapshot);
                     let mut values = vec![json!({"kind": "snapshot", "snapshot": snapshot})];
                     if payload.get("requestCompletionMarker") == Some(&json!(true)) {
                         values.push(json!({"kind": "synchronized"}));
                     }
                     let engine = state.orchestrator.engine.clone();
-                    Reply::Live(values, live::shell(engine, published, after))
+                    Reply::Live(values, live::shell(engine, published, after, trims, chains))
                 }
                 Err(error) => Reply::Exit(fail(snapshot_error(format!(
                     "Failed to load the orchestration shell: {error}"
@@ -391,6 +404,75 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
                 Err(error) => Reply::Exit(fail(snapshot_error(error))),
             }
         }
+        "orchestration.getThreadFamily" => {
+            let Some(thread_id) = payload["threadId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+            else {
+                return Reply::Exit(die("Expected { readonly threadId: ThreadId }"));
+            };
+            shell_rows(
+                state,
+                "Failed to load the thread family",
+                move |connection| shell_trim::read_thread_family(connection, &thread_id),
+            )
+            .await
+        }
+        "orchestration.getOlderSettledThreads" => {
+            let Some(request) = shell_trim::OlderSettled::decode(&payload) else {
+                return Reply::Exit(die(
+                    "Expected { readonly before: { readonly settledAt: string; readonly threadId?: ThreadId }; readonly projectIds?: ReadonlyArray<ProjectId>; readonly limit: number }",
+                ));
+            };
+            shell_rows(
+                state,
+                "Failed to load older settled threads",
+                move |connection| shell_trim::read_older_settled(connection, &request),
+            )
+            .await
+        }
+        "orchestration.getThreadTitles" | "orchestration.getThreadLinkMetadata" => {
+            let Some(ids) = payload["threadIds"]
+                .as_array()
+                .filter(|ids| ids.iter().all(Value::is_string))
+                .map(|ids| json!(ids).to_string())
+            else {
+                return Reply::Exit(die(
+                    "Expected { readonly threadIds: ReadonlyArray<ThreadId> }",
+                ));
+            };
+            let titles = tag == "orchestration.getThreadTitles";
+            let failure = if titles {
+                "Failed to load thread titles"
+            } else {
+                "Failed to load thread link metadata"
+            };
+            shell_rows(state, failure, move |connection| {
+                shell::read_thread_names(connection, &ids, !titles)
+            })
+            .await
+        }
+        "orchestration.getWorktreeThreadIds" => {
+            let Some(path) = payload["worktreePath"]
+                .as_str()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned)
+            else {
+                return Reply::Exit(die("Expected { readonly worktreePath: string }"));
+            };
+            shell_rows(
+                state,
+                "Failed to load the worktree's threads",
+                move |connection| {
+                    crate::workspace::known::worktree_threads(connection, &path)
+                        .map(|ids| json!({"threadIds": ids}))
+                },
+            )
+            .await
+        }
         "orchestration.subscribeThread" => subscribe_thread(state, payload).await,
         "orchestration.getThreadProjection" => get_thread_projection(state, payload).await,
         "orchestration.subscribePromptSuggestion" => {
@@ -433,6 +515,18 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
         }
         "orchestration.searchThreads" => search_threads(state, payload).await,
         _ => Reply::Exit(die(format!("Unknown request tag: {tag}"))),
+    }
+}
+
+/// A read of shell rows, failing with `OrchestrationV2GetShellSnapshotError`.
+async fn shell_rows(
+    state: &SharedState,
+    failure: &str,
+    read: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<Value> + Send + 'static,
+) -> Reply {
+    match state.read(read).await {
+        Ok(value) => success(value),
+        Err(error) => Reply::Exit(fail(snapshot_error(format!("{failure}: {error}")))),
     }
 }
 

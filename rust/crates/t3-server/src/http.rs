@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::auth::{
     self, ConsumeFailure, CredentialFailure, Session, SessionMethod, client_metadata, trace_id,
 };
-use crate::orchestration::shell;
+use crate::orchestration::shell_trim;
 use crate::{SharedState, time};
 
 pub fn router(state: SharedState) -> Router {
@@ -240,7 +240,10 @@ async fn webhook(
                     ),
                     query,
                     headers,
-                    body_text: encoding_rs::UTF_8.decode_with_bom_removal(&body).0.into_owned(),
+                    body_text: encoding_rs::UTF_8
+                        .decode_with_bom_removal(&body)
+                        .0
+                        .into_owned(),
                 },
                 hook_id,
                 body,
@@ -1030,7 +1033,7 @@ async fn revoke_other_clients(State(state): State<SharedState>, headers: HeaderM
 async fn orchestration_shell(
     State(state): State<SharedState>,
     headers: HeaderMap,
-    Query(_query): Query<HashMap<String, String>>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     // Authentication runs before the header is decoded, as Effect's HttpApi security does.
     let session = match authenticate(&state, &headers).await {
@@ -1044,7 +1047,15 @@ async fn orchestration_shell(
         return scope_required("orchestration:read");
     }
     // `resumeFrom` is ignored: the answer is always a full snapshot, never `{resumable: true}`.
-    match state.read(shell::read_shell_snapshot).await {
+    let asked = |key: &str| query.get(key).is_some_and(|value| value == "1");
+    let trims = shell_trim::Trims {
+        idle_subagents: asked("omitIdleSubagents"),
+        older_settled: asked("omitOlderSettled"),
+    };
+    match state
+        .read(move |connection| shell_trim::read_subscriber_snapshot(connection, trims))
+        .await
+    {
         Ok(snapshot) => json_response(StatusCode::OK, snapshot),
         Err(error) => internal_error("shell_snapshot_failed", error),
     }

@@ -491,7 +491,12 @@ const DEDUPE_ERROR: &str = "Could not persist webhook dedupe state.";
 const RECORD_ERROR: &str = "Could not record webhook delivery.";
 
 /// `checkCapacity`: windows and immediate runs one task may hold.
-fn queue_full(state: &SharedState, c: &Connection, task: &str, key: &str) -> rusqlite::Result<bool> {
+fn queue_full(
+    state: &SharedState,
+    c: &Connection,
+    task: &str,
+    key: &str,
+) -> rusqlite::Result<bool> {
     let pending: i64 = c.query_row(
         "SELECT COUNT(*) FROM scheduled_task_webhook_pending
          WHERE task_id = ?1 AND state IN ('pending', 'dispatching', 'running')",
@@ -836,7 +841,11 @@ async fn deliver(
         })
     {
         log("rejected_signature", false, None, None).await?;
-        return Ok(Answer::error(401, "invalid_signature", "rejected_signature"));
+        return Ok(Answer::error(
+            401,
+            "invalid_signature",
+            "rejected_signature",
+        ));
     }
     if schedule["maxDeliveryAgeMinutes"]
         .as_i64()
@@ -850,7 +859,9 @@ async fn deliver(
             window.accepted.retain(|(_, id)| *id != reservation);
         }
     };
-    let filters = schedule["filters"].as_array().map_or(&[][..], Vec::as_slice);
+    let filters = schedule["filters"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
     if let Some(failed) = template::failed_filter(filters, &delivery.request) {
         if WebhookState::take_log(&hooks.filtered_log, &task_id, now) {
             log("filtered", verified, None, Some(failed)).await?;
@@ -1265,7 +1276,10 @@ pub fn relay_hook_base_url(secrets_dir: &std::path::Path) -> Option<String> {
     let read = |name: &str| store.get(name).ok().flatten();
     let relay = String::from_utf8_lossy(&read("cloud-relay-url")?).into_owned();
     let config: Value = serde_json::from_slice(&read("cloud-endpoint-runtime-config")?).ok()?;
-    let key = str_field(&config, "tunnelName")?.trim().rsplit('-').next()?;
+    let key = str_field(&config, "tunnelName")?
+        .trim()
+        .rsplit('-')
+        .next()?;
     let relay = relay.trim_end_matches('/');
     let hex = key.len() == 16
         && key

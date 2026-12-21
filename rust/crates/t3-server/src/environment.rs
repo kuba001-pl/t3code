@@ -166,8 +166,8 @@ fn machine_kind() -> Option<&'static str> {
 /// settledWorktreeCleanup (worktree and file rules are not applied), hostPressure,
 /// environmentThemes, usageLimitSources, providerWorkspaceSnapshotsOnDemand, modelCatalogRefresh,
 /// threadWorkspaceMoves, pullRequestStackActions, localServerStop, previewTunnelSetting, serverBrowser, environmentName
-/// (read only at startup), voice, linked environments, shellThreadFamilies, shellOlderSettled,
-/// mcpHostedApproval, wsAckWindow.
+/// (read only at startup), voice, linked environments,
+/// mcpHostedApproval.
 fn capabilities() -> Value {
     let mut capabilities = Map::new();
     for name in [
@@ -236,10 +236,13 @@ fn capabilities() -> Value {
         "threadGroups",
         "runScopedThreadWait",
         "mcpApprovalCodes",
+        "shellThreadFamilies",
+        "shellOlderSettled",
         "htmlPreviewTheme",
         "agentFeedback",
     ];
     capabilities.extend(names.map(|name| (name.to_owned(), json!(true))));
+    capabilities.insert("wsAckWindow".into(), json!(crate::ws::MAX_ACK_WINDOW));
     // Clients seed Live Activities unless told that this server publishes none.
     capabilities.insert("agentActivityPublishing".into(), json!(false));
     Value::Object(capabilities)

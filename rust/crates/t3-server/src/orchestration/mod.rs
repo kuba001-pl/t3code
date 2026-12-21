@@ -41,6 +41,7 @@ pub mod secret_request;
 pub mod settlement;
 pub mod setup_script;
 pub mod shell;
+pub mod shell_trim;
 pub mod sink;
 pub mod steer;
 pub mod switch;

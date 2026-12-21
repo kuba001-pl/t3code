@@ -337,6 +337,13 @@ pub struct ConfigInputs<'a> {
 fn feature_flags(object: &mut Map<String, Value>) {
     // Cold thread opens go socket-only: `subscribeThread` answers with a full snapshot.
     object.insert("threadSnapshotPagination".into(), json!(true));
+    for name in [
+        "shellThreadFamilies",
+        "threadLinkMetadata",
+        "shellOlderSettled",
+    ] {
+        object.insert(name.into(), json!(true));
+    }
 }
 
 /// `FeatureFlags` from `T3CODE_FEATURE_FLAGS` (`name[=value],...`; a bare name is on). A value

@@ -1,6 +1,8 @@
 //! `KnownWorkspaces` (`apps/server/src/workspace/KnownWorkspaces.ts`) and the managed worktree
 //! directories (`apps/server/src/worktreesDirectory.ts`): where client writes may land.
 
+use std::collections::HashMap;
+
 use serde_json::Value;
 
 use super::paths::{self, is_within_root};
@@ -133,7 +135,7 @@ pub async fn contains(state: &SharedState, real_path: &str) -> bool {
         })
         .await
         .unwrap_or_default();
-    let mut listed: std::collections::HashMap<String, Vec<String>> = Default::default();
+    let mut listed: HashMap<String, Vec<String>> = Default::default();
     for (worktree_path, project_id) in threads {
         if !paths::is_absolute(&worktree_path) {
             continue;
@@ -188,4 +190,56 @@ pub async fn assert_contains(state: &SharedState, cwd: &str) -> Result<(), Optio
     } else {
         Err(None)
     }
+}
+
+/// `normalizeProjectPathForComparison` for this host's paths.
+fn comparable(path: &str) -> &str {
+    let path = path.trim();
+    match path.trim_end_matches('/') {
+        "" => path,
+        trimmed => trimmed,
+    }
+}
+
+/// `isSameOrInsideProjectPath`.
+pub fn is_same_or_inside_project(root: &str, target: &str) -> bool {
+    let (root, target) = (comparable(root), comparable(target));
+    target
+        .strip_prefix(root)
+        .is_some_and(|rest| rest.is_empty() || root.ends_with('/') || rest.starts_with('/'))
+}
+
+/// `worktreeThreadIds`: threads, archived ones included, on a worktree path or in a folder inside
+/// it, as written or once links are resolved.
+pub fn worktree_threads(
+    connection: &rusqlite::Connection,
+    worktree: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let real = |path: &str| {
+        std::fs::canonicalize(path).map_or_else(
+            |_| path.to_owned(),
+            |real| real.to_string_lossy().into_owned(),
+        )
+    };
+    let mut statement = connection.prepare_cached(
+        "SELECT thread_id, json_extract(payload_json, '$.worktreePath')
+         FROM orchestration_v2_projection_threads
+         WHERE deleted_at IS NULL AND json_extract(payload_json, '$.worktreePath') IS NOT NULL",
+    )?;
+    let bindings: Vec<(String, String)> = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let worktree_real = real(worktree);
+    let mut resolved: HashMap<&str, String> = HashMap::new();
+    Ok(bindings
+        .iter()
+        .filter(|(_, path)| {
+            is_same_or_inside_project(worktree, path)
+                || is_same_or_inside_project(
+                    &worktree_real,
+                    resolved.entry(path).or_insert_with(|| real(path)),
+                )
+        })
+        .map(|(id, _)| id.clone())
+        .collect())
 }

@@ -1418,7 +1418,7 @@ pub async fn assert_checkout_idle(
     let (projects, threads) = state
         .read(|connection| {
             let projects = crate::orchestration::shell::read_project_shells(connection)?;
-            let mut threads = crate::orchestration::shell::read_shell_snapshot(connection)?;
+            let mut threads = crate::orchestration::shell::read_shell_snapshot(connection, None)?;
             let archived = crate::orchestration::shell::read_archived_shell_snapshot(connection)?;
             let mut all: Vec<Value> = threads["threads"]
                 .as_array_mut()
