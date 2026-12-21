@@ -157,8 +157,8 @@ impl TerminalOutputScreenState {
         // Lines below a cursor that moved up can't scroll out; they keep only their ends.
         if window_chars > max_chars {
             let mut budget = max_chars as isize;
-            for row in 0..=terminal.row {
-                budget -= terminal.lines[row].len as isize;
+            for line in &terminal.lines[..=terminal.row] {
+                budget -= line.len as isize;
             }
             for row in terminal.row + 1..terminal.lines.len() {
                 let length = terminal.lines[row].len;
@@ -632,14 +632,15 @@ fn format_pen(attributes: &Attributes) -> String {
 fn extended_color(code: f64, params: &[f64], index: usize) -> (Option<String>, usize) {
     let code = js_number_string(code);
     match params.get(index + 1) {
-        Some(&mode) if mode == 5.0 => match params.get(index + 2) {
-            Some(&value) if !(value > 255.0) => (
+        Some(&5.0) => match params.get(index + 2) {
+            // NaN passes, as `!(value > 255)` does in JS.
+            Some(&value) if value.partial_cmp(&255.0) != Some(std::cmp::Ordering::Greater) => (
                 Some(format!("{code};5;{}", js_number_string(value))),
                 index + 3,
             ),
             _ => (None, index + 3),
         },
-        Some(&mode) if mode == 2.0 => {
+        Some(&2.0) => {
             let channels = (
                 params.get(index + 2),
                 params.get(index + 3),
@@ -1153,10 +1154,7 @@ impl Terminal {
     }
 
     fn csi(&mut self, params: &[u16], final_byte: u16) {
-        if !params
-            .iter()
-            .all(|&unit| matches!(unit, 0x30..=0x3A | 0x3B))
-        {
+        if !params.iter().all(|&unit| matches!(unit, 0x30..=0x3B)) {
             return;
         }
         let params = String::from_utf16_lossy(params);

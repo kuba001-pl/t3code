@@ -430,7 +430,7 @@ impl CodexSession {
         let turn = params["turnId"].as_str().unwrap_or_default();
         let thread = self.turn_thread(turn).or_else(|| {
             root_thread
-                .filter(|_| lock(&self.subagents).turns.get(turn).is_none())
+                .filter(|_| !lock(&self.subagents).turns.contains_key(turn))
                 .map(str::to_owned)
         });
         if let (Some(thread), Some(item), Some(delta)) =
@@ -1773,7 +1773,9 @@ async fn run_turn(
                 late_notification(&providers, &session, &method, &params).await;
             }
             Inbound::Request { id, method, params } => {
-                if !late_request(&providers, &session, id.clone(), &method, &params).await {
+                let handled =
+                    late_request(&providers, &session, id.clone(), &method, &params).await;
+                if !handled {
                     let _ = client
                         .respond_error(id, -32000, "No T3 Code turn is waiting for this request.")
                         .await;
