@@ -151,6 +151,18 @@ pub static OTHER_SESSION_REVOCATIONS: std::sync::atomic::AtomicU64 =
 /// The subject of MCP-client and peer-link sessions (`MCP_CLIENT_SUBJECT`).
 pub const MCP_CLIENT_SUBJECT: &str = "mcp-client";
 
+/// The route a client's uploads take, which decides how large a file may be.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UploadRoute {
+    /// Another machine or a tunnel: the usual cap.
+    #[default]
+    Capped,
+    /// This machine, or Tailscale through a proxy (`isDirectRouteRequest`).
+    Direct,
+    /// A Tailscale peer with nothing in between (`isTailscalePeerRequest`).
+    Tailscale,
+}
+
 #[derive(Debug, Clone)]
 pub struct Session {
     pub session_id: String,
@@ -162,6 +174,8 @@ pub struct Session {
     pub settings_client: SettingsClient,
     /// The socket's RPC client id (Effect RPC's per-connection `client.id`); set by `/ws`.
     pub rpc_client_id: u64,
+    /// How the socket reached this server; set by `/ws`.
+    pub upload_route: UploadRoute,
 }
 
 impl Session {
@@ -494,6 +508,7 @@ impl Auth {
             expires_at_ms: if peer_link { row.expires_at_ms } else { exp },
             settings_client: SettingsClient::default(),
             rpc_client_id: 0,
+            upload_route: UploadRoute::default(),
         })
     }
 
@@ -605,6 +620,7 @@ impl Auth {
             expires_at_ms: row.expires_at_ms,
             settings_client: SettingsClient::default(),
             rpc_client_id: 0,
+            upload_route: UploadRoute::default(),
         })
     }
 

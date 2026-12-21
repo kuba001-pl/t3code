@@ -205,7 +205,7 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
     match tag {
         "server.probe" => success(json!({"serverTime": crate::time::now_iso()})),
         "server.getConfig" => success(server_config::build_config(
-            &state.config_inputs(session.settings_client),
+            &state.config_inputs(session),
             false,
         )),
         "server.updateProvider" => {

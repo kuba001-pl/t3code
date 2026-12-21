@@ -317,7 +317,7 @@ pub fn upload_input(payload: &Value) -> Decoded<Value> {
         );
         out.insert(
             "sizeBytes".into(),
-            json!(fields.int("sizeBytes", 1, Some(2 * 1024 * 1024 * 1024))?),
+            json!(fields.int("sizeBytes", 1, Some(super::upload::MAX_DIRECT_FILE_BYTES as i64))?),
         );
     } else {
         put(&mut out, "type", fields.literal("type", false, &["image"])?);

@@ -481,7 +481,7 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
             .get("settingsDefaultsDigest")
             .and_then(Value::as_str)
             == Some(settings::defaults_digest());
-    let mut first = server_config::first_event(&state.config_inputs(client), payload);
+    let mut first = server_config::first_event(&state.config_inputs(session), payload);
     let mut rounds = state.orchestrator.providers.status.subscribe();
     let mut changes = state.host.settings.subscribe();
     let config = state.config.clone();

@@ -11,7 +11,9 @@ use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
+use crate::auth::UploadRoute;
 use crate::config::ServerConfig;
+use crate::host::assets::upload::MAX_DIRECT_FILE_BYTES;
 use crate::settings_redaction::{self, SettingsClient};
 use crate::time;
 
@@ -326,6 +328,7 @@ pub struct ConfigInputs<'a> {
     pub descriptor: &'a Value,
     pub auth_descriptor: &'a Value,
     pub client: SettingsClient,
+    pub upload_route: UploadRoute,
     /// `ManagedProjectFolders.scratchRoot`, absent while threads without a project are off.
     pub scratch_root: Option<String>,
 }
@@ -371,7 +374,15 @@ pub fn build_config(inputs: &ConfigInputs<'_>, compact: bool) -> Value {
     let settings = read_settings(&config.settings_path());
     let providers = read_providers(&config.caches_dir(), &settings);
     let mut object = Map::new();
-    object.insert("environment".into(), inputs.descriptor.clone());
+    let mut environment = inputs.descriptor.clone();
+    if inputs.upload_route != UploadRoute::Capped {
+        let files = &mut environment["capabilities"]["fileAttachments"];
+        files["maxUploadBytes"] = json!(MAX_DIRECT_FILE_BYTES);
+        if inputs.upload_route == UploadRoute::Tailscale {
+            files["tailscalePeer"] = json!(true);
+        }
+    }
+    object.insert("environment".into(), environment);
     object.insert("auth".into(), inputs.auth_descriptor.clone());
     object.insert("cwd".into(), json!(config.cwd.display().to_string()));
     if let Some(host) = crate::environment::hostname() {

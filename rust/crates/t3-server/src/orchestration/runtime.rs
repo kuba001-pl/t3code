@@ -1453,6 +1453,15 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
             return Err(CommitError::Invalid(format!("{kind}: {key} is missing")));
         }
     }
+    if kind == "thread.pull-request.link"
+        && !str_field(payload, "source").is_some_and(|source| {
+            ["manual", "created", "agent", "stack", "stack-dismissed"].contains(&source)
+        })
+    {
+        return Err(CommitError::Invalid(
+            "thread.pull-request.link: source is not a link source".into(),
+        ));
+    }
     if kind == "thread.visit"
         && str_field(payload, "searchQuery").is_some_and(|q| q.encode_utf16().count() > 200)
     {

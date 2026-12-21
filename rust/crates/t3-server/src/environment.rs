@@ -160,32 +160,89 @@ fn machine_kind() -> Option<&'static str> {
     }
 }
 
-/// Capabilities this server implements. Keep this list honest: each one changes client behavior.
+/// Capabilities this server implements, in Node's order. Keep this list honest: each one changes
+/// client behavior. Left out because the feature is missing: accessTokenRenewal and
+/// sessionKeyPairing (no DPoP), storageCleanup, storageCleanupRun, projectWorktreeCleanup and
+/// settledWorktreeCleanup (worktree and file rules are not applied), hostPressure,
+/// environmentThemes, usageLimitSources, providerWorkspaceSnapshotsOnDemand, modelCatalogRefresh,
+/// threadWorkspaceMoves, pullRequestStackActions, localServerStop, previewTunnelSetting, serverBrowser, environmentName
+/// (read only at startup), voice, linked environments, shellThreadFamilies, shellOlderSettled,
+/// mcpHostedApproval, wsAckWindow.
 fn capabilities() -> Value {
-    json!({
-        // `server.probe` answers with serverTime.
-        "connectionProbe": true,
-        // `server.getDatabaseStorage` / `server.reclaimDatabaseSpace` (host/storage.rs).
-        "databaseStorage": true,
-        // `server.checkOtlpEndpoint`, `server.checkSecretSource`, `server.getNpmRelease`.
-        "otlpEndpointCheck": true,
-        "secretSourceCheck": true,
-        "npmReleaseLookup": true,
-        // Settings patches take `{ update }` text generator entries.
-        "textGeneratorUpdates": true,
-        // `subscribeHtmlPreviewTheme`.
-        "htmlPreviewTheme": true,
-        // `thread.auto-settle.set` is decided as Node does.
-        "threadAutoSettleOptOut": true,
-        // `thread.stop` stops a thread without a run id.
-        "threadStop": true,
-        // `issues.*` (forge/issues): clients show the Issues page and issue links only with it.
-        "issues": true,
-        // `issues.linkedThreads`.
-        "issueLinkedThreads": true,
-        // `orchestration.subscribeCommandOutput` (provider/command_output.rs).
-        "commandOutputStreaming": true,
-    })
+    let mut capabilities = Map::new();
+    for name in [
+        "repositoryIdentity",
+        "connectionProbe",
+        "attachmentUploads",
+        "questionAttachments",
+    ] {
+        capabilities.insert(name.into(), json!(true));
+    }
+    // A socket on a direct route is told its larger cap (`build_config`).
+    capabilities.insert(
+        "fileAttachments".into(),
+        json!({ "maxUploadBytes": crate::host::assets::upload::MAX_FILE_BYTES }),
+    );
+    let names = [
+        "pullRequests",
+        "pullRequestChecks",
+        "issues",
+        "linkedThreadRefreshes",
+        "issueLinkedThreads",
+        "issueTrackerAccounts",
+        "sideChats",
+        "vcsBranchStatus",
+        "inlineMessageContext",
+        "requiredWorktreeBootstrap",
+        "threadSettlement",
+        "threadAutoSettlement",
+        "databaseStorage",
+        "otlpEndpointCheck",
+        "textGeneratorUpdates",
+        "secretSourceCheck",
+        "worktreesDirectory",
+        "threadAutoSettlementScope",
+        "threadRestartContinuation",
+        "projectSettingsOverrides",
+        "projectProviderInstanceOverrides",
+        "threadSnooze",
+        "threadForceStop",
+        "usagePriceOverrides",
+        "usageModelAliases",
+        "threadPinning",
+        "threadPinReorder",
+        "threadActiveReorder",
+        "threadAutoSettleOptOut",
+        "threadProjectFromScratch",
+        "threadTitleRegeneration",
+        "commandOutputStreaming",
+        "threadVisitedTracking",
+        "threadPullRequests",
+        "threadPullRequestWatch",
+        "threadPullRequestLinking",
+        "serverResolvedCommandContext",
+        "threadStop",
+        "environmentIcon",
+        "projectCloneTracking",
+        "projectOrganization",
+        "ignoredFileListing",
+        "ignoredFileSearch",
+        "triage",
+        "oneTimeSchedules",
+        "freshContext",
+        "scheduledTaskThreadModes",
+        "scheduledTaskGateScripts",
+        "npmReleaseLookup",
+        "threadGroups",
+        "runScopedThreadWait",
+        "mcpApprovalCodes",
+        "htmlPreviewTheme",
+        "agentFeedback",
+    ];
+    capabilities.extend(names.map(|name| (name.to_owned(), json!(true))));
+    // Clients seed Live Activities unless told that this server publishes none.
+    capabilities.insert("agentActivityPublishing".into(), json!(false));
+    Value::Object(capabilities)
 }
 
 pub fn descriptor(environment_id: &str, label: &str) -> Value {

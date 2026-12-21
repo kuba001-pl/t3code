@@ -494,7 +494,6 @@ pub async fn dispatch(
     if let Some(denied) = require(session, &[scope]) {
         return Some(denied);
     }
-    super::pr_linked::start(state);
     if tag == "pullRequests.subscribeLinkedThreadRefreshes" {
         return Some(super::pr_linked::subscribe());
     }

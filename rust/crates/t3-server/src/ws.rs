@@ -7,13 +7,14 @@
 //! A socket closes when its session is revoked or expires, and when its client stops reading.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::ws::{
     Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection,
 };
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
@@ -37,6 +38,7 @@ const MAX_IN_FLIGHT: usize = 512;
 pub async fn upgrade(
     State(state): State<SharedState>,
     Query(query): Query<HashMap<String, String>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
@@ -56,6 +58,7 @@ pub async fn upgrade(
         .map(|t| t.trim().to_owned())
         .filter(|t| !t.is_empty());
     let inner = state.clone();
+    let upload_route = crate::host::assets::serve::upload_route(&headers, peer);
     let session = state
         .read(move |connection| {
             Ok(match ticket {
@@ -83,6 +86,7 @@ pub async fn upgrade(
     session.settings_client = SettingsClient::from_capabilities(
         query.get("clientCapabilities").map_or("", String::as_str),
     );
+    session.upload_route = upload_route;
     let upgrade = match upgrade {
         Ok(upgrade) => upgrade,
         Err(rejection) => return rejection.into_response(),
