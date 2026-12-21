@@ -24,7 +24,7 @@ const ONE_JOB_AT_A_TIME: &str =
 const FAILED_CONCLUSIONS: [&str; 4] = ["failure", "cancelled", "timed_out", "startup_failure"];
 
 /// `quoteGitPatchPath`: quoted only when a byte needs an escape.
-fn quote_patch_path(path: &str) -> String {
+pub(crate) fn quote_patch_path(path: &str) -> String {
     let mut body = String::new();
     let mut quoting = false;
     for ch in path.chars() {

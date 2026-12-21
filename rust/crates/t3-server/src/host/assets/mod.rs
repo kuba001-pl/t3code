@@ -15,7 +15,7 @@ mod resolve;
 pub(crate) mod serve;
 pub(crate) mod signer;
 pub(crate) mod store;
-mod tool_images;
+pub(crate) mod tool_images;
 pub mod upload;
 
 use axum::Router;

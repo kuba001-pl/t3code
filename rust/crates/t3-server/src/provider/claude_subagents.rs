@@ -715,7 +715,7 @@ impl ClaudeTurn {
             subagent.child_thread_id.clone(),
             subagent.child_root_node_id.clone(),
         ));
-        let events = self.tool_artifacts(id, &tool, "running", None);
+        let events = self.tool_artifacts(id, &tool, "running");
         self.subagents.tool_calls.insert(id.to_owned(), tool);
         events
     }
@@ -1122,7 +1122,7 @@ impl ClaudeTurn {
             };
             for id in open {
                 if let Some(tool) = self.subagents.tool_calls.remove(&id) {
-                    events.extend(self.tool_artifacts(&id, &tool, status, None));
+                    events.extend(self.tool_artifacts(&id, &tool, status));
                 }
             }
         }

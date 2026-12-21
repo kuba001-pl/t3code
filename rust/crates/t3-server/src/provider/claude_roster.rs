@@ -6,8 +6,9 @@ use std::collections::HashSet;
 
 use serde_json::{Map, Value, json};
 
-use super::claude_adapter::{ClaudeTurn, classify, turn_item_id};
+use super::claude_adapter::{ClaudeTurn, turn_item_id};
 use super::claude_subagents::is_non_subagent_task;
+use super::claude_tools::classify;
 use crate::orchestration::sink::Event;
 use crate::time::now_iso;
 

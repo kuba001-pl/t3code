@@ -842,7 +842,7 @@ fn strip_trailing_commas(chars: &[char]) -> String {
     out
 }
 
-fn parse_lenient_json(text: &str) -> Option<Value> {
+pub(crate) fn parse_lenient_json(text: &str) -> Option<Value> {
     let without_bom = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let chars: Vec<char> = without_bom.chars().collect();
     let stripped = strip_trailing_commas(&strip_comments(&chars));

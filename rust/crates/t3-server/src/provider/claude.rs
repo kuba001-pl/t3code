@@ -5,7 +5,7 @@
 //! The CLI is the user's own install and login; this server never reads its credentials.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use super::claude_adapter::{self, ClaudeContext, ClaudeTurn, Pending};
+use super::claude_tools;
 use super::instructions;
 use super::mcp::McpLease;
 use super::stream_json::StreamJsonClient;
@@ -377,6 +378,10 @@ pub struct ClaudeSession {
     /// or the between-turns reader.
     waits: Mutex<Vec<WaitRequest>>,
     wait_ready: tokio::sync::Notify,
+    cwd: String,
+    /// The permission mode the CLI was launched in, and the one its first `init` reported.
+    requested_mode: &'static str,
+    opened_mode: Mutex<Option<String>>,
     /// The title the native session last took (`appliedSessionTitles`); `claude --resume` shows it.
     applied_title: Mutex<Option<String>>,
 }
@@ -472,6 +477,8 @@ pub struct Sessions {
     by_session: tokio::sync::Mutex<HashMap<String, Arc<ClaudeSession>>>,
     /// Each Claude session's model ledger, kept across its processes (`modelLedgers`).
     ledgers: Mutex<HashMap<String, claude_adapter::Ledger>>,
+    /// Native sessions already told Auto is unavailable (`announcedAutoFallbacks`).
+    auto_fallbacks: Mutex<HashSet<String>>,
     /// Context windows Claude Code reported, per instance and model.
     windows: Mutex<HashMap<(String, String), i64>>,
     latest_plans: claude_adapter::LatestPlans,
@@ -995,6 +1002,9 @@ async fn open_session(
         held_checkpoints: Mutex::new(HashMap::new()),
         waits: Mutex::new(Vec::new()),
         wait_ready: tokio::sync::Notify::new(),
+        cwd: start.cwd.clone(),
+        requested_mode: permission_mode(&start.runtime_mode, &start.interaction_mode),
+        opened_mode: Mutex::new(None),
         applied_title: Mutex::new(applied_title),
     }))
 }
@@ -1362,6 +1372,10 @@ pub(crate) async fn start_turn(
     if clears_phase {
         events.push(phase_event(&start.thread_id, &session.payload, None));
     }
+    // An init that arrived before this turn attached, as on a reused session.
+    if let Some(notice) = auto_fallback_notice(&providers, &session, turn.continuation) {
+        events.push(turn.notice("auto-mode-unavailable", &notice));
+    }
     events.push(turn.started_event());
     // A continuation sends no prompt, so its budget and thread stay as they were.
     let (sent_bytes, sent_pages) = if turn.continuation {
@@ -1450,6 +1464,38 @@ fn restores_model_ledger(version: Option<&str>) -> bool {
             .collect()
     };
     version.is_some_and(|version| parse(version) >= vec![2, 1, 280])
+}
+
+/// `announceAutoFallback`: Claude says at init whether it runs in Auto; the notice shows once per
+/// native session.
+fn auto_fallback_notice(
+    providers: &Providers,
+    session: &ClaudeSession,
+    continuation: bool,
+) -> Option<String> {
+    let opened = lock(&session.opened_mode).clone()?;
+    if session.requested_mode != "auto"
+        || opened == "auto"
+        || continuation
+        || !lock(&providers.claude.auto_fallbacks).insert(session.native_id.clone())
+    {
+        return None;
+    }
+    let base = launch_base(&instance_config(
+        providers.engine(),
+        session.payload["providerInstanceId"]
+            .as_str()
+            .unwrap_or_default(),
+    ));
+    let reason = super::claude_fork::config_dir(&base.env).and_then(|config_dir| {
+        super::claude_modes::mode_availability(
+            &config_dir,
+            Path::new(&session.cwd),
+            &base.launch_args,
+        )
+        .auto_disabled_by
+    });
+    Some(super::claude_modes::auto_unavailable_notice(reason))
 }
 
 impl ClaudeSession {
@@ -1645,11 +1691,37 @@ async fn run_turn(
                     }
                     Some("system") if message["subtype"] == "init" => {
                         // An older CLI's resume starts its ledger from zero, once per process.
-                        if !session.received_init.swap(true, Ordering::Relaxed)
-                            && session.resumed
-                            && !restores_model_ledger(message["claude_code_version"].as_str())
+                        if !session.received_init.swap(true, Ordering::Relaxed) {
+                            *lock(&session.opened_mode) = Some(
+                                message["permissionMode"]
+                                    .as_str()
+                                    .unwrap_or(session.requested_mode)
+                                    .to_owned(),
+                            );
+                            if session.resumed
+                                && !restores_model_ledger(message["claude_code_version"].as_str())
+                            {
+                                *lock(&session.ledger) = Some(Vec::new());
+                            }
+                        }
+                        if let Some(notice) =
+                            auto_fallback_notice(&providers, &session, turn.continuation)
                         {
-                            *lock(&session.ledger) = Some(Vec::new());
+                            writer.emit(vec![turn.notice("auto-mode-unavailable", &notice)]);
+                        }
+                    }
+                    // Claude withdraws a request it no longer needs, such as one a hook answered.
+                    Some("control_cancel_request") => {
+                        let withdrawn = {
+                            let mut pending = lock(&active.pending);
+                            let id = pending
+                                .iter()
+                                .find(|(_, request)| message["request_id"] == request.control_id)
+                                .map(|(id, _)| id.clone());
+                            id.and_then(|id| pending.remove(&id))
+                        };
+                        if let Some(request) = withdrawn {
+                            writer.emit(turn.cancel_events(&request));
                         }
                     }
                     Some("control_request") => {
@@ -1667,11 +1739,21 @@ async fn run_turn(
                                         "toolUseID": request["tool_use_id"]}))
                                     .await;
                             }
+                            Some("can_use_tool")
+                                if session.requested_mode == "bypassPermissions"
+                                    && claude_tools::removal_denial(request).is_some() =>
+                            {
+                                let _ = client
+                                    .respond(&control_id, json!({"behavior": "deny",
+                                        "message": claude_tools::removal_denial(request),
+                                        "toolUseID": request["tool_use_id"]}))
+                                    .await;
+                            }
                             Some("can_use_tool") => {
                                 let (pending, events) = if request["tool_name"] == "AskUserQuestion" {
                                     turn.begin_user_input(&control_id, request)
                                 } else {
-                                    turn.begin_approval(&control_id, request)
+                                    turn.begin_approval(&control_id, request, session.requested_mode == "bypassPermissions")
                                 };
                                 let request_id = str_field(&pending.request, "id").unwrap_or_default().to_owned();
                                 lock(&active.pending).insert(request_id, pending);
