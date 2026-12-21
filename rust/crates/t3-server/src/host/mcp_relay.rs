@@ -581,8 +581,10 @@ pub async fn announce(state: &SharedState, thread_id: &str, server: &str, reques
         "turn-item.updated",
         &now,
         json!({
-            "id": crate::orchestration::ids::run_signal_item(run_id,
-                &format!("mcp-gateway-{kind}:{server}")),
+            "id": crate::orchestration::ids::run_signal_item(
+                run_id,
+                &crate::orchestration::ids::enc(&format!("mcp-gateway-{kind}:{server}")),
+            ),
             "threadId": thread_id,
             "runId": run_id,
             "nodeId": run["rootNodeId"],
@@ -933,6 +935,10 @@ async fn relay(State(state): State<SharedState>, request: Request) -> Response {
     let mut out = Response::builder().status(status.as_u16());
     // Event streams must reach the agent as they arrive, not after compression buffers them.
     out = out.header(header::CACHE_CONTROL, "no-store, no-transform");
+    // A streamed response without its own type goes out as bytes, as Node's stream response.
+    if !response.headers().contains_key(header::CONTENT_TYPE) {
+        out = out.header(header::CONTENT_TYPE, "application/octet-stream");
+    }
     for (key, value) in response.headers() {
         if is_forwarded_response_header(key.as_str())
             && let (Ok(key), Ok(value)) = (

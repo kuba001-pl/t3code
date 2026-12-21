@@ -1915,6 +1915,20 @@ impl Providers {
         }
     }
 
+    /// `releaseUnlessBusy` for a sign-in that must reopen the session (`manual_shutdown`): its
+    /// process stops, the stop is recorded and the credential it held is revoked, so the next
+    /// message reopens it with the new routes.
+    pub async fn release_for_reopen(&self, thread_id: &str, provider_session_id: &str) {
+        let session = self.sessions.lock().await.remove(provider_session_id);
+        let Some(session) = session else {
+            self.detach(thread_id, provider_session_id, false).await;
+            return;
+        };
+        session.close().await;
+        self.record_stopped(&session).await;
+        self.mcp.clear(thread_id, None);
+    }
+
     /// `providerSessionManager.closeInstance`: every ACP session of the instance stops (manual
     /// shutdown) before its agent's configuration or sign-in changes.
     pub(crate) async fn close_instance_sessions(&self, instance_id: &str) {

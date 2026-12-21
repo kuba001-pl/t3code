@@ -778,7 +778,9 @@ async fn reopen_through_gateway(state: &SharedState, input: &ProviderSignIn) {
     if busy {
         return;
     }
-    providers.detach(&input.thread_id, session, false).await;
+    providers
+        .release_for_reopen(&input.thread_id, session)
+        .await;
 }
 
 /// `provider.mcpSignIn.start` and `provider.mcpSignIn.complete` (`McpSignIn.start`/`complete`).
