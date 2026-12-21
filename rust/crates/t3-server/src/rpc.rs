@@ -819,6 +819,26 @@ async fn get_thread_projection(state: &SharedState, payload: Value) -> Reply {
 fn dispatch_error(command: &Value, error: &CommitError) -> Value {
     let command_id = command.get("commandId").cloned().unwrap_or(Value::Null);
     let command_type = command.get("type").cloned().unwrap_or(Value::Null);
+    // Most commands load their thread's projection first (`loadProjectionForCommand`), so a
+    // missing thread fails as that read, not as a dispatch refusal.
+    if let CommitError::Refused(refusal) = error
+        && let Some(thread_id) = command.get("threadId").and_then(Value::as_str)
+        && refusal.0 == format!("Thread {thread_id} was not found.")
+    {
+        let missing = format!("No orchestration projection exists for thread {thread_id}.");
+        return json!({
+            "_tag": "OrchestrationV2DispatchCommandError",
+            "commandId": command_id,
+            "commandType": command_type,
+            "message": missing,
+            "detail": missing,
+            "cause": {
+                "name": "OrchestratorProjectionError",
+                "message": format!("Failed to load orchestration projection for thread {thread_id}."),
+                "cause": {"name": "ProjectionStoreThreadNotFoundError", "message": missing},
+            },
+        });
+    }
     let mut wire = json!({
         "_tag": "OrchestrationV2DispatchCommandError",
         "commandId": command_id,
