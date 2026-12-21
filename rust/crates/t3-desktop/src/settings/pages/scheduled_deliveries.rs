@@ -126,11 +126,9 @@ fn outcome_badge(delivery: &Value, theme: &Theme) -> gpui_kit::Div {
     let label = outcome_label(delivery);
     match outcome {
         "accepted" => badge_label(label, theme.success_foreground, success.opacity(tint)),
-        "duplicate" | "coalesced" | "disabled" | "rate_limited" | "expired" => badge_label(
-            label,
-            theme.warning_foreground,
-            theme.warning.opacity(tint),
-        ),
+        "duplicate" | "coalesced" | "disabled" | "rate_limited" | "expired" => {
+            badge_label(label, theme.warning_foreground, theme.warning.opacity(tint))
+        }
         "dispatch_failed" | "rejected_signature" => badge_label(
             label,
             theme.error_foreground,
@@ -223,13 +221,11 @@ fn detail(delivery: &Value, theme: &Theme) -> AnyElement {
                 .text_sm()
                 .line_height(px(20.))
                 .child(outcome_badge(delivery, theme))
-                .child(
-                    div().text_color(theme.foreground).child(format!(
-                        "{} · {}",
-                        delivery["method"].as_str().unwrap_or_default(),
-                        received(delivery)
-                    )),
-                )
+                .child(div().text_color(theme.foreground).child(format!(
+                    "{} · {}",
+                    delivery["method"].as_str().unwrap_or_default(),
+                    received(delivery)
+                )))
                 .when(delivery["signatureVerified"] == true, |row| {
                     row.child(div().text_color(muted).child("Signature verified"))
                 }),
@@ -359,14 +355,14 @@ pub fn render(
         }
     } else if list.is_null() {
         Some(text_sm("Loading deliveries…", muted).into_any_element())
-    } else if let Some(deliveries) = list["deliveries"].as_array() {
-        Some(if deliveries.is_empty() {
-            text_sm("No requests yet.", muted).into_any_element()
-        } else {
-            rows(deliveries, theme, cx)
-        })
     } else {
-        None
+        list["deliveries"].as_array().map(|deliveries| {
+            if deliveries.is_empty() {
+                text_sm("No requests yet.", muted).into_any_element()
+            } else {
+                rows(deliveries, theme, cx)
+            }
+        })
     };
     let content = div()
         .flex()
@@ -375,12 +371,13 @@ pub fn render(
         .children(error.map(|error| text_sm(error, theme.destructive)))
         .children(body);
     let back_or_refresh = if selected.is_some() {
-        widgets::outline_button("sched-deliveries-back", None, "Back", false, theme)
-            .on_click(cx.listener(|this, _, _, cx| {
+        widgets::outline_button("sched-deliveries-back", None, "Back", false, theme).on_click(
+            cx.listener(|this, _, _, cx| {
                 this.scratch.remove(SELECTED);
                 this.scratch.remove(DETAIL);
                 cx.notify();
-            }))
+            }),
+        )
     } else {
         let pending = list.is_null();
         widgets::outline_button("sched-deliveries-refresh", None, "Refresh", false, theme)
@@ -434,7 +431,10 @@ mod tests {
             outcome_label(&json!({ "outcome": "accepted", "pendingWindow": true })),
             "Opened window"
         );
-        assert_eq!(outcome_label(&json!({ "outcome": "rejected_signature" })), "Bad signature");
+        assert_eq!(
+            outcome_label(&json!({ "outcome": "rejected_signature" })),
+            "Bad signature"
+        );
         assert_eq!(outcome_label(&json!({ "outcome": "new_kind" })), "new kind");
     }
 }

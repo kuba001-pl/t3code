@@ -1646,7 +1646,8 @@ impl Session {
                 !crate::project_icon::favicon_known(key) && !self.favicon_loading.contains(key)
             })
             .map(|(key, project)| {
-                let mut resource = json!({"_tag": "project-favicon", "cwd": project.workspace_root});
+                let mut resource =
+                    json!({"_tag": "project-favicon", "cwd": project.workspace_root});
                 if let Some(path) = project.extra.get("faviconPath").and_then(Value::as_str) {
                     resource["path"] = json!(path);
                 }
@@ -1705,14 +1706,19 @@ impl Session {
     }
 
     /// `isScratchProject`: the "No project" project lives at the scratch workspace root.
-    pub fn is_scratch_project(&self, project: &t3_client::t3_protocol::shell::ProjectShell) -> bool {
+    pub fn is_scratch_project(
+        &self,
+        project: &t3_client::t3_protocol::shell::ProjectShell,
+    ) -> bool {
         self.scratch_root().is_some_and(|root| {
             project.workspace_root.trim_end_matches('/') == root.trim_end_matches('/')
         })
     }
 
     /// The projects "New thread in..." offers: every project but "No project".
-    pub fn pickable_projects(&self) -> impl Iterator<Item = &t3_client::t3_protocol::shell::ProjectShell> {
+    pub fn pickable_projects(
+        &self,
+    ) -> impl Iterator<Item = &t3_client::t3_protocol::shell::ProjectShell> {
         self.shell
             .projects
             .iter()

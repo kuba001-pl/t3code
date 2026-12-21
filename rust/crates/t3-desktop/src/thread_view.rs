@@ -1128,7 +1128,7 @@ fn assistant_message(item: &TurnItem, terminal: bool, theme: &Theme) -> AnyEleme
                 theme,
             )
             .markdown_extensions(crate::code_block::extensions())
-                .table_actions(crate::table_copy::actions),
+            .table_actions(crate::table_copy::actions),
         )
         // The footer (copy, fork, reply, time) shows on hover; its row keeps its space.
         .when(terminal, |message| {

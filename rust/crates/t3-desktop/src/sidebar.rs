@@ -167,23 +167,25 @@ impl Sidebar {
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSidebar), cx)),
             )
             // `SidebarBrand` is `hidden md:flex`.
-            .when(!mobile, |header| header.child(
-                div()
-                    .ml(px(4.))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(
-                        svg()
-                            .path("icons/t3-wordmark.svg")
-                            .w(px(16.6))
-                            .h(px(10.))
-                            .text_color(brand),
-                    )
-                    .child(div().text_color(brand_muted).child("Code")),
-            ))
+            .when(!mobile, |header| {
+                header.child(
+                    div()
+                        .ml(px(4.))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(
+                            svg()
+                                .path("icons/t3-wordmark.svg")
+                                .w(px(16.6))
+                                .h(px(10.))
+                                .text_color(brand),
+                        )
+                        .child(div().text_color(brand_muted).child("Code")),
+                )
+            })
     }
 
     fn search_row(&self, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {

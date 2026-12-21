@@ -589,7 +589,11 @@ impl Palette {
                     .iter()
                     .any(|project| &project.id == id && session.is_scratch_project(project))
             });
-            let at = if scratch_current { 0 } else { items.len().min(1) };
+            let at = if scratch_current {
+                0
+            } else {
+                items.len().min(1)
+            };
             let mut scratch = plain_item(
                 "new-thread-in:no-project",
                 "message-square-dashed",
@@ -697,7 +701,13 @@ impl Palette {
                 "action:new-thread-without-project",
                 "message-square-dashed",
                 "New thread without a project",
-                &["new thread", "no project", "without project", "none", "chat"],
+                &[
+                    "new thread",
+                    "no project",
+                    "without project",
+                    "none",
+                    "chat",
+                ],
                 None,
                 Act::NewScratch,
             );

@@ -30,7 +30,9 @@ pub fn render(
         "device-host-eas" => Some(super::device_host_editor::eas(view, theme, window, cx)),
         "create-pairing-link" => Some(super::pairing_link::render(view, theme, window, cx)),
         "scheduled-editor" => Some(super::scheduled_editor::render(view, theme, window, cx)),
-        "scheduled-deliveries" => Some(super::scheduled_deliveries::render(view, theme, window, cx)),
+        "scheduled-deliveries" => {
+            Some(super::scheduled_deliveries::render(view, theme, window, cx))
+        }
         _ => None,
     }
 }

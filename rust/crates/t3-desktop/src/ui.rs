@@ -150,9 +150,12 @@ fn driver_icon_with(driver: &str, size: Pixels, theme: &Theme, gray: bool) -> gp
         "codex" | "openai" => {
             icon("provider-openai", size, tone(theme.foreground)).into_any_element()
         }
-        "claudeAgent" => {
-            icon("provider-claude", size, tone(gpui_kit::rgb(0xd9_77_57).into())).into_any_element()
-        }
+        "claudeAgent" => icon(
+            "provider-claude",
+            size,
+            tone(gpui_kit::rgb(0xd9_77_57).into()),
+        )
+        .into_any_element(),
         "antigravity" => gpui_kit::img("images/provider-antigravity.png")
             .size(size)
             .flex_none()

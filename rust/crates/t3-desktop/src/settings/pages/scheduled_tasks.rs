@@ -116,7 +116,15 @@ pub fn page(
                             .iter()
                             .enumerate()
                             .map(|(index, (icon_name, badge, title, description))| {
-                                template_tile(index, icon_name, badge, title, description, theme, cx)
+                                template_tile(
+                                    index,
+                                    icon_name,
+                                    badge,
+                                    title,
+                                    description,
+                                    theme,
+                                    cx,
+                                )
                             })
                             .collect(),
                         theme,
@@ -461,8 +469,10 @@ pub(super) fn zone_label(time_zone: Option<&str>, run_at: Option<&str>) -> Optio
     }
     // Without the zone's rules, the season decides: this machine's offset when the server shares
     // its zone, else the run's month (April to October is the July side).
-    let local = std::fs::read_link("/etc/localtime")
-        .is_ok_and(|path| path.to_string_lossy().ends_with(&format!("zoneinfo/{zone}")));
+    let local = std::fs::read_link("/etc/localtime").is_ok_and(|path| {
+        path.to_string_lossy()
+            .ends_with(&format!("zoneinfo/{zone}"))
+    });
     let summer = if local {
         july_offset.parse::<i64>().ok() == Some(crate::time::local_offset() / 60)
     } else {
@@ -677,15 +687,15 @@ fn task_row(
                         )))
                     })
                     .when(webhook, |menu| {
-                        menu.child(item("deliveries", "inbox", "Deliveries").on_click(
-                            cx.listener({
+                        menu.child(
+                            item("deliveries", "inbox", "Deliveries").on_click(cx.listener({
                                 let task = task.clone();
                                 move |this, _, _, cx| {
                                     this.open_menu = None;
                                     super::scheduled_deliveries::open(this, task.clone(), cx);
                                 }
-                            }),
-                        ))
+                            })),
+                        )
                     })
                     .child(div().mx_1().my_1().h(px(1.)).bg(theme.border))
                     .child(item("delete", "trash-2", "Delete").on_click(cx.listener(

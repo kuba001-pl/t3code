@@ -4,15 +4,15 @@
 
 use std::cell::RefCell;
 
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::Sizable as _;
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{AppContext as _, Focusable as _};
 use gpui_kit::{
     AnyElement, ClickEvent, ClipboardItem, Context, Entity, FontWeight, Hsla, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
-    deferred, div, px,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, deferred,
+    div, px,
 };
+use gpui_kit::{AppContext as _, Focusable as _};
 use serde_json::{Value, json};
 
 use super::scheduled_tasks::{KEY, TEMPLATES, zone_label};
@@ -228,7 +228,20 @@ fn parse_local(text: &str) -> Option<i64> {
         return None;
     }
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days_in = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let days_in = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
     if day < 1 || day > days_in[(month - 1) as usize] || !(0..10_000).contains(&year) {
         return None;
     }
@@ -372,16 +385,22 @@ fn load_task(view: &mut SettingsView, task: &Value) {
             json!([0, 1, 2, 3, 4, 5, 6])
         },
     );
-    put(view, PROJECT, task["projectId"].as_str().unwrap_or_default());
+    put(
+        view,
+        PROJECT,
+        task["projectId"].as_str().unwrap_or_default(),
+    );
     let thread = task["threadId"].as_str().unwrap_or_default();
     put(view, THREAD, thread);
     put(view, SAVED_THREAD, thread);
     put(
         view,
         THREAD_MODE,
-        task["threadMode"]
-            .as_str()
-            .unwrap_or(if thread.is_empty() { "new_thread" } else { "continue" }),
+        task["threadMode"].as_str().unwrap_or(if thread.is_empty() {
+            "new_thread"
+        } else {
+            "continue"
+        }),
     );
     workspace_draft(view, &task["workspaceStrategy"]);
     put(view, MODEL, task["modelSelection"].clone());
@@ -400,14 +419,34 @@ fn load_task(view: &mut SettingsView, task: &Value) {
     let signature = &schedule["signature"];
     if webhook && signature.is_object() {
         put(view, SIG_ENABLED, true);
-        put(view, SIG_HEADER, signature["header"].as_str().unwrap_or_default());
-        put(view, SIG_ENCODING, signature["encoding"].as_str().unwrap_or("hex"));
-        put(view, SIG_PREFIX, signature["prefix"].as_str().unwrap_or_default());
+        put(
+            view,
+            SIG_HEADER,
+            signature["header"].as_str().unwrap_or_default(),
+        );
+        put(
+            view,
+            SIG_ENCODING,
+            signature["encoding"].as_str().unwrap_or("hex"),
+        );
+        put(
+            view,
+            SIG_PREFIX,
+            signature["prefix"].as_str().unwrap_or_default(),
+        );
     }
     let dedupe = &schedule["dedupe"];
     if webhook {
-        put(view, REPLAY, dedupe["replayKey"].as_str().unwrap_or_default());
-        put(view, COALESCE, dedupe["coalesceKey"].as_str().unwrap_or_default());
+        put(
+            view,
+            REPLAY,
+            dedupe["replayKey"].as_str().unwrap_or_default(),
+        );
+        put(
+            view,
+            COALESCE,
+            dedupe["coalesceKey"].as_str().unwrap_or_default(),
+        );
         if let Some(window) = dedupe["coalesceWindowSeconds"].as_f64() {
             put(view, COALESCE_WINDOW, number_text(window));
         }
@@ -631,7 +670,8 @@ fn is_dedupe_template(template: &str) -> bool {
             expression.strip_prefix(root).is_some_and(|rest| {
                 rest.is_empty()
                     || rest.strip_prefix('.').is_some_and(|rest| {
-                        rest.split('.').all(|segment| !segment.trim_start().is_empty())
+                        rest.split('.')
+                            .all(|segment| !segment.trim_start().is_empty())
                     })
             })
         })
@@ -831,9 +871,12 @@ fn default_model(view: &SettingsView, project: Option<&ProjectEntry>, cx: &gpui_
         model.extra.get("isLegacy").and_then(Value::as_bool) == Some(true)
     };
     let configured = project.and_then(|project| project.default_model.clone());
-    for selection in [configured, Some(session.server_settings["defaultModelSelection"].clone())]
-        .into_iter()
-        .flatten()
+    for selection in [
+        configured,
+        Some(session.server_settings["defaultModelSelection"].clone()),
+    ]
+    .into_iter()
+    .flatten()
     {
         if available.iter().any(|provider| {
             selection["instanceId"].as_str() == Some(provider.instance_id.as_str())
@@ -873,12 +916,9 @@ fn default_model(view: &SettingsView, project: Option<&ProjectEntry>, cx: &gpui_
 /// The selection a save sends: the draft's when its provider is still on, else the default.
 fn active_model(view: &SettingsView, project: Option<&ProjectEntry>, cx: &gpui_kit::App) -> Value {
     let draft = view.scratch.get(MODEL).cloned().unwrap_or(Value::Null);
-    let enabled = view
-        .session
-        .read(cx)
-        .providers
-        .iter()
-        .any(|provider| provider.enabled && draft["instanceId"].as_str() == Some(&provider.instance_id));
+    let enabled = view.session.read(cx).providers.iter().any(|provider| {
+        provider.enabled && draft["instanceId"].as_str() == Some(&provider.instance_id)
+    });
     if !draft.is_null() && enabled {
         draft
     } else {
@@ -977,7 +1017,8 @@ fn worktree_base_ref(base_ref: &str, refs: Option<&Value>) -> String {
     }
     for name in ["main", "master"] {
         if let Some(found) = refs.iter().find(|r| {
-            r["name"].as_str() == Some(name) || r["name"].as_str() == Some(&format!("origin/{name}"))
+            r["name"].as_str() == Some(name)
+                || r["name"].as_str() == Some(&format!("origin/{name}"))
         }) {
             return found["name"].as_str().unwrap_or(name).to_owned();
         }
@@ -1038,7 +1079,10 @@ pub fn save(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
     let selection = active_model(view, ctx.selected_project.as_ref(), cx);
     let title = text(view, TITLE).trim().to_owned();
     let prompt = text(view, PROMPT).trim().to_owned();
-    if title.is_empty() || prompt.is_empty() || ctx.selected_project.is_none() || selection.is_null()
+    if title.is_empty()
+        || prompt.is_empty()
+        || ctx.selected_project.is_none()
+        || selection.is_null()
     {
         report(
             "Scheduled task is incomplete",
@@ -1207,7 +1251,12 @@ pub(super) fn text_xs(text: impl Into<SharedString>, color: Hsla) -> gpui_kit::D
 }
 
 /// `Field`: the label (with an optional hint on the right) over its control.
-fn field(label_text: &str, hint: Option<&str>, control: impl IntoElement, theme: &Theme) -> AnyElement {
+fn field(
+    label_text: &str,
+    hint: Option<&str>,
+    control: impl IntoElement,
+    theme: &Theme,
+) -> AnyElement {
     div()
         .flex()
         .flex_col()
@@ -1392,11 +1441,7 @@ fn combo_trigger(
             trigger.cursor_pointer().hover(move |style| style.bg(hover))
         })
         .child(icon(icon_name, px(14.), theme.muted_foreground).flex_none())
-        .child(
-            crate::ui::middle_truncate(label.into())
-                .flex_1()
-                .min_w_0(),
-        )
+        .child(crate::ui::middle_truncate(label.into()).flex_1().min_w_0())
         .child(icon("chevron-down", px(14.), theme.muted_foreground).flex_none())
 }
 
@@ -1417,13 +1462,20 @@ fn combo_popup(
     on_pick: impl Fn(&mut SettingsView, String, &mut Context<SettingsView>) + Clone + 'static,
 ) -> AnyElement {
     let fresh = !view.inputs.contains_key(search_key);
-    let search = view.bare_text_field(search_key, &text(view, search_key), placeholder, window, cx, {
-        let key = search_key.to_owned();
-        move |this, next, cx| {
-            put(this, &key, next);
-            cx.notify();
-        }
-    });
+    let search = view.bare_text_field(
+        search_key,
+        &text(view, search_key),
+        placeholder,
+        window,
+        cx,
+        {
+            let key = search_key.to_owned();
+            move |this, next, cx| {
+                put(this, &key, next);
+                cx.notify();
+            }
+        },
+    );
     if fresh && let Some(state) = view.inputs.get(search_key).cloned() {
         state.update(cx, |state, cx| state.focus(window, cx));
     }
@@ -1592,48 +1644,57 @@ fn weekday_group(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
             widgets::fade(theme.input, 0.64),
         )
     } else {
-        (theme.background, widgets::fade(theme.input, 0.64), theme.accent)
+        (
+            theme.background,
+            widgets::fade(theme.input, 0.64),
+            theme.accent,
+        )
     };
     let last = WEEKDAYS_SHORT.len() - 1;
     div()
         .flex()
-        .children(WEEKDAYS_SHORT.iter().enumerate().map(|(index, (day, label))| {
-            let day = *day;
-            let on = picked.contains(&day);
-            div()
-                .id(SharedString::from(format!("sched-day-{day}")))
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(28.))
-                .min_w(px(28.))
-                .px(px(5.))
-                .border_t_1()
-                .border_b_1()
-                .border_r_1()
-                .when(index == 0, |toggle| toggle.border_l_1().rounded_l(RADIUS))
-                .when(index == last, |toggle| toggle.rounded_r(RADIUS))
-                .border_color(theme.input)
-                .bg(if on { pressed_bg } else { rest_bg })
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.foreground)
-                .cursor_pointer()
-                .when(!on, |toggle| toggle.hover(move |style| style.bg(hover_bg)))
-                .child(*label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let mut days = weekdays(this);
-                    if on {
-                        days.retain(|d| *d != day);
-                    } else {
-                        days.push(day);
-                    }
-                    if !days.is_empty() {
-                        put(this, WEEKDAYS, json!(days));
-                    }
-                    cx.notify();
-                }))
-        }))
+        .children(
+            WEEKDAYS_SHORT
+                .iter()
+                .enumerate()
+                .map(|(index, (day, label))| {
+                    let day = *day;
+                    let on = picked.contains(&day);
+                    div()
+                        .id(SharedString::from(format!("sched-day-{day}")))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h(px(28.))
+                        .min_w(px(28.))
+                        .px(px(5.))
+                        .border_t_1()
+                        .border_b_1()
+                        .border_r_1()
+                        .when(index == 0, |toggle| toggle.border_l_1().rounded_l(RADIUS))
+                        .when(index == last, |toggle| toggle.rounded_r(RADIUS))
+                        .border_color(theme.input)
+                        .bg(if on { pressed_bg } else { rest_bg })
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .cursor_pointer()
+                        .when(!on, |toggle| toggle.hover(move |style| style.bg(hover_bg)))
+                        .child(*label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let mut days = weekdays(this);
+                            if on {
+                                days.retain(|d| *d != day);
+                            } else {
+                                days.push(day);
+                            }
+                            if !days.is_empty() {
+                                put(this, WEEKDAYS, json!(days));
+                            }
+                            cx.notify();
+                        }))
+                }),
+        )
         .into_any_element()
 }
 
@@ -1690,7 +1751,10 @@ fn focus_ring(focused: bool, theme: &Theme) -> impl Fn(gpui_kit::Div) -> gpui_ki
 }
 
 /// `webhookAddress`: the public URL, else the environment's own address with a note.
-fn webhook_address(endpoint: &Value, base: Option<&url::Url>) -> (String, bool, Option<&'static str>) {
+fn webhook_address(
+    endpoint: &Value,
+    base: Option<&url::Url>,
+) -> (String, bool, Option<&'static str>) {
     if let Some(url) = endpoint["url"].as_str() {
         return (url.to_owned(), true, None);
     }
@@ -1728,7 +1792,8 @@ fn endpoint_field(
 ) -> AnyElement {
     let endpoint = &task["webhook"];
     if task.is_null() || !endpoint.is_object() {
-        return text_sm("The URL appears after you save.", theme.muted_foreground).into_any_element();
+        return text_sm("The URL appears after you save.", theme.muted_foreground)
+            .into_any_element();
     }
     let base = view.session.read(cx).media().map(|(base, _)| base.clone());
     let (address, copyable, note) = webhook_address(endpoint, base.as_ref());
@@ -1888,7 +1953,16 @@ fn filters_field(
     for (index, row) in rows.into_iter().enumerate() {
         let path_key = format!("dialog-sched-fpath-{}", row.id);
         let value_key = format!("dialog-sched-fvalue-{}", row.id);
-        let path = dialogs::input(view, &path_key, "body.action", false, false, theme, window, cx);
+        let path = dialogs::input(
+            view,
+            &path_key,
+            "body.action",
+            false,
+            false,
+            theme,
+            window,
+            cx,
+        );
         let remove_id = row.id.clone();
         let op_id = row.id.clone();
         let op_label = FILTER_OPS
@@ -1925,12 +1999,16 @@ fn filters_field(
             } else {
                 "opened"
             };
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(dialogs::input(
-                    view, &value_key, placeholder, false, false, theme, window, cx,
-                ))
+            div().flex_1().min_w_0().child(dialogs::input(
+                view,
+                &value_key,
+                placeholder,
+                false,
+                false,
+                theme,
+                window,
+                cx,
+            ))
         });
         column = column.child(
             div()
@@ -1952,16 +2030,18 @@ fn filters_field(
                                 28.,
                                 theme,
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(rows) =
-                                    this.scratch.get_mut(FILTERS).and_then(Value::as_array_mut)
-                                {
-                                    rows.retain(|entry| {
-                                        entry["id"].as_str() != Some(remove_id.as_str())
-                                    });
-                                }
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if let Some(rows) =
+                                        this.scratch.get_mut(FILTERS).and_then(Value::as_array_mut)
+                                    {
+                                        rows.retain(|entry| {
+                                            entry["id"].as_str() != Some(remove_id.as_str())
+                                        });
+                                    }
+                                    cx.notify();
+                                },
+                            )),
                         ),
                 )
                 .child(
@@ -2002,10 +2082,12 @@ fn switch_row(
                 .child(text_sm(description.to_owned(), theme.muted_foreground)),
         )
         .child(
-            widgets::switch(id, checked, false, theme).on_click(cx.listener(move |this, _, _, cx| {
-                put(this, key, !checked);
-                cx.notify();
-            })),
+            widgets::switch(id, checked, false, theme).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    put(this, key, !checked);
+                    cx.notify();
+                },
+            )),
         )
         .into_any_element()
 }
@@ -2020,7 +2102,11 @@ fn destination(
 ) -> AnyElement {
     let mode = text(view, THREAD_MODE);
     let thread = text(view, THREAD);
-    let project = ctx.selected_project.as_ref().map(|p| p.id.clone()).unwrap_or_default();
+    let project = ctx
+        .selected_project
+        .as_ref()
+        .map(|p| p.id.clone())
+        .unwrap_or_default();
     let disabled = flag(view, SAVING) || !ctx.connected || !ctx.offers_thread_modes;
     let (current_label, rows) = {
         let session = view.session.read(cx);
@@ -2112,14 +2198,20 @@ fn destination(
     if mode != "new_thread" {
         let menu_id = SharedString::from("sched-thread-combo");
         let open = !disabled && view.open_menu.as_ref() == Some(&menu_id);
-        let trigger = combo_trigger("sched-thread-combo", "message-square", current_label, disabled, theme)
-            .when(!disabled, |trigger| {
-                trigger.on_click(cx.listener(|this, _, _, cx| {
-                    put(this, THREAD_SEARCH, "");
-                    this.inputs.remove(THREAD_SEARCH);
-                    this.toggle_menu("sched-thread-combo", cx);
-                }))
-            });
+        let trigger = combo_trigger(
+            "sched-thread-combo",
+            "message-square",
+            current_label,
+            disabled,
+            theme,
+        )
+        .when(!disabled, |trigger| {
+            trigger.on_click(cx.listener(|this, _, _, cx| {
+                put(this, THREAD_SEARCH, "");
+                this.inputs.remove(THREAD_SEARCH);
+                this.toggle_menu("sched-thread-combo", cx);
+            }))
+        });
         let popup = open.then(|| {
             combo_popup(
                 view,
@@ -2311,7 +2403,8 @@ fn model_picker(
     };
     let entries = model_entries(view, cx);
     let current = entries.iter().position(|entry| {
-        entry.selection["instanceId"] == shown["instanceId"] && entry.selection["model"] == shown["model"]
+        entry.selection["instanceId"] == shown["instanceId"]
+            && entry.selection["model"] == shown["model"]
     });
     let label = match current {
         Some(at) => entries[at].label.clone(),
@@ -2328,9 +2421,9 @@ fn model_picker(
         .px(px(8.))
         .when(disabled, |trigger| trigger.opacity(0.64))
         .when(!disabled, |trigger| {
-            trigger.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_menu("sched-model", cx)
-            }))
+            trigger
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_menu("sched-model", cx)))
         })
         .children(lead)
         .child(div().line_height(px(22.)).child(label));
@@ -2340,7 +2433,12 @@ fn model_picker(
             .enumerate()
             .map(|(index, entry)| {
                 let selected = current == Some(index);
-                let mark = crate::ui::provider_icon(&entry.instance, view.session.read(cx), px(16.), theme);
+                let mark = crate::ui::provider_icon(
+                    &entry.instance,
+                    view.session.read(cx),
+                    px(16.),
+                    theme,
+                );
                 let selection = entry.selection.clone();
                 widgets::menu_item(
                     SharedString::from(format!("sched-model-{index}")),
@@ -2419,7 +2517,7 @@ fn schedule_section(
             put(this, PROMPT, DEFAULT_WEBHOOK_PROMPT);
             if let Some(state) = PROMPT_STATE.with(|state| state.borrow().clone()) {
                 state.update(cx, |state, cx| {
-                    state.set_value(DEFAULT_WEBHOOK_PROMPT, window, cx)
+                    state.set_value(DEFAULT_WEBHOOK_PROMPT, window, cx);
                 });
             }
         }
@@ -2718,7 +2816,11 @@ pub fn render(
         .projects
         .iter()
         .map(|project| {
-            let duplicate = all_titles.iter().filter(|title| **title == project.title).count() > 1;
+            let duplicate = all_titles
+                .iter()
+                .filter(|title| **title == project.title)
+                .count()
+                > 1;
             (
                 project.id.clone(),
                 SharedString::from(project.title.clone()),
@@ -2883,7 +2985,8 @@ pub fn render(
             form.child(div().id("sched-form-busy").absolute().inset_0().occlude())
         });
 
-    let can_save = !saving && !ctx.editing_missing && ctx.connected && ctx.loaded && !ctx.base_ref_loading;
+    let can_save =
+        !saving && !ctx.editing_missing && ctx.connected && ctx.loaded && !ctx.base_ref_loading;
     let footer = wizard::bordered_footer(
         vec![
             widgets::outline_button("sched-cancel", None, "Cancel", false, theme)
@@ -2937,7 +3040,9 @@ pub fn render(
         .flex_col()
         .items_center()
         .justify_center()
-        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
         .child(card)
         .into_any_element()
 }
@@ -2980,7 +3085,8 @@ mod tests {
 
     #[test]
     fn worktree_base_falls_back_to_the_default_branch() {
-        let refs = json!({ "refs": [{ "name": "origin/master" }, { "name": "dev", "isDefault": true }] });
+        let refs =
+            json!({ "refs": [{ "name": "origin/master" }, { "name": "dev", "isDefault": true }] });
         assert_eq!(worktree_base_ref("", Some(&refs)), "dev");
         let refs = json!({ "refs": [{ "name": "origin/master" }] });
         assert_eq!(worktree_base_ref(" ", Some(&refs)), "origin/master");

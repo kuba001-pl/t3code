@@ -149,18 +149,20 @@ pub fn render(
             };
             window.focus(next, cx);
         })
-        .on_key_down(move |event, window, cx| match event.keystroke.key.as_str() {
-            "escape" => cancel_key(window, cx),
-            "enter" | "space" => {
-                cx.stop_propagation();
-                if pressed_confirm.is_focused(window) {
-                    confirm_key(window, cx);
-                } else {
-                    cancel_key(window, cx);
+        .on_key_down(
+            move |event, window, cx| match event.keystroke.key.as_str() {
+                "escape" => cancel_key(window, cx),
+                "enter" | "space" => {
+                    cx.stop_propagation();
+                    if pressed_confirm.is_focused(window) {
+                        confirm_key(window, cx);
+                    } else {
+                        cancel_key(window, cx);
+                    }
                 }
-            }
-            _ => {}
-        })
+                _ => {}
+            },
+        )
         .child(
             div()
                 .id("confirm-dialog-card")

@@ -284,8 +284,7 @@ impl Workspace {
         let activity = cx.new(|cx| crate::activity::Activity::new(session.clone(), window, cx));
         let toasts = crate::toast::stack(cx);
         // `readInitialThreadSidebarWidth`: a stored width, at least 13rem.
-        if let Some(width) =
-            crate::settings::store::client_value("threadSidebarWidth", cx).as_f64()
+        if let Some(width) = crate::settings::store::client_value("threadSidebarWidth", cx).as_f64()
         {
             crate::theme::set_sidebar_preferred_width(
                 (width as f32).max(crate::theme::SIDEBAR_MIN_WIDTH),
@@ -632,13 +631,15 @@ impl Workspace {
             |_, _, _| {},
             move |_, _, window, _| {
                 let moved = entity.clone();
-                window.on_mouse_event(move |event: &gpui_kit::MouseMoveEvent, phase, window, cx| {
-                    if phase == gpui_kit::DispatchPhase::Bubble {
-                        moved.update(cx, |this, cx| {
-                            this.drag_sidebar(f32::from(event.position.x), window, cx);
-                        });
-                    }
-                });
+                window.on_mouse_event(
+                    move |event: &gpui_kit::MouseMoveEvent, phase, window, cx| {
+                        if phase == gpui_kit::DispatchPhase::Bubble {
+                            moved.update(cx, |this, cx| {
+                                this.drag_sidebar(f32::from(event.position.x), window, cx);
+                            });
+                        }
+                    },
+                );
                 let released = entity.clone();
                 window.on_mouse_event(move |_: &gpui_kit::MouseUpEvent, phase, _, cx| {
                     if phase == gpui_kit::DispatchPhase::Bubble {
@@ -677,7 +678,10 @@ impl Workspace {
         crate::theme::set_sidebar_preferred_width(drag.width);
         if drag.moved || (drag.width - drag.start_width).abs() >= 0.5 {
             crate::settings::store::set_client(
-                vec![("threadSidebarWidth".into(), serde_json::Value::from(drag.width))],
+                vec![(
+                    "threadSidebarWidth".into(),
+                    serde_json::Value::from(drag.width),
+                )],
                 cx,
             );
         }
@@ -731,12 +735,14 @@ impl Workspace {
             .absolute()
             .inset_0()
             .track_focus(&focus)
-            .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
-                    this.close_sidebar_sheet(window, cx);
-                    cx.stop_propagation();
-                }
-            }))
+            .on_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.close_sidebar_sheet(window, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .child(
                 div()
                     .id("sidebar-sheet-backdrop")
@@ -756,11 +762,13 @@ impl Workspace {
                     .left_0()
                     .bottom_0()
                     .occlude()
-                    .child(self.sidebar.clone().cached(
-                        StyleRefinement::default()
-                            .w(crate::theme::sidebar_width(window))
-                            .h_full(),
-                    )),
+                    .child(
+                        self.sidebar.clone().cached(
+                            StyleRefinement::default()
+                                .w(crate::theme::sidebar_width(window))
+                                .h_full(),
+                        ),
+                    ),
             )
     }
 
@@ -1265,15 +1273,15 @@ impl Render for Workspace {
                             inline_sidebar
                                 && !self.sidebar_drag.as_ref().is_some_and(|drag| drag.collapse),
                             |row| {
-                            row.child(
-                                self.sidebar.clone().cached(
-                                    StyleRefinement::default()
-                                        .w(crate::theme::sidebar_width(window))
-                                        .h_full()
-                                        .flex_none(),
-                                ),
-                            )
-                        },
+                                row.child(
+                                    self.sidebar.clone().cached(
+                                        StyleRefinement::default()
+                                            .w(crate::theme::sidebar_width(window))
+                                            .h_full()
+                                            .flex_none(),
+                                    ),
+                                )
+                            },
                         )
                         .when_some(issues.clone(), |row, issues| {
                             row.child(div().flex_1().min_w_0().h_full().child(issues))
