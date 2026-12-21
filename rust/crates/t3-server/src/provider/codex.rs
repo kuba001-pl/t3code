@@ -44,7 +44,7 @@ pub fn capabilities() -> Value {
             "supportsInterrupt": true, "supportsNativeResume": true, "supportsActiveSteering": true,
             "activeSteeringDuringCompaction": true, "supportsSteeringByInterruptRestart": true,
             "supportsQueuedMessages": true, "terminalStatusQuality": "strong"},
-        "streaming": {"streamsAssistantText": true, "streamsReasoning": true, "streamsToolOutput": false,
+        "streaming": {"streamsAssistantText": true, "streamsReasoning": true, "streamsToolOutput": true,
             "streamsPlanText": true, "emitsMessageCompleted": true},
         "tools": {"exposesToolItemIds": true, "emitsToolStarted": true, "emitsToolCompleted": true,
             "emitsToolOutput": true, "supportsMcpTools": true, "supportsDynamicToolCallbacks": false},
@@ -424,6 +424,35 @@ impl CodexSession {
     }
 
     /// Forgets a reverted thread's token usage baseline.
+    /// Live output bypasses persistence (`command_output.delta`); background commands stream
+    /// after their turn settled too. `root_thread` is the running root turn's app thread.
+    fn output_delta(&self, providers: &Providers, params: &Value, root_thread: Option<&str>) {
+        let turn = params["turnId"].as_str().unwrap_or_default();
+        let thread = self.turn_thread(turn).or_else(|| {
+            root_thread
+                .filter(|_| lock(&self.subagents).turns.get(turn).is_none())
+                .map(str::to_owned)
+        });
+        if let (Some(thread), Some(item), Some(delta)) =
+            (thread, params["itemId"].as_str(), params["delta"].as_str())
+        {
+            providers
+                .command_output
+                .append(&thread, &codex_adapter::turn_item_id(item), delta);
+        }
+    }
+
+    /// The app thread a live or settled native turn projects into.
+    fn turn_thread(&self, native_turn_id: &str) -> Option<String> {
+        if let Some(child) = lock(&self.subagents).turns.get(native_turn_id) {
+            return Some(child.turn.ctx.thread_id.clone());
+        }
+        lock(&self.last_roots)
+            .values()
+            .find(|(root, ..)| root.native_turn_id == native_turn_id)
+            .map(|(root, ..)| root.thread_id.clone())
+    }
+
     pub(crate) fn forget_usage(&self, native_thread_id: &str) {
         lock(&self.usage).remove(native_thread_id);
     }
@@ -788,6 +817,33 @@ pub(crate) async fn open_session(
                 }
                 continue;
             }
+            if let Inbound::Notification { method, params } = &message
+                && method == "mcpServer/startupStatus/updated"
+            {
+                let events = session.on_mcp_startup(params);
+                if let Some(providers) = weak_providers.upgrade() {
+                    let _ = write_by_thread(providers.engine(), events).await;
+                }
+                continue;
+            }
+            // Live output bypasses persistence; background commands stream after settlement too.
+            if let Inbound::Notification { method, params } = &message
+                && method == "item/commandExecution/outputDelta"
+            {
+                if let Some(providers) = weak_providers.upgrade()
+                    && let Some(thread) =
+                        session.turn_thread(params["turnId"].as_str().unwrap_or_default())
+                    && let (Some(item), Some(delta)) =
+                        (params["itemId"].as_str(), params["delta"].as_str())
+                {
+                    providers.command_output.append(
+                        &thread,
+                        &codex_adapter::turn_item_id(item),
+                        delta,
+                    );
+                }
+                continue;
+            }
             if let Inbound::Notification { method, params } = &message {
                 session.note_children(method, params);
                 lock(&session.reported).on_notification(method, params);
@@ -836,7 +892,11 @@ pub(crate) async fn open_session(
                     if !handled {
                         let _ = session
                             .client
-                            .respond_error(id, -32000, "No T3 Code turn is waiting for this request.")
+                            .respond_error(
+                                id,
+                                -32000,
+                                "No T3 Code turn is waiting for this request.",
+                            )
                             .await;
                     }
                 }
@@ -1530,6 +1590,11 @@ async fn run_turn(
         tokio::select! {
             message = inbound.recv() => match message {
                 Some(Inbound::Notification { method, params })
+                    if method == "item/commandExecution/outputDelta" =>
+                {
+                    session.output_delta(&providers, &params, Some(&turn.ctx.thread_id));
+                }
+                Some(Inbound::Notification { method, params })
                     if params["threadId"].as_str().is_some_and(|thread| thread != native_thread_id) =>
                 {
                     let (events, unknown) = session.child_events(&method, &params, &tag);
@@ -1770,7 +1835,9 @@ async fn late_request(
     let Some((pending, events)) = turn.on_request(id, method, params, Some(&subagent_node)) else {
         return false;
     };
-    let request_id = str_field(&pending.request, "id").unwrap_or_default().to_owned();
+    let request_id = str_field(&pending.request, "id")
+        .unwrap_or_default()
+        .to_owned();
     lock(&session.late_pending).insert(request_id, (pending, child_turn.to_owned()));
     let _ = write_by_thread(providers.engine(), events).await;
     true
@@ -1784,6 +1851,10 @@ async fn late_notification(
     method: &str,
     params: &Value,
 ) {
+    if method == "item/commandExecution/outputDelta" {
+        session.output_delta(providers, params, None);
+        return;
+    }
     let Some(thread) = params["threadId"].as_str() else {
         return;
     };
