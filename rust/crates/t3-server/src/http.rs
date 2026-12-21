@@ -11,6 +11,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use futures_util::StreamExt as _;
 use serde_json::{Value, json};
 
 use crate::auth::{
@@ -142,15 +143,30 @@ fn hook_response(status: u16, body: Value, outcome: &str) -> Response {
     response
 }
 
-/// `webhookRoute.ts`, for the hooks of workflows. Scheduled tasks' hooks are not received by this
-/// server yet, so theirs answer as unknown.
+/// Reads the rest of a refused body: closing the connection while the sender still writes would
+/// lose it the answer.
+fn discard(mut rest: axum::body::BodyDataStream) {
+    tokio::spawn(async move { while let Some(Ok(_)) = rest.next().await {} });
+}
+
+/// `webhookRoute.ts`: the hooks of scheduled tasks and workflows. The signature is checked over
+/// the exact body bytes.
 async fn webhook(
     State(state): State<SharedState>,
     Path((hook_id, token)): Path<(String, String)>,
     request: Request,
 ) -> Response {
     let (parts, body) = request.into_parts();
-    if !matches!(parts.method.as_str(), "GET" | "POST" | "PUT" | "PATCH") {
+    // Node's router knows no other method here, so those answer as an unknown path (and without
+    // the `allow` header axum adds to a method router's refusals).
+    if !matches!(
+        parts.method,
+        Method::GET | Method::HEAD | Method::POST | Method::PUT | Method::PATCH
+    ) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    // The router answers HEAD with the GET route; link checkers probe with HEAD.
+    if parts.method == Method::HEAD {
         let mut response = hook_response(
             405,
             json!({"error": "method_not_allowed"}),
@@ -166,25 +182,28 @@ async fn webhook(
         .headers
         .get(header::CONTENT_LENGTH)
         .and_then(|length| length.to_str().ok()?.parse::<usize>().ok());
+    let mut stream = body.into_data_stream();
     if length.is_some_and(|length| length > WEBHOOK_MAX_BODY) {
+        discard(stream);
         return hook_response(413, json!({"error": "body_too_large"}), "body_too_large");
     }
-    let Ok(body) = axum::body::to_bytes(body, WEBHOOK_MAX_BODY).await else {
-        return hook_response(
-            413,
-            json!({"error": "body_too_large_or_unreadable"}),
-            "body_too_large",
-        );
-    };
-    if !hook_id.starts_with("wf-") {
-        return hook_response(404, json!({"error": "hook_not_found"}), "not_found");
-    }
-    if crate::host::managed_policy::capability_denial("webhookTasks").is_some() {
-        return hook_response(
-            403,
-            json!({"error": "blocked_by_policy"}),
-            "blocked_by_policy",
-        );
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let unreadable = match chunk {
+            Ok(chunk) if body.len() + chunk.len() <= WEBHOOK_MAX_BODY => {
+                body.extend_from_slice(&chunk);
+                false
+            }
+            _ => true,
+        };
+        if unreadable {
+            discard(stream);
+            return hook_response(
+                413,
+                json!({"error": "body_too_large_or_unreadable"}),
+                "body_too_large",
+            );
+        }
     }
     let mut headers = serde_json::Map::new();
     for name in parts.headers.keys() {
@@ -200,20 +219,58 @@ async fn webhook(
             .collect();
         headers.insert(name.as_str().to_owned(), json!(values.join(", ")));
     }
-    let answer = crate::workflows::deliver_hook(
-        &state,
-        &json!({
-            "hookId": hook_id,
-            "token": token,
-            "request": {
-                "method": parts.method.as_str(),
-                "headers": headers,
-                "query": parts.uri.query().unwrap_or_default(),
-                "body": String::from_utf8_lossy(&body),
+    let query = parts.uri.query().unwrap_or_default().to_owned();
+    let relay = crate::scheduled_tasks::webhook::verify_relay_delivery(
+        &state.config.secrets_dir(),
+        &state.environment_id,
+        &headers,
+        &hook_id,
+    );
+    if !hook_id.starts_with("wf-") {
+        use crate::scheduled_tasks::{webhook, webhook_template::WebhookRequest};
+        let answer = webhook::trigger(
+            &state,
+            webhook::Delivery {
+                token,
+                request: WebhookRequest {
+                    method: parts.method.as_str().to_owned(),
+                    path: format!(
+                        "/api/hooks/{}",
+                        crate::mcp::tools::threads::uri_component(&hook_id)
+                    ),
+                    query,
+                    headers,
+                    body_text: encoding_rs::UTF_8.decode_with_bom_removal(&body).0.into_owned(),
+                },
+                hook_id,
+                body,
+                relay,
             },
-        }),
-    )
-    .await;
+        )
+        .await;
+        return hook_response(answer.status, answer.body, answer.outcome);
+    }
+    if crate::host::managed_policy::capability_denial("webhookTasks").is_some() {
+        return hook_response(
+            403,
+            json!({"error": "blocked_by_policy"}),
+            "blocked_by_policy",
+        );
+    }
+    let mut delivery = json!({
+        "hookId": hook_id,
+        "token": token,
+        "request": {
+            "method": parts.method.as_str(),
+            "headers": headers,
+            "query": query,
+            "body": encoding_rs::UTF_8.decode_with_bom_removal(&body).0,
+        },
+    });
+    if let Some(relay) = relay {
+        delivery["deliveryId"] = json!(format!("relay:{}", relay.id));
+    }
+    let answer = crate::workflows::deliver_hook(&state, &delivery).await;
     let status = answer["status"].as_u64().unwrap_or(500) as u16;
     let mut response = hook_response(
         status,

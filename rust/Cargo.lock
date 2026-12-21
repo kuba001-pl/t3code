@@ -7676,6 +7676,7 @@ dependencies = [
  "portable-pty",
  "regex",
  "reqwest",
+ "ring",
  "rusqlite",
  "rustix",
  "serde",

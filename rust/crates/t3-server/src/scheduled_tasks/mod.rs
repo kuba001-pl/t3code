@@ -1,9 +1,7 @@
 //! `scheduledTasks/ScheduledTaskService.ts`: tasks that start or continue a thread on a schedule,
 //! the scheduler that fires them, and the `scheduledTasks.*` RPCs. Rows live in the shared
-//! `scheduled_tasks` table, so the Node and Rust servers read each other's tasks.
-//!
-//! Webhook tasks save and list like T3's (URL token, signing secret, deliveries log), but this
-//! server has no `/api/hooks` route yet, so their requests are not received here.
+//! `scheduled_tasks` table, so the Node and Rust servers read each other's tasks. Webhook tasks
+//! run when `/api/hooks` receives a request ([`webhook`]).
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -22,6 +20,8 @@ use crate::time::{format_iso, now_ms};
 
 pub mod rpc;
 pub mod schedule;
+pub mod webhook;
+pub mod webhook_template;
 
 use schedule::{
     current_fixed_time_slot, is_missed_fixed_time_run, is_same_schedule, next_scheduled_run_at,
@@ -74,6 +74,7 @@ pub struct ScheduledTasks {
     changes: broadcast::Sender<()>,
     active_runs: Mutex<HashSet<String>>,
     due: Mutex<DueHint>,
+    webhooks: webhook::WebhookState,
 }
 
 impl Default for ScheduledTasks {
@@ -82,6 +83,7 @@ impl Default for ScheduledTasks {
             changes: broadcast::channel(16).0,
             active_runs: Mutex::default(),
             due: Mutex::default(),
+            webhooks: webhook::WebhookState::default(),
         }
     }
 }
@@ -237,7 +239,7 @@ fn read_row(row: &Row<'_>) -> rusqlite::Result<Option<Stored>> {
             "webhook".into(),
             json!({
                 "path": webhook_path(&task_id, token),
-                // `relayHookBaseUrl`: no T3 Connect tunnel on this server.
+                // Filled in by `with_url`.
                 "url": null,
                 "hasSecret": webhook_secret.is_some(),
             }),
@@ -301,18 +303,39 @@ async fn write<T: Send + 'static>(
         .map_err(|_| TaskError::new(message, task_id))
 }
 
+/// `webhookEndpoint`'s `url`: the task's address at the relay, while T3 Connect is linked.
+fn with_url(base: Option<&str>, mut task: Value) -> Value {
+    if let Some(base) = base
+        && let Some(path) = task["webhook"]["path"].as_str()
+        && let Some(hook) = path.strip_prefix("/api/hooks/")
+    {
+        task["webhook"]["url"] = json!(format!("{base}/{hook}"));
+    }
+    task
+}
+
 /// `list`: every task, newest first, and the zone fixed times use.
 pub async fn list(state: &SharedState) -> TaskResult<Value> {
     let rows = read(state, "Could not list schedule tasks.", None, select_all).await?;
+    let base = webhook::relay_hook_base_url(&state.config.secrets_dir());
     Ok(json!({
-        "tasks": rows.into_iter().map(|row| row.task).collect::<Vec<_>>(),
+        "tasks": rows
+            .into_iter()
+            .map(|row| with_url(base.as_deref(), row.task))
+            .collect::<Vec<_>>(),
         "timeZone": schedule::local_zone_name(),
     }))
 }
 
 /// `findTask`.
 pub async fn find(state: &SharedState, id: &str) -> TaskResult<Option<Value>> {
-    Ok(find_stored(state, id).await?.map(|row| row.task))
+    Ok(find_stored(state, id).await?.map(|row| {
+        let base = row
+            .webhook_token
+            .as_ref()
+            .and_then(|_| webhook::relay_hook_base_url(&state.config.secrets_dir()));
+        with_url(base.as_deref(), row.task)
+    }))
 }
 
 async fn find_stored(state: &SharedState, id: &str) -> TaskResult<Option<Stored>> {
@@ -859,6 +882,7 @@ pub async fn delete(state: &SharedState, id: &str) -> TaskResult<Value> {
         },
     )
     .await?;
+    service(state).webhooks.forget(id);
     service(state).notify_changed();
     Ok(json!({"id": id}))
 }
@@ -876,11 +900,16 @@ pub async fn delete_for_thread(state: &SharedState, thread_id: &str) -> TaskResu
              WHERE task_id IN (SELECT task_id FROM scheduled_tasks WHERE thread_id = ?1)",
                 [&key],
             )?;
-            c.execute("DELETE FROM scheduled_tasks WHERE thread_id = ?1", [&key])
+            c.prepare("DELETE FROM scheduled_tasks WHERE thread_id = ?1 RETURNING task_id")?
+                .query_map([&key], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
         },
     )
     .await?;
-    if removed > 0 {
+    for id in &removed {
+        service(state).webhooks.forget(id);
+    }
+    if !removed.is_empty() {
         service(state).notify_changed();
     }
     Ok(())
@@ -1075,12 +1104,14 @@ pub async fn get_webhook_delivery(
 pub struct RunReport {
     pub task: Value,
     pub thread_id: Option<String>,
+    dispatch_failed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Trigger {
     Scheduled,
     Manual,
+    Webhook,
 }
 
 impl Trigger {
@@ -1088,6 +1119,7 @@ impl Trigger {
         match self {
             Self::Scheduled => "scheduled",
             Self::Manual => "manual",
+            Self::Webhook => "webhook",
         }
     }
 }
@@ -1258,6 +1290,7 @@ fn dispatch_error(error: &CommitError) -> String {
 async fn dispatch_run(
     state: &SharedState,
     task: &Value,
+    prompt: &str,
     command_id: &str,
     message_id: &str,
 ) -> Result<String, String> {
@@ -1266,7 +1299,8 @@ async fn dispatch_run(
         let shell = crate::mcp::tools::access::shell(state, thread_id)
             .await
             .map_err(|_| "The operation could not be completed.".to_owned())?;
-        let Some(shell) = shell.filter(|s| s["projectId"] == task["projectId"]) else {
+        // A bound thread can move to another project while this fires; the run follows it.
+        let Some(shell) = shell else {
             return Err(format!(
                 "Thread {thread_id} was not found in project {}.",
                 str_field(task, "projectId").unwrap_or_default()
@@ -1283,7 +1317,7 @@ async fn dispatch_run(
         command.insert("threadId".into(), json!(thread_id));
         command.insert("messageId".into(), json!(message_id));
         command.insert("scheduledTaskId".into(), task["id"].clone());
-        command.insert("text".into(), task["prompt"].clone());
+        command.insert("text".into(), json!(prompt));
         command.insert("attachments".into(), json!([]));
         if mode == "fresh_session" {
             command.insert("freshContext".into(), json!(true));
@@ -1314,7 +1348,7 @@ async fn dispatch_run(
         "initialMessage": {
             "messageId": message_id,
             "scheduledTaskId": task["id"],
-            "text": task["prompt"],
+            "text": prompt,
             "attachments": [],
         },
         "createdBy": task["createdBy"],
@@ -1389,6 +1423,17 @@ async fn run_task(
     trigger: Trigger,
     slot: Option<i64>,
 ) -> TaskResult<RunReport> {
+    run_task_for(state, task, trigger, slot, None).await
+}
+
+/// `runTask`; `hook` is the delivery a webhook run answers.
+async fn run_task_for(
+    state: &SharedState,
+    task: Value,
+    trigger: Trigger,
+    slot: Option<i64>,
+    hook: Option<&mut webhook::WebhookRun<'_>>,
+) -> TaskResult<RunReport> {
     let id = str_field(&task, "id").unwrap_or_default().to_owned();
     let started_at = now_ms();
     let started_iso = format_iso(started_at);
@@ -1403,15 +1448,17 @@ async fn run_task(
         return Ok(RunReport {
             task,
             thread_id: None,
+            dispatch_failed: false,
         });
     }
     let _slot = RunSlot {
         state,
         id: id.clone(),
     };
-    let result = run_reserved(state, &task, trigger, slot, started_at, &started_iso).await;
+    let delivery = hook.as_ref().map(|hook| hook.delivery_id.to_owned());
+    let result = run_reserved(state, &task, trigger, slot, started_at, &started_iso, hook).await;
     if let Err(error) = &result {
-        release_stuck_run(state, &task, &started_iso, &error.message).await;
+        release_stuck_run(state, &task, &started_iso, &error.message, delivery).await;
     }
     result
 }
@@ -1423,20 +1470,45 @@ async fn run_reserved(
     slot: Option<i64>,
     started_at: i64,
     started_iso: &str,
+    mut hook: Option<&mut webhook::WebhookRun<'_>>,
 ) -> TaskResult<RunReport> {
     let id = str_field(task, "id").unwrap_or_default().to_owned();
     let unchanged = |active: Value| {
         Ok(RunReport {
             task: active,
             thread_id: None,
+            dispatch_failed: false,
         })
     };
     let Some(active) = find(state, &id).await? else {
+        if let Some(hook) = hook {
+            return Err(hook.skip("The task was deleted before this delivery ran."));
+        }
         if trigger != Trigger::Scheduled {
             return Err(TaskError::new("Schedule task not found.", Some(&id)));
         }
         return unchanged(task.clone());
     };
+    if let Some(hook) = &hook {
+        let delivery = hook.delivery_id.to_owned();
+        let completed = read(
+            state,
+            "Could not load webhook delivery.",
+            Some(&id),
+            move |c| {
+                c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM scheduled_task_webhook_pending
+                     WHERE delivery_id = ?1 AND state = 'completed')",
+                    [delivery],
+                    |row| row.get::<_, bool>(0),
+                )
+            },
+        )
+        .await?;
+        if completed {
+            return unchanged(active);
+        }
+    }
     if trigger == Trigger::Scheduled {
         let next = str_field(&active, "nextRunAt").and_then(parse_instant);
         if active["enabled"] != true
@@ -1483,81 +1555,141 @@ async fn run_reserved(
     {
         return unchanged(active);
     }
-    let (key, at) = (id.clone(), started_iso.to_owned());
+    // Deliveries queued before a pause, a same-id recreation or a trigger change do not run.
+    if let Some(hook) = hook.as_deref_mut() {
+        let reason = if active["createdAt"] != task["createdAt"] {
+            Some("The task was replaced before this delivery ran.".to_owned())
+        } else if active["schedule"]["type"] != "webhook" {
+            Some("The task's trigger changed before this delivery ran.".to_owned())
+        } else if let Some(denial) = managed_policy::capability_denial("webhookTasks") {
+            Some(denial)
+        } else if active["enabled"] != true {
+            Some("The task was paused before this delivery ran.".to_owned())
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(hook.skip(&reason));
+        }
+    }
+    let delivery = hook.as_ref().map(|hook| hook.delivery_id.to_owned());
+    let (key, at, marking) = (id.clone(), started_iso.to_owned(), delivery.clone());
     let marked = write(
         state,
-        "Could not mark schedule task as running.",
+        if delivery.is_some() {
+            "Could not start webhook run."
+        } else {
+            "Could not mark schedule task as running."
+        },
         Some(&id),
         move |c| {
-            c.query_row(
+            let marked = c.execute(
                 "UPDATE scheduled_tasks SET updated_at = ?1, last_run_at = ?1,
-               last_run_webhook_delivery_id = NULL, last_run_status = 'running',
+               last_run_webhook_delivery_id = ?3, last_run_status = 'running',
                last_run_error = NULL, pending_outcome_thread_id = NULL,
                pending_outcome_message_id = NULL
-             WHERE task_id = ?2 RETURNING task_id",
-                params![at, key],
-                |_| Ok(()),
-            )
-            .optional()
+             WHERE task_id = ?2",
+                params![at, key, marking],
+            )?;
+            // Recovery tells this delivery from other windows waiting on the same task.
+            if marked > 0
+                && let Some(delivery) = marking
+            {
+                c.execute(
+                    "UPDATE scheduled_task_webhook_pending SET state = 'running'
+                     WHERE delivery_id = ?1",
+                    [delivery],
+                )?;
+            }
+            Ok(marked > 0)
         },
     )
     .await?;
-    if marked.is_none() {
+    if !marked {
         return Err(TaskError::new("Schedule task not found.", Some(&id)));
     }
     service(state).notify_changed();
-    let fire_key = format!("{id}:{started_at}:{}", trigger.as_str());
+    let fire_key = match &delivery {
+        Some(delivery) => format!("{id}:webhook:{delivery}"),
+        None => format!("{id}:{started_at}:{}", trigger.as_str()),
+    };
     let command_id = format!("scheduled-task:{fire_key}");
     let message_id = format!("scheduled-task-message:{fire_key}");
-    let dispatched = dispatch_run(state, &active, &command_id, &message_id).await;
+    let prompt = match &hook {
+        Some(hook) => hook.prompt.to_owned(),
+        None => str_field(&active, "prompt").unwrap_or_default().to_owned(),
+    };
+    let dispatched = dispatch_run(state, &active, &prompt, &command_id, &message_id).await;
+    if let Some(hook) = hook.as_deref_mut() {
+        hook.dispatched = dispatched.is_ok();
+    }
     let completed_at = now_ms();
+    let dispatch_failed = dispatched.is_err();
     let (status, error, thread_id) = match &dispatched {
         Ok(thread) => ("succeeded", None, Some(thread.clone())),
         Err(message) => ("failed", Some(message.clone()), None),
     };
-    let current = find(state, &id).await?;
-    let source = current.clone().unwrap_or_else(|| task.clone());
-    let next = iso_opt(next_run_after_run(&source, Some(started_iso), completed_at));
-    let mut completed = source.clone();
-    completed["updatedAt"] = json!(format_iso(completed_at));
-    completed["lastRunAt"] = json!(started_iso);
-    completed["nextRunAt"] = json!(next);
-    completed["lastRunStatus"] = json!(status);
-    completed["lastRunError"] = json!(error);
-    completed["runCount"] = json!(source["runCount"].as_i64().unwrap_or(0) + 1);
-    let Some(current) = current else {
-        return Ok(RunReport {
-            task: completed,
-            thread_id,
-        });
-    };
     let values = (
         id.clone(),
-        format_iso(completed_at),
-        next,
-        status,
+        task.clone(),
         error,
         started_iso.to_owned(),
         thread_id.clone(),
         thread_id.as_ref().map(|_| message_id.clone()),
     );
-    let written = write(
+    // One transaction, so an edit cannot land between reading the schedule and writing the next
+    // run computed from it.
+    let (recorded, written) = write(
         state,
-        "Could not record schedule task run.",
+        if delivery.is_some() {
+            "Could not record webhook completion."
+        } else {
+            "Could not record schedule task run."
+        },
         Some(&id),
         move |c| {
-            let (id, at, next, status, error, started, thread, message) = values;
-            c.query_row(
+            let (id, task, error, started, thread, message) = values;
+            let current = select_one(c, &id)?.map(|row| row.task);
+            let source = current.clone().unwrap_or(task);
+            let next = iso_opt(next_run_after_run(&source, Some(&started), completed_at));
+            let mut completed = source.clone();
+            completed["updatedAt"] = json!(format_iso(completed_at));
+            completed["lastRunAt"] = json!(started);
+            completed["nextRunAt"] = json!(next);
+            completed["lastRunStatus"] = json!(status);
+            completed["lastRunError"] = json!(error);
+            completed["runCount"] = json!(source["runCount"].as_i64().unwrap_or(0) + 1);
+            let Some(current) = current else {
+                return Ok((completed, false));
+            };
+            // A window counts its run once, whichever attempt finishes its bookkeeping.
+            if let Some(delivery) = delivery {
+                let pending: Option<String> = c
+                    .query_row(
+                        "SELECT state FROM scheduled_task_webhook_pending WHERE delivery_id = ?1",
+                        [&delivery],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(state) = pending {
+                    if state == "completed" || state == "failed" {
+                        return Ok((current, false));
+                    }
+                    c.execute(
+                        "UPDATE scheduled_task_webhook_pending SET state = ?1 WHERE delivery_id = ?2",
+                        params![if thread.is_some() { "completed" } else { "failed" }, delivery],
+                    )?;
+                }
+            }
+            let written = c.execute(
                 "UPDATE scheduled_tasks SET updated_at = ?1, next_run_at = ?2,
                last_run_status = ?3, last_run_error = ?4, pending_outcome_thread_id = ?5,
                pending_outcome_message_id = ?6, run_count = run_count + 1
-             WHERE task_id = ?7 AND last_run_status = 'running' AND last_run_at = ?8
-             RETURNING task_id",
-                params![at, next, status, error, thread, message, id, started],
-                |_| Ok(()),
-            )
-            .optional()
-            .map(|row| row.is_some())
+             WHERE task_id = ?7 AND last_run_status = 'running' AND last_run_at = ?8",
+                params![format_iso(completed_at), next, status, error, thread, message, id, started],
+            )? > 0;
+            // A row recreated mid-run is not this run's, so report what is stored.
+            Ok((if written { completed } else { current }, written))
         },
     )
     .await?;
@@ -1574,13 +1706,20 @@ async fn run_reserved(
         }
     }
     Ok(RunReport {
-        task: if written { completed } else { current },
+        task: recorded,
         thread_id,
+        dispatch_failed,
     })
 }
 
 /// `releaseStuckRun`: a run that failed between its start and its record still ends.
-async fn release_stuck_run(state: &SharedState, task: &Value, started_iso: &str, message: &str) {
+async fn release_stuck_run(
+    state: &SharedState,
+    task: &Value,
+    started_iso: &str,
+    message: &str,
+    delivery: Option<String>,
+) {
     let id = str_field(task, "id").unwrap_or_default().to_owned();
     let reread = find(state, &id).await;
     if matches!(reread, Ok(None)) {
@@ -1589,15 +1728,18 @@ async fn release_stuck_run(state: &SharedState, task: &Value, started_iso: &str,
     let source = reread.ok().flatten().unwrap_or_else(|| task.clone());
     let now = now_ms();
     let next = iso_opt(next_run_after_run(&source, Some(started_iso), now));
-    let values = (id, message.to_owned(), next, format_iso(now));
+    let values = (id, message.to_owned(), next, format_iso(now), delivery);
     let _ = state
         .write(move |c| {
-            let (id, message, next, now) = values;
+            let (id, message, next, now, delivery) = values;
+            // A pending window's attempt counts only with its completion.
             c.execute(
                 "UPDATE scheduled_tasks SET last_run_status = 'failed', last_run_error = ?1,
-                   next_run_at = ?2, updated_at = ?3, run_count = run_count + 1
+                   next_run_at = ?2, updated_at = ?3, run_count = run_count + CASE WHEN EXISTS (
+                     SELECT 1 FROM scheduled_task_webhook_pending
+                     WHERE delivery_id = ?5 AND state = 'running') THEN 0 ELSE 1 END
                  WHERE task_id = ?4 AND last_run_status = 'running'",
-                params![message, next, now, id],
+                params![message, next, now, id, delivery],
             )
         })
         .await;
@@ -2053,6 +2195,7 @@ pub fn start(state: &SharedState) {
         loop {
             tick.tick().await;
             run_due_tasks(&state).await;
+            webhook::dispatch_pending(&state).await;
         }
     });
 }
