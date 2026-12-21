@@ -1065,7 +1065,6 @@ impl WorkflowsView {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 12)
-                .placeholder("Reason (r). Goes with whichever answer you pick.")
                 .default_value(written)
         });
         let key = ask.key.clone();
@@ -1816,7 +1815,7 @@ impl WorkflowsView {
         let muted = theme.muted_foreground;
         let asks = (ask.view.title.trim() != node.run.title.trim()).then(|| ask.view.title.clone());
         div()
-            .mb_3()
+            .mb(px(8.))
             .flex()
             .flex_col()
             .gap(px(2.))
@@ -2070,6 +2069,15 @@ impl WorkflowsView {
                 .line_height(px(20.))
                 .when(pending.is_some(), |field| field.opacity(0.64))
                 .when(focused, |field| focus_ring(field, theme))
+                .relative()
+                .when(input.read(cx).value().is_empty(), |field| {
+                    field.child(crate::ui::textarea_hint(
+                        "Reason (r). Goes with whichever answer you pick.",
+                        9.,
+                        3.,
+                        theme,
+                    ))
+                })
                 .child(crate::ui::resizable(
                     "workflow-reason-resize",
                     (46., 254.),

@@ -238,10 +238,13 @@ impl WorkflowsView {
     ) {
         let this = cx.entity().downgrade();
         self.session.update(cx, |session, cx| {
+            // Deferred: an answer may send the next request, and the session is still borrowed here.
             session.rpc(method, payload, cx, move |_, result, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    done(this, result, cx);
-                    cx.notify();
+                cx.defer(move |cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        done(this, result, cx);
+                        cx.notify();
+                    });
                 });
             });
         });

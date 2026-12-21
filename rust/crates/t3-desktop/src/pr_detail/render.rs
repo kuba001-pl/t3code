@@ -2538,6 +2538,19 @@ impl PrDetail {
                             .bg(field_bg(theme))
                             .text_sm()
                             .line_height(px(20.))
+                            .relative()
+                            .when(field.read(cx).value().is_empty(), |parent| {
+                                parent.child(crate::ui::textarea_hint(
+                                    if *field == self.comment {
+                                        "Leave a comment"
+                                    } else {
+                                        "Leave a review summary"
+                                    },
+                                    10.,
+                                    4.,
+                                    theme,
+                                ))
+                            })
                             // The field pads its own text; this sets it to the web's 10px by 4px.
                             .child(crate::ui::resizable("pr-comment-resize", (66., 254.), {
                                 let field = field.clone();

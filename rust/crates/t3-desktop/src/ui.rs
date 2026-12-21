@@ -509,6 +509,19 @@ struct ResizeState {
 
 const GRIP: Pixels = px(15.);
 
+/// The web's `Textarea` placeholder: half the ink, over an empty field (the input component's own
+/// placeholder color is app-wide). Goes in a `relative` parent, `left`/`top` inside its border.
+pub fn textarea_hint(text: &'static str, left: f32, top: f32, theme: &Theme) -> gpui_kit::Div {
+    div()
+        .absolute()
+        .left(px(left))
+        .top(px(top))
+        .right(px(left))
+        .truncate()
+        .text_color(theme.foreground.opacity(0.5))
+        .child(text)
+}
+
 /// A textarea with the browser's resize grip. `field` lays the textarea out at the height it is
 /// given, or at its content's height until the grip is dragged.
 pub fn resizable(

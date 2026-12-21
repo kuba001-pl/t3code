@@ -614,8 +614,8 @@ fn task_row(
         "Not scheduled".into()
     };
     let last = task["lastRunStatus"].as_str().unwrap_or("never");
-    let success: Hsla = rgb(0x10b981).into();
-    let info: Hsla = rgb(0x3b82f6).into();
+    let success: Hsla = rgb(0x00_bc_7d).into();
+    let info: Hsla = rgb(0x2b_7f_ff).into();
     let tint = if theme.is_dark() { 0.16 } else { 0.08 };
     let status_badge = match last {
         "failed" => Some((

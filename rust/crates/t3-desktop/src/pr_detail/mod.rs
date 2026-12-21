@@ -232,16 +232,8 @@ impl PrDetail {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let comment = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(3, 9)
-                .placeholder("Leave a comment")
-        });
-        let review = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(3, 9)
-                .placeholder("Leave a review summary")
-        });
+        let comment = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 9));
+        let review = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 9));
         let subscriptions = vec![
             cx.subscribe(&comment, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {

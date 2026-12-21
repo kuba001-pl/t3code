@@ -1640,6 +1640,7 @@ impl WorkflowsView {
                 .items_center()
                 .gap(px(6.))
                 .pt(px(6.))
+                .when(!references.is_empty(), |row| row.pb(px(2.)))
                 .children(references.iter().map(|reference| {
                     let known = !reference.title.is_empty() && run.title.contains(&reference.title);
                     self.reference_chip(reference, known, theme, cx)

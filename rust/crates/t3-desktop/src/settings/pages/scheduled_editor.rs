@@ -1714,7 +1714,6 @@ fn prompt_state(
     let state = cx.new(|cx| {
         TextareaState::new(window, cx)
             .auto_grow(3, 12)
-            .placeholder("What should the agent do each time this runs?")
             .default_value(value)
     });
     view.field_subscriptions.push(cx.subscribe_in(
@@ -2905,6 +2904,15 @@ pub fn render(
         .text_sm()
         .line_height(px(20.))
         .map(focus_ring(prompt_focused, theme))
+        .relative()
+        .when(prompt_state.read(cx).value().is_empty(), |field| {
+            field.child(crate::ui::textarea_hint(
+                "What should the agent do each time this runs?",
+                11.,
+                5.,
+                theme,
+            ))
+        })
         .child(crate::ui::resizable(
             "sched-prompt-resize",
             (68., 254.),
