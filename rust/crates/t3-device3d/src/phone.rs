@@ -376,13 +376,23 @@ pub fn build(aspect: f32, profile: &Profile) -> Built {
         metal,
     ));
     meshes.push(flat(
-        &rounded_outline(width - 0.014, height - 0.014, profile.body_radius - 0.01, 16),
+        &rounded_outline(
+            width - 0.014,
+            height - 0.014,
+            profile.body_radius - 0.01,
+            16,
+        ),
         0.04,
         1.,
         glass,
     ));
     meshes.push(flat(
-        &rounded_outline(width - 0.012, height - 0.012, profile.body_radius - 0.01, 16),
+        &rounded_outline(
+            width - 0.012,
+            height - 0.012,
+            profile.body_radius - 0.01,
+            16,
+        ),
         back_z,
         -1.,
         back_material,
@@ -495,9 +505,15 @@ mod tests {
 
     #[test]
     fn picks_profiles_like_resolve_device_shape() {
-        assert_eq!(resolve("ios", "iPad Pro 11-inch (M5)", 0.7).id, "ios-tablet");
+        assert_eq!(
+            resolve("ios", "iPad Pro 11-inch (M5)", 0.7).id,
+            "ios-tablet"
+        );
         assert_eq!(resolve("android", "t3-pixel", 0.45).id, "android-phone");
-        assert_eq!(resolve("android", "Pixel Tablet", 0.45).id, "android-tablet");
+        assert_eq!(
+            resolve("android", "Pixel Tablet", 0.45).id,
+            "android-tablet"
+        );
         assert_eq!(resolve("ios", "iPhone 18 Pro", 0.46).id, "ios-phone");
     }
 }

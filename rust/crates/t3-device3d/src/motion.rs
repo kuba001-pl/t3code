@@ -124,7 +124,8 @@ impl Motion {
         let prediction = self
             .target
             .premul(from_vector(self.gesture_velocity * 0.085));
-        self.velocity = (self.velocity * 0.2 + self.gesture_velocity * 0.8).clamp_length(FLICK_LIMIT);
+        self.velocity =
+            (self.velocity * 0.2 + self.gesture_velocity * 0.8).clamp_length(FLICK_LIMIT);
         let moved = drag.x != 0. || drag.y != 0.;
         if moved && self.velocity.length() >= FLICK_THRESHOLD {
             let projected = self
@@ -175,7 +176,11 @@ impl Motion {
             let seconds = ((now - drag.at) / 1000.).clamp(0., 0.05) as f32;
             drag.at = now;
             let steps = (seconds * 120.).ceil() as u32;
-            let dt = if steps > 0 { seconds / steps as f32 } else { 0. };
+            let dt = if steps > 0 {
+                seconds / steps as f32
+            } else {
+                0.
+            };
             for _ in 0..steps {
                 let mut error = rotation_vector(self.target.mul(self.rotation.invert()));
                 if error.length_sq() > 1e-10 {
@@ -187,8 +192,8 @@ impl Motion {
                 }
                 drag.error = error;
                 let omega = 2. * std::f32::consts::PI / 0.68;
-                let acceleration =
-                    error.clamp_length(1.2) * (omega * omega) + self.velocity * (-2. * 1.12 * omega);
+                let acceleration = error.clamp_length(1.2) * (omega * omega)
+                    + self.velocity * (-2. * 1.12 * omega);
                 self.velocity = (self.velocity + acceleration * dt).clamp_length(9.);
                 self.rotation = self
                     .rotation
@@ -292,7 +297,8 @@ impl Motion {
         let seconds = ((now - self.last_input) / 1000.) as f32;
         self.gesture_velocity = rotation_vector(self.target.mul(previous.invert()));
         if seconds > 0. && seconds < 0.1 {
-            self.gesture_velocity = (self.gesture_velocity * (1. / seconds)).clamp_length(FLICK_LIMIT);
+            self.gesture_velocity =
+                (self.gesture_velocity * (1. / seconds)).clamp_length(FLICK_LIMIT);
         } else {
             self.gesture_velocity = Vec3::ZERO;
         }
@@ -411,7 +417,14 @@ impl Framing {
     }
 
     /// `vertical` is half the vertical field of view, in radians.
-    pub fn set_bounds(&mut self, next: Box3, vertical: f32, aspect: f32, now: f64, immediate: bool) {
+    pub fn set_bounds(
+        &mut self,
+        next: Box3,
+        vertical: f32,
+        aspect: f32,
+        now: f64,
+        immediate: bool,
+    ) {
         if next.is_empty() {
             return;
         }

@@ -64,8 +64,6 @@ pub fn layout(screen: Option<Screen>, raw: (u32, u32)) -> Layout {
 /// A scene the viewer shows: the generated phone or an imported model.
 struct Scene {
     model: Arc<Model>,
-    width: f32,
-    height: f32,
     screen_width: f32,
     /// The screen meshes, for hit tests.
     screen_meshes: Vec<usize>,
@@ -76,8 +74,6 @@ fn generated(layout: &Layout, profile: &Profile) -> Scene {
     let built = phone::build(layout.aspect, profile);
     Scene {
         model: Arc::new(built.model),
-        width: built.width,
-        height: built.height,
         screen_width: built.screen_width,
         screen_meshes: vec![built.screen_mesh],
         imported: false,
@@ -106,15 +102,12 @@ fn imported(model: &Model, accessory: Option<&Model>) -> Result<Scene, String> {
     {
         return Err("Device model display is not normalized".into());
     }
-    let bounds = model.bounds();
     let mut merged = model.clone();
     if let Some(accessory) = accessory {
         merged.extend(accessory);
     }
     Ok(Scene {
         model: Arc::new(merged),
-        width: bounds.size().x,
-        height: bounds.size().y,
         screen_width: size.x,
         screen_meshes: screens,
         imported: true,
@@ -212,7 +205,13 @@ impl Viewer {
     }
 
     /// `setScreen` / `frameUpdated`: the stream's screen and the frame's own size.
-    pub fn set_screen(&mut self, screen: Option<Screen>, raw: (u32, u32), profile: Profile, now: f64) {
+    pub fn set_screen(
+        &mut self,
+        screen: Option<Screen>,
+        raw: (u32, u32),
+        profile: Profile,
+        now: f64,
+    ) {
         self.screen = screen;
         self.raw = raw;
         let next = layout(screen, raw);
@@ -223,7 +222,8 @@ impl Viewer {
         if !changed {
             return;
         }
-        let rebuild = !self.scene.imported && (profile != self.profile || next.aspect != self.layout.aspect);
+        let rebuild =
+            !self.scene.imported && (profile != self.profile || next.aspect != self.layout.aspect);
         let rotated = next.rotation != self.layout.rotation;
         self.layout = next;
         self.profile = profile;
@@ -356,7 +356,11 @@ impl Viewer {
         let d = self.camera().z - 0.043;
         let scale = f / d.max(0.1) * h / 2.;
         let (sw, sh) = (self.scene.screen_width * scale, SCREEN_HEIGHT * scale);
-        if self.layout.raw_landscape { (sh.min(w), sw) } else { (sw.min(w), sh) }
+        if self.layout.raw_landscape {
+            (sh.min(w), sw)
+        } else {
+            (sw.min(w), sh)
+        }
     }
 
     /// `screenPoint`: the device screen point (0..1) under view point `x`, `y` (0..1), or

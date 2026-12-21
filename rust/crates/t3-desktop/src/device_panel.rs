@@ -50,6 +50,8 @@ pub struct PlatformAvailability {
 #[serde(rename_all = "camelCase")]
 pub struct Host {
     pub id: String,
+    #[serde(default)]
+    pub kind: String,
     pub label: String,
     #[serde(default)]
     pub platforms: Vec<PlatformAvailability>,
@@ -136,7 +138,7 @@ pub struct DevicePanel {
     workspace_error: Option<SharedString>,
     stopping: HashSet<String>,
     capturing: bool,
-    /// The shown device's `DeviceDetail.settings`, by device id (`useDeviceControls`).
+    /// The shown device's `DeviceDetail`, by device id (`useDeviceControls`).
     detail: Option<(String, Value)>,
     /// A device action is running; the controls wait for it to settle.
     acting: bool,
@@ -478,7 +480,7 @@ impl DevicePanel {
             if let Some(Ok(detail)) = call.await {
                 let _ = this.update(cx, |this, cx| {
                     if this.stream.as_ref().is_some_and(|(shown, _)| *shown == id) {
-                        this.detail = Some((id, settings_of(&detail)));
+                        this.detail = Some((id, detail));
                         cx.notify();
                     }
                 });
@@ -512,9 +514,10 @@ impl DevicePanel {
             let result = call.await;
             let _ = this.update(cx, |this, cx| {
                 this.acting = false;
+                this.action_settled(matches!(result, Some(Ok(_))));
                 if this.detail.as_ref().is_some_and(|(shown, _)| *shown == id) {
                     match result {
-                        Some(Ok(detail)) => this.detail = Some((id, settings_of(&detail))),
+                        Some(Ok(detail)) => this.detail = Some((id, detail)),
                         Some(Err(error)) => this.workspace_error = Some(error_message(&error)),
                         None => {}
                     }
@@ -545,15 +548,16 @@ impl DevicePanel {
         }));
     }
 
-    /// Opens (booting if needed) a device for this thread and shows it.
     /// The rail's 3D view / Flat view for the shown device.
     pub fn set_phone_view(&mut self, phone: bool, cx: &mut Context<Self>) {
         self.phone_view = phone
             .then(|| self.active_device(cx).map(|d| d.id))
             .flatten();
+        self.sync_phone(cx);
         cx.notify();
     }
 
+    /// Opens (booting if needed) a device for this thread and shows it.
     pub fn open_device(&mut self, device_id: &str, cx: &mut Context<Self>) {
         let Some(thread) = self.thread_id(cx) else {
             self.error = Some("Devices are only available from a thread.".into());
@@ -887,7 +891,7 @@ fn screen_rect(
 /// With `T3_DEVICE_TRACE` set, logs each newly painted frame: the delay from the device
 /// publishing it to this paint, and whether it paints texel for pixel.
 fn trace_paint(
-    image: &std::sync::Arc<gpui_kit::RenderImage>,
+    image: &Arc<gpui_kit::RenderImage>,
     published_ns: u64,
     place: Bounds<Pixels>,
     scale: f32,
@@ -964,10 +968,6 @@ fn download_stem(name: &str) -> String {
             }
         })
         .collect()
-}
-
-fn settings_of(detail: &Value) -> Value {
-    detail.get("settings").cloned().unwrap_or_default()
 }
 
 fn group_title(platform: &str, physical: bool) -> &'static str {
@@ -1391,7 +1391,7 @@ impl DevicePanel {
             .detail
             .as_ref()
             .filter(|(id, _)| *id == device.id)
-            .map(|(_, settings)| settings.clone());
+            .map(|(_, detail)| detail.get("settings").cloned().unwrap_or_default());
         let controls_disabled = self.acting || settings.is_none();
         let setting = |key: &str| {
             settings
@@ -1539,10 +1539,10 @@ impl DevicePanel {
             // `handle.rotate()`: the next of serve-sim's four orientations.
             let enabled = input && !keyboard_attached;
             pill = pill.child(
-                rail_button("rail-rotate", "rotate-ccw", "Rotate device", enabled).when(
-                    enabled,
-                    |b| b.on_click(cx.listener(|this, _, _, cx| this.rotate_ios(cx))),
-                ),
+                rail_button("rail-rotate", "rotate-ccw", "Rotate device", enabled)
+                    .when(enabled, |b| {
+                        b.on_click(cx.listener(|this, _, _, cx| this.rotate_ios(cx)))
+                    }),
             );
         }
         let next_dark = appearance.as_deref() != Some("dark");
@@ -1659,8 +1659,9 @@ impl DevicePanel {
         let phone = self.phone_shown(device, cx);
         let reason = self.phone_unavailable(device);
         let three_d = streaming && reason.is_none();
-        let keyboard = phone && t3_device3d::resolve_model(&device.platform, &device.name)
-            == Some(t3_device3d::ModelId::IpadPro13M5);
+        let keyboard = phone
+            && t3_device3d::resolve_model(&device.platform, &device.name)
+                == Some(t3_device3d::ModelId::IpadPro13M5);
         let device_id = device.id.clone();
         pill = pill
             .child(divider())
@@ -1758,16 +1759,23 @@ impl DevicePanel {
             }
             return;
         };
-        if self.phone.as_ref().is_some_and(|p| p.device_id == device.id) {
+        if self
+            .phone
+            .as_ref()
+            .is_some_and(|p| p.device_id == device.id)
+        {
             return;
         }
         if let Some(image) = self.phone.take().and_then(|p| p.image) {
             cx.drop_image(image, None);
         }
-        let mut phone = device_phone::PhoneView::new(device.id.clone(), &device.platform, &device.name);
+        let mut phone =
+            device_phone::PhoneView::new(device.id.clone(), &device.platform, &device.name);
         let screen = self.stream().and_then(|s| s.read(cx).screen);
         phone.set_screen(&device.platform, &device.name, screen);
-        let model = phone.model.filter(|m| *m != t3_device3d::ModelId::IphoneDuo);
+        let model = phone
+            .model
+            .filter(|m| *m != t3_device3d::ModelId::IphoneDuo);
         let needs_load = model.is_some() && !phone.viewer.has_imported_model();
         self.phone = Some(phone);
         if needs_load {
@@ -1862,8 +1870,7 @@ impl DevicePanel {
                 phone.composing = false;
                 // A render that started meanwhile composes the newer frame itself.
                 if !phone.rendering
-                    && let Some(old) =
-                        std::mem::replace(&mut phone.image, bgra_image(bgra, w, h))
+                    && let Some(old) = std::mem::replace(&mut phone.image, bgra_image(bgra, w, h))
                 {
                     cx.drop_image(old, None);
                 }
@@ -1886,7 +1893,11 @@ impl DevicePanel {
                 .stream()
                 .and_then(|s| s.read(cx).screen)
                 .is_some_and(|(w, h)| w > h);
-            let wanted = if keyboard { "landscape_right" } else { "portrait" };
+            let wanted = if keyboard {
+                "landscape_right"
+            } else {
+                "portrait"
+            };
             if landscape != keyboard
                 && let Some(stream) = self.stream()
             {
@@ -1922,7 +1933,10 @@ impl DevicePanel {
             self.tasks.push(cx.spawn(async move |this, cx| {
                 let loaded = load.await;
                 let _ = this.update(cx, |this, cx| {
-                    if let Some(phone) = this.phone.as_mut().filter(|p| p.device_id == id && p.keyboard)
+                    if let Some(phone) = this
+                        .phone
+                        .as_mut()
+                        .filter(|p| p.device_id == id && p.keyboard)
                     {
                         phone.viewer.set_accessory(loaded);
                         this.render_phone(cx);
@@ -2012,9 +2026,11 @@ impl DevicePanel {
                 }
             }
             Some(device_phone::Gesture::Orbit(last)) => {
-                phone
-                    .viewer
-                    .orbit(point.0 - last.0, point.1 - last.1, t3_device3d::viewer::now());
+                phone.viewer.orbit(
+                    point.0 - last.0,
+                    point.1 - last.1,
+                    t3_device3d::viewer::now(),
+                );
                 phone.gesture = Some(device_phone::Gesture::Orbit(point));
                 self.render_phone(cx);
             }
@@ -2042,7 +2058,12 @@ impl DevicePanel {
     }
 
     /// `bindPhoneTrackpad`: a two-finger scroll turns the phone; it lets go 1.2s after the last.
-    fn phone_scroll(&mut self, event: &gpui_kit::ScrollEvent, window: &Window, cx: &mut Context<Self>) {
+    fn phone_scroll(
+        &mut self,
+        event: &gpui_kit::ScrollEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let b = self.phone_bounds.get();
         let Some(phone) = self.phone.as_mut() else {
             return;
@@ -2128,6 +2149,7 @@ impl DevicePanel {
         let target = stream.target.clone();
         let published_ns = stream.published_ns;
         let phone = self.phone_shown(device, cx);
+        let phone_target = target.clone();
         let ax = self.ax_elements.clone();
         // Flat (`fitDeviceFrame`): the screen fills the height beside the rail's 56px inset.
         // Absolute, so the frame's own size never stretches the panel.
@@ -2258,7 +2280,7 @@ impl DevicePanel {
             let picture = self.phone.as_ref().and_then(|p| p.image.clone());
             let phone_bounds = self.phone_bounds.clone();
             let entity = cx.entity().downgrade();
-            let target = target.clone();
+            let target = phone_target;
             let extent = self
                 .phone
                 .as_ref()
@@ -2284,7 +2306,8 @@ impl DevicePanel {
                             }
                             if phone_bounds.replace(b).size != b.size {
                                 let entity = entity.clone();
-                                let size = (f32::from(b.size.width), f32::from(b.size.height), scale);
+                                let size =
+                                    (f32::from(b.size.width), f32::from(b.size.height), scale);
                                 window.defer(cx, move |_, cx| {
                                     let _ = entity.update(cx, |this, cx| {
                                         if let Some(phone) = this.phone.as_mut()
@@ -2338,9 +2361,11 @@ impl DevicePanel {
                         this.phone_up(event.position, cx);
                     }),
                 )
-                .on_scroll_wheel(cx.listener(|this, event: &gpui_kit::ScrollEvent, window, cx| {
-                    this.phone_scroll(event, window, cx);
-                }))
+                .on_scroll(
+                    cx.listener(|this, event: &gpui_kit::ScrollEvent, window, cx| {
+                        this.phone_scroll(event, window, cx);
+                    }),
+                )
         });
         let pill = |text: String| {
             div()
@@ -2413,7 +2438,9 @@ impl DevicePanel {
         let wide = self.workspace_width.get() >= 700.;
         let width_probe = self.workspace_width.clone();
         let probe_entity = cx.entity().downgrade();
-        let tools = self.tools_open.then(|| self.tools_panel(device, wide, theme, cx));
+        let tools = self
+            .tools_open
+            .then(|| self.tools_panel(device, wide, theme, cx));
         div()
             .relative()
             .flex()
@@ -2449,7 +2476,9 @@ impl DevicePanel {
                         self.screenshot_error
                             .clone()
                             .or_else(|| {
-                                (!self.tools_open).then(|| self.workspace_error.clone()).flatten()
+                                (!self.tools_open)
+                                    .then(|| self.workspace_error.clone())
+                                    .flatten()
                             })
                             .map(|error| {
                                 div()
@@ -2483,10 +2512,17 @@ const IOS_ORIENTATIONS: [&str; 4] = [
     "landscape_right",
 ];
 
-fn compose_with(rendered: &t3_device3d::render::Rendered, frame: Option<&gpui_kit::RenderImage>) -> Vec<u8> {
+fn compose_with(
+    rendered: &t3_device3d::render::Rendered,
+    frame: Option<&gpui_kit::RenderImage>,
+) -> Vec<u8> {
     let frame = frame.and_then(|f| {
         let size = f.size(0);
-        Some((f.as_bytes(0)?, size.width.0.max(0) as u32, size.height.0.max(0) as u32))
+        Some((
+            f.as_bytes(0)?,
+            size.width.0.max(0) as u32,
+            size.height.0.max(0) as u32,
+        ))
     });
     t3_device3d::render::compose(rendered, frame)
 }
@@ -2494,11 +2530,14 @@ fn compose_with(rendered: &t3_device3d::render::Rendered, frame: Option<&gpui_ki
 fn bgra_image(bgra: Vec<u8>, width: u32, height: u32) -> Option<Arc<gpui_kit::RenderImage>> {
     // GPUI images are BGRA, carried in `image`'s RGBA buffer type.
     let buffer = image::RgbaImage::from_raw(width, height, bgra)?;
-    Some(Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(buffer)])))
+    Some(Arc::new(gpui_kit::RenderImage::new(vec![
+        image::Frame::new(buffer),
+    ])))
 }
 
 impl Render for DevicePanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prepare_tools(window, cx);
         let theme = theme(cx).clone();
         let active = self.active_device(cx);
         if !self.surface {
@@ -2563,6 +2602,9 @@ impl Render for DevicePanel {
                     .iter()
                     .find(|d| d.id == pending.id)
                     .and_then(|d| d.progress.clone())
+                    .filter(|_| {
+                        self.session.read(cx).server_settings["x86simEnabled"] == Value::Bool(true)
+                    })
             });
             loading_view(
                 &pending.name,

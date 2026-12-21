@@ -91,8 +91,18 @@ impl PhoneView {
     pub fn new(device_id: String, platform: &str, name: &str) -> Self {
         let model = t3_device3d::resolve_model(platform, name);
         // The Duo needs the hinge rig, which this viewer does not have (see `unavailable`).
-        let loaded = model.filter(|m| *m != ModelId::IphoneDuo).and_then(|m| cached(Some(m)));
-        let profile = phone::resolve(platform, name, if platform == "ios" { 9. / 19.5 } else { 9. / 20. });
+        let loaded = model
+            .filter(|m| *m != ModelId::IphoneDuo)
+            .and_then(|m| cached(Some(m)));
+        let profile = phone::resolve(
+            platform,
+            name,
+            if platform == "ios" {
+                9. / 19.5
+            } else {
+                9. / 20.
+            },
+        );
         Self {
             device_id,
             viewer: Viewer::new(profile, loaded),
@@ -163,7 +173,10 @@ pub fn wheel_orbit(dx: f32, dy: f32, width: f32, height: f32) -> Option<(f32, f3
     if !(dx.is_finite() && dy.is_finite()) || width <= 0. || height <= 0. {
         return None;
     }
-    Some(((dx / width).clamp(-0.25, 0.25), (dy / height).clamp(-0.25, 0.25)))
+    Some((
+        (dx / width).clamp(-0.25, 0.25),
+        (dy / height).clamp(-0.25, 0.25),
+    ))
 }
 
 /// `phoneUnavailableReason`, for what this client and server offer.

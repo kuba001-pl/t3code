@@ -178,7 +178,12 @@ fn num(v: &Value, key: &str) -> Option<f64> {
 
 fn floats(v: Option<&Value>) -> Vec<f32> {
     v.and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_f64).map(|f| f as f32).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_f64)
+                .map(|f| f as f32)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -305,19 +310,24 @@ pub fn load(data: &[u8]) -> Result<Model, GlbError> {
     model.materials.push(Material::standard(0xffffff, 0., 1.));
     let mut screen_material = None;
 
-    let scene = doc
-        .json
-        .get("scene")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
+    let scene = doc.json.get("scene").and_then(Value::as_u64).unwrap_or(0) as usize;
     let roots: Vec<usize> = doc
         .get("scenes", scene)
         .and_then(|s| s.get("nodes"))
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_u64).map(|n| n as usize).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_u64)
+                .map(|n| n as usize)
+                .collect()
+        })
         .unwrap_or_default();
     // Depth first in document order: three sorts transparent meshes at one depth by creation.
-    let mut stack: Vec<(usize, Mat4)> = roots.into_iter().rev().map(|n| (n, Mat4::IDENTITY)).collect();
+    let mut stack: Vec<(usize, Mat4)> = roots
+        .into_iter()
+        .rev()
+        .map(|n| (n, Mat4::IDENTITY))
+        .collect();
     while let Some((index, parent)) = stack.pop() {
         let Some(node) = doc.get("nodes", index) else {
             continue;

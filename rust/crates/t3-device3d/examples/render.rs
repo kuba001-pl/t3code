@@ -8,20 +8,31 @@ use t3_device3d::{glb, phone, resolve_model};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let out = args.get(1).cloned().unwrap_or_else(|| "/tmp/phone.png".into());
+    let out = args
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| "/tmp/phone.png".into());
     let platform = args.get(2).cloned().unwrap_or_else(|| "android".into());
     let name = args.get(3).cloned().unwrap_or_else(|| "t3-pixel".into());
     let yaw: f32 = args.get(4).and_then(|a| a.parse().ok()).unwrap_or(0.);
     let w: f32 = args.get(5).and_then(|a| a.parse().ok()).unwrap_or(400.);
     let h: f32 = args.get(6).and_then(|a| a.parse().ok()).unwrap_or(700.);
-    let (fw, fh) = if platform == "ios" { (1206u32, 2622u32) } else { (1080, 2400) };
+    let (fw, fh) = if platform == "ios" {
+        (1206u32, 2622u32)
+    } else {
+        (1080, 2400)
+    };
     let model = resolve_model(&platform, &name)
         .map(|id| Arc::new(glb::load(t3_device3d::model_bytes(id)).expect("model")));
     let profile = phone::resolve(&platform, &name, fw as f32 / fh as f32);
     let mut viewer = Viewer::new(profile, model);
     viewer.resize(w, h, 1.);
     viewer.set_screen(
-        Some(Screen { width: fw, height: fh, orientation: Orientation::Portrait }),
+        Some(Screen {
+            width: fw,
+            height: fh,
+            orientation: Orientation::Portrait,
+        }),
         (fw, fh),
         profile,
         now(),
@@ -36,7 +47,9 @@ fn main() {
             s += 16.;
         }
     }
-    let job = viewer.job(2, [0.04, 0.04, 0.04], [0.98, 0.98, 0.98]).expect("job");
+    let job = viewer
+        .job(2, [0.04, 0.04, 0.04], [0.98, 0.98, 0.98])
+        .expect("job");
     let started = std::time::Instant::now();
     let rendered = t3_device3d::render::render(&job);
     let render_ms = started.elapsed().as_secs_f64() * 1000.;
@@ -59,7 +72,13 @@ fn main() {
     for p in rgba.chunks_exact_mut(4) {
         p.swap(0, 2);
     }
-    image::save_buffer(&out, &rgba, rendered.width, rendered.height, image::ExtendedColorType::Rgba8)
-        .expect("save");
+    image::save_buffer(
+        &out,
+        &rgba,
+        rendered.width,
+        rendered.height,
+        image::ExtendedColorType::Rgba8,
+    )
+    .expect("save");
     println!("render {render_ms:.1}ms compose {compose_ms:.1}ms -> {out}");
 }

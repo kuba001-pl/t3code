@@ -7614,6 +7614,7 @@ dependencies = [
  "serde_json",
  "syntect",
  "t3-client",
+ "t3-device3d",
  "t3-devices",
  "tokio",
  "tokio-tungstenite 0.30.0",

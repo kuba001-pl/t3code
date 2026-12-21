@@ -124,7 +124,6 @@ fn brdf_ggx(l: Vec3, v: Vec3, n: Vec3, f0: Vec3, roughness: f32) -> Vec3 {
 
 struct Surface {
     albedo: Vec3,
-    alpha: f32,
     metalness: f32,
     roughness: f32,
 }
@@ -196,7 +195,12 @@ fn sample(texture: &Texture, uv: [f32; 2], lod: f32) -> [f32; 4] {
         }
         l.rgba[(yi * w + xi) as usize]
     };
-    let (a, b, c, d) = (at(x0, y0), at(x0 + 1., y0), at(x0, y0 + 1.), at(x0 + 1., y0 + 1.));
+    let (a, b, c, d) = (
+        at(x0, y0),
+        at(x0 + 1., y0),
+        at(x0, y0 + 1.),
+        at(x0 + 1., y0 + 1.),
+    );
     let mut out = [0.; 4];
     for i in 0..4 {
         let top = f32::from(a[i]) * (1. - fx) + f32::from(b[i]) * fx;
@@ -354,7 +358,8 @@ fn prepare<'a>(job: &Job, model: &'a Model, width: f32, height: f32) -> Prepared
 /// Barycentric weights (perspective-correct) of pixel centre `x, y` in `t`, or `None` outside.
 fn weights(p: &Prepared, t: &Tri, x: f32, y: f32) -> Option<([f32; 3], f32)> {
     let [a, b, c] = t.v.map(|i| &p.verts[i as usize]);
-    let edge = |p0: &Vert, p1: &Vert| -((p1.sx - p0.sx) * (y - p0.sy) - (p1.sy - p0.sy) * (x - p0.sx));
+    let edge =
+        |p0: &Vert, p1: &Vert| -((p1.sx - p0.sx) * (y - p0.sy) - (p1.sy - p0.sy) * (x - p0.sx));
     let w0 = edge(b, c) / t.area;
     let w1 = edge(c, a) / t.area;
     let w2 = edge(a, b) / t.area;
@@ -393,7 +398,9 @@ fn fragment(p: &Prepared, job: &Job, lights: &[Light; 3], t: &Tri, w: [f32; 3]) 
     let [a, b, c] = t.v.map(|i| &p.verts[i as usize]);
     let material = p.materials[t.material as usize];
     match material.shading {
-        Shading::Screen => return Fragment::Screen(lerp2(w, a.screen_uv, b.screen_uv, c.screen_uv)),
+        Shading::Screen => {
+            return Fragment::Screen(lerp2(w, a.screen_uv, b.screen_uv, c.screen_uv));
+        }
         Shading::Basic => {
             let col = material.color;
             return Fragment::Color(
@@ -443,7 +450,6 @@ fn fragment(p: &Prepared, job: &Job, lights: &[Light; 3], t: &Tri, w: [f32; 3]) 
     let lit = shade(
         &Surface {
             albedo,
-            alpha,
             metalness,
             roughness,
         },
@@ -700,7 +706,9 @@ pub fn compose(r: &Rendered, frame: Option<(&[u8], u32, u32)>) -> Vec<u8> {
                 let mut color = r.c[at];
                 let m = r.m[at];
                 if m > 0. {
-                    let s = frame.map_or([0.; 3], |(bgra, fw, fh)| frame_sample(bgra, fw, fh, r.uv[at]));
+                    let s = frame.map_or([0.; 3], |(bgra, fw, fh)| {
+                        frame_sample(bgra, fw, fh, r.uv[at])
+                    });
                     for k in 0..3 {
                         color[k] += s[k] * m;
                     }
@@ -730,7 +738,12 @@ fn frame_sample(bgra: &[u8], fw: u32, fh: u32, uv: [f32; 2]) -> [f32; 3] {
         let o = (yi * fw as usize + xi) * 4;
         [bgra[o + 2], bgra[o + 1], bgra[o]]
     };
-    let (a, b, c, d) = (px(x0, y0), px(x0 + 1., y0), px(x0, y0 + 1.), px(x0 + 1., y0 + 1.));
+    let (a, b, c, d) = (
+        px(x0, y0),
+        px(x0 + 1., y0),
+        px(x0, y0 + 1.),
+        px(x0 + 1., y0 + 1.),
+    );
     [0, 1, 2].map(|i| {
         let top = f32::from(a[i]) * (1. - fx) + f32::from(b[i]) * fx;
         let bottom = f32::from(c[i]) * (1. - fx) + f32::from(d[i]) * fx;

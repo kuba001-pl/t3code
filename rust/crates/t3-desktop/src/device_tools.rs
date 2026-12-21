@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 use super::{Device, DevicePanel, TEXT_SIZES};
 use crate::bridge;
 use crate::device_stream;
-use crate::settings::widgets::{fade, field_bg, ghost_button, menu_item, outline_button, shadow_xs};
+use crate::settings::widgets::{
+    fade, field_bg, ghost_button, menu_item, outline_button, shadow_xs,
+};
 use crate::theme::{RADIUS, Theme};
 use crate::ui::icon;
 
@@ -133,6 +135,10 @@ pub struct ToolsState {
     event_log: bool,
     /// Fields a successful action empties on the next render (`setValue("")`).
     clear: Vec<Field>,
+    /// The fields the running action empties if it succeeds.
+    submitted: Vec<Field>,
+    /// A picked location preset, written to the fields on the next render.
+    preset: Option<(f64, f64)>,
     scroll: ScrollHandle,
 }
 
@@ -145,6 +151,8 @@ impl Default for ToolsState {
             permission: "camera",
             event_log: false,
             clear: Vec::new(),
+            submitted: Vec::new(),
+            preset: None,
             scroll: ScrollHandle::new(),
         }
     }
@@ -191,6 +199,13 @@ impl DevicePanel {
                     .get(field)
                     .update(cx, |input, cx| input.set_value("", window, cx));
             }
+            if let Some((latitude, longitude)) = self.tools.preset.take() {
+                for (field, value) in [(Field::Latitude, latitude), (Field::Longitude, longitude)] {
+                    inputs.get(field).update(cx, |input, cx| {
+                        input.set_value(value.to_string(), window, cx);
+                    });
+                }
+            }
         }
     }
 
@@ -204,13 +219,16 @@ impl DevicePanel {
 
     /// `act` for a submitted field: emptied once the action succeeds.
     fn act_clearing(&mut self, body: Value, fields: Vec<Field>, cx: &mut Context<Self>) {
-        self.clear_on_success = fields;
+        if self.acting {
+            return;
+        }
+        self.tools.submitted = fields;
         self.act(body, cx);
     }
 
     /// Called when `act` settles.
     pub(super) fn action_settled(&mut self, ok: bool) {
-        let fields = std::mem::take(&mut self.clear_on_success);
+        let fields = std::mem::take(&mut self.tools.submitted);
         if ok {
             self.tools.clear.extend(fields);
         }
@@ -400,18 +418,16 @@ impl DevicePanel {
         }
 
         // App
-        let mut app = vec![
-            row(
-                "Foreground",
-                div()
-                    .truncate()
-                    .font_family(crate::assets::MONO_FONT)
-                    .text_xs()
-                    .child(foreground.clone().unwrap_or_else(|| "-".into()))
-                    .into_any_element(),
-                theme,
-            ),
-        ];
+        let mut app = vec![row(
+            "Foreground",
+            div()
+                .truncate()
+                .font_family(crate::assets::MONO_FONT)
+                .text_xs()
+                .child(foreground.clone().unwrap_or_else(|| "-".into()))
+                .into_any_element(),
+            theme,
+        )];
         if let Some(app_id) = foreground.clone() {
             let relaunch = app_id.clone();
             app.push(
@@ -441,14 +457,22 @@ impl DevicePanel {
                     .into_any_element(),
             );
         }
-        app.push(self.submit_row(Field::Url, "Open", disabled, theme, cx, |url| {
-            json!({"type": "openUrl", "url": url})
-        }));
-        app.push(
-            self.submit_row(Field::Launch, "Launch", disabled, theme, cx, |id| {
-                json!({"type": "launchApp", "appId": id})
-            }),
-        );
+        app.push(self.submit_row(
+            Field::Url,
+            "Open",
+            disabled,
+            theme,
+            cx,
+            |url| json!({"type": "openUrl", "url": url}),
+        ));
+        app.push(self.submit_row(
+            Field::Launch,
+            "Launch",
+            disabled,
+            theme,
+            cx,
+            |id| json!({"type": "launchApp", "appId": id}),
+        ));
         body = body.child(section("App", app, false, theme));
 
         // Simulator / Emulator
@@ -572,13 +596,26 @@ impl DevicePanel {
                 ("VoiceOver", "voiceOver"),
             ]
         } else {
-            &[("Reduce Motion", "reduceMotion"), ("Network", "networkEnabled")]
+            &[
+                ("Reduce Motion", "reduceMotion"),
+                ("Network", "networkEnabled"),
+            ]
         };
         for (label, key) in toggles {
             let key: &'static str = key;
-            sim.push(self.switch_row(label, flag(key), disabled, theme, cx, move |this, on, cx| {
-                this.act(json!({"type": "setToggle", "setting": key, "value": on}), cx);
-            }));
+            sim.push(self.switch_row(
+                label,
+                flag(key),
+                disabled,
+                theme,
+                cx,
+                move |this, on, cx| {
+                    this.act(
+                        json!({"type": "setToggle", "setting": key, "value": on}),
+                        cx,
+                    );
+                },
+            ));
         }
         body = body.child(section(
             if ios { "Simulator" } else { "Emulator" },
@@ -603,7 +640,8 @@ impl DevicePanel {
         ));
 
         body = body.child(self.location_section(ios, disabled, theme, cx));
-        body = body.child(self.permissions_section(ios, foreground.as_deref(), disabled, theme, cx));
+        body =
+            body.child(self.permissions_section(ios, foreground.as_deref(), disabled, theme, cx));
 
         if ios {
             let mut push = vec![self.submit_row(
@@ -765,7 +803,7 @@ impl DevicePanel {
             typed
         };
         let permission = self.tools.permission;
-        let decide = |id: &'static str, label: &'static str, decision: &'static str, ghost| {
+        let mut decide = |id: &'static str, label: &'static str, decision: &'static str, ghost| {
             let app_id = app_id.clone();
             let off = disabled || app_id.is_empty();
             let run = move |this: &mut Self, cx: &mut Context<Self>| {
@@ -846,13 +884,11 @@ impl DevicePanel {
                     .text_color(theme.muted_foreground)
                     .cursor_pointer()
                     .child("Event log")
-                    .child(
-                        div().ml_auto().child(icon(
-                            if open { "chevron-up" } else { "chevron-down" },
-                            px(14.),
-                            theme.muted_foreground,
-                        )),
-                    )
+                    .child(div().ml_auto().child(icon(
+                        if open { "chevron-up" } else { "chevron-down" },
+                        px(14.),
+                        theme.muted_foreground,
+                    )))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.tools.event_log = !this.tools.event_log;
                         cx.notify();
@@ -1223,7 +1259,7 @@ impl DevicePanel {
     }
 }
 
-/// `Section`: `px-3 py-2.5`, a muted heading and its rows two pixels... `gap-2` apart.
+/// `Section`: `px-3 py-2.5`, a muted heading and its rows `gap-2` apart.
 fn section(title: &str, children: Vec<AnyElement>, last: bool, theme: &Theme) -> AnyElement {
     div()
         .flex()
@@ -1270,7 +1306,10 @@ fn row(label: &str, control: AnyElement, theme: &Theme) -> AnyElement {
 }
 
 fn number(value: &Value, key: &str) -> Option<f64> {
-    value.get(key).and_then(Value::as_f64).filter(|n| n.is_finite())
+    value
+        .get(key)
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite())
 }
 
 /// `fetchDeviceAxTree`'s payload, flattened like the web (iOS tree or Android node list);
@@ -1280,7 +1319,10 @@ fn parse_ax(ios: bool, payload: &Value) -> Option<Vec<AxElement>> {
         let roots = payload.as_array()?;
         let frame = roots.first().and_then(|r| r.get("frame"));
         let screen_w = frame.and_then(|f| number(f, "width")).unwrap_or(1.).max(1.);
-        let screen_h = frame.and_then(|f| number(f, "height")).unwrap_or(1.).max(1.);
+        let screen_h = frame
+            .and_then(|f| number(f, "height"))
+            .unwrap_or(1.)
+            .max(1.);
         let mut out = Vec::new();
         let mut stack: Vec<&Value> = roots.iter().rev().collect();
         while let Some(node) = stack.pop() {
