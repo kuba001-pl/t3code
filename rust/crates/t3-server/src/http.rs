@@ -179,6 +179,13 @@ async fn webhook(
     if !hook_id.starts_with("wf-") {
         return hook_response(404, json!({"error": "hook_not_found"}), "not_found");
     }
+    if crate::host::managed_policy::capability_denial("webhookTasks").is_some() {
+        return hook_response(
+            403,
+            json!({"error": "blocked_by_policy"}),
+            "blocked_by_policy",
+        );
+    }
     let mut headers = serde_json::Map::new();
     for name in parts.headers.keys() {
         // Senders do not use cookies, so what a run reads carries none.
