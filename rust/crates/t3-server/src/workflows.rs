@@ -143,7 +143,11 @@ pub fn start(state: &SharedState) {
             tokio::select! {
                 changed = changes.recv() => match changed {
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        state.workflows.settings_changed(&state);
+                        // Turned off, it is stopped instead: told too, it would answer its
+                        // watchers a second time.
+                        if enabled(&state) {
+                            state.workflows.settings_changed(&state);
+                        }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 },
@@ -551,17 +555,17 @@ pub async fn tool(
     caller: &crate::mcp::Caller,
     arguments: &Value,
 ) -> Result<Value, Value> {
-    let failure = |message: &str| json!({"code": "invalid_request", "message": message});
+    let failure = |message: &str| crate::mcp::tools::failure("invalid_request", message);
     let action = arguments["action"].as_str().unwrap_or_default();
     // The engine checks this again; with none up, a refusal still comes before anything else.
     if !matches!(action, "list" | "read" | "questions" | "store") {
         let access = crate::mcp::tools::access::writing_caller(state, caller).await?;
         let limits = &access.limits;
         if limits.runtime_mode != "full-access" || limits.interaction_mode != "default" {
-            return Err(json!({"code": "capability_denied", "message": format!(
+            return Err(crate::mcp::tools::failure("capability_denied", &format!(
                 "Only a caller with full-access/default access can start or change workflow runs, or read hook paths, because that work picks its own modes. This caller is limited to {}/{}.",
                 limits.runtime_mode, limits.interaction_mode
-            )}));
+            )));
         }
     }
     let worker = match engine(state).await {

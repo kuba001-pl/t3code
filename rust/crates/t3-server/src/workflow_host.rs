@@ -415,7 +415,7 @@ async fn project(state: &SharedState, project_id: &str) -> Answer {
 
 async fn project_at(state: &SharedState, workspace_root: &str) -> Answer {
     let normalized = crate::workspace::paths::normalize_workspace_root(workspace_root, false)
-        .map_err(|cause| error(format!("Workspace root does not exist: {}", cause.normalized())))?;
+        .map_err(|_| error("Project operation 'normalize-workspace' failed."))?;
     let found = state
         .read(move |connection| {
             connection

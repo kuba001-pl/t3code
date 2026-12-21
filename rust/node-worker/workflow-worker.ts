@@ -216,15 +216,18 @@ const layerThreadIssues = partial(ThreadIssueService.ThreadIssueService as never
   link: (input: Json) => hostOrError("threads.linkIssue", input),
 }) as Layer.Layer<ThreadIssueService.ThreadIssueService>;
 
-// This server keeps no links to other environments yet, so a step that names one is refused.
-const NO_LINKS = "Linked environments are not available on this server.";
+// This server keeps no links to other environments yet, so none is ever linked: a step that names
+// one is refused as T3 refuses an environment it has no link to.
 const layerPeers = Layer.merge(
-  partial(PeerLinks.PeerLinks as never, {
-    disabled: NO_LINKS,
-  }) as Layer.Layer<PeerLinks.PeerLinks>,
+  partial(PeerLinks.PeerLinks as never, {}) as Layer.Layer<PeerLinks.PeerLinks>,
   partial(PeerMcpClient.PeerMcpClient as never, {
-    call: () =>
-      Effect.fail(new OrchestratorMcpFailure({ code: "capability_denied", message: NO_LINKS })),
+    call: ({ environmentId }: { readonly environmentId: string }) =>
+      Effect.fail(
+        new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: `This environment is not linked to ${environmentId}. t3_environment_links lists the linked ones.`,
+        }),
+      ),
   }) as Layer.Layer<PeerMcpClient.PeerMcpClient>,
 );
 
