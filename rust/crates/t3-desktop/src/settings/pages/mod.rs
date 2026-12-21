@@ -19,6 +19,8 @@ mod keybindings;
 mod maintenance;
 mod more;
 mod pairing_link;
+mod scheduled_deliveries;
+mod scheduled_editor;
 mod scheduled_tasks;
 pub use more::LICENSES_SEARCH_OPEN;
 mod provider_models;

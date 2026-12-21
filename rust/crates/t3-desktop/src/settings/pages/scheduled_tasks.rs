@@ -13,11 +13,11 @@ use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
 use crate::ui::icon;
 
-const KEY: &str = "scheduled-tasks";
+pub(super) const KEY: &str = "scheduled-tasks";
 const BUSY: &str = "scheduled-busy";
 
 /// `TASK_TEMPLATES`: icon, badge, title, description.
-const TEMPLATES: [(&str, &str, &str, &str); 3] = [
+pub(super) const TEMPLATES: [(&str, &str, &str, &str); 3] = [
     (
         "package",
         "Daily at 02:00",
@@ -71,7 +71,9 @@ pub fn page(
         theme,
     )
     .text_color(theme.muted_foreground)
-    .opacity(0.64)
+    .on_click(cx.listener(|this, _, _, cx| {
+        super::scheduled_editor::open(this, None, None, cx);
+    }))
     .into_any_element();
     let mut body = div().flex().flex_col().gap_8();
     match view.loaded(KEY) {
@@ -112,8 +114,9 @@ pub fn page(
                         "Start from an example",
                         TEMPLATES
                             .iter()
-                            .map(|(icon_name, badge, title, description)| {
-                                template_tile(icon_name, badge, title, description, theme)
+                            .enumerate()
+                            .map(|(index, (icon_name, badge, title, description))| {
+                                template_tile(index, icon_name, badge, title, description, theme, cx)
                             })
                             .collect(),
                         theme,
@@ -298,11 +301,13 @@ fn tile(
 
 /// A template tile: icon and schedule badge on top, then a "Use template" ghost button.
 fn template_tile(
+    index: usize,
     icon_name: &'static str,
     badge: &'static str,
     title: &'static str,
     description: &'static str,
     theme: &Theme,
+    cx: &mut Context<SettingsView>,
 ) -> AnyElement {
     let [heading, text] = tile_text(description, theme);
     let (badge_fg, badge_bg) = if theme.is_dark() {
@@ -332,15 +337,17 @@ fn template_tile(
                     24.,
                     theme,
                 )
-                .opacity(0.64)
-                .child(icon("arrow-right", px(14.), theme.muted_foreground)),
+                .child(icon("arrow-right", px(14.), theme.foreground))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    super::scheduled_editor::open(this, None, Some(index), cx);
+                })),
             ),
         )
         .into_any_element()
 }
 
 /// `Badge` at its default size: 18px, `px-[3px]` inside a 1px transparent border, text-xs.
-fn badge_label(label: impl Into<SharedString>, color: Hsla, bg: Hsla) -> gpui_kit::Div {
+pub(super) fn badge_label(label: impl Into<SharedString>, color: Hsla, bg: Hsla) -> gpui_kit::Div {
     div()
         .flex()
         .flex_none()
@@ -434,7 +441,7 @@ const TIME_ZONES: &str = include_str!("time_zones.tsv");
 
 /// `scheduleTimeZoneLabel`: "UTC", the instant's short name when there is a run time ("GMT+1",
 /// "EDT"), else the generic one ("Poland Time", "ET").
-fn zone_label(time_zone: Option<&str>, run_at: Option<&str>) -> Option<String> {
+pub(super) fn zone_label(time_zone: Option<&str>, run_at: Option<&str>) -> Option<String> {
     let zone = time_zone?;
     if matches!(zone, "Etc/UTC" | "UTC" | "GMT") {
         return Some("UTC".into());
@@ -655,7 +662,13 @@ fn task_row(
                         this.open_menu = None;
                         cx.notify();
                     }))
-                    .child(item("edit", "pencil", "Edit").opacity(0.64))
+                    .child(item("edit", "pencil", "Edit").on_click(cx.listener({
+                        let task = task.clone();
+                        move |this, _, _, cx| {
+                            this.open_menu = None;
+                            super::scheduled_editor::open(this, Some(task.clone()), None, cx);
+                        }
+                    })))
                     .when(!webhook, |menu| {
                         menu.child(item("run", "play", "Run now").on_click(cx.listener(
                             move |this, _, _, cx| {
@@ -664,7 +677,15 @@ fn task_row(
                         )))
                     })
                     .when(webhook, |menu| {
-                        menu.child(item("deliveries", "inbox", "Deliveries").opacity(0.64))
+                        menu.child(item("deliveries", "inbox", "Deliveries").on_click(
+                            cx.listener({
+                                let task = task.clone();
+                                move |this, _, _, cx| {
+                                    this.open_menu = None;
+                                    super::scheduled_deliveries::open(this, task.clone(), cx);
+                                }
+                            }),
+                        ))
                     })
                     .child(div().mx_1().my_1().h(px(1.)).bg(theme.border))
                     .child(item("delete", "trash-2", "Delete").on_click(cx.listener(
