@@ -242,6 +242,41 @@ fn t3_mcp_servers(session: Option<&McpProviderSessionConfig>) -> Option<Value> {
     }))
 }
 
+fn flag_settings(selection: &Value) -> Value {
+    super::status::claude_flag_settings(
+        selection["model"].as_str().unwrap_or_default(),
+        &selection["options"],
+    )
+}
+
+impl ClaudeSession {
+    /// `applySelectionLive`: a changed selection switches the model if its id changed, then
+    /// sends its flag settings.
+    async fn apply_selection(&self, selection: &Value) -> Result<(), ProviderError> {
+        let model = selection["model"].as_str().unwrap_or_default();
+        let wanted = (
+            super::status::claude_api_model(model, &selection["options"]),
+            flag_settings(selection),
+        );
+        let mut live = self.selection.lock().await;
+        if *live == wanted {
+            return Ok(());
+        }
+        if live.0 != wanted.0 {
+            self.client
+                .control(json!({"subtype": "set_model", "model": wanted.0}))
+                .await
+                .map_err(|error| failed(error.to_string()))?;
+        }
+        self.client
+            .control(json!({"subtype": "apply_flag_settings", "settings": wanted.1}))
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        *live = wanted;
+        Ok(())
+    }
+}
+
 /// The id Claude Code is given for the selected model (`compileClaudeModelSelection().apiModelId`).
 fn api_model(start: &RunStartContext) -> String {
     super::status::claude_api_model(start.model(), &start.run["modelSelection"]["options"])
@@ -306,7 +341,8 @@ pub struct ClaudeSession {
     client: Arc<StreamJsonClient>,
     thread_id: String,
     native_id: String,
-    model: tokio::sync::Mutex<String>,
+    /// The live selection: the API model id and the flag settings last applied.
+    selection: tokio::sync::Mutex<(String, Value)>,
     payload: Value,
     inbound: tokio::sync::Mutex<super::stream_json::Inbound>,
     active: Mutex<Option<Arc<ActiveTurn>>>,
@@ -590,6 +626,25 @@ impl Sessions {
         .driver(Some("claudeAgent"));
         if let Err(error) = providers.engine().write(vec![event], Vec::new()).await {
             eprintln!("claude steer budget: {error}");
+        }
+        // A selection sent with the steer applies to the running turn when the live process can
+        // switch to it (`canApplyClaudeSelectionLive`: an effort is kept unless the new one has
+        // its own).
+        if let Some(selection) = &message.model_selection {
+            let live_effort = session
+                .selection
+                .lock()
+                .await
+                .1
+                .get("effortLevel")
+                .is_some();
+            let next_effort = flag_settings(selection).get("effortLevel").is_some();
+            if (next_effort || !live_effort)
+                && let Err(error) = session.apply_selection(selection).await
+            {
+                lock(&active.steers).retain(|(id, _)| *id != uuid);
+                return Some(Err(error.to_string()));
+            }
         }
         let sent = session
             .client
@@ -917,7 +972,10 @@ async fn open_session(
         client,
         thread_id: start.thread_id.clone(),
         native_id,
-        model: tokio::sync::Mutex::new(api_model(start)),
+        selection: tokio::sync::Mutex::new((
+            api_model(start),
+            flag_settings(&start.run["modelSelection"]),
+        )),
         payload,
         inbound: tokio::sync::Mutex::new(inbound),
         active: Mutex::new(None),
@@ -1227,18 +1285,10 @@ pub(crate) async fn start_turn(
         }
     };
     let generation = session.turns.fetch_add(1, Ordering::Relaxed) + 1;
-    {
-        let mut model = session.model.lock().await;
-        let wanted = api_model(&start);
-        if *model != wanted {
-            session
-                .client
-                .control(json!({"subtype": "set_model", "model": wanted}))
-                .await
-                .map_err(|error| failed(error.to_string()))?;
-            *model = wanted;
-        }
-    }
+    session
+        .apply_selection(&start.run["modelSelection"])
+        .await
+        .map_err(|error| failed(error.to_string()))?;
     session.apply_title(&start.thread_title).await;
     // Stop arrived while the CLI opened and already settled the run: the prompt is dropped.
     if run_settled(providers.engine(), run_id).await {

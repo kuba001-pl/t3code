@@ -1467,6 +1467,57 @@ pub fn claude_effort(model: &str, options: &Value) -> Option<String> {
     }
 }
 
+/// `claudeLiveSelectionFlagSettings(compileClaudeModelSelection(...))`: what
+/// `apply_flag_settings` carries for a live selection change.
+pub fn claude_flag_settings(model: &str, options: &Value) -> Value {
+    let selected = |id: &str| {
+        options
+            .as_array()
+            .and_then(|list| list.iter().find(|o| o["id"] == id))
+            .map(|o| o["value"].clone())
+    };
+    let descriptor = |id: &str| {
+        claude_catalog_entry(model).and_then(|(_, profile)| {
+            profile["capabilities"]["optionDescriptors"]
+                .as_array()?
+                .iter()
+                .find(|d| d["id"] == id && d["type"] == "boolean")
+                .cloned()
+        })
+    };
+    let fast_mode = descriptor("fastMode").map(|_| {
+        selected("fastMode")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+    });
+    let ultracode = descriptor("ultracode").and_then(|descriptor| {
+        let raw = if selected("effort")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .as_deref()
+            == Some("ultracode")
+        {
+            selected("ultracode").or(Some(Value::Bool(true)))
+        } else {
+            selected("ultracode")
+        };
+        raw.unwrap_or_else(|| descriptor["currentValue"].clone())
+            .as_bool()
+    });
+    let mut settings = Map::new();
+    if let Some(effort) = claude_effort(model, options) {
+        settings.insert("effortLevel".into(), Value::String(effort));
+    }
+    settings.insert(
+        "fastMode".into(),
+        fast_mode.map_or(Value::Null, Value::Bool),
+    );
+    settings.insert(
+        "ultracode".into(),
+        ultracode.map_or(Value::Null, Value::Bool),
+    );
+    Value::Object(settings)
+}
+
 /// `resolveClaudeCatalogApiModelId`: the canonical slug plus any option suffix (`[1m]`).
 pub fn claude_api_model(model: &str, options: &Value) -> String {
     let Some((entry, profile)) = claude_catalog_entry(model) else {

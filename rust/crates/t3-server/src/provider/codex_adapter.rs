@@ -260,7 +260,7 @@ fn node_id(native_id: &str) -> String {
     format!("node:provider:{DRIVER}:native-item:{}", ids::enc(native_id))
 }
 
-fn turn_item_id(native_id: &str) -> String {
+pub(crate) fn turn_item_id(native_id: &str) -> String {
     format!(
         "turn-item:provider:{DRIVER}:native-item:{}",
         ids::enc(native_id)

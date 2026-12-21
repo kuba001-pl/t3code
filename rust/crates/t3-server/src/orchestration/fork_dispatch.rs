@@ -834,6 +834,51 @@ pub struct MergeBack {
     pub handoff: Value,
 }
 
+impl MergeBack {
+    /// The merge-back's handoff, the transfers it supersedes and its own transfer, consumed by
+    /// `run`.
+    pub fn events(&self, thread_id: &str, run: &str, instance_id: &str, now: &str) -> Vec<Event> {
+        let tag = |event: Event| event.run(Some(run)).instance(Some(instance_id));
+        let mut events = vec![tag(Event::new(
+            thread_id,
+            "context-handoff.updated",
+            now,
+            self.handoff.clone(),
+        ))];
+        let merge_id = str_field(&self.transfer, "id").unwrap_or_default();
+        for superseded in &self.superseded {
+            let mut payload = superseded.clone();
+            payload["status"] = json!("superseded");
+            payload["error"] = json!(format!("Superseded by merge-back transfer {merge_id}."));
+            payload["updatedAt"] = json!(now);
+            events.push(tag(Event::new(
+                thread_id,
+                "context-transfer.updated",
+                now,
+                payload,
+            )));
+        }
+        let mut payload = self.transfer.clone();
+        payload["targetProviderInstanceId"] = json!(instance_id);
+        payload["targetRunId"] = json!(run);
+        payload["status"] = json!("consumed");
+        payload["resolution"] = json!({
+            "strategy": "fork_delta_context",
+            "contextHandoffId": self.handoff["id"],
+        });
+        payload["error"] = Value::Null;
+        payload["updatedAt"] = json!(now);
+        payload["consumedAt"] = json!(now);
+        events.push(tag(Event::new(
+            thread_id,
+            "context-transfer.updated",
+            now,
+            payload,
+        )));
+        events
+    }
+}
+
 /// `ensureContextHandoff` for a `fork_delta_context`.
 fn ensure_delta_handoff(capabilities: &Value) -> Result<(), Refusal> {
     if !flag(capabilities, "context", "canConsumeHandoffSummaries") {
