@@ -313,7 +313,9 @@ pub(crate) struct RunStartContext {
     pub context_records: Vec<Value>,
     /// The user message's attachments (`message.attachments`).
     pub attachments: Vec<Value>,
+    /// The mode the provider runs in: the thread's, or `approval-required` when it lacks that one.
     pub runtime_mode: String,
+    pub thread_runtime_mode: String,
     pub interaction_mode: String,
     pub provider_turn_ordinal: i64,
     pub project_id: String,
@@ -477,6 +479,9 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
         runtime_mode: str_field(&thread, "runtimeMode")
             .unwrap_or_default()
             .to_owned(),
+        thread_runtime_mode: str_field(&thread, "runtimeMode")
+            .unwrap_or_default()
+            .to_owned(),
         interaction_mode: str_field(&thread, "interactionMode")
             .unwrap_or_default()
             .to_owned(),
@@ -571,8 +576,7 @@ pub(crate) fn begin_run(
     attempt["nativeThreadId"] = json!(native_thread_id);
     attempt["status"] = json!("running");
     attempt["startedAt"] = json!(now);
-    attempt["startedModes"] =
-        json!({"runtimeMode": start.runtime_mode, "interactionMode": start.interaction_mode});
+    attempt["startedModes"] = json!({"runtimeMode": start.thread_runtime_mode, "interactionMode": start.interaction_mode});
     let attempt = commands::reorder(
         attempt,
         &[
@@ -744,6 +748,15 @@ impl Providers {
         let driver = str_field(&start.provider_thread, "driver")
             .unwrap_or("acpRegistry")
             .to_owned();
+        let instance_id = str_field(&start.run["modelSelection"], "instanceId").unwrap_or(&driver);
+        if !status::supports_runtime_mode(
+            &self.engine.config.caches_dir(),
+            instance_id,
+            &driver,
+            &start.runtime_mode,
+        ) {
+            start.runtime_mode = "approval-required".into();
+        }
         if prompt_commands::handle(self, &start, run_id).await? {
             return Ok(());
         }
@@ -2070,6 +2083,7 @@ enum Batch {
 }
 
 struct GateState {
+    engine: Arc<Engine>,
     filter: streaming::Filter,
     placed: std::collections::HashSet<String>,
     tx: mpsc::UnboundedSender<Batch>,
@@ -2161,6 +2175,7 @@ impl Writer {
     pub fn new(engine: Arc<Engine>, mode: streaming::Mode) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let gate = Arc::new(Mutex::new(GateState {
+            engine: engine.clone(),
             filter: streaming::Filter::new(mode),
             placed: std::collections::HashSet::new(),
             tx,
@@ -2217,6 +2232,10 @@ fn send(
     let now = epoch.elapsed().as_secs_f64() * 1000.0;
     let mut gate = lock(gate);
     let gate = &mut *gate;
+    // Closing the sessions ends their ingestion first; the shutdown reconcile settles the runs.
+    if gate.engine.stopping.load(Ordering::SeqCst) {
+        return;
+    }
     let due = gate.filter.next_idle_flush_at();
     let mut delivered = Vec::new();
     for event in events {

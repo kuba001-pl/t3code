@@ -245,6 +245,20 @@ pub fn cached_snapshot(caches_dir: &Path, instance_id: &str) -> Option<Value> {
         .and_then(|text| serde_json::from_str(&text).ok())
 }
 
+/// `providerRuntimeMode`'s test: a provider that names no modes takes them all.
+pub fn supports_runtime_mode(
+    caches_dir: &Path,
+    instance_id: &str,
+    driver: &str,
+    mode: &str,
+) -> bool {
+    let mut snapshot = cached_snapshot(caches_dir, instance_id).unwrap_or_else(|| json!({}));
+    apply_presentation(&mut snapshot, instance_id, driver);
+    snapshot["supportedRuntimeModes"]
+        .as_array()
+        .is_none_or(|modes| modes.is_empty() || modes.iter().any(|known| known == mode))
+}
+
 /// Drivers this server can run turns for.
 fn runnable(driver: &str, config: &Value) -> bool {
     match driver {

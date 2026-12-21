@@ -209,6 +209,7 @@ impl Providers {
                     context_records: Vec::new(),
                     attachments: Vec::new(),
                     runtime_mode: String::new(),
+                    thread_runtime_mode: String::new(),
                     interaction_mode: String::new(),
                     provider_turn_ordinal: 0,
                     project_id: String::new(),

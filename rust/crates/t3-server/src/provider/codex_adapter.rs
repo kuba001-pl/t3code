@@ -439,6 +439,30 @@ impl CodexTurn {
             .any(|(_, text)| text.dirty && text.kind != TextKind::Plan)
     }
 
+    /// An MCP server's failed startup as a `system_notice` row of this turn.
+    pub fn mcp_startup_notice(&mut self, server: &str, message: &str, sign_in: bool) -> Event {
+        let native_id = format!("mcp-startup-failed:{}:{server}", self.ctx.provider_turn_id);
+        let at = self.started_at(&native_id);
+        let node_id = self.ctx.root_node_id.clone();
+        let mut extra = json!({"type": "system_notice",
+            "title": format!("MCP server {server} failed to start"), "message": message});
+        if sign_in {
+            extra["mcpSignIn"] = json!({"server": server});
+        }
+        let mut item = self.base_item(
+            &native_id,
+            &turn_item_id(&native_id),
+            &node_id,
+            "completed",
+            &at,
+            &json!(at),
+            &at,
+            extra,
+        );
+        item["nativeItemRef"]["strength"] = json!("weak");
+        self.event("turn-item.updated", Some(&node_id), item)
+    }
+
     /// Whether a proposed plan has deltas since its last update.
     pub fn has_dirty_plan(&self) -> bool {
         self.texts

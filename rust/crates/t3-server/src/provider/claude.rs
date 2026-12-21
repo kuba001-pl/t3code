@@ -1537,7 +1537,38 @@ fn auto_fallback_notice(
     Some(super::claude_modes::auto_unavailable_notice(reason))
 }
 
+/// The ledger growth `ClaudeSession::arrived` measured, kept on the result frame itself.
+const GROWTH: &str = "t3LedgerGrowth";
+
+fn growth_of(result: &Value) -> Option<(i64, i64)> {
+    Some((result[GROWTH][0].as_i64()?, result[GROWTH][1].as_i64()?))
+}
+
 impl ClaudeSession {
+    /// What a frame changes when it arrives, however long a turn then holds it.
+    fn arrived(&self, providers: &Providers, mut frame: Value) -> Value {
+        if frame["type"] == "result" {
+            if let Some((input, output)) = self.record_result(providers, &frame) {
+                frame[GROWTH] = json!([input, output]);
+            }
+        } else if frame["type"] == "system"
+            && frame["subtype"] == "init"
+            && !self.received_init.swap(true, Ordering::Relaxed)
+        {
+            *lock(&self.opened_mode) = Some(
+                frame["permissionMode"]
+                    .as_str()
+                    .unwrap_or(self.requested_mode)
+                    .to_owned(),
+            );
+            // An older CLI's resume starts its ledger from zero.
+            if self.resumed && !restores_model_ledger(frame["claude_code_version"].as_str()) {
+                *lock(&self.ledger) = Some(Vec::new());
+            }
+        }
+        frame
+    }
+
     /// Advances the ledger to this result's `modelUsage` and returns its growth.
     fn record_result(&self, providers: &Providers, result: &Value) -> Option<(i64, i64)> {
         let current = claude_adapter::model_ledger(&result["modelUsage"]);
@@ -1709,12 +1740,10 @@ async fn run_turn(
     let mut held_result: Option<(Value, Option<(i64, i64)>)> = None;
     let (status, result, ledger) = loop {
         if !wake_shown && wake.frames.is_empty() {
-            // The wake sends no prompt, so its thread is published once the held frames are in.
             wake_shown = true;
             if wake.ends {
                 break ("completed", None, None);
             }
-            writer.emit(turn.roster_update());
         }
         turn.idle_frame = !wake.frames.is_empty();
         let silence = turn.silence_deadline();
@@ -1736,7 +1765,7 @@ async fn run_turn(
                 if let Some(message) = released.pop_front().or_else(|| wake.frames.pop_front()) {
                     return Some((message, true));
                 }
-                inbound.recv().await.map(|message| (message, false))
+                inbound.recv().await.map(|message| (session.arrived(&providers, message), false))
             } => match message {
                 None => {
                     released.extend(gate.release());
@@ -1831,7 +1860,7 @@ async fn run_turn(
                             turn.subagents.wake.clear_reports();
                         }
                         turn.note_result_text(&message);
-                        let ledger = session.record_result(&providers, &message);
+                        let ledger = growth_of(&message);
                         let windows = claude_adapter::reported_windows(&message["modelUsage"]);
                         let instance = session.payload["providerInstanceId"].as_str().unwrap_or_default().to_owned();
                         let mut fresh = false;
@@ -1880,20 +1909,6 @@ async fn run_turn(
                         break (status, Some(message), ledger);
                     }
                     Some("system") if message["subtype"] == "init" => {
-                        // An older CLI's resume starts its ledger from zero, once per process.
-                        if !session.received_init.swap(true, Ordering::Relaxed) {
-                            *lock(&session.opened_mode) = Some(
-                                message["permissionMode"]
-                                    .as_str()
-                                    .unwrap_or(session.requested_mode)
-                                    .to_owned(),
-                            );
-                            if session.resumed
-                                && !restores_model_ledger(message["claude_code_version"].as_str())
-                            {
-                                *lock(&session.ledger) = Some(Vec::new());
-                            }
-                        }
                         if let Some(notice) =
                             auto_fallback_notice(&providers, &session, turn.continuation)
                         {
@@ -2339,6 +2354,7 @@ fn read_between_turns(
             let Some(message) = message else {
                 break;
             };
+            let message = session.arrived(&providers, message);
             if message["type"] == "prompt_suggestion" {
                 let text = message["suggestion"].as_str().unwrap_or_default().trim();
                 if suggest && !text.is_empty() && lock(&session.active).is_none() {

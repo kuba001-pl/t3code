@@ -751,6 +751,11 @@ impl Registry {
         task["updatedAt"] = json!(now);
         let task = crate::orchestration::delegation::canonical_subagent(task);
         subagent.task = task.clone();
+        // A later run's agent naming a child an earlier run settled is that run's news
+        // (`routeProviderEvent`), and nothing reads it any more.
+        if settled && !input.reopen && task["runId"].as_str().is_some_and(|run| run != tag.run_id) {
+            return Vec::new();
+        }
         let mut item = json!({
             "id": subagent.turn_item_id,
             "threadId": task["threadId"],

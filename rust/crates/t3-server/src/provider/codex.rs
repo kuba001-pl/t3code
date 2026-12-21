@@ -220,6 +220,15 @@ pub struct CodexSession {
     /// The last root turn per root native thread: subagent work that outlives it still reports
     /// through it (subagent contexts stay in `activeTurns` after their parent turn ends).
     last_roots: Mutex<HashMap<String, LastRoot>>,
+    /// MCP servers that failed to start and no turn has shown yet, by native thread
+    /// (`mcpStartupFailures`).
+    mcp_failures: Mutex<HashMap<String, Vec<McpStartupFailure>>>,
+}
+
+struct McpStartupFailure {
+    server: String,
+    message: String,
+    sign_in: bool,
 }
 
 /// A root native thread's last turn and how it ended, once it has.
@@ -344,6 +353,82 @@ impl ActiveTurn {
 #[derive(Default)]
 pub struct Sessions {
     by_instance: tokio::sync::Mutex<HashMap<String, Arc<CodexSession>>>,
+    /// The startup failure each native thread last showed per MCP server
+    /// (`shownMcpStartupFailures`); it outlives the app-server.
+    shown_mcp_failures: Mutex<HashMap<String, HashMap<String, String>>>,
+}
+
+impl Sessions {
+    fn note_mcp_startup(&self, session: &CodexSession, params: &Value) {
+        let (Some(native), Some(server)) =
+            (str_field(params, "threadId"), str_field(params, "name"))
+        else {
+            return;
+        };
+        let mut failures = lock(&session.mcp_failures);
+        let known = failures.entry(native.to_owned()).or_default();
+        if params["status"] == "failed" {
+            let error = params["error"].as_str().unwrap_or_default();
+            let failure = McpStartupFailure {
+                server: server.to_owned(),
+                message: Some(error.trim())
+                    .filter(|text| !text.is_empty())
+                    .map_or_else(
+                        || format!("MCP server {server} failed to start."),
+                        str::to_owned,
+                    ),
+                // Codex names an expired sign-in, but a missing one only in its text.
+                sign_in: params["failureReason"] == "reauthenticationRequired"
+                    || error.contains("mcp login"),
+            };
+            match known.iter_mut().find(|entry| entry.server == server) {
+                Some(entry) => *entry = failure,
+                None => known.push(failure),
+            }
+            return;
+        }
+        known.retain(|entry| entry.server != server);
+        if params["status"] == "ready"
+            && let Some(shown) = lock(&self.shown_mcp_failures).get_mut(native)
+        {
+            shown.remove(server);
+        }
+    }
+
+    /// `emitMcpStartupFailures`: the failures this thread has not shown yet, as notices.
+    fn mcp_notices(
+        &self,
+        session: &CodexSession,
+        native_thread_id: &str,
+        settings: &Map<String, Value>,
+        turn: &mut CodexTurn,
+    ) -> Vec<Event> {
+        let Some(failures) = lock(&session.mcp_failures).remove(native_thread_id) else {
+            return Vec::new();
+        };
+        let mut all_shown = lock(&self.shown_mcp_failures);
+        let shown = all_shown.entry(native_thread_id.to_owned()).or_default();
+        let listed = |key: &str, server: &str| {
+            settings
+                .get(key)
+                .and_then(Value::as_array)
+                .is_some_and(|names| names.iter().any(|name| name == server))
+        };
+        failures
+            .into_iter()
+            .filter_map(|failure| {
+                if shown.get(&failure.server) == Some(&failure.message)
+                    || (failure.sign_in
+                        && (listed("dismissedMcpSignIns", &failure.server)
+                            || listed("disabledAgentMcpServers", &failure.server)))
+                {
+                    return None;
+                }
+                shown.insert(failure.server.clone(), failure.message.clone());
+                Some(turn.mcp_startup_notice(&failure.server, &failure.message, failure.sign_in))
+            })
+            .collect()
+    }
 }
 
 impl CodexSession {
@@ -789,6 +874,7 @@ pub(crate) async fn open_session(
         subagents: Mutex::new(Registry::default()),
         child_roots: Mutex::new(HashMap::new()),
         last_roots: Mutex::new(HashMap::new()),
+        mcp_failures: Mutex::default(),
     });
     let routed = Arc::downgrade(&session);
     let weak_providers = Arc::downgrade(providers);
@@ -814,15 +900,14 @@ pub(crate) async fn open_session(
                 let events = session.on_mcp_startup(params);
                 if let Some(providers) = weak_providers.upgrade() {
                     let _ = write_by_thread(providers.engine(), events).await;
+                    providers.codex.note_mcp_startup(&session, params);
                 }
-                continue;
-            }
-            if let Inbound::Notification { method, params } = &message
-                && method == "mcpServer/startupStatus/updated"
-            {
-                let events = session.on_mcp_startup(params);
-                if let Some(providers) = weak_providers.upgrade() {
-                    let _ = write_by_thread(providers.engine(), events).await;
+                // The turn shows the failure among its own rows.
+                if params["status"] == "failed"
+                    && let Some(route) =
+                        lock(&session.routes).get(params["threadId"].as_str().unwrap_or_default())
+                {
+                    let _ = route.send(message);
                 }
                 continue;
             }
@@ -1523,6 +1608,13 @@ async fn run_turn(
         tokio::spawn(async move { write_by_thread(&engine, others).await });
     }
     opening.push(turn.started_event());
+    let settings_path = engine.config.settings_path();
+    opening.extend(providers.codex.mcp_notices(
+        &session,
+        &native_thread_id,
+        &read_settings(&settings_path),
+        &mut turn,
+    ));
     writer.emit(opening);
     let client = session.client.clone();
     let tag = Tag {
@@ -1593,6 +1685,16 @@ async fn run_turn(
                     if method == "item/commandExecution/outputDelta" =>
                 {
                     session.output_delta(&providers, &params, Some(&turn.ctx.thread_id));
+                }
+                Some(Inbound::Notification { method, .. })
+                    if method == "mcpServer/startupStatus/updated" =>
+                {
+                    writer.emit(providers.codex.mcp_notices(
+                        &session,
+                        &native_thread_id,
+                        &read_settings(&settings_path),
+                        &mut turn,
+                    ));
                 }
                 Some(Inbound::Notification { method, params })
                     if params["threadId"].as_str().is_some_and(|thread| thread != native_thread_id) =>
