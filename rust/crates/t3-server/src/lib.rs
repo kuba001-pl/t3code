@@ -75,10 +75,7 @@ pub struct AppState {
 pub type SharedState = Arc<AppState>;
 
 impl AppState {
-    pub fn config_inputs(
-        &self,
-        session: &auth::Session,
-    ) -> server_config::ConfigInputs<'_> {
+    pub fn config_inputs(&self, session: &auth::Session) -> server_config::ConfigInputs<'_> {
         server_config::ConfigInputs {
             config: &self.config,
             descriptor: &self.descriptor,

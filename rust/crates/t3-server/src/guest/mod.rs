@@ -578,10 +578,20 @@ pub async fn history(
         .flatten()
         .ok_or(Access::Unavailable)?;
     let projection = &snapshot.projection;
-    let rows = projection["visibleTurnItems"].as_array().map_or(&[][..], Vec::as_slice);
-    let subagents = projection["subagents"].as_array().map_or(&[][..], Vec::as_slice);
-    let mut page = paging::history_page(rows, &thread_id, subagents, cursor, snapshot.snapshot_sequence)
-        .ok_or(Access::Unavailable)?;
+    let rows = projection["visibleTurnItems"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let subagents = projection["subagents"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let mut page = paging::history_page(
+        rows,
+        &thread_id,
+        subagents,
+        cursor,
+        snapshot.snapshot_sequence,
+    )
+    .ok_or(Access::Unavailable)?;
     let share_id = str_field(&share, "id").unwrap_or_default();
     remember_sent(
         share_id,
@@ -619,11 +629,7 @@ pub async fn command_item(
 }
 
 /// `render`: the file of an HTML render in the shared thread, and its title.
-pub async fn render(
-    state: &SharedState,
-    session: &str,
-    item_id: &str,
-) -> Result<PathBuf, Access> {
+pub async fn render(state: &SharedState, session: &str, item_id: &str) -> Result<PathBuf, Access> {
     let item = thread_item(state, session, item_id).await?;
     if str_field(&item, "type") != Some("dynamic_tool") {
         return Err(Access::Unavailable);

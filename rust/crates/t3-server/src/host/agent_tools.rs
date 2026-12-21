@@ -137,7 +137,11 @@ pub async fn with_environment_references(thread_id: &str, mut tools: McpTools) -
         .cloned()
         .collect();
     let shell = super::login_shell::read_variables(&unset).await;
-    let lookup = |name: &str| std::env::var(name).ok().or_else(|| shell.get(name).cloned());
+    let lookup = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .or_else(|| shell.get(name).cloned())
+    };
     let mut missing: Vec<String> = Vec::new();
     tools.servers = tools
         .servers
@@ -147,7 +151,11 @@ pub async fn with_environment_references(thread_id: &str, mut tools: McpTools) -
             match super::mcp_gateway::expand_references(&server["transport"], &lookup) {
                 Ok(transport) => Some(json!({"name": name, "transport": transport})),
                 Err(unset) => {
-                    missing.extend(unset.into_iter().map(|variable| format!("{name} {variable}")));
+                    missing.extend(
+                        unset
+                            .into_iter()
+                            .map(|variable| format!("{name} {variable}")),
+                    );
                     None
                 }
             }

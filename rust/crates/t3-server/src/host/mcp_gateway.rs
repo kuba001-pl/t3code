@@ -497,7 +497,12 @@ pub async fn sign_in(state: &SharedState, tag: &str, payload: &Value) -> Reply {
             match oauth::sign_out(&secrets_dir, server).await {
                 Ok(()) => {
                     // Open relays end, so each routed agent's next call finds no sign-in.
-                    state.orchestrator.providers.mcp.gateway.server_changed(&name);
+                    state
+                        .orchestrator
+                        .providers
+                        .mcp
+                        .gateway
+                        .server_changed(&name);
                     success(Value::Null)
                 }
                 Err(error) => sign_in_error(&name, error.detail),
@@ -546,7 +551,10 @@ async fn reconnect_offering(state: &SharedState, name: &str) {
             }
             let input = ProviderSignIn {
                 thread_id: thread_id.clone(),
-                provider_thread_id: provider_thread["id"].as_str().unwrap_or_default().to_owned(),
+                provider_thread_id: provider_thread["id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
                 server: name.to_owned(),
                 callback_url: None,
             };
@@ -703,7 +711,11 @@ async fn route_current(state: &SharedState, input: &ProviderSignIn) -> bool {
         return false;
     };
     let thread = super::mcp_relay::thread_shell(state, &input.thread_id).await;
-    super::mcp_relay::still_allows(&state.host.settings.get_hydrated(), thread.as_ref(), &routed)
+    super::mcp_relay::still_allows(
+        &state.host.settings.get_hydrated(),
+        thread.as_ref(),
+        &routed,
+    )
 }
 
 /// `connectSignedIn`: a server already routed takes the new grant on its next request; one the
@@ -984,7 +996,12 @@ pub async fn server_saved(
                         )
                     })?;
             }
-            state.orchestrator.providers.mcp.gateway.server_changed(name);
+            state
+                .orchestrator
+                .providers
+                .mcp
+                .gateway
+                .server_changed(name);
         }
     }
     let (Some(thread_id), Some(after)) = (thread_id, after.filter(|after| after["type"] == "http"))

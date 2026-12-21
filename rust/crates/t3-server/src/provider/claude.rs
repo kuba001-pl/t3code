@@ -256,7 +256,10 @@ fn t3_mcp_servers(session: Option<&McpProviderSessionConfig>) -> Option<Value> {
             }
             entry
         };
-        servers.insert(server["name"].as_str().unwrap_or_default().to_owned(), entry);
+        servers.insert(
+            server["name"].as_str().unwrap_or_default().to_owned(),
+            entry,
+        );
     }
     servers.insert(
         "t3-code".into(),

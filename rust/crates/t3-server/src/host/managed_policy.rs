@@ -11,7 +11,12 @@ use serde_json::{Map, Value, json};
 /// `SERVER_EXIT_CODE_MANAGED_POLICY`.
 pub const EXIT_CODE: i32 = 77;
 
-const RUNTIME_MODES: [&str; 4] = ["approval-required", "auto-accept-edits", "auto", "full-access"];
+const RUNTIME_MODES: [&str; 4] = [
+    "approval-required",
+    "auto-accept-edits",
+    "auto",
+    "full-access",
+];
 const CLIENTS: [&str; 3] = ["desktop", "local-browser", "remote"];
 const BOOLEAN_LIMITS: [&str; 7] = [
     "connect",
@@ -132,10 +137,7 @@ fn child(path: &[String], name: &str) -> Vec<String> {
 
 fn no_excess(map: &Map<String, Value>, known: &[&str], path: &[String]) -> Result<(), String> {
     match map.keys().find(|name| !known.contains(&name.as_str())) {
-        Some(extra) => Err(located(
-            "Expected no excess property",
-            &child(path, extra),
-        )),
+        Some(extra) => Err(located("Expected no excess property", &child(path, extra))),
         None => Ok(()),
     }
 }
@@ -196,7 +198,10 @@ fn decode(raw: &Value) -> Result<Value, String> {
         trimmed(organization, &child(&root, "organization"))?,
     );
     if let Some(url) = map.get("supportUrl") {
-        out.insert("supportUrl".into(), trimmed(url, &child(&root, "supportUrl"))?);
+        out.insert(
+            "supportUrl".into(),
+            trimmed(url, &child(&root, "supportUrl"))?,
+        );
     }
     if let Some(settings) = map.get("settings") {
         out.insert(
@@ -212,7 +217,13 @@ fn decode(raw: &Value) -> Result<Value, String> {
     }
     no_excess(
         map,
-        &["schemaVersion", "organization", "supportUrl", "settings", "limits"],
+        &[
+            "schemaVersion",
+            "organization",
+            "supportUrl",
+            "settings",
+            "limits",
+        ],
         &root,
     )?;
     Ok(Value::Object(out))
@@ -379,7 +390,9 @@ fn unenforceable(document: &Value) -> Option<String> {
         ));
     }
     if document["limits"].get("providers").is_some() {
-        return Some("limits.providers is a provider limit, which this server cannot enforce yet".into());
+        return Some(
+            "limits.providers is a provider limit, which this server cannot enforce yet".into(),
+        );
     }
     None
 }
@@ -388,16 +401,42 @@ fn unenforceable(document: &Value) -> Option<String> {
 /// under `maxRuntimeMode`: each driver's launch configuration and whole `environment` belong to
 /// the administrator), as Node lists them.
 const CEILING_LOCKED_INSTANCE_FIELDS: &[(&str, &[&str])] = &[
-    ("codex", &["config.binaryPath", "config.launchArgs", "config.homePath", "config.shadowHomePath", "environment"]),
-    ("claudeAgent", &["config.binaryPath", "config.launchArgs", "config.homePath", "environment"]),
+    (
+        "codex",
+        &[
+            "config.binaryPath",
+            "config.launchArgs",
+            "config.homePath",
+            "config.shadowHomePath",
+            "environment",
+        ],
+    ),
+    (
+        "claudeAgent",
+        &[
+            "config.binaryPath",
+            "config.launchArgs",
+            "config.homePath",
+            "environment",
+        ],
+    ),
     ("antigravity", &["config.binaryPath", "environment"]),
     ("cursor", &["config.binaryPath", "environment"]),
     ("fx", &["config.binaryPath", "environment"]),
     ("kiro", &["config.binaryPath", "environment"]),
     ("muse", &["config.binaryPath", "environment"]),
-    ("opencode", &["config.binaryPath", "config.serverUrl", "environment"]),
-    ("pi", &["config.binaryPath", "config.launchArgs", "environment"]),
-    ("acpRegistry", &["config.commandPath", "config.commandArgs", "environment"]),
+    (
+        "opencode",
+        &["config.binaryPath", "config.serverUrl", "environment"],
+    ),
+    (
+        "pi",
+        &["config.binaryPath", "config.launchArgs", "environment"],
+    ),
+    (
+        "acpRegistry",
+        &["config.commandPath", "config.commandArgs", "environment"],
+    ),
 ];
 
 /// `ManagedProviders.applyLimits` under a runtime-mode ceiling with no pinned instances: every
@@ -433,7 +472,10 @@ pub fn apply_limits(settings: &mut Map<String, Value>) {
             .remove("config")
             .and_then(|config| config.as_object().cloned())
             .unwrap_or_default();
-        for field in fields.iter().filter_map(|field| field.strip_prefix("config.")) {
+        for field in fields
+            .iter()
+            .filter_map(|field| field.strip_prefix("config."))
+        {
             config.remove(field);
         }
         envelope.remove("environment");

@@ -334,7 +334,10 @@ mod tests {
 
         // Another instance replaces the thread's credential.
         let (claude, _) = sessions.prepare(&request("t1", "codex")).await.unwrap();
-        let (other, issued) = sessions.prepare(&request("t1", "claudeAgent")).await.unwrap();
+        let (other, issued) = sessions
+            .prepare(&request("t1", "claudeAgent"))
+            .await
+            .unwrap();
         assert!(issued);
         assert!(registry.resolve(claude.token()).is_none());
         assert!(registry.resolve(other.token()).is_some());

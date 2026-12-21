@@ -199,7 +199,11 @@ fn session_rules(
                 .map(|name| rule(&format!("{name}_*"), "deny")),
         )
         .collect();
-    named.sort_by_key(|entry| entry["action"].as_str().map_or(0, |a| a.encode_utf16().count()));
+    named.sort_by_key(|entry| {
+        entry["action"]
+            .as_str()
+            .map_or(0, |a| a.encode_utf16().count())
+    });
     rules.extend(named);
     // Skills the user switched off follow every allow, including saved grants.
     rules.extend(
@@ -580,8 +584,7 @@ impl OcSession {
         directory: &str,
         agent: &str,
         grants: &[Value],
-        runtime_mode: &str,
-        interaction_mode: &str,
+        (runtime_mode, interaction_mode): (&str, &str),
         app_thread_id: &str,
         registered: &[(String, String)],
     ) -> Value {
@@ -651,8 +654,7 @@ impl OcSession {
                 &directory,
                 &agent,
                 &grants,
-                runtime_mode,
-                interaction_mode,
+                (runtime_mode, interaction_mode),
                 &app_thread_id,
                 &registered,
             )
@@ -1203,8 +1205,7 @@ async fn load_thread(
             &directory,
             "build",
             &[],
-            &start.runtime_mode,
-            &start.interaction_mode,
+            (&start.runtime_mode, &start.interaction_mode),
             &start.thread_id,
             &[],
         )
@@ -1241,20 +1242,22 @@ async fn prepare_user_mcp(
     directory: &str,
     mcp_session: Option<&crate::mcp::sessions::McpProviderSessionConfig>,
 ) {
-    let servers = mcp_session.map(|config| config.tools.servers.as_slice()).unwrap_or_default();
+    let servers = mcp_session
+        .map(|config| config.tools.servers.as_slice())
+        .unwrap_or_default();
     let tracked = lock(state).user_mcp.clone();
     if servers.is_empty() && tracked.is_empty() {
         return;
     }
     let prefix = user_mcp_prefix(thread_id);
-    let named = |server: &Value| format!("{prefix}-{}", server["name"].as_str().unwrap_or_default());
+    let named =
+        |server: &Value| format!("{prefix}-{}", server["name"].as_str().unwrap_or_default());
     let wanted: Vec<String> = servers.iter().map(named).collect();
     // One whose removal fails stays tracked, so the next turn or Stop retries it.
     let mut kept = Vec::new();
     for (name, at) in tracked {
-        if at == directory && wanted.contains(&name) {
-            kept.push((name, at));
-        } else if !session.remove_mcp(&name, &at).await {
+        let still_wanted = at == directory && wanted.contains(&name);
+        if still_wanted || !session.remove_mcp(&name, &at).await {
             kept.push((name, at));
         }
     }
@@ -1364,7 +1367,14 @@ async fn prepare_turn(
             tokio::time::sleep(MCP_TOOL_RELOAD_SETTLE).await;
         }
     }
-    prepare_user_mcp(session, state, &start.thread_id, &directory, mcp_session.as_ref()).await;
+    prepare_user_mcp(
+        session,
+        state,
+        &start.thread_id,
+        &directory,
+        mcp_session.as_ref(),
+    )
+    .await;
     let feedback = if mcp_available {
         agent_feedback(providers)
     } else {

@@ -60,7 +60,10 @@ impl Coalescer {
             return Offer::Flush(self.take());
         };
         let starts = self.held == 0;
-        let kind = item["event"]["type"].as_str().unwrap_or_default().to_owned();
+        let kind = item["event"]["type"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
         if self.keys.get(&kind).is_some_and(|pending| *pending != key) {
             self.latest.clear();
         }
@@ -100,15 +103,32 @@ mod tests {
     #[test]
     fn newer_updates_replace_older_ones_until_another_event_flushes() {
         let mut coalescer = Coalescer::default();
-        assert!(matches!(coalescer.offer(update("a", "1")), Offer::Held(true)));
-        assert!(matches!(coalescer.offer(update("a", "12")), Offer::Held(false)));
+        assert!(matches!(
+            coalescer.offer(update("a", "1")),
+            Offer::Held(true)
+        ));
+        assert!(matches!(
+            coalescer.offer(update("a", "12")),
+            Offer::Held(false)
+        ));
         // Another entity of the same family keeps both, so order between them holds.
-        assert!(matches!(coalescer.offer(update("b", "x")), Offer::Held(false)));
-        assert!(matches!(coalescer.offer(update("a", "123")), Offer::Held(false)));
-        let Offer::Flush(items) = coalescer.offer(json!({"kind": "event", "event": {"type": "run.updated"}})) else {
+        assert!(matches!(
+            coalescer.offer(update("b", "x")),
+            Offer::Held(false)
+        ));
+        assert!(matches!(
+            coalescer.offer(update("a", "123")),
+            Offer::Held(false)
+        ));
+        let Offer::Flush(items) =
+            coalescer.offer(json!({"kind": "event", "event": {"type": "run.updated"}}))
+        else {
             panic!("a run update flushes");
         };
-        let texts: Vec<_> = items.iter().map(|i| i["event"]["payload"]["text"].clone()).collect();
+        let texts: Vec<_> = items
+            .iter()
+            .map(|i| i["event"]["payload"]["text"].clone())
+            .collect();
         assert_eq!(texts, [json!("12"), json!("x"), json!("123"), Value::Null]);
     }
 }

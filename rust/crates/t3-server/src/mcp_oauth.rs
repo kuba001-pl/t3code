@@ -1140,7 +1140,8 @@ async fn approve(
             let inner = state.clone();
             let consumed = state
                 .write(move |connection| {
-                    let consumed = consume_mcp_approval_code(connection, &code, &requested, peer_link);
+                    let consumed =
+                        consume_mcp_approval_code(connection, &code, &requested, peer_link);
                     if consumed.is_ok() {
                         inner.auth.notify_access_changed();
                     }

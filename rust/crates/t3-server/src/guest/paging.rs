@@ -333,7 +333,9 @@ fn select_older(
     let earlier = &rows[..oldest_index.unwrap_or(0)];
     let has_human_steer = has_more_history
         && user_turns == 0
-        && selected.iter().any(|row| is_human_user_message(&row["item"]));
+        && selected
+            .iter()
+            .any(|row| is_human_user_message(&row["item"]));
     let has_earlier_user_message = has_more_history
         && user_turns == 0
         && if has_human_steer {
@@ -341,10 +343,14 @@ fn select_older(
                 || earlier.iter().any(|row| is_user_turn(&row["item"]))
         } else {
             prefix.is_some_and(|p| p.has_user_turn || p.has_human_user_message)
-                || earlier.iter().any(|row| is_human_user_message(&row["item"]))
+                || earlier
+                    .iter()
+                    .any(|row| is_human_user_message(&row["item"]))
         };
     let next_cursor = if has_more_history {
-        selected.first().map(|oldest| encode_cursor(sequence, oldest))
+        selected
+            .first()
+            .map(|oldest| encode_cursor(sequence, oldest))
     } else {
         None
     };
@@ -431,7 +437,8 @@ pub fn snapshot_window(projection: &mut Value, presented_run: Option<&str>) {
     let unstarted: HashSet<String> = array(projection, "runs")
         .iter()
         .filter(|run| {
-            run["status"] == "queued" || (run["status"] == "cancelled" && run["startedAt"].is_null())
+            run["status"] == "queued"
+                || (run["status"] == "cancelled" && run["startedAt"].is_null())
         })
         .filter_map(|run| str_field(run, "id").map(str::to_owned))
         .collect();
@@ -591,7 +598,9 @@ pub fn snapshot_window(projection: &mut Value, presented_run: Option<&str>) {
     });
     let last_turn_checkpoint = array(projection, "checkpoints")
         .iter()
-        .filter(|checkpoint| checkpoint["status"] == "ready" && !checkpoint["appRunOrdinal"].is_null())
+        .filter(|checkpoint| {
+            checkpoint["status"] == "ready" && !checkpoint["appRunOrdinal"].is_null()
+        })
         .max_by_key(|checkpoint| checkpoint["appRunOrdinal"].as_i64())
         .and_then(|checkpoint| str_field(checkpoint, "id").map(str::to_owned));
     let thread = projection["thread"]["id"].clone();
@@ -687,15 +696,17 @@ fn bounded_messages(projection: &Value, turn_items: &[Value]) -> Vec<Value> {
         .filter_map(|item| item.get("messageId").map(id_text))
         .collect();
     let runs = array(projection, "runs");
-    let latest = runs.iter().fold(None::<&Value>, |latest, run| match latest {
-        Some(current)
-            if run["ordinal"].as_f64().unwrap_or(0.0)
-                <= current["ordinal"].as_f64().unwrap_or(0.0) =>
-        {
+    let latest = runs
+        .iter()
+        .fold(None::<&Value>, |latest, run| match latest {
             Some(current)
-        }
-        _ => Some(run),
-    });
+                if run["ordinal"].as_f64().unwrap_or(0.0)
+                    <= current["ordinal"].as_f64().unwrap_or(0.0) =>
+            {
+                Some(current)
+            }
+            _ => Some(run),
+        });
     let mut run_ids: HashSet<String> = HashSet::new();
     for run in runs {
         let active = matches!(
@@ -748,7 +759,8 @@ pub fn bounded_projection(projection: &Value, sequence: i64) -> Bounded {
             latest_todo_ordinal = ordinal;
         }
     }
-    let is_latest_todo = |plan: &Value| latest_todo.as_deref() == Some(id_text(&plan["id"]).as_str());
+    let is_latest_todo =
+        |plan: &Value| latest_todo.as_deref() == Some(id_text(&plan["id"]).as_str());
     let mut control = projection.clone();
     control["plans"] = Value::Array(
         array(projection, "plans")
@@ -937,7 +949,10 @@ pub fn history_page(
     for row in before {
         let item = &row["item"];
         if let Some(run) = run_id(item)
-            && matches!(str_field(item, "type"), Some("user_message" | "notification"))
+            && matches!(
+                str_field(item, "type"),
+                Some("user_message" | "notification")
+            )
         {
             prefix.started_runs.insert(run.to_owned());
         }
@@ -968,7 +983,12 @@ pub fn history_page(
     } else {
         Vec::new()
     };
-    let items = renumber(requests.into_iter().chain(bounded.items.iter().cloned()).collect());
+    let items = renumber(
+        requests
+            .into_iter()
+            .chain(bounded.items.iter().cloned())
+            .collect(),
+    );
     let subagent_ids: HashSet<String> = items
         .iter()
         .filter(|row| {
@@ -1027,8 +1047,19 @@ mod tests {
         let json = String::from_utf8(BASE64URL.decode(&cursor).unwrap()).unwrap();
         assert_eq!(json, r#"{"v":1,"seq":42,"st":"t","si":"i","p":3,"o":7}"#);
         let decoded = decode_cursor(&cursor).unwrap();
-        assert_eq!((decoded.st.as_str(), decoded.si.as_str(), decoded.p, decoded.o), ("t", "i", 3, Some(7)));
+        assert_eq!(
+            (
+                decoded.st.as_str(),
+                decoded.si.as_str(),
+                decoded.p,
+                decoded.o
+            ),
+            ("t", "i", 3, Some(7))
+        );
         assert!(decode_cursor("abc").is_none());
-        assert!(decode_cursor(&BASE64URL.encode(r#"{"v":2,"seq":1,"st":"t","si":"i","p":0}"#)).is_none());
+        assert!(
+            decode_cursor(&BASE64URL.encode(r#"{"v":2,"seq":1,"st":"t","si":"i","p":0}"#))
+                .is_none()
+        );
     }
 }

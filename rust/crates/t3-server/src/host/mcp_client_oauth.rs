@@ -994,7 +994,11 @@ pub async fn access_token(secrets_dir: &Path, server: &Server) -> Option<String>
 }
 
 /// [`access_token`] after the upstream refused `refused`: refreshed once if it is still stored.
-pub async fn access_token_after(secrets_dir: &Path, server: &Server, refused: &str) -> Option<String> {
+pub async fn access_token_after(
+    secrets_dir: &Path,
+    server: &Server,
+    refused: &str,
+) -> Option<String> {
     fresh_token(secrets_dir, server, Some(refused)).await
 }
 

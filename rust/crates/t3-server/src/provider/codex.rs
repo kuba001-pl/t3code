@@ -195,7 +195,10 @@ fn t3_mcp_config(session: Option<&McpProviderSessionConfig>) -> Map<String, Valu
             entry
         };
         config.insert(
-            format!("mcp_servers.{}", server["name"].as_str().unwrap_or_default()),
+            format!(
+                "mcp_servers.{}",
+                server["name"].as_str().unwrap_or_default()
+            ),
             entry,
         );
     }

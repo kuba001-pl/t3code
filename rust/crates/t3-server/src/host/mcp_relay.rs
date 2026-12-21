@@ -30,7 +30,9 @@ const SESSION_HEADER: &str = "mcp-session-id";
 const MAX_FALLBACK_ASSIGNMENT_VARS: usize = 8;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// A one-shot signal (`Deferred<void>`): done once, awaited by any number of relays.
@@ -447,9 +449,9 @@ fn expands_to(configured: &Value, routed: &Value) -> bool {
         (Value::Array(_), _) => false,
         (Value::Object(left), Value::Object(right)) => {
             left.len() == right.len()
-                && left
-                    .iter()
-                    .all(|(key, value)| right.get(key).is_some_and(|other| expands_to(value, other)))
+                && left.iter().all(|(key, value)| {
+                    right.get(key).is_some_and(|other| expands_to(value, other))
+                })
         }
         (Value::Object(_), _) => false,
         (left, right) => left == right,
@@ -673,7 +675,11 @@ fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 async fn still_allowed(state: &SharedState, thread_id: &str, upstream: &Server) -> bool {
     let thread = thread_shell(state, thread_id).await;
-    still_allows(&state.host.settings.get_hydrated(), thread.as_ref(), upstream)
+    still_allows(
+        &state.host.settings.get_hydrated(),
+        thread.as_ref(),
+        upstream,
+    )
 }
 
 fn client() -> Option<reqwest::Client> {
@@ -717,7 +723,10 @@ async fn relay(State(state): State<SharedState>, request: Request) -> Response {
     }
     let method = parts.method;
     if method != Method::POST && method != Method::GET && method != Method::DELETE {
-        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET, POST, DELETE")])
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "GET, POST, DELETE")],
+        )
             .into_response();
     }
     // Only a provider session's own credential: outside MCP clients and linked environments
@@ -745,7 +754,10 @@ async fn relay(State(state): State<SharedState>, request: Request) -> Response {
         None => false,
     };
     let Some(route) = route.filter(|_| allowed) else {
-        eprintln!("mcp-gateway.refused thread={} server={name}", scope.thread_id);
+        eprintln!(
+            "mcp-gateway.refused thread={} server={name}",
+            scope.thread_id
+        );
         return empty(StatusCode::NOT_FOUND);
     };
     // An upstream session belongs to the credential it was created for; an unknown one is
@@ -951,9 +963,8 @@ async fn relay(State(state): State<SharedState>, request: Request) -> Response {
     }
     // Revoking the credential or changing settings ends a stream already open.
     let route = Arc::new(route);
-    let stream = futures_util::stream::unfold(
-        (response, route),
-        |(mut response, route)| async move {
+    let stream =
+        futures_util::stream::unfold((response, route), |(mut response, route)| async move {
             let chunk = tokio::select! {
                 chunk = response.chunk() => chunk,
                 () = route.ended() => return None,
@@ -963,8 +974,7 @@ async fn relay(State(state): State<SharedState>, request: Request) -> Response {
                 Ok(None) => None,
                 Err(error) => Some((Err(std::io::Error::other(error)), (response, route))),
             }
-        },
-    );
+        });
     out.body(Body::from_stream(stream))
         .unwrap_or_else(|_| empty(StatusCode::BAD_GATEWAY))
 }

@@ -113,9 +113,16 @@ pub fn dedupe_bodies(projection: &mut Value) {
 /// carry. Node compares objects by identity, which its wire projection keeps for one item in both
 /// lists; equal values stand in for that here. `false` when nothing could be omitted.
 pub fn omit_local_visible(projection: &mut Value) -> bool {
-    let items = projection["turnItems"].as_array().cloned().unwrap_or_default();
+    let items = projection["turnItems"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     let mut omitted = 0;
-    for row in projection["visibleTurnItems"].as_array().into_iter().flatten() {
+    for row in projection["visibleTurnItems"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
         if !is_local(projection, row) {
             continue;
         }
@@ -160,7 +167,11 @@ fn intern_record(
         } else if key.ends_with("Ids")
             && let Some(list) = value.as_array()
         {
-            Value::Array(list.iter().map(|entry| reference(entry, ids, index)).collect())
+            Value::Array(
+                list.iter()
+                    .map(|entry| reference(entry, ids, index))
+                    .collect(),
+            )
         } else if key == "item"
             && let Some(item) = value.as_object()
         {

@@ -928,7 +928,9 @@ impl Orchestrator {
                 .ok()
                 .flatten()
                 .and_then(|thread| thread["runtimeMode"].as_str().map(str::to_owned));
-            if mode.is_some_and(|mode| crate::mcp::tools::access::runtime_mode_above(&mode, ceiling)) {
+            if mode
+                .is_some_and(|mode| crate::mcp::tools::access::runtime_mode_above(&mode, ceiling))
+            {
                 return;
             }
         }

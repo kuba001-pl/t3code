@@ -5,9 +5,9 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use crate::host::managed_policy;
 use crate::auth::{self, Auth};
 use crate::config::{DEFAULT_PORT, ServerConfig, is_loopback_host};
+use crate::host::managed_policy;
 use crate::orchestration::runtime::Orchestrator;
 use crate::ownership::{Ownership, OwnershipError};
 use crate::persistence::Db;
@@ -55,8 +55,8 @@ async fn bind(config: &ServerConfig) -> Result<tokio::net::TcpListener, ServeErr
 
 pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     // A policy this server cannot fully enforce stops it rather than leave it looking managed.
-    let policy = managed_policy::load(&managed_policy::path())
-        .map_err(ServeError::ManagedPolicy)?;
+    let policy =
+        managed_policy::load(&managed_policy::path()).map_err(ServeError::ManagedPolicy)?;
     if let Some(policy) = &policy {
         eprintln!(
             "Managed policy applies. path={} organization={}",

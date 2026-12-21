@@ -66,10 +66,7 @@ fn presented_run_id(thread_id: &str) -> String {
 }
 
 /// The run the shell shows as the thread's latest.
-pub fn presented_run(
-    connection: &Connection,
-    thread_id: &str,
-) -> rusqlite::Result<Option<String>> {
+pub fn presented_run(connection: &Connection, thread_id: &str) -> rusqlite::Result<Option<String>> {
     connection.query_row(
         &format!("SELECT {}", presented_run_id("?1")),
         [thread_id],
