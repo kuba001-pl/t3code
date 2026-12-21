@@ -10,6 +10,7 @@ use gpui_kit::{
 
 use crate::assets::UI_FONT;
 use crate::composer::Composer;
+use crate::device_float::{DeviceFloat, InsetsChanged};
 use crate::palette::{Palette, PaletteEvent};
 use crate::right_panel::RightPanel;
 use crate::session::{Connection, Selection, Session};
@@ -42,6 +43,7 @@ pub struct Workspace {
     /// Below 768px the sidebar is a sheet over the page (`openMobile`), closed by navigation.
     sidebar_sheet: Option<SidebarSheet>,
     pub right_panel: Entity<RightPanel>,
+    device_float: Entity<DeviceFloat>,
     pub terminal: Entity<TerminalDrawer>,
     /// Driven by the debug automation hook.
     #[cfg_attr(not(automation), allow(dead_code))]
@@ -116,6 +118,21 @@ impl Workspace {
             });
             cx.notify();
         })
+        .detach();
+        let device_float = cx.new(|cx| DeviceFloat::new(session.clone(), right_panel.clone(), cx));
+        cx.subscribe(&device_float, |this, _, event: &InsetsChanged, cx| {
+            this.thread_view_entity
+                .update(cx, |view, cx| view.set_insets(event.0, cx));
+        })
+        .detach();
+        cx.subscribe(
+            &thread_view,
+            |this, view, _: &crate::thread_view::ComposerResized, cx| {
+                let height = view.read(cx).composer_height.get();
+                this.device_float
+                    .update(cx, |float, cx| float.set_composer_height(height, cx));
+            },
+        )
         .detach();
         let server_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:3773"));
@@ -305,6 +322,7 @@ impl Workspace {
             last_page: crate::session::Page::Chat,
             sidebar_sheet: None,
             right_panel,
+            device_float,
             terminal,
             branch_toolbar,
             confirm: None,
@@ -1297,9 +1315,32 @@ impl Render for Workspace {
                                     .h_full()
                                     .min_w_0()
                                     .when(panel_open && panel_maximized, Styled::hidden)
-                                    .child(self.thread_view.clone().cached(
-                                        StyleRefinement::default().flex_1().min_h_0().w_full(),
-                                    ))
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .w_full()
+                                            .child(
+                                                self.thread_view.clone().cached(
+                                                    StyleRefinement::default()
+                                                        .flex_1()
+                                                        .min_h_0()
+                                                        .w_full(),
+                                                ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top(crate::theme::TOPBAR_HEIGHT)
+                                                    .bottom_0()
+                                                    .left_0()
+                                                    .right_0()
+                                                    .child(self.device_float.clone()),
+                                            ),
+                                    )
                                     .child(self.terminal.clone()),
                             )
                         })

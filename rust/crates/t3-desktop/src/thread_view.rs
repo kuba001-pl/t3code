@@ -45,10 +45,19 @@ pub struct ThreadView {
     pub right_panel_open: bool,
     /// What this view reads from the session; other session changes don't redraw it.
     seen: SessionView,
+    /// The room a device floating over the chat takes.
+    pub insets: crate::device_float::ChatInsets,
+    /// The composer's height as last laid out, which the floating device avoids.
+    pub composer_height: std::rc::Rc<std::cell::Cell<f32>>,
     /// The draft hero lane's last laid-out width (0 before the first layout).
     hero_width: std::rc::Rc<std::cell::Cell<f32>>,
     view: gpui_kit::WeakEntity<Self>,
 }
+
+/// The composer was laid out at another height.
+pub struct ComposerResized;
+
+impl gpui_kit::EventEmitter<ComposerResized> for ThreadView {}
 
 /// The session state the thread view shows: the selection, its header and the approvals being
 /// answered.
@@ -113,6 +122,8 @@ impl ThreadView {
             model,
             composer: AnyView::from(composer),
             sidebar_open: true,
+            insets: crate::device_float::ChatInsets::default(),
+            composer_height: std::rc::Rc::new(std::cell::Cell::new(0.)),
             hero_width: std::rc::Rc::new(std::cell::Cell::new(0.)),
             view: cx.entity().downgrade(),
             terminal_open: false,
@@ -487,11 +498,73 @@ impl ThreadView {
             .into_any_element()
     }
 
+    /// The chat canvas under the header, inset beside a floating device, and the composer.
+    fn canvas(&self, body: AnyElement, cx: &App) -> AnyElement {
+        let measured = self.composer_height.clone();
+        let view = self.view.clone();
+        let list = self.model.read(cx).list.clone();
+        let (start, end) = (self.insets.start, self.insets.end);
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .pl(px(start))
+            .pr(px(end))
+            // The timeline scrolls from the lane's insets too.
+            .when(start > 0. || end > 0., |canvas| {
+                canvas.on_scroll(move |event, window, cx| {
+                    let bounds = list.viewport_bounds();
+                    let x = event.position.x;
+                    if x < bounds.left() || x > bounds.right() {
+                        list.scroll_by(-event.delta.pixel_delta(window.line_height()).y);
+                        window.refresh();
+                        cx.stop_propagation();
+                    }
+                })
+            })
+            .child(body)
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(self.composer.clone())
+                    .child(
+                        gpui_kit::canvas(
+                            move |bounds, window, cx| {
+                                let height = f32::from(bounds.size.height);
+                                if measured.replace(height) != height {
+                                    let view = view.clone();
+                                    window.defer(cx, move |_, cx| {
+                                        let _ = view.update(cx, |_, cx| cx.emit(ComposerResized));
+                                    });
+                                }
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub fn set_insets(&mut self, insets: crate::device_float::ChatInsets, cx: &mut Context<Self>) {
+        self.insets = insets;
+        let list = &self.model.read(cx).list;
+        if let Some(last) = list.item_count().checked_sub(1) {
+            list.remeasure_items(last..last + 1);
+        }
+        cx.notify();
+    }
+
     fn timeline(&self, model: &ThreadModel) -> AnyElement {
         let model_entity = self.model.clone();
         let session = self.session.clone();
+        let tail = (self.insets.bottom - self.composer_height.get()).max(0.);
         list(model.list.clone(), move |ix, _window, cx| {
-            render_row(ix, &model_entity, &session, cx)
+            render_row(ix, &model_entity, &session, tail, cx)
         })
         .flex_1()
         .w_full()
@@ -638,8 +711,7 @@ impl Render for ThreadView {
                     self.timeline(model)
                 };
                 root.child(self.header(title, Some(&detail.thread.project_id), cx))
-                    .child(body)
-                    .child(self.composer.clone())
+                    .child(self.canvas(body, cx))
             }
             (Selection::Thread(id), None) => {
                 let shell = session.shell.threads.get(id);
@@ -649,17 +721,24 @@ impl Render for ThreadView {
                 );
                 let project = shell.map(|thread| thread.project_id.clone());
                 root.child(self.header(title, project.as_deref(), cx))
-                    .child(div().flex_1().children(model.error.clone().map(|error| {
-                        div()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(error)
-                    })))
-                    .child(self.composer.clone())
+                    .child(
+                        self.canvas(
+                            div()
+                                .flex_1()
+                                .children(model.error.clone().map(|error| {
+                                    div()
+                                        .size_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_sm()
+                                        .text_color(theme.muted_foreground)
+                                        .child(error)
+                                }))
+                                .into_any_element(),
+                            cx,
+                        ),
+                    )
             }
         }
     }
@@ -684,6 +763,8 @@ fn render_row(
     ix: usize,
     model: &Entity<ThreadModel>,
     session: &Entity<Session>,
+    // Room under the last row for a device floating over it.
+    tail: f32,
     cx: &mut App,
 ) -> AnyElement {
     let theme = theme(cx).clone();
@@ -942,7 +1023,7 @@ fn render_row(
     let last = ix + 1 == model.rows().len();
     content_lane(content)
         .when(ix == 0, |lane| lane.pt(px(24.)))
-        .pb(bottom + if last { px(24.) } else { px(0.) })
+        .pb(bottom + if last { px(24. + tail) } else { px(0.) })
         .into_any_element()
 }
 

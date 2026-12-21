@@ -133,8 +133,18 @@ pub fn browser(
         .description(
             "Show the floating preview when an agent opens a browser or device unless the agent says otherwise, and when you close the right panel.",
         )
-        .control(inert_switch("browser-auto-show", auto_show, theme))
-        .disabled(true)
+        .control(view.switch(
+            "browser-auto-show",
+            auto_show,
+            move |this, cx| {
+                this.update(
+                    vec![("browserAutoShowFloatingPreview", Value::Bool(!auto_show))],
+                    cx,
+                );
+            },
+            theme,
+            cx,
+        ))
         .render(theme);
     let viewport = view.value("browserDefaultViewport", cx);
     let zoom = view

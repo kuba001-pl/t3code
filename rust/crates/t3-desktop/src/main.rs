@@ -13,6 +13,7 @@ mod composer;
 mod context_menu;
 mod credentials;
 mod custom_snooze;
+mod device_float;
 mod device_panel;
 mod device_phone;
 mod device_stream;
