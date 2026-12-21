@@ -11,7 +11,7 @@ use crate::theme::{Appearance, THEMES};
 pub type Colors = Map<String, Value>;
 
 const STORE_KEY: &str = "customThemes";
-const RESERVED: [&str; 13] = [
+pub const RESERVED: [&str; 13] = [
     "system",
     "light",
     "dark",
@@ -591,6 +591,22 @@ fn status_colors(colors: &mut Colors, canvas: Rgb) {
     }
 }
 
+/// `readableThemeColorOn`: `value`, lightened or darkened until it reads on `surface`.
+pub fn readable_on(value: &str, surface: &str, minimum: f64) -> String {
+    let (Some((picked, _)), Some((against, _))) = (parse(value), parse(surface)) else {
+        return value.to_owned();
+    };
+    let against = oklch_to_rgb(against);
+    if contrast(oklch_to_rgb(picked), against) >= minimum {
+        return value.to_owned();
+    }
+    let solved = oklch_to_rgb(solve_lightness(picked, against, minimum, is_dark(against)));
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        solved.r as u8, solved.g as u8, solved.b as u8
+    )
+}
+
 /// `updateThemeColorFamily`: an edited colour and the roles derived from it.
 pub fn update_family(appearance: Appearance, colors: &Colors, role: &str, value: &str) -> Colors {
     let mut next = colors.clone();
@@ -880,6 +896,248 @@ pub fn remove(id: &str, cx: &mut App) {
     let mut themes = custom(cx);
     themes.retain(|theme| theme["id"] != id);
     save_all(themes, cx);
+}
+
+/// `parseThemeColorOverrides`.
+fn overrides(value: &Value) -> Result<Colors, String> {
+    let Some(colors) = value.as_object() else {
+        return Err("Theme colors must be objects.".into());
+    };
+    let known = default_colors(Appearance::Dark);
+    if let Some(role) = colors.keys().find(|role| !known.contains_key(*role)) {
+        return Err(format!("\"{role}\" is not a supported theme color role."));
+    }
+    if colors.is_empty() {
+        return Err("Add at least one color role to the theme file.".into());
+    }
+    canonical_colors(colors)
+}
+
+fn filled(mut base: Colors, over: Colors) -> Value {
+    base.extend(over);
+    Value::Object(base)
+}
+
+fn parse_appearance(value: &Value) -> Option<Appearance> {
+    match value.as_str()? {
+        "light" => Some(Appearance::Light),
+        "dark" => Some(Appearance::Dark),
+        _ => None,
+    }
+}
+
+fn label_from(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|label| (1..=48).contains(&label.encode_utf16().count()))
+}
+
+fn collection_from(value: &Value) -> Option<Value> {
+    let id = value["id"].as_str()?;
+    let named = id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".:-".contains(&b));
+    let label = label_from(&value["label"])?;
+    named.then(|| json!({"id": id, "label": label}))
+}
+
+/// `parseThemeSyntax`: what is no style is left out.
+fn syntax_from(value: &Value) -> Option<Value> {
+    let mut syntax = Map::new();
+    for mode in ["light", "dark"] {
+        let mut kept = Map::new();
+        for (token, style) in value[mode].as_object().into_iter().flatten() {
+            let mut fields = Map::new();
+            if let Some(color) = style["color"].as_str()
+                && matches!(color.len(), 7 | 9)
+                && color.starts_with('#')
+                && color[1..].bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                fields.insert("color".into(), Value::from(color));
+            }
+            if matches!(style["font_style"].as_str(), Some("italic" | "normal")) {
+                fields.insert("font_style".into(), style["font_style"].clone());
+            }
+            if matches!(style["font_weight"].as_u64(), Some(400 | 700)) {
+                fields.insert("font_weight".into(), style["font_weight"].clone());
+            }
+            if !fields.is_empty() {
+                kept.insert(token.clone(), Value::Object(fields));
+            }
+        }
+        if !kept.is_empty() {
+            syntax.insert(mode.into(), Value::Object(kept));
+        }
+    }
+    (!syntax.is_empty()).then_some(Value::Object(syntax))
+}
+
+/// `parseThemeFile`.
+pub fn parse_file(value: &Value) -> Result<Value, String> {
+    if !value.is_object() {
+        return Err("Theme files must contain a JSON object.".into());
+    }
+    if value["version"].as_f64() != Some(1.) {
+        return Err("This theme file uses an unsupported version. Expected 1.".into());
+    }
+    let label =
+        label_from(&value["name"]).ok_or("Theme files need a name (48 characters or fewer).")?;
+    let base = parse_appearance(&value["appearance"])
+        .ok_or("Theme files need an appearance of \"light\" or \"dark\".")?;
+    if !value["colors"].is_object() {
+        return Err("Theme files need a colors object.".into());
+    }
+    let id = match value.get("id") {
+        None => id_from_name(label),
+        Some(id) => id
+            .as_str()
+            .filter(|id| {
+                (1..=48).contains(&id.len())
+                    && !id.starts_with('-')
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            })
+            .ok_or("Theme ids may only contain lowercase letters, numbers, and hyphens.")?
+            .to_owned(),
+    };
+    if RESERVED.contains(&id.as_str()) {
+        return Err(format!("The theme id \"{id}\" is reserved."));
+    }
+    let colors = overrides(&value["colors"])?;
+    let collection = match value.get("collection") {
+        None => None,
+        Some(collection) => Some(
+            collection_from(collection).ok_or("Theme collections need a valid id and label.")?,
+        ),
+    };
+    let css = match value.get("css") {
+        None => "",
+        Some(css) => css
+            .as_str()
+            .filter(|css| css.encode_utf16().count() <= 100_000)
+            .ok_or("Theme CSS must be text of 100000 characters or fewer.")?,
+    };
+    let seed = |name: &str| match value.get(name) {
+        None => Ok(None),
+        Some(color) => color
+            .as_str()
+            .filter(|color| is_color(color))
+            .map(Some)
+            .ok_or_else(|| format!("The theme's \"{name}\" must be a literal CSS color.")),
+    };
+    let fallback = if value.get("canvas").is_some() && value.get("accent").is_some() {
+        match (seed("canvas")?, seed("accent")?) {
+            (Some(canvas), Some(accent)) => vivid(base, canvas, accent),
+            _ => default_colors(base),
+        }
+    } else {
+        default_colors(base)
+    };
+    let mut variants = Map::new();
+    if let Some(named) = value.get("variants") {
+        let named = named
+            .as_object()
+            .ok_or("Theme variants must be an object.")?;
+        for (key, colors) in named {
+            let mode = parse_appearance(&Value::from(key.as_str()))
+                .ok_or("Theme variants may only be named \"light\" or \"dark\".")?;
+            if mode == base {
+                return Err(format!(
+                    "Theme variants must not repeat the base appearance \"{key}\"."
+                ));
+            }
+            variants.insert(
+                key.clone(),
+                filled(default_colors(mode), overrides(colors)?),
+            );
+        }
+    }
+    let mut theme = json!({
+        "id": id,
+        "label": label,
+        "appearance": mode_key(base),
+        "colors": filled(fallback, colors),
+    });
+    if !variants.is_empty() {
+        theme["variants"] = Value::Object(variants);
+    }
+    if let Some(syntax) = syntax_from(&value["syntax"]) {
+        theme["syntax"] = syntax;
+    }
+    if let Some(collection) = collection {
+        theme["collection"] = collection;
+    }
+    if value["managed"] == true {
+        theme["managed"] = Value::Bool(true);
+    }
+    if !css.is_empty() {
+        theme["css"] = Value::from(css);
+    }
+    Ok(theme)
+}
+
+/// `renameTheme`: a copy under `name` and the id it derives. The collection stays behind.
+pub fn rename(theme: &Value, name: &str) -> Result<Value, String> {
+    let mut file = json!({"version": 1, "name": name});
+    for key in [
+        "appearance",
+        "colors",
+        "variants",
+        "managed",
+        "css",
+        "syntax",
+    ] {
+        if let Some(value) = theme.get(key) {
+            file[key] = value.clone();
+        }
+    }
+    parse_file(&file)
+}
+
+/// `getStoredCustomThemeCollection`.
+pub fn collection(id: &str, cx: &mut App) -> Vec<Value> {
+    let mut themes = custom(cx);
+    themes.retain(|theme| theme["collection"]["id"] == id);
+    themes
+}
+
+/// `replaceCustomThemeCollection`: swaps every theme of a collection for `themes`, unless the
+/// collection is no longer the `expected` one.
+pub fn replace_collection(
+    id: &str,
+    themes: &[Value],
+    expected: &[Value],
+    cx: &mut App,
+) -> Result<(), String> {
+    if collection(id, cx) != expected {
+        return Err(
+            "Your installed themes changed while this package was downloading. Try again.".into(),
+        );
+    }
+    let saved = custom(cx);
+    let owned = |theme: &Value| theme["collection"]["id"] == id;
+    let taken = |theme: &Value| {
+        RESERVED.contains(&theme["id"].as_str().unwrap_or_default())
+            || saved
+                .iter()
+                .any(|other| !owned(other) && other["id"] == theme["id"])
+    };
+    if let Some(theme) = themes.iter().find(|theme| taken(theme)) {
+        return Err(format!(
+            "A theme named \"{}\" is already installed.",
+            theme["label"].as_str().unwrap_or_default()
+        ));
+    }
+    let at = saved.iter().position(owned).unwrap_or(saved.len());
+    let mut next: Vec<Value> = saved[..at].to_vec();
+    next.extend_from_slice(themes);
+    next.extend(saved[at..].iter().filter(|theme| !owned(theme)).cloned());
+    save_all(next, cx);
+    Ok(())
 }
 
 /// `serializeThemeFile`.

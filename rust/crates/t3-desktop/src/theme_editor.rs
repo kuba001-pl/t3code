@@ -1228,7 +1228,7 @@ impl ThemeEditor {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child("Saved with this theme and included when you export it. Web and desktop only. Rules that load remote files are ignored."),
+                            .child("Saved with this theme and included when you export it. This app does not apply it: only T3 Code in a browser and the Electron app do."),
                     )
                     .child(
                         div()

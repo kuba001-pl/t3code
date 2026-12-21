@@ -9,7 +9,7 @@ mod connections;
 mod desktop_only;
 mod device_host_editor;
 mod devices;
-mod diagnostics;
+pub mod diagnostics;
 mod dialogs;
 mod diffs;
 mod font_previews;

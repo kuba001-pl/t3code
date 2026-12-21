@@ -828,7 +828,9 @@ pub fn render(
                                 true,
                                 theme,
                             )
-                            .opacity(0.64),
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(SettingsEvent::AddTheme);
+                            })),
                         ),
                 ),
         )

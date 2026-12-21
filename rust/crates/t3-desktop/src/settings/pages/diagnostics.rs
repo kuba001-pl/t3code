@@ -95,7 +95,7 @@ fn fixed(value: f64, digits: usize) -> String {
     format!("{value:.digits$}")
 }
 
-fn bytes(value: f64) -> String {
+pub fn bytes(value: f64) -> String {
     if value.round() < 1024. {
         return format!("{} B", value.round().max(0.) as i64);
     }
@@ -255,7 +255,7 @@ fn read_at(load: Option<&Load>) -> Option<String> {
 
 /// `tracking-*`: GPUI has no letter spacing, so each glyph gets its own box. Layout rounds
 /// each glyph box up, which the spacing gives back.
-fn tracked(text: &str, spacing: f32) -> Div {
+pub fn tracked(text: &str, spacing: f32) -> Div {
     div()
         .flex()
         .flex_none()

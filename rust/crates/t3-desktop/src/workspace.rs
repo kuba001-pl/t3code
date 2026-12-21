@@ -79,6 +79,7 @@ pub struct Workspace {
     pub workflows: Option<Entity<crate::workflows::WorkflowsView>>,
     pub theme_editor: Option<Entity<crate::theme_editor::ThemeEditor>>,
     pub guest_share: Option<Entity<crate::guest_share::GuestShareDialog>>,
+    pub theme_add: Option<Entity<crate::theme_add::ThemeAdd>>,
     /// The sidebar was open when Workflows collapsed it.
     sidebar_before_workflows: bool,
     /// The first-run Welcome page (`/welcome`), over the whole window while it shows.
@@ -363,6 +364,7 @@ impl Workspace {
             custom_snooze_return: None,
             _custom_snooze_events: None,
             guest_share: None,
+            theme_add: None,
             theme_editor: None,
             issues: None,
             pull_requests: None,
@@ -440,6 +442,27 @@ impl Workspace {
         )
         .detach();
         self.theme_editor = Some(editor);
+        cx.notify();
+    }
+
+    /// Opens "Add a theme".
+    pub fn open_theme_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::theme_add::{ThemeAdd, ThemeAddEvent};
+        let restore = window.focused(cx);
+        let dialog = cx.new(|cx| ThemeAdd::new(window, cx));
+        cx.subscribe_in(
+            &dialog,
+            window,
+            move |this, _, ThemeAddEvent::Close, window, cx| {
+                this.theme_add = None;
+                if let Some(handle) = &restore {
+                    window.focus(handle, cx);
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+        self.theme_add = Some(dialog);
         cx.notify();
     }
 
@@ -545,6 +568,7 @@ impl Workspace {
                 SettingsEvent::EditTheme(session) => {
                     this.open_theme_editor(session.clone(), window, cx);
                 }
+                SettingsEvent::AddTheme => this.open_theme_add(window, cx),
                 SettingsEvent::OpenWelcome => {
                     this.close_settings(window, cx);
                     this.welcome_open = true;
@@ -1556,6 +1580,7 @@ impl Render for Workspace {
         .children(self.palette.clone())
         .children(self.custom_snooze.clone())
         .children(self.guest_share.clone())
+        .children(self.theme_add.clone())
         .children(self.confirm_dialog(cx))
         .child(self.toasts.clone())
         // Painted last: closes the automation frame log's timing of this frame.

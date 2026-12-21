@@ -511,6 +511,14 @@ fn run(
                 workspace.open_theme_editor(session, window, cx);
             }
         }
+        // `theme-add [<verb>]`: opens Add a theme, then drives it (`ThemeAdd::automate`).
+        "theme-add" => {
+            if let Some(dialog) = workspace.theme_add.clone() {
+                dialog.update(cx, |dialog, cx| dialog.automate(rest, window, cx));
+            } else {
+                workspace.open_theme_add(window, cx);
+            }
+        }
         // `guest-share [create]`: opens Share with guest for the open thread, then drives it.
         "guest-share" => {
             if let Some(dialog) = workspace.guest_share.clone() {

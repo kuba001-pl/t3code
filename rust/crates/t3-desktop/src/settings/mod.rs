@@ -4,6 +4,7 @@
 mod pages;
 pub use pages::appearance::set_halves;
 pub use pages::color_picker::{hex_to_hsv, hsv_to_hex};
+pub use pages::diagnostics::{bytes as bytes_text, tracked};
 pub use pages::scheduled_automation;
 pub mod store;
 pub mod widgets;
@@ -405,6 +406,7 @@ pub enum SettingsEvent {
     },
     /// Opens the theme editor over the app.
     EditTheme(crate::theme_editor::Session),
+    AddTheme,
 }
 
 /// A deferred settings action, such as a confirmed step or a menu item.

@@ -18,6 +18,12 @@ gpui-kit = { workspace = true, features = ["syntect"] }
 alacritty_terminal = "0.26"
 # Device frames arrive as JPEG; the same `image` GPUI's RenderImage is built from.
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+# Theme extensions from Open VSX: the package's ZIP entries, checksum and TextMate token files.
+flate2 = "1"
+roxmltree = "0.21"
+sha2 = "0.10"
+# Theme names are cut between characters as they are drawn.
+unicode-segmentation = "1"
 # Inline code that names a file (`file_link.rs`).
 regex = "1"
 reqwest.workspace = true
