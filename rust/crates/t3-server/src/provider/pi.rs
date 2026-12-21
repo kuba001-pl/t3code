@@ -694,7 +694,7 @@ async fn open_session(
     let initial_session = resume_id
         .clone()
         .filter(|file| session_header_names_cwd(file, &start.cwd));
-    let prepared = start.prepare_mcp(providers, false);
+    let prepared = start.prepare_mcp(providers, false).await;
     let lease = prepared
         .as_ref()
         .map(|(credential, _)| providers.mcp.hold(credential));

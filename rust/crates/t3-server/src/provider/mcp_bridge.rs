@@ -313,6 +313,42 @@ pub async fn run_stdio_bridge() -> Result<(), String> {
     Ok(())
 }
 
+/// One tool call in an MCP session of its own; `client` is its name and its request id prefix.
+pub(crate) async fn call_tool(
+    endpoint: &str,
+    authorization: &str,
+    client: (&str, &str),
+    tool: &str,
+    arguments: &Value,
+) -> Result<Value, String> {
+    let http = McpHttp::new(endpoint, authorization, None);
+    let result = async {
+        request(
+            &http,
+            &format!("{}-0", client.1),
+            "initialize",
+            json!({"protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {},
+                "clientInfo": {"name": client.0, "version": "0.0.0"}}),
+        )
+        .await?;
+        send(
+            &http,
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .await?;
+        request(
+            &http,
+            &format!("{}-1", client.1),
+            "tools/call",
+            json!({"name": tool, "arguments": arguments}),
+        )
+        .await
+    }
+    .await;
+    let _ = http.terminate().await;
+    Ok(result?["result"].take())
+}
+
 /// `t3 acp-mcp-call <tool> <arguments-json|->`: one tool call over a fresh MCP session, its
 /// `CallToolResult` printed as JSON.
 pub async fn run_call(args: &[String]) -> Result<Value, String> {
@@ -337,32 +373,14 @@ pub async fn run_call(args: &[String]) -> Result<Value, String> {
     if !parsed.is_object() {
         return Err("acp-mcp-call arguments must be a JSON object.".to_owned());
     }
-    let http = McpHttp::new(&endpoint, &authorization, None);
-    let result = async {
-        request(
-            &http,
-            "t3-cli-0",
-            "initialize",
-            json!({"protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {},
-                "clientInfo": {"name": "t3-code-acp-cli", "version": "0.0.0"}}),
-        )
-        .await?;
-        send(
-            &http,
-            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-        )
-        .await?;
-        request(
-            &http,
-            "t3-cli-1",
-            "tools/call",
-            json!({"name": tool, "arguments": parsed}),
-        )
-        .await
-    }
-    .await;
-    let _ = http.terminate().await;
-    let mut result = result?["result"].clone();
+    let mut result = call_tool(
+        &endpoint,
+        &authorization,
+        ("t3-code-acp-cli", "t3-cli"),
+        tool,
+        &parsed,
+    )
+    .await?;
     // Terminal callers see both fields, unlike native MCP clients that choose one.
     if let Some(structured) = result.get("structuredContent").filter(|v| !v.is_null()) {
         let encoded = structured.to_string();

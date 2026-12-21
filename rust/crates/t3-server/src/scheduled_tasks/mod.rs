@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
 
 use crate::SharedState;
+use crate::host::managed_policy;
 use crate::orchestration::engine::CommitError;
 use crate::orchestration::str_field;
 use crate::time::{format_iso, now_ms};
@@ -241,6 +242,12 @@ fn read_row(row: &Row<'_>) -> rusqlite::Result<Option<Stored>> {
                 "hasSecret": webhook_secret.is_some(),
             }),
         );
+    }
+    // Existing webhook tasks stay stored but report why they do not run.
+    if schedule["type"] == "webhook"
+        && let Some(denial) = managed_policy::capability_denial("webhookTasks")
+    {
+        task.insert("blockedByPolicy".into(), json!(denial));
     }
     Ok(Some(Stored {
         task: Value::Object(task),
@@ -474,6 +481,14 @@ async fn resolve_workspace_strategy(
 
 /// `upsert`: creates or saves a task (`ScheduledTaskUpsertInput`).
 pub async fn upsert(state: &SharedState, input: &Value) -> TaskResult<Value> {
+    let enabled = input["enabled"] == true;
+    // A webhook task the policy blocks can still be edited while it is off.
+    if enabled
+        && input["schedule"]["type"] == "webhook"
+        && let Some(denial) = managed_policy::capability_denial("webhookTasks")
+    {
+        return Err(TaskError::new(denial, str_field(input, "id")));
+    }
     let now = now_ms();
     let id = match (str_field(input, "id"), str_field(input, "commandId")) {
         (Some(id), _) => id.to_owned(),
@@ -503,7 +518,14 @@ pub async fn upsert(state: &SharedState, input: &Value) -> TaskResult<Value> {
     {
         require_destination_thread(state, thread, &project_id, &id).await?;
     }
-    let enabled = input["enabled"] == true;
+    // A task bound to a thread runs in that thread's mode, which its commands are checked for.
+    if enabled
+        && thread_id.is_none()
+        && let Some(denial) =
+            managed_policy::runtime_mode_denial(str_field(input, "runtimeMode").unwrap_or_default())
+    {
+        return Err(TaskError::new(denial, Some(&id)));
+    }
     let requested = &input["schedule"];
     let schedule = match str_field(requested, "type") {
         Some("webhook") => {
@@ -768,8 +790,23 @@ pub async fn set_enabled(state: &SharedState, id: &str, enabled: bool) -> TaskRe
     if (existing["enabled"] == true) == enabled {
         return Ok(existing);
     }
-    let now = now_ms();
     let schedule = existing["schedule"].clone();
+    if enabled {
+        let webhook = (schedule["type"] == "webhook")
+            .then(|| managed_policy::capability_denial("webhookTasks"))
+            .flatten();
+        let mode = str_field(&existing, "runtimeMode").unwrap_or_default();
+        let denial = webhook.or_else(|| {
+            existing["threadId"]
+                .is_null()
+                .then(|| managed_policy::runtime_mode_denial(mode))
+                .flatten()
+        });
+        if let Some(denial) = denial {
+            return Err(TaskError::new(denial, Some(id)));
+        }
+    }
+    let now = now_ms();
     let next = next_run_at(enabled, &schedule, now);
     if enabled && schedule["type"] == "once" && next.is_none() {
         return Err(TaskError::new(

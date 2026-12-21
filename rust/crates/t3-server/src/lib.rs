@@ -18,6 +18,7 @@ pub mod http;
 pub mod http_compression;
 pub mod mcp;
 pub mod mcp_oauth;
+pub mod node_runtime;
 pub mod orchestration;
 pub mod ownership;
 pub mod pair;
@@ -36,6 +37,9 @@ pub mod terminal_output;
 mod terminal_output_width;
 pub mod time;
 pub mod vcs;
+pub mod workflow_cli;
+mod workflow_host;
+pub mod workflow_worker;
 pub mod workflows;
 pub mod workspace;
 pub mod ws;
@@ -70,20 +74,19 @@ pub struct AppState {
     pub host: host::HostState,
     pub mcp: mcp::McpState,
     pub mcp_oauth: mcp_oauth::McpOAuth,
+    pub workflows: workflow_worker::Engine,
 }
 
 pub type SharedState = Arc<AppState>;
 
 impl AppState {
-    pub fn config_inputs(
-        &self,
-        client: settings_redaction::SettingsClient,
-    ) -> server_config::ConfigInputs<'_> {
+    pub fn config_inputs(&self, session: &auth::Session) -> server_config::ConfigInputs<'_> {
         server_config::ConfigInputs {
             config: &self.config,
             descriptor: &self.descriptor,
             auth_descriptor: &self.auth.descriptor,
-            client,
+            client: session.settings_client,
+            upload_route: session.upload_route,
             scratch_root: workspace::projects::scratch_root(&self.db),
         }
     }

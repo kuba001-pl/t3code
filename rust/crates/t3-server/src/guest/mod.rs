@@ -4,7 +4,10 @@
 //! the share revokes every token. Guest routes also need T3 Connect to still serve the link's
 //! hostname.
 
+mod coalesce;
+mod compact;
 pub mod http;
+mod paging;
 mod uploads;
 
 use std::collections::HashMap;
@@ -555,44 +558,101 @@ pub async fn item(state: &SharedState, session: &str, item_id: &str) -> Result<V
     Ok(json!({"item": item}))
 }
 
-/// `history`: older turns. This server sends whole snapshots, so a guest never has a cursor to
-/// page with; any cursor is refused as Node refuses one it cannot read.
-pub async fn history(state: &SharedState, session: &str) -> Result<Value, Access> {
-    authorize(state, session, false).await?;
-    Err(Access::Unavailable)
+/// `history`: older turns of the shared thread, as the owner's client pages them from the
+/// snapshot's `historyCursor`.
+pub async fn history(
+    state: &SharedState,
+    session: &str,
+    cursor: &str,
+    compact_ids: bool,
+) -> Result<Value, Access> {
+    let Authorized { thread, share } = authorize(state, session, false).await?;
+    let thread_id = str_field(&thread, "id").unwrap_or_default().to_owned();
+    let read_id = thread_id.clone();
+    let snapshot = state
+        .read(move |connection| {
+            Ok(crate::orchestration::thread::read_thread_snapshot(connection, &read_id).ok())
+        })
+        .await
+        .ok()
+        .flatten()
+        .ok_or(Access::Unavailable)?;
+    let projection = &snapshot.projection;
+    let rows = projection["visibleTurnItems"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let subagents = projection["subagents"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let mut page = paging::history_page(
+        rows,
+        &thread_id,
+        subagents,
+        cursor,
+        snapshot.snapshot_sequence,
+    )
+    .ok_or(Access::Unavailable)?;
+    let share_id = str_field(&share, "id").unwrap_or_default();
+    remember_sent(
+        share_id,
+        page["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|row| &row["item"]),
+    );
+    for row in page["items"].as_array_mut().into_iter().flatten() {
+        without_file_text(&mut row["item"]);
+    }
+    if compact_ids {
+        page["idTable"] = json!(true);
+        page = compact::encode_id_table(page, None);
+    }
+    Ok(page)
 }
 
-/// `render`: the file of an HTML render in the shared thread, and its title.
-pub async fn render(
+/// `commandOutput`'s checks: the command item of the shared thread whose output the guest may
+/// follow, with the share it was read under.
+pub async fn command_item(
     state: &SharedState,
     session: &str,
     item_id: &str,
-) -> Result<(PathBuf, String), Access> {
+) -> Result<(Value, Value, Value), Access> {
+    let item = thread_item(state, session, item_id).await?;
+    if str_field(&item, "type") != Some("command_execution") {
+        return Err(Access::Unavailable);
+    }
+    // A share that ends before the stream starts fails this check; one that ends after it ends
+    // the stream.
+    let Authorized { share, thread } = authorize(state, session, false).await?;
+    Ok((item, share, thread))
+}
+
+/// `render`: the file of an HTML render in the shared thread, and its title.
+pub async fn render(state: &SharedState, session: &str, item_id: &str) -> Result<PathBuf, Access> {
     let item = thread_item(state, session, item_id).await?;
     if str_field(&item, "type") != Some("dynamic_tool") {
         return Err(Access::Unavailable);
     }
-    let tool = str_field(&item, "toolName").unwrap_or_default();
-    if !(tool == "html_render" || tool.ends_with("__html_render"))
-        || item["output"]["isError"] == json!(true)
-    {
+    let tool = crate::orchestration::mcp_tools::resolve_t3_tool_among(
+        str_field(&item, "toolName"),
+        &["html_render"],
+    );
+    if tool.is_none() || item["output"]["isError"] == json!(true) {
         return Err(Access::Unavailable);
     }
     let render = &item["output"]["htmlRender"];
     let Some(attachment_id) = str_field(render, "attachmentId") else {
         return Err(Access::Unavailable);
     };
-    let title = str_field(render, "title").unwrap_or_default().to_owned();
     let thread_id = str_field(&item, "threadId").unwrap_or_default();
     if crate::host::assets::store::thread_segment(attachment_id)
         != crate::host::assets::store::safe_thread_segment(thread_id)
     {
         return Err(Access::Unavailable);
     }
-    let path =
-        crate::host::assets::store::resolve_by_id(&state.config.attachments_dir(), attachment_id)
-            .ok_or(Access::Unavailable)?;
-    Ok((path, title))
+    crate::host::assets::store::resolve_by_id(&state.config.attachments_dir(), attachment_id)
+        .ok_or(Access::Unavailable)
 }
 
 /// `attachment`: a file in the shared thread or one of the share's messages, never a dismissed

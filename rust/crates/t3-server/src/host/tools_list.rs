@@ -27,7 +27,7 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
 }
 
 /// `mergeProjectDisabledSkills`.
-fn merge_disabled_skills(
+pub(crate) fn merge_disabled_skills(
     environment: &[String],
     project: Option<&Map<String, Value>>,
 ) -> Vec<String> {
@@ -54,7 +54,7 @@ fn merge_disabled_skills(
 }
 
 /// `mergeProjectMcpServers`.
-fn merge_mcp_servers(
+pub(crate) fn merge_mcp_servers(
     environment: &Map<String, Value>,
     project: Option<&Map<String, Value>>,
 ) -> Map<String, Value> {

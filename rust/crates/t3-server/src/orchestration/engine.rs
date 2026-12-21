@@ -228,7 +228,7 @@ fn commit_command(
         Ok(None) => {}
         Err(error) => return conflict(error),
     }
-    match decide(connection) {
+    match decide(connection).and_then(|plan| refuse_above_ceiling(connection, plan)) {
         Ok(plan) => {
             let has_effects = !plan.effects.is_empty();
             match sink::commit(connection, Some(meta), plan.events, &plan.effects) {
@@ -255,6 +255,51 @@ fn commit_command(
             Ok(Err(refusal))
         }
     }
+}
+
+/// `refuseAboveRuntimeModeCeiling`: what a planned command would do above the administrator's
+/// `limits.maxRuntimeMode`, judged by its events, so every command that creates a thread, switches
+/// its mode, or starts a turn is covered. Lowering a mode, and commands that start no work, stay
+/// open on a thread above the ceiling: they are how its user gets back under.
+fn refuse_above_ceiling(connection: &Connection, plan: Plan) -> Result<Plan, Refusal> {
+    let Some((organization, ceiling)) = crate::host::managed_policy::runtime_mode_ceiling() else {
+        return Ok(plan);
+    };
+    let above = |mode: &str| crate::mcp::tools::access::runtime_mode_above(mode, ceiling);
+    let limit = crate::host::managed_policy::ceiling_message(organization, ceiling);
+    let mut planned: HashMap<String, String> = HashMap::new();
+    for event in &plan.events {
+        match event.kind {
+            "thread.created" | "thread.runtime-mode-updated" => {
+                let mode = event.payload["runtimeMode"].as_str().unwrap_or_default();
+                planned.insert(event.thread_id.clone(), mode.to_owned());
+                if above(mode) {
+                    return Err(Refusal(limit));
+                }
+            }
+            "run.created" | "run-attempt.created" => {
+                let mode = match planned.get(&event.thread_id) {
+                    Some(mode) => Some(mode.clone()),
+                    None => sink::read_payload(
+                        connection,
+                        "orchestration_v2_projection_threads",
+                        "thread_id",
+                        &event.thread_id,
+                    )
+                    .ok()
+                    .flatten()
+                    .and_then(|thread| thread["runtimeMode"].as_str().map(str::to_owned)),
+                };
+                if mode.as_deref().is_some_and(above) {
+                    return Err(Refusal(format!(
+                        "{limit} Switch this thread's mode to continue."
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(plan)
 }
 
 /// A projection row's payload, or a refusal naming what is missing.

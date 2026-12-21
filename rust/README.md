@@ -35,10 +35,9 @@ instances with `source: "local"`. For a free agent, point `devReplay` at the dev
 replay agent: `commandPath` = `rust/target/debug/t3-dev-replay`, `commandArgs` =
 `["<checkout>/apps/server/scripts"]` (where its recorded transcripts live).
 
-Grok Build (the `cursor` driver) runs through the Cursor Agent SDK, which only exists for
-Node: the server starts T3 Code's own SDK worker as `node <entry> __cursor-sdk-worker`, with
-`<entry>` from `T3CODE_CURSOR_WORKER_ENTRY` (T3 Code's Node server `bin.mjs`, or
-`apps/server/src/bin.ts` in a checkout) and `node` from `T3CODE_CURSOR_NODE`.
+Grok Build (the `cursor` driver) and Workflows run on Node; see "The bundled Node runtime".
+`T3CODE_CURSOR_WORKER_ENTRY` runs the Cursor worker from a Node server entry instead (`bin.mjs`,
+or `apps/server/src/bin.ts` in a checkout), with `node` from `T3CODE_CURSOR_NODE`.
 
 Linux needs the usual GPUI system libraries: xkbcommon, wayland, xcb, vulkan,
 fontconfig, freetype.
@@ -82,3 +81,21 @@ upgrade on purpose.
 
 `rust-toolchain.toml` pins **1.100.0**. That is the version GPUI itself pins,
 and older compilers fail because GPUI uses `str::trim_prefix`.
+
+## The bundled Node runtime
+
+Two features need Node: the Cursor provider (`@cursor/sdk`, a proprietary Node library) and
+Workflows (definitions are TypeScript that may import Node built-ins, run by T3's own Effect
+engine). Both run T3's own source as a worker process that speaks NDJSON on stdio. The server
+starts one only when a Cursor session opens, or when workflows are on and there is a definition or
+an earlier run.
+
+- `node rust/node-worker/build.mjs --src <T3 checkout with dependencies installed>` bundles the
+  workers into `rust/target/node-worker` (git-ignored). `--without-cursor` leaves the Cursor SDK
+  out; read its licence before shipping a build that contains it.
+- `t3 __bundle-node <out> --node <node binary>` appends the workers and Node to the executable
+  (`--exe` for another one). They unpack once into `$XDG_CACHE_HOME/t3code/node-runtime`.
+- Debug builds use `rust/target/node-worker` and `node` on `PATH`. `T3CODE_NODE_WORKER_DIR` and
+  `T3CODE_NODE` override either.
+- Rebuild the workers whenever the T3 source they come from changes: the workflow engine and the
+  database schema of the server must be from the same version.

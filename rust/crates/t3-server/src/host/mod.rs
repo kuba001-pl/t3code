@@ -4,6 +4,7 @@
 
 pub mod access;
 pub mod agent_mcp;
+pub mod agent_tools;
 pub mod assets;
 pub mod background;
 pub mod checks;
@@ -13,8 +14,10 @@ pub mod keybindings;
 pub mod lifecycle;
 pub mod local_servers;
 pub mod login_shell;
+pub mod managed_policy;
 pub mod mcp_client_oauth;
 pub mod mcp_gateway;
+pub mod mcp_relay;
 pub mod relay_client;
 pub mod server_icons;
 pub mod settings;
@@ -478,7 +481,7 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
             .get("settingsDefaultsDigest")
             .and_then(Value::as_str)
             == Some(settings::defaults_digest());
-    let mut first = server_config::first_event(&state.config_inputs(client), payload);
+    let mut first = server_config::first_event(&state.config_inputs(session), payload);
     let mut rounds = state.orchestrator.providers.status.subscribe();
     let mut changes = state.host.settings.subscribe();
     let config = state.config.clone();

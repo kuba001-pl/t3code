@@ -1,0 +1,1065 @@
+//! Guest history windows (`orchestration-v2/threadHistoryPaging.ts`): the bounded opening snapshot
+//! (`buildBoundedThreadProjection`) and older pages from its cursor (`getThreadHistoryPage` with no
+//! work mode), computed over the thread's full visible timeline.
+//!
+//! Node reads the opening snapshot through a SQL window (`getThreadSnapshotWindow`, 600 rows and
+//! 20 user turns) before bounding it; `snapshot_window` keeps the same records of the whole
+//! projection.
+
+use std::collections::{HashMap, HashSet};
+
+use base64::Engine;
+use serde_json::{Map, Value, json};
+
+use crate::host::assets::signer::BASE64URL;
+use crate::orchestration::str_field;
+
+const MAX_RAW_TURNS: usize = 150;
+const CURSOR_MAX_LENGTH: usize = 4_096;
+/// `SNAPSHOT_ROW_LIMIT` and `SNAPSHOT_USER_TURN_LIMIT` of the guest stream.
+const SNAPSHOT_ROW_LIMIT: usize = 600;
+const SNAPSHOT_USER_TURN_LIMIT: usize = 20;
+
+/// `ThreadHistoryPagePolicy`.
+#[derive(Clone, Copy)]
+struct Policy {
+    max_user_turns: Option<usize>,
+    max_items: usize,
+    max_turn_items: Option<usize>,
+    max_raw_turns: Option<usize>,
+    max_encoded_bytes: f64,
+    trim_unmatched_turn: bool,
+}
+
+/// `THREAD_HISTORY_PAGE_POLICY`.
+const PAGE_POLICY: Policy = Policy {
+    max_user_turns: Some(10),
+    max_items: 75,
+    max_turn_items: Some(500),
+    max_raw_turns: None,
+    max_encoded_bytes: 1_048_576.0,
+    trim_unmatched_turn: true,
+};
+
+/// `OLDER_THREAD_HISTORY_PAGE_POLICY`.
+const OLDER_POLICY: Policy = Policy {
+    max_user_turns: Some(40),
+    max_items: 150,
+    max_turn_items: Some(1_000),
+    max_raw_turns: Some(300),
+    max_encoded_bytes: 2.0 * 1_048_576.0,
+    trim_unmatched_turn: false,
+};
+
+/// `ThreadHistoryPrefix`.
+#[derive(Default)]
+struct Prefix {
+    has_user_turn: bool,
+    has_human_user_message: bool,
+    started_runs: HashSet<String>,
+}
+
+struct Page {
+    items: Vec<Value>,
+    next_cursor: Option<String>,
+    has_more_history: bool,
+    has_earlier_user_message: bool,
+}
+
+fn bytes_of(value: &Value) -> f64 {
+    #[allow(clippy::cast_precision_loss)]
+    let bytes = serde_json::to_string(value).map_or(0, |text| text.len()) as f64;
+    bytes
+}
+
+fn run_id(item: &Value) -> Option<&str> {
+    str_field(item, "runId")
+}
+
+fn is_turn_start(item: &Value) -> bool {
+    str_field(item, "type") == Some("user_message")
+        && matches!(
+            str_field(item, "inputIntent"),
+            Some("turn_start" | "queued_turn")
+        )
+}
+
+/// `isThreadHistoryUserTurn`.
+fn is_user_turn(item: &Value) -> bool {
+    is_turn_start(item) && str_field(item, "createdBy") == Some("user")
+}
+
+/// `isThreadHistoryHumanUserMessage`.
+fn is_human_user_message(item: &Value) -> bool {
+    str_field(item, "type") == Some("user_message") && str_field(item, "createdBy") == Some("user")
+}
+
+/// `threadHistoryTurnStarts`.
+fn turn_starts(rows: &[Value], earlier: Option<&HashSet<String>>) -> Vec<bool> {
+    let mut started: HashSet<String> = earlier.cloned().unwrap_or_default();
+    rows.iter()
+        .map(|row| {
+            let item = &row["item"];
+            let kind = str_field(item, "type");
+            if kind != Some("user_message") && kind != Some("notification") {
+                return false;
+            }
+            let first_input = run_id(item).is_some_and(|run| !started.contains(run));
+            if let Some(run) = run_id(item) {
+                started.insert(run.to_owned());
+            }
+            if kind == Some("notification") {
+                first_input
+            } else {
+                is_turn_start(item)
+            }
+        })
+        .collect()
+}
+
+fn same_source(left: &Value, right: &Value) -> bool {
+    left["sourceThreadId"] == right["sourceThreadId"]
+        && left["sourceItemId"] == right["sourceItemId"]
+}
+
+fn position_of(row: &Value) -> i64 {
+    row["position"].as_i64().unwrap_or(0)
+}
+
+fn renumber(rows: Vec<Value>) -> Vec<Value> {
+    rows.into_iter()
+        .enumerate()
+        .map(|(position, mut row)| {
+            if row["position"].as_u64() != Some(position as u64) {
+                row["position"] = json!(position);
+            }
+            row
+        })
+        .collect()
+}
+
+/// `encodeThreadHistoryCursor`, keys in Node's order.
+fn encode_cursor(sequence: i64, oldest: &Value) -> String {
+    let string = |value: &Value| {
+        let text = match value {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        serde_json::to_string(&text).unwrap_or_default()
+    };
+    let mut payload = format!(
+        "{{\"v\":1,\"seq\":{sequence},\"st\":{},\"si\":{},\"p\":{}",
+        string(&oldest["sourceThreadId"]),
+        string(&oldest["sourceItemId"]),
+        position_of(oldest)
+    );
+    if oldest["visibility"] == "local"
+        && let Some(ordinal) = oldest["item"]["ordinal"].as_i64()
+    {
+        payload.push_str(&format!(",\"o\":{ordinal}"));
+    }
+    payload.push('}');
+    BASE64URL.encode(payload)
+}
+
+/// `ThreadHistoryCursorPayload`.
+struct Cursor {
+    st: String,
+    si: String,
+    p: i64,
+    o: Option<i64>,
+    inclusive: bool,
+}
+
+fn non_negative_int(value: &Value) -> Option<i64> {
+    let number = value.as_f64()?;
+    #[allow(clippy::cast_possible_truncation)]
+    (number >= 0.0 && number.fract() == 0.0 && number <= 9_007_199_254_740_991.0)
+        .then_some(number as i64)
+}
+
+/// `decodeThreadHistoryCursor`: `None` for a cursor Node calls invalid.
+fn decode_cursor(cursor: &str) -> Option<Cursor> {
+    if cursor.is_empty() || cursor.len() > CURSOR_MAX_LENGTH {
+        return None;
+    }
+    // Node's base64url decoder skips characters outside the alphabet and padding.
+    let cleaned: String = cursor
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    // A lone trailing character carries no whole byte.
+    let usable = cleaned.len() - usize::from(cleaned.len() % 4 == 1);
+    let bytes = BASE64URL.decode(&cleaned[..usable]).ok()?;
+    let payload: Value = serde_json::from_str(&String::from_utf8_lossy(&bytes)).ok()?;
+    let object = payload.as_object()?;
+    (object.get("v")? == &json!(1)).then_some(())?;
+    non_negative_int(object.get("seq")?)?;
+    let text = |key: &str| {
+        object
+            .get(key)?
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let optional_bool = |key: &str| match object.get(key) {
+        None => Some(false),
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => None,
+    };
+    let o = match object.get("o") {
+        None => None,
+        Some(value) => Some(non_negative_int(value)?),
+    };
+    optional_bool("dt")?;
+    optional_bool("ds")?;
+    Some(Cursor {
+        st: text("st")?,
+        si: text("si")?,
+        p: non_negative_int(object.get("p")?)?,
+        o,
+        inclusive: optional_bool("inclusive")?,
+    })
+}
+
+fn id_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// `findCursorEndIndex`.
+fn cursor_end_index(rows: &[Value], cursor: &Cursor) -> usize {
+    if let Some(index) = rows.iter().position(|row| {
+        id_text(&row["sourceThreadId"]) == cursor.st && id_text(&row["sourceItemId"]) == cursor.si
+    }) {
+        return index + usize::from(cursor.inclusive);
+    }
+    if let Some(ordinal) = cursor.o {
+        return rows
+            .iter()
+            .position(|row| {
+                row["visibility"] == "local"
+                    && id_text(&row["sourceThreadId"]) == cursor.st
+                    && row["item"]["ordinal"].as_i64().is_some_and(|o| {
+                        o > ordinal || (o == ordinal && id_text(&row["sourceItemId"]) >= cursor.si)
+                    })
+            })
+            .unwrap_or(rows.len());
+    }
+    rows.iter()
+        .position(|row| {
+            if cursor.inclusive {
+                id_text(&row["sourceThreadId"]) == cursor.st
+                    && row["item"]["ordinal"]
+                        .as_i64()
+                        .unwrap_or_else(|| position_of(row))
+                        > cursor.p
+            } else {
+                position_of(row) >= cursor.p
+            }
+        })
+        .unwrap_or(rows.len())
+}
+
+/// `selectOlderTimelinePage`: always admits one row so an oversized item cannot stall paging.
+fn select_older(
+    rows: &[Value],
+    exclusive_end: usize,
+    sequence: i64,
+    policy: Policy,
+    cost: &dyn Fn(&Value) -> f64,
+    prefix: Option<&Prefix>,
+) -> Page {
+    let end = exclusive_end.min(rows.len());
+    if end == 0 {
+        return Page {
+            items: Vec::new(),
+            next_cursor: None,
+            has_more_history: false,
+            has_earlier_user_message: false,
+        };
+    }
+    let candidates = &rows[..end];
+    let starts = turn_starts(candidates, prefix.map(|p| &p.started_runs));
+    let turn_limit = if prefix.is_some_and(|p| p.has_user_turn)
+        || candidates.iter().any(|row| is_user_turn(&row["item"]))
+    {
+        policy.max_user_turns
+    } else {
+        None
+    };
+    let max_items = if turn_limit.is_none() {
+        policy.max_items
+    } else {
+        policy.max_turn_items.unwrap_or(policy.max_items)
+    };
+    let mut selected: Vec<Value> = Vec::new();
+    let mut encoded = 0.0;
+    let (mut user_turns, mut raw_turns) = (0usize, 0usize);
+    for index in (0..end).rev() {
+        let row = &rows[index];
+        if !selected.is_empty()
+            && (selected.len() >= max_items
+                || turn_limit.is_some_and(|limit| {
+                    user_turns >= limit
+                        || raw_turns >= policy.max_raw_turns.unwrap_or(MAX_RAW_TURNS)
+                }))
+        {
+            break;
+        }
+        let bytes = cost(row);
+        if !selected.is_empty() && encoded + bytes > policy.max_encoded_bytes {
+            break;
+        }
+        selected.push(row.clone());
+        encoded += bytes;
+        if is_user_turn(&row["item"]) {
+            user_turns += 1;
+        }
+        if starts[index] {
+            raw_turns += 1;
+        }
+    }
+    if user_turns == 0 && policy.trim_unmatched_turn {
+        selected.truncate(policy.max_items);
+    }
+    selected.reverse();
+    let oldest_index = selected
+        .first()
+        .and_then(|oldest| rows.iter().position(|row| same_source(row, oldest)));
+    let has_more_history = oldest_index.is_some_and(|index| index > 0);
+    let earlier = &rows[..oldest_index.unwrap_or(0)];
+    let has_human_steer = has_more_history
+        && user_turns == 0
+        && selected
+            .iter()
+            .any(|row| is_human_user_message(&row["item"]));
+    let has_earlier_user_message = has_more_history
+        && user_turns == 0
+        && if has_human_steer {
+            prefix.is_some_and(|p| p.has_user_turn)
+                || earlier.iter().any(|row| is_user_turn(&row["item"]))
+        } else {
+            prefix.is_some_and(|p| p.has_user_turn || p.has_human_user_message)
+                || earlier
+                    .iter()
+                    .any(|row| is_human_user_message(&row["item"]))
+        };
+    let next_cursor = if has_more_history {
+        selected
+            .first()
+            .map(|oldest| encode_cursor(sequence, oldest))
+    } else {
+        None
+    };
+    Page {
+        items: renumber(selected),
+        next_cursor,
+        has_more_history,
+        has_earlier_user_message,
+    }
+}
+
+fn is_local(thread_id: &Value, row: &Value) -> bool {
+    row["visibility"] == "local" || id_text(&row["sourceThreadId"]) == id_text(thread_id)
+}
+
+fn array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+    value[key].as_array().map_or(&[], Vec::as_slice)
+}
+
+fn pending_request_ids(projection: &Value) -> HashSet<String> {
+    array(projection, "runtimeRequests")
+        .iter()
+        .filter(|request| request["status"] == "pending")
+        .map(|request| id_text(&request["id"]))
+        .collect()
+}
+
+/// `isRetainedDependency`.
+fn is_retained_dependency(item: &Value, pending: &HashSet<String>) -> bool {
+    match str_field(item, "type") {
+        Some("run_interrupt_request") => true,
+        Some("user_input_request" | "approval_request") => {
+            pending.contains(&id_text(&item["requestId"]))
+        }
+        _ => false,
+    }
+}
+
+/// `missingInterruptRequests`.
+fn missing_interrupt_requests(rows: &[Value], page: &[Value]) -> Vec<Value> {
+    let mut runs: HashSet<String> = page
+        .iter()
+        .filter(|row| row["item"]["type"] == "run_interrupt_result")
+        .filter_map(|row| run_id(&row["item"]).map(str::to_owned))
+        .collect();
+    for row in page {
+        if row["item"]["type"] == "run_interrupt_request"
+            && let Some(run) = run_id(&row["item"])
+        {
+            runs.remove(run);
+        }
+    }
+    if runs.is_empty() {
+        return Vec::new();
+    }
+    rows.iter()
+        .filter(|row| {
+            row["item"]["type"] == "run_interrupt_request"
+                && run_id(&row["item"]).is_some_and(|run| runs.contains(run))
+        })
+        .cloned()
+        .collect()
+}
+
+const ACTIVE_RUN: [&str; 5] = ["queued", "preparing", "starting", "running", "waiting"];
+
+fn status_in(record: &Value, statuses: &[&str]) -> bool {
+    str_field(record, "status").is_some_and(|status| statuses.contains(&status))
+}
+
+fn field_in(record: &Value, key: &str, ids: &HashSet<String>) -> bool {
+    str_field(record, key).is_some_and(|id| ids.contains(id))
+}
+
+/// `getThreadSnapshotWindow(threadId, {rowLimit: 600, userTurnLimit: 20})`: the records the
+/// newest turns' items refer to, and whatever is still live. `presented_run` is the run the
+/// shell shows as the thread's latest.
+pub fn snapshot_window(projection: &mut Value, presented_run: Option<&str>) {
+    let ids = |rows: &[Value], key: &str| -> HashSet<String> {
+        rows.iter()
+            .filter_map(|row| str_field(row, key).map(str::to_owned))
+            .collect()
+    };
+    let unstarted: HashSet<String> = array(projection, "runs")
+        .iter()
+        .filter(|run| {
+            run["status"] == "queued"
+                || (run["status"] == "cancelled" && run["startedAt"].is_null())
+        })
+        .filter_map(|run| str_field(run, "id").map(str::to_owned))
+        .collect();
+    let rolled_back: HashSet<String> = array(projection, "runs")
+        .iter()
+        .filter(|run| run["status"] == "rolled_back")
+        .filter_map(|run| str_field(run, "id").map(str::to_owned))
+        .collect();
+    let eligible: Vec<&Value> = array(projection, "turnItems")
+        .iter()
+        .filter(|item| {
+            !field_in(item, "runId", &rolled_back)
+                && !(item["inputIntent"] == "queued_turn" && field_in(item, "runId", &unstarted))
+        })
+        .collect();
+    let ordinal = |item: &Value| item["ordinal"].as_i64().unwrap_or(0);
+    let mut user_turns: Vec<i64> = eligible
+        .iter()
+        .filter(|item| is_user_turn(item))
+        .map(|item| ordinal(item))
+        .collect();
+    user_turns.sort_unstable_by(|a, b| b.cmp(a));
+    let boundary = user_turns
+        .get(SNAPSHOT_USER_TURN_LIMIT + 1)
+        .copied()
+        .unwrap_or(0);
+    let recent: Vec<&Value> = eligible
+        .into_iter()
+        .filter(|item| ordinal(item) >= boundary)
+        .collect();
+    let cohort: Vec<Value> = recent[recent.len().saturating_sub(SNAPSHOT_ROW_LIMIT)..]
+        .iter()
+        .map(|item| (*item).clone())
+        .collect();
+
+    let active_runs: HashSet<String> = array(projection, "runs")
+        .iter()
+        .filter(|run| status_in(run, &ACTIVE_RUN))
+        .filter_map(|run| str_field(run, "id").map(str::to_owned))
+        .collect();
+    let of_settled_run = |record: &Value| {
+        record["kind"] == "todo_list"
+            && str_field(record, "runId").is_some_and(|run| !active_runs.contains(run))
+    };
+    let run_ids = ids(&cohort, "runId");
+    // The newest list's owner, then its last list by item order.
+    let run_ordinals: HashMap<&str, i64> = array(projection, "runs")
+        .iter()
+        .filter_map(|run| Some((str_field(run, "id")?, run["ordinal"].as_i64()?)))
+        .collect();
+    let lists: Vec<&Value> = array(projection, "plans")
+        .iter()
+        .filter(|plan| plan["kind"] == "todo_list" && plan["status"] != "superseded")
+        .filter(|plan| run_id(plan).is_some_and(|run| run_ordinals.contains_key(run)))
+        .collect();
+    let owner = lists
+        .iter()
+        .max_by_key(|plan| {
+            (
+                run_id(plan).and_then(|run| run_ordinals.get(run).copied()),
+                str_field(plan, "id"),
+            )
+        })
+        .copied();
+    let latest_list: Option<(String, String)> = owner.and_then(|owner| {
+        let run = run_id(owner)?;
+        let of_run: HashSet<&str> = lists
+            .iter()
+            .filter(|plan| run_id(plan) == Some(run))
+            .filter_map(|plan| str_field(plan, "id"))
+            .collect();
+        let shown = array(projection, "turnItems")
+            .iter()
+            .filter(|item| item["type"] == "todo_list" && run_id(item) == Some(run))
+            .filter(|item| str_field(item, "planId").is_some_and(|plan| of_run.contains(plan)))
+            .max_by_key(|item| ordinal(item))
+            .and_then(|item| str_field(item, "planId"))
+            .filter(|_| of_run.len() > 1);
+        Some((
+            shown.or_else(|| str_field(owner, "id"))?.to_owned(),
+            run.to_owned(),
+        ))
+    });
+    let last_session_run = latest_list.as_ref().and_then(|_| {
+        array(projection, "runs")
+            .iter()
+            .filter(|run| !run["providerThreadId"].is_null() && !run["startedAt"].is_null())
+            .max_by_key(|run| run["ordinal"].as_i64())
+            .and_then(|run| str_field(run, "id").map(str::to_owned))
+    });
+    let list_run = latest_list.as_ref().map(|(_, run)| run.clone());
+
+    let mut nodes = ids(&cohort, "nodeId");
+    let live = ["pending", "starting", "running", "waiting"];
+    let mut keep = |record: &Value, key: &str| {
+        if let Some(id) = str_field(record, key) {
+            nodes.insert(id.to_owned());
+        }
+    };
+    for node in array(projection, "nodes") {
+        if status_in(node, &live) && !of_settled_run(node) {
+            keep(node, "id");
+        }
+    }
+    for attempt in array(projection, "attempts") {
+        if status_in(attempt, &live) || field_in(attempt, "runId", &run_ids) {
+            keep(attempt, "rootNodeId");
+        }
+    }
+    for run in array(projection, "runs") {
+        if status_in(run, &ACTIVE_RUN) || field_in(run, "id", &run_ids) {
+            keep(run, "rootNodeId");
+        }
+    }
+    for request in array(projection, "runtimeRequests") {
+        if status_in(request, &["pending", "waiting"]) {
+            keep(request, "nodeId");
+        }
+    }
+    for subagent in array(projection, "subagents") {
+        if status_in(subagent, &live) {
+            keep(subagent, "parentNodeId");
+        }
+    }
+    for turn in array(projection, "providerTurns") {
+        if status_in(turn, &live[1..]) {
+            keep(turn, "nodeId");
+        }
+    }
+    let parents: HashMap<&str, &str> = array(projection, "nodes")
+        .iter()
+        .filter_map(|node| Some((str_field(node, "id")?, str_field(node, "parentNodeId")?)))
+        .collect();
+    let mut open: Vec<String> = nodes.iter().cloned().collect();
+    while let Some(parent) = open.pop().and_then(|id| parents.get(id.as_str()).copied()) {
+        if nodes.insert(parent.to_owned()) {
+            open.push(parent.to_owned());
+        }
+    }
+
+    let provider_threads = ids(&cohort, "providerThreadId");
+    let provider_turns = ids(&cohort, "providerTurnId");
+    let messages = ids(&cohort, "messageId");
+    let plans = ids(&cohort, "planId");
+    let checkpoints = ids(&cohort, "checkpointId");
+    let handoffs = ids(&cohort, "contextHandoffId");
+    let sessions: HashSet<String> = array(projection, "providerThreads")
+        .iter()
+        .filter(|thread| field_in(thread, "id", &provider_threads))
+        .filter_map(|thread| str_field(thread, "providerSessionId").map(str::to_owned))
+        .collect();
+    let list_thread = list_run.as_deref().and_then(|list| {
+        array(projection, "runs")
+            .iter()
+            .find(|run| run["id"] == list)
+            .and_then(|run| str_field(run, "providerThreadId").map(str::to_owned))
+    });
+    let last_turn_checkpoint = array(projection, "checkpoints")
+        .iter()
+        .filter(|checkpoint| {
+            checkpoint["status"] == "ready" && !checkpoint["appRunOrdinal"].is_null()
+        })
+        .max_by_key(|checkpoint| checkpoint["appRunOrdinal"].as_i64())
+        .and_then(|checkpoint| str_field(checkpoint, "id").map(str::to_owned));
+    let thread = projection["thread"]["id"].clone();
+    let is = |record: &Value, id: Option<&str>| id.is_some() && str_field(record, "id") == id;
+    let list_id = latest_list.as_ref().map(|(plan, _)| plan.as_str());
+
+    // Rows below the window go, and the kept ones count positions from its start. A fork keeps
+    // its inherited rows.
+    let shown = ids(&cohort, "id");
+    if let Some(rows) = projection["visibleTurnItems"].as_array_mut() {
+        let mut kept = std::mem::take(rows);
+        kept.retain(|row| !is_local(&thread, row) || field_in(row, "sourceItemId", &shown));
+        *rows = renumber(kept);
+    }
+    let mut retain = |key: &str, test: &dyn Fn(&Value) -> bool| {
+        if let Some(rows) = projection[key].as_array_mut() {
+            rows.retain(|row| test(row));
+        }
+    };
+    retain("runs", &|run| {
+        status_in(run, &ACTIVE_RUN)
+            || field_in(run, "id", &run_ids)
+            || is(run, presented_run)
+            || is(run, list_run.as_deref())
+            || is(run, last_session_run.as_deref())
+    });
+    retain("attempts", &|attempt| {
+        status_in(attempt, &live) || field_in(attempt, "runId", &run_ids)
+    });
+    retain("nodes", &|node| field_in(node, "id", &nodes));
+    retain("subagents", &|subagent| {
+        status_in(subagent, &live)
+            || subagent["status"] == "idle"
+            || field_in(subagent, "runId", &run_ids)
+            || field_in(subagent, "parentNodeId", &nodes)
+    });
+    retain("providerSessions", &|session| {
+        status_in(session, &live[1..]) || field_in(session, "id", &sessions)
+    });
+    retain("providerThreads", &|row| {
+        (row["appThreadId"] == thread && row["status"] == "active")
+            || field_in(row, "id", &provider_threads)
+            || field_in(row, "ownerNodeId", &nodes)
+            || is(row, list_thread.as_deref())
+    });
+    retain("providerTurns", &|turn| {
+        status_in(turn, &live[1..])
+            || field_in(turn, "id", &provider_turns)
+            || field_in(turn, "nodeId", &nodes)
+    });
+    retain("runtimeRequests", &|request| {
+        status_in(request, &["pending", "waiting"])
+            || field_in(request, "nodeId", &nodes)
+            || field_in(request, "providerTurnId", &provider_turns)
+    });
+    retain("messages", &|message| {
+        field_in(message, "id", &messages) || field_in(message, "runId", &active_runs)
+    });
+    retain("plans", &|plan| {
+        (plan["status"] == "active" && !of_settled_run(plan))
+            || is(plan, list_id)
+            || field_in(plan, "id", &plans)
+    });
+    retain("checkpointScopes", &|scope| {
+        field_in(scope, "runId", &run_ids)
+            || field_in(scope, "nodeId", &nodes)
+            || scope["kind"] == "manual"
+    });
+    retain("checkpoints", &|checkpoint| {
+        status_in(checkpoint, &["pending", "capturing"])
+            || (checkpoint["runId"].is_null()
+                && checkpoint["ordinalWithinScope"] == 0
+                && checkpoint["status"] == "ready")
+            || is(checkpoint, last_turn_checkpoint.as_deref())
+            || field_in(checkpoint, "id", &checkpoints)
+            || field_in(checkpoint, "runId", &run_ids)
+            || field_in(checkpoint, "nodeId", &nodes)
+    });
+    retain("contextHandoffs", &|handoff| {
+        status_in(handoff, &["pending", "ready"]) || field_in(handoff, "id", &handoffs)
+    });
+    retain("contextTransfers", &|transfer| {
+        status_in(transfer, &["pending", "running", "waiting"])
+            || field_in(transfer, "targetRunId", &run_ids)
+            || field_in(transfer, "contextHandoffId", &handoffs)
+    });
+}
+
+/// `messagesForBoundedProjection` with `pruneOffWindowMessages` off.
+fn bounded_messages(projection: &Value, turn_items: &[Value]) -> Vec<Value> {
+    let mut message_ids: HashSet<String> = turn_items
+        .iter()
+        .filter_map(|item| item.get("messageId").map(id_text))
+        .collect();
+    let runs = array(projection, "runs");
+    let latest = runs
+        .iter()
+        .fold(None::<&Value>, |latest, run| match latest {
+            Some(current)
+                if run["ordinal"].as_f64().unwrap_or(0.0)
+                    <= current["ordinal"].as_f64().unwrap_or(0.0) =>
+            {
+                Some(current)
+            }
+            _ => Some(run),
+        });
+    let mut run_ids: HashSet<String> = HashSet::new();
+    for run in runs {
+        let active = matches!(
+            str_field(run, "status"),
+            Some("preparing" | "starting" | "running" | "waiting" | "queued")
+        );
+        if latest.is_some_and(|latest| latest["id"] == run["id"]) || active {
+            run_ids.insert(id_text(&run["id"]));
+            message_ids.insert(id_text(&run["userMessageId"]));
+        }
+    }
+    array(projection, "messages")
+        .iter()
+        .filter(|message| {
+            message_ids.contains(&id_text(&message["id"]))
+                || run_id(message).is_some_and(|run| run_ids.contains(run))
+                || message.get("delegatedCompletion").is_some()
+                || message["workflowScript"] == true
+        })
+        .cloned()
+        .collect()
+}
+
+/// `BoundedProjectionResult`.
+pub struct Bounded {
+    pub projection: Value,
+    pub history_cursor: Option<String>,
+    pub has_more_history: bool,
+    pub latest_local_turn_ordinal: Option<i64>,
+}
+
+/// `buildBoundedThreadProjection` over a wire-projected projection.
+pub fn bounded_projection(projection: &Value, sequence: i64) -> Bounded {
+    let policy = PAGE_POLICY;
+    let thread_id = projection["thread"]["id"].clone();
+    let run_ordinals: HashMap<String, f64> = array(projection, "runs")
+        .iter()
+        .map(|run| (id_text(&run["id"]), run["ordinal"].as_f64().unwrap_or(0.0)))
+        .collect();
+    let mut latest_todo: Option<String> = None;
+    let mut latest_todo_ordinal = -1.0;
+    for plan in array(projection, "plans") {
+        let ordinal = run_id(plan).and_then(|run| run_ordinals.get(run).copied());
+        if plan["kind"] == "todo_list"
+            && plan["status"] != "superseded"
+            && let Some(ordinal) = ordinal
+            && ordinal >= latest_todo_ordinal
+        {
+            latest_todo = Some(id_text(&plan["id"]));
+            latest_todo_ordinal = ordinal;
+        }
+    }
+    let is_latest_todo =
+        |plan: &Value| latest_todo.as_deref() == Some(id_text(&plan["id"]).as_str());
+    let mut control = projection.clone();
+    control["plans"] = Value::Array(
+        array(projection, "plans")
+            .iter()
+            .filter(|plan| plan["status"] == "active" || is_latest_todo(plan))
+            .cloned()
+            .collect(),
+    );
+    control["contextHandoffs"] = Value::Array(
+        array(projection, "contextHandoffs")
+            .iter()
+            .filter(|handoff| matches!(str_field(handoff, "status"), Some("pending" | "ready")))
+            .cloned()
+            .collect(),
+    );
+    let latest_local_turn_ordinal = array(projection, "turnItems")
+        .iter()
+        .filter_map(|item| item["ordinal"].as_i64())
+        .max();
+    let pending = pending_request_ids(&control);
+    let reserve: f64 = array(&control, "turnItems")
+        .iter()
+        .filter(|item| is_retained_dependency(item, &pending))
+        .map(bytes_of)
+        .sum();
+    let mut stripped = control.clone();
+    for key in ["messages", "turnItems", "visibleTurnItems"] {
+        stripped[key] = json!([]);
+    }
+    let control_bytes = bytes_of(&stripped);
+    let budget = (policy.max_encoded_bytes / 2.0 - reserve)
+        .max(0.0)
+        .max(policy.max_encoded_bytes - reserve - control_bytes - 1_024.0);
+    let window_policy = Policy {
+        max_encoded_bytes: budget,
+        ..policy
+    };
+    let visible = array(&control, "visibleTurnItems");
+    let cost = |row: &Value| {
+        let bytes = bytes_of(row);
+        if is_local(&thread_id, row) {
+            bytes + bytes_of(&row["item"])
+        } else {
+            bytes
+        }
+    };
+    let window = select_older(visible, visible.len(), sequence, window_policy, &cost, None);
+    let visible_rows = window.items;
+    let mut turn_items: Vec<Value> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut put = |item: &Value, turn_items: &mut Vec<Value>| {
+        let id = id_text(&item["id"]);
+        match by_id.get(&id) {
+            Some(&index) => turn_items[index] = item.clone(),
+            None => {
+                by_id.insert(id, turn_items.len());
+                turn_items.push(item.clone());
+            }
+        }
+    };
+    let visible_local: HashSet<String> = visible_rows
+        .iter()
+        .filter(|row| is_local(&thread_id, row))
+        .map(|row| id_text(&row["sourceItemId"]))
+        .collect();
+    for row in visible_rows.iter().filter(|row| is_local(&thread_id, row)) {
+        put(&row["item"], &mut turn_items);
+    }
+    for item in array(&control, "turnItems") {
+        if is_retained_dependency(item, &pending) && !visible_local.contains(&id_text(&item["id"]))
+        {
+            put(item, &mut turn_items);
+        }
+    }
+    let plan_ids: HashSet<String> = turn_items
+        .iter()
+        .filter(|item| matches!(str_field(item, "type"), Some("proposed_plan" | "todo_list")))
+        .map(|item| id_text(&item["planId"]))
+        .collect();
+    let handoff_ids: HashSet<String> = turn_items
+        .iter()
+        .filter(|item| item["type"] == "handoff")
+        .map(|item| id_text(&item["contextHandoffId"]))
+        .collect();
+    let plans: Vec<Value> = array(projection, "plans")
+        .iter()
+        .filter(|plan| {
+            plan["status"] == "active"
+                || is_latest_todo(plan)
+                || plan_ids.contains(&id_text(&plan["id"]))
+        })
+        .map(|plan| {
+            if plan["status"] == "active" || is_latest_todo(plan) {
+                return plan.clone();
+            }
+            let mut detail = plan.clone();
+            if plan["kind"] == "proposed_plan" {
+                detail["markdown"] = json!("");
+            } else if let Some(object) = detail.as_object_mut() {
+                object.remove("explanation");
+            }
+            detail["detailInTurnItem"] = json!(true);
+            detail
+        })
+        .collect();
+    let handoffs: Vec<Value> = array(projection, "contextHandoffs")
+        .iter()
+        .filter(|handoff| {
+            matches!(str_field(handoff, "status"), Some("pending" | "ready"))
+                || handoff_ids.contains(&id_text(&handoff["id"]))
+        })
+        .map(|handoff| {
+            if matches!(str_field(handoff, "status"), Some("pending" | "ready")) {
+                return handoff.clone();
+            }
+            let mut detail = handoff.clone();
+            detail["summaryText"] = json!("");
+            detail["detailInTurnItem"] = json!(true);
+            detail
+        })
+        .collect();
+    let messages = bounded_messages(&control, &turn_items);
+    let mut bounded = control;
+    bounded["plans"] = Value::Array(plans);
+    bounded["contextHandoffs"] = Value::Array(handoffs);
+    bounded["messages"] = Value::Array(messages);
+    bounded["turnItems"] = Value::Array(turn_items);
+    bounded["visibleTurnItems"] = Value::Array(visible_rows);
+    Bounded {
+        projection: bounded,
+        history_cursor: window.next_cursor,
+        has_more_history: window.has_more_history,
+        latest_local_turn_ordinal,
+    }
+}
+
+/// `getThreadHistoryPage(threadId, cursor)` over the full visible timeline (`rows`, wire-projected
+/// and numbered from 0): `None` for a cursor Node cannot decode.
+pub fn history_page(
+    rows: &[Value],
+    thread_id: &str,
+    subagents: &[Value],
+    cursor: &str,
+    sequence: i64,
+) -> Option<Value> {
+    let decoded = decode_cursor(cursor)?;
+    let policy = OLDER_POLICY;
+    let end = cursor_end_index(rows, &decoded);
+    let page = select_older(rows, end, sequence, policy, &|_| 0.0, None);
+    // The page's rows again, bounded by their wire bytes, newest first (`materializeBounded`).
+    let mut loaded: Vec<Value> = Vec::new();
+    let mut wire = 0.0;
+    let mut counted: HashSet<String> = HashSet::new();
+    let subagent_bytes: HashMap<String, f64> = subagents
+        .iter()
+        .map(|subagent| (id_text(&subagent["id"]), bytes_of(subagent)))
+        .collect();
+    for row in page.items.iter().rev() {
+        let mut bytes = bytes_of(row);
+        if row["item"]["type"] == "subagent" && id_text(&row["sourceThreadId"]) == thread_id {
+            let id = id_text(&row["item"]["subagentId"]);
+            if counted.insert(id.clone()) {
+                bytes += subagent_bytes.get(&id).copied().unwrap_or(0.0);
+            }
+        }
+        wire += bytes;
+        let exhausted = !loaded.is_empty() && wire > policy.max_encoded_bytes;
+        loaded.push(row.clone());
+        if exhausted {
+            break;
+        }
+    }
+    loaded.reverse();
+    // Until the second pass renumbers them, rows keep their places in the whole timeline
+    // (`canonicalPosition`), which is their index in `rows`.
+    let anchor = |row: &Value| {
+        rows.iter()
+            .position(|candidate| same_source(candidate, row))
+            .unwrap_or(0)
+    };
+    let before: &[Value] = loaded
+        .first()
+        .or(page.items.first())
+        .map_or(&[], |row| &rows[..anchor(row)]);
+    let mut prefix = Prefix::default();
+    for row in before {
+        let item = &row["item"];
+        if let Some(run) = run_id(item)
+            && matches!(
+                str_field(item, "type"),
+                Some("user_message" | "notification")
+            )
+        {
+            prefix.started_runs.insert(run.to_owned());
+        }
+        prefix.has_user_turn |= is_user_turn(item);
+        prefix.has_human_user_message |= is_human_user_message(item);
+    }
+    let with_positions: Vec<Value> = loaded
+        .into_iter()
+        .map(|mut row| {
+            row["position"] = json!(anchor(&row));
+            row
+        })
+        .collect();
+    let bounded = select_older(
+        &with_positions,
+        with_positions.len(),
+        sequence,
+        policy,
+        &bytes_of,
+        Some(&prefix),
+    );
+    let requests = if bounded
+        .items
+        .iter()
+        .any(|row| row["item"]["type"] == "run_interrupt_result")
+    {
+        missing_interrupt_requests(rows, &bounded.items)
+    } else {
+        Vec::new()
+    };
+    let items = renumber(
+        requests
+            .into_iter()
+            .chain(bounded.items.iter().cloned())
+            .collect(),
+    );
+    let subagent_ids: HashSet<String> = items
+        .iter()
+        .filter(|row| {
+            row["item"]["type"] == "subagent" && id_text(&row["sourceThreadId"]) == thread_id
+        })
+        .map(|row| id_text(&row["item"]["subagentId"]))
+        .collect();
+    let mut page_subagents: Vec<Value> = subagents
+        .iter()
+        .filter(|subagent| subagent_ids.contains(&id_text(&subagent["id"])))
+        .cloned()
+        .collect();
+    page_subagents.sort_by(|left, right| {
+        let started = |s: &Value| str_field(s, "startedAt").unwrap_or_default().to_owned();
+        started(left)
+            .cmp(&started(right))
+            .then_with(|| id_text(&left["id"]).cmp(&id_text(&right["id"])))
+    });
+    let has_more_history = bounded.has_more_history || page.has_more_history;
+    let has_earlier = has_more_history
+        && if bounded.has_more_history {
+            bounded.has_earlier_user_message
+        } else {
+            page.has_earlier_user_message
+        };
+    let mut out = Map::new();
+    out.insert("snapshotSequence".into(), json!(sequence));
+    out.insert("items".into(), Value::Array(items));
+    out.insert(
+        "nextCursor".into(),
+        json!(if bounded.has_more_history {
+            bounded.next_cursor
+        } else {
+            page.next_cursor
+        }),
+    );
+    out.insert("hasMoreHistory".into(), json!(has_more_history));
+    if has_earlier {
+        out.insert("hasEarlierUserMessage".into(), json!(true));
+    }
+    if !page_subagents.is_empty() {
+        out.insert("subagents".into(), Value::Array(page_subagents));
+    }
+    Some(Value::Object(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursors_round_trip_in_node_key_order() {
+        let row = json!({"position": 3, "visibility": "local", "sourceThreadId": "t",
+            "sourceItemId": "i", "item": {"ordinal": 7}});
+        let cursor = encode_cursor(42, &row);
+        let json = String::from_utf8(BASE64URL.decode(&cursor).unwrap()).unwrap();
+        assert_eq!(json, r#"{"v":1,"seq":42,"st":"t","si":"i","p":3,"o":7}"#);
+        let decoded = decode_cursor(&cursor).unwrap();
+        assert_eq!(
+            (
+                decoded.st.as_str(),
+                decoded.si.as_str(),
+                decoded.p,
+                decoded.o
+            ),
+            ("t", "i", 3, Some(7))
+        );
+        assert!(decode_cursor("abc").is_none());
+        assert!(
+            decode_cursor(&BASE64URL.encode(r#"{"v":2,"seq":1,"st":"t","si":"i","p":0}"#))
+                .is_none()
+        );
+    }
+}

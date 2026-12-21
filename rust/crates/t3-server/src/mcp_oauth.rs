@@ -580,6 +580,11 @@ fn validate(
         .ok_or(AuthorizationError::Page(
             "This sign-in link names an unknown app. Start the sign-in again from it.",
         ))?;
+    if client.peer_link
+        && let Some(denial) = crate::host::managed_policy::links_disabled()
+    {
+        return Err(AuthorizationError::Page(denial));
+    }
     let Some(redirect_uri) = field("redirect_uri").filter(|presented| {
         client
             .redirect_uris
@@ -677,6 +682,9 @@ fn register(state: &SharedState, body: &[u8]) -> Response {
     }
     let peer_link =
         metadata.get("software_id").and_then(Value::as_str) == Some(MCP_PEER_LINK_SOFTWARE_ID);
+    if peer_link && let Some(denial) = crate::host::managed_policy::links_disabled() {
+        return registration_error("invalid_client_metadata", denial);
+    }
     let client_id = state
         .mcp_oauth
         .sign_client_id(name, &redirect_uris, peer_link);
@@ -884,6 +892,11 @@ async fn approval(state: &SharedState, headers: &HeaderMap, body: &[u8]) -> Resp
         "redirectHost": redirect_host,
         "environmentHost": environment_host,
     });
+    // A managed policy's ceiling: the page loads without the server's config.
+    if let Some((organization, ceiling)) = crate::host::managed_policy::runtime_mode_ceiling() {
+        details["runtimeModeCeiling"] =
+            json!({"organization": organization, "maxRuntimeMode": ceiling});
+    }
     if let Some((csrf, scopes)) = session {
         details["csrfToken"] = json!(csrf);
         details["oneClickAccess"] = json!(
@@ -956,6 +969,7 @@ fn consume_mcp_approval_code(
     connection: &rusqlite::Connection,
     code: &str,
     access: &str,
+    peer_link: bool,
 ) -> Result<String, &'static str> {
     const UNKNOWN: &str = "That pairing code is unknown, expired, or already used.";
     const SCOPE: &str = "That pairing code cannot grant this access. It has not been used, so choose an access level it grants, or create a code with the standard scopes.";
@@ -973,7 +987,8 @@ fn consume_mcp_approval_code(
         parse_mcp_approval_code(code).map_or_else(|| code.to_owned(), |(_, code)| code)
     };
     let required = Value::from(mcp_client_scopes(access)).to_string();
-    let allowed = format!("{MCP_APPROVAL_SUBJECT_PREFIX}{access}");
+    let kind = if peer_link { "peer-link:" } else { "" };
+    let allowed = format!("{MCP_APPROVAL_SUBJECT_PREFIX}{kind}{access}");
     let now = crate::time::now_iso();
     let consumed: Option<(String, String)> = connection
         .query_row(
@@ -1107,6 +1122,11 @@ async fn approve(
     decided: Decided,
     access: String,
 ) -> Result<String, String> {
+    if authorization.client.peer_link
+        && let Some(denial) = crate::host::managed_policy::links_disabled()
+    {
+        return Err(denial.to_owned());
+    }
     // Read before the approver is checked: a "revoke all others" ends this sign-in whether it
     // lands before the check or after the code is handed out.
     let approved_at = auth::OTHER_SESSION_REVOCATIONS.load(Ordering::SeqCst);
@@ -1116,10 +1136,12 @@ async fn approve(
                 return Err("Linking needs a plain pairing code, not an app approval code.".into());
             }
             let requested = access.clone();
+            let peer_link = authorization.client.peer_link;
             let inner = state.clone();
             let consumed = state
                 .write(move |connection| {
-                    let consumed = consume_mcp_approval_code(connection, &code, &requested);
+                    let consumed =
+                        consume_mcp_approval_code(connection, &code, &requested, peer_link);
                     if consumed.is_ok() {
                         inner.auth.notify_access_changed();
                     }
@@ -1281,6 +1303,7 @@ async fn exchange_code(
             && pending.resource == urls.resource
             && same_resource(&urls, field("resource"))
             && pkce_verifies(verifier, &pending.code_challenge)
+            && !(pending.peer_link && crate::host::managed_policy::links_disabled().is_some())
     }) else {
         return token_error("invalid_grant", INVALID_GRANT);
     };

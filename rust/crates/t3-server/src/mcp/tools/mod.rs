@@ -89,6 +89,9 @@ fn call<'a>(
             "t3_thread_interrupt" => threads::interrupt(state, caller, &args).await,
             "t3_thread_force_stop" => threads::force_stop(state, caller, &args).await,
             "t3_workflow_stop" => threads::workflow_stop(state, caller, &args).await,
+            "t3_workflow" => crate::workflows::tool(state, caller, &args)
+                .await
+                .map(ToolOutput::Json),
             "t3_background_wait" => threads::background_wait(state, caller, &args).await,
             "t3_feedback" => feedback::submit(state, caller, &args).await,
             "request_secret" => secret::request(state, caller, &args).await,

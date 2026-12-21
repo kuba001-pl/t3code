@@ -12,8 +12,11 @@ const USAGE: &str = "usage:
       [--access read-only|approval-required|auto-accept-edits|full-access]
   t3 mcp-token --thread <id> [--base-dir <dir>]      a launched agent's token for that thread
       [--capabilities a,b] [--provider-instance <id>] [--subagent true]
+  t3 workflow <command> ...                           start, inspect and steer workflow runs
   t3 acp-mcp-bridge                                   MCP stdio bridge for ACP agents
   t3 acp-mcp-call <tool> <arguments-json|->           one T3 tool call from a terminal
+  t3 __bundle-node <out> [--exe <path>] [--workers <dir>] [--node <path>] [--level <n>]
+                                                      this binary (or <path>) with the Node workers appended
   t3 --version
 
 Environment: T3CODE_PORT, T3CODE_HOST, T3CODE_HOME, T3CODE_MODE, VITE_DEV_SERVER_URL,
@@ -73,6 +76,7 @@ fn main() {
                     ServeError::Ownership(OwnershipError::AlreadyRunning(_)) => {
                         EXIT_CODE_STATE_DIR_OWNED
                     }
+                    ServeError::ManagedPolicy(_) => t3_server::host::managed_policy::EXIT_CODE,
                     _ => 1,
                 };
                 fail(error, code);
@@ -156,6 +160,63 @@ fn main() {
                 }
                 Err(t3_server::provider::document_text::Stop::Io(error)) => fail(error, 1),
                 Err(_) => std::process::exit(2),
+            }
+        }
+        Some("workflow") => {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap_or_else(|error| fail(error, 1));
+            if let Err(message) = runtime.block_on(t3_server::workflow_cli::run(&args[1..])) {
+                eprintln!("{message}");
+                std::process::exit(1);
+            }
+        }
+        Some("__bundle-node") => {
+            let Some(out) = args.get(1) else {
+                fail(format!("__bundle-node needs an output path\n{USAGE}"), 2);
+            };
+            let mut exe = None;
+            let mut workers = None;
+            let mut node = None;
+            let mut level = 19;
+            for (name, value) in flag_pairs(&args[2..]) {
+                match name.as_str() {
+                    "exe" => exe = Some(std::path::PathBuf::from(value)),
+                    "workers" => workers = Some(std::path::PathBuf::from(value)),
+                    "node" => node = Some(std::path::PathBuf::from(value)),
+                    "level" => {
+                        level = value
+                            .parse()
+                            .unwrap_or_else(|_| fail("--level is a number", 2));
+                    }
+                    other => fail(format!("unknown flag --{other}\n{USAGE}"), 2),
+                }
+            }
+            let workers = workers
+                .or_else(|| {
+                    t3_server::node_runtime::runtime()
+                        .ok()
+                        .map(|runtime| runtime.workers)
+                })
+                .unwrap_or_else(|| fail("no worker tree: pass --workers", 2));
+            let exe = exe
+                .unwrap_or_else(|| std::env::current_exe().unwrap_or_else(|error| fail(error, 1)));
+            match t3_server::node_runtime::bundle(
+                &exe,
+                &workers,
+                node.as_deref(),
+                std::path::Path::new(out),
+                level,
+            ) {
+                Ok(sizes) => println!(
+                    "executable {} bytes, payload {} bytes ({} uncompressed), total {} bytes",
+                    sizes.executable,
+                    sizes.payload,
+                    sizes.uncompressed,
+                    sizes.executable + sizes.payload + 48
+                ),
+                Err(error) => fail(error, 1),
             }
         }
         Some("help" | "--help" | "-h") | None => println!("{USAGE}"),

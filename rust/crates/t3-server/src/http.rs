@@ -47,9 +47,14 @@ pub fn router(state: SharedState) -> Router {
         )
         .route("/api/orchestration/shell", get(orchestration_shell))
         .route("/api/pull-requests/diff", post(pull_request_diff))
+        .route(
+            "/api/hooks/{hook_id}/{token}",
+            axum::routing::any(webhook).layer(axum::extract::DefaultBodyLimit::disable()),
+        )
         .route("/ws", get(crate::ws::upgrade))
         .merge(crate::device::http::routes())
         .merge(crate::mcp::routes())
+        .merge(crate::host::mcp_relay::routes())
         .merge(crate::mcp_oauth::routes())
         .merge(crate::host::assets::routes())
         .merge(crate::guest::http::routes())
@@ -121,6 +126,106 @@ async fn authenticate(
 
 async fn environment(State(state): State<SharedState>) -> Response {
     json_response(StatusCode::OK, state.descriptor.clone())
+}
+
+/// `WEBHOOK_MAX_BODY_BYTES`.
+const WEBHOOK_MAX_BODY: usize = 1024 * 1024;
+
+fn hook_response(status: u16, body: Value, outcome: &str) -> Response {
+    let mut response = json_response(
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        body,
+    );
+    if let Ok(outcome) = HeaderValue::from_str(outcome) {
+        response.headers_mut().insert("x-t3-hook-outcome", outcome);
+    }
+    response
+}
+
+/// `webhookRoute.ts`, for the hooks of workflows. Scheduled tasks' hooks are not received by this
+/// server yet, so theirs answer as unknown.
+async fn webhook(
+    State(state): State<SharedState>,
+    Path((hook_id, token)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    if !matches!(parts.method.as_str(), "GET" | "POST" | "PUT" | "PATCH") {
+        let mut response = hook_response(
+            405,
+            json!({"error": "method_not_allowed"}),
+            "method_not_allowed",
+        );
+        response.headers_mut().insert(
+            header::ALLOW,
+            HeaderValue::from_static("GET, POST, PUT, PATCH"),
+        );
+        return response;
+    }
+    let length = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|length| length.to_str().ok()?.parse::<usize>().ok());
+    if length.is_some_and(|length| length > WEBHOOK_MAX_BODY) {
+        return hook_response(413, json!({"error": "body_too_large"}), "body_too_large");
+    }
+    let Ok(body) = axum::body::to_bytes(body, WEBHOOK_MAX_BODY).await else {
+        return hook_response(
+            413,
+            json!({"error": "body_too_large_or_unreadable"}),
+            "body_too_large",
+        );
+    };
+    if !hook_id.starts_with("wf-") {
+        return hook_response(404, json!({"error": "hook_not_found"}), "not_found");
+    }
+    if crate::host::managed_policy::capability_denial("webhookTasks").is_some() {
+        return hook_response(
+            403,
+            json!({"error": "blocked_by_policy"}),
+            "blocked_by_policy",
+        );
+    }
+    let mut headers = serde_json::Map::new();
+    for name in parts.headers.keys() {
+        // Senders do not use cookies, so what a run reads carries none.
+        if name == header::COOKIE {
+            continue;
+        }
+        let values: Vec<String> = parts
+            .headers
+            .get_all(name)
+            .iter()
+            .map(|value| value.as_bytes().iter().map(|byte| *byte as char).collect())
+            .collect();
+        headers.insert(name.as_str().to_owned(), json!(values.join(", ")));
+    }
+    let answer = crate::workflows::deliver_hook(
+        &state,
+        &json!({
+            "hookId": hook_id,
+            "token": token,
+            "request": {
+                "method": parts.method.as_str(),
+                "headers": headers,
+                "query": parts.uri.query().unwrap_or_default(),
+                "body": String::from_utf8_lossy(&body),
+            },
+        }),
+    )
+    .await;
+    let status = answer["status"].as_u64().unwrap_or(500) as u16;
+    let mut response = hook_response(
+        status,
+        answer["body"].clone(),
+        answer["outcome"].as_str().unwrap_or("error"),
+    );
+    if status == 429 {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+    }
+    response
 }
 
 async fn auth_session(State(state): State<SharedState>, headers: HeaderMap) -> Response {
@@ -461,10 +566,17 @@ async fn pairing_token(
         }
         _ => return schema_error(),
     };
-    if input.get("purpose").is_some() || input.get("bindToSessionKey").is_some() {
-        // Peer links and session-key binding are not implemented yet.
-        return schema_error();
-    }
+    let peer_link = match input.get("purpose") {
+        None => false,
+        Some(purpose) if purpose == "peer-link" && input.get("access").is_some() => true,
+        Some(_) => return schema_error(),
+    };
+    let bind_to_session_key = !peer_link
+        && match input.get("bindToSessionKey") {
+            None => false,
+            Some(Value::Bool(true)) => true,
+            Some(_) => return schema_error(),
+        };
     let access = match input.get("access") {
         None => None,
         Some(Value::String(access)) => match crate::mcp_oauth::approval_prefix(access) {
@@ -515,6 +627,16 @@ async fn pairing_token(
     if let Some(missing) = scopes.iter().find(|scope| !session.has_scope(scope)) {
         return scope_required(missing);
     }
+    if bind_to_session_key {
+        // Only a DPoP session has a key, and this server issues none.
+        return request_invalid("session_key_required");
+    }
+    if let Some(message) = crate::host::managed_policy::pairing_refusal() {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            json!({ "_tag": "EnvironmentHttpForbiddenError", "message": message }),
+        );
+    }
     let inner = state.clone();
     let label_for_row = label.clone();
     let result = state
@@ -525,7 +647,7 @@ async fn pairing_token(
                     connection,
                     &scopes,
                     &level,
-                    prefix,
+                    (!peer_link).then_some(prefix),
                     label_for_row.as_deref(),
                     auth::PAIRING_TTL_MS,
                 ),
@@ -548,6 +670,9 @@ async fn pairing_token(
             body["expiresAt"] = json!(time::format_iso(link.expires_at_ms));
             if let Some((level, _)) = access {
                 body["access"] = json!(level);
+                if peer_link {
+                    body["purpose"] = json!("peer-link");
+                }
             }
             no_store(json_response(StatusCode::OK, body))
         }
