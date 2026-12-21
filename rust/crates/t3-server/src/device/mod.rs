@@ -15,6 +15,7 @@ mod video;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,10 @@ pub use live::{LiveFrame, LiveHub};
 pub const HOST_ID: &str = "local";
 pub const HOST_LABEL: &str = "This machine";
 pub const HUB_BASE_PATH: &str = "/api/device-hub";
+/// The server setting (Settings → Labs) that turns on Apple simulators without Xcode (x86sim).
+/// Not in Node's settings schema: unknown keys survive settings patches, and absent reads as off.
+pub const X86SIM_SETTING: &str = "x86simEnabled";
+const X86SIM_OFF: &str = "Apple simulators without Xcode are a highly experimental Labs feature. Turn them on in Settings → Labs.";
 
 /// How often an unknown device id may trigger a re-list. Every device route takes an id from the
 /// request, so without this a client could make each request run every backend's list.
@@ -164,6 +169,8 @@ struct Driver {
 
 pub struct DeviceService {
     drivers: Vec<Driver>,
+    /// The Labs toggle for x86sim; while off its driver lists nothing and owns nothing.
+    x86sim_enabled: AtomicBool,
     state: Mutex<State>,
     changed: watch::Sender<u64>,
     live: Mutex<HashMap<String, Weak<LiveHub>>>,
@@ -174,6 +181,29 @@ pub struct DeviceService {
     unknown_relist: Mutex<Option<Instant>>,
 }
 
+/// Keeps the x86sim driver in step with its Labs toggle, from startup on.
+pub fn follow_x86sim_setting(state: &crate::SharedState) {
+    let state = state.clone();
+    let mut changes = state.host.settings.subscribe();
+    let enabled = |settings: &serde_json::Map<String, Value>| {
+        settings.get(X86SIM_SETTING) == Some(&Value::Bool(true))
+    };
+    tokio::spawn(async move {
+        let on = enabled(&state.host.settings.get());
+        state.devices.set_x86sim_enabled(on).await;
+        loop {
+            match changes.recv().await {
+                Ok(settings) => state.devices.set_x86sim_enabled(enabled(&settings)).await,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let on = enabled(&state.host.settings.get());
+                    state.devices.set_x86sim_enabled(on).await;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    });
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
@@ -181,8 +211,9 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl DeviceService {
-    /// The drivers this host can use. Apple simulators: x86sim on Linux x86_64 (zero-VM),
-    /// agent-device on macOS. Android: adb and the emulator everywhere.
+    /// The drivers this host can use. Apple simulators: x86sim on Linux x86_64 (zero-VM, off
+    /// until the Labs toggle turns it on), agent-device on macOS. Android: adb and the emulator
+    /// everywhere.
     pub fn new(state_dir: PathBuf) -> Self {
         let mut drivers = Vec::new();
         if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
@@ -205,6 +236,7 @@ impl DeviceService {
             platform: None,
         });
         let service = Self::with_drivers(drivers, state_dir);
+        service.x86sim_enabled.store(false, Ordering::Relaxed);
         // Sessions do not survive a restart, so neither do their launchers (the quickStart
         // promises this).
         let _ = std::fs::remove_dir_all(&service.targets_dir);
@@ -215,6 +247,7 @@ impl DeviceService {
         let (changed, _) = watch::channel(0);
         Self {
             drivers,
+            x86sim_enabled: AtomicBool::new(true),
             state: Mutex::default(),
             changed,
             live: Mutex::default(),
@@ -246,7 +279,7 @@ impl DeviceService {
         let mut devices: Vec<DeviceSummary> = Vec::new();
         let mut problems = Vec::new();
         let mut incomplete = Vec::new();
-        for driver in &self.drivers {
+        for driver in self.active_drivers() {
             match driver.backend.list().await {
                 Ok(found) => {
                     for device in found {
@@ -288,7 +321,7 @@ impl DeviceService {
     async fn platforms(&self) -> Vec<PlatformStatus> {
         let mut out = Vec::new();
         for platform in [Platform::Ios, Platform::Android] {
-            let driver = self.drivers.iter().find(|d| match d.kind {
+            let driver = self.active_drivers().find(|d| match d.kind {
                 BackendKind::Android => platform == Platform::Android,
                 _ => platform == Platform::Ios,
             });
@@ -296,9 +329,11 @@ impl DeviceService {
                 out.push(PlatformStatus {
                     platform,
                     available: false,
-                    reason: Some(
-                        "Apple simulators need Linux x86_64 (x86sim) or macOS with Xcode.".into(),
-                    ),
+                    reason: Some(if self.has_x86sim() {
+                        X86SIM_OFF.into()
+                    } else {
+                        "Apple simulators need macOS with Xcode.".into()
+                    }),
                     input_unavailable: None,
                 });
                 continue;
@@ -309,7 +344,62 @@ impl DeviceService {
     }
 
     fn driver(&self, kind: BackendKind) -> Option<&Driver> {
-        self.drivers.iter().find(|d| d.kind == kind)
+        self.active_drivers().find(|d| d.kind == kind)
+    }
+
+    fn active_drivers(&self) -> impl Iterator<Item = &Driver> {
+        let x86sim = self.x86sim_enabled.load(Ordering::Relaxed);
+        self.drivers
+            .iter()
+            .filter(move |d| x86sim || d.kind != BackendKind::X86Sim)
+    }
+
+    fn has_x86sim(&self) -> bool {
+        self.drivers.iter().any(|d| d.kind == BackendKind::X86Sim)
+    }
+
+    /// Applies the Labs toggle; a change re-lists, so x86sim devices appear or disappear at once.
+    /// Turning it off first shuts down x86sim's booted simulators and ends their sessions, since
+    /// nothing could reach them afterwards.
+    pub async fn set_x86sim_enabled(&self, on: bool) {
+        if !self.has_x86sim() || self.x86sim_enabled.load(Ordering::Relaxed) == on {
+            return;
+        }
+        if !on {
+            let x86sim = BackendKind::X86Sim.as_str();
+            let booted: Vec<String> = lock(&self.state)
+                .devices
+                .iter()
+                .filter(|d| d.backend == x86sim && d.booted)
+                .map(|d| d.id.clone())
+                .collect();
+            if let Some(driver) = self.driver(BackendKind::X86Sim) {
+                for id in &booted {
+                    let _ = driver.backend.shutdown(id).await;
+                }
+            }
+            let ended: Vec<DeviceSession> = {
+                let mut state = lock(&self.state);
+                let owned: Vec<String> = state
+                    .devices
+                    .iter()
+                    .filter(|d| d.backend == x86sim)
+                    .map(|d| d.id.clone())
+                    .collect();
+                let (ended, kept) = std::mem::take(&mut state.sessions)
+                    .into_iter()
+                    .partition(|s| owned.contains(&s.device_id));
+                state.sessions = kept;
+                self.bump(&mut state);
+                ended
+            };
+            for session in ended {
+                let name = tools::session_name(&session.thread_id, &session.device_id);
+                let _ = std::fs::remove_dir_all(self.targets_dir.join(name));
+            }
+        }
+        self.x86sim_enabled.store(on, Ordering::Relaxed);
+        self.refresh(true).await;
     }
 
     /// The device and the backend that owns it, listing again once if it is unknown (at most
@@ -326,12 +416,11 @@ impl DeviceService {
                 .cloned();
             if let Some(device) = found {
                 let kind: BackendKind = device.backend.parse().expect("backend names parse");
-                let backend = self
-                    .driver(kind)
-                    .expect("listed by a driver")
-                    .backend
-                    .clone();
-                return Ok((device, backend));
+                // The toggle can turn a driver off between listing and lookup.
+                if let Some(driver) = self.driver(kind) {
+                    return Ok((device, driver.backend.clone()));
+                }
+                return Err(DeviceError::NotFound(device_id.to_owned()));
             }
             if attempt == 0 && self.may_relist_for_unknown() {
                 self.refresh(false).await;
@@ -787,6 +876,49 @@ mod tests {
             detail: "detail".into(),
             fix: None,
         }
+    }
+
+    #[test]
+    fn x86sim_labs_toggle_hides_and_closes_its_simulators() {
+        let mut iphone = fake::booted("iphone");
+        iphone.platform = Platform::Ios;
+        let backend = Arc::new(fake::FakeBackend {
+            devices: vec![iphone],
+            ..Default::default()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let service = DeviceService::with_drivers(
+            vec![Driver {
+                kind: BackendKind::X86Sim,
+                backend,
+                platform: None,
+            }],
+            dir.path().to_owned(),
+        );
+        fake::block_on(async {
+            service.refresh(true).await;
+            service.open("thread-1", "iphone", false).await.unwrap();
+            assert_eq!(service.sessions().len(), 1);
+
+            service.set_x86sim_enabled(false).await;
+            assert!(service.devices().is_empty());
+            assert!(service.sessions().is_empty(), "its sessions end");
+            let ios = lock(&service.state)
+                .platforms
+                .iter()
+                .find(|p| p.platform == Platform::Ios)
+                .cloned()
+                .unwrap();
+            assert!(!ios.available);
+            assert_eq!(ios.reason.as_deref(), Some(X86SIM_OFF));
+            assert!(matches!(
+                service.open("thread-1", "iphone", false).await,
+                Err(DeviceError::NotFound(_))
+            ));
+
+            service.set_x86sim_enabled(true).await;
+            assert_eq!(service.devices().len(), 1, "back on, listed again");
+        });
     }
 
     #[test]
