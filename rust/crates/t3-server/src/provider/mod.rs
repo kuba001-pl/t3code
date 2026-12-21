@@ -58,6 +58,7 @@ mod native_fork;
 pub(crate) mod notification;
 pub mod opencode;
 pub mod opencode_adapter;
+pub mod opencode_graph;
 pub mod opencode_server;
 pub mod pi;
 pub mod pi_adapter;
@@ -1792,6 +1793,15 @@ impl Providers {
             .await
         {
             Some(answer) => answer,
+            None if let Some(matched) = self
+                .opencode
+                .await_background_tasks(&session, thread_id, task_ids, awaited, needs_user_action)
+                .await =>
+            {
+                let (tx, answer) = tokio::sync::oneshot::channel();
+                let _ = tx.send((matched, None));
+                answer
+            }
             // Other live sessions have no wait this port can mark.
             None if self.is_live(&session).await => return Err(("unsupported", None)),
             None => return Err(("unavailable", None)),

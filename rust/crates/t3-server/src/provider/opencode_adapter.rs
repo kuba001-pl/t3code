@@ -261,7 +261,7 @@ pub fn form_answer(form: &Value, answers: &Map<String, Value>) -> Value {
 }
 
 /// `textOf`.
-fn text_of(content: &Value) -> String {
+pub fn text_of(content: &Value) -> String {
     content
         .as_array()
         .into_iter()
@@ -529,7 +529,12 @@ fn tool_item(
 
 pub struct Ctx {
     pub thread_id: String,
-    pub run_id: String,
+    /// The run the turn belongs to; a subagent's turn has none.
+    pub run_id: Option<String>,
+    /// The run every event is recorded under: the turn's own, or for a subagent the root run's.
+    pub event_run_id: String,
+    /// Prefixes tool ids, since a model can repeat its parent's ids in a subagent.
+    pub scope: String,
     pub root_node_id: String,
     pub provider_thread_id: String,
     pub instance_id: String,
@@ -549,6 +554,20 @@ struct Tool {
     started_at: String,
 }
 
+/// The call of a shell that outlived its tool.
+#[derive(Clone)]
+pub struct ShellTool {
+    pub name: String,
+    pub input: Value,
+    pub started_at: String,
+}
+
+impl ShellTool {
+    pub fn command(&self) -> String {
+        record_string(&self.input, &["command"]).unwrap_or_else(|| "Shell command".to_owned())
+    }
+}
+
 struct Retry {
     retry: Value,
     failure: Value,
@@ -558,6 +577,10 @@ struct Retry {
 /// A request the turn showed (`PendingRequest`).
 #[derive(Clone)]
 pub struct Pending {
+    /// The OpenCode session that asked, which can be a subagent's.
+    pub session_id: String,
+    /// The turn that shows the request.
+    pub turn: u64,
     pub request: Value,
     pub item: Value,
     pub node: Value,
@@ -591,6 +614,15 @@ pub struct OcTurn {
     stored_nodes: HashMap<String, Value>,
     pub todo_plan_id: Option<String>,
     todo_started: Option<String>,
+    /// The last assistant text this turn completed.
+    pub answer: Option<String>,
+    /// The completed text no tool has followed yet: its block, text and start.
+    closing: Option<(Value, String, String)>,
+    compaction: Option<(String, String)>,
+    compactions: i64,
+    pub used_subagents: bool,
+    /// A reconnect dropped events, so steps may have ended unseen.
+    pub missed_events: bool,
 }
 
 impl OcTurn {
@@ -615,6 +647,12 @@ impl OcTurn {
             stored_nodes: HashMap::new(),
             todo_plan_id: None,
             todo_started: None,
+            answer: None,
+            closing: None,
+            compaction: None,
+            compactions: 0,
+            used_subagents: false,
+            missed_events: false,
         }
     }
 
@@ -627,7 +665,7 @@ impl OcTurn {
 
     pub fn event(&self, kind: &'static str, node_id: &str, payload: Value) -> Event {
         Event::new(&self.ctx.thread_id, kind, &now_iso(), payload)
-            .run(Some(&self.ctx.run_id))
+            .run(Some(&self.ctx.event_run_id))
             .node(Some(node_id))
             .driver(Some(DRIVER))
             .instance(Some(&self.ctx.instance_id))
@@ -670,7 +708,7 @@ impl OcTurn {
         )
     }
 
-    fn node(
+    pub fn node(
         &self,
         native_id: &str,
         kind: &str,
@@ -747,6 +785,7 @@ impl OcTurn {
         delta: Option<&str>,
         full: Option<&str>,
         completed: bool,
+        phase: Option<&str>,
     ) -> Vec<Event> {
         let native_id = format!(
             "{}:{kind}:{}",
@@ -779,6 +818,10 @@ impl OcTurn {
         }
         if text.is_empty() {
             return Vec::new();
+        }
+        if completed && kind == "text" {
+            self.answer = Some(text.clone());
+            self.closing = Some((data.clone(), text.clone(), started_at.clone()));
         }
         let status = if completed { "completed" } else { "running" };
         let completed_at = completed.then(|| now.clone());
@@ -832,6 +875,9 @@ impl OcTurn {
         item.insert("messageId".into(), json!(message_id));
         item.insert("text".into(), json!(text));
         item.insert("streaming".into(), json!(!completed));
+        if let Some(phase) = phase {
+            item.insert("phase".into(), json!(phase));
+        }
         events.push(self.event("turn-item.updated", &node_id, Value::Object(item)));
         events
     }
@@ -844,7 +890,10 @@ impl OcTurn {
     fn emit_todo(&mut self, todos: &Value) -> Vec<Event> {
         let plan_id = self
             .todo_plan_id
-            .get_or_insert_with(|| ids::plan(&self.ctx.thread_id, DRIVER, &self.ctx.run_id))
+            .get_or_insert_with(|| {
+                let run = self.ctx.run_id.as_deref().unwrap_or_default();
+                ids::plan(&self.ctx.thread_id, DRIVER, run)
+            })
             .clone();
         let native_id = format!("{}:todo:{}", self.ctx.session_id, self.provider_turn_id());
         let now = now_iso();
@@ -900,6 +949,7 @@ impl OcTurn {
         status: &str,
         output: Option<&str>,
         metadata: &Value,
+        native_task: Option<&str>,
     ) -> Vec<Event> {
         let Some(index) = self.tool_index(id) else {
             return Vec::new();
@@ -921,22 +971,207 @@ impl OcTurn {
         } else {
             status
         };
+        let native_id = format!("{}{id}", self.ctx.scope);
         let mut events = vec![self.node(
-            id,
+            &native_id,
             "tool_call",
             settled,
             &started_at,
             completed_at.as_deref(),
         )];
         let input = self.tools[index].1.input.clone();
-        let base = self.item_base(id, settled, &started_at, completed_at.as_deref(), &now);
-        let completed_metadata = if status == "completed" {
+        let mut base = self.item_base(
+            &native_id,
+            settled,
+            &started_at,
+            completed_at.as_deref(),
+            &now,
+        );
+        if let Some(task) = native_task {
+            base.insert("nativeItemRef".into(), native_ref(task, "strong"));
+        }
+        let completed_metadata = if status == "completed" || native_task.is_some() {
             metadata
         } else {
             &Value::Null
         };
         let item = tool_item(base, &name, &input, output, completed_metadata);
-        events.push(self.event("turn-item.updated", &ids::provider_node(DRIVER, id), item));
+        events.push(self.event(
+            "turn-item.updated",
+            &ids::provider_node(DRIVER, &native_id),
+            item,
+        ));
+        events
+    }
+
+    /// `emitShell` for a shell its tool left running: the tool's row under the shell's id.
+    pub fn emit_shell(
+        &mut self,
+        tool_id: &str,
+        tool: &ShellTool,
+        shell_id: &str,
+        status: &str,
+        output: &str,
+        exit: Option<i64>,
+    ) -> Vec<Event> {
+        self.tools.push((
+            tool_id.to_owned(),
+            Tool {
+                name: tool.name.clone(),
+                input: tool.input.clone(),
+                started_at: tool.started_at.clone(),
+            },
+        ));
+        let mut metadata = json!({"shellID": shell_id});
+        if let Some(exit) = exit {
+            metadata["exit"] = json!(exit);
+        }
+        let events = self.emit_tool(tool_id, status, Some(output), &metadata, Some(shell_id));
+        self.tools.retain(|(id, _)| id != tool_id);
+        self.stored(events)
+    }
+
+    /// The call of a tool still open, for the shell it leaves running.
+    pub fn take_shell_tool(&mut self, id: &str) -> Option<ShellTool> {
+        let index = self
+            .tool_index(id)
+            .filter(|index| self.tools[*index].1.name == "shell")?;
+        let tool = self.tools.remove(index).1;
+        Some(ShellTool {
+            name: tool.name,
+            input: tool.input,
+            started_at: tool.started_at,
+        })
+    }
+
+    /// `emitDeliveredReport`: the text a report follows is marked final so the reply cannot fold
+    /// it away, then the report shows as a notification.
+    pub fn delivered_report(&mut self, inbox_id: &str, notification: &Value) -> Vec<Event> {
+        let mut events = Vec::new();
+        if let Some((block, text, started_at)) = self.closing.take() {
+            let native_id = format!(
+                "{}:text:{}",
+                block["assistantMessageID"].as_str().unwrap_or_default(),
+                super::cursor_adapter::number(&block["ordinal"])
+            );
+            self.texts.push((
+                native_id,
+                Text {
+                    started_at,
+                    text: text.clone(),
+                    kind: "text",
+                    block: block.clone(),
+                },
+            ));
+            events.extend(self.emit_text(
+                &block,
+                "text",
+                None,
+                Some(&text),
+                true,
+                Some("final_answer"),
+            ));
+            self.closing = None;
+        }
+        let now = now_iso();
+        let mut item = self.item_base(inbox_id, "completed", &now, Some(&now), &now);
+        item.insert("nodeId".into(), json!(self.ctx.root_node_id));
+        item.insert("type".into(), json!("notification"));
+        if let Value::Object(fields) = notification {
+            item.extend(fields.clone());
+        }
+        let root = self.ctx.root_node_id.clone();
+        events.push(self.event("turn-item.updated", &root, Value::Object(item)));
+        self.stored(events)
+    }
+
+    /// `emitExternalPrompt`: a prompt another OpenCode client sent into this turn.
+    pub fn external_prompt(&mut self, inbox_id: &str, text: &str) -> Vec<Event> {
+        let now = now_iso();
+        let root = self.ctx.root_node_id.clone();
+        let message_id = ids::provider_message(DRIVER, inbox_id);
+        let mut item = self.item_base(inbox_id, "completed", &now, Some(&now), &now);
+        for (key, value) in [
+            ("nodeId", json!(root)),
+            ("createdBy", json!("user")),
+            ("creationSource", json!("provider")),
+            ("type", json!("user_message")),
+            ("messageId", json!(message_id)),
+            ("inputIntent", json!("turn_start")),
+            ("text", json!(text)),
+            ("attachments", json!([])),
+        ] {
+            item.insert(key.into(), value);
+        }
+        vec![
+            self.event(
+                "message.updated",
+                &root,
+                json!({
+                    "createdBy": "user",
+                    "creationSource": "provider",
+                    "id": message_id,
+                    "threadId": self.ctx.thread_id,
+                    "runId": self.ctx.run_id,
+                    "nodeId": root,
+                    "role": "user",
+                    "text": text,
+                    "attachments": [],
+                    "streaming": false,
+                    "createdAt": now,
+                    "updatedAt": now,
+                }),
+            ),
+            self.event("turn-item.updated", &root, Value::Object(item)),
+        ]
+    }
+
+    /// `emitCompaction`.
+    pub fn compaction_item(&mut self, status: &str, summary: Option<&str>) -> Vec<Event> {
+        let Some((native_id, started_at)) = self.compaction.clone() else {
+            return Vec::new();
+        };
+        let now = now_iso();
+        let completed_at = (status != "running").then_some(now.as_str());
+        let mut item = self.item_base(&native_id, status, &started_at, completed_at, &now);
+        let root = self.ctx.root_node_id.clone();
+        item.insert("nodeId".into(), json!(root));
+        item.insert("type".into(), json!("compaction"));
+        item.insert("driver".into(), json!(DRIVER));
+        item.insert(
+            "title".into(),
+            json!(match status {
+                "running" => "Compacting context",
+                "completed" => "Context compacted",
+                "failed" => "Compaction failed",
+                _ => "Compaction interrupted",
+            }),
+        );
+        if let Some(summary) = summary.filter(|summary| !summary.is_empty()) {
+            item.insert("summary".into(), json!(summary));
+        }
+        if status == "completed" {
+            // The step before it would otherwise settle the turn as its newest usage.
+            self.last_step = None;
+        }
+        if status != "running" {
+            self.compaction = None;
+        }
+        vec![self.event("turn-item.updated", &root, Value::Object(item))]
+    }
+
+    /// OpenCode sends nothing when a retry goes through; the provider's first output marks it.
+    pub fn recovered(&mut self, kind: &str) -> Vec<Event> {
+        if self.retry.is_none()
+            || !matches!(
+                kind,
+                "session.text.started" | "session.reasoning.started" | "session.tool.input.started"
+            )
+        {
+            return Vec::new();
+        }
+        let events = self.retry_item("completed", None);
+        self.retry = None;
         events
     }
 
@@ -1006,16 +1241,7 @@ impl OcTurn {
     pub fn on_event(&mut self, event: &Value) -> Vec<Event> {
         let kind = event["type"].as_str().unwrap_or_default();
         let data = &event["data"];
-        let mut events = Vec::new();
-        if self.retry.is_some()
-            && matches!(
-                kind,
-                "session.text.started" | "session.reasoning.started" | "session.tool.input.started"
-            )
-        {
-            events.extend(self.retry_item("completed", None));
-            self.retry = None;
-        }
+        let mut events = self.recovered(kind);
         match kind {
             "session.text.started"
             | "session.reasoning.started"
@@ -1035,9 +1261,11 @@ impl OcTurn {
                     data["delta"].as_str(),
                     data["text"].as_str(),
                     completed,
+                    None,
                 ));
             }
             "session.tool.input.started" => {
+                self.closing = None;
                 let name = data["name"].as_str().unwrap_or_default();
                 if name == "question" || name == "subagent" {
                     return self.stored(events);
@@ -1051,19 +1279,25 @@ impl OcTurn {
                         started_at: now_iso(),
                     },
                 ));
-                events.extend(self.emit_tool(&id, "running", None, &Value::Null));
+                events.extend(self.emit_tool(&id, "running", None, &Value::Null, None));
             }
             "session.tool.called" => {
                 let id = data["id"].as_str().unwrap_or_default().to_owned();
                 if let Some(index) = self.tool_index(&id) {
                     self.tools[index].1.input = data["input"].clone();
                 }
-                events.extend(self.emit_tool(&id, "running", None, &Value::Null));
+                events.extend(self.emit_tool(&id, "running", None, &Value::Null, None));
             }
             "session.tool.success" => {
                 let id = data["id"].as_str().unwrap_or_default().to_owned();
                 let output = text_of(&data["content"]);
-                events.extend(self.emit_tool(&id, "completed", Some(&output), &data["metadata"]));
+                events.extend(self.emit_tool(
+                    &id,
+                    "completed",
+                    Some(&output),
+                    &data["metadata"],
+                    None,
+                ));
                 if let Some(index) = self.tool_index(&id) {
                     self.tools.remove(index);
                 }
@@ -1076,11 +1310,31 @@ impl OcTurn {
                     "failed"
                 };
                 let message = data["error"]["message"].as_str().map(str::to_owned);
-                events.extend(self.emit_tool(&id, status, message.as_deref(), &data["metadata"]));
+                events.extend(self.emit_tool(
+                    &id,
+                    status,
+                    message.as_deref(),
+                    &data["metadata"],
+                    None,
+                ));
                 if let Some(index) = self.tool_index(&id) {
                     self.tools.remove(index);
                 }
             }
+            "session.compaction.started" => {
+                let native_id = format!(
+                    "{}:compaction:{}",
+                    self.provider_turn_id(),
+                    self.compactions
+                );
+                self.compactions += 1;
+                self.compaction = Some((native_id, now_iso()));
+                events.extend(self.compaction_item("running", None));
+            }
+            "session.compaction.ended" => {
+                events.extend(self.compaction_item("completed", data["text"].as_str()));
+            }
+            "session.compaction.failed" => events.extend(self.compaction_item("failed", None)),
             "session.step.started" => {
                 self.started_steps += 1;
                 let model = format!(
@@ -1135,15 +1389,125 @@ impl OcTurn {
         self.stored(events)
     }
 
+    /// `backfill`'s retry: the newest assistant message says whether one is pending or went through.
+    pub fn backfill_retry(&mut self, assistant: &Value, now_ms: f64) -> Vec<Event> {
+        let retry = &assistant["retry"];
+        if retry.is_object() {
+            let attempt = retry["attempt"].as_i64().unwrap_or(1);
+            let delay = retry["at"].as_f64().unwrap_or(now_ms) - now_ms;
+            let started_at = self
+                .retry
+                .as_ref()
+                .map_or_else(now_iso, |retry| retry.started_at.clone());
+            self.retry = Some(Retry {
+                retry: json!({"attempt": (attempt - 1).max(1), "maxAttempts": null,
+                    "retryDelayMs": delay.trunc().max(0.0) as i64}),
+                failure: error_failure(&retry["error"], Some(true)),
+                started_at,
+            });
+            return self.retry_item("running", None);
+        }
+        let answered = assistant["error"].is_null()
+            && assistant["content"]
+                .as_array()
+                .is_some_and(|content| !content.is_empty());
+        if self.retry.is_none() || !answered {
+            return Vec::new();
+        }
+        let events = self.retry_item("completed", None);
+        self.retry = None;
+        events
+    }
+
+    /// `backfill` for one assistant message of the history a reconnect reads.
+    pub fn backfill_message(&mut self, message: &Value) -> Vec<Event> {
+        let mut events = Vec::new();
+        let content = message["content"].as_array().cloned().unwrap_or_default();
+        let (mut texts, mut reasonings) = (0, 0);
+        for (index, part) in content.iter().enumerate() {
+            let kind = match part["type"].as_str() {
+                Some("text") => "text",
+                Some("reasoning") => "reasoning",
+                Some("tool") => {
+                    events.extend(self.backfill_tool(part));
+                    continue;
+                }
+                _ => continue,
+            };
+            let count = if kind == "text" {
+                &mut texts
+            } else {
+                &mut reasonings
+            };
+            let block = json!({"assistantMessageID": message["id"], "ordinal": *count});
+            *count += 1;
+            let saved = part["text"].as_str().unwrap_or_default();
+            // OpenCode saves a block's text only when the block ends, so the last block of a
+            // response still streaming stays open and keeps the text that already arrived.
+            let open = message["time"]["streamed"].is_null() && index + 1 == content.len();
+            let native_id = format!(
+                "{}:{kind}:{}",
+                message["id"].as_str().unwrap_or_default(),
+                super::cursor_adapter::number(&block["ordinal"])
+            );
+            let arrived = self
+                .texts
+                .iter()
+                .find(|(id, _)| *id == native_id)
+                .map(|(_, text)| text.text.clone())
+                .unwrap_or_default();
+            let text = if open && !saved.starts_with(arrived.as_str()) {
+                arrived
+            } else {
+                saved.to_owned()
+            };
+            events.extend(self.emit_text(&block, kind, None, Some(&text), !open, None));
+        }
+        self.stored(events)
+    }
+
+    fn backfill_tool(&mut self, part: &Value) -> Vec<Event> {
+        self.closing = None;
+        let id = part["id"].as_str().unwrap_or_default().to_owned();
+        if self.tool_index(&id).is_none() {
+            self.tools.push((
+                id.clone(),
+                Tool {
+                    name: part["name"].as_str().unwrap_or_default().to_owned(),
+                    input: json!({}),
+                    started_at: now_iso(),
+                },
+            ));
+        }
+        let state = &part["state"];
+        if state["input"].is_object()
+            && let Some(index) = self.tool_index(&id)
+        {
+            self.tools[index].1.input = state["input"].clone();
+        }
+        let (status, output) = match state["status"].as_str() {
+            Some("completed") => ("completed", Some(text_of(&state["content"]))),
+            Some("error") => (
+                "failed",
+                state["error"]["message"].as_str().map(str::to_owned),
+            ),
+            _ => return self.emit_tool(&id, "running", None, &Value::Null, None),
+        };
+        let events = self.emit_tool(&id, status, output.as_deref(), &state["metadata"], None);
+        self.tools.retain(|(tool, _)| *tool != id);
+        events
+    }
+
     /// `turnTokenUsage`.
     fn turn_token_usage(&self, status: &str) -> Value {
-        let models = (!self.models.is_empty() && self.steps <= self.started_steps)
-            .then(|| json!(self.models));
+        let models =
+            (!self.models.is_empty() && !self.missed_events && self.steps <= self.started_steps)
+                .then(|| json!(self.models));
         let mut usage = Map::new();
         if self.steps == 0 {
             usage.insert("usageScope".into(), json!("main_agent"));
             usage.insert("usageStatus".into(), json!("unavailable"));
-            usage.insert("hasSubagents".into(), json!(false));
+            usage.insert("hasSubagents".into(), json!(self.used_subagents));
             if let Some(models) = models {
                 usage.insert("models".into(), models);
             }
@@ -1153,7 +1517,8 @@ impl OcTurn {
             usage.insert("models".into(), models);
         }
         usage.insert("usageScope".into(), json!("main_agent"));
-        let complete = status == "completed" && self.steps >= self.started_steps;
+        let complete =
+            status == "completed" && !self.missed_events && self.steps >= self.started_steps;
         usage.insert(
             "usageStatus".into(),
             json!(if complete { "complete" } else { "partial" }),
@@ -1163,30 +1528,24 @@ impl OcTurn {
         usage.insert("cacheCreationTokens".into(), json!(self.usage[2]));
         usage.insert("outputTokens".into(), json!(self.usage[3]));
         usage.insert("reasoningTokens".into(), json!(self.usage[4]));
-        usage.insert("hasSubagents".into(), json!(false));
+        usage.insert("hasSubagents".into(), json!(self.used_subagents));
         Value::Object(usage)
     }
 
-    /// `finishTurn` before the session and thread settle: open texts and tools close, the retry
-    /// row settles, and the provider turn reaches its terminal status.
-    pub fn finish(
-        &mut self,
-        status: &str,
-        failure: Option<&Value>,
-        prompt_dropped: bool,
-    ) -> (Vec<Event>, Event) {
+    /// `finishTurn`: open texts and tools close with the turn.
+    pub fn close_items(&mut self, status: &str) -> Vec<Event> {
         let mut events = Vec::new();
-        let texts: Vec<(String, Text)> = std::mem::take(&mut self.texts);
-        for (_, text) in texts {
-            let block = text.block.clone();
-            let kind = text.kind;
-            self.texts.push((String::new(), text));
-            let full = self
-                .texts
-                .pop()
-                .map(|(_, text)| text.text)
-                .unwrap_or_default();
-            events.extend(self.emit_text(&block, kind, None, Some(&full), true));
+        for (_, text) in std::mem::take(&mut self.texts) {
+            let (block, kind, full) = (text.block.clone(), text.kind, text.text.clone());
+            self.texts.push((
+                format!(
+                    "{}:{kind}:{}",
+                    block["assistantMessageID"].as_str().unwrap_or_default(),
+                    super::cursor_adapter::number(&block["ordinal"])
+                ),
+                text,
+            ));
+            events.extend(self.emit_text(&block, kind, None, Some(&full), true, None));
         }
         let tool_status = if status == "completed" {
             "completed"
@@ -1195,9 +1554,29 @@ impl OcTurn {
         };
         let ids: Vec<String> = self.tools.iter().map(|(id, _)| id.clone()).collect();
         for id in ids {
-            events.extend(self.emit_tool(&id, tool_status, None, &Value::Null));
+            events.extend(self.emit_tool(&id, tool_status, None, &Value::Null, None));
         }
         self.tools.clear();
+        self.stored(events)
+    }
+
+    /// `finishTurn`: the compaction and retry rows settle and the provider turn reaches its
+    /// terminal status.
+    pub fn settle(
+        &mut self,
+        status: &str,
+        failure: Option<&Value>,
+        prompt_dropped: bool,
+    ) -> Vec<Event> {
+        let last_step = self.last_step.clone();
+        let mut events = self.compaction_item(
+            if status == "failed" {
+                "failed"
+            } else {
+                "interrupted"
+            },
+            None,
+        );
         events.extend(self.retry_item(status, failure));
         let completed_at = now_iso();
         let mut turn = self.provider_turn.clone();
@@ -1207,12 +1586,12 @@ impl OcTurn {
             turn["promptDropped"] = json!(true);
         }
         turn["turnTokenUsage"] = self.turn_token_usage(status);
-        if let Some(step) = self.last_step.clone() {
+        if let Some(step) = last_step {
             turn["tokenUsage"] = self.step_usage(&step, &completed_at);
         }
         self.provider_turn = turn.clone();
-        let terminal = self.event("provider-turn.updated", &self.ctx.root_node_id, turn);
-        (self.stored(events), terminal)
+        events.push(self.event("provider-turn.updated", &self.ctx.root_node_id, turn));
+        events
     }
 
     /// The failure row the orchestrator writes for a failed turn (`makeProviderFailureTurnItem`).
@@ -1336,6 +1715,8 @@ impl OcTurn {
         ];
         (
             Pending {
+                session_id: String::new(),
+                turn: 0,
                 request,
                 item,
                 node,
