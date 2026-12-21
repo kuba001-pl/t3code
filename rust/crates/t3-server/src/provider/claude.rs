@@ -1429,7 +1429,8 @@ pub(crate) async fn start_turn(
         thread["nativeMetadata"]["forkHeadMessageId"] = fork_head;
     }
     thread["goal"] = Value::Null;
-    thread["pendingBackgroundTasks"] = turn.subagents.roster.published();
+    let stored = thread["pendingBackgroundTasks"].take();
+    thread["pendingBackgroundTasks"] = turn.subagents.roster.published_over(&stored);
     thread["updatedAt"] = json!(crate::time::now_iso());
     let thread = crate::orchestration::commands::canonical_provider_thread(thread);
     turn.provider_thread = thread.clone();
@@ -1744,6 +1745,7 @@ async fn run_turn(
             if wake.ends {
                 break ("completed", None, None);
             }
+            writer.emit(vec![turn.current_thread()]);
         }
         turn.idle_frame = !wake.frames.is_empty();
         let silence = turn.silence_deadline();

@@ -68,6 +68,23 @@ impl Roster {
         Value::Array(tasks)
     }
 
+    /// The published list at a turn's start, whose entries keep the run the store gave them.
+    pub fn published_over(&mut self, stored: &Value) -> Value {
+        self.published();
+        for task in &mut self.last_published {
+            let run = stored
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|known| known["taskId"] == task["taskId"])
+                .and_then(|known| known.get("runId"));
+            if let Some(run) = run {
+                task["runId"] = run.clone();
+            }
+        }
+        Value::Array(self.last_published.clone())
+    }
+
     /// `claudePendingBackgroundTasksFromRoster` for one entry.
     fn flagged(&self, task: &Value) -> Value {
         let id = task["taskId"].as_str().unwrap_or_default();
@@ -625,6 +642,14 @@ impl ClaudeTurn {
             return Vec::new();
         }
         self.roster_update()
+    }
+
+    /// The provider thread as last published (`persistAttachmentBudget`).
+    pub(crate) fn current_thread(&mut self) -> Event {
+        self.provider_thread["updatedAt"] = json!(now_iso());
+        let root = self.ctx.root_node_id.clone();
+        let thread = self.provider_thread.clone();
+        self.event("provider-thread.updated", Some(&root), thread)
     }
 
     /// `emitRosterUpdate`: the provider thread with the roster as it is now.
