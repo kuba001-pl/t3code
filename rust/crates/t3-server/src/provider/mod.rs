@@ -199,6 +199,10 @@ struct Session {
     elicitations: Arc<std::sync::atomic::AtomicUsize>,
     /// `acpSupportsImagePrompts`: the agent negotiated `promptCapabilities.image`.
     image_prompts: bool,
+    /// `acceptsHttpMcpServers`: the agent advertised HTTP MCP servers.
+    accepts_http_mcp: bool,
+    /// The user's HTTP servers last said to be skipped (`noticedSkippedMcpServers`).
+    skipped_mcp_notice: Mutex<String>,
     /// Force stop killed the agent: its turn waits for the force stop's settlement instead of
     /// failing the run.
     force_stopped: AtomicBool,
@@ -1387,6 +1391,8 @@ impl Providers {
             can_close: !initialize["agentCapabilities"]["sessionCapabilities"]["close"].is_null(),
             elicitations: Arc::default(),
             image_prompts: initialize["agentCapabilities"]["promptCapabilities"]["image"] == true,
+            accepts_http_mcp: initialize["agentCapabilities"]["mcpCapabilities"]["http"] == true,
+            skipped_mcp_notice: Mutex::new(String::new()),
             force_stopped: AtomicBool::new(false),
             gone: AtomicBool::new(false),
             released: tokio::sync::watch::channel(false).0,
@@ -2631,6 +2637,50 @@ struct AcpPrompt {
     notes: Option<String>,
 }
 
+/// `emitSkippedMcpServersNotice`: an agent that does not accept HTTP leaves the user's unbridged
+/// HTTP servers out; said once per native session, and again when the skipped set changes.
+fn skipped_mcp_servers_notice(
+    providers: &Providers,
+    session: &Session,
+    turn: &AcpTurn,
+) -> Option<Event> {
+    if session.accepts_http_mcp {
+        return None;
+    }
+    let names: Vec<String> = providers
+        .mcp
+        .read(&session.thread_id)
+        .map(|config| {
+            config
+                .tools
+                .servers
+                .iter()
+                .filter(|server| {
+                    server["transport"]["type"] == "http"
+                        && !acp_flavor::gateway_routed(server, &config.endpoint)
+                })
+                .filter_map(|server| server["name"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let key = names.join("\n");
+    {
+        let mut noticed = lock(&session.skipped_mcp_notice);
+        if *noticed == key {
+            return None;
+        }
+        noticed.clone_from(&key);
+    }
+    if names.is_empty() {
+        return None;
+    }
+    Some(turn.notice(
+        "warning",
+        &format!("MCP servers skipped: {}", names.join(", ")),
+        "This agent does not accept MCP servers that connect over HTTP, so T3 Code left them out of this session. Local command servers and signed-in servers routed through the Labs MCP gateway still work.",
+    ))
+}
+
 async fn run_turn(
     providers: Arc<Providers>,
     session: Arc<Session>,
@@ -2646,6 +2696,9 @@ async fn run_turn(
     let mut turn = AcpTurn::new(start.ctx.clone()).with_elicitations(session.elicitations.clone());
     let client = session.client.clone();
     let native_id = session.native_id();
+    if let Some(notice) = skipped_mcp_servers_notice(&providers, &session, &turn) {
+        emit(vec![notice]);
+    }
     let prompt_params = json!({"sessionId": native_id, "prompt": prompt_parts.blocks});
     // Its answer arrives on `inbound` after every update the agent sent before it.
     let prompt = client

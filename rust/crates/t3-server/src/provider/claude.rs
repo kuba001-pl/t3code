@@ -230,16 +230,44 @@ const MCP_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// T3 Code's own MCP server for a thread, as the `mcp_set_servers` control request carries it.
 /// It goes over stdin so the credential stays out of argv and inherited environments.
+/// The user's servers come first (`claudeUserMcpServers`); they are not pre-approved.
 fn t3_mcp_servers(session: Option<&McpProviderSessionConfig>) -> Option<Value> {
+    use crate::host::agent_tools::variable_record;
     let session = session?;
-    Some(json!({
-        "t3-code": {
+    let mut servers = Map::new();
+    for server in &session.tools.servers {
+        let transport = &server["transport"];
+        let entry = if transport["type"] == "stdio" {
+            json!({"type": "stdio", "command": transport["command"], "args": transport["args"],
+                "env": variable_record(&transport["env"])})
+        } else {
+            let mut entry = json!({"type": "http", "url": transport["url"],
+                "headers": variable_record(&transport["headers"])});
+            // The CLI reads a pre-registered OAuth client from `oauth`.
+            if let Some(oauth) = transport.get("oauth").filter(|o| o.is_object()) {
+                let mut client = json!({"clientId": oauth["clientId"]});
+                if let Some(secret) = oauth["clientSecret"]["value"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
+                    client["clientSecret"] = json!(secret);
+                }
+                entry["oauth"] = client;
+            }
+            entry
+        };
+        servers.insert(server["name"].as_str().unwrap_or_default().to_owned(), entry);
+    }
+    servers.insert(
+        "t3-code".into(),
+        json!({
             "type": "http",
             "url": session.endpoint,
             "headers": {"Authorization": session.authorization_header},
             "timeout": T3_MCP_TOOL_TIMEOUT_MS,
-        },
-    }))
+        }),
+    );
+    Some(Value::Object(servers))
 }
 
 /// The id Claude Code is given for the selected model (`compileClaudeModelSelection().apiModelId`).
