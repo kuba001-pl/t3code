@@ -69,7 +69,8 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
         | "orchestration.searchThreads" => (READ, Kind::Unary),
         "orchestration.subscribeShell"
         | "orchestration.subscribeThread"
-        | "orchestration.subscribePromptSuggestion" => (READ, Kind::Stream),
+        | "orchestration.subscribePromptSuggestion"
+        | "orchestration.subscribeCommandOutput" => (READ, Kind::Stream),
         "orchestration.dispatchCommand"
         | "orchestration.launchThread"
         | "orchestration.forceStopThread"
@@ -406,6 +407,26 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
                 .subscribe(providers.engine().clone(), thread_id.to_owned())
                 .await;
             Reply::Live(vec![first], changes)
+        }
+        "orchestration.subscribeCommandOutput" => {
+            let field = |key: &str| {
+                payload
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.trim().is_empty())
+                    .map(str::to_owned)
+            };
+            let (Some(thread_id), Some(item_id)) = (field("threadId"), field("itemId")) else {
+                return Reply::Exit(die(
+                    "Expected { readonly threadId: ThreadId; readonly itemId: TurnItemId }",
+                ));
+            };
+            let providers = &state.orchestrator.providers;
+            let (frames, exit) =
+                providers
+                    .command_output
+                    .subscribe(providers.engine().clone(), thread_id, item_id);
+            Reply::FeedThenExit(frames, exit)
         }
         "orchestration.getTurnDiff" | "orchestration.getFullThreadDiff" => {
             turn_diff(state, tag, &payload).await
@@ -801,6 +822,26 @@ async fn get_thread_projection(state: &SharedState, payload: Value) -> Reply {
 fn dispatch_error(command: &Value, error: &CommitError) -> Value {
     let command_id = command.get("commandId").cloned().unwrap_or(Value::Null);
     let command_type = command.get("type").cloned().unwrap_or(Value::Null);
+    // Most commands load their thread's projection first (`loadProjectionForCommand`), so a
+    // missing thread fails as that read, not as a dispatch refusal.
+    if let CommitError::Refused(refusal) = error
+        && let Some(thread_id) = command.get("threadId").and_then(Value::as_str)
+        && refusal.0 == format!("Thread {thread_id} was not found.")
+    {
+        let missing = format!("No orchestration projection exists for thread {thread_id}.");
+        return json!({
+            "_tag": "OrchestrationV2DispatchCommandError",
+            "commandId": command_id,
+            "commandType": command_type,
+            "message": missing,
+            "detail": missing,
+            "cause": {
+                "name": "OrchestratorProjectionError",
+                "message": format!("Failed to load orchestration projection for thread {thread_id}."),
+                "cause": {"name": "ProjectionStoreThreadNotFoundError", "message": missing},
+            },
+        });
+    }
     let mut wire = json!({
         "_tag": "OrchestrationV2DispatchCommandError",
         "commandId": command_id,

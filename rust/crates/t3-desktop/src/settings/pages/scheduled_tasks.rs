@@ -13,11 +13,11 @@ use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
 use crate::ui::icon;
 
-const KEY: &str = "scheduled-tasks";
+pub(super) const KEY: &str = "scheduled-tasks";
 const BUSY: &str = "scheduled-busy";
 
 /// `TASK_TEMPLATES`: icon, badge, title, description.
-const TEMPLATES: [(&str, &str, &str, &str); 3] = [
+pub(super) const TEMPLATES: [(&str, &str, &str, &str); 3] = [
     (
         "package",
         "Daily at 02:00",
@@ -71,7 +71,9 @@ pub fn page(
         theme,
     )
     .text_color(theme.muted_foreground)
-    .opacity(0.64)
+    .on_click(cx.listener(|this, _, _, cx| {
+        super::scheduled_editor::open(this, None, None, cx);
+    }))
     .into_any_element();
     let mut body = div().flex().flex_col().gap_8();
     match view.loaded(KEY) {
@@ -112,8 +114,17 @@ pub fn page(
                         "Start from an example",
                         TEMPLATES
                             .iter()
-                            .map(|(icon_name, badge, title, description)| {
-                                template_tile(icon_name, badge, title, description, theme)
+                            .enumerate()
+                            .map(|(index, (icon_name, badge, title, description))| {
+                                template_tile(
+                                    index,
+                                    icon_name,
+                                    badge,
+                                    title,
+                                    description,
+                                    theme,
+                                    cx,
+                                )
                             })
                             .collect(),
                         theme,
@@ -129,10 +140,10 @@ pub fn page(
                         theme,
                     ));
             } else {
-                let zone = zone_label(value["timeZone"].as_str());
+                let zone = value["timeZone"].as_str();
                 let rows = tasks
                     .iter()
-                    .map(|task| task_row(view, task, zone.as_deref(), theme, cx))
+                    .map(|task| task_row(view, task, zone, theme, cx))
                     .collect();
                 body = body.child(widgets::group(rows, theme));
             }
@@ -298,11 +309,13 @@ fn tile(
 
 /// A template tile: icon and schedule badge on top, then a "Use template" ghost button.
 fn template_tile(
+    index: usize,
     icon_name: &'static str,
     badge: &'static str,
     title: &'static str,
     description: &'static str,
     theme: &Theme,
+    cx: &mut Context<SettingsView>,
 ) -> AnyElement {
     let [heading, text] = tile_text(description, theme);
     let (badge_fg, badge_bg) = if theme.is_dark() {
@@ -332,15 +345,17 @@ fn template_tile(
                     24.,
                     theme,
                 )
-                .opacity(0.64)
-                .child(icon("arrow-right", px(14.), theme.muted_foreground)),
+                .child(icon("arrow-right", px(14.), theme.foreground))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    super::scheduled_editor::open(this, None, Some(index), cx);
+                })),
             ),
         )
         .into_any_element()
 }
 
 /// `Badge` at its default size: 18px, `px-[3px]` inside a 1px transparent border, text-xs.
-fn badge_label(label: impl Into<SharedString>, color: Hsla, bg: Hsla) -> gpui_kit::Div {
+pub(super) fn badge_label(label: impl Into<SharedString>, color: Hsla, bg: Hsla) -> gpui_kit::Div {
     div()
         .flex()
         .flex_none()
@@ -424,36 +439,47 @@ fn time_of_day(text: &str) -> String {
         };
         format!("{hour}:{minutes:02} {suffix}")
     } else {
-        format!("{hours:02}:{minutes:02}")
+        format!("{hours}:{minutes:02}")
     }
 }
 
-/// `scheduleTimeZoneLabel` for the server's zone: "UTC", or its GMT offset when the server runs
-/// in this machine's zone (CLDR's names, "Poland Time" or "EST", are not available here).
-fn zone_label(time_zone: Option<&str>) -> Option<String> {
+/// ICU's en-US names per IANA zone, generated with `Intl.DateTimeFormat`: zone, `shortGeneric`,
+/// `short` in January and July, and the UTC offsets in minutes then.
+const TIME_ZONES: &str = include_str!("time_zones.tsv");
+
+/// `scheduleTimeZoneLabel`: "UTC", the instant's short name when there is a run time ("GMT+1",
+/// "EDT"), else the generic one ("Poland Time", "ET").
+pub(super) fn zone_label(time_zone: Option<&str>, run_at: Option<&str>) -> Option<String> {
     let zone = time_zone?;
     if matches!(zone, "Etc/UTC" | "UTC" | "GMT") {
         return Some("UTC".into());
     }
-    let local = std::fs::read_link("/etc/localtime").ok()?;
-    if !local
-        .to_string_lossy()
-        .ends_with(&format!("zoneinfo/{zone}"))
-    {
+    let row = TIME_ZONES
+        .lines()
+        .find(|line| line.split('\t').next() == Some(zone))?;
+    let fields: Vec<&str> = row.split('\t').collect();
+    let [_, generic, january, july, _, july_offset] = fields[..] else {
         return None;
-    }
-    let offset = crate::time::local_offset();
-    let (sign, offset) = if offset < 0 {
-        ('-', -offset)
-    } else {
-        ('+', offset)
     };
-    let (hours, minutes) = (offset / 3600, offset % 3600 / 60);
-    Some(match (hours, minutes) {
-        (0, 0) => "GMT".into(),
-        (hours, 0) => format!("GMT{sign}{hours}"),
-        (hours, minutes) => format!("GMT{sign}{hours}:{minutes:02}"),
-    })
+    let Some(run_at) = run_at.and_then(crate::time::parse_iso) else {
+        return Some(generic.to_owned());
+    };
+    if january == july {
+        return Some(january.to_owned());
+    }
+    // Without the zone's rules, the season decides: this machine's offset when the server shares
+    // its zone, else the run's month (April to October is the July side).
+    let local = std::fs::read_link("/etc/localtime").is_ok_and(|path| {
+        path.to_string_lossy()
+            .ends_with(&format!("zoneinfo/{zone}"))
+    });
+    let summer = if local {
+        july_offset.parse::<i64>().ok() == Some(crate::time::local_offset() / 60)
+    } else {
+        let (_, month, _) = crate::time::civil_from_days(run_at.div_euclid(86_400));
+        (4..=10).contains(&month)
+    };
+    Some(if summer { july } else { january }.to_owned())
 }
 
 /// `scheduleLabel`.
@@ -608,7 +634,10 @@ fn task_row(
         .gap_2()
         .child(format!(
             "{} · {state}",
-            schedule_label(&task["schedule"], zone)
+            schedule_label(
+                &task["schedule"],
+                zone_label(zone, task["nextRunAt"].as_str()).as_deref()
+            )
         ))
         .children(status_badge.map(|(label, fg, bg)| badge_label(label, fg, bg)))
         .children(task["lastRunError"].as_str().map(|error| {
@@ -643,7 +672,13 @@ fn task_row(
                         this.open_menu = None;
                         cx.notify();
                     }))
-                    .child(item("edit", "pencil", "Edit").opacity(0.64))
+                    .child(item("edit", "pencil", "Edit").on_click(cx.listener({
+                        let task = task.clone();
+                        move |this, _, _, cx| {
+                            this.open_menu = None;
+                            super::scheduled_editor::open(this, Some(task.clone()), None, cx);
+                        }
+                    })))
                     .when(!webhook, |menu| {
                         menu.child(item("run", "play", "Run now").on_click(cx.listener(
                             move |this, _, _, cx| {
@@ -652,7 +687,15 @@ fn task_row(
                         )))
                     })
                     .when(webhook, |menu| {
-                        menu.child(item("deliveries", "inbox", "Deliveries").opacity(0.64))
+                        menu.child(
+                            item("deliveries", "inbox", "Deliveries").on_click(cx.listener({
+                                let task = task.clone();
+                                move |this, _, _, cx| {
+                                    this.open_menu = None;
+                                    super::scheduled_deliveries::open(this, task.clone(), cx);
+                                }
+                            })),
+                        )
                     })
                     .child(div().mx_1().my_1().h(px(1.)).bg(theme.border))
                     .child(item("delete", "trash-2", "Delete").on_click(cx.listener(

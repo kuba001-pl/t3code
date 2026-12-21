@@ -17,6 +17,7 @@ pub mod attachments;
 pub(crate) mod auth;
 pub(crate) mod auth_flow;
 pub mod child;
+pub mod command_output;
 pub mod document_text;
 mod rollback;
 pub use rollback::RollbackTarget;
@@ -277,6 +278,8 @@ pub struct Providers {
     pub(crate) starts: start_cancel::Starts,
     /// Wake runs adapters ask for, dispatched by the orchestrator.
     pub(crate) continuations: continuations::Continuations,
+    /// Live command output for expanded rows (`orchestration.subscribeCommandOutput`).
+    pub command_output: Arc<command_output::CommandOutputHub>,
 }
 
 /// The steering message `providerTurnControl.steer` hands an adapter
@@ -676,11 +679,14 @@ impl Providers {
     pub fn new(engine: Arc<Engine>) -> Self {
         let status = status::Status::new(engine.config.clone());
         // The first probe round runs in the background, like `ProviderRegistry` at startup.
+        let command_output = Arc::new(command_output::CommandOutputHub::default());
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let probing = status.clone();
             runtime.spawn(async move {
                 probing.refresh_initial().await;
             });
+            let _guard = runtime.enter();
+            command_output.release_settled(&engine);
         }
         Self {
             engine,
@@ -699,6 +705,7 @@ impl Providers {
             auth: auth::AuthControllers::default(),
             starts: start_cancel::Starts::default(),
             continuations: continuations::Continuations::default(),
+            command_output,
         }
     }
 

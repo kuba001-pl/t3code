@@ -44,7 +44,7 @@ pub fn capabilities() -> Value {
             "supportsInterrupt": true, "supportsNativeResume": true, "supportsActiveSteering": true,
             "activeSteeringDuringCompaction": true, "supportsSteeringByInterruptRestart": true,
             "supportsQueuedMessages": true, "terminalStatusQuality": "strong"},
-        "streaming": {"streamsAssistantText": true, "streamsReasoning": true, "streamsToolOutput": false,
+        "streaming": {"streamsAssistantText": true, "streamsReasoning": true, "streamsToolOutput": true,
             "streamsPlanText": true, "emitsMessageCompleted": true},
         "tools": {"exposesToolItemIds": true, "emitsToolStarted": true, "emitsToolCompleted": true,
             "emitsToolOutput": true, "supportsMcpTools": true, "supportsDynamicToolCallbacks": false},
@@ -225,6 +225,9 @@ pub struct CodexSession {
     payload: Mutex<Value>,
     /// Inbound traffic routed by native thread id.
     routes: Mutex<HashMap<String, mpsc::UnboundedSender<Inbound>>>,
+    /// Requests from subagent turns that outlived their root turn, by runtime request id, with
+    /// the child turn that asked.
+    late_pending: Mutex<HashMap<String, (Pending, String)>>,
     /// App threads attached to this session, in attach order (`attachedThreadIds`).
     bound: Mutex<Vec<String>>,
     phase: Mutex<PhaseState>,
@@ -451,6 +454,35 @@ impl CodexSession {
     }
 
     /// Forgets a reverted thread's token usage baseline.
+    /// Live output bypasses persistence (`command_output.delta`); background commands stream
+    /// after their turn settled too. `root_thread` is the running root turn's app thread.
+    fn output_delta(&self, providers: &Providers, params: &Value, root_thread: Option<&str>) {
+        let turn = params["turnId"].as_str().unwrap_or_default();
+        let thread = self.turn_thread(turn).or_else(|| {
+            root_thread
+                .filter(|_| !lock(&self.subagents).turns.contains_key(turn))
+                .map(str::to_owned)
+        });
+        if let (Some(thread), Some(item), Some(delta)) =
+            (thread, params["itemId"].as_str(), params["delta"].as_str())
+        {
+            providers
+                .command_output
+                .append(&thread, &codex_adapter::turn_item_id(item), delta);
+        }
+    }
+
+    /// The app thread a live or settled native turn projects into.
+    fn turn_thread(&self, native_turn_id: &str) -> Option<String> {
+        if let Some(child) = lock(&self.subagents).turns.get(native_turn_id) {
+            return Some(child.turn.ctx.thread_id.clone());
+        }
+        lock(&self.last_roots)
+            .values()
+            .find(|(root, ..)| root.native_turn_id == native_turn_id)
+            .map(|(root, ..)| root.thread_id.clone())
+    }
+
     pub(crate) fn forget_usage(&self, native_thread_id: &str) {
         lock(&self.usage).remove(native_thread_id);
     }
@@ -616,6 +648,15 @@ impl Sessions {
             return Ok(false);
         };
         let turns: Vec<Arc<ActiveTurn>> = lock(&session.turns).values().cloned().collect();
+        let late = lock(&session.late_pending).remove(request_id);
+        if let Some((pending, _)) = late {
+            let result = codex_adapter::answer_result(&pending, decision, answers);
+            session
+                .client
+                .respond(pending.transport_id.clone(), result)
+                .await?;
+            return Ok(true);
+        }
         for turn in turns {
             let pending = lock(&turn.pending).remove(request_id);
             if let Some(pending) = pending {
@@ -765,6 +806,7 @@ pub(crate) async fn open_session(
             "lastError": null,
         })),
         routes: Mutex::new(HashMap::new()),
+        late_pending: Mutex::new(HashMap::new()),
         bound: Mutex::new(Vec::new()),
         phase: Mutex::new(PhaseState::default()),
         loaded: Mutex::new(HashSet::new()),
@@ -802,6 +844,33 @@ pub(crate) async fn open_session(
                 let events = session.on_mcp_startup(params);
                 if let Some(providers) = weak_providers.upgrade() {
                     let _ = write_by_thread(providers.engine(), events).await;
+                }
+                continue;
+            }
+            if let Inbound::Notification { method, params } = &message
+                && method == "mcpServer/startupStatus/updated"
+            {
+                let events = session.on_mcp_startup(params);
+                if let Some(providers) = weak_providers.upgrade() {
+                    let _ = write_by_thread(providers.engine(), events).await;
+                }
+                continue;
+            }
+            // Live output bypasses persistence; background commands stream after settlement too.
+            if let Inbound::Notification { method, params } = &message
+                && method == "item/commandExecution/outputDelta"
+            {
+                if let Some(providers) = weak_providers.upgrade()
+                    && let Some(thread) =
+                        session.turn_thread(params["turnId"].as_str().unwrap_or_default())
+                    && let (Some(item), Some(delta)) =
+                        (params["itemId"].as_str(), params["delta"].as_str())
+                {
+                    providers.command_output.append(
+                        &thread,
+                        &codex_adapter::turn_item_id(item),
+                        delta,
+                    );
                 }
                 continue;
             }
@@ -843,11 +912,23 @@ pub(crate) async fn open_session(
                 None => message,
             };
             match message {
-                Inbound::Request { id, .. } => {
-                    let _ = session
-                        .client
-                        .respond_error(id, -32000, "No T3 Code turn is waiting for this request.")
-                        .await;
+                Inbound::Request { id, method, params } => {
+                    let handled = match weak_providers.upgrade() {
+                        Some(providers) => {
+                            late_request(&providers, &session, id.clone(), &method, &params).await
+                        }
+                        None => false,
+                    };
+                    if !handled {
+                        let _ = session
+                            .client
+                            .respond_error(
+                                id,
+                                -32000,
+                                "No T3 Code turn is waiting for this request.",
+                            )
+                            .await;
+                    }
                 }
                 Inbound::Notification { method, params } => {
                     if let Some(providers) = weak_providers.upgrade() {
@@ -1567,6 +1648,11 @@ async fn run_turn(
         tokio::select! {
             message = inbound.recv() => match message {
                 Some(Inbound::Notification { method, params })
+                    if method == "item/commandExecution/outputDelta" =>
+                {
+                    session.output_delta(&providers, &params, Some(&turn.ctx.thread_id));
+                }
+                Some(Inbound::Notification { method, params })
                     if params["threadId"].as_str().is_some_and(|thread| thread != native_thread_id) =>
                 {
                     let (events, unknown) = session.child_events(&method, &params, &tag);
@@ -1740,8 +1826,20 @@ async fn run_turn(
     }
     inbound.close();
     while let Ok(message) = inbound.try_recv() {
-        if let Inbound::Notification { method, params } = message {
-            late_notification(&providers, &session, &method, &params).await;
+        match message {
+            Inbound::Notification { method, params } => {
+                late_notification(&providers, &session, &method, &params).await;
+            }
+            Inbound::Request { id, method, params } => {
+                let handled =
+                    late_request(&providers, &session, id.clone(), &method, &params).await;
+                if !handled {
+                    let _ = client
+                        .respond_error(id, -32000, "No T3 Code turn is waiting for this request.")
+                        .await;
+                }
+            }
+            _ => {}
         }
     }
     if status == "completed" && suggest {
@@ -1765,6 +1863,46 @@ async fn run_turn(
     });
 }
 
+/// A request from a subagent turn still running after its root turn ended: it is recorded under
+/// the root's last turn, the approval owner a subagent context keeps (`approvalOwnerCodexTurn`).
+async fn late_request(
+    providers: &Arc<Providers>,
+    session: &Arc<CodexSession>,
+    id: Value,
+    method: &str,
+    params: &Value,
+) -> bool {
+    let Some(child_turn) = params["turnId"].as_str() else {
+        return false;
+    };
+    let Some((subagent_node, owner)) = lock(&session.subagents).approval_owner(child_turn) else {
+        return false;
+    };
+    let mut turn = CodexTurn::new(CodexContext {
+        thread_id: owner.thread_id,
+        run_id: owner.run_id.unwrap_or_default(),
+        root_node_id: owner.root_node_id,
+        provider_thread_id: owner.provider_thread_id,
+        provider_turn_id: owner.provider_turn_id,
+        provider_session_id: owner.provider_session_id,
+        instance_id: owner.instance_id,
+        attempt_id: String::new(),
+        native_turn_id: owner.native_turn_id,
+        provider_turn_ordinal: 0,
+        model: String::new(),
+        child: false,
+    });
+    let Some((pending, events)) = turn.on_request(id, method, params, Some(&subagent_node)) else {
+        return false;
+    };
+    let request_id = str_field(&pending.request, "id")
+        .unwrap_or_default()
+        .to_owned();
+    lock(&session.late_pending).insert(request_id, (pending, child_turn.to_owned()));
+    let _ = write_by_thread(providers.engine(), events).await;
+    true
+}
+
 /// A subagent notification that arrives after its root turn ended: it reports through the
 /// root's last turn, as a subagent context outlives its parent turn.
 async fn late_notification(
@@ -1773,6 +1911,10 @@ async fn late_notification(
     method: &str,
     params: &Value,
 ) {
+    if method == "item/commandExecution/outputDelta" {
+        session.output_delta(providers, params, None);
+        return;
+    }
     let Some(thread) = params["threadId"].as_str() else {
         return;
     };
@@ -1780,18 +1922,38 @@ async fn late_notification(
     let Some((root, tag, ended)) = lock(&session.last_roots).get(&root_native).cloned() else {
         return;
     };
-    let (mut events, unknown) = if thread == root_native {
-        session.subagent_items(&root, method, params, &tag)
-    } else {
-        session.child_events(method, params, &tag)
-    };
-    if !method.ends_with("/delta") {
-        events.extend(lock(&session.subagents).flush_text());
-    }
-    let engine = providers.engine().clone();
-    let _ = write_by_thread(&engine, events).await;
-    for native in unknown {
-        spawn_model_lookup(&engine, session, native, tag.clone());
+    // The root's run ingests its lineage's work until the last child settles; Node's consumer
+    // ends there, and an ended root turn's own item starts have no context to land in.
+    let ingest = lock(&session.subagents).lineage_active(&root_native)
+        && !(thread == root_native && method == "item/started");
+    if ingest {
+        let child_turn_ended = method == "turn/completed"
+            && thread != root_native
+            && params["turn"]["id"]
+                .as_str()
+                .is_some_and(|turn| lock(&session.subagents).is_child_turn(turn));
+        let (mut events, unknown) = if thread == root_native {
+            session.subagent_items(&root, method, params, &tag)
+        } else {
+            session.child_events(method, params, &tag)
+        };
+        if !method.ends_with("/delta") {
+            events.extend(lock(&session.subagents).flush_text());
+        }
+        let engine = providers.engine().clone();
+        let _ = write_by_thread(&engine, events).await;
+        for native in unknown {
+            spawn_model_lookup(&engine, session, native, tag.clone());
+        }
+        if child_turn_ended && let Some(turn) = params["turn"]["id"].as_str() {
+            lock(&session.late_pending).retain(|_, (_, asked_by)| asked_by != turn);
+        }
+        if child_turn_ended
+            && ended == Some("completed")
+            && let Some(wake) = lock(&session.subagents).completion_wake(thread)
+        {
+            providers.continuations.offer(wake);
+        }
     }
     // A subagent turn that starts after its root was stopped or failed is stopped too.
     if method == "turn/started"

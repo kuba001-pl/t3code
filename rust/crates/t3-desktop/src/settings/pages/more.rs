@@ -78,6 +78,24 @@ pub fn labs(
             )
         })
         .render(theme);
+    let x86sim = Row::new(title("x86sim-apple-devices"))
+        .description_element(
+            div()
+                .flex()
+                .flex_wrap()
+                .child("Run iPhone, iPad and other Apple simulators in the Device panel on machines without Xcode, using this build's own simulator engine. Highly experimental: expect missing apps, crashes and breaking changes. On a Mac with Xcode, the Device panel uses Xcode's simulators either way. Turning it off shuts down these simulators and closes them in every thread."),
+        )
+        .control({
+            let on = view.bool("x86simEnabled", cx);
+            view.switch(
+                "x86sim-apple-devices",
+                on,
+                move |this, cx| this.update(vec![("x86simEnabled", Value::Bool(!on))], cx),
+                theme,
+                cx,
+            )
+        })
+        .render(theme);
     let beta = vec![
         view.switch_row(
             "boring-sidebar",
@@ -116,6 +134,7 @@ pub fn labs(
             cx,
         ),
         simlock,
+        x86sim,
     ];
     vec![page_section("beta", "Beta", beta, theme)]
 }

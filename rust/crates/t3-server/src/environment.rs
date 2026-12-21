@@ -183,6 +183,8 @@ fn capabilities() -> Value {
         "issues": true,
         // `issues.linkedThreads`.
         "issueLinkedThreads": true,
+        // `orchestration.subscribeCommandOutput` (provider/command_output.rs).
+        "commandOutputStreaming": true,
     })
 }
 

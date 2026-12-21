@@ -1476,12 +1476,11 @@ fn rendered_markdown(text: &Text, theme: &Theme) -> AnyElement {
                 .text_sm()
                 .text_color(theme.foreground)
                 .child(
-                    gpui_kit::component::text::TextView::markdown(
+                    crate::thread_view::chat_markdown(
                         "files-markdown-text",
                         text.contents.clone(),
+                        theme,
                     )
-                    .style(crate::thread_view::chat_markdown_style(theme))
-                    .inline_code_style(crate::thread_view::inline_code_style(theme))
                     .markdown_extensions(crate::code_block::extensions()),
                 ),
         )

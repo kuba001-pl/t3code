@@ -90,7 +90,7 @@ pub fn indicator_style(
         ThreadIndicator::Approval => ("Approval", "shield-question-mark", theme.warning_foreground),
         ThreadIndicator::Input => (
             "Input",
-            "message-circle-question-mark",
+            "message-circle-question",
             theme.question_foreground,
         ),
         ThreadIndicator::Preparing => ("Setting up", "circle-dashed", theme.info_foreground),
@@ -121,15 +121,45 @@ pub fn provider_icon(
 /// `ProviderInstanceIcon` by driver: the bundled marks, then the provider packages' own icons
 /// (`ProviderPackageIcon`, drawn in their colours per theme), else a bot.
 pub fn driver_icon(driver: &str, size: Pixels, theme: &Theme) -> gpui_kit::AnyElement {
+    driver_icon_with(driver, size, theme, false)
+}
+
+/// `driver_icon` under CSS `grayscale` (the Welcome page's agent strip).
+pub fn driver_icon_gray(driver: &str, size: Pixels, theme: &Theme) -> gpui_kit::AnyElement {
+    driver_icon_with(driver, size, theme, true)
+}
+
+/// CSS `grayscale(1)`: each channel becomes the colour's Rec. 709 luma.
+pub fn grayscale(color: Hsla) -> Hsla {
+    let rgba = color.to_rgb();
+    let luma = 0.2126 * rgba.r + 0.7152 * rgba.g + 0.0722 * rgba.b;
+    gpui_kit::Rgba {
+        r: luma,
+        g: luma,
+        b: luma,
+        a: rgba.a,
+    }
+    .into()
+}
+
+fn driver_icon_with(driver: &str, size: Pixels, theme: &Theme, gray: bool) -> gpui_kit::AnyElement {
     use gpui_kit::IntoElement as _;
+    use gpui_kit::StyledImage as _;
+    let tone = |color: Hsla| if gray { grayscale(color) } else { color };
     match driver {
-        "codex" | "openai" => icon("provider-openai", size, theme.foreground).into_any_element(),
-        "claudeAgent" => {
-            icon("provider-claude", size, gpui_kit::rgb(0xd9_77_57).into()).into_any_element()
+        "codex" | "openai" => {
+            icon("provider-openai", size, tone(theme.foreground)).into_any_element()
         }
+        "claudeAgent" => icon(
+            "provider-claude",
+            size,
+            tone(gpui_kit::rgb(0xd9_77_57).into()),
+        )
+        .into_any_element(),
         "antigravity" => gpui_kit::img("images/provider-antigravity.png")
             .size(size)
             .flex_none()
+            .grayscale(gray)
             .into_any_element(),
         "cursor" | "fx" | "opencode" | "kiro" | "muse" | "pi" => {
             gpui_kit::img(SharedString::from(format!(
@@ -138,6 +168,7 @@ pub fn driver_icon(driver: &str, size: Pixels, theme: &Theme) -> gpui_kit::AnyEl
             )))
             .size(size)
             .flex_none()
+            .grayscale(gray)
             .into_any_element()
         }
         "acpRegistry" | "devReplay" => div()
@@ -152,10 +183,10 @@ pub fn driver_icon(driver: &str, size: Pixels, theme: &Theme) -> gpui_kit::AnyEl
                     .path("icons/provider-replay.svg")
                     .w(size)
                     .h(size * (220. / 576.))
-                    .text_color(theme.foreground),
+                    .text_color(tone(theme.foreground)),
             )
             .into_any_element(),
-        _ => icon("bot", size, theme.muted_foreground).into_any_element(),
+        _ => icon("bot", size, tone(theme.muted_foreground)).into_any_element(),
     }
 }
 

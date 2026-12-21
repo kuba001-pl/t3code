@@ -65,6 +65,8 @@ enum Act {
     BrowseInto(String),
     /// "Add existing project" from the new-project view.
     ExistingProject,
+    /// `startScratchThread`: a new thread in "No project".
+    NewScratch,
 }
 
 #[derive(Clone)]
@@ -224,6 +226,12 @@ impl Palette {
             leaving: false,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// `openCommandPalette({ open: "new-thread-in" })`: straight to the project picker, with
+    /// the root under it.
+    pub fn open_new_thread_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_view(View::NewThreadIn, window, cx);
     }
 
     pub fn leave(&mut self, cx: &mut Context<Self>) {
@@ -553,6 +561,54 @@ impl Palette {
             .collect()
     }
 
+    /// `buildNewThreadInProjectItems` without "No project", which goes in after the pinned
+    /// projects and the first other one (`newThreadNoProjectIndex`), while the server offers it.
+    fn new_thread_in_items(
+        &self,
+        session: &Session,
+        current: Option<&ProjectId>,
+        cx: &App,
+    ) -> Vec<Item> {
+        let mut items: Vec<Item> = self
+            .project_items(session, "new-thread-in", current)
+            .into_iter()
+            .filter(|item| match &item.act {
+                Act::NewThread(id) => !session
+                    .shell
+                    .projects
+                    .iter()
+                    .any(|project| &project.id == id && session.is_scratch_project(project)),
+                _ => true,
+            })
+            .collect();
+        if session.scratch_root().is_some() {
+            let scratch_current = current.is_some_and(|id| {
+                session
+                    .shell
+                    .projects
+                    .iter()
+                    .any(|project| &project.id == id && session.is_scratch_project(project))
+            });
+            let at = if scratch_current {
+                0
+            } else {
+                items.len().min(1)
+            };
+            let mut scratch = plain_item(
+                "new-thread-in:no-project",
+                "message-square-dashed",
+                "No project",
+                &["no project", "without project", "none"],
+                None,
+                Act::NewScratch,
+            );
+            scratch.shortcut =
+                crate::keybindings::shortcut("chat.newWithoutProject", "mod+alt+n", cx);
+            items.insert(at, scratch);
+        }
+        items
+    }
+
     fn appearance_items(cx: &App) -> Vec<Item> {
         let current = crate::appearance_mode(cx);
         AppearanceMode::ALL
@@ -639,6 +695,25 @@ impl Palette {
                 disabled: false,
                 act: Act::Open(View::NewThreadIn),
             });
+        }
+        if session.scratch_root().is_some() {
+            let mut scratch = plain_item(
+                "action:new-thread-without-project",
+                "message-square-dashed",
+                "New thread without a project",
+                &[
+                    "new thread",
+                    "no project",
+                    "without project",
+                    "none",
+                    "chat",
+                ],
+                None,
+                Act::NewScratch,
+            );
+            scratch.shortcut =
+                crate::keybindings::shortcut("chat.newWithoutProject", "mod+alt+n", cx);
+            items.push(scratch);
         }
         items.extend(self.thread_action_items(session, cx));
         if session.new_projects_root.is_some() {
@@ -1177,7 +1252,7 @@ impl Palette {
             }
             View::NewThreadIn => vec![Group {
                 label: "Projects",
-                items: self.project_items(session, "new-thread-in", current_project.as_ref()),
+                items: self.new_thread_in_items(session, current_project.as_ref(), cx),
             }],
             View::Appearance => vec![Group {
                 label: "Change appearance",
@@ -1378,6 +1453,10 @@ impl Palette {
             Act::NewThread(project) => {
                 self.session
                     .update(cx, |session, cx| session.start_draft(project, cx));
+                true
+            }
+            Act::NewScratch => {
+                self.session.update(cx, Session::start_scratch);
                 true
             }
             Act::Thread(thread) => {

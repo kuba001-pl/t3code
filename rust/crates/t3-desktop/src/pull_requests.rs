@@ -89,6 +89,12 @@ pub struct PullRequestsView {
 }
 
 impl PullRequestsView {
+    /// The page focuses its search field when it opens (`PullRequestsPage`).
+    pub fn focus_search(&self, window: &mut Window, cx: &mut gpui_kit::App) {
+        let handle = self.search.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+    }
+
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search pull requests, or label:bug")

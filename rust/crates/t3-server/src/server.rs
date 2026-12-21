@@ -146,6 +146,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     crate::scheduled_tasks::start(&state);
     crate::workflows::start(&state);
     crate::host::mcp_relay::watch_policy(&state);
+    crate::device::follow_x86sim_setting(&state);
     {
         // `loopbackUrlHostForAddress`: an unspecified bind address reads as 127.0.0.1.
         let host = if address.ip().is_unspecified() {
