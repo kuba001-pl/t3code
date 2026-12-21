@@ -1671,7 +1671,9 @@ fn weekday_group(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
                         .border_t_1()
                         .border_b_1()
                         .when(index == 0, |toggle| toggle.border_l_1().rounded_l(RADIUS))
-                        .when(index == last, |toggle| toggle.border_r_1().rounded_r(RADIUS))
+                        .when(index == last, |toggle| {
+                            toggle.border_r_1().rounded_r(RADIUS)
+                        })
                         .border_color(theme.input)
                         .bg(if on { pressed_bg } else { rest_bg })
                         .text_sm()
