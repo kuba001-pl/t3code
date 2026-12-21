@@ -1,8 +1,11 @@
 //! The Workflows page (`WorkflowsPage.tsx`, `WorkflowDefinitionEditor.tsx`): the run list's empty
 //! states, the definition files and the editor for one.
 //!
-//! The Rust server has no workflow engine: it lists definition files, each with a problem saying
-//! it does not run here, and never a run. This page shows those answers as they come.
+//! The runs themselves are in `workflows/runs.rs` and `workflows/feed.rs`.
+
+mod feed;
+mod model;
+mod runs;
 
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -51,6 +54,8 @@ pub enum Pending {
     Delete(String),
     /// Leave the open file, dropping its draft, for the list or the runs.
     Leave(Place),
+    /// Cancel a run.
+    Cancel(String),
 }
 
 /// Where on the page (`WorkflowsSearch`).
@@ -87,7 +92,9 @@ pub struct WorkflowsView {
     place: Place,
     /// "Needs you" rather than "All runs".
     queue: bool,
-    list: Option<Value>,
+    runs: runs::Runs,
+    /// This client's own session on the server, which its answers are kept under.
+    own_session: Option<String>,
     list_error: Option<String>,
     definitions: Option<Value>,
     definitions_error: Option<String>,
@@ -134,7 +141,8 @@ impl WorkflowsView {
             session,
             place: Place::Runs,
             queue: false,
-            list: None,
+            runs: runs::Runs::new(cx),
+            own_session: None,
             list_error: None,
             definitions: None,
             definitions_error: None,
@@ -164,8 +172,26 @@ impl WorkflowsView {
         if enabled {
             self.subscribe(cx);
             self.read_definitions(cx);
+            self.read_own_session(cx);
         }
         cx.notify();
+    }
+
+    fn read_own_session(&mut self, cx: &mut Context<Self>) {
+        let Some((base, token)) = self.session.read(cx).media().cloned() else {
+            return;
+        };
+        let request =
+            bridge::spawn(async move { t3_client::http::auth_session(&base, &token).await });
+        cx.spawn(async move |this, cx| {
+            if let Some(Ok(state)) = request.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.own_session = state.session_id;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn subscribe(&mut self, cx: &mut Context<Self>) {
@@ -187,15 +213,14 @@ impl WorkflowsView {
                     for event in batch {
                         match event {
                             Ok(StreamEvent::Item(list)) => {
-                                this.list = Some(list);
-                                this.list_error = None;
+                                this.list_error = this.runs.apply(list).err();
                             }
                             Ok(StreamEvent::Resubscribed) => {}
                             Err(error) => this.list_error = Some(error.to_string()),
                         }
                     }
                     this.read_definitions(cx);
-                    cx.notify();
+                    this.runs_changed(cx);
                 });
                 if alive.is_err() {
                     return;
@@ -330,6 +355,7 @@ impl WorkflowsView {
             self.read_definitions(cx);
         }
         self.place = place;
+        self.runs.opened();
         cx.notify();
     }
 
@@ -337,6 +363,9 @@ impl WorkflowsView {
     pub fn confirmed(&mut self, action: Pending, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             Pending::Leave(place) => self.enter(place, window, cx),
+            Pending::Cancel(run_id) => {
+                self.act_on_run("workflows.cancel", run_id, "Could not cancel the run", cx);
+            }
             Pending::Delete(name) => {
                 let target = name.clone();
                 let view = cx.entity().downgrade();
@@ -610,14 +639,12 @@ impl WorkflowsView {
                         .bg(fade(theme.input, 0.4))
                         .child(toggle("workflows-queue", "Needs you", self.queue).on_click(
                             cx.listener(|this, _, _, cx| {
-                                this.queue = true;
-                                cx.notify();
+                                this.show_queue(true, cx);
                             }),
                         ))
                         .child(toggle("workflows-all", "All runs", !self.queue).on_click(
                             cx.listener(|this, _, _, cx| {
-                                this.queue = false;
-                                cx.notify();
+                                this.show_queue(false, cx);
                             }),
                         )),
                 )
@@ -637,13 +664,30 @@ impl WorkflowsView {
         header.into_any_element()
     }
 
+    /// Between "Needs you" and "All runs"; the pick follows to the other list.
+    pub fn show_queue(&mut self, queue: bool, cx: &mut Context<Self>) {
+        self.queue = queue;
+        self.runs.opened();
+        self.runs_changed(cx);
+    }
+
+    /// The page came into view.
+    pub fn opened(&mut self) {
+        self.runs.opened();
+    }
+
     fn single(&self) -> bool {
         self.definitions
             .as_ref()
             .is_some_and(|definitions| definitions["single"] == true)
     }
 
-    fn runs(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn runs_view(
+        &mut self,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if let Some(error) = &self.list_error {
             return empty(
                 "Could not load workflow runs",
@@ -651,10 +695,50 @@ impl WorkflowsView {
                 theme,
             );
         }
-        let Some(list) = &self.list else {
+        let Some(list) = &self.runs.snapshot else {
             return loading("Loading workflow runs…", theme);
         };
-        let problem = !list["definition"]["problem"].is_null();
+        let nothing = list.runs.is_empty() && list.workflows.is_empty();
+        let problem = !list.definition["problem"].is_null();
+        let notice = problem.then(|| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_3()
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(theme.destructive.opacity(0.04))
+                .px_4()
+                .py_2()
+                .text_xs()
+                .line_height(px(16.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .text_color(theme.muted_foreground)
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.error_foreground)
+                                .child("A workflow file has a problem."),
+                        )
+                        .child("The last version that did keeps running."),
+                )
+                .child(
+                    outline_button("workflows-open-file", None, "Open the file", true, theme)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.go(Place::Definitions, window, cx);
+                        })),
+                )
+                .into_any_element()
+        });
+        if !nothing {
+            return self.runs_page(notice, theme, window, cx);
+        }
         let link = |id: &'static str, label: &'static str| {
             let hover = theme.foreground;
             div()
@@ -690,51 +774,7 @@ impl WorkflowsView {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .when(problem, |page| {
-                page.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_3()
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .bg(theme.destructive.opacity(0.04))
-                        .px_4()
-                        .py_2()
-                        .text_xs()
-                        .line_height(px(16.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                .text_color(theme.muted_foreground)
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.error_foreground)
-                                        .child("A workflow file has a problem."),
-                                )
-                                .child("The last version that did keeps running."),
-                        )
-                        .child(
-                            outline_button(
-                                "workflows-open-file",
-                                None,
-                                "Open the file",
-                                true,
-                                theme,
-                            )
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.go(Place::Definitions, window, cx);
-                                },
-                            )),
-                        ),
-                )
-            })
+            .children(notice)
             .child(empty("No workflow runs yet", description, theme))
             .into_any_element()
     }
@@ -1243,7 +1283,7 @@ impl Render for WorkflowsView {
                 loading("Loading workflow runs…", &theme)
             }
         } else if self.place == Place::Runs {
-            self.runs(&theme, cx)
+            self.runs_view(&theme, window, cx)
         } else if let Some(definitions) = self.definitions.clone() {
             match &self.draft {
                 Some(draft) => self.file_page(draft, &theme, cx),

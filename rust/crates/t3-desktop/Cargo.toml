@@ -22,7 +22,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 regex = "1"
 reqwest.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# Results of workflow steps list their fields in the order the workflow wrote them.
+serde_json = { workspace = true, features = ["preserve_order"] }
 # One shared syntax set for code blocks and diffs (`highlight.rs`). `regex-onig` also switches
 # gpui-kit's syntect to Oniguruma (Shiki's engine): ~7 MB per grammar instead of ~98 MB.
 syntect = { version = "=5.3.0", default-features = false, features = ["parsing", "regex-onig"] }

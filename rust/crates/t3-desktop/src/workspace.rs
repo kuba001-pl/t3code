@@ -1258,6 +1258,9 @@ impl Render for Workspace {
             // Workflows takes the threads sidebar's width while it is open.
             if page == crate::session::Page::Workflows {
                 self.sidebar_before_workflows = std::mem::take(&mut self.sidebar_open);
+                if let Some(view) = &self.workflows {
+                    view.update(cx, |view, _| view.opened());
+                }
             } else if self.last_page == crate::session::Page::Workflows
                 && std::mem::take(&mut self.sidebar_before_workflows)
             {
