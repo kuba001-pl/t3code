@@ -321,6 +321,7 @@ impl WorkflowsView {
                     .language(language)
                     .folding(false)
                     .line_number(false)
+                    .indent_guides(false)
                     .active_line_only_when_focused(true)
                     .soft_wrap(false)
                     .default_value(shown)
@@ -1148,7 +1149,12 @@ fn code_editor(editor: &Entity<EditorState>, theme: &Theme, cx: &App) -> AnyElem
         .min_h_0()
         .h(px(lines as f32 * LINE_HEIGHT + 2. * PAD_Y))
         .overflow_hidden()
-        .bg(crate::files::code_background(theme))
+        // Pierre's own theme background: the web gives this editor no `--code-background`.
+        .bg(gpui_kit::rgb(if theme.is_dark() {
+            0x0a_0a_0a
+        } else {
+            0xff_ff_ff
+        }))
         .font_family(MONO_FONT)
         .text_size(px(CODE_SIZE))
         .line_height(px(LINE_HEIGHT))

@@ -19,6 +19,7 @@ use crate::add_project::{self, Entry};
 use crate::project_icon::project_icon;
 use crate::session::{Selection, Session};
 use crate::theme::{AppearanceMode, RADIUS, RADIUS_2XL, Theme};
+use crate::thread_menu::ThreadAct;
 use crate::ui::{icon, provider_icon, theme};
 
 /// `RECENT_THREAD_LIMIT`.
@@ -68,26 +69,6 @@ enum Act {
     ExistingProject,
     /// `startScratchThread`: a new thread in "No project".
     NewScratch,
-}
-
-#[derive(Clone)]
-enum ThreadAct {
-    CopyReference,
-    NewOnBranch,
-    Pin(bool),
-    Settle,
-    Unsettle,
-    Wake,
-    Snooze(String),
-    CustomSnooze,
-    ShareWithGuest,
-    RegenerateTitle,
-    MarkUnread,
-    AutoSettle(bool),
-    Copy(String),
-    Archive,
-    Delete,
-    RestartSession,
 }
 
 #[derive(Clone)]
@@ -152,8 +133,6 @@ struct Group {
 pub enum PaletteEvent {
     /// Close the palette; `focus_composer` when the action opened a thread or draft.
     Close { focus_composer: bool },
-    /// Delete asks first (`confirmThreadDelete` defaults on).
-    ConfirmDelete { thread_id: ThreadId, title: String },
     /// Close, then open settings on this path.
     OpenSettings(&'static str),
 }
@@ -1441,7 +1420,7 @@ impl Palette {
         }
         let focus_composer = match item.act {
             Act::OnThread(thread_id, act) => {
-                let Some(focus) = self.run_thread_action(thread_id, act, cx) else {
+                let Some(focus) = crate::thread_menu::run(&self.session, thread_id, act, cx) else {
                     return;
                 };
                 focus
@@ -1516,121 +1495,6 @@ impl Palette {
             }
         };
         cx.emit(PaletteEvent::Close { focus_composer });
-    }
-
-    /// Runs an action on the open thread (`useThreadActionMenu`'s `run`). `None` when the
-    /// palette stays open or closes itself (Delete asks first).
-    fn run_thread_action(
-        &mut self,
-        thread_id: ThreadId,
-        act: ThreadAct,
-        cx: &mut Context<Self>,
-    ) -> Option<bool> {
-        let session = self.session.clone();
-        let (title, environment) = {
-            let session = session.read(cx);
-            let thread = session.shell.threads.get(&thread_id)?;
-            (thread.title.clone(), session.environment_id.clone())
-        };
-        let command = |kind: &'static str, fields: Value, failure: &'static str| {
-            let thread_id = thread_id.clone();
-            move |session: &mut Session, cx: &mut Context<Session>| {
-                session.thread_command(kind, &thread_id, fields, cx, move |_, error, cx| {
-                    if let Some(error) = error {
-                        crate::toast::show(
-                            crate::toast::Toast::new(crate::toast::Kind::Error, failure)
-                                .description(error),
-                            cx,
-                        );
-                    }
-                });
-            }
-        };
-        match act {
-            ThreadAct::CopyReference => {
-                let link = format!(
-                    "https://app.t3.codes/threads/{}/{}",
-                    environment.unwrap_or_default(),
-                    thread_id
-                );
-                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(link));
-                crate::toast::show(
-                    crate::toast::Toast::new(crate::toast::Kind::Success, "Thread copied")
-                        .description(title),
-                    cx,
-                );
-            }
-            ThreadAct::Copy(text) => {
-                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
-            }
-            ThreadAct::NewOnBranch => {
-                session.update(cx, |session, cx| {
-                    session.start_draft_on_branch(&thread_id, cx);
-                });
-                return Some(true);
-            }
-            ThreadAct::Pin(pinned) => {
-                session.update(cx, |session, cx| session.set_pinned(thread_id, pinned, cx));
-            }
-            ThreadAct::Settle => session.update(cx, |session, cx| session.settle(thread_id, cx)),
-            ThreadAct::Unsettle => {
-                session.update(cx, |session, cx| session.unsettle(thread_id, cx));
-            }
-            ThreadAct::Wake => session.update(cx, |session, cx| session.unsnooze(thread_id, cx)),
-            ThreadAct::Snooze(until) => {
-                session.update(cx, |session, cx| session.snooze(thread_id, until, cx));
-            }
-            ThreadAct::RegenerateTitle => session.update(
-                cx,
-                command(
-                    "thread.metadata.update",
-                    serde_json::json!({"regenerateTitle": true}),
-                    "Failed to regenerate title",
-                ),
-            ),
-            ThreadAct::MarkUnread => session.update(
-                cx,
-                command(
-                    "thread.mark-unread",
-                    serde_json::json!({}),
-                    "Failed to mark unread",
-                ),
-            ),
-            ThreadAct::AutoSettle(enabled) => session.update(
-                cx,
-                command(
-                    "thread.auto-settle.set",
-                    serde_json::json!({"enabled": enabled}),
-                    "Failed to update auto-settle",
-                ),
-            ),
-            ThreadAct::Archive => {
-                session.update(cx, |session, cx| session.archive(thread_id, cx));
-            }
-            ThreadAct::Delete => {
-                cx.emit(PaletteEvent::ConfirmDelete { thread_id, title });
-                return None;
-            }
-            // The workspace closes the palette and opens the dialog.
-            ThreadAct::CustomSnooze => {
-                session.update(cx, |_, cx| {
-                    cx.emit(crate::session::RequestCustomSnooze(thread_id));
-                });
-                return None;
-            }
-            ThreadAct::ShareWithGuest => {
-                session.update(cx, |_, cx| {
-                    cx.emit(crate::session::RequestGuestShare(thread_id));
-                });
-                return None;
-            }
-            ThreadAct::RestartSession => {
-                session.update(cx, |session, cx| {
-                    session.restart_agent_session(thread_id, cx);
-                });
-            }
-        }
-        Some(false)
     }
 
     /// Runs a key on the palette; false when the search field keeps it.

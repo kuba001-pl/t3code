@@ -73,11 +73,6 @@ struct CodeColors {
     parameter: Hsla,
 }
 
-/// The code view's background.
-pub fn code_background(theme: &Theme) -> Hsla {
-    CodeColors::of(theme).bg
-}
-
 /// Pierre's line numbers: the caret line's sits on a band that stops 2px short of the text's.
 #[derive(Clone, Copy)]
 pub struct CodeGutter {

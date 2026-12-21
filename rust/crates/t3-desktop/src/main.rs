@@ -50,6 +50,7 @@ mod theme;
 mod theme_editor;
 mod theme_palette;
 mod thread_list;
+mod thread_menu;
 mod thread_view;
 mod time;
 mod timeline;

@@ -209,6 +209,11 @@ pub struct RequestGuestShare(pub ThreadId);
 
 impl EventEmitter<RequestGuestShare> for Session {}
 
+/// Asks before a thread is deleted (`confirmThreadDelete` defaults on).
+pub struct RequestDeleteThread(pub ThreadId);
+
+impl EventEmitter<RequestDeleteThread> for Session {}
+
 impl EventEmitter<SelectionChanged> for Session {}
 impl EventEmitter<OpenAddProject> for Session {}
 impl EventEmitter<DraftRestored> for Session {}

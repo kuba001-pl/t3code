@@ -311,6 +311,14 @@ impl Workspace {
             },
         )
         .detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, _, event: &crate::session::RequestDeleteThread, window, cx| {
+                this.confirm_delete_thread(event.0.clone(), window, cx);
+            },
+        )
+        .detach();
         let activity = cx.new(|cx| crate::activity::Activity::new(session.clone(), window, cx));
         let toasts = crate::toast::stack(cx);
         // `readInitialThreadSidebarWidth`: a stored width, at least 13rem.
@@ -433,6 +441,44 @@ impl Workspace {
         .detach();
         self.theme_editor = Some(editor);
         cx.notify();
+    }
+
+    fn confirm_delete_thread(
+        &mut self,
+        thread_id: t3_client::t3_protocol::common::ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(title) = self
+            .session
+            .read(cx)
+            .shell
+            .threads
+            .get(&thread_id)
+            .map(|thread| thread.title.clone())
+        else {
+            return;
+        };
+        if self.palette.is_some() {
+            self.close_palette(false, window, cx);
+        }
+        self.ask(
+            PendingConfirmArgs {
+                dialog: crate::dialog::Confirm {
+                    title: format!("Delete thread \"{title}\"?").into(),
+                    description: Some(
+                        "This permanently clears conversation history for this thread.".into(),
+                    ),
+                },
+                on_confirm: Box::new(move |this, _, cx| {
+                    let thread_id = thread_id.clone();
+                    this.session
+                        .update(cx, |session, cx| session.delete(thread_id, cx));
+                }),
+            },
+            window,
+            cx,
+        );
     }
 
     /// Opens "Share with guest" for a thread.
@@ -615,28 +661,6 @@ impl Workspace {
                 PaletteEvent::OpenSettings(path) => {
                     this.close_palette(false, window, cx);
                     this.open_settings(path, window, cx);
-                }
-                PaletteEvent::ConfirmDelete { thread_id, title } => {
-                    this.close_palette(false, window, cx);
-                    let thread_id = thread_id.clone();
-                    this.ask(
-                        PendingConfirmArgs {
-                            dialog: crate::dialog::Confirm {
-                                title: format!("Delete thread \"{title}\"?").into(),
-                                description: Some(
-                                    "This permanently clears conversation history for this thread."
-                                        .into(),
-                                ),
-                            },
-                            on_confirm: Box::new(move |this, _, cx| {
-                                let thread_id = thread_id.clone();
-                                this.session
-                                    .update(cx, |session, cx| session.delete(thread_id, cx));
-                            }),
-                        },
-                        window,
-                        cx,
-                    );
                 }
             },
         ));

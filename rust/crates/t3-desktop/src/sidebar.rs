@@ -15,10 +15,12 @@ use t3_client::store::ThreadIndicator;
 use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::ThreadShell;
 
+use crate::context_menu::{KeyOutcome, MenuState};
 use crate::project_icon::{ICON_SIZE, project_icon, project_icon_with};
 use crate::session::{Selection, Session};
 use crate::theme::{TOPBAR_HEIGHT, Theme};
 use crate::thread_list::Shelves;
+use crate::thread_menu::Entry;
 use crate::ui::{icon, indicator_style, popup, provider_icon, theme, tip};
 use crate::{ToggleSidebar, snooze, time};
 
@@ -39,6 +41,11 @@ pub struct Sidebar {
     wake_timer: Option<(i64, Task<()>)>,
     /// The thread whose snooze menu is open.
     snooze_menu: Option<ThreadId>,
+    /// The right-clicked row's menu: its thread, the menu and what each id does.
+    row_menu: Option<RowMenu>,
+    /// The row whose title is being edited, with the title it had.
+    renaming: Option<Rename>,
+    menu_focus: gpui_kit::FocusHandle,
     /// The card under the pointer: its status slot shows the row controls. Held as state, not a
     /// hover style, because the swap changes layout.
     hovered: Option<ThreadId>,
@@ -50,6 +57,21 @@ pub struct Sidebar {
     /// The header's toggle, focused when the mobile sheet opens (the sheet's first tab stop).
     pub toggle_focus: gpui_kit::FocusHandle,
     _subscriptions: Vec<Subscription>,
+}
+
+struct RowMenu {
+    thread_id: ThreadId,
+    menu: MenuState,
+    entries: Vec<(&'static str, Entry)>,
+    /// What had the focus before the menu.
+    restore: Option<gpui_kit::FocusHandle>,
+}
+
+struct Rename {
+    thread_id: ThreadId,
+    original: String,
+    input: Entity<InputState>,
+    _events: Subscription,
 }
 
 fn session_key(session: &Session) -> (u64, u64, Selection, crate::session::Page) {
@@ -91,6 +113,9 @@ impl Sidebar {
             shelves_for: None,
             wake_timer: None,
             snooze_menu: None,
+            row_menu: None,
+            renaming: None,
+            menu_focus: cx.focus_handle(),
             hovered: None,
             seen,
             issue_states: std::collections::HashMap::new(),
@@ -252,6 +277,208 @@ impl Sidebar {
             )
     }
 
+    fn open_row_menu(
+        &mut self,
+        thread_id: ThreadId,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = self.session.read(cx);
+        let Some(thread) = session.shell.threads.get(&thread_id) else {
+            return;
+        };
+        let (items, entries) = crate::thread_menu::sidebar_items(session, thread, cx);
+        self.snooze_menu = None;
+        self.row_menu = Some(RowMenu {
+            thread_id,
+            menu: MenuState::new(items, position),
+            entries,
+            restore: window.focused(cx),
+        });
+        window.focus(&self.menu_focus, cx);
+        cx.notify();
+    }
+
+    fn close_row_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<RowMenu> {
+        let menu = self.row_menu.take()?;
+        if self.menu_focus.is_focused(window)
+            && let Some(restore) = &menu.restore
+        {
+            window.focus(restore, cx);
+        }
+        cx.notify();
+        Some(menu)
+    }
+
+    fn pick_row_menu(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.close_row_menu(window, cx) else {
+            return;
+        };
+        match menu.entries.into_iter().find(|(entry, _)| *entry == id) {
+            Some((_, Entry::Rename)) => self.start_rename(menu.thread_id, window, cx),
+            Some((_, Entry::Act(act))) => {
+                crate::thread_menu::run(&self.session, menu.thread_id, act, cx);
+            }
+            None => {}
+        }
+    }
+
+    fn row_menu(&self, theme: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
+        let open = self.row_menu.as_ref()?;
+        let (pick, hover, dismiss) = (cx.entity(), cx.entity(), cx.entity());
+        Some(crate::context_menu::render(
+            &open.menu,
+            theme,
+            move |id, window, cx| pick.update(cx, |this, cx| this.pick_row_menu(id, window, cx)),
+            move |target, _, cx| {
+                hover.update(cx, |this, cx| {
+                    if let Some(open) = this.row_menu.as_mut()
+                        && open.menu.hover(target)
+                    {
+                        cx.notify();
+                    }
+                });
+            },
+            move |window, cx| {
+                dismiss.update(cx, |this, cx| {
+                    this.close_row_menu(window, cx);
+                });
+            },
+        ))
+    }
+
+    fn row_menu_key(
+        &mut self,
+        event: &gpui_kit::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = self.row_menu.as_mut() else {
+            return;
+        };
+        cx.stop_propagation();
+        match open.menu.key(&event.keystroke.key) {
+            KeyOutcome::Pick(id) => self.pick_row_menu(id, window, cx),
+            KeyOutcome::Dismiss => {
+                self.close_row_menu(window, cx);
+            }
+            KeyOutcome::Moved => cx.notify(),
+            KeyOutcome::Ignored => {}
+        }
+    }
+
+    /// `startThreadRename`: the title becomes a field; Enter or leaving it saves, Escape doesn't.
+    fn start_rename(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(original) = self
+            .session
+            .read(cx)
+            .shell
+            .threads
+            .get(&thread_id)
+            .map(|thread| thread.title.clone())
+        else {
+            return;
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(original.clone()));
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        let events = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                this.commit_rename(cx);
+            }
+        });
+        self.renaming = Some(Rename {
+            thread_id,
+            original,
+            input,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        use crate::toast::{Kind, Toast, show};
+        let Some(rename) = self.renaming.take() else {
+            return;
+        };
+        cx.notify();
+        let title = rename.input.read(cx).value().trim().to_owned();
+        if title.is_empty() {
+            show(
+                Toast::new(Kind::Warning, "Thread title cannot be empty"),
+                cx,
+            );
+            return;
+        }
+        if title == rename.original {
+            return;
+        }
+        self.session.update(cx, |session, cx| {
+            session.thread_command(
+                "thread.metadata.update",
+                &rename.thread_id,
+                serde_json::json!({ "title": title }),
+                cx,
+                |_, error, cx| {
+                    if let Some(error) = error {
+                        show(
+                            Toast::new(Kind::Error, "Failed to rename thread").description(error),
+                            cx,
+                        );
+                    }
+                },
+            );
+        });
+    }
+
+    /// `ThreadRenameInput`: `rounded-sm bg-card px-1 text-sm font-medium ring-1 ring-inset`.
+    fn rename_input(
+        &self,
+        thread: &ThreadShell,
+        theme: &Theme,
+        cx: &Context<Self>,
+    ) -> Option<gpui_kit::Div> {
+        let rename = self
+            .renaming
+            .as_ref()
+            .filter(|rename| rename.thread_id == thread.id)?;
+        Some(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h(px(20.))
+                .rounded(px(4.))
+                .bg(theme.card)
+                .border_1()
+                .border_color(theme.foreground)
+                .px(px(3.))
+                .flex()
+                .items_center()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.foreground)
+                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation()
+                })
+                .capture_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        this.renaming = None;
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    Input::new(&rename.input)
+                        .appearance(false)
+                        .px_0()
+                        .h(px(18.)),
+                ),
+        )
+    }
+
     fn card(
         &self,
         session: &Session,
@@ -407,8 +634,9 @@ impl Sidebar {
                             )
                             .child(trailing),
                     )
-                    .child(
-                        div()
+                    .child(match self.rename_input(thread, theme, cx) {
+                        Some(input) => input.mt_1().flex_none().w_full(),
+                        None => div()
                             .mt_1()
                             .h(px(20.))
                             .truncate()
@@ -421,7 +649,7 @@ impl Sidebar {
                             })
                             .text_color(title_color)
                             .child(title),
-                    )
+                    })
                     .child(
                         div()
                             .mt(px(2.))
@@ -455,10 +683,27 @@ impl Sidebar {
                     cx.notify();
                 }
             }))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.session
-                    .update(cx, |session, cx| session.select_thread(id.clone(), cx));
-            }))
+            .on_mouse_down(
+                gpui_kit::MouseButton::Right,
+                cx.listener({
+                    let id = id.clone();
+                    move |this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                        // Keeps an ancestor from taking the focus the menu asks for.
+                        window.prevent_default();
+                        this.open_row_menu(id.clone(), event.position, window, cx);
+                    }
+                }),
+            )
+            .on_click(
+                cx.listener(move |this, event: &gpui_kit::ClickEvent, window, cx| {
+                    if event.click_count() == 2 {
+                        this.start_rename(id.clone(), window, cx);
+                        return;
+                    }
+                    this.session
+                        .update(cx, |session, cx| session.select_thread(id.clone(), cx));
+                }),
+            )
             .into_any_element()
     }
 
@@ -527,8 +772,9 @@ impl Sidebar {
                         theme,
                         !lit,
                     ))
-                    .child(
-                        div()
+                    .child(match self.rename_input(thread, theme, cx) {
+                        Some(input) => input.mx(px(-4.)),
+                        None => div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
@@ -540,7 +786,7 @@ impl Sidebar {
                                 theme.secondary_label
                             })
                             .child(title),
-                    )
+                    })
                     .child(
                         div()
                             .flex()
@@ -557,10 +803,27 @@ impl Sidebar {
                     cx.notify();
                 }
             }))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.session
-                    .update(cx, |session, cx| session.select_thread(id.clone(), cx));
-            }))
+            .on_mouse_down(
+                gpui_kit::MouseButton::Right,
+                cx.listener({
+                    let id = id.clone();
+                    move |this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                        // Keeps an ancestor from taking the focus the menu asks for.
+                        window.prevent_default();
+                        this.open_row_menu(id.clone(), event.position, window, cx);
+                    }
+                }),
+            )
+            .on_click(
+                cx.listener(move |this, event: &gpui_kit::ClickEvent, window, cx| {
+                    if event.click_count() == 2 {
+                        this.start_rename(id.clone(), window, cx);
+                        return;
+                    }
+                    this.session
+                        .update(cx, |session, cx| session.select_thread(id.clone(), cx));
+                }),
+            )
             .into_any_element()
     }
 
@@ -1318,6 +1581,13 @@ impl Render for Sidebar {
             .child(div().h(px(8.)).flex_none())
             .child(list)
             .child(self.footer(issues, &theme, cx))
+            .child(
+                div()
+                    .absolute()
+                    .track_focus(&self.menu_focus)
+                    .on_key_down(cx.listener(Self::row_menu_key))
+                    .children(self.row_menu(&theme, cx)),
+            )
     }
 }
 
