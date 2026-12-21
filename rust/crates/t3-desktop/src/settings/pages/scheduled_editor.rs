@@ -1633,7 +1633,7 @@ fn segmented(
         .into_any_element()
 }
 
-/// `ToggleGroup multiple variant="outline" size="sm"`: the joined weekday buttons.
+/// `ToggleGroup multiple variant="outline" size="sm"`: the joined weekday buttons, no lines between them.
 fn weekday_group(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsView>) -> AnyElement {
     let picked = weekdays(view);
     let dark = theme.is_dark();
@@ -1670,9 +1670,8 @@ fn weekday_group(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
                         .px(px(5.))
                         .border_t_1()
                         .border_b_1()
-                        .border_r_1()
                         .when(index == 0, |toggle| toggle.border_l_1().rounded_l(RADIUS))
-                        .when(index == last, |toggle| toggle.rounded_r(RADIUS))
+                        .when(index == last, |toggle| toggle.border_r_1().rounded_r(RADIUS))
                         .border_color(theme.input)
                         .bg(if on { pressed_bg } else { rest_bg })
                         .text_sm()

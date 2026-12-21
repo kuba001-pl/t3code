@@ -404,7 +404,7 @@ pub fn select_trigger(
                         .child(label.into()),
                 ),
         )
-        .child(icon("chevron-down", px(14.), fade(theme.foreground, 0.7)).flex_none())
+        .child(icon("chevron-down", px(14.), fade(theme.icon_muted, 0.7)).flex_none())
 }
 
 /// `Button variant="outline"` at a given size: `xs` 24px/12px text, `sm` 28px/14px.
