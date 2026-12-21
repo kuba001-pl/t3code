@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use t3_protocol::rpc::{CauseReason, Exit};
@@ -22,6 +22,8 @@ use crate::provider::child::{GroupChild, next_line};
 
 /// How long the engine may take to put its runs down when it is stopped.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How soon an engine that did not start is tried again (`HELD_RETRY`).
+pub const RETRY: Duration = Duration::from_secs(15);
 /// Loading definitions is bounded by the engine itself (20 s per file).
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -294,8 +296,8 @@ pub enum Phase {
     #[default]
     Idle,
     Running(Arc<Worker>),
-    /// It should run and could not start: why.
-    Failed(String),
+    /// It should run and could not start: why, and when that was.
+    Failed(String, Instant),
 }
 
 pub struct Engine {
@@ -334,13 +336,16 @@ impl Engine {
                 Phase::Idle
             }
             (Phase::Idle, false) => return current,
+            // Every watcher asks again when the phase changes, so trying each time would have
+            // them set each other off.
+            (Phase::Failed(_, at), true) if at.elapsed() < RETRY => return current,
             (_, false) => Phase::Idle,
             (_, true) => match Worker::spawn(state).await {
                 Ok(worker) => Phase::Running(worker),
                 Err(problem) => {
                     let problem = format!("The workflow engine did not start: {problem}");
                     eprintln!("{problem}");
-                    Phase::Failed(problem)
+                    Phase::Failed(problem, Instant::now())
                 }
             },
         };

@@ -187,7 +187,7 @@ fn main() {
                     "level" => {
                         level = value
                             .parse()
-                            .unwrap_or_else(|_| fail("--level is a number", 2))
+                            .unwrap_or_else(|_| fail("--level is a number", 2));
                     }
                     other => fail(format!("unknown flag --{other}\n{USAGE}"), 2),
                 }
@@ -199,9 +199,8 @@ fn main() {
                         .map(|runtime| runtime.workers)
                 })
                 .unwrap_or_else(|| fail("no worker tree: pass --workers", 2));
-            let exe = exe.unwrap_or_else(|| {
-                std::env::current_exe().unwrap_or_else(|error| fail(error, 1))
-            });
+            let exe = exe
+                .unwrap_or_else(|| std::env::current_exe().unwrap_or_else(|error| fail(error, 1)));
             match t3_server::node_runtime::bundle(
                 &exe,
                 &workers,

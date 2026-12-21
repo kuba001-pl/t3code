@@ -117,16 +117,15 @@ async fn rpc(state: &SharedState, args: &Value) -> Answer {
         settings_client: Default::default(),
         rpc_client_id: 0,
     };
-    let exit = match Box::pin(crate::rpc::dispatch(
+    let Reply::Exit(exit) = Box::pin(crate::rpc::dispatch(
         state,
         &session,
         tag,
         args["payload"].clone(),
     ))
     .await
-    {
-        Reply::Exit(exit) => exit,
-        _ => return Err(error(format!("{tag} did not answer once."))),
+    else {
+        return Err(error(format!("{tag} did not answer once.")));
     };
     if let Exit::Success { value } = &exit {
         return Ok(json!({"_tag": "Success", "value": value}));

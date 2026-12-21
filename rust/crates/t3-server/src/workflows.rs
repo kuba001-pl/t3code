@@ -16,7 +16,7 @@ use t3_protocol::rpc::Exit;
 use crate::SharedState;
 use crate::auth::Session;
 use crate::rpc::Reply;
-use crate::workflow_worker::{Phase, Worker};
+use crate::workflow_worker::{Phase, RETRY, Worker};
 use crate::workspace::wire::{die, fail, require, success};
 
 const READ: &str = "orchestration:read";
@@ -30,8 +30,6 @@ const NONE_DEFINED: &str =
 const NAMING: &str = "Name the file with letters, digits, dashes, underscores and dots, ending in .ts: for example release.ts.";
 /// How long a change in the folder settles before it is looked at (`RELOAD_SETTLE`).
 const SETTLE: Duration = Duration::from_millis(300);
-/// How soon an engine that ended or did not start is tried again (`HELD_RETRY`).
-const RETRY: Duration = Duration::from_secs(15);
 
 fn definition_file(name: &str) -> bool {
     static PATTERN: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
@@ -158,7 +156,7 @@ pub fn start(state: &SharedState) {
                     }
                 } => tokio::time::sleep(SETTLE).await,
                 () = state.workflows.ended() => tokio::time::sleep(Duration::from_secs(1)).await,
-                () = tokio::time::sleep(RETRY), if matches!(phase, Phase::Failed(_))
+                () = tokio::time::sleep(RETRY), if matches!(phase, Phase::Failed(..))
                     || (folder.is_none() && enabled(&state) && matches!(phase, Phase::Idle)) => {}
             }
         }
@@ -309,7 +307,7 @@ async fn save(state: &SharedState, payload: &Value) -> Value {
                 ]),
             }
         }
-        Phase::Failed(problem) => refusal(vec![json!({"message": problem, "file": name})]),
+        Phase::Failed(problem, _) => refusal(vec![json!({"message": problem, "file": name})]),
         Phase::Idle => refusal(vec![json!({"message": OFF})]),
     }
 }
@@ -445,7 +443,7 @@ async fn idle_frame(state: &SharedState, tag: &str, on: bool, phase: &Phase) -> 
 
 fn down(phase: &Phase) -> Option<&str> {
     match phase {
-        Phase::Failed(problem) => Some(problem),
+        Phase::Failed(problem, _) => Some(problem),
         _ => None,
     }
 }
@@ -573,7 +571,7 @@ pub async fn tool(
     }
     let worker = match engine(state).await {
         Phase::Running(worker) => worker,
-        Phase::Failed(problem) => return Err(failure(&problem)),
+        Phase::Failed(problem, _) => return Err(failure(&problem)),
         Phase::Idle if !enabled(state) => return Err(failure(OFF)),
         // `Workflows.disabled`: nothing is defined and nothing ran.
         Phase::Idle => {
@@ -644,7 +642,7 @@ pub async fn deliver_hook(state: &SharedState, request: &Value) -> Value {
                 "status": 500, "body": {"error": "internal_error"}, "outcome": "error",
             }),
         },
-        Phase::Failed(_) => json!({
+        Phase::Failed(..) => json!({
             "status": 500, "body": {"error": "internal_error"}, "outcome": "error",
         }),
         Phase::Idle => not_found,

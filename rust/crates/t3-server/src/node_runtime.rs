@@ -181,7 +181,7 @@ fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 /// Every entry under `dir`, as `prefix/<relative path>`, in a stable order.
 fn archive_tree(out: &mut Vec<u8>, dir: &Path, prefix: &str) -> io::Result<()> {
     let mut entries = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
-    entries.sort_by_key(|entry| entry.file_name());
+    entries.sort_by_key(fs::DirEntry::file_name);
     for entry in entries {
         let name = entry.file_name().to_string_lossy().into_owned();
         let relative = format!("{prefix}/{name}");
