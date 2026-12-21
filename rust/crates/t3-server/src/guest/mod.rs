@@ -623,32 +623,30 @@ pub async fn render(
     state: &SharedState,
     session: &str,
     item_id: &str,
-) -> Result<(PathBuf, String), Access> {
+) -> Result<PathBuf, Access> {
     let item = thread_item(state, session, item_id).await?;
     if str_field(&item, "type") != Some("dynamic_tool") {
         return Err(Access::Unavailable);
     }
-    let tool = str_field(&item, "toolName").unwrap_or_default();
-    if !(tool == "html_render" || tool.ends_with("__html_render"))
-        || item["output"]["isError"] == json!(true)
-    {
+    let tool = crate::orchestration::mcp_tools::resolve_t3_tool_among(
+        str_field(&item, "toolName"),
+        &["html_render"],
+    );
+    if tool.is_none() || item["output"]["isError"] == json!(true) {
         return Err(Access::Unavailable);
     }
     let render = &item["output"]["htmlRender"];
     let Some(attachment_id) = str_field(render, "attachmentId") else {
         return Err(Access::Unavailable);
     };
-    let title = str_field(render, "title").unwrap_or_default().to_owned();
     let thread_id = str_field(&item, "threadId").unwrap_or_default();
     if crate::host::assets::store::thread_segment(attachment_id)
         != crate::host::assets::store::safe_thread_segment(thread_id)
     {
         return Err(Access::Unavailable);
     }
-    let path =
-        crate::host::assets::store::resolve_by_id(&state.config.attachments_dir(), attachment_id)
-            .ok_or(Access::Unavailable)?;
-    Ok((path, title))
+    crate::host::assets::store::resolve_by_id(&state.config.attachments_dir(), attachment_id)
+        .ok_or(Access::Unavailable)
 }
 
 /// `attachment`: a file in the shared thread or one of the share's messages, never a dismissed

@@ -885,6 +885,18 @@ fn dispatch_error(command: &Value, error: &CommitError) -> Value {
             "message": format!("Failed to load orchestration projection for thread {thread_id}."),
             "cause": {"name": "ProjectionStoreThreadNotFoundError", "message": refusal.0},
         });
+    } else if let CommitError::Refused(refusal) = error
+        && command_type == "queued-run.edit"
+    {
+        // A refused edit is reported as rejected, so clients drop it instead of retrying.
+        wire["cause"] = json!({
+            "cause": refusal.0,
+            "message": format!(
+                "Orchestration command queued-run.edit ({}) was rejected before commit.",
+                command_id.as_str().unwrap_or_default()
+            ),
+            "name": "OrchestratorCommandRejectedError",
+        });
     } else if let CommitError::Refused(refusal) = error {
         wire["cause"] = json!({
             "cause": refusal.0,

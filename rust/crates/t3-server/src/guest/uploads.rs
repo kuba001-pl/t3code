@@ -57,27 +57,50 @@ pub fn host_image_type(path: &str) -> Option<&'static str> {
     }
 }
 
-static MARKDOWN_IMAGE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"!\[[^\]]*\]\(\s*(?:<([^>]*)>|([^\s)]+))(?:\s+"[^"]*")?\s*\)"#).expect("image")
-});
 static HTML_IMAGE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("img")
 });
 
-/// The image sources a reply's markdown shows (`chatMarkdownImageSources`, for the image forms
-/// agents write: `![alt](src)` and `<img src>`).
+/// The image sources a reply's markdown shows (`chatMarkdownImageSources`): markdown images and
+/// `<img src>`, never ones in code.
 pub fn image_sources(text: &str) -> Vec<String> {
+    use markdown::mdast::Node;
+    fn definitions<'a>(node: &'a Node, found: &mut Vec<(&'a str, &'a str)>) {
+        if let Node::Definition(definition) = node {
+            found.push((&definition.identifier, &definition.url));
+        }
+        for child in node.children().into_iter().flatten() {
+            definitions(child, found);
+        }
+    }
+    fn visit(node: &Node, defined: &[(&str, &str)], sources: &mut Vec<String>) {
+        match node {
+            Node::Image(image) => sources.push(image.url.clone()),
+            Node::ImageReference(image) => sources.extend(
+                defined
+                    .iter()
+                    .find(|(identifier, _)| *identifier == image.identifier)
+                    .map(|(_, url)| (*url).to_owned()),
+            ),
+            Node::Html(html) => sources.extend(
+                HTML_IMAGE
+                    .captures_iter(&html.value)
+                    .filter_map(|c| c.get(1).or_else(|| c.get(2)))
+                    .map(|m| m.as_str().to_owned()),
+            ),
+            _ => {}
+        }
+        for child in node.children().into_iter().flatten() {
+            visit(child, defined, sources);
+        }
+    }
+    let Ok(tree) = markdown::to_mdast(text, &markdown::ParseOptions::gfm()) else {
+        return Vec::new();
+    };
+    let mut defined = Vec::new();
+    definitions(&tree, &mut defined);
     let mut sources = Vec::new();
-    for c in MARKDOWN_IMAGE.captures_iter(text) {
-        if let Some(m) = c.get(1).or_else(|| c.get(2)) {
-            sources.push(m.as_str().to_owned());
-        }
-    }
-    for c in HTML_IMAGE.captures_iter(text) {
-        if let Some(m) = c.get(1).or_else(|| c.get(2)) {
-            sources.push(m.as_str().to_owned());
-        }
-    }
+    visit(&tree, &defined, &mut sources);
     sources
 }
 

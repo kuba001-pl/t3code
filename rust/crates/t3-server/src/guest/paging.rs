@@ -3,8 +3,8 @@
 //! work mode), computed over the thread's full visible timeline.
 //!
 //! Node reads the opening snapshot through a SQL window (`getThreadSnapshotWindow`, 600 rows and
-//! 20 user turns) before bounding it; this reads the whole timeline, which picks the same rows
-//! whenever the window holds the newest 10 user turns.
+//! 20 user turns) before bounding it; `snapshot_window` keeps the same records of the whole
+//! projection.
 
 use std::collections::{HashMap, HashSet};
 
@@ -16,6 +16,9 @@ use crate::orchestration::str_field;
 
 const MAX_RAW_TURNS: usize = 150;
 const CURSOR_MAX_LENGTH: usize = 4_096;
+/// `SNAPSHOT_ROW_LIMIT` and `SNAPSHOT_USER_TURN_LIMIT` of the guest stream.
+const SNAPSHOT_ROW_LIMIT: usize = 600;
+const SNAPSHOT_USER_TURN_LIMIT: usize = 20;
 
 /// `ThreadHistoryPagePolicy`.
 #[derive(Clone, Copy)]
@@ -404,6 +407,277 @@ fn missing_interrupt_requests(rows: &[Value], page: &[Value]) -> Vec<Value> {
         })
         .cloned()
         .collect()
+}
+
+const ACTIVE_RUN: [&str; 5] = ["queued", "preparing", "starting", "running", "waiting"];
+
+fn status_in(record: &Value, statuses: &[&str]) -> bool {
+    str_field(record, "status").is_some_and(|status| statuses.contains(&status))
+}
+
+fn field_in(record: &Value, key: &str, ids: &HashSet<String>) -> bool {
+    str_field(record, key).is_some_and(|id| ids.contains(id))
+}
+
+/// `getThreadSnapshotWindow(threadId, {rowLimit: 600, userTurnLimit: 20})`: the records the
+/// newest turns' items refer to, and whatever is still live. `presented_run` is the run the
+/// shell shows as the thread's latest.
+pub fn snapshot_window(projection: &mut Value, presented_run: Option<&str>) {
+    let ids = |rows: &[Value], key: &str| -> HashSet<String> {
+        rows.iter()
+            .filter_map(|row| str_field(row, key).map(str::to_owned))
+            .collect()
+    };
+    let unstarted: HashSet<String> = array(projection, "runs")
+        .iter()
+        .filter(|run| {
+            run["status"] == "queued" || (run["status"] == "cancelled" && run["startedAt"].is_null())
+        })
+        .filter_map(|run| str_field(run, "id").map(str::to_owned))
+        .collect();
+    let rolled_back: HashSet<String> = array(projection, "runs")
+        .iter()
+        .filter(|run| run["status"] == "rolled_back")
+        .filter_map(|run| str_field(run, "id").map(str::to_owned))
+        .collect();
+    let eligible: Vec<&Value> = array(projection, "turnItems")
+        .iter()
+        .filter(|item| {
+            !field_in(item, "runId", &rolled_back)
+                && !(item["inputIntent"] == "queued_turn" && field_in(item, "runId", &unstarted))
+        })
+        .collect();
+    let ordinal = |item: &Value| item["ordinal"].as_i64().unwrap_or(0);
+    let mut user_turns: Vec<i64> = eligible
+        .iter()
+        .filter(|item| is_user_turn(item))
+        .map(|item| ordinal(item))
+        .collect();
+    user_turns.sort_unstable_by(|a, b| b.cmp(a));
+    let boundary = user_turns
+        .get(SNAPSHOT_USER_TURN_LIMIT + 1)
+        .copied()
+        .unwrap_or(0);
+    let recent: Vec<&Value> = eligible
+        .into_iter()
+        .filter(|item| ordinal(item) >= boundary)
+        .collect();
+    let cohort: Vec<Value> = recent[recent.len().saturating_sub(SNAPSHOT_ROW_LIMIT)..]
+        .iter()
+        .map(|item| (*item).clone())
+        .collect();
+
+    let active_runs: HashSet<String> = array(projection, "runs")
+        .iter()
+        .filter(|run| status_in(run, &ACTIVE_RUN))
+        .filter_map(|run| str_field(run, "id").map(str::to_owned))
+        .collect();
+    let of_settled_run = |record: &Value| {
+        record["kind"] == "todo_list"
+            && str_field(record, "runId").is_some_and(|run| !active_runs.contains(run))
+    };
+    let run_ids = ids(&cohort, "runId");
+    // The newest list's owner, then its last list by item order.
+    let run_ordinals: HashMap<&str, i64> = array(projection, "runs")
+        .iter()
+        .filter_map(|run| Some((str_field(run, "id")?, run["ordinal"].as_i64()?)))
+        .collect();
+    let lists: Vec<&Value> = array(projection, "plans")
+        .iter()
+        .filter(|plan| plan["kind"] == "todo_list" && plan["status"] != "superseded")
+        .filter(|plan| run_id(plan).is_some_and(|run| run_ordinals.contains_key(run)))
+        .collect();
+    let owner = lists
+        .iter()
+        .max_by_key(|plan| {
+            (
+                run_id(plan).and_then(|run| run_ordinals.get(run).copied()),
+                str_field(plan, "id"),
+            )
+        })
+        .copied();
+    let latest_list: Option<(String, String)> = owner.and_then(|owner| {
+        let run = run_id(owner)?;
+        let of_run: HashSet<&str> = lists
+            .iter()
+            .filter(|plan| run_id(plan) == Some(run))
+            .filter_map(|plan| str_field(plan, "id"))
+            .collect();
+        let shown = array(projection, "turnItems")
+            .iter()
+            .filter(|item| item["type"] == "todo_list" && run_id(item) == Some(run))
+            .filter(|item| str_field(item, "planId").is_some_and(|plan| of_run.contains(plan)))
+            .max_by_key(|item| ordinal(item))
+            .and_then(|item| str_field(item, "planId"))
+            .filter(|_| of_run.len() > 1);
+        Some((
+            shown.or_else(|| str_field(owner, "id"))?.to_owned(),
+            run.to_owned(),
+        ))
+    });
+    let last_session_run = latest_list.as_ref().and_then(|_| {
+        array(projection, "runs")
+            .iter()
+            .filter(|run| !run["providerThreadId"].is_null() && !run["startedAt"].is_null())
+            .max_by_key(|run| run["ordinal"].as_i64())
+            .and_then(|run| str_field(run, "id").map(str::to_owned))
+    });
+    let list_run = latest_list.as_ref().map(|(_, run)| run.clone());
+
+    let mut nodes = ids(&cohort, "nodeId");
+    let live = ["pending", "starting", "running", "waiting"];
+    let mut keep = |record: &Value, key: &str| {
+        if let Some(id) = str_field(record, key) {
+            nodes.insert(id.to_owned());
+        }
+    };
+    for node in array(projection, "nodes") {
+        if status_in(node, &live) && !of_settled_run(node) {
+            keep(node, "id");
+        }
+    }
+    for attempt in array(projection, "attempts") {
+        if status_in(attempt, &live) || field_in(attempt, "runId", &run_ids) {
+            keep(attempt, "rootNodeId");
+        }
+    }
+    for run in array(projection, "runs") {
+        if status_in(run, &ACTIVE_RUN) || field_in(run, "id", &run_ids) {
+            keep(run, "rootNodeId");
+        }
+    }
+    for request in array(projection, "runtimeRequests") {
+        if status_in(request, &["pending", "waiting"]) {
+            keep(request, "nodeId");
+        }
+    }
+    for subagent in array(projection, "subagents") {
+        if status_in(subagent, &live) {
+            keep(subagent, "parentNodeId");
+        }
+    }
+    for turn in array(projection, "providerTurns") {
+        if status_in(turn, &live[1..]) {
+            keep(turn, "nodeId");
+        }
+    }
+    let parents: HashMap<&str, &str> = array(projection, "nodes")
+        .iter()
+        .filter_map(|node| Some((str_field(node, "id")?, str_field(node, "parentNodeId")?)))
+        .collect();
+    let mut open: Vec<String> = nodes.iter().cloned().collect();
+    while let Some(parent) = open.pop().and_then(|id| parents.get(id.as_str()).copied()) {
+        if nodes.insert(parent.to_owned()) {
+            open.push(parent.to_owned());
+        }
+    }
+
+    let provider_threads = ids(&cohort, "providerThreadId");
+    let provider_turns = ids(&cohort, "providerTurnId");
+    let messages = ids(&cohort, "messageId");
+    let plans = ids(&cohort, "planId");
+    let checkpoints = ids(&cohort, "checkpointId");
+    let handoffs = ids(&cohort, "contextHandoffId");
+    let sessions: HashSet<String> = array(projection, "providerThreads")
+        .iter()
+        .filter(|thread| field_in(thread, "id", &provider_threads))
+        .filter_map(|thread| str_field(thread, "providerSessionId").map(str::to_owned))
+        .collect();
+    let list_thread = list_run.as_deref().and_then(|list| {
+        array(projection, "runs")
+            .iter()
+            .find(|run| run["id"] == list)
+            .and_then(|run| str_field(run, "providerThreadId").map(str::to_owned))
+    });
+    let last_turn_checkpoint = array(projection, "checkpoints")
+        .iter()
+        .filter(|checkpoint| checkpoint["status"] == "ready" && !checkpoint["appRunOrdinal"].is_null())
+        .max_by_key(|checkpoint| checkpoint["appRunOrdinal"].as_i64())
+        .and_then(|checkpoint| str_field(checkpoint, "id").map(str::to_owned));
+    let thread = projection["thread"]["id"].clone();
+    let is = |record: &Value, id: Option<&str>| id.is_some() && str_field(record, "id") == id;
+    let list_id = latest_list.as_ref().map(|(plan, _)| plan.as_str());
+
+    // Rows below the window go, and the kept ones count positions from its start. A fork keeps
+    // its inherited rows.
+    let shown = ids(&cohort, "id");
+    if let Some(rows) = projection["visibleTurnItems"].as_array_mut() {
+        let mut kept = std::mem::take(rows);
+        kept.retain(|row| !is_local(&thread, row) || field_in(row, "sourceItemId", &shown));
+        *rows = renumber(kept);
+    }
+    let mut retain = |key: &str, test: &dyn Fn(&Value) -> bool| {
+        if let Some(rows) = projection[key].as_array_mut() {
+            rows.retain(|row| test(row));
+        }
+    };
+    retain("runs", &|run| {
+        status_in(run, &ACTIVE_RUN)
+            || field_in(run, "id", &run_ids)
+            || is(run, presented_run)
+            || is(run, list_run.as_deref())
+            || is(run, last_session_run.as_deref())
+    });
+    retain("attempts", &|attempt| {
+        status_in(attempt, &live) || field_in(attempt, "runId", &run_ids)
+    });
+    retain("nodes", &|node| field_in(node, "id", &nodes));
+    retain("subagents", &|subagent| {
+        status_in(subagent, &live)
+            || subagent["status"] == "idle"
+            || field_in(subagent, "runId", &run_ids)
+            || field_in(subagent, "parentNodeId", &nodes)
+    });
+    retain("providerSessions", &|session| {
+        status_in(session, &live[1..]) || field_in(session, "id", &sessions)
+    });
+    retain("providerThreads", &|row| {
+        (row["appThreadId"] == thread && row["status"] == "active")
+            || field_in(row, "id", &provider_threads)
+            || field_in(row, "ownerNodeId", &nodes)
+            || is(row, list_thread.as_deref())
+    });
+    retain("providerTurns", &|turn| {
+        status_in(turn, &live[1..])
+            || field_in(turn, "id", &provider_turns)
+            || field_in(turn, "nodeId", &nodes)
+    });
+    retain("runtimeRequests", &|request| {
+        status_in(request, &["pending", "waiting"])
+            || field_in(request, "nodeId", &nodes)
+            || field_in(request, "providerTurnId", &provider_turns)
+    });
+    retain("messages", &|message| {
+        field_in(message, "id", &messages) || field_in(message, "runId", &active_runs)
+    });
+    retain("plans", &|plan| {
+        (plan["status"] == "active" && !of_settled_run(plan))
+            || is(plan, list_id)
+            || field_in(plan, "id", &plans)
+    });
+    retain("checkpointScopes", &|scope| {
+        field_in(scope, "runId", &run_ids)
+            || field_in(scope, "nodeId", &nodes)
+            || scope["kind"] == "manual"
+    });
+    retain("checkpoints", &|checkpoint| {
+        status_in(checkpoint, &["pending", "capturing"])
+            || (checkpoint["runId"].is_null()
+                && checkpoint["ordinalWithinScope"] == 0
+                && checkpoint["status"] == "ready")
+            || is(checkpoint, last_turn_checkpoint.as_deref())
+            || field_in(checkpoint, "id", &checkpoints)
+            || field_in(checkpoint, "runId", &run_ids)
+            || field_in(checkpoint, "nodeId", &nodes)
+    });
+    retain("contextHandoffs", &|handoff| {
+        status_in(handoff, &["pending", "ready"]) || field_in(handoff, "id", &handoffs)
+    });
+    retain("contextTransfers", &|transfer| {
+        status_in(transfer, &["pending", "running", "waiting"])
+            || field_in(transfer, "targetRunId", &run_ids)
+            || field_in(transfer, "contextHandoffId", &handoffs)
+    });
 }
 
 /// `messagesForBoundedProjection` with `pruneOffWindowMessages` off.

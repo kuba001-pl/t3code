@@ -479,7 +479,14 @@ async fn stream(State(state): State<SharedState>, request: Request) -> Response 
     let read_id = thread_id.clone();
     let snapshot = state
         .read(move |connection| {
-            Ok(crate::orchestration::thread::read_thread_snapshot(connection, &read_id).ok())
+            let mut snapshot =
+                crate::orchestration::thread::read_thread_snapshot(connection, &read_id).ok();
+            if let Some(snapshot) = &mut snapshot {
+                let presented =
+                    crate::orchestration::shell::presented_run(connection, &read_id)?;
+                super::paging::snapshot_window(&mut snapshot.projection, presented.as_deref());
+            }
+            Ok(snapshot)
         })
         .await
         .ok()
@@ -714,24 +721,6 @@ async fn command_output(State(state): State<SharedState>, request: Request) -> R
     event_stream(rx)
 }
 
-/// `htmlRenderFileName`.
-fn html_render_file_name(title: &str) -> String {
-    let replaced: String = title
-        .chars()
-        .map(|c| {
-            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    let collapsed = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
-    let name: String = collapsed.chars().take(120).collect();
-    let name = name.trim();
-    format!("{}.html", if name.is_empty() { "Page" } else { name })
-}
-
 /// `downloadContentDisposition`.
 fn download_disposition(file_name: &str) -> String {
     let sanitized: String = file_name
@@ -783,21 +772,18 @@ async fn render(State(state): State<SharedState>, request: Request) -> Response 
         return bad_request();
     };
     match super::render(&state, &session, &item_id).await {
-        Ok((path, title)) => file_response(
+        Ok(path) => file_response(
             &path,
             &[
                 ("content-type", "text/html; charset=utf-8".into()),
                 ("cache-control", "no-store".into()),
                 ("x-content-type-options", "nosniff".into()),
+                // The asset route's sandbox: the page gets an opaque origin, so its scripts
+                // cannot act as the guest.
                 (
-                    "content-disposition",
-                    download_disposition(&html_render_file_name(&title)).replacen(
-                        "attachment",
-                        "inline",
-                        1,
-                    ),
+                    "content-security-policy",
+                    "sandbox allow-scripts allow-forms allow-popups allow-downloads".into(),
                 ),
-                ("content-security-policy", FILE_CSP.into()),
             ],
         ),
         Err(error) => error_response(error),
