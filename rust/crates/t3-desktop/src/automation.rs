@@ -501,6 +501,14 @@ fn run(
                 issues.update(cx, |issues, cx| issues.automation(verb, arg, window, cx));
             }
         }
+        // `guest-share [create]`: opens Share with guest for the open thread, then drives it.
+        "guest-share" => {
+            if let Some(dialog) = workspace.guest_share.clone() {
+                dialog.update(cx, |dialog, cx| dialog.create(window, cx));
+            } else if let Some(id) = workspace.session.read(cx).surface_thread_id() {
+                workspace.open_guest_share(id, window, cx);
+            }
+        }
         // `workflows [definitions | file <name>]`.
         "workflows" => {
             workspace.session.update(cx, |session, cx| {

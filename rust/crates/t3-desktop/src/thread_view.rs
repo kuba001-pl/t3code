@@ -133,6 +133,20 @@ impl ThreadView {
         }
     }
 
+    fn guest_indicator(&self, cx: &App) -> Option<AnyElement> {
+        let Selection::Thread(id) = &self.session.read(cx).selection else {
+            return None;
+        };
+        let detail = self.model.read(cx).detail.as_ref()?;
+        let share = crate::guest_share::share(&detail.thread.extra)?;
+        Some(crate::guest_share::indicator(
+            id,
+            share,
+            &self.session,
+            theme(cx),
+        ))
+    }
+
     fn header(&self, title: SharedString, project_id: Option<&str>, cx: &App) -> AnyElement {
         let theme = theme(cx);
         let session = self.session.read(cx);
@@ -224,7 +238,8 @@ impl ThreadView {
                                 )
                                 .child(div().flex_none().size(px(14.))),
                         ),
-                    ),
+                    )
+                    .children(self.guest_indicator(cx)),
             )
             .child(
                 div()
@@ -1021,6 +1036,23 @@ fn render_row(
     };
     // `TimelineListFooter`: the last row ends 24px above the composer.
     let last = ix + 1 == model.rows().len();
+    let waiting = last
+        .then(|| {
+            let share = crate::guest_share::share(&detail.thread.extra)?;
+            crate::guest_share::pending(&detail.thread.id, share, session, &theme)
+        })
+        .flatten();
+    if let Some(waiting) = waiting {
+        return div()
+            .child(
+                content_lane(content)
+                    .when(ix == 0, |lane| lane.pt(px(24.)))
+                    .pb(bottom),
+            )
+            .child(waiting)
+            .pb(px(24. + tail))
+            .into_any_element();
+    }
     content_lane(content)
         .when(ix == 0, |lane| lane.pt(px(24.)))
         .pb(bottom + if last { px(24. + tail) } else { px(0.) })
@@ -1028,19 +1060,34 @@ fn render_row(
 }
 
 fn user_message(item: &TurnItem, session: &Session, theme: &Theme) -> AnyElement {
-    let TurnItemBody::UserMessage { text, .. } = &item.body else {
+    let TurnItemBody::UserMessage { text, extra, .. } = &item.body else {
         return div().into_any_element();
     };
+    // The stored text names the guest for the agent; people see the guest's own words.
+    let guest = extra
+        .get("context")
+        .and_then(|context| context.get("guest"))
+        .filter(|guest| guest.is_object());
+    let text = guest
+        .and_then(|guest| guest["text"].as_str())
+        .unwrap_or(text);
     div()
         .flex()
         .flex_col()
         .items_end()
         .gap_1()
+        .children(guest.map(|guest| {
+            crate::guest_share::message_name(guest["name"].as_str().unwrap_or("Guest"), theme)
+        }))
         .child(
             div()
                 .max_w(gpui_kit::relative(0.8))
                 .rounded(RADIUS_2XL)
-                .bg(theme.message_surface)
+                .bg(if guest.is_some() {
+                    crate::guest_share::surface(theme)
+                } else {
+                    theme.message_surface
+                })
                 .p_3()
                 .text_sm()
                 .line_height(BODY_LINE)

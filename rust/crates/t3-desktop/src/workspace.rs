@@ -77,6 +77,7 @@ pub struct Workspace {
     /// The Pull requests page, likewise.
     pub pull_requests: Option<Entity<crate::pull_requests::PullRequestsView>>,
     pub workflows: Option<Entity<crate::workflows::WorkflowsView>>,
+    pub guest_share: Option<Entity<crate::guest_share::GuestShareDialog>>,
     /// The sidebar was open when Workflows collapsed it.
     sidebar_before_workflows: bool,
     /// The first-run Welcome page (`/welcome`), over the whole window while it shows.
@@ -301,6 +302,14 @@ impl Workspace {
             },
         )
         .detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, _, event: &crate::session::RequestGuestShare, window, cx| {
+                this.open_guest_share(event.0.clone(), window, cx);
+            },
+        )
+        .detach();
         let activity = cx.new(|cx| crate::activity::Activity::new(session.clone(), window, cx));
         let toasts = crate::toast::stack(cx);
         // `readInitialThreadSidebarWidth`: a stored width, at least 13rem.
@@ -344,6 +353,7 @@ impl Workspace {
             custom_snooze: None,
             custom_snooze_return: None,
             _custom_snooze_events: None,
+            guest_share: None,
             issues: None,
             pull_requests: None,
             workflows: None,
@@ -387,6 +397,36 @@ impl Workspace {
             },
         ));
         self.custom_snooze = Some(dialog);
+        cx.notify();
+    }
+
+    /// Opens "Share with guest" for a thread.
+    pub fn open_guest_share(
+        &mut self,
+        thread_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::guest_share::{GuestShareDialog, GuestShareEvent};
+        if self.palette.is_some() {
+            self.close_palette(false, window, cx);
+        }
+        let restore = window.focused(cx);
+        let session = self.session.clone();
+        let dialog = cx.new(|cx| GuestShareDialog::new(session, thread_id, window, cx));
+        cx.subscribe_in(
+            &dialog,
+            window,
+            move |this, _, GuestShareEvent::Close, window, cx| {
+                this.guest_share = None;
+                if let Some(handle) = &restore {
+                    window.focus(handle, cx);
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+        self.guest_share = Some(dialog);
         cx.notify();
     }
 
@@ -1449,6 +1489,7 @@ impl Render for Workspace {
         .children(self.palette_leaving.clone())
         .children(self.palette.clone())
         .children(self.custom_snooze.clone())
+        .children(self.guest_share.clone())
         .children(self.confirm_dialog(cx))
         .child(self.toasts.clone())
         // Painted last: closes the automation frame log's timing of this frame.

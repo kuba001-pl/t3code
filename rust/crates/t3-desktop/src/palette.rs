@@ -80,6 +80,7 @@ enum ThreadAct {
     Wake,
     Snooze(String),
     CustomSnooze,
+    ShareWithGuest,
     RegenerateTitle,
     MarkUnread,
     AutoSettle(bool),
@@ -715,6 +716,18 @@ impl Palette {
             scratch.shortcut =
                 crate::keybindings::shortcut("chat.newWithoutProject", "mod+alt+n", cx);
             items.push(scratch);
+        }
+        if let Selection::Thread(id) = &session.selection
+            && crate::guest_share::available(session)
+        {
+            items.push(plain_item(
+                "action:share-thread-with-guest",
+                "user-plus",
+                "Share with guest",
+                &["share", "guest", "invite", "link", "teammate"],
+                None,
+                Act::OnThread(id.clone(), ThreadAct::ShareWithGuest),
+            ));
         }
         items.extend(self.thread_action_items(session, cx));
         if session.new_projects_root.is_some() {
@@ -1602,6 +1615,12 @@ impl Palette {
             ThreadAct::CustomSnooze => {
                 session.update(cx, |_, cx| {
                     cx.emit(crate::session::RequestCustomSnooze(thread_id));
+                });
+                return None;
+            }
+            ThreadAct::ShareWithGuest => {
+                session.update(cx, |_, cx| {
+                    cx.emit(crate::session::RequestGuestShare(thread_id));
                 });
                 return None;
             }

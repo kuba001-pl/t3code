@@ -204,6 +204,11 @@ pub struct RequestCustomSnooze(pub ThreadId);
 
 impl EventEmitter<RequestCustomSnooze> for Session {}
 
+/// Opens "Share with guest" for a thread (`openGuestShareDialog`).
+pub struct RequestGuestShare(pub ThreadId);
+
+impl EventEmitter<RequestGuestShare> for Session {}
+
 impl EventEmitter<SelectionChanged> for Session {}
 impl EventEmitter<OpenAddProject> for Session {}
 impl EventEmitter<DraftRestored> for Session {}
@@ -1273,6 +1278,50 @@ impl Session {
             )
         });
         self.start_draft(project, cx);
+    }
+
+    /// The header's Stop sharing (`closeGuestShare`).
+    pub fn stop_guest_share(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        let failure = "Failed to stop guest share";
+        self.thread_action(
+            "thread.guest-share.close",
+            thread_id,
+            json!({}),
+            failure,
+            None,
+            cx,
+        );
+    }
+
+    /// Sends a guest's waiting message as a turn, or dismisses it. The server supplies the text.
+    pub fn resolve_guest_message(
+        &mut self,
+        thread_id: ThreadId,
+        message_id: &str,
+        send: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let failure = "Failed to resolve guest message";
+        let (kind, fields) = if send {
+            (
+                "message.dispatch",
+                json!({
+                    "messageId": new_id(),
+                    "guestMessageId": message_id,
+                    "text": "",
+                    "attachments": [],
+                    "dispatchMode": {"type": "queue_after_active"},
+                    "createdBy": "user",
+                    "creationSource": "web",
+                }),
+            )
+        } else {
+            (
+                "thread.guest-message.dismiss",
+                json!({"guestMessageId": message_id}),
+            )
+        };
+        self.thread_action(kind, thread_id, fields, failure, None, cx);
     }
 
     pub fn set_pinned(&mut self, thread_id: ThreadId, pinned: bool, cx: &mut Context<Self>) {
