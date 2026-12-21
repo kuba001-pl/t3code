@@ -13,6 +13,7 @@ pub mod host_resources;
 pub mod keybindings;
 pub mod lifecycle;
 pub mod local_servers;
+pub mod managed_policy;
 pub mod login_shell;
 pub mod mcp_client_oauth;
 pub mod mcp_gateway;
