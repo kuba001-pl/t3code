@@ -631,7 +631,13 @@ impl Sessions {
         // switch to it (`canApplyClaudeSelectionLive`: an effort is kept unless the new one has
         // its own).
         if let Some(selection) = &message.model_selection {
-            let live_effort = session.selection.lock().await.1.get("effortLevel").is_some();
+            let live_effort = session
+                .selection
+                .lock()
+                .await
+                .1
+                .get("effortLevel")
+                .is_some();
             let next_effort = flag_settings(selection).get("effortLevel").is_some();
             if (next_effort || !live_effort)
                 && let Err(error) = session.apply_selection(selection).await
@@ -966,7 +972,10 @@ async fn open_session(
         client,
         thread_id: start.thread_id.clone(),
         native_id,
-        selection: tokio::sync::Mutex::new((api_model(start), flag_settings(&start.run["modelSelection"]))),
+        selection: tokio::sync::Mutex::new((
+            api_model(start),
+            flag_settings(&start.run["modelSelection"]),
+        )),
         payload,
         inbound: tokio::sync::Mutex::new(inbound),
         active: Mutex::new(None),

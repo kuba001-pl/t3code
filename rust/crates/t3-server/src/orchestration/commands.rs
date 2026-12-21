@@ -1519,9 +1519,9 @@ pub fn decide_message_dispatch(
             connection,
             command,
             &thread,
-            &provider_thread,
             &model_selection,
             settings,
+            merge_backs,
         );
     }
     let ordinal = next_run_ordinal(connection, thread_id)?;
@@ -1640,43 +1640,7 @@ pub fn decide_message_dispatch(
         .instance(Some(&instance_id)),
     );
     if let Some(merge) = &merge {
-        let tag = |event: Event| event.run(Some(&run)).instance(Some(&instance_id));
-        events.push(tag(Event::new(
-            thread_id,
-            "context-handoff.updated",
-            &now,
-            merge.handoff.clone(),
-        )));
-        let merge_id = str_field(&merge.transfer, "id").unwrap_or_default();
-        for superseded in &merge.superseded {
-            let mut payload = superseded.clone();
-            payload["status"] = json!("superseded");
-            payload["error"] = json!(format!("Superseded by merge-back transfer {merge_id}."));
-            payload["updatedAt"] = json!(now);
-            events.push(tag(Event::new(
-                thread_id,
-                "context-transfer.updated",
-                &now,
-                payload,
-            )));
-        }
-        let mut payload = merge.transfer.clone();
-        payload["targetProviderInstanceId"] = json!(instance_id);
-        payload["targetRunId"] = json!(run);
-        payload["status"] = json!("consumed");
-        payload["resolution"] = json!({
-            "strategy": "fork_delta_context",
-            "contextHandoffId": merge.handoff["id"],
-        });
-        payload["error"] = Value::Null;
-        payload["updatedAt"] = json!(now);
-        payload["consumedAt"] = json!(now);
-        events.push(tag(Event::new(
-            thread_id,
-            "context-transfer.updated",
-            &now,
-            payload,
-        )));
+        events.extend(merge.events(thread_id, &run, &instance_id, &now));
     }
     let mut run_events = start.events(None);
     if let Some(merge) = &merge
