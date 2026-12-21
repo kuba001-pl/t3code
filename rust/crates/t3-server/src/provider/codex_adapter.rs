@@ -478,7 +478,18 @@ impl CodexTurn {
             return Vec::new();
         }
         match method {
-            "item/started" => self.on_item(&params["item"], false),
+            "item/started" => {
+                let item = &params["item"];
+                if item["type"] != "reasoning"
+                    && let (Some(id), Some(at)) =
+                        (item["id"].as_str(), params["startedAtMs"].as_i64())
+                {
+                    self.started
+                        .entry(id.to_owned())
+                        .or_insert_with(|| crate::time::format_iso(at));
+                }
+                self.on_item(item, false)
+            }
             "item/completed" => self.on_item(&params["item"], true),
             "item/agentMessage/delta" => {
                 let item_id = params["itemId"].as_str().unwrap_or_default().to_owned();
@@ -828,6 +839,10 @@ impl CodexTurn {
                     if let Some(path) = change["path"].as_str() {
                         kinds.insert(path.to_owned(), change["kind"].clone());
                     }
+                }
+                // Shown once settled; a pending approval lists its paths meanwhile.
+                if !completed {
+                    return Vec::new();
                 }
                 self.tool_item(&id, item, |_, _| {
                     let first = changes.first()?;
