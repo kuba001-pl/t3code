@@ -3,8 +3,8 @@
 //
 //   node rust/node-worker/build.mjs [--src <t3 node checkout>] [--out <dir>] [--without-cursor]
 //
-// --src is a T3 Code checkout with dependencies installed (default $T3CODE_NODE_SRC, else
-// /home/kuba001/t3code-node-ref); it is only read. --out defaults to rust/target/node-worker.
+// --src is a T3 Code checkout with dependencies installed (default $T3CODE_NODE_SRC, else this
+// one); it is only read. --out defaults to rust/target/node-worker.
 // --without-cursor leaves out @cursor/sdk, which is proprietary, and the worker that needs it.
 // The output is the worker tree a release ships beside (or inside) the binary:
 //   cursor-worker.mjs, workflow-worker.mjs, node_modules/ (runtime externals), BUILD.json
@@ -19,11 +19,14 @@ const argument = (name) => {
   return index === -1 ? undefined : process.argv[index + 1];
 };
 const src = path.resolve(
-  argument("--src") ?? process.env.T3CODE_NODE_SRC ?? "/home/kuba001/t3code-node-ref",
+  argument("--src") ?? process.env.T3CODE_NODE_SRC ?? path.join(here, "..", ".."),
 );
 const out = path.resolve(argument("--out") ?? path.join(here, "..", "target", "node-worker"));
 
 const pnpm = path.join(src, "node_modules", ".pnpm");
+if (!fs.existsSync(pnpm)) {
+  throw new Error(`${src} has no installed dependencies: pass --src or set T3CODE_NODE_SRC.`);
+}
 const esbuildDir = fs
   .readdirSync(pnpm)
   .filter((name) => /^esbuild@\d/.test(name))
@@ -114,6 +117,7 @@ const entries = {
 // One build for all entries: they share chunks, and splitting keeps lazily imported modules (the
 // engine itself is one) tree-shaken instead of whole.
 const result = await build({
+  absWorkingDir: src,
   entryPoints: entries,
   bundle: true,
   splitting: true,
@@ -223,7 +227,6 @@ const du = (dir) => {
   return total;
 };
 const report = {
-  source: src,
   node: process.version,
   workers: Object.keys(entries),
   externals: Object.fromEntries([...staged].map(([name, { version }]) => [name, version])),

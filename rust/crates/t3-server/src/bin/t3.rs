@@ -15,8 +15,8 @@ const USAGE: &str = "usage:
   t3 workflow <command> ...                           start, inspect and steer workflow runs
   t3 acp-mcp-bridge                                   MCP stdio bridge for ACP agents
   t3 acp-mcp-call <tool> <arguments-json|->           one T3 tool call from a terminal
-  t3 __bundle-node <out> [--workers <dir>] [--node <path>] [--level <n>]
-                                                      this binary with the Node workers appended
+  t3 __bundle-node <out> [--exe <path>] [--workers <dir>] [--node <path>] [--level <n>]
+                                                      this binary (or <path>) with the Node workers appended
   t3 --version
 
 Environment: T3CODE_PORT, T3CODE_HOST, T3CODE_HOME, T3CODE_MODE, VITE_DEV_SERVER_URL,
@@ -175,11 +175,13 @@ fn main() {
             let Some(out) = args.get(1) else {
                 fail(format!("__bundle-node needs an output path\n{USAGE}"), 2);
             };
+            let mut exe = None;
             let mut workers = None;
             let mut node = None;
             let mut level = 19;
             for (name, value) in flag_pairs(&args[2..]) {
                 match name.as_str() {
+                    "exe" => exe = Some(std::path::PathBuf::from(value)),
                     "workers" => workers = Some(std::path::PathBuf::from(value)),
                     "node" => node = Some(std::path::PathBuf::from(value)),
                     "level" => {
@@ -197,7 +199,9 @@ fn main() {
                         .map(|runtime| runtime.workers)
                 })
                 .unwrap_or_else(|| fail("no worker tree: pass --workers", 2));
-            let exe = std::env::current_exe().unwrap_or_else(|error| fail(error, 1));
+            let exe = exe.unwrap_or_else(|| {
+                std::env::current_exe().unwrap_or_else(|error| fail(error, 1))
+            });
             match t3_server::node_runtime::bundle(
                 &exe,
                 &workers,

@@ -193,6 +193,12 @@ impl Worker {
                 let runtime = crate::node_runtime::runtime()
                     .map_err(|message| WorkerFailure::new("worker.launch", message))?;
                 let entry = runtime.worker("cursor-worker");
+                if !entry.is_file() {
+                    return Err(WorkerFailure::new(
+                        "worker.launch",
+                        "This T3 Code build does not include the Cursor SDK, so Grok Build cannot run.",
+                    ));
+                }
                 (Some(runtime.node), entry)
             }
         };

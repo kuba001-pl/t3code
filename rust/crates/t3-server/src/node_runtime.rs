@@ -7,18 +7,20 @@
 //! - `T3CODE_NODE_WORKER_DIR` / `T3CODE_NODE`;
 //! - a payload appended to this executable (`t3 __bundle-node`), unpacked once into the cache;
 //! - a `node-worker` folder beside the executable;
-//! - the build tree of this checkout (`rust/target/node-worker`), for development;
+//! - the build tree of this checkout (`rust/target/node-worker`), in debug builds;
 //! - `node` on `PATH`.
 
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
 
 const MAGIC: &[u8; 8] = b"T3NODE01";
 const FOOTER: usize = 8 + 8 + 32;
+const UNUSED_AFTER: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 const KIND_FILE: u8 = 0;
 const KIND_SYMLINK: u8 = 1;
 const KIND_DIR: u8 = 2;
@@ -79,7 +81,7 @@ fn resolve() -> Result<Runtime, String> {
         .join("../../target/node-worker")
         .canonicalize()
         .ok()
-        .filter(|dir| dir.is_dir());
+        .filter(|dir| cfg!(debug_assertions) && dir.is_dir());
     let workers = env_path("T3CODE_NODE_WORKER_DIR")
         .or_else(|| unpacked.as_ref().map(|dir| dir.join("node-worker")))
         .or(beside)
@@ -117,7 +119,12 @@ pub fn unpack_appended(exe: &Path, cache: &Path) -> io::Result<Option<PathBuf>> 
     }
     let hash = hex(&footer[16..48]);
     let target = cache.join(&hash[..16]);
-    if target.join(".complete").is_file() {
+    if let Ok(complete) = fs::File::options()
+        .write(true)
+        .open(target.join(".complete"))
+    {
+        // Its time says when it was last used, which `prune` goes by.
+        let _ = complete.set_modified(SystemTime::now());
         return Ok(Some(target));
     }
     file.seek(SeekFrom::Start(length - FOOTER as u64 - payload_len))?;
@@ -141,7 +148,25 @@ pub fn unpack_appended(exe: &Path, cache: &Path) -> io::Result<Option<PathBuf>> 
         }
         Err(error) => return Err(error),
     }
+    prune(cache, &target);
     Ok(Some(target))
+}
+
+/// Removes what other builds unpacked and none has used for two weeks. A server that is still
+/// running from one loads parts of it as it goes, so a recent one stays.
+fn prune(cache: &Path, current: &Path) {
+    let Ok(entries) = fs::read_dir(cache) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let unused = fs::metadata(path.join(".complete"))
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|used| used.elapsed().is_ok_and(|age| age > UNUSED_AFTER));
+        if unused && path != current {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -274,9 +299,9 @@ pub fn bundle(
     level: i32,
 ) -> io::Result<Bundled> {
     let mut archive = Vec::new();
-    if !workers.join("cursor-worker.mjs").is_file() {
+    if !workers.join("workflow-worker.mjs").is_file() {
         return Err(io::Error::other(format!(
-            "{} is not a worker tree (no cursor-worker.mjs)",
+            "{} is not a worker tree (no workflow-worker.mjs)",
             workers.display()
         )));
     }
@@ -318,7 +343,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let workers = dir.path().join("w");
         fs::create_dir_all(workers.join("node_modules/pkg/bin")).unwrap();
-        fs::write(workers.join("cursor-worker.mjs"), "console.log(1)").unwrap();
+        fs::write(workers.join("workflow-worker.mjs"), "console.log(1)").unwrap();
         fs::write(workers.join("node_modules/pkg/bin/tool"), "#!/bin/sh\n").unwrap();
         set_mode(&workers.join("node_modules/pkg/bin/tool"), 0o755).unwrap();
         #[cfg(unix)]
@@ -329,7 +354,7 @@ mod tests {
         fs::write(&node, b"node").unwrap();
         let out = dir.path().join("bundled");
         let sizes = bundle(&exe, &workers, Some(&node), &out, 3).unwrap();
-        assert_eq!(sizes.executable, 21);
+        assert_eq!(sizes.executable, 20);
         assert!(
             fs::read(&out)
                 .unwrap()
@@ -340,7 +365,7 @@ mod tests {
         assert_eq!(unpack_appended(&exe, &cache).unwrap(), None);
         let unpacked = unpack_appended(&out, &cache).unwrap().unwrap();
         assert_eq!(
-            fs::read_to_string(unpacked.join("node-worker/cursor-worker.mjs")).unwrap(),
+            fs::read_to_string(unpacked.join("node-worker/workflow-worker.mjs")).unwrap(),
             "console.log(1)"
         );
         assert_eq!(fs::read(unpacked.join("node/bin/node")).unwrap(), b"node");
@@ -355,6 +380,17 @@ mod tests {
                 Path::new("bin/tool")
             );
         }
+        // Another build's leftovers go once unused for long; recent ones stay.
+        for (name, age) in [("old", 15), ("recent", 1)] {
+            fs::create_dir_all(cache.join(name)).unwrap();
+            let complete = fs::File::create(cache.join(name).join(".complete")).unwrap();
+            complete
+                .set_modified(SystemTime::now() - Duration::from_secs(age * 24 * 60 * 60))
+                .unwrap();
+        }
+        prune(&cache, &unpacked);
+        assert!(!cache.join("old").exists());
+        assert!(cache.join("recent").exists());
         // A second start reuses what the first unpacked.
         fs::write(unpacked.join("marker"), "kept").unwrap();
         assert_eq!(unpack_appended(&out, &cache).unwrap().unwrap(), unpacked);
@@ -366,7 +402,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let workers = dir.path().join("w");
         fs::create_dir_all(&workers).unwrap();
-        fs::write(workers.join("cursor-worker.mjs"), "x").unwrap();
+        fs::write(workers.join("workflow-worker.mjs"), "x").unwrap();
         let exe = dir.path().join("exe");
         fs::write(&exe, b"exe").unwrap();
         let out = dir.path().join("bundled");

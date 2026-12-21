@@ -82,3 +82,21 @@ upgrade on purpose.
 
 `rust-toolchain.toml` pins **1.100.0**. That is the version GPUI itself pins,
 and older compilers fail because GPUI uses `str::trim_prefix`.
+
+## The bundled Node runtime
+
+Two features need Node: the Cursor provider (`@cursor/sdk`, a proprietary Node library) and
+Workflows (definitions are TypeScript that may import Node built-ins, run by T3's own Effect
+engine). Both run T3's own source as a worker process that speaks NDJSON on stdio. The server
+starts one only when a Cursor session opens, or when workflows are on and there is a definition or
+an earlier run.
+
+- `node rust/node-worker/build.mjs --src <T3 checkout with dependencies installed>` bundles the
+  workers into `rust/target/node-worker` (git-ignored). `--without-cursor` leaves the Cursor SDK
+  out; read its licence before shipping a build that contains it.
+- `t3 __bundle-node <out> --node <node binary>` appends the workers and Node to the executable
+  (`--exe` for another one). They unpack once into `$XDG_CACHE_HOME/t3code/node-runtime`.
+- Debug builds use `rust/target/node-worker` and `node` on `PATH`. `T3CODE_NODE_WORKER_DIR` and
+  `T3CODE_NODE` override either.
+- Rebuild the workers whenever the T3 source they come from changes: the workflow engine and the
+  database schema of the server must be from the same version.
