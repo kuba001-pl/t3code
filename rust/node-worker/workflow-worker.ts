@@ -405,7 +405,9 @@ const callTool = Effect.fn("WorkflowWorker.callTool")(function* (input: any) {
   const { capabilities, ...scope } = input.scope;
   return yield* Effect.gen(function* () {
     const toolkit = yield* WorkflowToolkit;
-    const answered: any = yield* toolkit.handle("t3_workflow", input.arguments);
+    const answered: any = yield* toolkit
+      .handle("t3_workflow", input.arguments)
+      .pipe(Stream.unwrap, Stream.runLast, Effect.flatMap(Effect.fromOption));
     return { isFailure: answered.isFailure === true, value: answered.encodedResult };
   }).pipe(
     Effect.provide(HandlersLayer.layer(layer) as never),

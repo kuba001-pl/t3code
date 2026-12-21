@@ -974,6 +974,7 @@ async fn launch_thread(state: &SharedState, payload: Value) -> Reply {
     // Only an agent's launch carries these; the client input schema has none of them.
     launch.extra.remove("createdBy");
     launch.extra.remove("titleRenamed");
+    launch.extra.remove("workflowRun");
     if let Some(message) = launch.initial_message.as_mut() {
         message.extra.remove("senderThreadId");
     }

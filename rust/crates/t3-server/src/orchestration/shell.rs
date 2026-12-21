@@ -1260,6 +1260,7 @@ fn shell_state(
         "linkOrigin",
         "delegatedFrom",
         "workflowRun",
+        "workflowRun",
         "handoff",
     ] {
         if let Some(value) = t.get(key) {

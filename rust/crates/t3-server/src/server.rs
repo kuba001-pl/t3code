@@ -129,7 +129,9 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         host: crate::host::HostState::new(&config, &descriptor),
         mcp: Default::default(),
         mcp_oauth,
+        workflows: Default::default(),
     });
+    let serving = state.clone();
     state.host.settings.sweep_orphaned_project_overrides().await;
     crate::host::telemetry::start(&state);
     crate::host::storage::start_cleanup(&state);
@@ -225,6 +227,8 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         }
     }
     crate::host::connect_tunnel::stop().await;
+    // Before the orchestrator, which the engine's steps still call into.
+    serving.workflows.shutdown().await;
     orchestrator.shutdown().await;
     drop(ownership);
     Ok(())
