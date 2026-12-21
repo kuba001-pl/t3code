@@ -67,12 +67,15 @@ fn display_name(driver: &str) -> &str {
 }
 
 /// `settings.json`: the sparse (non-default) settings the Node server persists.
+/// A managed policy's provider limits are laid over it, as Node's `getSettings` does.
 pub fn read_settings(path: &Path) -> Map<String, Value> {
-    std::fs::read_to_string(path)
+    let mut settings = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    crate::host::managed_policy::apply_limits(&mut settings);
+    settings
 }
 
 /// `resolveProviderInstanceEnabled` / the unconfigured-default rule.
@@ -413,6 +416,9 @@ pub fn build_config(inputs: &ConfigInputs<'_>, compact: bool) -> Value {
         );
     } else {
         object.insert("settings".into(), Value::Object(settings));
+    }
+    if let Some(policy) = crate::host::managed_policy::current() {
+        object.insert("managedPolicy".into(), policy.summary.clone());
     }
     feature_flags(&mut object);
     object.insert("featureFlags".into(), server_feature_flags());

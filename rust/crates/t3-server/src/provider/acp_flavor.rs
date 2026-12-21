@@ -714,8 +714,12 @@ impl Configurer<'_> {
                 }
             }
         }
-        // The thread's other options the session offers (`configSelections`).
+        // The thread's other options the session offers (`configSelections`). No ported flavor
+        // maps its native modes to runtime modes, so under an administrator's ceiling below
+        // full access every native mode choice is dropped (`withinCeiling`).
         let state = self.snapshot();
+        let bounded = crate::host::managed_policy::runtime_mode_ceiling()
+            .is_some_and(|(_, ceiling)| ceiling != "full-access");
         for option in selection.options {
             let Some(id) = option["id"].as_str() else {
                 continue;
@@ -726,6 +730,9 @@ impl Configurer<'_> {
             let Some(live) = state.option(id) else {
                 continue;
             };
+            if bounded && (live["category"] == "mode" || live["category"] == "collaboration_mode") {
+                continue;
+            }
             if live["type"] == "select"
                 && let Some(value) = option["value"].as_str()
                 && !select_values(live).iter().any(|v| v == value)

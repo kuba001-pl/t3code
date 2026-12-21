@@ -825,6 +825,14 @@ fn dispatch_error(command: &Value, error: &CommitError) -> Value {
             "name": "OrchestratorProviderSelectionBusyError",
         });
     } else if let CommitError::Refused(refusal) = error
+        && crate::host::managed_policy::is_ceiling_refusal(&refusal.0)
+    {
+        // Node raises the ceiling as its own tagged error, not a dispatch failure.
+        wire["cause"] = json!({
+            "name": "OrchestratorRuntimeModeAboveCeilingError",
+            "message": refusal.0,
+        });
+    } else if let CommitError::Refused(refusal) = error
         && let Some(thread_id) = refusal
             .0
             .strip_prefix("No orchestration projection exists for thread ")
@@ -1001,6 +1009,28 @@ async fn launch_thread(state: &SharedState, payload: Value) -> Reply {
             "resumed": launched.resumed,
             "sequence": launched.sequence,
         })),
+        Err(CommitError::Refused(refusal))
+            if crate::host::managed_policy::is_ceiling_refusal(&refusal.0) =>
+        {
+            let command_id = payload.get("commandId").cloned().unwrap_or(Value::Null);
+            Reply::Exit(fail(json!({
+                "_tag": "OrchestrationV2ThreadLaunchError",
+                "commandId": command_id,
+                "projectId": payload.get("projectId").cloned().unwrap_or(Value::Null),
+                "message": "Failed to launch thread",
+                "cause": {
+                    "name": "ThreadLaunchError",
+                    "message": format!(
+                        "Thread launch {} failed during create-thread.",
+                        command_id.as_str().unwrap_or_default()
+                    ),
+                    "cause": {
+                        "name": "OrchestratorRuntimeModeAboveCeilingError",
+                        "message": refusal.0,
+                    },
+                },
+            })))
+        }
         Err(error) => Reply::Exit(fail(json!({
             "_tag": "OrchestrationV2ThreadLaunchError",
             "commandId": payload.get("commandId").cloned().unwrap_or(Value::Null),

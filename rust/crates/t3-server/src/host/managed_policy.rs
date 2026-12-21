@@ -385,25 +385,128 @@ fn unenforceable(document: &Value) -> Option<String> {
 }
 
 /// Every driver's launch fields a runtime-mode ceiling takes from users (`lockedInstanceFields`
-/// under `maxRuntimeMode`: each driver's launch configuration belongs to the administrator).
+/// under `maxRuntimeMode`: each driver's launch configuration and whole `environment` belong to
+/// the administrator), as Node lists them.
 const CEILING_LOCKED_INSTANCE_FIELDS: &[(&str, &[&str])] = &[
-    ("codex", &["config.binaryPath", "config.homePath", "config.shadowHomePath", "config.launchArgs", "environment"]),
-    ("claudeAgent", &["config.binaryPath", "config.homePath", "config.launchArgs", "environment"]),
-    ("antigravity", &["config.binaryPath", "config.launchArgs", "environment"]),
-    ("cursor", &["config.binaryPath", "config.launchArgs", "environment"]),
-    ("fx", &["config.binaryPath", "config.launchArgs", "environment"]),
-    ("kiro", &["config.binaryPath", "config.launchArgs", "environment"]),
-    ("muse", &["config.binaryPath", "config.launchArgs", "environment"]),
-    ("opencode", &["config.binaryPath", "config.serverUrl", "config.launchArgs", "environment"]),
+    ("codex", &["config.binaryPath", "config.launchArgs", "config.homePath", "config.shadowHomePath", "environment"]),
+    ("claudeAgent", &["config.binaryPath", "config.launchArgs", "config.homePath", "environment"]),
+    ("antigravity", &["config.binaryPath", "environment"]),
+    ("cursor", &["config.binaryPath", "environment"]),
+    ("fx", &["config.binaryPath", "environment"]),
+    ("kiro", &["config.binaryPath", "environment"]),
+    ("muse", &["config.binaryPath", "environment"]),
+    ("opencode", &["config.binaryPath", "config.serverUrl", "environment"]),
     ("pi", &["config.binaryPath", "config.launchArgs", "environment"]),
     ("acpRegistry", &["config.commandPath", "config.commandArgs", "environment"]),
 ];
 
-/// `ManagedLimits.allowsRemoteClients`.
-pub fn allows_remote_clients(document: &Value) -> bool {
+/// `ManagedProviders.applyLimits` under a runtime-mode ceiling with no pinned instances: every
+/// known driver's instance loses its launch fields and environment, so nothing a user set can
+/// launch an agent past the ceiling (`overlayInstance`).
+pub fn apply_limits(settings: &mut Map<String, Value>) {
+    let Some(policy) = current() else {
+        return;
+    };
+    if policy.document["limits"].get("maxRuntimeMode").is_none() {
+        return;
+    }
+    let Some(Value::Object(instances)) = settings.get_mut("providerInstances") else {
+        return;
+    };
+    for instance in instances.values_mut() {
+        let Some(envelope) = instance.as_object_mut() else {
+            continue;
+        };
+        let driver = envelope
+            .get("driver")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let Some((_, fields)) = CEILING_LOCKED_INSTANCE_FIELDS
+            .iter()
+            .find(|(known, _)| *known == driver)
+        else {
+            continue;
+        };
+        let had_config = envelope.contains_key("config");
+        let mut config = envelope
+            .remove("config")
+            .and_then(|config| config.as_object().cloned())
+            .unwrap_or_default();
+        for field in fields.iter().filter_map(|field| field.strip_prefix("config.")) {
+            config.remove(field);
+        }
+        envelope.remove("environment");
+        if had_config || !config.is_empty() {
+            envelope.insert("config".into(), Value::Object(config));
+        }
+    }
+}
+
+/// `ManagedPolicyRefusedError.message`.
+pub fn refused(document: &Value, action: &str, detail: Option<&str>) -> String {
+    let organization = document["organization"]
+        .as_str()
+        .unwrap_or("Your organization");
+    match detail {
+        Some(detail) => format!("{organization}'s policy does not allow {action}, {detail}."),
+        None => format!("{organization}'s policy does not allow {action}."),
+    }
+}
+
+/// `checkServerReachability` before the server binds: a policy file rules out every client kind
+/// it leaves out of `limits.clients`.
+pub fn check_reachability(auth_policy: &str, host: Option<&str>) -> Result<(), String> {
+    let Some(policy) = current() else {
+        return Ok(());
+    };
+    let document = &policy.document;
+    let wanted = match auth_policy {
+        "desktop-managed-local" => "desktop",
+        "loopback-browser" => "local-browser",
+        _ => "remote",
+    };
+    let allowed = document["limits"]["clients"]
+        .as_array()
+        .is_none_or(|clients| clients.iter().any(|client| client == wanted));
+    if allowed {
+        return Ok(());
+    }
+    Err(match wanted {
+        "remote" => refused(
+            document,
+            "remote clients",
+            Some(&format!(
+                "so the server cannot listen on {}",
+                match host {
+                    Some("") => "every interface",
+                    Some(host) => host,
+                    None => "this host",
+                }
+            )),
+        ),
+        "desktop" => refused(document, "the desktop app", None),
+        _ => refused(document, "browsers on this machine", None),
+    })
+}
+
+/// `ManagedLimits.allowsRemoteClients`: anything off this machine may pair.
+fn allows_remote_clients(document: &Value) -> bool {
     document["limits"]["clients"]
         .as_array()
         .is_none_or(|clients| clients.iter().any(|client| client == "remote"))
+}
+
+/// `createPairingLink`'s refusal: every link but the startup one lets another device pair.
+pub fn pairing_refusal() -> Option<String> {
+    let document = &current()?.document;
+    (!allows_remote_clients(document)).then(|| {
+        refused(
+            document,
+            "remote clients",
+            Some("so this server cannot create pairing links"),
+        )
+    })
 }
 
 /// `ManagedLimits.allowsConnect`: Connect is remote access too.
@@ -476,6 +579,14 @@ pub fn ceiling_message(organization: &str, ceiling: &str) -> String {
     format!("{organization} limits threads to {label}.")
 }
 
+/// Whether a refusal is `OrchestratorRuntimeModeAboveCeilingError`'s message.
+pub fn is_ceiling_refusal(text: &str) -> bool {
+    runtime_mode_ceiling().is_some_and(|(organization, ceiling)| {
+        let limit = ceiling_message(organization, ceiling);
+        text == limit || text == format!("{limit} Switch this thread's mode to continue.")
+    })
+}
+
 /// `managedCapabilityDenial` for the boolean limits and `remoteClients`.
 pub fn capability_denial(capability: &str) -> Option<String> {
     let policy = current()?;
@@ -502,6 +613,14 @@ pub fn capability_denial(capability: &str) -> Option<String> {
             document["organization"].as_str().unwrap_or_default()
         )
     })
+}
+
+/// `managedCapabilityDenial(…, "linkedEnvironments")`, borrowed for the server's life.
+pub fn links_disabled() -> Option<&'static str> {
+    static DENIAL: OnceLock<Option<String>> = OnceLock::new();
+    DENIAL
+        .get_or_init(|| capability_denial("linkedEnvironments"))
+        .as_deref()
 }
 
 /// `deniedBy` for `telemetry`: the policy can only switch analytics off.

@@ -653,6 +653,7 @@ impl SettingsStore {
     pub fn get(&self) -> Map<String, Value> {
         let mut settings = Self::decode(&self.read_file().unwrap_or_default());
         resolve_text_generation(&mut settings);
+        super::managed_policy::apply_limits(&mut settings);
         settings
     }
 

@@ -516,6 +516,12 @@ async fn pairing_token(
     if let Some(missing) = scopes.iter().find(|scope| !session.has_scope(scope)) {
         return scope_required(missing);
     }
+    if let Some(message) = crate::host::managed_policy::pairing_refusal() {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            json!({ "_tag": "EnvironmentHttpForbiddenError", "message": message }),
+        );
+    }
     let inner = state.clone();
     let label_for_row = label.clone();
     let result = state

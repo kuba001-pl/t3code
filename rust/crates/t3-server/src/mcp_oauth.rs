@@ -580,6 +580,11 @@ fn validate(
         .ok_or(AuthorizationError::Page(
             "This sign-in link names an unknown app. Start the sign-in again from it.",
         ))?;
+    if client.peer_link
+        && let Some(denial) = crate::host::managed_policy::links_disabled()
+    {
+        return Err(AuthorizationError::Page(denial));
+    }
     let Some(redirect_uri) = field("redirect_uri").filter(|presented| {
         client
             .redirect_uris
@@ -677,6 +682,9 @@ fn register(state: &SharedState, body: &[u8]) -> Response {
     }
     let peer_link =
         metadata.get("software_id").and_then(Value::as_str) == Some(MCP_PEER_LINK_SOFTWARE_ID);
+    if peer_link && let Some(denial) = crate::host::managed_policy::links_disabled() {
+        return registration_error("invalid_client_metadata", denial);
+    }
     let client_id = state
         .mcp_oauth
         .sign_client_id(name, &redirect_uris, peer_link);
@@ -884,6 +892,11 @@ async fn approval(state: &SharedState, headers: &HeaderMap, body: &[u8]) -> Resp
         "redirectHost": redirect_host,
         "environmentHost": environment_host,
     });
+    // A managed policy's ceiling: the page loads without the server's config.
+    if let Some((organization, ceiling)) = crate::host::managed_policy::runtime_mode_ceiling() {
+        details["runtimeModeCeiling"] =
+            json!({"organization": organization, "maxRuntimeMode": ceiling});
+    }
     if let Some((csrf, scopes)) = session {
         details["csrfToken"] = json!(csrf);
         details["oneClickAccess"] = json!(
@@ -1107,6 +1120,11 @@ async fn approve(
     decided: Decided,
     access: String,
 ) -> Result<String, String> {
+    if authorization.client.peer_link
+        && let Some(denial) = crate::host::managed_policy::links_disabled()
+    {
+        return Err(denial.to_owned());
+    }
     // Read before the approver is checked: a "revoke all others" ends this sign-in whether it
     // lands before the check or after the code is handed out.
     let approved_at = auth::OTHER_SESSION_REVOCATIONS.load(Ordering::SeqCst);
@@ -1281,6 +1299,7 @@ async fn exchange_code(
             && pending.resource == urls.resource
             && same_resource(&urls, field("resource"))
             && pkce_verifies(verifier, &pending.code_challenge)
+            && !(pending.peer_link && crate::host::managed_policy::links_disabled().is_some())
     }) else {
         return token_error("invalid_grant", INVALID_GRANT);
     };

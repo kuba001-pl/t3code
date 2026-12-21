@@ -544,7 +544,11 @@ impl Orchestrator {
             })
             .await?;
         drop(cascade_guards);
-        if kind == "queue.resume" || kind == "queued-run.start" {
+        if kind == "queue.resume"
+            || kind == "queued-run.start"
+            || (kind == "thread.runtime-mode.set"
+                && crate::host::managed_policy::runtime_mode_ceiling().is_some())
+        {
             drop(_guard);
             self.start_queued_run(&thread_id, selected_run.as_deref())
                 .await;
@@ -907,6 +911,27 @@ impl Orchestrator {
         let id = thread_id.to_owned();
         let selected = selected.map(str::to_owned);
         let settings = self.settings();
+        // Waits without a hold: lowering the thread's mode starts the queue again.
+        if let Some((_, ceiling)) = crate::host::managed_policy::runtime_mode_ceiling() {
+            let probe = id.clone();
+            let mode = self
+                .engine
+                .read(move |connection| {
+                    super::sink::read_payload(
+                        connection,
+                        "orchestration_v2_projection_threads",
+                        "thread_id",
+                        &probe,
+                    )
+                })
+                .await
+                .ok()
+                .flatten()
+                .and_then(|thread| thread["runtimeMode"].as_str().map(str::to_owned));
+            if mode.is_some_and(|mode| crate::mcp::tools::access::runtime_mode_above(&mode, ceiling)) {
+                return;
+            }
+        }
         let decided = self
             .engine
             .read(move |connection| {

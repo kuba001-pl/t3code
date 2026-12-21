@@ -26,6 +26,9 @@ pub enum ServeError {
     },
     #[error("startup pairing credential: {0}")]
     Pairing(#[from] rusqlite::Error),
+    /// `ManagedPolicyRefusedError`: the policy does not allow this configuration.
+    #[error("{0}")]
+    PolicyRefused(String),
     /// `ManagedPolicyFileError`: the policy cannot be enforced; the message says why.
     #[error("{0}")]
     ManagedPolicy(String),
@@ -60,6 +63,13 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         );
     }
     crate::host::managed_policy::install(policy);
+    let auth_policy = match (config.is_loopback(), config.mode) {
+        (false, _) => "remote-reachable",
+        (true, crate::config::Mode::Desktop) => "desktop-managed-local",
+        (true, crate::config::Mode::Web) => "loopback-browser",
+    };
+    crate::host::managed_policy::check_reachability(auth_policy, config.host.as_deref())
+        .map_err(ServeError::PolicyRefused)?;
     for dir in [
         config.state_dir.clone(),
         config.logs_dir(),
@@ -144,7 +154,13 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
             address.ip().to_string()
         };
         let (base_dir, secrets_dir) = (config.base_dir.clone(), config.secrets_dir());
+        // A policy that turns T3 Connect off keeps its tunnel down.
+        let connect = crate::host::managed_policy::current()
+            .is_none_or(|policy| crate::host::managed_policy::allows_connect(&policy.document));
         tokio::spawn(async move {
+            if !connect {
+                return;
+            }
             crate::host::connect_tunnel::start_if_origin_confirmed(
                 &base_dir,
                 &secrets_dir,
