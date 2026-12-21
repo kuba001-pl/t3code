@@ -111,6 +111,19 @@ pub fn hydrate(settings: &mut Map<String, Value>, read: &dyn Fn(&str) -> Option<
             }
         }
     });
+    // `materializeMcpServerSecrets`: a value typed into the file wins over a stored one, and the
+    // variable keeps its redacted marker.
+    map_mcp_variables(settings, &mut |site, variable| {
+        let mut variable = variable.clone();
+        if is_sensitive(&variable)
+            && variable.get("valueRedacted") == Some(&json!(true))
+            && value_of(&variable).is_empty()
+            && let Some(value) = read(&site_secret_name(site))
+        {
+            variable.insert("value".into(), json!(value));
+        }
+        variable
+    });
 }
 
 /// `mapSettingsSecrets`: every credential slot in `settings`, mapped in place.

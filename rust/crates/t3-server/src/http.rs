@@ -54,6 +54,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/ws", get(crate::ws::upgrade))
         .merge(crate::device::http::routes())
         .merge(crate::mcp::routes())
+        .merge(crate::host::mcp_relay::routes())
         .merge(crate::mcp_oauth::routes())
         .merge(crate::host::assets::routes())
         .merge(crate::guest::http::routes())
@@ -558,10 +559,17 @@ async fn pairing_token(
         }
         _ => return schema_error(),
     };
-    if input.get("purpose").is_some() || input.get("bindToSessionKey").is_some() {
-        // Peer links and session-key binding are not implemented yet.
-        return schema_error();
-    }
+    let peer_link = match input.get("purpose") {
+        None => false,
+        Some(purpose) if purpose == "peer-link" && input.get("access").is_some() => true,
+        Some(_) => return schema_error(),
+    };
+    let bind_to_session_key = !peer_link
+        && match input.get("bindToSessionKey") {
+            None => false,
+            Some(Value::Bool(true)) => true,
+            Some(_) => return schema_error(),
+        };
     let access = match input.get("access") {
         None => None,
         Some(Value::String(access)) => match crate::mcp_oauth::approval_prefix(access) {
@@ -612,6 +620,16 @@ async fn pairing_token(
     if let Some(missing) = scopes.iter().find(|scope| !session.has_scope(scope)) {
         return scope_required(missing);
     }
+    if bind_to_session_key {
+        // Only a DPoP session has a key, and this server issues none.
+        return request_invalid("session_key_required");
+    }
+    if let Some(message) = crate::host::managed_policy::pairing_refusal() {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            json!({ "_tag": "EnvironmentHttpForbiddenError", "message": message }),
+        );
+    }
     let inner = state.clone();
     let label_for_row = label.clone();
     let result = state
@@ -622,7 +640,7 @@ async fn pairing_token(
                     connection,
                     &scopes,
                     &level,
-                    prefix,
+                    (!peer_link).then_some(prefix),
                     label_for_row.as_deref(),
                     auth::PAIRING_TTL_MS,
                 ),
@@ -645,6 +663,9 @@ async fn pairing_token(
             body["expiresAt"] = json!(time::format_iso(link.expires_at_ms));
             if let Some((level, _)) = access {
                 body["access"] = json!(level);
+                if peer_link {
+                    body["purpose"] = json!("peer-link");
+                }
             }
             no_store(json_response(StatusCode::OK, body))
         }

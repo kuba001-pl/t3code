@@ -230,16 +230,47 @@ const MCP_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// T3 Code's own MCP server for a thread, as the `mcp_set_servers` control request carries it.
 /// It goes over stdin so the credential stays out of argv and inherited environments.
+/// The user's servers come first (`claudeUserMcpServers`); they are not pre-approved.
 fn t3_mcp_servers(session: Option<&McpProviderSessionConfig>) -> Option<Value> {
+    use crate::host::agent_tools::variable_record;
     let session = session?;
-    Some(json!({
-        "t3-code": {
+    let mut servers = Map::new();
+    for server in &session.tools.servers {
+        let transport = &server["transport"];
+        let entry = if transport["type"] == "stdio" {
+            json!({"type": "stdio", "command": transport["command"], "args": transport["args"],
+                "env": variable_record(&transport["env"])})
+        } else {
+            let mut entry = json!({"type": "http", "url": transport["url"],
+                "headers": variable_record(&transport["headers"])});
+            // The CLI reads a pre-registered OAuth client from `oauth`.
+            if let Some(oauth) = transport.get("oauth").filter(|o| o.is_object()) {
+                let mut client = json!({"clientId": oauth["clientId"]});
+                if let Some(secret) = oauth["clientSecret"]["value"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
+                    client["clientSecret"] = json!(secret);
+                }
+                entry["oauth"] = client;
+            }
+            entry
+        };
+        servers.insert(
+            server["name"].as_str().unwrap_or_default().to_owned(),
+            entry,
+        );
+    }
+    servers.insert(
+        "t3-code".into(),
+        json!({
             "type": "http",
             "url": session.endpoint,
             "headers": {"Authorization": session.authorization_header},
             "timeout": T3_MCP_TOOL_TIMEOUT_MS,
-        },
-    }))
+        }),
+    );
+    Some(Value::Object(servers))
 }
 
 fn flag_settings(selection: &Value) -> Value {
@@ -289,6 +320,7 @@ fn session_args(
     native_id: &str,
     resume: bool,
     t3_mcp: bool,
+    tools: Option<&crate::mcp::sessions::McpTools>,
 ) -> Vec<String> {
     let mut args = stream_json_args();
     args.push("--thinking=adaptive".into());
@@ -321,10 +353,35 @@ fn session_args(
         args.push(format!("--session-id={native_id}"));
     }
     args.extend(["--thinking-display".into(), "summarized".into()]);
-    args.extend([
-        "--settings".into(),
-        r#"{"showThinkingSummaries":true}"#.into(),
-    ]);
+    // `claudeToolSwitchSettings`: the flag-settings layer outranks the user's and project's
+    // settings files, so skills and the agent's own servers switched off stay off.
+    let mut settings = Map::new();
+    if let Some(tools) = tools {
+        if !tools.disabled_skills.is_empty() {
+            settings.insert(
+                "skillOverrides".into(),
+                Value::Object(
+                    tools
+                        .disabled_skills
+                        .iter()
+                        .map(|name| (name.clone(), json!("off")))
+                        .collect(),
+                ),
+            );
+        }
+        if !tools.disabled_agent_mcp_servers.is_empty() {
+            settings.insert(
+                "deniedMcpServers".into(),
+                tools
+                    .disabled_agent_mcp_servers
+                    .iter()
+                    .map(|name| json!({"serverName": name}))
+                    .collect(),
+            );
+        }
+    }
+    settings.insert("showThinkingSummaries".into(), json!(true));
+    args.extend(["--settings".into(), Value::Object(settings).to_string()]);
     args
 }
 
@@ -844,7 +901,7 @@ async fn open_session(
     }
     // `prepareMcpSession` before the process opens; an issued credential that no process
     // ends up holding is revoked with the failed open.
-    let prepared = start.prepare_mcp(providers, true);
+    let prepared = start.prepare_mcp(providers, true).await;
     let lease = prepared
         .as_ref()
         .map(|(credential, _)| providers.mcp.hold(credential));
@@ -856,6 +913,7 @@ async fn open_session(
         &native_id,
         resume,
         mcp_servers.is_some(),
+        prepared.as_ref().map(|(credential, _)| &credential.tools),
     );
     args.extend(base.launch_args.iter().cloned());
     let mut env = base.env.clone();

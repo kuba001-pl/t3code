@@ -65,6 +65,15 @@ fn presented_run_id(thread_id: &str) -> String {
     )
 }
 
+/// The run the shell shows as the thread's latest.
+pub fn presented_run(connection: &Connection, thread_id: &str) -> rusqlite::Result<Option<String>> {
+    connection.query_row(
+        &format!("SELECT {}", presented_run_id("?1")),
+        [thread_id],
+        |row| row.get(0),
+    )
+}
+
 fn is_background_wake_run(run: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM orchestration_v2_projection_messages wake

@@ -385,7 +385,7 @@ async fn open_session(
     )
     .await
     .map_err(|error| failed(format!("Muse SDK start failed: {error}")))?;
-    let prepared = start.prepare_mcp(providers, false);
+    let prepared = start.prepare_mcp(providers, false).await;
     if prepared.is_some() && !host.granted.iter().any(|cap| cap == "sessionMcp") {
         host.close().await;
         return Err(failed(

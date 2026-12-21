@@ -160,12 +160,20 @@ fn client_limits(caller: &Caller) -> Limits {
         .client
         .as_ref()
         .map_or("read-only", |client| client.access.as_str());
+    let mut runtime_mode = if access == "read-only" {
+        "approval-required"
+    } else {
+        access
+    };
+    // `withRuntimeModeCeiling`: a client approved above an administrator's ceiling acts as if it
+    // had narrowed itself to it.
+    if let Some((_, ceiling)) = crate::host::managed_policy::runtime_mode_ceiling()
+        && runtime_mode_above(runtime_mode, ceiling)
+    {
+        runtime_mode = ceiling;
+    }
     Limits {
-        runtime_mode: if access == "read-only" {
-            "approval-required".into()
-        } else {
-            access.into()
-        },
+        runtime_mode: runtime_mode.into(),
         interaction_mode: "default".into(),
     }
 }

@@ -76,6 +76,7 @@ fn main() {
                     ServeError::Ownership(OwnershipError::AlreadyRunning(_)) => {
                         EXIT_CODE_STATE_DIR_OWNED
                     }
+                    ServeError::ManagedPolicy(_) => t3_server::host::managed_policy::EXIT_CODE,
                     _ => 1,
                 };
                 fail(error, code);

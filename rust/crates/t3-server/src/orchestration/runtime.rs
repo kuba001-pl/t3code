@@ -544,7 +544,11 @@ impl Orchestrator {
             })
             .await?;
         drop(cascade_guards);
-        if kind == "queue.resume" || kind == "queued-run.start" {
+        if kind == "queue.resume"
+            || kind == "queued-run.start"
+            || (kind == "thread.runtime-mode.set"
+                && crate::host::managed_policy::runtime_mode_ceiling().is_some())
+        {
             drop(_guard);
             self.start_queued_run(&thread_id, selected_run.as_deref())
                 .await;
@@ -907,6 +911,29 @@ impl Orchestrator {
         let id = thread_id.to_owned();
         let selected = selected.map(str::to_owned);
         let settings = self.settings();
+        // Waits without a hold: lowering the thread's mode starts the queue again.
+        if let Some((_, ceiling)) = crate::host::managed_policy::runtime_mode_ceiling() {
+            let probe = id.clone();
+            let mode = self
+                .engine
+                .read(move |connection| {
+                    super::sink::read_payload(
+                        connection,
+                        "orchestration_v2_projection_threads",
+                        "thread_id",
+                        &probe,
+                    )
+                })
+                .await
+                .ok()
+                .flatten()
+                .and_then(|thread| thread["runtimeMode"].as_str().map(str::to_owned));
+            if mode
+                .is_some_and(|mode| crate::mcp::tools::access::runtime_mode_above(&mode, ceiling))
+            {
+                return;
+            }
+        }
         let decided = self
             .engine
             .read(move |connection| {
@@ -1427,6 +1454,15 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
         if payload.get(*key).is_none() {
             return Err(CommitError::Invalid(format!("{kind}: {key} is missing")));
         }
+    }
+    if kind == "thread.pull-request.link"
+        && !str_field(payload, "source").is_some_and(|source| {
+            ["manual", "created", "agent", "stack", "stack-dismissed"].contains(&source)
+        })
+    {
+        return Err(CommitError::Invalid(
+            "thread.pull-request.link: source is not a link source".into(),
+        ));
     }
     if kind == "thread.visit"
         && str_field(payload, "searchQuery").is_some_and(|q| q.encode_utf16().count() > 200)

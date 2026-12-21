@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::auth::{self, Auth};
 use crate::config::{DEFAULT_PORT, ServerConfig, is_loopback_host};
+use crate::host::managed_policy;
 use crate::orchestration::runtime::Orchestrator;
 use crate::ownership::{Ownership, OwnershipError};
 use crate::persistence::Db;
@@ -26,22 +27,12 @@ pub enum ServeError {
     },
     #[error("startup pairing credential: {0}")]
     Pairing(#[from] rusqlite::Error),
-    #[error(
-        "a managed policy is installed at {0}; this server does not enforce managed policies yet, \
-         so it will not start"
-    )]
+    /// `ManagedPolicyRefusedError`: the policy does not allow this configuration.
+    #[error("{0}")]
+    PolicyRefused(String),
+    /// `ManagedPolicyFileError`: the policy cannot be enforced; the message says why.
+    #[error("{0}")]
     ManagedPolicy(String),
-}
-
-/// `managedPolicyPath`: where an administrator installs T3 Code's policy.
-fn managed_policy_path() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "/Library/Application Support/T3Code/policy.json"
-    } else if cfg!(windows) {
-        "C:\\Program Files\\T3Code\\policy.json"
-    } else {
-        "/etc/t3code/policy.json"
-    }
 }
 
 fn io(context: impl Into<String>) -> impl FnOnce(std::io::Error) -> ServeError {
@@ -63,11 +54,23 @@ async fn bind(config: &ServerConfig) -> Result<tokio::net::TcpListener, ServeErr
 }
 
 pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
-    // A policy may forbid remote clients or pairing; refuse rather than run unrestricted.
-    let policy = managed_policy_path();
-    if std::path::Path::new(policy).exists() {
-        return Err(ServeError::ManagedPolicy(policy.to_owned()));
+    // A policy this server cannot fully enforce stops it rather than leave it looking managed.
+    let policy =
+        managed_policy::load(&managed_policy::path()).map_err(ServeError::ManagedPolicy)?;
+    if let Some(policy) = &policy {
+        eprintln!(
+            "Managed policy applies. path={} organization={}",
+            policy.path, policy.summary["organization"]
+        );
     }
+    managed_policy::install(policy);
+    let auth_policy = match (config.is_loopback(), config.mode) {
+        (false, _) => "remote-reachable",
+        (true, crate::config::Mode::Desktop) => "desktop-managed-local",
+        (true, crate::config::Mode::Web) => "loopback-browser",
+    };
+    managed_policy::check_reachability(auth_policy, config.host.as_deref())
+        .map_err(ServeError::PolicyRefused)?;
     for dir in [
         config.state_dir.clone(),
         config.logs_dir(),
@@ -114,6 +117,14 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
             registry: auth.thread_credentials.clone(),
             environment_id: environment_id.clone(),
             endpoint: crate::provider::mcp::endpoint(address),
+            tools: Some(crate::provider::mcp::ToolsSource {
+                settings: crate::host::settings::SettingsStore::new(
+                    config.settings_path(),
+                    config.secrets_dir(),
+                ),
+                secrets_dir: config.secrets_dir(),
+                db: db.clone(),
+            }),
         });
     orchestrator.start().await?;
     crate::workspace::projects::probe_scratch_root(&config.base_dir).await;
@@ -131,12 +142,21 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         mcp_oauth,
         workflows: Default::default(),
     });
+    if let Some(policy) = managed_policy::current() {
+        let remote = managed_policy::allows_remote_clients(&policy.document);
+        let connect = managed_policy::allows_connect(&policy.document);
+        state
+            .write(move |connection| auth::revoke_disallowed(connection, remote, connect))
+            .await?;
+    }
     let serving = state.clone();
     state.host.settings.sweep_orphaned_project_overrides().await;
     crate::host::telemetry::start(&state);
     crate::host::storage::start_cleanup(&state);
+    crate::forge::pr_linked::start(&state);
     crate::scheduled_tasks::start(&state);
     crate::workflows::start(&state);
+    crate::host::mcp_relay::watch_policy(&state);
     crate::device::follow_x86sim_setting(&state);
     {
         // `loopbackUrlHostForAddress`: an unspecified bind address reads as 127.0.0.1.
@@ -146,7 +166,13 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
             address.ip().to_string()
         };
         let (base_dir, secrets_dir) = (config.base_dir.clone(), config.secrets_dir());
+        // A policy that turns T3 Connect off keeps its tunnel down.
+        let connect = managed_policy::current()
+            .is_none_or(|policy| managed_policy::allows_connect(&policy.document));
         tokio::spawn(async move {
+            if !connect {
+                return;
+            }
             crate::host::connect_tunnel::start_if_origin_confirmed(
                 &base_dir,
                 &secrets_dir,

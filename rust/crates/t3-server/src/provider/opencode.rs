@@ -61,6 +61,8 @@ struct ThreadState {
     title: Option<String>,
     /// T3's MCP server as registered: name, directory and credential.
     mcp: Option<(String, String, String)>,
+    /// The user's servers as registered for this thread: name and directory (`userMcp`).
+    user_mcp: Vec<(String, String)>,
     active: Option<Active>,
     stranded_steers: Vec<String>,
     /// A stopped run whose end may still arrive; its end is swallowed.
@@ -108,6 +110,8 @@ pub struct OcSession {
     catalogs: Mutex<HashMap<String, Catalog>>,
     agent_rules: Mutex<HashMap<String, HashMap<String, Vec<Value>>>>,
     leases: Mutex<HashMap<String, McpLease>>,
+    /// The threads' MCP sessions, for the user's tools in their rules.
+    mcp: Arc<super::mcp::McpSessions>,
     router: Mutex<Option<tokio::task::JoinHandle<()>>>,
     gone: std::sync::atomic::AtomicBool,
 }
@@ -133,13 +137,29 @@ fn mcp_server_name(thread_id: &str) -> String {
     format!("t3-code-{}", &digest(thread_id)[..16])
 }
 
-/// `sessionRules` without user MCP servers or disabled skills.
+/// `userMcpServerPrefix`: each thread registers its own copies of the user's servers.
+fn user_mcp_prefix(thread_id: &str) -> String {
+    format!("t3u-{}", &digest(thread_id)[..8])
+}
+
+/// `UserToolRules`.
+#[derive(Default)]
+struct UserToolRules {
+    /// Registered names of the thread's MCP servers.
+    mcp_servers: Vec<String>,
+    /// Registered names OpenCode may still hold that settings no longer give the thread.
+    stale_mcp_servers: Vec<String>,
+    disabled_skills: Vec<String>,
+}
+
+/// `sessionRules`.
 fn session_rules(
     runtime_mode: &str,
     interaction_mode: &str,
     paths: &[Value],
     grants: &[Value],
     mcp_name: &str,
+    user: &UserToolRules,
 ) -> Value {
     let mut rules = if runtime_mode == "full-access" {
         vec![rule("*", "allow")]
@@ -167,6 +187,30 @@ fn session_rules(
     rules.push(json!({"action": "t3-code-*", "resource": "*", "effect": "deny"}));
     rules.push(json!({"action": format!("{mcp_name}_*"), "resource": "*", "effect": "allow"}));
     rules.push(rule("t3u-*", "deny"));
+    // Names may hold "_", so `docs_*` also matches `docs_wiki`'s tools: the longer pattern goes
+    // last and wins.
+    let mut named: Vec<Value> = user
+        .mcp_servers
+        .iter()
+        .map(|name| rule(&format!("{name}_*"), "allow"))
+        .chain(
+            user.stale_mcp_servers
+                .iter()
+                .map(|name| rule(&format!("{name}_*"), "deny")),
+        )
+        .collect();
+    named.sort_by_key(|entry| {
+        entry["action"]
+            .as_str()
+            .map_or(0, |a| a.encode_utf16().count())
+    });
+    rules.extend(named);
+    // Skills the user switched off follow every allow, including saved grants.
+    rules.extend(
+        user.disabled_skills
+            .iter()
+            .map(|name| json!({"action": "skill", "resource": name, "effect": "deny"})),
+    );
     Value::Array(rules)
 }
 
@@ -540,9 +584,9 @@ impl OcSession {
         directory: &str,
         agent: &str,
         grants: &[Value],
-        runtime_mode: &str,
-        interaction_mode: &str,
+        (runtime_mode, interaction_mode): (&str, &str),
         app_thread_id: &str,
+        registered: &[(String, String)],
     ) -> Value {
         let plan = interaction_mode == "plan";
         let paths = if runtime_mode == "full-access" && !plan {
@@ -552,12 +596,37 @@ impl OcSession {
         } else {
             self.paths_for(directory, &[agent]).await
         };
+        let tools = self
+            .mcp
+            .read(app_thread_id)
+            .map(|config| config.tools)
+            .unwrap_or_default();
+        let mcp_servers: Vec<String> = if tools.servers.is_empty() {
+            Vec::new()
+        } else {
+            let prefix = user_mcp_prefix(app_thread_id);
+            tools
+                .servers
+                .iter()
+                .map(|server| format!("{prefix}-{}", server["name"].as_str().unwrap_or_default()))
+                .collect()
+        };
+        let user = UserToolRules {
+            stale_mcp_servers: registered
+                .iter()
+                .map(|(name, _)| name.clone())
+                .filter(|name| !mcp_servers.contains(name))
+                .collect(),
+            mcp_servers,
+            disabled_skills: tools.disabled_skills,
+        };
         session_rules(
             runtime_mode,
             interaction_mode,
             &paths,
             grants,
             &mcp_server_name(app_thread_id),
+            &user,
         )
     }
 
@@ -568,7 +637,7 @@ impl OcSession {
         runtime_mode: &str,
         interaction_mode: &str,
     ) -> Result<(), HttpError> {
-        let (directory, agent, grants, app_thread_id, session_id, current) = {
+        let (directory, agent, grants, app_thread_id, session_id, current, registered) = {
             let state = lock(state);
             (
                 state.directory.clone(),
@@ -577,6 +646,7 @@ impl OcSession {
                 state.app_thread_id.clone(),
                 state.session_id.clone(),
                 state.rules.clone(),
+                state.user_mcp.clone(),
             )
         };
         let rules = self
@@ -584,9 +654,9 @@ impl OcSession {
                 &directory,
                 &agent,
                 &grants,
-                runtime_mode,
-                interaction_mode,
+                (runtime_mode, interaction_mode),
                 &app_thread_id,
+                &registered,
             )
             .await;
         if !same_rules(current.as_ref(), &rules) {
@@ -648,6 +718,7 @@ impl OcSession {
             instructions: None,
             title,
             mcp: None,
+            user_mcp: Vec::new(),
             active: None,
             stranded_steers: Vec::new(),
             unsettled: false,
@@ -657,14 +728,24 @@ impl OcSession {
         state
     }
 
-    async fn remove_mcp(&self, name: &str, directory: &str) {
+    /// Gone counts as removed: OpenCode forgets runtime servers when it restarts or evicts a
+    /// Location.
+    async fn remove_mcp(&self, name: &str, directory: &str) -> bool {
         let path = format!("/api/experimental/mcp/{name}");
-        let _ = tokio::time::timeout(
+        let removed = tokio::time::timeout(
             Duration::from_secs(5),
             self.conn
                 .call(reqwest::Method::DELETE, &path, &location(directory), None),
         )
         .await;
+        match removed {
+            Ok(Ok(_)) => true,
+            Ok(Err(error)) if error.tag() == Some("McpServerNotFoundError") => true,
+            _ => {
+                eprintln!("opencode: could not remove an MCP server from OpenCode ({name})");
+                false
+            }
+        }
     }
 
     /// `stopLeftoverRequests`: requests a previous server left open are rejected or cancelled.
@@ -740,11 +821,15 @@ impl OcSession {
         }
         let registered: Vec<(String, String)> = lock(&self.threads)
             .values()
-            .filter_map(|state| {
-                lock(state)
+            .flat_map(|state| {
+                let state = lock(state);
+                state
                     .mcp
                     .clone()
                     .map(|(name, directory, _)| (name, directory))
+                    .into_iter()
+                    .chain(state.user_mcp.clone())
+                    .collect::<Vec<_>>()
             })
             .collect();
         futures_util::future::join_all(
@@ -896,6 +981,7 @@ impl Sessions {
             catalogs: Mutex::new(HashMap::new()),
             agent_rules: Mutex::new(HashMap::new()),
             leases: Mutex::new(HashMap::new()),
+            mcp: providers.mcp.clone(),
             router: Mutex::new(None),
             gone: std::sync::atomic::AtomicBool::new(false),
         });
@@ -993,12 +1079,13 @@ impl Sessions {
         let Some(state) = session.thread_for_app(thread_id) else {
             return true;
         };
-        let (session_id, mcp, idle) = {
+        let (session_id, mcp, idle, user_mcp) = {
             let state = lock(&state);
             (
                 state.session_id.clone(),
                 state.mcp.clone(),
                 state.active.is_none(),
+                state.user_mcp.clone(),
             )
         };
         if !idle {
@@ -1008,6 +1095,9 @@ impl Sessions {
         lock(&session.bound).retain(|bound| bound != thread_id);
         lock(&session.leases).remove(thread_id);
         if let Some((name, directory, _)) = mcp {
+            session.remove_mcp(&name, &directory).await;
+        }
+        for (name, directory) in user_mcp {
             session.remove_mcp(&name, &directory).await;
         }
         true
@@ -1115,9 +1205,9 @@ async fn load_thread(
             &directory,
             "build",
             &[],
-            &start.runtime_mode,
-            &start.interaction_mode,
+            (&start.runtime_mode, &start.interaction_mode),
             &start.thread_id,
+            &[],
         )
         .await;
     let body = with_nulls(
@@ -1139,6 +1229,85 @@ async fn load_thread(
     let state = session.register(&native, &start.thread_id, &directory);
     lock(&state).loaded_key = Some(key(created["id"].as_str().unwrap_or_default()));
     Ok((state, created["model"].clone()))
+}
+
+/// `prepareUserMcp`: the thread's own servers registered every turn, since idle Location eviction
+/// drops them, and the ones settings no longer give it removed. One OpenCode rejects is logged
+/// and the turn still runs. The user's servers don't depend on reaching T3, so an external
+/// OpenCode server gets them too.
+async fn prepare_user_mcp(
+    session: &Arc<OcSession>,
+    state: &Arc<Mutex<ThreadState>>,
+    thread_id: &str,
+    directory: &str,
+    mcp_session: Option<&crate::mcp::sessions::McpProviderSessionConfig>,
+) {
+    let servers = mcp_session
+        .map(|config| config.tools.servers.as_slice())
+        .unwrap_or_default();
+    let tracked = lock(state).user_mcp.clone();
+    if servers.is_empty() && tracked.is_empty() {
+        return;
+    }
+    let prefix = user_mcp_prefix(thread_id);
+    let named =
+        |server: &Value| format!("{prefix}-{}", server["name"].as_str().unwrap_or_default());
+    let wanted: Vec<String> = servers.iter().map(named).collect();
+    // One whose removal fails stays tracked, so the next turn or Stop retries it.
+    let mut kept = Vec::new();
+    for (name, at) in tracked {
+        let still_wanted = at == directory && wanted.contains(&name);
+        if still_wanted || !session.remove_mcp(&name, &at).await {
+            kept.push((name, at));
+        }
+    }
+    lock(state).user_mcp = kept;
+    let mut fresh = false;
+    for server in servers {
+        let name = named(server);
+        {
+            // Tracked before the add, so Stop also removes one an interruption cut short.
+            let mut state = lock(state);
+            if !state
+                .user_mcp
+                .iter()
+                .any(|(known, at)| *known == name && at == directory)
+            {
+                state.user_mcp.push((name.clone(), directory.to_owned()));
+                fresh = true;
+            }
+        }
+        let transport = &server["transport"];
+        let config = if transport["type"] == "stdio" {
+            let mut command = vec![transport["command"].clone()];
+            command.extend(transport["args"].as_array().cloned().unwrap_or_default());
+            json!({"type": "local", "command": command,
+                "environment": crate::host::agent_tools::variable_record(&transport["env"])})
+        } else {
+            json!({"type": "remote", "url": transport["url"],
+                "headers": crate::host::agent_tools::variable_record(&transport["headers"])})
+        };
+        // Re-adding an unchanged config keeps its existing connection.
+        let added = tokio::time::timeout(
+            INVENTORY_TIMEOUT,
+            session.conn.call(
+                reqwest::Method::PUT,
+                &format!("/api/experimental/mcp/{name}"),
+                &location(directory),
+                Some(&json!({"config": config})),
+            ),
+        )
+        .await;
+        if !matches!(added, Ok(Ok(_))) {
+            eprintln!(
+                "opencode: could not add an MCP server to OpenCode ({})",
+                server["name"].as_str().unwrap_or_default()
+            );
+        }
+    }
+    if fresh && !semver_at_least(&session.conn.version, (2, 2, 6)) {
+        tokio::time::sleep(MCP_TOOL_RELOAD_SETTLE).await;
+    }
 }
 
 /// `prepareTurn`: T3's MCP server registered for the thread, and the instructions put when changed.
@@ -1198,6 +1367,14 @@ async fn prepare_turn(
             tokio::time::sleep(MCP_TOOL_RELOAD_SETTLE).await;
         }
     }
+    prepare_user_mcp(
+        session,
+        state,
+        &start.thread_id,
+        &directory,
+        mcp_session.as_ref(),
+    )
+    .await;
     let feedback = if mcp_available {
         agent_feedback(providers)
     } else {
@@ -1299,7 +1476,7 @@ pub(crate) async fn start_turn(
         }
         attached
     };
-    if let Some((credential, _)) = start.prepare_mcp(providers, true) {
+    if let Some((credential, _)) = start.prepare_mcp(providers, true).await {
         let mut leases = lock(&session.leases);
         if !leases.contains_key(&start.thread_id) {
             leases.insert(start.thread_id.clone(), providers.mcp.hold(&credential));
@@ -2269,7 +2446,14 @@ mod tests {
 
     #[test]
     fn full_access_rules_keep_mcp_to_the_thread() {
-        let rules = session_rules("full-access", "default", &[], &[], "t3-code-abc");
+        let rules = session_rules(
+            "full-access",
+            "default",
+            &[],
+            &[],
+            "t3-code-abc",
+            &UserToolRules::default(),
+        );
         assert_eq!(
             rules,
             json!([

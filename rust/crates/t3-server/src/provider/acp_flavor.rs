@@ -249,7 +249,74 @@ pub fn self_command() -> String {
         .unwrap_or_else(|_| "t3".to_owned())
 }
 
-/// `acpMcpContext` for a thread's credential (no user servers: this server resolves none yet).
+/// `SpawnExecutableResolution` for a user's stdio server: a bare name looked up on the agent's
+/// `PATH` (the server's own `PATH` first), sent as typed if not found.
+fn resolve_server_command(command: &str, env: &Map<String, Value>) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    if command.contains('/') {
+        return command.to_owned();
+    }
+    let path = env
+        .get("PATH")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_default();
+    std::env::split_paths(&path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(command))
+        .find(|candidate| {
+            std::fs::metadata(candidate)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+        .map_or_else(|| command.to_owned(), |found| found.display().to_string())
+}
+
+fn name_values(record: Map<String, Value>) -> Vec<Value> {
+    record
+        .into_iter()
+        .map(|(name, value)| json!({"name": name, "value": value}))
+        .collect()
+}
+
+/// `acpUserMcpServers`: the user's servers as ACP entries; http entries are dropped later for
+/// agents that don't advertise http.
+fn user_servers<'a>(servers: impl Iterator<Item = &'a Value>) -> Vec<Value> {
+    servers
+        .map(|server| {
+            let transport = &server["transport"];
+            if transport["type"] == "stdio" {
+                let env = crate::host::agent_tools::variable_record(&transport["env"]);
+                // Untyped like T3's own entry: the shape every ACP version accepts.
+                json!({
+                    "name": server["name"],
+                    "command": resolve_server_command(
+                        transport["command"].as_str().unwrap_or_default(), &env),
+                    "args": transport["args"].as_array().cloned().unwrap_or_default(),
+                    "env": name_values(env),
+                })
+            } else {
+                json!({
+                    "type": "http",
+                    "name": server["name"],
+                    "url": transport["url"],
+                    "headers": name_values(
+                        crate::host::agent_tools::variable_record(&transport["headers"])),
+                })
+            }
+        })
+        .collect()
+}
+
+/// `isGatewayRoutedHttpMcpServer`.
+pub fn gateway_routed(server: &Value, endpoint: &str) -> bool {
+    server["transport"]["type"] == "http"
+        && server["transport"]["url"]
+            .as_str()
+            .is_some_and(|url| url.starts_with(&format!("{endpoint}/up/")))
+}
+
+/// `acpMcpContext` for a thread's credential and the user's servers.
 pub fn mcp_context(session: Option<&McpProviderSessionConfig>, flavor: &Flavor) -> McpContext {
     let Some(session) = session else {
         return McpContext::default();
@@ -257,34 +324,56 @@ pub fn mcp_context(session: Option<&McpProviderSessionConfig>, flavor: &Flavor) 
     let exposure = flavor.tool_exposure;
     let bridge_exposure = (exposure == Some("deferred-proxy")).then_some("deferred-proxy");
     let command = self_command();
-    let mut env = vec![
-        json!({"name": "ELECTRON_RUN_AS_NODE", "value": "1"}),
-        json!({"name": "T3_ACP_MCP_ENDPOINT", "value": session.endpoint}),
-        json!({"name": "T3_ACP_MCP_AUTHORIZATION", "value": session.authorization_header}),
-    ];
+    let bridge_env = |endpoint: &str| {
+        vec![
+            json!({"name": "ELECTRON_RUN_AS_NODE", "value": "1"}),
+            json!({"name": "T3_ACP_MCP_ENDPOINT", "value": endpoint}),
+            json!({"name": "T3_ACP_MCP_AUTHORIZATION", "value": session.authorization_header}),
+        ]
+    };
+    let mut env = bridge_env(&session.endpoint);
     if let Some(mode) = bridge_exposure {
         env.push(json!({"name": "T3_ACP_MCP_TOOL_EXPOSURE", "value": mode}));
     }
+    // Both lists carry them: an agent that takes T3's server over ACP or HTTP gets only that
+    // list. Servers the gateway routes reach agents without HTTP MCP through the stdio bridge.
+    let user = &session.tools.servers;
+    let routed = |server: &&Value| gateway_routed(server, &session.endpoint);
+    let mut bridged = user_servers(user.iter().filter(|server| !routed(server)));
+    bridged.extend(user.iter().filter(routed).map(|server| {
+        json!({
+            "name": server["name"],
+            "command": command,
+            "args": ["acp-mcp-bridge"],
+            "env": bridge_env(server["transport"]["url"].as_str().unwrap_or_default()),
+        })
+    }));
     let http_servers = if flavor.mcp_over_http {
         let mut headers =
             vec![json!({"name": "Authorization", "value": session.authorization_header})];
         if let Some(mode) = exposure {
             headers.push(json!({"name": MCP_TOOL_EXPOSURE_HEADER, "value": mode}));
         }
-        vec![
+        let mut servers = vec![
             json!({"type": "http", "name": "t3-code", "url": session.endpoint, "headers": headers}),
-        ]
+        ];
+        servers.extend(user_servers(user.iter()));
+        servers
     } else {
         Vec::new()
     };
+    let mut servers = vec![json!({
+        "name": "t3-code",
+        "command": command,
+        "args": ["acp-mcp-bridge"],
+        "env": env,
+    })];
+    servers.extend(bridged.iter().cloned());
+    let mut acp_servers = vec![json!({"type": "acp", "name": "t3-code", "serverId": "t3-code"})];
+    acp_servers.extend(bridged);
     McpContext {
-        servers: vec![json!({
-            "name": "t3-code",
-            "command": command,
-            "args": ["acp-mcp-bridge"],
-            "env": env,
-        })],
-        acp_servers: vec![json!({"type": "acp", "name": "t3-code", "serverId": "t3-code"})],
+        servers,
+        acp_servers,
         http_servers,
         process_env: vec![
             ("T3CODE_THREAD_ID".to_owned(), session.thread_id.clone()),
@@ -625,8 +714,12 @@ impl Configurer<'_> {
                 }
             }
         }
-        // The thread's other options the session offers (`configSelections`).
+        // The thread's other options the session offers (`configSelections`). No ported flavor
+        // maps its native modes to runtime modes, so under an administrator's ceiling below
+        // full access every native mode choice is dropped (`withinCeiling`).
         let state = self.snapshot();
+        let bounded = crate::host::managed_policy::runtime_mode_ceiling()
+            .is_some_and(|(_, ceiling)| ceiling != "full-access");
         for option in selection.options {
             let Some(id) = option["id"].as_str() else {
                 continue;
@@ -637,6 +730,9 @@ impl Configurer<'_> {
             let Some(live) = state.option(id) else {
                 continue;
             };
+            if bounded && (live["category"] == "mode" || live["category"] == "collaboration_mode") {
+                continue;
+            }
             if live["type"] == "select"
                 && let Some(value) = option["value"].as_str()
                 && !select_values(live).iter().any(|v| v == value)
@@ -999,6 +1095,7 @@ mod tests {
             endpoint: "http://127.0.0.1:1/mcp".into(),
             authorization_header: "Bearer x".into(),
             capabilities: vec![],
+            tools: Default::default(),
         };
         let context = mcp_context(Some(&session), &flavor);
         let stdio = context

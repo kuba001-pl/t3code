@@ -205,7 +205,7 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
     match tag {
         "server.probe" => success(json!({"serverTime": crate::time::now_iso()})),
         "server.getConfig" => success(server_config::build_config(
-            &state.config_inputs(session.settings_client),
+            &state.config_inputs(session),
             false,
         )),
         "server.updateProvider" => {
@@ -866,6 +866,14 @@ fn dispatch_error(command: &Value, error: &CommitError) -> Value {
             "name": "OrchestratorProviderSelectionBusyError",
         });
     } else if let CommitError::Refused(refusal) = error
+        && crate::host::managed_policy::is_ceiling_refusal(&refusal.0)
+    {
+        // Node raises the ceiling as its own tagged error, not a dispatch failure.
+        wire["cause"] = json!({
+            "name": "OrchestratorRuntimeModeAboveCeilingError",
+            "message": refusal.0,
+        });
+    } else if let CommitError::Refused(refusal) = error
         && let Some(thread_id) = refusal
             .0
             .strip_prefix("No orchestration projection exists for thread ")
@@ -876,6 +884,18 @@ fn dispatch_error(command: &Value, error: &CommitError) -> Value {
             "name": "OrchestratorProjectionError",
             "message": format!("Failed to load orchestration projection for thread {thread_id}."),
             "cause": {"name": "ProjectionStoreThreadNotFoundError", "message": refusal.0},
+        });
+    } else if let CommitError::Refused(refusal) = error
+        && command_type == "queued-run.edit"
+    {
+        // A refused edit is reported as rejected, so clients drop it instead of retrying.
+        wire["cause"] = json!({
+            "cause": refusal.0,
+            "message": format!(
+                "Orchestration command queued-run.edit ({}) was rejected before commit.",
+                command_id.as_str().unwrap_or_default()
+            ),
+            "name": "OrchestratorCommandRejectedError",
         });
     } else if let CommitError::Refused(refusal) = error {
         wire["cause"] = json!({
@@ -1043,6 +1063,28 @@ async fn launch_thread(state: &SharedState, payload: Value) -> Reply {
             "resumed": launched.resumed,
             "sequence": launched.sequence,
         })),
+        Err(CommitError::Refused(refusal))
+            if crate::host::managed_policy::is_ceiling_refusal(&refusal.0) =>
+        {
+            let command_id = payload.get("commandId").cloned().unwrap_or(Value::Null);
+            Reply::Exit(fail(json!({
+                "_tag": "OrchestrationV2ThreadLaunchError",
+                "commandId": command_id,
+                "projectId": payload.get("projectId").cloned().unwrap_or(Value::Null),
+                "message": "Failed to launch thread",
+                "cause": {
+                    "name": "ThreadLaunchError",
+                    "message": format!(
+                        "Thread launch {} failed during create-thread.",
+                        command_id.as_str().unwrap_or_default()
+                    ),
+                    "cause": {
+                        "name": "OrchestratorRuntimeModeAboveCeilingError",
+                        "message": refusal.0,
+                    },
+                },
+            })))
+        }
         Err(error) => Reply::Exit(fail(json!({
             "_tag": "OrchestrationV2ThreadLaunchError",
             "commandId": payload.get("commandId").cloned().unwrap_or(Value::Null),

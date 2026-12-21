@@ -993,6 +993,15 @@ pub async fn access_token(secrets_dir: &Path, server: &Server) -> Option<String>
     fresh_token(secrets_dir, server, None).await
 }
 
+/// [`access_token`] after the upstream refused `refused`: refreshed once if it is still stored.
+pub async fn access_token_after(
+    secrets_dir: &Path,
+    server: &Server,
+    refused: &str,
+) -> Option<String> {
+    fresh_token(secrets_dir, server, Some(refused)).await
+}
+
 /// Whether T3 holds a sign-in for this server at its current URL; reads only the store.
 pub fn holds_token(secrets_dir: &Path, server: &Server) -> bool {
     let store = SecretStore::new(secrets_dir.to_owned());

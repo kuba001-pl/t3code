@@ -116,6 +116,7 @@ async fn rpc(state: &SharedState, args: &Value) -> Answer {
         expires_at_ms: i64::MAX,
         settings_client: Default::default(),
         rpc_client_id: 0,
+        upload_route: Default::default(),
     };
     let Reply::Exit(exit) = Box::pin(crate::rpc::dispatch(
         state,

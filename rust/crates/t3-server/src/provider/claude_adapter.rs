@@ -2141,14 +2141,17 @@ pub fn permission_result(
     }
 }
 
-/// `toSessionPermissionUpdates`.
+/// `toSessionPermissionUpdates`. Under an administrator's ceiling, T3 Code's mode is the only
+/// one, so Claude's `setMode` suggestions are not granted.
 fn session_permission_updates(pending: &Pending) -> Value {
+    let managed_ceiling = crate::host::managed_policy::runtime_mode_ceiling().is_some();
     let updates: Vec<Value> = pending
         .suggestions
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_object)
+        .filter(|suggestion| !managed_ceiling || suggestion.get("type") != Some(&json!("setMode")))
         .map(|suggestion| {
             let mut update = suggestion.clone();
             update.insert("destination".into(), json!("session"));

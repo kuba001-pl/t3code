@@ -80,15 +80,13 @@ pub struct AppState {
 pub type SharedState = Arc<AppState>;
 
 impl AppState {
-    pub fn config_inputs(
-        &self,
-        client: settings_redaction::SettingsClient,
-    ) -> server_config::ConfigInputs<'_> {
+    pub fn config_inputs(&self, session: &auth::Session) -> server_config::ConfigInputs<'_> {
         server_config::ConfigInputs {
             config: &self.config,
             descriptor: &self.descriptor,
             auth_descriptor: &self.auth.descriptor,
-            client,
+            client: session.settings_client,
+            upload_route: session.upload_route,
             scratch_root: workspace::projects::scratch_root(&self.db),
         }
     }

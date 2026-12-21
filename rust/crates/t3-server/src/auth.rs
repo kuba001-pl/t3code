@@ -151,6 +151,18 @@ pub static OTHER_SESSION_REVOCATIONS: std::sync::atomic::AtomicU64 =
 /// The subject of MCP-client and peer-link sessions (`MCP_CLIENT_SUBJECT`).
 pub const MCP_CLIENT_SUBJECT: &str = "mcp-client";
 
+/// The route a client's uploads take, which decides how large a file may be.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UploadRoute {
+    /// Another machine or a tunnel: the usual cap.
+    #[default]
+    Capped,
+    /// This machine, or Tailscale through a proxy (`isDirectRouteRequest`).
+    Direct,
+    /// A Tailscale peer with nothing in between (`isTailscalePeerRequest`).
+    Tailscale,
+}
+
 #[derive(Debug, Clone)]
 pub struct Session {
     pub session_id: String,
@@ -162,6 +174,8 @@ pub struct Session {
     pub settings_client: SettingsClient,
     /// The socket's RPC client id (Effect RPC's per-connection `client.id`); set by `/ws`.
     pub rpc_client_id: u64,
+    /// How the socket reached this server; set by `/ws`.
+    pub upload_route: UploadRoute,
 }
 
 impl Session {
@@ -494,6 +508,7 @@ impl Auth {
             expires_at_ms: if peer_link { row.expires_at_ms } else { exp },
             settings_client: SettingsClient::default(),
             rpc_client_id: 0,
+            upload_route: UploadRoute::default(),
         })
     }
 
@@ -605,6 +620,7 @@ impl Auth {
             expires_at_ms: row.expires_at_ms,
             settings_client: SettingsClient::default(),
             rpc_client_id: 0,
+            upload_route: UploadRoute::default(),
         })
     }
 
@@ -799,24 +815,53 @@ pub fn create_pairing_link(
     insert_pairing_link(connection, scopes, subject, label, ttl_ms, None)
 }
 
+/// `revokePairedClientsThePolicyDisallows`: ends sessions and unused codes whose way of pairing a
+/// managed policy no longer allows, so a policy rolled out later takes effect at the next start.
+pub fn revoke_disallowed(
+    connection: &Connection,
+    remote_allowed: bool,
+    connect_allowed: bool,
+) -> rusqlite::Result<usize> {
+    let now = time::now_iso();
+    // The startup link also pairs browsers on this machine; only a device elsewhere goes.
+    let sessions = connection.execute(
+        "UPDATE auth_sessions SET revoked_at = ?1
+         WHERE revoked_at IS NULL AND expires_at > ?1
+           AND ((?2 = 0 AND subject = 'one-time-token')
+             OR (?3 = 0 AND subject = 'cloud-connect')
+             OR (?2 = 0 AND subject = 'administrative-bootstrap'
+               AND client_ip_address IS NOT NULL
+               AND client_ip_address NOT IN ('localhost', '::1', '[::1]')
+               AND client_ip_address NOT LIKE '127.%'))",
+        params![now, remote_allowed, connect_allowed],
+    )?;
+    // Approval codes let an agent elsewhere sign in, as plain codes do.
+    let links = connection.execute(
+        "UPDATE auth_pairing_links SET revoked_at = ?1
+         WHERE revoked_at IS NULL AND consumed_at IS NULL AND expires_at > ?1
+           AND ((?2 = 0 AND (subject = 'one-time-token' OR subject LIKE 'mcp-approval:%'))
+             OR (?3 = 0 AND subject = 'cloud-connect'))",
+        params![now, remote_allowed, connect_allowed],
+    )?;
+    Ok(sessions + links)
+}
+
 /// An app approval code (`issueOneTimeToken` with `mcpApproval`): `<LEVEL>-<code>`, subject
-/// `mcp-approval:<access>`, kept out of the pairing links clients list (no access change).
+/// `mcp-approval:<access>`, kept out of the pairing links clients list (no access change). With
+/// no `prefix` it is a peer link's pairing code: a plain code for one link at that level.
 pub fn create_mcp_approval_code(
     connection: &Connection,
     scopes: &[String],
     access: &str,
-    prefix: &str,
+    prefix: Option<&str>,
     label: Option<&str>,
     ttl_ms: i64,
 ) -> rusqlite::Result<PairingLink> {
-    insert_pairing_link(
-        connection,
-        scopes,
-        &format!("mcp-approval:{access}"),
-        label,
-        ttl_ms,
-        Some(prefix),
-    )
+    let subject = match prefix {
+        Some(_) => format!("mcp-approval:{access}"),
+        None => format!("mcp-approval:peer-link:{access}"),
+    };
+    insert_pairing_link(connection, scopes, &subject, label, ttl_ms, prefix)
 }
 
 fn insert_pairing_link(
