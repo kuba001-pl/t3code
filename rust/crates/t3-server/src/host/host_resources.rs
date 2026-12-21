@@ -16,7 +16,7 @@ const MAX_REPORTED_DISKS: usize = 16;
 
 static CACHE: LazyLock<Mutex<Option<(Instant, Value)>>> = LazyLock::new(|| Mutex::new(None));
 
-fn read(path: impl AsRef<Path>) -> String {
+pub(super) fn read(path: impl AsRef<Path>) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
@@ -47,13 +47,13 @@ fn parse_cpu_list(list: &str) -> Option<HashSet<u32>> {
 }
 
 #[derive(Clone, Copy)]
-struct Cpu {
-    idle: f64,
-    total: f64,
-    count: usize,
-    quota: Option<f64>,
-    usage: Option<f64>,
-    at: Instant,
+pub(super) struct Cpu {
+    pub idle: f64,
+    pub total: f64,
+    pub count: usize,
+    pub quota: Option<f64>,
+    pub usage: Option<f64>,
+    pub at: Instant,
 }
 
 /// `pinnedCpu`: /proc/stat counters of the allowed CPUs.
@@ -85,7 +85,7 @@ fn pinned_cpu(stat: &str, allowed: &HashSet<u32>) -> Option<(f64, f64, usize)> {
     (count > 0).then_some((idle, total, count))
 }
 
-fn server_cgroup() -> Option<String> {
+pub(super) fn server_cgroup() -> Option<String> {
     let cgroup = read("/proc/self/cgroup");
     let path = Regex::new(r"(?m)^0::(/.*)$")
         .ok()?
@@ -97,7 +97,24 @@ fn server_cgroup() -> Option<String> {
     Some(format!("/sys/fs/cgroup{path}"))
 }
 
-fn read_cpu(cgroup: Option<&str>) -> Option<Cpu> {
+/// The CPUs a cgroup's `cpu.max` allows, and its `usage_usec`.
+pub(super) fn read_cpu_limit(cgroup: Option<&str>) -> (Option<f64>, Option<f64>) {
+    let quota = cgroup
+        .map(|c| read(format!("{c}/cpu.max")))
+        .and_then(|text| {
+            let (quota, period) = text.trim().split_once(' ')?;
+            Some(quota.parse::<f64>().ok()? / period.parse::<f64>().ok()?)
+        });
+    let usage = quota.and_then(|_| {
+        capture_number(
+            &read(format!("{}/cpu.stat", cgroup?)),
+            r"(?m)^usage_usec (\d+)$",
+        )
+    });
+    (quota, usage)
+}
+
+pub(super) fn read_cpu(cgroup: Option<&str>) -> Option<Cpu> {
     let allowed = capture_number_str(
         &read("/proc/self/status"),
         r"(?m)^Cpus_allowed_list:\s*(\S+)$",
@@ -105,23 +122,12 @@ fn read_cpu(cgroup: Option<&str>) -> Option<Cpu> {
     .and_then(|list| parse_cpu_list(&list));
     let stat = read("/proc/stat");
     let (idle, total, count) = pinned_cpu(&stat, allowed.as_ref()?)?;
-    let cpu_max = cgroup
-        .map(|c| read(format!("{c}/cpu.max")))
-        .and_then(|text| {
-            let (quota, period) = text.trim().split_once(' ')?;
-            Some(quota.parse::<f64>().ok()? / period.parse::<f64>().ok()?)
-        });
-    let usage = cpu_max.and_then(|_| {
-        capture_number(
-            &read(format!("{}/cpu.stat", cgroup?)),
-            r"(?m)^usage_usec (\d+)$",
-        )
-    });
+    let (quota, usage) = read_cpu_limit(cgroup);
     Some(Cpu {
         idle,
         total,
         count,
-        quota: cpu_max,
+        quota,
         usage,
         at: Instant::now(),
     })
@@ -321,7 +327,7 @@ pub fn parse_linux_mounts(mount_info: &str, t3_dirs: &[String]) -> Vec<(String, 
         .collect()
 }
 
-fn disk_space(dir: &str) -> Option<(u64, u64)> {
+pub(super) fn disk_space(dir: &str) -> Option<(u64, u64)> {
     let stats = rustix::fs::statvfs(dir).ok()?;
     let total = stats.f_blocks.checked_mul(stats.f_frsize)?;
     let free = stats.f_bavail.checked_mul(stats.f_frsize)?.min(total);

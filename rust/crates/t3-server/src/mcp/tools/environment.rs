@@ -101,74 +101,20 @@ fn gigabytes(bytes: f64) -> Value {
     number((bytes / 1e9 * 10.0).round() / 10.0)
 }
 
-/// `psiAverage`: `<kind> ... <window>=<n>` from a PSI file.
-fn psi_average(text: &str, kind: &str, window: &str) -> Option<f64> {
-    let line = text
-        .lines()
-        .find(|line| line.starts_with(&format!("{kind} ")))?;
-    line.split_whitespace()
-        .find_map(|field| field.strip_prefix(&format!("{window}=")))
-        .and_then(|value| value.parse().ok())
-}
-
-/// `grade` from a calm previous level.
-fn grade(value: Option<f64>, elevated: f64, severe: f64) -> &'static str {
-    match value {
-        Some(value) if value >= severe => "severe",
-        Some(value) if value >= elevated => "elevated",
-        _ => "none",
-    }
-}
-
-fn worst(levels: &[&'static str]) -> &'static str {
-    let rank = |level: &str| match level {
-        "severe" => 2,
-        "elevated" => 1,
-        _ => 0,
-    };
-    levels
-        .iter()
-        .copied()
-        .max_by_key(|level| rank(level))
-        .unwrap_or("none")
-}
-
-/// `HostResources.readPressure`: one sample graded from calm (`nextPressureLevels`).
-fn pressure(snapshot: &Value) -> Value {
-    let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
-    let memory_psi = read("/proc/pressure/memory");
-    let cpu_psi = read("/proc/pressure/cpu");
-    let io_psi = read("/proc/pressure/io");
-    let memory_some = psi_average(&memory_psi, "some", "avg10");
-    let memory_full = psi_average(&memory_psi, "full", "avg10");
-    let memory = if memory_some.is_some() || memory_full.is_some() {
-        worst(&[
-            grade(memory_some, 10.0, f64::INFINITY),
-            grade(memory_full, 2.0, 10.0),
-        ])
-    } else {
-        "none"
-    };
-    let cpu = grade(psi_average(&cpu_psi, "some", "avg60"), 25.0, 60.0);
-    let io = grade(psi_average(&io_psi, "full", "avg60"), 10.0, 30.0);
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let disk = match (
-        snapshot["diskFreeBytes"].as_f64(),
-        snapshot["diskTotalBytes"].as_f64(),
-    ) {
-        (Some(free), Some(total)) if free < (5.0 * GIB).min(total * 0.05) => "severe",
-        (Some(free), Some(total)) if free < (20.0 * GIB).min(total * 0.15) => "elevated",
-        _ => "none",
-    };
-    json!({"memory": memory, "cpu": cpu, "io": io, "disk": disk})
-}
-
 async fn machine(state: &SharedState) -> Value {
     let base = &state.config.base_dir;
-    let snapshot = crate::host::host_resources::read_snapshot(base, &base.join("worktrees")).await;
-    let pressure = pressure(&snapshot);
+    let worktrees = base.join("worktrees");
+    let (snapshot, pressure) = tokio::join!(
+        crate::host::host_resources::read_snapshot(base, &worktrees),
+        crate::host::pressure::read_pressure(state),
+    );
     json!({
-        "pressure": pressure,
+        "pressure": {
+            "memory": pressure["memory"],
+            "cpu": pressure["cpu"],
+            "io": pressure["io"],
+            "disk": pressure["disk"],
+        },
         "cpuCount": snapshot["cpuCount"],
         "cpuUsedPercent": snapshot["cpuUtilization"]
             .as_f64()
@@ -633,13 +579,5 @@ mod tests {
             cut_instructions("abc\u{1F1F5}\u{1F1F1}", 4),
             ("abc".into(), true)
         );
-    }
-
-    #[test]
-    fn psi_reads_the_window() {
-        let text = "some avg10=1.50 avg60=0.20 avg300=0.00 total=1\nfull avg10=0.00 avg60=12.00 avg300=0 total=0\n";
-        assert_eq!(psi_average(text, "some", "avg10"), Some(1.5));
-        assert_eq!(psi_average(text, "full", "avg60"), Some(12.0));
-        assert_eq!(grade(Some(12.0), 10.0, 30.0), "elevated");
     }
 }

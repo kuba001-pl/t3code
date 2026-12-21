@@ -163,17 +163,26 @@ pub fn start(state: &SharedState) {
     });
 }
 
-type FolderWatch = (
+/// A folder's changes; `true` when the folder itself was removed or moved away.
+pub type FolderWatch = (
     notify::RecommendedWatcher,
-    tokio::sync::mpsc::UnboundedReceiver<()>,
+    tokio::sync::mpsc::UnboundedReceiver<bool>,
 );
 
-fn watch_folder(directory: &Path) -> Option<FolderWatch> {
+pub fn watch_folder(directory: &Path) -> Option<FolderWatch> {
     use notify::Watcher;
     let (tx, events) = tokio::sync::mpsc::unbounded_channel();
+    let folder = directory.to_owned();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        if event.is_ok_and(|event| !event.kind.is_access()) {
-            let _ = tx.send(());
+        if let Ok(event) = event
+            && !event.kind.is_access()
+        {
+            let moved = event.kind.is_remove()
+                || matches!(
+                    event.kind,
+                    notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+                );
+            let _ = tx.send(moved && event.paths.contains(&folder));
         }
     })
     .ok()?;

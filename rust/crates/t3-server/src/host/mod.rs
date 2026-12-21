@@ -18,6 +18,7 @@ pub mod managed_policy;
 pub mod mcp_client_oauth;
 pub mod mcp_gateway;
 pub mod mcp_relay;
+pub mod pressure;
 pub mod relay_client;
 pub mod server_icons;
 pub mod settings;
@@ -492,6 +493,10 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
             .and_then(Value::as_str)
             == Some(keybindings::defaults_digest());
     let mut keybinding_changes = state.host.keybinding_changes.subscribe();
+    let mut pressure =
+        (payload.get("hostPressure") == Some(&json!(true))).then(|| pressure::subscribe(state));
+    let mut themes = (payload.get("environmentThemes") == Some(&json!(true)))
+        .then(|| crate::mcp::tools::theme::Changes::new(state));
     let loaded = keybindings::load(&state.config.keybindings_path());
     let compacted = overrides_only
         .then(|| keybindings::extract_overrides(&loaded.keybindings))
@@ -582,6 +587,13 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
                             "overridesOnly": true});
                     }
                     json!({"version": 1, "type": "keybindingsUpdated", "payload": payload})
+                }
+                Some(themes) = async { Some(themes.as_mut()?.next().await) } => {
+                    json!({"version": 1, "type": "environmentThemesUpdated",
+                        "payload": {"themes": themes}})
+                }
+                Some(payload) = async { pressure.as_mut()?.next().await } => {
+                    json!({"version": 1, "type": "hostPressureUpdated", "payload": payload})
                 }
                 () = tx.closed() => return,
             };

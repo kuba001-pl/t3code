@@ -163,8 +163,8 @@ fn machine_kind() -> Option<&'static str> {
 /// Capabilities this server implements, in Node's order. Keep this list honest: each one changes
 /// client behavior. Left out because the feature is missing: accessTokenRenewal and
 /// sessionKeyPairing (no DPoP), storageCleanup, storageCleanupRun, projectWorktreeCleanup and
-/// settledWorktreeCleanup (worktree and file rules are not applied), hostPressure,
-/// environmentThemes, usageLimitSources, providerWorkspaceSnapshotsOnDemand, modelCatalogRefresh,
+/// settledWorktreeCleanup (worktree and file rules are not applied), hostPressure
+/// off Linux, usageLimitSources, providerWorkspaceSnapshotsOnDemand, modelCatalogRefresh,
 /// threadWorkspaceMoves, pullRequestStackActions, localServerStop, previewTunnelSetting, serverBrowser, environmentName
 /// (read only at startup), voice, linked environments,
 /// mcpHostedApproval.
@@ -207,6 +207,7 @@ fn capabilities() -> Value {
         "projectProviderInstanceOverrides",
         "threadSnooze",
         "threadForceStop",
+        "environmentThemes",
         "usagePriceOverrides",
         "usageModelAliases",
         "threadPinning",
@@ -242,6 +243,9 @@ fn capabilities() -> Value {
         "agentFeedback",
     ];
     capabilities.extend(names.map(|name| (name.to_owned(), json!(true))));
+    if cfg!(target_os = "linux") {
+        capabilities.insert("hostPressure".into(), json!(true));
+    }
     capabilities.insert("wsAckWindow".into(), json!(crate::ws::MAX_ACK_WINDOW));
     // Clients seed Live Activities unless told that this server publishes none.
     capabilities.insert("agentActivityPublishing".into(), json!(false));
