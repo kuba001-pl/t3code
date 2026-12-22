@@ -159,11 +159,11 @@ pub fn can_fork_busy_source_natively(capabilities: &Value, has_native_turn_bound
 }
 
 /// The adapter capabilities a driver reports before any session negotiates its own.
-pub fn driver_capabilities(driver: &str) -> Option<Value> {
+pub fn driver_capabilities(driver: &str, instance_id: &str) -> Option<Value> {
     match driver {
         "codex" => Some(crate::provider::codex::capabilities()),
         "claudeAgent" => Some(crate::provider::claude::capabilities()),
-        "opencode" => Some(crate::provider::opencode_adapter::capabilities(false)),
+        "opencode" => Some(crate::provider::opencode1_server::capabilities(instance_id)),
         "fx" | "kiro" | "acpRegistry" => Some(crate::provider::acp_flavor::declared(driver)),
         "pi" => Some(crate::provider::pi::capabilities()),
         _ => None,
@@ -457,7 +457,7 @@ pub fn decide_fork_dispatch(
     let now = crate::time::now_iso();
     let run_id = ids::run(thread_id, ordinal);
     let session_id = crate::provider::session_id_for(&driver, &instance, thread_id);
-    let capabilities = driver_capabilities(&driver).unwrap_or(Value::Null);
+    let capabilities = driver_capabilities(&driver, &instance).unwrap_or(Value::Null);
     let source_ordinal = source_run
         .as_ref()
         .map_or(i64::MIN, |run| run["ordinal"].as_i64().unwrap_or(0));

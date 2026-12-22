@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::lock;
+use super::opencode_adapter as adapter;
 use super::opencode_server::{self as server, Launch, Process};
 
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -26,10 +27,17 @@ const TIMED_OUT: &str = "Timed out while checking the OpenCode server version.";
 const REJECTED: &str = "401 Unauthorized: the OpenCode server rejected the password.";
 const UNKNOWN_SERVER: &str = "The server did not identify itself as OpenCode.";
 
-/// The instances whose last recorded probe found OpenCode 2 (`runtimeProbe.lastSuccess`), with
-/// what they launch. A 1.x result is never kept: it can be upgraded in place while T3 runs.
-fn found_v2() -> &'static Mutex<HashMap<String, (String, String)>> {
-    static FOUND: OnceLock<Mutex<HashMap<String, (String, String)>>> = OnceLock::new();
+/// A probe that found OpenCode 2, with what it launched.
+struct Found {
+    binary: String,
+    server_url: String,
+    version: String,
+}
+
+/// The instances whose last recorded probe found OpenCode 2 (`runtimeProbe.lastSuccess`). A 1.x
+/// result is never kept: it can be upgraded in place while T3 runs.
+fn found_v2() -> &'static Mutex<HashMap<String, Found>> {
+    static FOUND: OnceLock<Mutex<HashMap<String, Found>>> = OnceLock::new();
     FOUND.get_or_init(Mutex::default)
 }
 
@@ -38,24 +46,41 @@ pub fn is_known_v2(instance_id: &str) -> bool {
     lock(found_v2()).contains_key(instance_id)
 }
 
-/// `runtimeProbe.record`.
-pub fn record(instance_id: &str, launch: &Launch, v2: bool) {
-    let mut found = lock(found_v2());
-    if v2 {
-        found.insert(
-            instance_id.to_owned(),
-            (launch.binary.clone(), launch.server_url.clone()),
-        );
-    } else {
-        found.remove(instance_id);
+/// `getCapabilities`: what the instance's adapter declares before a session negotiates its own.
+pub fn capabilities(instance_id: &str) -> Value {
+    match lock(found_v2()).get(instance_id) {
+        Some(found) => adapter::capabilities(adapter::has_native_goals(&found.version)),
+        None => {
+            let mut capabilities = adapter::capabilities_v1();
+            capabilities["turns"]["supportsNativeGoals"] = json!(false);
+            capabilities
+        }
     }
+}
+
+/// `runtimeProbe.record`; `version` is none when the probe failed. Whether it is OpenCode 2.
+pub fn record(instance_id: &str, launch: &Launch, version: Option<&str>) -> bool {
+    let mut found = lock(found_v2());
+    let Some(version) = version.filter(|version| super::status_opencode::is_v2(version)) else {
+        found.remove(instance_id);
+        return false;
+    };
+    found.insert(
+        instance_id.to_owned(),
+        Found {
+            binary: launch.binary.clone(),
+            server_url: launch.server_url.clone(),
+            version: version.to_owned(),
+        },
+    );
+    true
 }
 
 /// `resolveRuntime`: whether the instance's sessions and text generation speak the 2.x API.
 pub async fn runs_v2(instance_id: &str, launch: &Launch) -> Result<bool, String> {
-    let known = lock(found_v2())
-        .get(instance_id)
-        .is_some_and(|(binary, url)| *binary == launch.binary && *url == launch.server_url);
+    let known = lock(found_v2()).get(instance_id).is_some_and(|found| {
+        found.binary == launch.binary && found.server_url == launch.server_url
+    });
     if known {
         return Ok(true);
     }
@@ -64,9 +89,7 @@ pub async fn runs_v2(instance_id: &str, launch: &Launch) -> Result<bool, String>
     } else {
         server_version(launch).await?
     };
-    let v2 = super::status_opencode::is_v2(&version);
-    record(instance_id, launch, v2);
-    Ok(v2)
+    Ok(record(instance_id, launch, Some(&version)))
 }
 
 /// `probeOpenCodeServer`: 2.x identifies itself on `/api/info`, 1.x on `/global/health`. The texts

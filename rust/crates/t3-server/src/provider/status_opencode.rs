@@ -514,8 +514,8 @@ pub async fn probe_opencode(instance_id: &str, instance: &Value, cwd: &Path) -> 
         } else {
             opencode1_server::server_version(&launch).await
         };
-        let v2 = version.as_deref().is_ok_and(is_v2);
-        opencode1_server::record(instance_id, &launch, v2);
+        let found = version.as_deref().ok();
+        let v2 = opencode1_server::record(instance_id, &launch, found);
         match version {
             Ok(version) if v2 => probe_v2(instance_id, config, &launch, cwd, version).await,
             Ok(version) => probe_v1(instance_id, config, &launch, cwd, version).await,

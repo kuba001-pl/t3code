@@ -47,6 +47,24 @@ pub fn capabilities_v1() -> Value {
     value
 }
 
+/// Native goals came with OpenCode 2.2.5.
+pub fn has_native_goals(version: &str) -> bool {
+    semver_at_least(version, (2, 2, 5))
+}
+
+pub(super) fn semver_at_least(version: &str, minimum: (u64, u64, u64)) -> bool {
+    let mut parts = version
+        .trim_start_matches('v')
+        .split(['.', '-', '+'])
+        .map(|part| part.parse::<u64>().unwrap_or(0));
+    let found = (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    );
+    found >= minimum
+}
+
 /// `OpenCode2ProviderCapabilities` with `supportsNativeGoals` for the server's version.
 pub fn capabilities(native_goals: bool) -> Value {
     json!({

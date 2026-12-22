@@ -1607,9 +1607,11 @@ pub fn decide_message_dispatch(
     let merge = if fresh {
         None
     } else {
-        let capabilities =
-            super::fork_dispatch::driver_capabilities(&instance_driver(settings, &instance_id))
-                .unwrap_or(Value::Null);
+        let capabilities = super::fork_dispatch::driver_capabilities(
+            &instance_driver(settings, &instance_id),
+            &instance_id,
+        )
+        .unwrap_or(Value::Null);
         super::fork_dispatch::prepare_merge_back(
             connection,
             thread_id,

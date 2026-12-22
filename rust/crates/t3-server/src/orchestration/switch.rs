@@ -294,7 +294,8 @@ pub fn decide_switch_dispatch(
         }
         _ => None,
     };
-    let capabilities = super::fork_dispatch::driver_capabilities(&driver).unwrap_or(Value::Null);
+    let capabilities =
+        super::fork_dispatch::driver_capabilities(&driver, instance).unwrap_or(Value::Null);
     let merge = super::fork_dispatch::prepare_merge_back(
         connection,
         thread_id,

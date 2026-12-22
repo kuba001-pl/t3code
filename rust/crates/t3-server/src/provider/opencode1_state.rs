@@ -494,7 +494,6 @@ struct Part {
 pub(super) enum Heard {
     Accepted,
     AssistantCompleted,
-    Busy,
     Idle,
     UserMessage,
 }
@@ -560,7 +559,7 @@ impl Admission {
                 return false;
             }
             Heard::Accepted => self.accepted = true,
-            Heard::Busy | Heard::UserMessage => self.observed = true,
+            Heard::UserMessage => self.observed = true,
         }
         if !self.accepted || !self.observed {
             return false;
@@ -1409,6 +1408,10 @@ impl State {
             "lastRunOrdinal": null,
             "handoffIds": [],
             "forkedFrom": null,
+            "nativeMetadata": null,
+            "goal": null,
+            "pendingBackgroundTasks": [],
+            "contextUsage": null,
             "createdAt": now,
             "updatedAt": now,
         });

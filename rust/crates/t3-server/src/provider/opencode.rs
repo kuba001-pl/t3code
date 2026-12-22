@@ -406,19 +406,6 @@ pub(super) fn host_cwd() -> std::path::PathBuf {
     std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"))
 }
 
-fn semver_at_least(version: &str, minimum: (u64, u64, u64)) -> bool {
-    let mut parts = version
-        .trim_start_matches('v')
-        .split(['.', '-', '+'])
-        .map(|part| part.parse::<u64>().unwrap_or(0));
-    let found = (
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-    );
-    found >= minimum
-}
-
 fn session_path(session_id: &str, rest: &str) -> String {
     format!(
         "/api/session/{}{rest}",
@@ -1249,7 +1236,7 @@ impl Sessions {
             }
         };
         let now = now_iso();
-        let native_goals = semver_at_least(&conn.version, (2, 2, 5));
+        let native_goals = adapter::has_native_goals(&conn.version);
         let session = Arc::new_cyclic(|me| OcSession {
             me: me.clone(),
             providers: Arc::downgrade(providers),
@@ -1787,7 +1774,7 @@ async fn prepare_user_mcp(
             );
         }
     }
-    if fresh && !semver_at_least(&session.conn().version, (2, 2, 6)) {
+    if fresh && !adapter::semver_at_least(&session.conn().version, (2, 2, 6)) {
         tokio::time::sleep(MCP_TOOL_RELOAD_SETTLE).await;
     }
 }
@@ -1845,7 +1832,7 @@ async fn prepare_turn(
         } else {
             eprintln!("opencode: could not add T3 Code's MCP server to OpenCode");
         }
-        if mcp_available && fresh && !semver_at_least(&session.conn().version, (2, 2, 6)) {
+        if mcp_available && fresh && !adapter::semver_at_least(&session.conn().version, (2, 2, 6)) {
             tokio::time::sleep(MCP_TOOL_RELOAD_SETTLE).await;
         }
     }

@@ -191,10 +191,7 @@ impl Sessions {
         }
         let session = Session::open(providers, launch, opening, id)
             .await
-            .map_err(|detail| {
-                eprintln!("opencode: session failed to open: {detail}");
-                ProviderError::SessionOpen(super::open_failure_text(DRIVER, id))
-            })?;
+            .map_err(|error| super::open_failure(DRIVER, id, error))?;
         self.by_id
             .lock()
             .await
@@ -334,8 +331,14 @@ impl Session {
         launch: &super::opencode_server::Launch,
         opening: &RunStartContext,
         id: &str,
-    ) -> Result<Arc<Self>, String> {
-        let connection = server::connect(launch, &opening.cwd).await?;
+    ) -> Result<Arc<Self>, ProviderError> {
+        let connection = server::connect(launch, &opening.cwd)
+            .await
+            .map_err(failed)?;
+        if let Some(broken) = super::status_opencode::broken_version(&connection.version) {
+            connection.close().await;
+            return Err(ProviderError::Known(broken));
+        }
         let client = connection.client.clone();
         let instance_id = opening.instance_id().to_owned();
         let mcp = providers.mcp.read(&opening.thread_id);
@@ -363,7 +366,7 @@ impl Session {
                 .await;
             if let Err(error) = added {
                 connection.close().await;
-                return Err(error.to_string());
+                return Err(failed(error.to_string()));
             }
             // A server T3 starts serves this session alone; an external one shares what is added
             // with every client in the directory, so it gets none.
@@ -507,7 +510,7 @@ impl Session {
             return;
         };
         let message_id = format!(
-            "message:thread:{}:ordinal:0:{}",
+            "message:thread:{}:ordinal:1:{}",
             ids::enc(thread_id),
             ids::uuid()
         );
@@ -770,9 +773,9 @@ impl Session {
         };
         let ending = lock(&self.state).end_turn(turn, status, failure, broken);
         let Some(ending) = ending else { return };
+        self.publish().await;
         // Prompts read the catalog only for variants; a completed turn needs its context window.
         if ending.reads_window {
-            self.publish().await;
             self.read_model(&ending.model).await;
         }
         let window = lock(&self.models)
