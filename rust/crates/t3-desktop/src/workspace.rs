@@ -114,8 +114,14 @@ impl Workspace {
         cx.set_global(crate::session::SessionHandle(session.clone()));
         let composer = cx.new(|cx| Composer::new(session.clone(), window, cx));
         let sidebar = cx.new(|cx| Sidebar::new(session.clone(), window, cx));
-        let branch_toolbar =
-            cx.new(|cx| crate::branch_toolbar::BranchToolbar::new(session.clone(), window, cx));
+        let branch_toolbar = cx.new(|cx| {
+            crate::branch_toolbar::BranchToolbar::new(
+                session.clone(),
+                composer.downgrade(),
+                window,
+                cx,
+            )
+        });
         composer.update(cx, |composer, _| {
             composer.context_strip = Some(branch_toolbar.clone().into());
         });

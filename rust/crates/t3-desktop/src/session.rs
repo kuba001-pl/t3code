@@ -68,7 +68,7 @@ pub enum Connection {
     Failed(SharedString),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Selection {
     None,
     Thread(ThreadId),
@@ -177,7 +177,8 @@ pub struct Session {
     pub page: Page,
     pub thread: Entity<ThreadModel>,
     /// The permission mode a new thread starts in (the draft's "Full access" control).
-    pub draft_runtime_mode: RuntimeMode,
+    /// The permission mode picked in each composer, until it changes again.
+    pub picked_modes: HashMap<Selection, RuntimeMode>,
     /// Where a new thread runs (the draft's branch toolbar): the checkout on its branch, or a
     /// new worktree from a base ref.
     pub draft_workspace: WorkspaceStrategy,
@@ -341,7 +342,7 @@ impl Session {
             draft_thread_id: new_id(),
             page: Page::Chat,
             thread: cx.new(|_| ThreadModel::new()),
-            draft_runtime_mode: RuntimeMode::FullAccess,
+            picked_modes: HashMap::new(),
             draft_workspace: WorkspaceStrategy::Root { branch: None },
             notice: None,
             responding: HashSet::new(),
@@ -960,6 +961,27 @@ impl Session {
             .unwrap_or_default()
     }
 
+    /// The folder the open thread or draft works in: its worktree, else its project's root.
+    pub fn workspace_folder(&self) -> Option<String> {
+        let (worktree, project) = match &self.selection {
+            Selection::Thread(id) => {
+                let thread = self.shell.threads.get(id)?;
+                (thread.worktree_path.clone(), &thread.project_id)
+            }
+            Selection::Draft(project) => match &self.draft_workspace {
+                WorkspaceStrategy::ExistingWorktree { worktree_path, .. } => {
+                    (Some(worktree_path.clone()), project)
+                }
+                _ => (None, project),
+            },
+            Selection::None => return None,
+        };
+        worktree
+            .filter(|path| !path.is_empty())
+            .or_else(|| self.project_root(project))
+            .filter(|path| !path.is_empty())
+    }
+
     pub fn project_root(&self, project_id: &str) -> Option<String> {
         self.shell
             .projects
@@ -994,7 +1016,8 @@ impl Session {
             Selection::Thread(thread_id) => {
                 // `useComposerSend`: the model the composer shows, the title seed and the
                 // context records the prompt still references ride on every send.
-                let mut dispatch = MessageDispatch::new(thread_id, message.body());
+                let (failed, unsent) = (selection.clone(), message.clone());
+                let mut dispatch = MessageDispatch::new(thread_id.clone(), message.body());
                 dispatch.attachments = message.wire();
                 dispatch.model_selection = model.or_else(|| {
                     self.thread
@@ -1010,9 +1033,34 @@ impl Session {
                 if let Some(context) = message.context.clone() {
                     dispatch.extra.insert("context".into(), context);
                 }
-                self.dispatch(Command::MessageDispatch(dispatch), cx, move |_, cx| {
-                    cx.emit(DraftRestored { selection, message });
-                });
+                let provider = dispatch.model_selection.as_ref();
+                let mode = self
+                    .compatible_runtime_mode(provider.map(|model| model.instance_id.as_str()), cx)
+                    .1;
+                let send = move |this: &mut Self, cx: &mut Context<Self>| {
+                    this.dispatch(Command::MessageDispatch(dispatch), cx, move |_, cx| {
+                        cx.emit(DraftRestored { selection, message });
+                    });
+                };
+                if self.thread_runtime_mode(cx).is_none_or(|current| current == mode) {
+                    send(self, cx);
+                    return true;
+                }
+                // The turn has to start in the picked mode, so the message waits for it.
+                let fields = json!({"runtimeMode": mode, "createdAt": crate::time::iso_from_ms(crate::time::now_ms())});
+                self.thread_command(
+                    "thread.runtime-mode.set",
+                    &thread_id,
+                    fields,
+                    cx,
+                    move |this, error, cx| match error {
+                        None => send(this, cx),
+                        Some(error) => {
+                            this.notice = Some(error.into());
+                            cx.emit(DraftRestored { selection: failed, message: unsent });
+                        }
+                    },
+                );
                 true
             }
             Selection::Draft(project_id) => {
@@ -1055,8 +1103,10 @@ impl Session {
             project_id,
             title,
             generate_title: Some(true),
-            model_selection: model,
-            runtime_mode: self.draft_runtime_mode,
+            model_selection: model.clone(),
+            runtime_mode: self
+                .compatible_runtime_mode(Some(&model.instance_id), cx)
+                .1,
             interaction_mode: InteractionMode::Default,
             workspace_strategy: self.draft_workspace.clone(),
             initial_message: Some(InitialMessage {
@@ -1093,6 +1143,7 @@ impl Session {
                 match result {
                     // Open the new thread only if the user is still on the draft that made it.
                     Some(Ok(launched)) if this.selection == draft => {
+                        this.picked_modes.remove(&draft);
                         this.selection = Selection::Thread(launched.thread_id.clone());
                         let seed = ThreadSnapshot {
                             snapshot_sequence: launched.sequence.unwrap_or_default(),
@@ -1124,17 +1175,6 @@ impl Session {
             });
         })
         .detach();
-    }
-
-    /// Cycles the draft's permission mode (`runtimeModeConfig.ts` order).
-    pub fn cycle_draft_runtime_mode(&mut self, cx: &mut Context<Self>) {
-        self.draft_runtime_mode = match self.draft_runtime_mode {
-            RuntimeMode::FullAccess => RuntimeMode::ApprovalRequired,
-            RuntimeMode::ApprovalRequired => RuntimeMode::AutoAcceptEdits,
-            RuntimeMode::AutoAcceptEdits => RuntimeMode::Auto,
-            RuntimeMode::Auto => RuntimeMode::FullAccess,
-        };
-        cx.notify();
     }
 
     /// Whether Stop was pressed for the open thread's live run and hasn't landed yet.

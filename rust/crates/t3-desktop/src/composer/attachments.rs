@@ -871,17 +871,9 @@ impl Composer {
     }
 
     fn full_access(&self, cx: &App) -> bool {
+        let provider = self.effective_model(cx).map(|model| model.instance_id);
         let session = self.session.read(cx);
-        let mode = match &session.selection {
-            Selection::Thread(_) => session
-                .thread
-                .read(cx)
-                .detail
-                .as_ref()
-                .map(|detail| detail.thread.runtime_mode),
-            _ => Some(session.draft_runtime_mode),
-        };
-        mode == Some(RuntimeMode::FullAccess)
+        session.compatible_runtime_mode(provider.as_deref(), cx).1 == RuntimeMode::FullAccess
     }
 
     /// Ctrl+V with files or an image, or with enough text to become a file. False leaves the

@@ -15,7 +15,7 @@ use gpui_kit::{
 };
 use serde_json::Value;
 use t3_client::store::ThreadDetail;
-use t3_client::t3_protocol::common::{ApprovalDecision, RuntimeMode};
+use t3_client::t3_protocol::common::ApprovalDecision;
 use t3_client::t3_protocol::shell::ProjectShell;
 use t3_client::t3_protocol::thread::{RuntimeRequestStatus, TurnItem, TurnItemBody};
 
@@ -68,7 +68,6 @@ struct SessionView {
     selection: Selection,
     project: Option<ProjectShell>,
     shell_title: Option<String>,
-    draft_runtime_mode: RuntimeMode,
     responding: HashSet<String>,
 }
 
@@ -96,7 +95,6 @@ impl SessionView {
                     .cloned()
             }),
             shell_title,
-            draft_runtime_mode: session.draft_runtime_mode,
             responding: session.responding.clone(),
         }
     }

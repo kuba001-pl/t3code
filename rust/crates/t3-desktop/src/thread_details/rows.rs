@@ -1,0 +1,167 @@
+//! The card's row controls (`ThreadDetailsControl.tsx`, `threadDetailsPanelStyles.ts`).
+
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement,
+    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
+};
+
+use crate::theme::{RADIUS, Theme};
+use crate::ui::icon;
+
+/// `hover:bg-black/[0.035] dark:hover:bg-white/[0.08]`.
+pub fn hover_fill(theme: &Theme) -> Hsla {
+    if theme.is_dark() {
+        gpui_kit::white().opacity(0.08)
+    } else {
+        gpui_kit::black().opacity(0.035)
+    }
+}
+
+/// A row that only informs.
+pub fn plain(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .w_full()
+        .h(px(32.))
+        .gap(px(10.))
+        .px(px(11.))
+        .rounded(RADIUS)
+        .text_size(px(13.))
+        .line_height(px(18.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.foreground.opacity(0.8))
+}
+
+/// `part="row"`.
+pub fn row(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
+    let fill = hover_fill(theme);
+    plain(id, theme)
+        .cursor_pointer()
+        .hover(move |style| style.bg(fill))
+}
+
+/// A row's text, cut at the end.
+pub fn label(text: impl Into<SharedString>) -> Div {
+    div().flex_1().min_w_0().truncate().child(text.into())
+}
+
+/// `part="primary"`: the acting half of a split row.
+pub fn primary(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
+    row(id, theme).flex_1().min_w_0().rounded_r(px(0.))
+}
+
+/// `part="secondary"`: the chevron half.
+pub fn secondary(
+    id: impl Into<ElementId>,
+    open: bool,
+    enabled: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let fill = hover_fill(theme);
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(px(32.))
+        .min_h(px(32.))
+        .self_stretch()
+        .rounded_r(RADIUS)
+        .when(open, |half| half.bg(fill))
+        .map(|half| {
+            if enabled {
+                half.cursor_pointer().hover(move |style| style.bg(fill))
+            } else {
+                half.opacity(0.64)
+            }
+        })
+        .child(icon("chevron-down", px(16.), theme.muted_foreground))
+}
+
+/// The hairline between two halves, shown while the row is in use.
+fn hairline(open: bool, theme: &Theme) -> Div {
+    let line = theme.border.opacity(0.65);
+    div()
+        .flex_none()
+        .w(px(1.))
+        .h(px(16.))
+        .when(open, |rule| rule.bg(line))
+        .group_hover("details-split", move |style| style.bg(line))
+}
+
+/// A split row up to its secondary half, which the caller adds.
+pub fn split(primary: impl IntoElement, open: bool, theme: &Theme) -> Div {
+    let fill = hover_fill(theme);
+    div()
+        .group("details-split")
+        .relative()
+        .flex()
+        .items_center()
+        .w_full()
+        .rounded(RADIUS)
+        .when(open, |row| row.bg(fill))
+        .hover(move |style| style.bg(fill))
+        .child(primary)
+        .child(hairline(open, theme))
+}
+
+/// `part="select"`: one control drawn as a label and a chevron.
+pub fn select(
+    id: &'static str,
+    open: bool,
+    theme: &Theme,
+    content: impl FnOnce(Stateful<Div>) -> Stateful<Div>,
+    on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let label: AnyElement = content(primary((id, 0usize), theme)).into_any_element();
+    let fill = hover_fill(theme);
+    div()
+        .id(id)
+        .group("details-split")
+        .flex()
+        .items_center()
+        .w_full()
+        .h(px(32.))
+        .rounded(RADIUS)
+        .cursor_pointer()
+        .when(open, |row| row.bg(fill))
+        .hover(move |style| style.bg(fill))
+        .on_hover(on_hover)
+        .on_click(on_click)
+        .child(label)
+        .child(hairline(open, theme))
+        .child(secondary((id, 1usize), open, true, theme))
+}
+
+/// `ThreadDetailsMoreButton`.
+pub fn more(
+    id: &'static str,
+    expanded: bool,
+    remaining: usize,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let ink = theme.muted_foreground;
+    let hover_ink = theme.foreground.opacity(0.8);
+    row(id, theme)
+        .text_color(ink)
+        .hover(move |style| style.text_color(hover_ink))
+        .child(icon(
+            if expanded {
+                "chevron-up"
+            } else {
+                "chevron-down"
+            },
+            px(16.),
+            ink,
+        ))
+        .child(if expanded {
+            "Show less".to_owned()
+        } else {
+            format!("Show {remaining} more")
+        })
+}

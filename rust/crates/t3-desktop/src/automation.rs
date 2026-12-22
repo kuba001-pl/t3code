@@ -193,15 +193,13 @@ fn run(
             crate::set_appearance(appearance, cx);
         }
         "runtime" => {
-            for _ in 0..4 {
-                let current = session.read(cx).draft_runtime_mode;
-                if crate::ui::runtime_mode_label(current)
+            let mode = crate::permissions::MODES.into_iter().find(|mode| {
+                crate::ui::runtime_mode_label(*mode)
                     .0
                     .eq_ignore_ascii_case(rest)
-                {
-                    break;
-                }
-                session.update(cx, super::session::Session::cycle_draft_runtime_mode);
+            });
+            if let Some(mode) = mode {
+                session.update(cx, |session, cx| session.pick_runtime_mode(mode, cx));
             }
         }
         "picker" => {
@@ -580,7 +578,7 @@ fn run(
             .update(cx, |toolbar, cx| toolbar.toggle_permissions(window, cx)),
         "branch-picker" => workspace
             .branch_toolbar
-            .update(cx, |toolbar, cx| toolbar.toggle_picker(window, cx)),
+            .update(cx, |toolbar, cx| toolbar.toggle_picker(false, window, cx)),
         "branch-search" => workspace
             .branch_toolbar
             .update(cx, |toolbar, cx| toolbar.set_query(rest, window, cx)),

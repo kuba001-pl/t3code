@@ -2,21 +2,25 @@
 //! `BranchToolbarBranchSelector.tsx`, `BranchPicker.tsx`): where the thread runs (the current
 //! checkout or a new worktree), the ref picker, and the permission mode.
 
+use std::future::Future;
+
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable as _, FontWeight, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, deferred, div,
-    px,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window,
+    deferred, div, px,
 };
 use serde_json::{Value, json};
 use t3_client::StreamEvent;
 use t3_client::t3_protocol::commands::WorkspaceStrategy;
-use t3_client::t3_protocol::common::RuntimeMode;
+use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::serde_util::Extra;
 
 use crate::bridge::{self, Pump};
+use crate::composer::Composer;
+use crate::permissions::{Closed, PermissionsMenu};
 use crate::session::{Selection, Session};
 use crate::theme::{RADIUS, Theme};
 use crate::ui::{icon, middle_truncate, popup, theme};
@@ -44,6 +48,14 @@ impl VcsRef {
             worktree_path: value["worktreePath"].as_str().map(str::to_owned),
         })
     }
+}
+
+/// Where a picked ref is checked out, and the worktree the thread then runs in.
+struct Target {
+    cwd: Option<String>,
+    worktree: Option<String>,
+    /// Another worktree already has the ref.
+    reuses: bool,
 }
 
 /// One picker row: a listed ref or "Create new ref".
@@ -130,9 +142,9 @@ struct RefList {
 /// `vcs.status` as `subscribeVcsStatus` reports it, its local and remote halves kept apart
 /// (`applyGitStatusStreamEvent`).
 #[derive(Default)]
-struct VcsStatus {
-    local: Option<Value>,
-    remote: Option<Value>,
+pub struct VcsStatus {
+    pub local: Option<Value>,
+    pub remote: Option<Value>,
 }
 
 impl VcsStatus {
@@ -179,10 +191,12 @@ pub struct BranchToolbar {
     strip_width: std::rc::Rc<std::cell::Cell<f32>>,
     /// The labels are hidden (`data-compact`), kept for the expand hysteresis.
     compact: bool,
-    /// The draft's project root the branch stream and ref list follow.
+    /// The project root the branch stream and ref list follow.
     cwd: Option<String>,
+    /// The open thread, or `None` on a draft.
+    thread: Option<ThreadId>,
     /// `subscribeVcsStatus` on the checkout the thread runs in (`branchCwd`).
-    status: VcsStatus,
+    pub status: VcsStatus,
     status_cwd: Option<String>,
     status_stream: Option<(Pump, Task<()>)>,
     /// The draft's own branch (`draftThread.branch`), set by a pick on the checkout; the branch's
@@ -200,28 +214,40 @@ pub struct BranchToolbar {
     refs: RefList,
     refs_task: Option<Task<()>>,
     list_scroll: ScrollHandle,
-    permissions_open: bool,
-    /// Hover previews a mode's name and description before a pick.
-    permissions_preview: Option<RuntimeMode>,
-    permissions_focus: FocusHandle,
+    permissions: Entity<PermissionsMenu>,
+    composer: WeakEntity<Composer>,
     /// The pull request badge's hover card: shown after the tooltip delay.
     pr_tip: bool,
     pr_tip_task: Option<Task<()>>,
     menu_open: bool,
     menu_highlight: Option<usize>,
     menu_focus: FocusHandle,
-    picker_open: bool,
+    pub picker_open: bool,
+    /// The open picker belongs to the thread details card, not to the strip.
+    pub picker_in_card: bool,
     highlight: Option<usize>,
     search: Entity<InputState>,
     /// The pointer is over a trigger, so its click (not the outside-press) toggles the popup.
-    over_trigger: bool,
+    pub over_trigger: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 impl BranchToolbar {
-    pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        session: Entity<Session>,
+        composer: WeakEntity<Composer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search refs..."));
+        let permissions = cx.new(|cx| PermissionsMenu::new(session.clone(), cx));
         let subscriptions = vec![
+            cx.observe(&permissions, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&permissions, window, |this, _, _: &Closed, window, cx| {
+                let _ = this
+                    .composer
+                    .update(cx, |composer, cx| composer.focus(window, cx));
+            }),
             cx.observe(&session, |this, _, cx| this.sync(cx)),
             cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -236,6 +262,7 @@ impl BranchToolbar {
             strip_width: std::rc::Rc::new(std::cell::Cell::new(f32::MAX)),
             compact: false,
             cwd: None,
+            thread: None,
             status: VcsStatus::default(),
             status_cwd: None,
             status_stream: None,
@@ -248,15 +275,15 @@ impl BranchToolbar {
             refs: RefList::default(),
             refs_task: None,
             list_scroll: ScrollHandle::new(),
-            permissions_open: false,
-            permissions_preview: None,
-            permissions_focus: cx.focus_handle(),
+            permissions,
+            composer,
             pr_tip: false,
             pr_tip_task: None,
             menu_open: false,
             menu_highlight: None,
             menu_focus: cx.focus_handle(),
             picker_open: false,
+            picker_in_card: false,
             highlight: None,
             search,
             over_trigger: false,
@@ -266,20 +293,25 @@ impl BranchToolbar {
         this
     }
 
-    /// Follows the draft's project: a new project resets the strip and resubscribes.
+    /// Follows the open draft or thread: another one resets the strip and resubscribes.
     fn sync(&mut self, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
-        let cwd = match &session.selection {
-            Selection::Draft(project) if session.client().is_some() => {
-                session.project_root(project)
-            }
-            _ => None,
+        let connected = session.client().is_some();
+        let (cwd, thread) = match &session.selection {
+            Selection::Draft(project) if connected => (session.project_root(project), None),
+            Selection::Thread(id) if connected => match session.shell.threads.get(id) {
+                Some(thread) => (session.project_root(&thread.project_id), Some(id.clone())),
+                None => (None, None),
+            },
+            _ => (None, None),
         };
-        if cwd == self.cwd {
+        if cwd == self.cwd && thread == self.thread {
             self.take_seed(cx);
+            self.follow_thread(cx);
             return;
         }
         self.cwd = cwd;
+        self.thread = thread;
         self.status = VcsStatus::default();
         self.status_cwd = None;
         self.status_stream = None;
@@ -293,11 +325,30 @@ impl BranchToolbar {
         self.refs_task = None;
         self.menu_open = false;
         self.picker_open = false;
-        self.permissions_open = false;
+        self.close_permissions(cx);
         self.take_seed(cx);
+        self.follow_thread(cx);
         self.follow_status(cx);
         self.publish(cx);
         cx.notify();
+    }
+
+    /// A thread keeps its own branch and worktree on the server.
+    fn follow_thread(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = &self.thread else {
+            return;
+        };
+        let Some(thread) = self.session.read(cx).shell.threads.get(id) else {
+            return;
+        };
+        let worktree = thread.worktree_path.clone().filter(|path| !path.is_empty());
+        if self.chosen != thread.branch || self.worktree_path != worktree {
+            self.chosen = thread.branch.clone();
+            self.picked = self.chosen.clone();
+            self.worktree_path = worktree;
+            self.follow_status(cx);
+            cx.notify();
+        }
     }
 
     /// `branchCwd`: the worktree the thread runs in, else the project root.
@@ -412,7 +463,7 @@ impl BranchToolbar {
     }
 
     /// `resolveBranchToolbarValue` with the optimistic switch.
-    fn active_branch(&self) -> Option<String> {
+    pub fn active_branch(&self) -> Option<String> {
         if self.new_worktree {
             return self
                 .chosen
@@ -420,14 +471,19 @@ impl BranchToolbar {
                 .or_else(|| self.default_base())
                 .or_else(|| self.current());
         }
-        if self.worktree_path.is_some() {
-            return self.chosen.clone();
-        }
-        self.switching.clone().or_else(|| self.current())
+        self.switching
+            .clone()
+            .or_else(|| match self.status.branch() {
+                Some(current) => current,
+                None => self.chosen.clone(),
+            })
     }
 
     /// Hands the launch its workspace strategy (`createThread` bootstrap / `prepareWorktree`).
     fn publish(&self, cx: &mut Context<Self>) {
+        if self.thread.is_some() {
+            return;
+        }
         let strategy = if self.new_worktree {
             match self.active_branch() {
                 Some(base_ref) => {
@@ -599,7 +655,7 @@ impl BranchToolbar {
     pub fn toggle_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu_open = !self.menu_open;
         self.picker_open = false;
-        self.permissions_open = false;
+        self.close_permissions(cx);
         self.menu_highlight = self.menu_open.then_some(usize::from(self.new_worktree));
         if self.menu_open {
             window.focus(&self.menu_focus, cx);
@@ -607,9 +663,10 @@ impl BranchToolbar {
         cx.notify();
     }
 
-    pub fn toggle_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn toggle_picker(&mut self, in_card: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.menu_open = false;
-        self.permissions_open = false;
+        self.picker_in_card = in_card;
+        self.close_permissions(cx);
         self.picker_open = !self.picker_open;
         if self.picker_open {
             self.search
@@ -625,22 +682,20 @@ impl BranchToolbar {
     pub fn toggle_permissions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu_open = false;
         self.picker_open = false;
-        self.permissions_open = !self.permissions_open;
-        self.permissions_preview = None;
-        if self.permissions_open {
-            window.focus(&self.permissions_focus, cx);
-        }
+        let provider = self.provider(cx);
+        self.permissions
+            .update(cx, |menu, cx| menu.toggle(provider, window, cx));
         cx.notify();
     }
 
-    fn set_runtime_mode(&mut self, mode: RuntimeMode, cx: &mut Context<Self>) {
-        self.permissions_open = false;
-        self.permissions_preview = None;
-        self.session.update(cx, |session, cx| {
-            session.draft_runtime_mode = mode;
-            cx.notify();
-        });
-        cx.notify();
+    /// The provider the composer sends to.
+    fn provider(&self, cx: &App) -> Option<String> {
+        let composer = self.composer.upgrade()?;
+        Some(composer.read(cx).effective_model(cx)?.instance_id)
+    }
+
+    fn close_permissions(&self, cx: &mut Context<Self>) {
+        self.permissions.update(cx, |menu, cx| menu.close(cx));
     }
 
     /// Types into the picker's search (debug automation).
@@ -671,39 +726,102 @@ impl BranchToolbar {
                 self.chosen = Some(entry.name);
                 self.publish(cx);
             }
+            Item::Ref(entry) if self.blocked(&entry, cx) => {}
             Item::Ref(entry) => {
-                let secondary = entry
-                    .worktree_path
-                    .clone()
-                    .filter(|path| Some(path) != self.cwd.as_ref());
-                if let Some(path) = secondary {
-                    self.worktree_path = Some(path);
-                    self.chosen = Some(entry.name);
-                    self.follow_status(cx);
-                    self.publish(cx);
+                let target = self.target(&entry);
+                if target.reuses && target.worktree != self.worktree_path {
+                    self.set_branch(entry.name, target.worktree, cx);
                 } else {
-                    self.worktree_path = None;
-                    self.follow_status(cx);
-                    self.switch_ref(entry, cx);
+                    self.switch_ref(entry, target, cx);
                 }
             }
         }
     }
 
+    /// `resolveBranchSelectionTarget`: a ref checked out in another worktree moves the thread
+    /// there, and the default branch brings it back to the project's checkout.
+    fn target(&self, entry: &VcsRef) -> Target {
+        if let Some(path) = &entry.worktree_path {
+            return Target {
+                cwd: Some(path.clone()),
+                worktree: Some(path.clone()).filter(|path| Some(path) != self.cwd.as_ref()),
+                reuses: true,
+            };
+        }
+        let worktree = self.worktree_path.clone().filter(|_| !entry.is_default);
+        Target {
+            cwd: worktree.clone().or_else(|| self.cwd.clone()),
+            worktree,
+            reuses: false,
+        }
+    }
+
+    /// `isWorktreeChangeBlocked`: a running turn keeps the thread in its folder.
+    fn blocked(&self, entry: &VcsRef, cx: &App) -> bool {
+        let running = self.thread.as_ref().is_some_and(|id| {
+            let threads = &self.session.read(cx).shell.threads;
+            threads.get(id).is_some_and(|t| t.active_run_id.is_some())
+        });
+        running && !self.new_worktree && self.target(entry).worktree != self.worktree_path
+    }
+
+    /// Records the picked branch and worktree on the draft, or on the thread through the server.
+    fn set_branch(&mut self, branch: String, worktree: Option<String>, cx: &mut Context<Self>) {
+        let Some(thread_id) = self.thread.clone() else {
+            self.picked = Some(branch.clone());
+            self.chosen = worktree.is_some().then_some(branch);
+            self.worktree_path = worktree;
+            self.follow_status(cx);
+            self.publish(cx);
+            cx.notify();
+            return;
+        };
+        let this = cx.entity().downgrade();
+        let fields = json!({"branch": branch, "worktreePath": worktree});
+        self.session.update(cx, |session, cx| {
+            session.thread_command(
+                "thread.metadata.update",
+                &thread_id,
+                fields,
+                cx,
+                move |_, error, cx| {
+                    if let Some(error) = error {
+                        let title = "Failed to update the thread's branch";
+                        let _ = this.update(cx, |this, cx| this.failed(title, Some(error), cx));
+                    }
+                },
+            );
+        });
+    }
+
     /// `vcs.switchRef` on the checkout; the branch stream confirms it.
-    fn switch_ref(&mut self, entry: VcsRef, cx: &mut Context<Self>) {
-        let (Some(cwd), Some(client)) = (self.cwd.clone(), self.session.read(cx).client().cloned())
+    fn switch_ref(&mut self, entry: VcsRef, target: Target, cx: &mut Context<Self>) {
+        let (Some(cwd), Some(client)) = (target.cwd, self.session.read(cx).client().cloned())
         else {
             return;
         };
-        if self.current().as_deref() == Some(entry.name.as_str()) {
-            self.picked = Some(entry.name);
+        if self.current().as_deref() == Some(entry.name.as_str())
+            && target.worktree == self.worktree_path
+        {
+            self.set_branch(entry.name, target.worktree, cx);
             return;
         }
         self.switching = Some(entry.name.clone());
         let input = json!({ "cwd": cwd, "refName": entry.name });
         let request =
             bridge::spawn(async move { client.call::<Value>("vcs.switchRef", input).await });
+        let worktree = target.worktree;
+        self.finish_switch(request, worktree, "Failed to switch ref.", cx);
+    }
+
+    /// Shows the branch Git landed on until the status stream reports it, then records it.
+    fn finish_switch(
+        &mut self,
+        request: impl Future<Output = Option<Result<Value, t3_client::CallError>>> + 'static,
+        worktree: Option<String>,
+        failure: &'static str,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
             let result = request.await;
             let _ = this.update(cx, |this, cx| match result {
@@ -711,16 +829,16 @@ impl BranchToolbar {
                     if let Some(name) = reply["refName"].as_str() {
                         this.switching = Some(name.to_owned());
                     }
-                    this.picked = this.switching.clone();
+                    let branch = this.switching.clone().unwrap_or_default();
                     if this.switching == this.current() {
                         this.switching = None;
                     }
+                    this.refs.loaded = false;
+                    this.set_branch(branch, worktree, cx);
                     cx.notify();
                 }
-                Some(Err(error)) => {
-                    this.failed("Failed to switch ref.", Some(error.to_string()), cx);
-                }
-                None => this.failed("Failed to switch ref.", None, cx),
+                Some(Err(error)) => this.failed(failure, Some(error.to_string()), cx),
+                None => this.failed(failure, None, cx),
             });
         })
         .detach();
@@ -729,8 +847,8 @@ impl BranchToolbar {
     /// `vcs.createRef` with `switchRef`.
     fn create_ref(&mut self, raw: &str, cx: &mut Context<Self>) {
         let name = sanitize_new_ref_name(raw);
-        let (Some(cwd), Some(client)) = (self.cwd.clone(), self.session.read(cx).client().cloned())
-        else {
+        let client = self.session.read(cx).client().cloned();
+        let (Some(cwd), Some(client)) = (self.branch_cwd(), client) else {
             return;
         };
         if name.is_empty() {
@@ -740,31 +858,8 @@ impl BranchToolbar {
         let input = json!({ "cwd": cwd, "refName": name, "switchRef": true });
         let request =
             bridge::spawn(async move { client.call::<Value>("vcs.createRef", input).await });
-        cx.spawn(async move |this, cx| {
-            let result = request.await;
-            let _ = this.update(cx, |this, cx| match result {
-                Some(Ok(reply)) => {
-                    if let Some(name) = reply["refName"].as_str() {
-                        this.switching = Some(name.to_owned());
-                    }
-                    this.picked = this.switching.clone();
-                    if this.switching == this.current() {
-                        this.switching = None;
-                    }
-                    this.refs.loaded = false;
-                    cx.notify();
-                }
-                Some(Err(error)) => {
-                    this.failed(
-                        "Failed to create and switch ref.",
-                        Some(error.to_string()),
-                        cx,
-                    );
-                }
-                None => this.failed("Failed to create and switch ref.", None, cx),
-            });
-        })
-        .detach();
+        let worktree = self.worktree_path.clone();
+        self.finish_switch(request, worktree, "Failed to create and switch ref.", cx);
     }
 
     /// An error toast, as `BranchToolbarBranchSelector` raises (`stackedThreadToast`).
@@ -1039,7 +1134,14 @@ impl BranchToolbar {
             .into_any_element()
     }
 
-    fn picker(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The ref picker's popup, `width` wide.
+    pub fn picker(
+        &self,
+        width: f32,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let items = self.items(cx);
         let active = self.active_branch();
         let project_cwd = self.cwd.clone();
@@ -1048,6 +1150,7 @@ impl BranchToolbar {
         } else {
             theme.border.opacity(0.7)
         };
+        let mut notice = false;
         let rows = items
             .iter()
             .enumerate()
@@ -1056,8 +1159,8 @@ impl BranchToolbar {
                 let (label, badge, selected) = match item {
                     Item::Ref(entry) => {
                         let badge = ref_badge(entry, project_cwd.as_deref());
-                        // The row's 284px label column, less the badge and its gap.
-                        let room = px(284.)
+                        // The row's label column, less the badge and its gap.
+                        let room = px(width - 36.)
                             - badge.map_or(px(0.), |badge| {
                                 crate::ui::text_width(badge, px(10.), window) + px(8.)
                             });
@@ -1081,6 +1184,8 @@ impl BranchToolbar {
                     ),
                 };
                 let item = item.clone();
+                let blocked = matches!(&item, Item::Ref(entry) if self.blocked(entry, cx));
+                notice |= blocked;
                 div()
                     .id(("ref", index))
                     .flex()
@@ -1091,7 +1196,13 @@ impl BranchToolbar {
                     .h(px(28.))
                     .px_2()
                     .rounded(px(4.))
-                    .cursor_pointer()
+                    .map(|row| {
+                        if blocked {
+                            row.opacity(0.64)
+                        } else {
+                            row.cursor_pointer()
+                        }
+                    })
                     .text_sm()
                     .text_color(theme.foreground)
                     .when(selected, |row| row.bg(theme.foreground.opacity(0.06)))
@@ -1143,7 +1254,7 @@ impl BranchToolbar {
         let empty = items.is_empty() && self.refs.loaded;
         popup(theme)
             .id("ref-picker")
-            .w(px(320.))
+            .w(px(width))
             .max_h(px(368.))
             .flex()
             .flex_col()
@@ -1198,6 +1309,7 @@ impl BranchToolbar {
             .when(self.new_worktree, |popup| {
                 popup.child(self.origin_control(theme, cx))
             })
+            .children(notice.then(|| status("Stop the current turn to switch worktrees.".into())))
             .children(status_text.map(status))
             .into_any_element()
     }
@@ -1261,127 +1373,6 @@ impl BranchToolbar {
             .into_any_element()
     }
 
-    /// `ComposerContextPermissions`' menu (`ComposerPermissionsSection`): the four modes as one
-    /// segmented row, then the shown mode's name and description (hover previews another).
-    fn permissions_menu(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        const MODES: [RuntimeMode; 4] = [
-            RuntimeMode::ApprovalRequired,
-            RuntimeMode::AutoAcceptEdits,
-            RuntimeMode::Auto,
-            RuntimeMode::FullAccess,
-        ];
-        let current = self.session.read(cx).draft_runtime_mode;
-        let shown = self.permissions_preview.unwrap_or(current);
-        let (shown_label, _) = crate::ui::runtime_mode_label(shown);
-        let description = runtime_mode_description(shown);
-        let options = MODES.iter().enumerate().map(|(index, &mode)| {
-            let checked = mode == current;
-            let (label, mode_icon) = crate::ui::runtime_mode_label(mode);
-            let color = if checked {
-                theme.foreground
-            } else {
-                theme.muted_foreground
-            };
-            let hover = theme.accent;
-            let hover_ink = theme.foreground;
-            div()
-                .id(("runtime-mode", index))
-                .flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .h(px(24.))
-                .cursor_pointer()
-                .when(index == 0, |item| item.rounded_l(px(6.)))
-                .when(index == MODES.len() - 1, |item| item.rounded_r(px(6.)))
-                .when(checked, |item| item.bg(theme.input.opacity(0.72)))
-                .when(!checked, move |item| {
-                    item.hover(move |style| style.bg(hover).text_color(hover_ink))
-                })
-                .text_color(color)
-                .tooltip(crate::ui::tip(label))
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    this.permissions_preview = hovered.then_some(mode);
-                    cx.notify();
-                }))
-                .on_click(cx.listener(move |this, _, _, cx| this.set_runtime_mode(mode, cx)))
-                .child(
-                    gpui_kit::svg()
-                        .path(SharedString::from(format!("icons/{mode_icon}.svg")))
-                        .size(px(14.))
-                        .flex_none()
-                        .text_color(color),
-                )
-        });
-        popup(theme)
-            .id("permissions-menu")
-            .track_focus(&self.permissions_focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    this.permissions_open = false;
-                    cx.notify();
-                }
-            }))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                if !this.over_trigger {
-                    this.permissions_open = false;
-                    cx.notify();
-                }
-            }))
-            .p_1()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w(px(288.))
-                    .gap(px(6.))
-                    .px_2()
-                    .py(px(6.))
-                    .child(
-                        div()
-                            .text_xs()
-                            .line_height(px(16.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.muted_foreground)
-                            .child("Permissions"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .p(px(2.))
-                            .rounded(RADIUS)
-                            .bg(theme.input.opacity(0.4))
-                            .children(options),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .line_height(px(20.))
-                                    .text_color(if shown == current {
-                                        theme.foreground
-                                    } else {
-                                        theme.muted_foreground
-                                    })
-                                    .child(shown_label),
-                            )
-                            .child(
-                                div()
-                                    .min_h(px(32.))
-                                    .text_xs()
-                                    .line_height(px(16.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(description),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
-
     /// "Start from remote" under the list while choosing a worktree base.
     fn origin_control(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let checked = self.start_from_origin;
@@ -1433,16 +1424,6 @@ impl BranchToolbar {
                     .child(div().size(px(12.)).rounded_full().bg(thumb)),
             )
             .into_any_element()
-    }
-}
-
-/// `runtimeModeConfig[mode].description`.
-fn runtime_mode_description(mode: RuntimeMode) -> &'static str {
-    match mode {
-        RuntimeMode::ApprovalRequired => "Ask before commands and file changes.",
-        RuntimeMode::AutoAcceptEdits => "Auto-approve edits, ask before other actions.",
-        RuntimeMode::Auto => "Supported providers approve routine actions; others still ask.",
-        RuntimeMode::FullAccess => "Allow commands and edits without prompts.",
     }
 }
 
@@ -1522,8 +1503,12 @@ fn strip_color(theme: &Theme) -> Hsla {
 impl Render for BranchToolbar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
-        let (mode_label, mode_icon) =
-            crate::ui::runtime_mode_label(self.session.read(cx).draft_runtime_mode);
+        let (_, mode) = self
+            .session
+            .read(cx)
+            .compatible_runtime_mode(self.provider(cx).as_deref(), cx);
+        let (mode_label, mode_icon) = crate::ui::runtime_mode_label(mode);
+        let permissions_open = self.permissions.read(cx).open;
         let session = self.session.clone();
         let (workspace_icon, workspace_label) = if self.new_worktree {
             ("folder-git-2", "New worktree")
@@ -1628,15 +1613,15 @@ impl Render for BranchToolbar {
                     &theme,
                 )
                 .on_hover(cx.listener(move |this, hovered, _, cx| track_trigger(this, hovered, cx)))
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_picker(window, cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_picker(false, window, cx))),
             )
-            .children(self.picker_open.then(|| {
+            .children((self.picker_open && !self.picker_in_card).then(|| {
                 deferred(
                     div()
                         .absolute()
                         .bottom(px(28.))
                         .right_0()
-                        .child(self.picker(&theme, window, cx)),
+                        .child(self.picker(320., &theme, window, cx)),
                 )
                 .with_priority(1)
             }));
@@ -1652,20 +1637,24 @@ impl Render for BranchToolbar {
                     "draft-runtime-mode",
                     mode_icon,
                     mode_label.into(),
-                    self.permissions_open,
+                    permissions_open,
                     compact,
                     &theme,
                 )
-                .on_hover(cx.listener(move |this, hovered, _, cx| track_trigger(this, hovered, cx)))
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    let hovered = *hovered;
+                    this.permissions
+                        .update(cx, |menu, _| menu.over_trigger = hovered);
+                }))
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_permissions(window, cx))),
             )
-            .children(self.permissions_open.then(|| {
+            .children(permissions_open.then(|| {
                 deferred(
                     div()
                         .absolute()
                         .bottom(px(28.))
                         .right_0()
-                        .child(self.permissions_menu(&theme, cx)),
+                        .child(self.permissions.clone()),
                 )
                 .with_priority(1)
             }));

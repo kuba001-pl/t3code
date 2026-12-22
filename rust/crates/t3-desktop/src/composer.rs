@@ -29,6 +29,7 @@ use t3_client::t3_protocol::config::{
 use t3_client::t3_protocol::thread::{ResponseCapability, TurnItemBody, UserInputQuestion};
 
 use crate::mentions::{self, Mentions};
+use crate::permissions::{Closed, PermissionsMenu};
 use crate::session::{Connection, DraftRestored, Outgoing, Selection, SelectionChanged, Session};
 use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, Theme, mix};
 use crate::ui::{icon, provider_icon, theme, tip};
@@ -57,6 +58,9 @@ pub struct Composer {
     picker_open: bool,
     /// The draft's branch toolbar (`ComposerSurface.ContextStrip`), set by the workspace.
     pub context_strip: Option<gpui_kit::AnyView>,
+    /// The Permissions menu, from the footer's chip and from the model picker's footer.
+    permissions: Entity<PermissionsMenu>,
+    picker_permissions: Entity<PermissionsMenu>,
     /// The trigger menu above the card.
     mentions: Mentions,
     /// Scrolls the menu's highlighted row into view.
@@ -87,6 +91,8 @@ impl Composer {
                 .auto_grow(2, 9)
                 .submit_on_enter(true)
         });
+        let permissions = cx.new(|cx| PermissionsMenu::new(session.clone(), cx));
+        let picker_permissions = cx.new(|cx| PermissionsMenu::new(session.clone(), cx));
         let picker_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search models..."));
         let thread = session.read(cx).thread.clone();
@@ -105,6 +111,19 @@ impl Composer {
                         _ => {}
                     }
                 }),
+                cx.observe(&permissions, |_, _, cx| cx.notify()),
+                cx.observe(&picker_permissions, |_, _, cx| cx.notify()),
+                cx.subscribe_in(&permissions, window, |this, _, _: &Closed, window, cx| {
+                    this.focus(window, cx);
+                }),
+                cx.subscribe_in(
+                    &picker_permissions,
+                    window,
+                    |this, _, _: &Closed, window, cx| {
+                        this.picker_search
+                            .update(cx, |search, cx| search.focus(window, cx));
+                    },
+                ),
                 cx.subscribe(&picker_search, |_, _, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change) {
                         cx.notify();
@@ -116,6 +135,7 @@ impl Composer {
                     |this, _, _: &SelectionChanged, window, cx| {
                         this.model = None;
                         this.picker_open = false;
+                        this.close_permissions(cx);
                         this.switch_draft(window, cx);
                         cx.notify();
                     },
@@ -159,6 +179,8 @@ impl Composer {
             model: None,
             picker_open: false,
             context_strip: None,
+            permissions,
+            picker_permissions,
             mentions: Mentions::default(),
             mention_list: gpui_kit::ScrollHandle::new(),
             picker_provider: None,
@@ -563,24 +585,7 @@ impl Composer {
 
     /// The checkout the thread works in: its worktree, else its project.
     fn mention_cwd(&self, cx: &App) -> Option<String> {
-        let session = self.session.read(cx);
-        match &session.selection {
-            Selection::Thread(id) => {
-                let thread = session.shell.threads.get(id)?;
-                thread
-                    .worktree_path
-                    .clone()
-                    .or_else(|| session.project_root(&thread.project_id))
-            }
-            Selection::Draft(project) => match &session.draft_workspace {
-                t3_client::t3_protocol::commands::WorkspaceStrategy::ExistingWorktree {
-                    worktree_path,
-                    ..
-                } => Some(worktree_path.clone()),
-                _ => session.project_root(project),
-            },
-            Selection::None => None,
-        }
+        self.session.read(cx).workspace_folder()
     }
 
     /// `projects.searchEntries`, debounced; the previous rows stay until the answer lands.
@@ -891,9 +896,36 @@ impl Composer {
         cx.notify();
     }
 
+    fn close_permissions(&self, cx: &mut Context<Self>) {
+        for menu in [&self.permissions, &self.picker_permissions] {
+            menu.update(cx, |menu, cx| menu.close(cx));
+        }
+    }
+
+    fn toggle_permissions(
+        &self,
+        menu: &Entity<PermissionsMenu>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let provider = self.effective_model(cx).map(|model| model.instance_id);
+        menu.update(cx, |menu, cx| menu.toggle(provider, window, cx));
+    }
+
+    /// The mode the next turn runs in, with the open thread's or draft's default.
+    fn runtime_modes(&self, cx: &App) -> (RuntimeMode, RuntimeMode) {
+        let provider = self.effective_model(cx).map(|model| model.instance_id);
+        let session = self.session.read(cx);
+        (
+            session.compatible_runtime_mode(provider.as_deref(), cx).1,
+            session.default_runtime_mode(cx),
+        )
+    }
+
     /// Opening focuses the model search, as the web does; closing gives focus back to the editor.
     pub fn set_picker_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.picker_open = open;
+        self.close_permissions(cx);
         if !open {
             self.focus(window, cx);
             cx.notify();
@@ -1530,18 +1562,8 @@ impl Composer {
             .is_focused(window);
         let hover = theme.foreground.opacity(0.09);
         let rail_hover = theme.foreground.opacity(0.1);
-        // The footer names the runtime mode the next turn runs in: the thread's, or the draft's.
-        let mode = match session.selection {
-            Selection::Thread(_) => session
-                .thread
-                .read(cx)
-                .detail
-                .as_ref()
-                .map(|detail| detail.thread.runtime_mode),
-            _ => None,
-        }
-        .unwrap_or(session.draft_runtime_mode);
-        let (mode_label, mode_icon) = crate::ui::runtime_mode_label(mode);
+        let (mode_label, mode_icon) = crate::ui::runtime_mode_label(self.runtime_modes(cx).0);
+        let permissions_open = self.picker_permissions.read(cx).open;
 
         let mut rail = div()
             .flex()
@@ -1884,16 +1906,46 @@ impl Composer {
                     .border_color(theme.border)
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .h(px(28.))
-                            .px_2()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(icon(mode_icon, px(14.), theme.muted_foreground))
-                            .child(mode_label)
-                            .child(icon("chevron-up", px(12.), theme.muted_foreground)),
+                            .relative()
+                            .child(
+                                div()
+                                    .id("picker-permissions")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .h(px(28.))
+                                    .px_2()
+                                    .rounded(px(6.))
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .cursor_pointer()
+                                    .when(permissions_open, |button| button.bg(hover))
+                                    .hover(move |style| style.bg(hover))
+                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                        let hovered = *hovered;
+                                        this.picker_permissions
+                                            .update(cx, |menu, _| menu.over_trigger = hovered);
+                                    }))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let menu = this.picker_permissions.clone();
+                                        this.toggle_permissions(&menu, window, cx);
+                                    }))
+                                    .child(icon(mode_icon, px(14.), theme.muted_foreground))
+                                    .child(mode_label)
+                                    .child(icon("chevron-up", px(12.), theme.muted_foreground)),
+                            )
+                            .when(permissions_open, |anchor| {
+                                anchor.child(
+                                    deferred(
+                                        div()
+                                            .absolute()
+                                            .bottom(px(32.))
+                                            .right_0()
+                                            .child(self.picker_permissions.clone()),
+                                    )
+                                    .with_priority(2),
+                                )
+                            }),
                     ),
             )
             .into_any_element()
@@ -2095,13 +2147,10 @@ impl Render for Composer {
         let catalog = selection
             .as_ref()
             .and_then(|selection| Self::catalog(session, selection));
-        let supervised = matches!(session.selection, Selection::Thread(_))
-            && session
-                .thread
-                .read(cx)
-                .detail
-                .as_ref()
-                .is_some_and(|detail| detail.thread.runtime_mode == RuntimeMode::ApprovalRequired);
+        // A thread names its mode only when it isn't the default one; a draft's strip has its own.
+        let (mode, default_mode) = self.runtime_modes(cx);
+        let mode_chip = (matches!(session.selection, Selection::Thread(_)) && mode != default_mode)
+            .then(|| crate::ui::runtime_mode_label(mode));
 
         let primary: AnyElement = if let Some((request_id, questions, index)) = &question {
             let index = *index;
@@ -2241,7 +2290,7 @@ impl Render for Composer {
             let model = 40. + text(&model_name).min(224.) + effort;
             let submit = if question.is_some() { 105. } else { 32. };
             let row = self.width.min(f32::from(CONTENT_MAX_WIDTH)) - 18.;
-            model + 40. + text("Supervised") + 8. + 28. + 8. + 36. + submit <= row
+            model + 40. + mode_chip.map_or(0., |(label, _)| text(label)) + 8. + 28. + 8. + 36. + submit <= row
         };
         let picker_trigger =
             div()
@@ -2337,24 +2386,60 @@ impl Render for Composer {
                             .with_priority(1)
                         }),
                     ))
-                    .when(supervised, |row| {
-                        row.child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .gap(px(6.))
-                                .h(px(28.))
-                                .ml(px(3.))
-                                .pl(px(6.))
-                                .pr(px(9.))
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.foreground.opacity(0.8))
-                                .child(icon("lock", px(16.), theme.foreground.opacity(0.8)))
-                                .when(labels, |chip| chip.child("Supervised")),
-                        )
-                    })
+                    .children(mode_chip.map(|(label, glyph)| {
+                        let ink = theme.foreground.opacity(0.8);
+                        let open = self.permissions.read(cx).open;
+                        div()
+                            .relative()
+                            .flex_none()
+                            .ml(px(3.))
+                            .child(
+                                div()
+                                    .id("permissions-trigger")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .h(px(28.))
+                                    .pl(px(6.))
+                                    .pr(px(9.))
+                                    .rounded(RADIUS)
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ink)
+                                    .cursor_pointer()
+                                    .when(open, |chip| chip.bg(hover))
+                                    .hover(move |style| style.bg(hover))
+                                    .when(!open, |chip| {
+                                        chip.tooltip(tip(format!(
+                                            "Permissions: {label}. {}",
+                                            crate::permissions::description(mode)
+                                        )))
+                                    })
+                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                        let hovered = *hovered;
+                                        this.permissions
+                                            .update(cx, |menu, _| menu.over_trigger = hovered);
+                                    }))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let menu = this.permissions.clone();
+                                        this.toggle_permissions(&menu, window, cx);
+                                    }))
+                                    .child(icon(glyph, px(16.), ink))
+                                    .when(labels, |chip| chip.child(label)),
+                            )
+                            .when(open, |anchor| {
+                                anchor.child(
+                                    deferred(
+                                        div()
+                                            .absolute()
+                                            .bottom(px(32.))
+                                            .left_0()
+                                            .child(self.permissions.clone()),
+                                    )
+                                    .with_priority(1),
+                                )
+                            })
+                    }))
                     .child(div().w(px(8.)))
                     .children(previous)
                     .child(

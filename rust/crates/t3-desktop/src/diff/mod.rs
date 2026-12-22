@@ -421,19 +421,7 @@ impl DiffPanel {
 
     /// `activeCwd`: the thread's worktree, else its project's folder.
     pub fn cwd(&self, cx: &App) -> Option<String> {
-        let session = self.session.read(cx);
-        let (worktree, project) = match &session.selection {
-            Selection::Thread(id) => {
-                let thread = session.shell.threads.get(id)?;
-                (thread.worktree_path.clone(), thread.project_id.clone())
-            }
-            Selection::Draft(project) => (None, project.clone()),
-            Selection::None => return None,
-        };
-        worktree
-            .filter(|path| !path.is_empty())
-            .or_else(|| session.project_root(&project))
-            .filter(|path| !path.is_empty())
+        self.session.read(cx).workspace_folder()
     }
 
     fn ignore_whitespace(&self, cx: &mut App) -> bool {

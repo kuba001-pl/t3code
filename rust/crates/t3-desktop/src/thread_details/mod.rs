@@ -1,0 +1,783 @@
+//! The thread details card (`ThreadDetailsPanel.tsx`, `ThreadDetailsCard.tsx`): where the open
+//! thread or draft runs, its scripts, its branch and pull request, and the git actions. It
+//! floats beside the chat lane while the canvas has room and otherwise opens as a popover under
+//! the header's button.
+
+mod commit;
+mod default_branch;
+mod git;
+pub mod git_logic;
+mod items;
+mod pull_requests;
+mod rows;
+mod scripts;
+
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, App, Bounds, Context, Entity, EventEmitter, FocusHandle, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Point, Render, ScrollHandle,
+    StatefulInteractiveElement, Styled, Window, canvas, div, px,
+};
+use serde_json::{Value, json};
+
+use crate::branch_toolbar::BranchToolbar;
+use crate::menu;
+use crate::session::{Page, Selection, Session};
+use crate::theme::{RADIUS_2XL, Theme};
+use crate::ui::{icon, popup, theme, tip};
+
+pub use items::{ITEMS, visible_count};
+
+use git::Runner;
+use items::Block;
+
+/// `--thread-details-panel-width`.
+const WIDTH: f32 = 280.;
+/// `THREAD_DETAILS_CARD_GAP`.
+const GAP: f32 = 12.;
+/// `DETAILS_CARD_CLEARANCE`, between the chat lane and the card.
+pub const CLEARANCE: f32 = 32.;
+const LANE_PADDING: f32 = 48.;
+const MIN_CHAT: f32 = 640.;
+/// Threads whose card was closed while it had room beside the chat (`inlineOpen: false`).
+const STATE_KEY: &str = "threadDetailsClosed";
+
+/// The card moved, opened or closed beside the chat: its left edge on the canvas, if any.
+pub struct Placed(pub Option<f32>);
+
+/// What a row opens elsewhere in the workspace.
+pub enum Request {
+    Commit,
+    DefaultBranch(git::Pending),
+    Publish,
+    /// The Changes row.
+    Diff,
+    /// A script to edit, or `None` for a new one.
+    Script(Option<Value>),
+    RunScript(Value),
+    Merge(pull_requests::Merge),
+    /// Text for the composer (Fix and Resolve).
+    Compose(String),
+}
+
+impl EventEmitter<Placed> for ThreadDetails {}
+impl EventEmitter<Request> for ThreadDetails {}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Menu {
+    /// "Show in thread details", where the card was right-clicked.
+    Items(Point<Pixels>),
+    Context,
+    Editors,
+    Scripts,
+    Git,
+    Checks,
+}
+
+/// `resolveThreadDetailsCardDensity`: rows leave when the card would not fit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Density {
+    Full,
+    Compact,
+    Essential,
+}
+
+pub struct ThreadDetails {
+    session: Entity<Session>,
+    toolbar: Entity<BranchToolbar>,
+    /// Open popovers, by thread; closed for a thread first shown.
+    popovers: HashSet<Selection>,
+    /// The canvas under the top bar.
+    container: Rc<Cell<Bounds<Pixels>>>,
+    /// A device floating over the canvas: its left edge, right edge and top.
+    pub obstacle: Option<(f32, f32, f32)>,
+    placed: Option<f32>,
+    menu: Option<Menu>,
+    menu_focus: FocusHandle,
+    /// The pointer is over a menu's trigger, so its click (not the outside press) closes it.
+    over_trigger: bool,
+    scroll: ScrollHandle,
+    /// The content's height at each density, for the items it was measured with.
+    heights: Rc<Cell<[f32; 2]>>,
+    measured_for: String,
+    runner: Runner,
+    /// `review.diffPreview` of the branch, which the Changes row counts, and what it was read for.
+    preview: Option<(String, Value)>,
+    preview_for: String,
+    /// `t3.json`'s scripts by folder, read when a script menu opens.
+    file_scripts: HashMap<String, Vec<Value>>,
+    pulls: pull_requests::Pulls,
+    /// Threads whose extra pull requests or issues are unfolded.
+    expanded: HashSet<(Selection, &'static str)>,
+    /// The block being dragged by its grip.
+    dragging: Option<Block>,
+    shown_for: Option<Selection>,
+}
+
+impl ThreadDetails {
+    pub fn new(
+        session: Entity<Session>,
+        toolbar: Entity<BranchToolbar>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&session, |this, _, cx| this.sync(cx)).detach();
+        cx.observe(&toolbar, |this, _, cx| {
+            this.load_preview(cx);
+            this.load_pulls(false, cx);
+            cx.notify();
+        })
+        .detach();
+        Self {
+            session,
+            toolbar,
+            popovers: HashSet::new(),
+            container: Rc::new(Cell::new(Bounds::default())),
+            obstacle: None,
+            placed: None,
+            menu: None,
+            menu_focus: cx.focus_handle(),
+            over_trigger: false,
+            scroll: ScrollHandle::new(),
+            heights: Rc::new(Cell::new([0.; 2])),
+            measured_for: String::new(),
+            runner: Runner::default(),
+            preview: None,
+            preview_for: String::new(),
+            file_scripts: HashMap::new(),
+            pulls: pull_requests::Pulls::default(),
+            expanded: HashSet::new(),
+            dragging: None,
+            shown_for: None,
+        }
+    }
+
+    fn selection(&self, cx: &App) -> Option<Selection> {
+        let session = self.session.read(cx);
+        (session.page == Page::Chat && session.selection != Selection::None)
+            .then(|| session.selection.clone())
+    }
+
+    /// Follows the open thread; another one closes the menus and drops the git row's result.
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        let selection = self.selection(cx);
+        if self.shown_for != selection {
+            self.shown_for = selection;
+            self.menu = None;
+            self.scroll.set_offset(Point::default());
+            self.runner.clear_result();
+            self.preview = None;
+            self.preview_for.clear();
+            self.load_preview(cx);
+            self.load_pulls(false, cx);
+        }
+        self.place(cx);
+        cx.notify();
+    }
+
+    /// `resolveThreadDetailsCardLayout`: the card's height beside the chat, if it fits there.
+    fn inline_height(&self) -> Option<f32> {
+        let size = self.container.get().size;
+        let (width, height) = (f32::from(size.width), f32::from(size.height));
+        if width - WIDTH - GAP - CLEARANCE - LANE_PADDING < MIN_CHAT {
+            return None;
+        }
+        let left = width - WIDTH - GAP;
+        let bottom = match self.obstacle {
+            Some((start, end, top)) if end > left - GAP && start < left + WIDTH + GAP => {
+                height.min(top)
+            }
+            _ => height,
+        };
+        let room = bottom - GAP * 2.;
+        (room >= 160.).then_some(room)
+    }
+
+    fn inline_closed(selection: &Selection, cx: &mut App) -> bool {
+        let closed = crate::settings::store::client_value(STATE_KEY, cx);
+        closed
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| *id == state_id(selection)))
+    }
+
+    pub fn is_open(&self, cx: &mut App) -> bool {
+        let Some(selection) = self.selection(cx) else {
+            return false;
+        };
+        if self.inline_height().is_some() {
+            !Self::inline_closed(&selection, cx)
+        } else {
+            self.popovers.contains(&selection)
+        }
+    }
+
+    fn set_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        let Some(selection) = self.selection(cx) else {
+            return;
+        };
+        self.menu = None;
+        if self.inline_height().is_some() {
+            let id = state_id(&selection);
+            let mut closed = crate::settings::store::client_value(STATE_KEY, cx)
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            closed.retain(|other| *other != id);
+            if !open {
+                closed.push(id);
+            }
+            crate::settings::store::set_client(vec![(STATE_KEY.into(), json!(closed))], cx);
+        } else if open {
+            self.popovers.insert(selection);
+        } else {
+            self.popovers.remove(&selection);
+        }
+        self.place(cx);
+        cx.notify();
+    }
+
+    pub fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open = !self.is_open(cx);
+        self.set_open(open, cx);
+        if open {
+            self.menu_focus.focus(window, cx);
+        }
+    }
+
+    /// Tells the canvas how much room the card leaves the chat.
+    fn place(&mut self, cx: &mut Context<Self>) {
+        // A popover that turns out to fit beside the chat moves there.
+        if self.inline_height().is_some()
+            && let Some(selection) = self.selection(cx)
+            && self.popovers.remove(&selection)
+            && Self::inline_closed(&selection, cx)
+        {
+            self.set_open(true, cx);
+            return;
+        }
+        let left = f32::from(self.container.get().size.width) - WIDTH - GAP;
+        let placed = (self.inline_height().is_some() && self.is_open(cx)).then_some(left);
+        if self.placed != placed {
+            self.placed = placed;
+            cx.emit(Placed(placed));
+        }
+    }
+
+    pub fn set_obstacle(&mut self, obstacle: Option<(f32, f32, f32)>, cx: &mut Context<Self>) {
+        if self.obstacle != obstacle {
+            self.obstacle = obstacle;
+            self.place(cx);
+            cx.notify();
+        }
+    }
+
+    fn close_menu(&mut self, cx: &mut Context<Self>) {
+        let toolbar = self.toolbar.clone();
+        toolbar.update(cx, |toolbar, cx| toolbar.close_popups(cx));
+        if self.menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn toggle_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.menu != Some(menu);
+        self.close_menu(cx);
+        if open {
+            self.menu = Some(menu);
+            self.menu_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if event.keystroke.key != "escape" {
+            return;
+        }
+        if self.menu.is_some() {
+            self.close_menu(cx);
+        } else if self.inline_height().is_none() {
+            self.set_open(false, cx);
+        } else {
+            return;
+        }
+        cx.stop_propagation();
+    }
+
+    fn density(&self, room: f32) -> Density {
+        let [full, compact] = self.heights.get();
+        if full <= room {
+            Density::Full
+        } else if compact <= room {
+            Density::Compact
+        } else {
+            Density::Essential
+        }
+    }
+
+    /// The menu popup under a row, as wide as it.
+    fn row_menu(&self, body: impl IntoElement, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        gpui_kit::deferred(
+            div().absolute().top(px(36.)).left_0().right_0().child(
+                menu::surface(theme)
+                    .id("details-menu")
+                    .w_full()
+                    .occlude()
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        if !this.over_trigger {
+                            this.close_menu(cx);
+                        }
+                    }))
+                    .child(body),
+            ),
+        )
+        .with_priority(2)
+        .into_any_element()
+    }
+
+    fn card(
+        &mut self,
+        room: f32,
+        inline: bool,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let visible = items::visibility(cx);
+        let order = items::order(cx);
+        let key = format!("{visible:?}{order:?}{:?}", self.shown_for);
+        if self.measured_for != key {
+            self.measured_for = key;
+            self.heights.set([0.; 2]);
+        }
+        let density = self.density(room);
+        let mut content = div().flex().flex_col().w_full();
+        let mut group = None;
+        let mut any = false;
+        let mut section: Option<gpui_kit::Div> = None;
+        let mut sections = Vec::new();
+        for block in order {
+            let Some(rows) = self.block(block, density, &visible, theme, window, cx) else {
+                continue;
+            };
+            // Neighbours of one group share a section; a divider separates sections.
+            if group != Some(block.group()) || section.is_none() {
+                sections.extend(section.take());
+                let first = !any;
+                section = Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .px_2()
+                        .pt_2()
+                        .pb(px(10.))
+                        .when(!first, |section| {
+                            section
+                                .border_t_1()
+                                .border_color(theme.border.opacity(0.65))
+                        }),
+                );
+                group = Some(block.group());
+            }
+            any = true;
+            let movable = self.movable(block, rows, theme, cx);
+            section = section.map(|section| section.child(movable));
+        }
+        sections.extend(section);
+        content = content.children(sections);
+        if !any {
+            content = content.child(
+                div().p_2().child(
+                    rows::row("details-choose", theme)
+                        .child(icon("sliders-horizontal", px(16.), theme.muted_foreground))
+                        .child(rows::label("Choose what to show"))
+                        .on_click(cx.listener(|this, event: &gpui_kit::ClickEvent, window, cx| {
+                            this.toggle_menu(Menu::Items(event.position()), window, cx);
+                        })),
+                ),
+            );
+        }
+        let heights = self.heights.clone();
+        let this = cx.entity().downgrade();
+        let measured = content.relative().child(
+            canvas(
+                move |bounds, window, cx| {
+                    let index = match density {
+                        Density::Full => 0,
+                        Density::Compact => 1,
+                        Density::Essential => return,
+                    };
+                    let mut all = heights.get();
+                    let height = f32::from(bounds.size.height) + 2.;
+                    if (all[index] - height).abs() >= 0.5 {
+                        all[index] = height;
+                        heights.set(all);
+                        let this = this.clone();
+                        window.defer(cx, move |_, cx| {
+                            let _ = this.update(cx, |_, cx| cx.notify());
+                        });
+                    }
+                },
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        );
+        popup(theme)
+            .id("thread-details")
+            .track_focus(&self.menu_focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.on_key(event, cx)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                    this.menu = None;
+                    this.toggle_menu(Menu::Items(event.position), window, cx);
+                }),
+            )
+            .when(!inline, |card| {
+                card.on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    let menu_open = this.menu.is_some() || this.toolbar.read(cx).picker_open;
+                    if !menu_open && !this.over_header(cx) {
+                        this.set_open(false, cx);
+                    }
+                }))
+            })
+            .occlude()
+            .w(px(WIDTH))
+            .max_h(px(room))
+            .rounded(RADIUS_2XL)
+            .flex()
+            .flex_col()
+            .group("thread-details")
+            .child(
+                div()
+                    .id("thread-details-scroll")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(measured),
+            )
+            .child(crate::ui::scrollbar(&self.scroll, "thread-details", theme))
+            .into_any_element()
+    }
+
+    /// The header's button toggles the card itself.
+    fn over_header(&self, cx: &App) -> bool {
+        self.session.read(cx).over_details_toggle
+    }
+
+    fn block(
+        &mut self,
+        block: Block,
+        density: Density,
+        visible: &items::Visibility,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let full = density == Density::Full;
+        match block {
+            Block::Environment => {
+                (full && visible.has("environment")).then(|| self.run_context(theme, cx))
+            }
+            Block::OpenIn => (density != Density::Essential && visible.has("openIn"))
+                .then(|| self.open_in(theme, cx)),
+            Block::Scripts => visible
+                .has("scripts")
+                .then(|| self.scripts(theme, cx))
+                .flatten(),
+            Block::Branch => visible
+                .has("branch")
+                .then(|| self.branch(theme, window, cx))
+                .flatten(),
+            Block::Git => self.git(
+                full,
+                visible.has("gitActions"),
+                visible.has("changes"),
+                theme,
+                window,
+                cx,
+            ),
+        }
+    }
+
+    /// `RunContextSelector` in the panel: the machine, with the workspace at the end.
+    fn run_context(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let session = self.session.read(cx);
+        let label = session.environment_label.clone().unwrap_or_default();
+        let machine = crate::ui::machine_icon(&session.server_config["environment"]);
+        let toolbar = self.toolbar.read(cx);
+        let draft = matches!(session.selection, Selection::Draft(_));
+        let locked = !draft || !toolbar.offers_workspaces(cx);
+        let (workspace, path) = toolbar.workspace(cx);
+        let ink = theme.muted_foreground;
+        let content = |row: gpui_kit::Stateful<gpui_kit::Div>| {
+            row.child(
+                icon(machine, px(18.), ink).mx(px(-1.)), // `-mx-px size-4.5`
+            )
+            .child(rows::label(label.clone()))
+            .child(
+                div()
+                    .id("details-workspace")
+                    .flex_none()
+                    .child(icon(workspace, px(16.), ink))
+                    .tooltip(tip(path.clone())),
+            )
+        };
+        if locked {
+            return content(rows::plain("details-context", theme)).into_any_element();
+        }
+        let open = self.menu == Some(Menu::Context);
+        let current = toolbar.new_worktree;
+        let trigger = self
+            .select_row("details-context", Menu::Context, open, theme, cx, content);
+        div()
+            .relative()
+            .child(trigger)
+            .when(open, |anchor| {
+                let option = |index: usize, glyph: &'static str, label: &'static str, cx: &mut Context<Self>| {
+                    menu::radio(
+                        ("details-workspace-option", index),
+                        Some(icon(glyph, px(12.), theme.muted_foreground).into_any_element()),
+                        label,
+                        current == (index == 1),
+                        theme,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.close_menu(cx);
+                        this.toolbar
+                            .update(cx, |toolbar, cx| toolbar.set_new_worktree(index == 1, cx));
+                    }))
+                };
+                let body = div()
+                    .child(menu::group_label("Workspace", theme))
+                    .child(option(0, "folder", "Current checkout", cx))
+                    .child(option(1, "folder-git-2", "New worktree", cx));
+                anchor.child(self.row_menu(body, theme, cx))
+            })
+            .into_any_element()
+    }
+
+    /// `OpenInPicker displayMode="panel"`.
+    fn open_in(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let folder = self.session.read(cx).workspace_folder();
+        let (editors, preferred) = self.session.read(cx).editors(cx);
+        let glyph = crate::files::view::editor_glyph(preferred.as_deref());
+        let label = match preferred.as_deref() {
+            Some(editor) => format!("Open in {}", crate::files::view::editor_label(editor)),
+            None => "Open in editor".to_owned(),
+        };
+        let open = self.menu == Some(Menu::Editors);
+        let enabled = preferred.is_some() && folder.is_some();
+        let primary = rows::primary("details-open-in", theme)
+            .child(icon(glyph, px(16.), theme.muted_foreground))
+            .child(rows::label(label.clone()))
+            .when(!enabled, |row| row.opacity(0.64).cursor_default())
+            .when(enabled && !open, |row| row.tooltip(tip(label)))
+            .when(enabled, |row| {
+                row.on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(folder) = folder.clone() {
+                        this.session
+                            .update(cx, |session, cx| session.open_in_editor(folder, cx));
+                    }
+                }))
+            });
+        let split = self.split(primary, Menu::Editors, "Choose editor", true, theme, cx);
+        split
+            .when(open, |anchor| {
+                let body = crate::files::view::editor_rows(
+                    &editors,
+                    preferred.as_deref(),
+                    theme,
+                    cx,
+                    |this: &mut Self, editor, cx| {
+                        crate::settings::store::set_client(
+                            vec![("lastEditor".into(), Value::from(editor))],
+                            cx,
+                        );
+                        this.close_menu(cx);
+                        cx.notify();
+                    },
+                );
+                anchor.child(self.row_menu(body, theme, cx))
+            })
+            .into_any_element()
+    }
+
+    /// The branch selector, then the branch's pull request and the linked items.
+    fn branch(
+        &mut self,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let toolbar = self.toolbar.read(cx);
+        let selector = toolbar.offers_branches(cx).then(|| {
+            let open = toolbar.picker_open && toolbar.picker_in_card;
+            (toolbar.trigger_label(), open)
+        });
+        let linked = self.linked_items(theme, window, cx);
+        if selector.is_none() && linked.is_none() {
+            return None;
+        }
+        let selector = selector.map(|(label, open)| {
+            let glyph = icon("git-branch", px(16.), theme.muted_foreground);
+            let toolbar = self.toolbar.clone();
+            div()
+                .relative()
+                .child(rows::select(
+                    "details-branch",
+                    open,
+                    theme,
+                    |row| {
+                        row.child(glyph).child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(crate::ui::middle_truncate(label)),
+                        )
+                    },
+                    cx.listener(|this, hovered: &bool, _, cx| {
+                        let hovered = *hovered;
+                        this.toolbar
+                            .update(cx, |toolbar, _| toolbar.over_trigger = hovered);
+                    }),
+                    cx.listener(|this, _, window, cx| {
+                        this.menu = None;
+                        this.toolbar
+                            .update(cx, |toolbar, cx| toolbar.toggle_picker(true, window, cx));
+                        cx.notify();
+                    }),
+                ))
+                .when(open, |anchor| {
+                    let picker = toolbar.update(cx, |toolbar, cx| {
+                        toolbar.picker(WIDTH - 18., theme, window, cx)
+                    });
+                    anchor.child(
+                        gpui_kit::deferred(
+                            div().absolute().top(px(36.)).left_0().occlude().child(picker),
+                        )
+                        .with_priority(2),
+                    )
+                })
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .children(selector)
+                .children(linked)
+                .into_any_element(),
+        )
+    }
+
+    /// `ThreadDetailsControl part="select"` that opens one of the card's menus.
+    fn select_row(
+        &self,
+        id: &'static str,
+        menu: Menu,
+        open: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+        content: impl FnOnce(gpui_kit::Stateful<gpui_kit::Div>) -> gpui_kit::Stateful<gpui_kit::Div>,
+    ) -> AnyElement {
+        rows::select(
+            id,
+            open,
+            theme,
+            content,
+            cx.listener(|this, hovered: &bool, _, _| this.over_trigger = *hovered),
+            cx.listener(move |this, _, window, cx| this.toggle_menu(menu, window, cx)),
+        )
+        .into_any_element()
+    }
+
+    /// A row whose primary half acts and whose chevron opens `menu`.
+    fn split(
+        &self,
+        primary: gpui_kit::Stateful<gpui_kit::Div>,
+        menu: Menu,
+        hint: &'static str,
+        enabled: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let open = self.menu == Some(menu);
+        rows::split(primary, open, theme).child(
+            rows::secondary(("details-more", menu.index()), open, enabled, theme)
+                .when(!open, |half| half.tooltip(tip(hint)))
+                .when(enabled, |half| {
+                    half.on_hover(
+                        cx.listener(|this, hovered: &bool, _, _| this.over_trigger = *hovered),
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.toggle_menu(menu, window, cx)),
+                    )
+                }),
+        )
+    }
+}
+
+impl Menu {
+    fn index(self) -> usize {
+        match self {
+            Self::Items(_) => 0,
+            Self::Context => 1,
+            Self::Editors => 2,
+            Self::Scripts => 3,
+            Self::Git => 4,
+            Self::Checks => 5,
+        }
+    }
+}
+
+fn state_id(selection: &Selection) -> Value {
+    match selection {
+        Selection::Thread(id) => json!(id),
+        Selection::Draft(project) => json!(format!("draft:{project}")),
+        Selection::None => Value::Null,
+    }
+}
+
+impl Render for ThreadDetails {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = theme(cx).clone();
+        let container = self.container.clone();
+        let this = cx.entity().downgrade();
+        let measure = canvas(
+            move |bounds, window, cx| {
+                if container.replace(bounds) != bounds {
+                    let this = this.clone();
+                    window.defer(cx, move |_, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.place(cx);
+                            cx.notify();
+                        });
+                    });
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .size_full();
+        let root = div().relative().size_full().child(measure);
+        if !self.is_open(cx) {
+            return root;
+        }
+        let inline = self.inline_height();
+        let height = f32::from(self.container.get().size.height);
+        // `max-h-[calc(100dvh-6.5rem)]` for the popover, whose canvas starts under the top bar.
+        let room = inline.unwrap_or((height - 52.).max(160.));
+        let card = self.card(room, inline.is_some(), &theme, window, cx);
+        let menu = match self.menu {
+            Some(Menu::Items(at)) => Some(self.items_menu(at, &theme, cx)),
+            _ => None,
+        };
+        let top = if inline.is_some() { GAP } else { 0. };
+        root.child(div().absolute().top(px(top)).right(px(GAP)).child(card))
+            .children(menu)
+    }
+}
