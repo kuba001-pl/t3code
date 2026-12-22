@@ -254,18 +254,32 @@ pub struct RequestThreadHandoff(pub ThreadId);
 
 impl EventEmitter<RequestThreadHandoff> for Session {}
 
-/// Unpins a group's threads, after asking when `confirmThreadUnpin` is on.
-pub struct RequestGroupUnpin {
-    pub name: String,
+#[derive(Clone, Copy)]
+pub enum ThreadExit {
+    Unpin,
+    Archive,
+    Delete,
+}
+
+/// Unpins, archives or deletes threads, after asking when the matching `confirmThread*`
+/// setting is on. `group` names the group they were picked through.
+pub struct RequestThreadExit {
+    pub exit: ThreadExit,
+    pub group: Option<String>,
     pub threads: Vec<ThreadId>,
 }
 
-impl EventEmitter<RequestGroupUnpin> for Session {}
+impl RequestThreadExit {
+    pub fn one(exit: ThreadExit, thread: ThreadId) -> Self {
+        Self {
+            exit,
+            group: None,
+            threads: vec![thread],
+        }
+    }
+}
 
-/// Asks before a thread is deleted (`confirmThreadDelete` defaults on).
-pub struct RequestDeleteThread(pub ThreadId);
-
-impl EventEmitter<RequestDeleteThread> for Session {}
+impl EventEmitter<RequestThreadExit> for Session {}
 
 impl EventEmitter<SelectionChanged> for Session {}
 impl EventEmitter<OpenAddProject> for Session {}
@@ -1283,7 +1297,7 @@ impl Session {
                     "thread.unsettle",
                     thread_id,
                     json!({"reason": "user", "restoreUnsettledAt": unsettled_at}),
-                    "Failed to un-settle thread",
+                    "Failed to undo settle",
                 ),
                 UndoAction::Snoozed { thread_id } => (
                     "thread.unsnooze",
@@ -1291,6 +1305,16 @@ impl Session {
                     json!({"reason": "user"}),
                     "Failed to wake thread",
                 ),
+                UndoAction::Archived { thread_id } => (
+                    "thread.unarchive",
+                    thread_id,
+                    json!({}),
+                    "Failed to undo archive",
+                ),
+                UndoAction::Unpinned { thread_id, key } => {
+                    self.pin_at(thread_id, key, "Failed to undo unpin", cx);
+                    continue;
+                }
             };
             self.thread_action(kind, thread_id, fields, failure, None, cx);
         }
@@ -1415,12 +1439,15 @@ impl Session {
 
     pub fn archive(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
         self.leave_if_open(std::slice::from_ref(&thread_id), cx);
+        let undo = UndoAction::Archived {
+            thread_id: thread_id.clone(),
+        };
         self.thread_action(
             "thread.archive",
             thread_id,
             json!({}),
             "Failed to archive thread",
-            None,
+            Some(undo),
             cx,
         );
     }
@@ -1500,13 +1527,45 @@ impl Session {
         self.thread_action(kind, thread_id, fields, failure, None, cx);
     }
 
-    pub fn set_pinned(&mut self, thread_id: ThreadId, pinned: bool, cx: &mut Context<Self>) {
-        let (kind, failure) = if pinned {
-            ("thread.pin", "Failed to pin thread")
-        } else {
-            ("thread.unpin", "Failed to unpin thread")
+    pub fn pin(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        let pinned = self
+            .shell
+            .threads
+            .values()
+            .filter(|thread| crate::thread_list::is_pinned(thread));
+        let key = crate::thread_order::top_pin_key(pinned);
+        self.pin_at(thread_id, key, "Failed to pin thread", cx);
+    }
+
+    fn pin_at(
+        &mut self,
+        thread_id: ThreadId,
+        key: Option<String>,
+        failure: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let fields = key.map_or_else(|| json!({}), |key| json!({ "orderKey": key }));
+        self.thread_action("thread.pin", thread_id, fields, failure, None, cx);
+    }
+
+    pub fn unpin(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        let undo = UndoAction::Unpinned {
+            key: self
+                .shell
+                .threads
+                .get(&thread_id)
+                .and_then(|thread| thread.extra.get("pinOrderKey")?.as_str())
+                .map(str::to_owned),
+            thread_id: thread_id.clone(),
         };
-        self.thread_action(kind, thread_id, json!({}), failure, None, cx);
+        self.thread_action(
+            "thread.unpin",
+            thread_id,
+            json!({}),
+            "Failed to unpin thread",
+            Some(undo),
+            cx,
+        );
     }
 
     /// The palette's "Restart agent session": detach every provider session
@@ -2423,6 +2482,13 @@ pub enum UndoAction {
     Snoozed {
         thread_id: ThreadId,
     },
+    Archived {
+        thread_id: ThreadId,
+    },
+    Unpinned {
+        thread_id: ThreadId,
+        key: Option<String>,
+    },
 }
 
 impl UndoAction {
@@ -2430,6 +2496,8 @@ impl UndoAction {
         match self {
             Self::Settled { .. } => "Settled",
             Self::Snoozed { .. } => "Snoozed",
+            Self::Archived { .. } => "Archived",
+            Self::Unpinned { .. } => "Unpinned",
         }
     }
 }

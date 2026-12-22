@@ -7,7 +7,7 @@ use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::{ThreadShell, ThreadStatus};
 
 use crate::context_menu::Item;
-use crate::session::Session;
+use crate::session::{RequestThreadExit, Session, ThreadExit};
 
 #[derive(Clone)]
 pub enum ThreadAct {
@@ -32,6 +32,10 @@ pub enum ThreadAct {
     Archive,
     Delete,
     RestartSession,
+}
+
+fn exit(session: &Entity<Session>, exit: ThreadExit, thread_id: ThreadId, cx: &mut App) {
+    session.update(cx, |_, cx| cx.emit(RequestThreadExit::one(exit, thread_id)));
 }
 
 /// Runs an action on a thread (`useThreadActionMenu`'s `run`); whether the composer takes the
@@ -84,9 +88,8 @@ pub fn run(
             });
             return Some(true);
         }
-        ThreadAct::Pin(pinned) => {
-            session.update(cx, |session, cx| session.set_pinned(thread_id, pinned, cx));
-        }
+        ThreadAct::Pin(true) => session.update(cx, |session, cx| session.pin(thread_id, cx)),
+        ThreadAct::Pin(false) => exit(session, ThreadExit::Unpin, thread_id, cx),
         ThreadAct::Settle => session.update(cx, |session, cx| session.settle(thread_id, cx)),
         ThreadAct::Unsettle => {
             session.update(cx, |session, cx| session.unsettle(thread_id, cx));
@@ -115,13 +118,9 @@ pub fn run(
                 "Failed to update auto-settle",
             ),
         ),
-        ThreadAct::Archive => {
-            session.update(cx, |session, cx| session.archive(thread_id, cx));
-        }
+        ThreadAct::Archive => exit(session, ThreadExit::Archive, thread_id, cx),
         ThreadAct::Delete => {
-            session.update(cx, |_, cx| {
-                cx.emit(crate::session::RequestDeleteThread(thread_id));
-            });
+            exit(session, ThreadExit::Delete, thread_id, cx);
             return None;
         }
         // The workspace closes the palette and opens the dialog.

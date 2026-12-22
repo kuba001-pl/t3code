@@ -1,5 +1,5 @@
 //! The sidebar's sections (`client-runtime/state/threadList.ts` `partitionThreadList`): pinned,
-//! active (by return time), Working, Snoozed (by wake) and Settled. Shared by the sidebar, the
+//! active (by return time or place), Working, Snoozed (by wake) and Settled. Shared by the sidebar, the
 //! settle navigation and the palette.
 
 use std::collections::{HashMap, HashSet};
@@ -9,7 +9,7 @@ use t3_client::store::ShellState;
 use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::{ThreadShell, ThreadStatus};
 
-use crate::snooze;
+use crate::{snooze, thread_order};
 
 /// Thread ids per section, in list order.
 #[derive(Default)]
@@ -23,7 +23,7 @@ pub struct Shelves {
     pub next_wake_ms: Option<i64>,
 }
 
-fn field<'a>(thread: &'a ThreadShell, name: &str) -> &'a str {
+pub fn field<'a>(thread: &'a ThreadShell, name: &str) -> &'a str {
     thread
         .extra
         .get(name)
@@ -31,18 +31,13 @@ fn field<'a>(thread: &'a ThreadShell, name: &str) -> &'a str {
         .unwrap_or_default()
 }
 
-/// When a thread last came back to the user (`threadInbox.ts` `inboxThreadSortKey`).
-fn returned_at(thread: &ThreadShell) -> String {
-    [
-        thread.created_at.as_str(),
-        field(thread, "unsettledAt"),
-        field(thread, "latestRunRequestedAt"),
-        field(thread, "latestRunCompletedAt"),
-    ]
-    .into_iter()
-    .max()
-    .unwrap_or_default()
-    .to_owned()
+/// When the user last wrote in a thread (`sortWorkingThreadsBySend`).
+fn last_send(thread: &ThreadShell) -> &str {
+    let sent = match thread.extra.contains_key("latestUserAuthoredMessageAt") {
+        true => field(thread, "latestUserAuthoredMessageAt"),
+        false => field(thread, "latestRunRequestedAt"),
+    };
+    sent.max(&thread.created_at)
 }
 
 pub fn is_settled(thread: &ThreadShell) -> bool {
@@ -84,7 +79,7 @@ pub fn group(thread: &ThreadShell) -> Option<Group> {
     })
 }
 
-fn group_id(thread: &ThreadShell) -> Option<&str> {
+pub fn group_id(thread: &ThreadShell) -> Option<&str> {
     thread.extra.get("group")?["id"].as_str()
 }
 
@@ -153,11 +148,11 @@ impl Shelves {
             .filter(|thread| visible(thread))
             .filter(|thread| query.is_empty() || thread.title.to_lowercase().contains(query))
             .collect();
-        visible.sort_by_cached_key(|thread| std::cmp::Reverse(returned_at(thread)));
+        visible.sort_by_key(|thread| std::cmp::Reverse(last_send(thread)));
         let mut shelves = Self::default();
-        let mut pinned = Vec::new();
+        let (mut pinned, mut active) = (Vec::new(), Vec::new());
         let mut snoozed = Vec::new();
-        for thread in visible {
+        for thread in visible.iter().copied() {
             if snooze::effective(thread, now_ms) {
                 let wake = snooze::snoozed_until(thread)
                     .and_then(crate::time::parse_iso_ms)
@@ -167,20 +162,27 @@ impl Shelves {
             } else if is_settled(thread) {
                 shelves.settled.push(thread.id.clone());
             } else if is_pinned(thread) {
-                let key = thread
-                    .extra
-                    .get("pinOrderKey")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                pinned.push((key, thread.id.clone()));
+                pinned.push(thread);
             } else if is_working(thread) && !(grouped && group_id(thread).is_some()) {
                 shelves.working.push(thread.id.clone());
             } else {
-                shelves.active.push(thread.id.clone());
+                active.push(thread);
             }
         }
-        pinned.sort_by(|a, b| a.0.cmp(&b.0));
+        if grouped {
+            // `placePinnedGroups`: a pinned member keeps the whole group in Pinned.
+            let groups: HashSet<&str> = pinned.iter().filter_map(|row| group_id(row)).collect();
+            let (joining, stay): (Vec<_>, Vec<_>) = active
+                .into_iter()
+                .partition(|row| group_id(row).is_some_and(|group| groups.contains(group)));
+            pinned.extend(joining);
+            active = stay;
+        }
+        thread_order::sort_pinned(&mut pinned, grouped);
+        thread_order::sort_active(&mut active, &visible, grouped);
+        let ids = |rows: Vec<&ThreadShell>| rows.into_iter().map(|row| row.id.clone()).collect();
+        shelves.pinned = ids(pinned);
+        shelves.active = ids(active);
         // `sortSettledThreads`: the most recently settled first.
         shelves.settled.sort_by_cached_key(|id| {
             std::cmp::Reverse(
@@ -191,28 +193,15 @@ impl Shelves {
                     .unwrap_or_default(),
             )
         });
-        shelves.pinned = pinned.into_iter().map(|(_, id)| id).collect();
         snoozed.sort_by_key(|(wake, _)| *wake);
         shelves.snoozed = snoozed.into_iter().map(|(_, id)| id).collect();
         if grouped {
-            shelves.group(shell);
+            gather(&mut shelves.pinned, shell, false);
+            gather(&mut shelves.active, shell, true);
+            gather(&mut shelves.snoozed, shell, true);
+            gather(&mut shelves.settled, shell, false);
         }
         shelves
-    }
-
-    fn group(&mut self, shell: &ShellState) {
-        // `placePinnedGroups`: a pinned member keeps the whole group in Pinned.
-        let of = |id: &ThreadId| shell.threads.get(id).and_then(group_id);
-        let pinned: HashSet<&str> = self.pinned.iter().filter_map(of).collect();
-        let (joining, active): (Vec<_>, Vec<_>) = std::mem::take(&mut self.active)
-            .into_iter()
-            .partition(|id| of(id).is_some_and(|group| pinned.contains(group)));
-        self.active = active;
-        self.pinned.extend(joining);
-        gather(&mut self.pinned, shell, false);
-        gather(&mut self.active, shell, true);
-        gather(&mut self.snoozed, shell, true);
-        gather(&mut self.settled, shell, false);
     }
 
     /// Where to go after `leaving` (with the open `id` among them) leave the list
@@ -261,6 +250,7 @@ mod tests {
             }
             if *pinned {
                 thread["pinnedAt"] = json!("2026-01-01T00:00:00.000Z");
+                thread["pinOrderKey"] = json!("n");
             }
             shell
                 .threads

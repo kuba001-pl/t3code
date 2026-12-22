@@ -1125,27 +1125,85 @@ fn render_row(
     };
     // `TimelineListFooter`: the last row ends 24px above the composer.
     let last = ix + 1 == model.rows().len();
-    let waiting = last
-        .then(|| {
-            let share = crate::guest_share::share(&detail.thread.extra)?;
-            crate::guest_share::pending(&detail.thread.id, share, session, &theme)
-        })
-        .flatten();
-    if let Some(waiting) = waiting {
-        return div()
-            .child(
-                content_lane(content)
-                    .when(ix == 0, |lane| lane.pt(px(24.)))
-                    .pb(bottom),
-            )
-            .child(waiting)
-            .pb(px(24. + tail))
-            .into_any_element();
+    let (status, waiting) = if last {
+        let share = crate::guest_share::share(&detail.thread.extra);
+        (
+            status_line(&detail.thread.id, session, &theme, cx),
+            share.and_then(|share| {
+                crate::guest_share::pending(&detail.thread.id, share, session, &theme)
+            }),
+        )
+    } else {
+        (None, None)
+    };
+    let end = if last { px(24. + tail) } else { px(0.) };
+    let lane = content_lane(content).when(ix == 0, |lane| lane.pt(px(24.)));
+    if status.is_none() && waiting.is_none() {
+        return lane.pb(bottom + end).into_any_element();
     }
-    content_lane(content)
-        .when(ix == 0, |lane| lane.pt(px(24.)))
-        .pb(bottom + if last { px(24. + tail) } else { px(0.) })
+    div()
+        .child(lane.pb(bottom))
+        .children(status)
+        .children(waiting)
+        .pb(end)
         .into_any_element()
+}
+
+/// `ThreadStatusLine`: the open thread is snoozed or settled, with the way back.
+fn status_line(
+    thread_id: &t3_client::t3_protocol::common::ThreadId,
+    session: &Entity<Session>,
+    theme: &Theme,
+    cx: &App,
+) -> Option<gpui_kit::Div> {
+    let thread = session.read(cx).shell.threads.get(thread_id)?;
+    let now = time::now_ms();
+    let snoozed = crate::snooze::effective(thread, now);
+    let (glyph, label, action) = if snoozed {
+        let until = crate::snooze::snoozed_until(thread)?;
+        let label = if until == crate::snooze::INDEFINITE {
+            "Snoozed".to_owned()
+        } else {
+            let left = crate::snooze::wake_label(until, now);
+            format!("Snoozed, {left} left")
+        };
+        ("alarm-clock", label, "Wake now")
+    } else if crate::thread_list::is_settled(thread) {
+        let label = match &thread.settled_at {
+            Some(at) => format!("Settled {}", time::relative_ago(at, now / 1000)),
+            None => "Settled".to_owned(),
+        };
+        ("circle-check", label, "Un-settle")
+    } else {
+        return None;
+    };
+    let session = session.clone();
+    let thread_id = thread_id.clone();
+    let back = crate::ui::inline_button("thread-status-action", action, theme).on_click(
+        move |_, _, cx| {
+            session.update(cx, |session, cx| {
+                if snoozed {
+                    session.unsnooze(thread_id.clone(), cx);
+                } else {
+                    session.unsettle(thread_id.clone(), cx);
+                }
+            });
+        },
+    );
+    Some(content_lane(
+        div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_1()
+            .pb_2()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(icon(glyph, px(14.), theme.muted_foreground))
+            .child(div().min_w_0().truncate().child(label))
+            .child("·")
+            .child(back),
+    ))
 }
 
 fn user_message(

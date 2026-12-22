@@ -41,6 +41,22 @@ pub fn button(
     icon_button(id, None, label, kind, theme)
 }
 
+/// `InlineButton`: a text button inside a line of text.
+pub fn inline_button(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    theme: &Theme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .cursor_pointer()
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .text_color(theme.foreground)
+        .hover(Styled::underline)
+        .child(label.into())
+}
+
 /// `button` with a 16px glyph before its label.
 pub fn icon_button(
     id: impl Into<ElementId>,

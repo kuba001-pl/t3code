@@ -524,11 +524,8 @@ impl Sidebar {
     ) -> AnyElement {
         let look = self.look(session, thread, theme);
         let status = indicator_style(ThreadIndicator::of(thread), theme);
-        let label = match (section, status) {
-            (Section::Snoozed, _) => {
-                snooze_label(snooze::snoozed_until(thread).unwrap_or_default(), theme)
-            }
-            (_, Some((label, icon_name, color))) => div()
+        let label = match status {
+            Some((label, icon_name, color)) => div()
                 .flex()
                 .items_center()
                 .gap_1()
@@ -537,17 +534,10 @@ impl Sidebar {
                 .child(icon(icon_name, px(14.), color))
                 .child(label)
                 .into_any_element(),
-            (_, None) => div()
+            None => div()
                 .text_color(theme.secondary_label)
                 .child(time::relative(
-                    if section == Section::Settled {
-                        thread
-                            .settled_at
-                            .as_deref()
-                            .unwrap_or_else(|| t3_client::store::activity_timestamp(thread))
-                    } else {
-                        t3_client::store::activity_timestamp(thread)
-                    },
+                    t3_client::store::activity_timestamp(thread),
                     now,
                 ))
                 .into_any_element(),
@@ -754,12 +744,13 @@ impl Sidebar {
             )))
     }
 
-    /// A Settled shelf row (the web's one-line folder variant): the dimmed project mark, the
-    /// title and the settle time, which hover swaps for Un-settle.
-    fn settled_row(
+    /// A Snoozed or Settled row (the web's `slim` variant): the dimmed project mark, the title
+    /// and the wake or settle time, which hover swaps for Wake or Un-settle.
+    fn slim_row(
         &self,
         session: &Session,
         thread: &ThreadShell,
+        section: Section,
         now: i64,
         theme: &Theme,
         cx: &Context<Self>,
@@ -783,7 +774,9 @@ impl Sidebar {
             .as_deref()
             .unwrap_or_else(|| t3_client::store::activity_timestamp(thread));
         let trailing = if hovered {
-            self.row_controls(thread, Section::Settled, false, false, theme, cx)
+            self.row_controls(thread, section, false, false, theme, cx)
+        } else if section == Section::Snoozed {
+            snooze_label(snooze::snoozed_until(thread).unwrap_or_default(), theme)
         } else {
             div()
                 .flex()
@@ -812,7 +805,7 @@ impl Sidebar {
                         project_title,
                         ICON_SIZE,
                         theme,
-                        !lit,
+                        !hovered && (section == Section::Settled || !active),
                     ))
                     .child(match self.rename_input(thread, theme, cx) {
                         Some(input) => input.mx(px(-4.)),
@@ -835,6 +828,7 @@ impl Sidebar {
                             .flex_none()
                             .h(px(24.))
                             .min_w(px(32.))
+                            .items_center()
                             .justify_end()
                             .child(trailing),
                     ),
@@ -1274,36 +1268,31 @@ impl Sidebar {
                 Some(spec) => format!("{} to undo", crate::keybindings::label(&spec)),
                 None => "Undo".to_owned(),
             };
-            let foreground = theme.foreground;
             let session = self.session.clone();
             div()
                 .flex()
                 .flex_1()
                 .min_w_0()
-                .justify_end()
-                .gap_1()
+                // A summary that does not fit beside the button wraps into the clipped line.
+                .flex_row_reverse()
+                .flex_wrap()
+                .gap_x_1()
                 .h(px(24.))
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_size(px(10.))
                 .line_height(px(24.))
                 .text_color(theme.sidebar_muted_foreground)
-                .child(notice.summary())
                 .child(
-                    div()
-                        .id("undo-thread-action")
-                        .flex_none()
-                        .cursor_pointer()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(foreground)
-                        .hover(Styled::underline)
-                        .child(label)
-                        .on_click(move |_, _, cx| {
+                    crate::ui::inline_button("undo-thread-action", label, theme).on_click(
+                        move |_, _, cx| {
                             session.update(cx, |session, cx| {
                                 session.undo_thread_action(cx);
                             });
-                        }),
+                        },
+                    ),
                 )
+                .child(notice.summary())
         });
         if session.page != crate::session::Page::Chat {
             // `isSidebarUtilityPage`: one Back button in place of the utility icons.

@@ -16,7 +16,7 @@ use crate::composer::{Composer, ConfirmRemoveImage};
 use crate::device_float::{DeviceFloat, InsetsChanged};
 use crate::palette::{Palette, PaletteEvent};
 use crate::right_panel::RightPanel;
-use crate::session::{Connection, Selection, Session};
+use crate::session::{Connection, RequestThreadExit, Selection, Session, ThreadExit};
 use crate::sidebar::Sidebar;
 use crate::terminal::drawer::{ConfirmClose, TerminalDrawer, ToggleTerminal};
 use crate::thread_view::ThreadView;
@@ -363,16 +363,8 @@ impl Workspace {
         cx.subscribe_in(
             &session,
             window,
-            |this, _, event: &crate::session::RequestGroupUnpin, window, cx| {
-                this.unpin_group(event, window, cx);
-            },
-        )
-        .detach();
-        cx.subscribe_in(
-            &session,
-            window,
-            |this, _, event: &crate::session::RequestDeleteThread, window, cx| {
-                this.confirm_delete_thread(event.0.clone(), window, cx);
+            |this, _, event: &RequestThreadExit, window, cx| {
+                this.exit_threads(event, window, cx);
             },
         )
         .detach();
@@ -602,44 +594,6 @@ impl Workspace {
         cx.notify();
     }
 
-    fn confirm_delete_thread(
-        &mut self,
-        thread_id: t3_client::t3_protocol::common::ThreadId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(title) = self
-            .session
-            .read(cx)
-            .shell
-            .threads
-            .get(&thread_id)
-            .map(|thread| thread.title.clone())
-        else {
-            return;
-        };
-        if self.palette.is_some() {
-            self.close_palette(false, window, cx);
-        }
-        self.ask(
-            PendingConfirmArgs {
-                dialog: crate::dialog::Confirm {
-                    title: format!("Delete thread \"{title}\"?").into(),
-                    description: Some(
-                        "This permanently clears conversation history for this thread.".into(),
-                    ),
-                },
-                on_confirm: Box::new(move |this, _, cx| {
-                    let thread_id = thread_id.clone();
-                    this.session
-                        .update(cx, |session, cx| session.delete(thread_id, cx));
-                }),
-            },
-            window,
-            cx,
-        );
-    }
-
     /// Images open in the lightbox, a draft's file in a dialog and a sent one in the right panel.
     fn open_attachments(
         &mut self,
@@ -750,34 +704,67 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Unpin group: asks first when unpinning asks (`confirmThreadUnpin`).
-    fn unpin_group(
+    fn exit_threads(
         &mut self,
-        event: &crate::session::RequestGroupUnpin,
+        event: &RequestThreadExit,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let threads = event.threads.clone();
-        let unpin = move |this: &mut Self, cx: &mut Context<Self>| {
+        let (exit, threads) = (event.exit, event.threads.clone());
+        let setting = match exit {
+            ThreadExit::Unpin => "confirmThreadUnpin",
+            ThreadExit::Archive => "confirmThreadArchive",
+            ThreadExit::Delete => "confirmThreadDelete",
+        };
+        let run = move |this: &mut Self, cx: &mut Context<Self>| {
             this.session.update(cx, |session, cx| {
                 for thread in threads.clone() {
-                    session.set_pinned(thread, false, cx);
+                    match exit {
+                        ThreadExit::Unpin => session.unpin(thread, cx),
+                        ThreadExit::Archive => session.archive(thread, cx),
+                        ThreadExit::Delete => session.delete(thread, cx),
+                    }
                 }
             });
         };
-        if crate::settings::store::client_value("confirmThreadUnpin", cx) != true {
-            unpin(self, cx);
+        let asks = crate::settings::store::client_value(setting, cx)
+            .as_bool()
+            .unwrap_or(matches!(exit, ThreadExit::Delete));
+        if !asks {
+            run(self, cx);
             return;
+        }
+        let shell = &self.session.read(cx).shell;
+        let name = event.group.clone().or_else(|| {
+            let thread = shell.threads.get(event.threads.first()?)?;
+            Some(thread.title.clone())
+        });
+        let name = name.unwrap_or_else(|| "this thread".to_owned());
+        let (title, description) = match (exit, &event.group) {
+            (ThreadExit::Unpin, Some(_)) => (
+                format!("Unpin group \"{name}\"?"),
+                Some("This will move the group's threads out of your pinned section."),
+            ),
+            (ThreadExit::Unpin, None) => (
+                format!("Unpin thread \"{name}\"?"),
+                Some("This will move the thread out of your pinned section."),
+            ),
+            (ThreadExit::Archive, _) => (format!("Archive thread \"{name}\"?"), None),
+            (ThreadExit::Delete, _) => (
+                format!("Delete thread \"{name}\"?"),
+                Some("This permanently clears conversation history for this thread."),
+            ),
+        };
+        if self.palette.is_some() {
+            self.close_palette(false, window, cx);
         }
         self.ask(
             PendingConfirmArgs {
                 dialog: crate::dialog::Confirm {
-                    title: format!("Unpin group \"{}\"?", event.name).into(),
-                    description: Some(
-                        "This will move the group's threads out of your pinned section.".into(),
-                    ),
+                    title: title.into(),
+                    description: description.map(Into::into),
                 },
-                on_confirm: Box::new(move |this, _, cx| unpin(this, cx)),
+                on_confirm: Box::new(move |this, _, cx| run(this, cx)),
             },
             window,
             cx,
@@ -1696,12 +1683,12 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &PinThread, _, cx| {
                 this.session.update(cx, |session, cx| {
                     if let Selection::Thread(id) = session.selection.clone() {
-                        let pinned = session
-                            .shell
-                            .threads
-                            .get(&id)
-                            .is_some_and(crate::thread_list::is_pinned);
-                        session.set_pinned(id, !pinned, cx);
+                        let thread = session.shell.threads.get(&id);
+                        if thread.is_some_and(crate::thread_list::is_pinned) {
+                            cx.emit(RequestThreadExit::one(ThreadExit::Unpin, id));
+                        } else {
+                            session.pin(id, cx);
+                        }
                     }
                 });
             }))

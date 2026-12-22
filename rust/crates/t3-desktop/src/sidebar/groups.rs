@@ -120,8 +120,8 @@ impl Sidebar {
         rows: &Rows,
         cx: &Context<Self>,
     ) -> AnyElement {
-        if section == Section::Settled {
-            self.settled_row(rows.session, thread, rows.now, rows.theme, cx)
+        if matches!(section, Section::Snoozed | Section::Settled) {
+            self.slim_row(rows.session, thread, section, rows.now, rows.theme, cx)
         } else {
             self.card(rows.session, thread, section, rows.now, rows.theme, cx)
         }
@@ -550,8 +550,9 @@ impl Sidebar {
                             "unpin".into(),
                             Box::new(move |this, _, cx| {
                                 this.session.update(cx, |_, cx| {
-                                    cx.emit(crate::session::RequestGroupUnpin {
-                                        name,
+                                    cx.emit(crate::session::RequestThreadExit {
+                                        exit: crate::session::ThreadExit::Unpin,
+                                        group: Some(name),
                                         threads: pinned,
                                     });
                                 });
@@ -572,7 +573,7 @@ impl Sidebar {
                                 this.session.update(cx, |session, cx| {
                                     // Each pin goes to the top of Pinned, so the last goes first.
                                     for thread in threads.into_iter().rev() {
-                                        session.set_pinned(thread, true, cx);
+                                        session.pin(thread, cx);
                                     }
                                 });
                             }),
