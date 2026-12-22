@@ -10,10 +10,12 @@
 pub mod acp;
 pub mod acp_adapter;
 pub mod acp_flavor;
+mod acp_kiro;
 pub(crate) mod acp_permission;
 pub(crate) mod acp_registry;
 pub(crate) mod acp_registry_install;
 pub(crate) mod acp_registry_manage;
+mod acp_subagents;
 pub(crate) mod acp_tools;
 pub mod attachments;
 pub(crate) mod auth;
@@ -206,6 +208,10 @@ struct Session {
     can_close: bool,
     /// Kiro names each prompt (`forkFromTurn.nativeTurnId`).
     prompt_ids: bool,
+    /// fx takes a second prompt as a steer of the running one (`steersWithPrompt`).
+    steers_with_prompt: bool,
+    /// Kiro compacts through a request of its own (`compactSession`).
+    compacts: bool,
     /// `nextElicitationOrdinal`.
     elicitations: Arc<std::sync::atomic::AtomicUsize>,
     /// `acpSupportsImagePrompts`: the agent negotiated `promptCapabilities.image`.
@@ -245,11 +251,19 @@ struct ActiveTurn {
     provider_turn_id: String,
     inbound: mpsc::UnboundedSender<Inbound>,
     interrupt: mpsc::UnboundedSender<()>,
+    /// Prompts that join the running one (`steersWithPrompt`).
+    steer: mpsc::UnboundedSender<PromptSteer>,
+    progress: tokio::sync::watch::Sender<acp_kiro::Progress>,
     pending: Mutex<HashMap<String, PendingRequest>>,
     /// Flips once the turn's terminal events are written (`interruptAndAwaitTerminal`).
     ended: tokio::sync::watch::Sender<bool>,
     /// The turn wrote what it reports before a force stop settles the run.
     exit_reported: tokio::sync::watch::Sender<bool>,
+}
+
+struct PromptSteer {
+    blocks: Vec<Value>,
+    sent: tokio::sync::oneshot::Sender<bool>,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -966,9 +980,26 @@ impl Providers {
 
         // The prompt resolves before the turn is installed, so a bad attachment cannot strand it.
         let text = handoffs.prompt(&start.text);
-        let prompt = self
-            .acp_prompt(&session, &start, &model, &text)
-            .map_err(failed)?;
+        let compact =
+            start.attachments.is_empty() && start.raw_text.trim().eq_ignore_ascii_case("/compact");
+        if compact && !session.compacts {
+            // `ProviderCompactionUnsupportedError`.
+            let message = "This provider does not support /compact. Start a new thread to continue with a fresh context.";
+            let events = failed_start_terminal_with(&self.engine, &started, message).await;
+            self.engine
+                .write(events, checkpoint_effects(&started))
+                .await
+                .map_err(|error| failed(error.to_string()))?;
+            return Ok(());
+        }
+        let prompt = if compact {
+            None
+        } else {
+            Some(
+                self.acp_prompt(&session, &start, &model, &text)
+                    .map_err(failed)?,
+            )
+        };
         let native_turn_id = format!(
             "{}:turn:{}",
             session.native_id(),
@@ -1018,6 +1049,17 @@ impl Providers {
             .await
             .map_err(|error| failed(error.to_string()))?;
 
+        let app_thread = {
+            let thread_id = start.thread_id.clone();
+            self.engine
+                .read(move |connection| {
+                    Ok(crate::orchestration::mutations::load_thread(connection, &thread_id).ok())
+                })
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(Value::Null)
+        };
         let ctx = TurnContext {
             thread_id: start.thread_id.clone(),
             run_id: run_id.to_owned(),
@@ -1029,16 +1071,21 @@ impl Providers {
             driver: driver.to_owned(),
             native_turn_id,
             native_thread_id: session.native_id(),
+            app_thread,
+            model_selection: started.run["modelSelection"].clone(),
             runtime_mode: start.runtime_mode.clone(),
             cwd: start.cwd.clone(),
             flavor: session.flavor.kind,
         };
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let (interrupt_tx, interrupt_rx) = mpsc::unbounded_channel();
+        let (steer_tx, steer_rx) = mpsc::unbounded_channel();
         let active = Arc::new(ActiveTurn {
             provider_turn_id,
             inbound: inbound_tx,
             interrupt: interrupt_tx,
+            steer: steer_tx,
+            progress: tokio::sync::watch::channel(acp_kiro::Progress::default()).0,
             pending: Mutex::new(HashMap::new()),
             ended: tokio::sync::watch::channel(false).0,
             exit_reported: tokio::sync::watch::channel(false).0,
@@ -1058,6 +1105,7 @@ impl Providers {
             active,
             inbound_rx,
             interrupt_rx,
+            steer_rx,
             turn,
             prompt,
         ));
@@ -1433,6 +1481,10 @@ impl Providers {
             force_stopped: AtomicBool::new(false),
             gone: AtomicBool::new(false),
             released: tokio::sync::watch::channel(false).0,
+            steers_with_prompt: flavor_kind == acp_flavor::FlavorKind::Fx
+                && acp_flavor::fx_steers(&initialize),
+            compacts: flavor_kind == acp_flavor::FlavorKind::Kiro
+                && acp_kiro::compacts(&initialize),
             prompt_ids: flavor_kind == acp_flavor::FlavorKind::Kiro
                 && initialize["agentCapabilities"]["sessionCapabilities"]["fork"]["_meta"]["kiro"]
                     ["messageId"]
@@ -1443,9 +1495,18 @@ impl Providers {
         let routed_session_id = provider_session_id.to_owned();
         let mut inbound = routed_rx;
         tokio::spawn(async move {
+            let mut frames =
+                (flavor_kind == acp_flavor::FlavorKind::Kiro).then(acp_kiro::Frames::default);
             while let Some(message) = inbound.recv().await {
                 let Some(session) = routed.upgrade() else {
                     break;
+                };
+                let message = match &mut frames {
+                    Some(frames) => match frames.pass(message) {
+                        Some(message) => message,
+                        None => continue,
+                    },
+                    None => message,
                 };
                 let active = lock(&session.active).clone();
                 match (active, message) {
@@ -1642,6 +1703,12 @@ impl Providers {
             return result;
         }
         let attachments_dir = self.engine.config.attachments_dir();
+        let acp = self.sessions.lock().await.get(provider_session_id).cloned();
+        if let Some(session) = acp {
+            return self
+                .steer_acp(&session, provider_turn_id, message, &attachments_dir)
+                .await;
+        }
         if let Some(result) = self
             .pi
             .steer(
@@ -1681,6 +1748,53 @@ impl Providers {
             None => Err(format!(
                 "Provider session {provider_session_id} cannot steer turn {provider_turn_id} in place."
             )),
+        }
+    }
+
+    /// The ACP adapter's `steerTurn`.
+    async fn steer_acp(
+        &self,
+        session: &Session,
+        provider_turn_id: &str,
+        message: &SteerMessage,
+        attachments_dir: &std::path::Path,
+    ) -> Result<(), String> {
+        let inactive =
+            || format!("Provider turn {provider_turn_id} is not active and cannot be steered.");
+        let active = lock(&session.active)
+            .clone()
+            .filter(|active| active.provider_turn_id == provider_turn_id)
+            .ok_or_else(inactive)?;
+        let text =
+            attachments::text_with_paths(&message.text, &message.attachments, attachments_dir);
+        if session.flavor.kind == acp_flavor::FlavorKind::Kiro && message.attachments.is_empty() {
+            return acp_kiro::steer(
+                &session.client,
+                &session.native_id(),
+                &text,
+                active.progress.subscribe(),
+                provider_turn_id,
+            )
+            .await;
+        }
+        if !session.steers_with_prompt {
+            return Err(format!(
+                "Provider session cannot steer turn {provider_turn_id} in place."
+            ));
+        }
+        let mut blocks = vec![json!({"type": "text", "text": text})];
+        if session.image_prompts {
+            let images = attachments::native_images(attachments_dir, &message.attachments)
+                .map_err(|error| error.detail(false))?;
+            blocks.extend(images.into_iter().map(
+                |image| json!({"type": "image", "data": image.data, "mimeType": image.mime_type}),
+            ));
+        }
+        let (sent, taken) = tokio::sync::oneshot::channel();
+        let _ = active.steer.send(PromptSteer { blocks, sent });
+        match taken.await {
+            Ok(true) => Ok(()),
+            _ => Err(inactive()),
         }
     }
 
@@ -2702,8 +2816,9 @@ async fn run_turn(
     active: Arc<ActiveTurn>,
     mut inbound: mpsc::UnboundedReceiver<Inbound>,
     mut interrupts: mpsc::UnboundedReceiver<()>,
+    mut steers: mpsc::UnboundedReceiver<PromptSteer>,
     mut start: TurnStart,
-    prompt_parts: AcpPrompt,
+    prompt_parts: Option<AcpPrompt>,
 ) {
     let engine = providers.engine.clone();
     let writer = Writer::new(engine.clone(), start.started.streaming);
@@ -2711,12 +2826,30 @@ async fn run_turn(
     let mut turn = AcpTurn::new(start.ctx.clone()).with_elicitations(session.elicitations.clone());
     let client = session.client.clone();
     let native_id = session.native_id();
-    let prompt_params = json!({"sessionId": native_id, "prompt": prompt_parts.blocks});
+    let compaction = acp_kiro::compact(&client, &native_id);
+    tokio::pin!(compaction);
+    let compacting = prompt_parts.is_none();
     // Its answer arrives on `inbound` after every update the agent sent before it.
-    let prompt = client
-        .request_in_order("session/prompt", prompt_params)
-        .await;
+    let mut prompt = match &prompt_parts {
+        Some(parts) => {
+            let params = json!({"sessionId": native_id, "prompt": parts.blocks});
+            client
+                .request_in_order("session/prompt", params)
+                .await
+                .map(Some)
+        }
+        None => Ok(None),
+    };
+    let sent_at = tokio::time::Instant::now();
+    // The steer now on the wire, sent again as a plain prompt if the turn ended before it.
+    let mut steering: Option<Vec<Value>> = None;
+    let mut cancel_at: Option<tokio::time::Instant> = None;
     let mut flush_at: Option<tokio::time::Instant> = None;
+    let mut child_flush_at: Option<tokio::time::Instant> = None;
+    let due = async |at: Option<tokio::time::Instant>| match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    };
     // Stop that found no provider turn settles the run itself; the turn then stops at once.
     let stopped = settled_by_command(&engine, &start.started.run_id);
     tokio::pin!(stopped);
@@ -2726,17 +2859,27 @@ async fn run_turn(
             Ok(id) => *id,
             Err(_) => break Err(acp::AcpError::Closed),
         };
-        let flush = async {
-            match flush_at {
-                Some(at) => tokio::time::sleep_until(at).await,
-                None => std::future::pending().await,
-            }
-        };
         tokio::select! {
+            result = &mut compaction, if compacting => break result,
             message = inbound.recv() => match message {
-                Some(Inbound::Response { id, result }) if id == prompt_id => break result,
+                Some(Inbound::Response { id, result }) if Some(id) == prompt_id => {
+                    // The turn ended before it took the steer, so it starts the next prompt.
+                    if matches!(result, Err(acp::AcpError::Rpc { code: -32600, .. }))
+                        && !turn.interrupted
+                        && let Some(blocks) = steering.take()
+                    {
+                        let params = json!({"sessionId": native_id, "prompt": blocks});
+                        prompt = client.request_in_order("session/prompt", params).await.map(Some);
+                        continue;
+                    }
+                    break result;
+                }
                 Some(Inbound::Exited) | None => break Err(acp::AcpError::Closed),
                 Some(message) => {
+                    note_progress(&active, &native_id, &message);
+                    if cancel_at.is_some() && active.progress.borrow().started {
+                        cancel_at = Some(tokio::time::Instant::now());
+                    }
                     if let Some(event) = thread_state_update(&mut start, &native_id, session.prompt_ids, &message) {
                         emit(vec![event]);
                     } else {
@@ -2744,9 +2887,38 @@ async fn run_turn(
                     }
                 }
             },
+            Some(steer) = steers.recv() => {
+                if turn.interrupted {
+                    let _ = steer.sent.send(false);
+                    continue;
+                }
+                prompt = client
+                    .request_in_order(
+                        "session/prompt",
+                        json!({
+                            "_meta": {"fx": {"steer": true}},
+                            "sessionId": native_id,
+                            "prompt": steer.blocks,
+                        }),
+                    )
+                    .await
+                    .map(Some);
+                steering = Some(steer.blocks);
+                let _ = steer.sent.send(prompt.is_ok());
+            }
+            () = due(cancel_at) => {
+                cancel_at = None;
+                let _ = client.notify("session/cancel", json!({"sessionId": native_id})).await;
+            }
             Some(()) = interrupts.recv() => {
                 turn.interrupted = true;
-                let _ = client.notify("session/cancel", json!({"sessionId": native_id})).await;
+                if session.flavor.kind == acp_flavor::FlavorKind::Kiro
+                    && !active.progress.borrow().started
+                {
+                    cancel_at = Some(sent_at + acp_kiro::START_HOLD);
+                } else {
+                    let _ = client.notify("session/cancel", json!({"sessionId": native_id})).await;
+                }
                 let pending: Vec<PendingRequest> = lock(&active.pending).drain().map(|(_, p)| p).collect();
                 for request in pending {
                     let _ = client
@@ -2759,11 +2931,21 @@ async fn run_turn(
                 settled_by_stop = true;
                 let _ = active.interrupt.send(());
             }
-            () = flush => {
+            () = due(flush_at) => {
                 flush_at = None;
                 let events = turn.flush_text();
                 emit(turn.without_stored_nodes(events));
             }
+            () = due(child_flush_at) => {
+                child_flush_at = None;
+                emit(turn.flush_child_text());
+            }
+        }
+        if child_flush_at.is_none() && turn.has_dirty_child_text() {
+            child_flush_at = Some(
+                tokio::time::Instant::now()
+                    + Duration::from_millis(acp_subagents::CHILD_TEXT_FLUSH_INTERVAL_MS),
+            );
         }
         if flush_at.is_none() && turn.has_dirty_text() {
             flush_at = Some(
@@ -2772,6 +2954,9 @@ async fn run_turn(
             );
         }
     };
+    active
+        .progress
+        .send_modify(|progress| progress.settled = true);
     // Updates the agent wrote right behind its answer still belong to the turn (Node handles
     // notifications already read before the prompt's settle resumes).
     if outcome.is_ok() {
@@ -2824,6 +3009,7 @@ async fn run_turn(
             emit(vec![launch_phase(&session)]);
         }
         events.extend(turn.fail_open_tools());
+        events.extend(turn.end_open_subagents("failed"));
         let pending: Vec<PendingRequest> = lock(&active.pending).drain().map(|(_, p)| p).collect();
         for request in pending {
             events.extend(turn.cancel_events(&request));
@@ -2840,6 +3026,14 @@ async fn run_turn(
     if status == "completed" {
         events.extend(turn.mark_final_replies());
     }
+    events.extend(turn.flush_child_text());
+    if compacting && status == "completed" {
+        start.turn_thread["contextUsage"] = Value::Null;
+        start.started.provider_thread["contextUsage"] = Value::Null;
+        // The compacted conversation lost T3's notes, so the next prompt carries them again.
+        *lock(&session.delivered) = (None, None);
+        events.push(turn.compaction_item(&start.provider_turn["startedAt"]));
+    }
     let mut events = turn.without_stored_nodes(events);
     // The adapter's terminal provider-turn update.
     let completed_at = now_iso();
@@ -2851,8 +3045,7 @@ async fn run_turn(
             json!({"driver": start.started.driver, "nativeId": prompt_id, "strength": "strong"});
     }
     provider_turn["completedAt"] = json!(completed_at);
-    provider_turn["turnTokenUsage"] =
-        json!({"usageScope": "main_agent", "hasSubagents": false, "usageStatus": "unavailable"});
+    provider_turn["turnTokenUsage"] = json!({"usageScope": "main_agent", "hasSubagents": turn.has_subagents(), "usageStatus": "unavailable"});
     let mut turn_thread = start.turn_thread.clone();
     turn_thread["updatedAt"] = json!(completed_at);
     let started = &start.started;
@@ -2911,10 +3104,11 @@ async fn run_turn(
         )
     {
         let mut delivered = lock(&session.delivered);
-        if let Some(state) = prompt_parts.state {
+        let (state, notes) = prompt_parts.map_or((None, None), |parts| (parts.state, parts.notes));
+        if let Some(state) = state {
             delivered.0 = Some(state);
         }
-        if let Some(notes) = prompt_parts.notes {
+        if let Some(notes) = notes {
             delivered.1 = Some(notes);
         }
     }
@@ -2945,6 +3139,26 @@ async fn run_turn(
     });
 }
 
+/// `markPromptStarted` and `steerInjection`: what a prompt's updates tell a waiting Stop or steer.
+fn note_progress(active: &ActiveTurn, native_id: &str, message: &Inbound) {
+    let Inbound::Notification { method, params } = message else {
+        return;
+    };
+    if method != "session/update" || params["sessionId"].as_str() != Some(native_id) {
+        return;
+    }
+    let update = &params["update"];
+    let started = acp_kiro::starts_prompt(update);
+    let steer = acp_kiro::injected_steer(update);
+    if steer.is_none() && (!started || active.progress.borrow().started) {
+        return;
+    }
+    active.progress.send_modify(|progress| {
+        progress.started |= started;
+        progress.injected.extend(steer.map(str::to_owned));
+    });
+}
+
 async fn handle_inbound(
     turn: &mut AcpTurn,
     active: &ActiveTurn,
@@ -2955,8 +3169,8 @@ async fn handle_inbound(
 ) {
     match message {
         Inbound::Notification { method, params } => {
-            if method == "session/update" && params["sessionId"].as_str() == Some(native_id) {
-                let events = turn.on_update(&params["update"]);
+            if method == "session/update" {
+                let events = turn.on_session_update(native_id, &params);
                 emit(turn.without_stored_nodes(events));
             }
         }

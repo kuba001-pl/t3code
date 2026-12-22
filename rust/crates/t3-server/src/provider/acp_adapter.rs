@@ -15,6 +15,7 @@ use super::acp::AcpError;
 use super::acp_flavor;
 use super::acp_flavor::FlavorKind;
 use super::acp_permission::{self, Disposition};
+use super::acp_subagents::{self, Subagents};
 use super::acp_tools::{self, Pace, ToolState};
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
@@ -37,6 +38,9 @@ pub struct TurnContext {
     pub runtime_mode: String,
     pub cwd: String,
     pub flavor: FlavorKind,
+    /// The thread as the turn found it, which its subagents' threads start from.
+    pub app_thread: Value,
+    pub model_selection: Value,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -110,6 +114,7 @@ pub struct AcpTurn {
     /// `nextElicitationOrdinal`: one counter per session, shared by its turns.
     elicitations: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub interrupted: bool,
+    pub(super) subagents: Subagents,
 }
 
 /// One flush of a dirty text segment is due.
@@ -129,6 +134,7 @@ impl AcpTurn {
             plans: HashMap::new(),
             elicitations: std::sync::Arc::default(),
             interrupted: false,
+            subagents: Subagents::default(),
         }
     }
 
@@ -143,7 +149,7 @@ impl AcpTurn {
         self
     }
 
-    fn key(&self, native_item_id: &str) -> String {
+    pub(super) fn key(&self, native_item_id: &str) -> String {
         ids::native_key(&self.ctx.instance_id, native_item_id)
     }
 
@@ -155,7 +161,7 @@ impl AcpTurn {
             .instance(Some(&self.ctx.instance_id))
     }
 
-    fn native_ref(&self, native_id: &str, strength: &str) -> Value {
+    pub(super) fn native_ref(&self, native_id: &str, strength: &str) -> Value {
         json!({"driver": self.ctx.driver, "nativeId": native_id, "strength": strength})
     }
 
@@ -330,13 +336,46 @@ impl AcpTurn {
                 self.tools
                     .get(*id)
                     .and_then(|tool| tool.state.as_ref())
-                    .is_some_and(|tool| !tool.ended() && ends(tool))
+                    .is_some_and(|tool| {
+                        !tool.ended()
+                            && ends(tool)
+                            && acp_subagents::update_of(self.ctx.flavor, tool).is_none()
+                    })
             })
             .cloned()
             .collect();
         open.into_iter()
             .flat_map(|id| self.write_tool(&id, status))
             .collect()
+    }
+
+    /// The row of a compaction the user asked for with `/compact`.
+    pub fn compaction_item(&self, started_at: &Value) -> Event {
+        let ctx = &self.ctx;
+        let now = now_iso();
+        let native_item_id = format!("{}:compaction", ctx.native_turn_id);
+        self.event(
+            "turn-item.updated",
+            Some(&ctx.root_node_id),
+            json!({
+                "id": ids::provider_turn_item(&ctx.driver, &native_item_id),
+                "threadId": ctx.thread_id,
+                "runId": ctx.run_id,
+                "nodeId": ctx.root_node_id,
+                "providerThreadId": ctx.provider_thread_id,
+                "providerTurnId": ctx.provider_turn_id,
+                "nativeItemRef": self.native_ref(&native_item_id, "weak"),
+                "parentItemId": null,
+                "ordinal": 0,
+                "status": "completed",
+                "title": "Context compacted",
+                "startedAt": started_at,
+                "completedAt": now,
+                "updatedAt": now,
+                "type": "compaction",
+                "driver": ctx.driver,
+            }),
+        )
     }
 
     /// `makeProviderFailureTurnItem`: the failed turn's error row.
@@ -556,7 +595,16 @@ impl AcpTurn {
             tool.stopped = self.ctx.flavor != FlavorKind::Fx || acp_flavor::fx_cancelled(update);
         }
         let status = merged.item_status(tool.stopped);
+        let subagent = acp_subagents::update_of(self.ctx.flavor, &merged);
         tool.state = Some(merged);
+        if let Some(update) = subagent {
+            let mut events = Vec::new();
+            if self.starts_subagent(&update) {
+                events.extend(self.close_text_for_new_tool());
+            }
+            events.extend(self.emit_subagent(update, status == "interrupted"));
+            return events;
+        }
         if shown {
             self.write_tool(&id, status)
         } else {

@@ -1751,6 +1751,21 @@ pub fn decide_message_dispatch(
         command.extra.get("scheduledTaskId"),
         fresh,
     );
+    // A handoff's own row already shows the change of model.
+    if merge.is_none()
+        && let Some(switch) = super::queued_start::model_switch_since(
+            connection,
+            thread_id,
+            &super::mutations::runs(connection, thread_id)?,
+            &model_selection,
+        )?
+        && let Some(item) = message_events
+            .iter_mut()
+            .find(|event| event.kind == "turn-item.updated")
+    {
+        item.payload["modelSwitch"] = switch;
+        item.payload = canonical_user_item(item.payload.take());
+    }
     // A scheduled message that names no model runs on the thread's pick when it starts.
     if command.model_selection.is_none()
         && command

@@ -3,6 +3,7 @@
 //! Ports the tool half of `provider-acp`'s `runtimeModel.ts`, `buildAcpStandardToolTurnItem` and
 //! `toolActivity.ts`'s presentation.
 
+use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -16,7 +17,6 @@ const CONTENT_MAX_CHARS: usize = 8_000;
 const TRUNCATION_MARKER: &str = "[Earlier output truncated]\n\n";
 /// `TOOL_UPDATE_PERSIST_EVERY` and `TOOL_CALL_UPDATE_COALESCE_LIMIT`.
 const SHOW_EVERY: usize = 10;
-const MIN_DETAIL_GROWTH_CHARS: usize = 256;
 const RAW_OUTPUT_TEXT_FIELDS: [&str; 4] = ["content", "stdout", "stderr", "output"];
 
 /// `AcpToolCallState`.
@@ -507,21 +507,6 @@ impl ToolState {
             .collect()
     }
 
-    /// `toolCallProgressLength`.
-    fn progress_length(&self) -> usize {
-        let content = self.content_texts().into_iter().map(js_len).sum::<usize>();
-        let raw_output = RAW_OUTPUT_TEXT_FIELDS
-            .iter()
-            .filter_map(|field| self.data.get("rawOutput")?.get(*field)?.as_str())
-            .map(js_len)
-            .sum::<usize>();
-        self.detail
-            .as_deref()
-            .map_or(0, js_len)
-            .max(content)
-            .max(raw_output)
-    }
-
     /// `toolCallVisibleOutputChanged`.
     fn output_changed(&self, next: &Self) -> bool {
         self.detail != next.detail
@@ -644,28 +629,17 @@ pub fn display_text(content: &Value) -> Option<String> {
     }
 }
 
-/// How often one call's updates are shown (`decideToolCallUpdateEmission`, then
-/// `shouldPersistToolUpdate`).
+/// `shouldPersistToolUpdate`: how many of a call's updates went unshown since the last one.
 #[derive(Default)]
 pub struct Pace {
-    emitted_length: Option<usize>,
-    unemitted: usize,
-    /// The state of the last update let through to the turn.
-    let_through: Option<ToolState>,
     unshown: usize,
 }
 
 impl Pace {
     /// Whether the merged update of a call last seen as `previous` is shown.
     pub fn shows(&mut self, previous: Option<&ToolState>, next: &ToolState) -> bool {
-        // The session runtime forgets a call once it ends.
-        let tracked = previous.filter(|previous| !previous.ended());
-        if !self.emits(tracked, next) {
-            return false;
-        }
-        let before = self.let_through.replace(next.clone());
         let shown = next.ended()
-            || before.as_ref().is_none_or(|before| {
+            || previous.is_none_or(|before| {
                 before.status != next.status
                     || before.title != next.title
                     || before.output_changed(next)
@@ -673,46 +647,6 @@ impl Pace {
             || self.unshown + 1 >= SHOW_EVERY;
         self.unshown = if shown { 0 } else { self.unshown + 1 };
         shown
-    }
-
-    fn emits(&mut self, previous: Option<&ToolState>, next: &ToolState) -> bool {
-        if next.ended() {
-            *self = Self {
-                let_through: self.let_through.take(),
-                unshown: self.unshown,
-                ..Self::default()
-            };
-            return true;
-        }
-        let emit = match previous {
-            None => true,
-            Some(before)
-                if before.title != next.title
-                    || before.status != next.status
-                    || before.data.get("locations") != next.data.get("locations") =>
-            {
-                true
-            }
-            Some(before)
-                if before.detail == next.detail
-                    && before.data.get("content") == next.data.get("content")
-                    && before.data.get("rawOutput") == next.data.get("rawOutput") =>
-            {
-                return false;
-            }
-            Some(_) => {
-                self.emitted_length.is_none_or(|length| {
-                    next.progress_length().abs_diff(length) >= MIN_DETAIL_GROWTH_CHARS
-                }) || self.unemitted + 1 >= SHOW_EVERY
-            }
-        };
-        if emit {
-            self.emitted_length = Some(next.progress_length());
-            self.unemitted = 0;
-        } else {
-            self.unemitted += 1;
-        }
-        emit
     }
 }
 
@@ -831,12 +765,31 @@ fn unified_patch(path: &str, old_text: Option<&str>, new_text: &str) -> Option<S
             return None;
         }
     }
-    let patch = diff
-        .unified_diff()
-        .context_radius(3)
-        .header(old_text.map_or("/dev/null", |_| path), path)
-        .to_string();
-    (!patch.is_empty()).then_some(patch)
+    let mut patch = String::new();
+    for hunk in diff.unified_diff().context_radius(3).iter_hunks() {
+        // jsdiff always writes both line counts; `similar` leaves out a count of one.
+        let (Some(first), Some(last)) = (hunk.ops().first(), hunk.ops().last()) else {
+            continue;
+        };
+        let range = |start: usize, end: usize| {
+            let from = if start == end { start } else { start + 1 };
+            format!("{from},{}", end - start)
+        };
+        let _ = writeln!(
+            patch,
+            "@@ -{} +{} @@",
+            range(first.old_range().start, last.old_range().end),
+            range(first.new_range().start, last.new_range().end)
+        );
+        for change in hunk.iter_changes() {
+            let _ = write!(patch, "{}{}", change.tag(), change.value());
+            if change.missing_newline() {
+                patch.push_str("\n\\ No newline at end of file\n");
+            }
+        }
+    }
+    let from = old_text.map_or("/dev/null", |_| path);
+    (!patch.is_empty()).then(|| format!("--- {from}\n+++ {path}\n{patch}"))
 }
 
 /// `acpToolCallDiffPatch`.

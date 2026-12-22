@@ -170,20 +170,25 @@ impl Flavor {
         )
     }
 
-    /// `negotiatedCapabilities` over the flavor's declared capabilities. Steering in place,
-    /// subagents and forks stay off: this server does not run them for ACP agents yet, so it
-    /// declares them unsupported and orchestration restarts or hands off instead.
+    /// `negotiatedCapabilities` over the flavor's declared capabilities. Forks stay off: this
+    /// server does not run them for ACP agents yet, so orchestration hands off instead.
     pub fn capabilities(&self, initialize: &Value, setup: &Value) -> Value {
         let mut capabilities = super::acp_capabilities();
         match self.kind {
             FlavorKind::Fx => {
+                capabilities["turns"]["supportsActiveSteering"] = json!(fx_steers(initialize));
                 capabilities["turns"]["activeSteeringAcceptsAttachments"] = json!(false);
             }
             FlavorKind::Kiro => {
+                capabilities["turns"]["supportsActiveSteering"] = json!(true);
                 capabilities["turns"]["activeSteeringInterruptsTools"] = json!(false);
                 capabilities["turns"]["activeSteeringAcceptsAttachments"] = json!(false);
             }
             FlavorKind::Generic => {}
+        }
+        if self.kind != FlavorKind::Generic {
+            capabilities["subagents"]["supportsSubagents"] = json!(true);
+            capabilities["subagents"]["emitsSubagentLifecycle"] = json!(true);
         }
         let agent = &initialize["agentCapabilities"];
         let can_load = agent["loadSession"] == true;
@@ -965,6 +970,11 @@ pub(crate) fn model_not_offered(flavor: &Flavor, state: &ConfigState, model: &st
             .flatten()
             .any(|entry| entry["modelId"] == model)
     })
+}
+
+/// `fxSteersWithPrompt`: a prompt marked `fx.steer` joins the running turn.
+pub(crate) fn fx_steers(initialize: &Value) -> bool {
+    initialize["agentCapabilities"]["_meta"]["fx"]["steering"] == true
 }
 
 /// `fxToolCallWasCancelled`: the failure is Stop's own, not one the tool had.
