@@ -681,7 +681,7 @@ pub(super) fn pairing_link_created(view: &mut SettingsView, created: &Value) {
 }
 
 /// `isLocalLoopbackHost`: `localhost`, `::1` or 127.0.0.0/8, ignoring brackets and trailing dots.
-fn is_local_loopback(host: &str) -> bool {
+pub(crate) fn is_local_loopback(host: &str) -> bool {
     let host = host.to_ascii_lowercase();
     let host = host
         .trim_start_matches('[')

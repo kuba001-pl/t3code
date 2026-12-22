@@ -15,10 +15,10 @@ use std::sync::LazyLock;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, AppContext as _, BoxShadow, Context, Entity,
-    EventEmitter, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Window, div, point, px,
+    Animation, AnimationExt as _, AnyElement, AppContext as _, Context, Entity, EventEmitter,
+    FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window, div, point, px,
 };
 use serde_json::{Value, json};
 
@@ -1401,14 +1401,8 @@ impl Render for SettingsView {
         if !self.page.device_only() {
             content.insert(0, self.scope_sentence(&theme, cx));
         }
-        let shadow = BoxShadow {
-            // `shadow-2xl/40`.
-            color: gpui_kit::black().opacity(0.4),
-            offset: point(px(0.), px(25.)),
-            blur_radius: px(50.),
-            spread_radius: px(-12.),
-            inset: false,
-        };
+        // `shadow-2xl/40`.
+        let shadow = crate::ui::css_shadow(gpui_kit::black().opacity(0.4), 25., 50., -12.);
         let leaving = self.leaving;
         div()
             .id("settings-modal")

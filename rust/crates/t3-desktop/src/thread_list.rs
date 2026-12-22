@@ -1,13 +1,15 @@
 //! The sidebar's sections (`client-runtime/state/threadList.ts` `partitionThreadList`): pinned,
-//! active (by return time), Working, Snoozed (by wake) and Settled. Shared by the sidebar, the
+//! active (by return time or place), Working, Snoozed (by wake) and Settled. Shared by the sidebar, the
 //! settle navigation and the palette.
 
-use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+
+use serde_json::{Value, json};
 use t3_client::store::ShellState;
 use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::{ThreadShell, ThreadStatus};
 
-use crate::snooze;
+use crate::{snooze, thread_order};
 
 /// Thread ids per section, in list order.
 #[derive(Default)]
@@ -21,7 +23,7 @@ pub struct Shelves {
     pub next_wake_ms: Option<i64>,
 }
 
-fn field<'a>(thread: &'a ThreadShell, name: &str) -> &'a str {
+pub fn field<'a>(thread: &'a ThreadShell, name: &str) -> &'a str {
     thread
         .extra
         .get(name)
@@ -29,18 +31,13 @@ fn field<'a>(thread: &'a ThreadShell, name: &str) -> &'a str {
         .unwrap_or_default()
 }
 
-/// When a thread last came back to the user (`threadInbox.ts` `inboxThreadSortKey`).
-fn returned_at(thread: &ThreadShell) -> String {
-    [
-        thread.created_at.as_str(),
-        field(thread, "unsettledAt"),
-        field(thread, "latestRunRequestedAt"),
-        field(thread, "latestRunCompletedAt"),
-    ]
-    .into_iter()
-    .max()
-    .unwrap_or_default()
-    .to_owned()
+/// When the user last wrote in a thread (`sortWorkingThreadsBySend`).
+fn last_send(thread: &ThreadShell) -> &str {
+    let sent = match thread.extra.contains_key("latestUserAuthoredMessageAt") {
+        true => field(thread, "latestUserAuthoredMessageAt"),
+        false => field(thread, "latestRunRequestedAt"),
+    };
+    sent.max(&thread.created_at)
 }
 
 pub fn is_settled(thread: &ThreadShell) -> bool {
@@ -52,6 +49,82 @@ pub fn is_pinned(thread: &ThreadShell) -> bool {
         .extra
         .get("pinnedAt")
         .is_some_and(|value| !value.is_null())
+}
+
+/// A thread's group (`ThreadGroup`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Group {
+    pub id: String,
+    pub name: String,
+}
+
+impl Group {
+    pub fn new(name: String) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            name,
+        }
+    }
+
+    pub fn wire(&self) -> Value {
+        json!({"id": self.id, "name": self.name})
+    }
+}
+
+pub fn group(thread: &ThreadShell) -> Option<Group> {
+    let group = thread.extra.get("group")?;
+    Some(Group {
+        id: group["id"].as_str()?.to_owned(),
+        name: group["name"].as_str()?.to_owned(),
+    })
+}
+
+pub fn group_id(thread: &ThreadShell) -> Option<&str> {
+    thread.extra.get("group")?["id"].as_str()
+}
+
+/// The groups the list shows, once each.
+pub fn groups(shell: &ShellState) -> Vec<Group> {
+    let mut seen = HashSet::new();
+    let mut threads: Vec<&ThreadShell> = shell.threads.values().filter(|t| visible(t)).collect();
+    threads.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    threads
+        .into_iter()
+        .filter_map(group)
+        .filter(|group| seen.insert(group.id.clone()))
+        .collect()
+}
+
+/// In the list at all: not a subagent, side chat or workflow step, archived or deleted.
+fn visible(thread: &ThreadShell) -> bool {
+    thread.is_listed() && thread.archived_at.is_none() && thread.deleted_at.is_none()
+}
+
+/// `adjacentGroupMembers`: a group's threads list together at its first member's place, or with
+/// `first` before every ungrouped thread.
+fn gather(ids: &mut Vec<ThreadId>, shell: &ShellState, first: bool) {
+    let group_of = |id: &ThreadId| shell.threads.get(id).and_then(group_id);
+    let mut blocks: Vec<Vec<ThreadId>> = Vec::new();
+    let mut at: HashMap<&str, usize> = HashMap::new();
+    for id in ids.iter() {
+        match group_of(id) {
+            Some(group) => {
+                let index = *at.entry(group).or_insert_with(|| {
+                    blocks.push(Vec::new());
+                    blocks.len() - 1
+                });
+                blocks[index].push(id.clone());
+            }
+            None => blocks.push(vec![id.clone()]),
+        }
+    }
+    if at.is_empty() {
+        return;
+    }
+    if first {
+        blocks.sort_by_key(|block| group_of(&block[0]).is_none());
+    }
+    *ids = blocks.into_iter().flatten().collect();
 }
 
 fn is_working(thread: &ThreadShell) -> bool {
@@ -67,20 +140,19 @@ fn is_working(thread: &ThreadShell) -> bool {
 }
 
 impl Shelves {
-    pub fn of(shell: &ShellState, query: &str, now_ms: i64) -> Self {
+    /// `grouped` is the server's Thread groups setting.
+    pub fn of(shell: &ShellState, query: &str, now_ms: i64, grouped: bool) -> Self {
         let mut visible: Vec<&ThreadShell> = shell
             .threads
             .values()
-            .filter(|thread| {
-                thread.is_listed() && thread.archived_at.is_none() && thread.deleted_at.is_none()
-            })
+            .filter(|thread| visible(thread))
             .filter(|thread| query.is_empty() || thread.title.to_lowercase().contains(query))
             .collect();
-        visible.sort_by_cached_key(|thread| std::cmp::Reverse(returned_at(thread)));
+        visible.sort_by_key(|thread| std::cmp::Reverse(last_send(thread)));
         let mut shelves = Self::default();
-        let mut pinned = Vec::new();
+        let (mut pinned, mut active) = (Vec::new(), Vec::new());
         let mut snoozed = Vec::new();
-        for thread in visible {
+        for thread in visible.iter().copied() {
             if snooze::effective(thread, now_ms) {
                 let wake = snooze::snoozed_until(thread)
                     .and_then(crate::time::parse_iso_ms)
@@ -90,20 +162,27 @@ impl Shelves {
             } else if is_settled(thread) {
                 shelves.settled.push(thread.id.clone());
             } else if is_pinned(thread) {
-                let key = thread
-                    .extra
-                    .get("pinOrderKey")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                pinned.push((key, thread.id.clone()));
-            } else if is_working(thread) {
+                pinned.push(thread);
+            } else if is_working(thread) && !(grouped && group_id(thread).is_some()) {
                 shelves.working.push(thread.id.clone());
             } else {
-                shelves.active.push(thread.id.clone());
+                active.push(thread);
             }
         }
-        pinned.sort_by(|a, b| a.0.cmp(&b.0));
+        if grouped {
+            // `placePinnedGroups`: a pinned member keeps the whole group in Pinned.
+            let groups: HashSet<&str> = pinned.iter().filter_map(|row| group_id(row)).collect();
+            let (joining, stay): (Vec<_>, Vec<_>) = active
+                .into_iter()
+                .partition(|row| group_id(row).is_some_and(|group| groups.contains(group)));
+            pinned.extend(joining);
+            active = stay;
+        }
+        thread_order::sort_pinned(&mut pinned, grouped);
+        thread_order::sort_active(&mut active, &visible, grouped);
+        let ids = |rows: Vec<&ThreadShell>| rows.into_iter().map(|row| row.id.clone()).collect();
+        shelves.pinned = ids(pinned);
+        shelves.active = ids(active);
         // `sortSettledThreads`: the most recently settled first.
         shelves.settled.sort_by_cached_key(|id| {
             std::cmp::Reverse(
@@ -114,19 +193,94 @@ impl Shelves {
                     .unwrap_or_default(),
             )
         });
-        shelves.pinned = pinned.into_iter().map(|(_, id)| id).collect();
         snoozed.sort_by_key(|(wake, _)| *wake);
         shelves.snoozed = snoozed.into_iter().map(|(_, id)| id).collect();
+        if grouped {
+            gather(&mut shelves.pinned, shell, false);
+            gather(&mut shelves.active, shell, true);
+            gather(&mut shelves.snoozed, shell, true);
+            gather(&mut shelves.settled, shell, false);
+        }
         shelves
     }
 
-    /// Where to go after `id` leaves the list (`planForwardNavigation`): the row below it among
-    /// pinned and active threads, else the row above, else nothing.
-    pub fn neighbour(&self, id: &ThreadId) -> Option<ThreadId> {
+    /// Where to go after `leaving` (with the open `id` among them) leave the list
+    /// (`planForwardNavigation`): the next row below among pinned and active threads, else the
+    /// nearest above, else nothing. `hidden` rows are inside a collapsed group.
+    pub fn neighbour(
+        &self,
+        id: &ThreadId,
+        leaving: &[ThreadId],
+        hidden: impl Fn(&ThreadId) -> bool,
+    ) -> Option<ThreadId> {
         let rows: Vec<&ThreadId> = self.pinned.iter().chain(&self.active).collect();
         let at = rows.iter().position(|row| *row == id)?;
-        rows.get(at + 1)
-            .or_else(|| at.checked_sub(1).and_then(|before| rows.get(before)))
+        let stays = |row: &&&ThreadId| !leaving.contains(row) && !hidden(row);
+        rows[at + 1..]
+            .iter()
+            .find(stays)
+            .or_else(|| rows[..at].iter().rev().find(stays))
             .map(|row| (*row).clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shell(threads: &[(&str, Option<&str>, bool)]) -> ShellState {
+        let mut shell = ShellState::default();
+        for (index, (id, group, pinned)) in threads.iter().enumerate() {
+            let mut thread = json!({
+                "createdBy": "user", "creationSource": "web", "id": id, "projectId": "p",
+                "title": id, "providerInstanceId": "codex",
+                "modelSelection": {"instanceId": "codex", "model": "m"},
+                "runtimeMode": "full-access", "interactionMode": "default",
+                "branch": null, "worktreePath": null,
+                "lineage": {"parentThreadId": null, "relationshipToParent": null, "rootThreadId": id},
+                "latestRunId": null, "activeRunId": null, "status": "idle",
+                "pendingRuntimeRequest": null, "hasActionableProposedPlan": false,
+                "itemCount": 0, "visibleItemCount": 0,
+                "createdAt": format!("2026-01-01T00:00:{:02}.000Z", 59 - index),
+                "updatedAt": "2026-01-01T00:00:00.000Z",
+                "archivedAt": null, "settledOverride": null, "settledAt": null, "deletedAt": null,
+            });
+            if let Some(group) = group {
+                thread["group"] = json!({"id": group, "name": group});
+            }
+            if *pinned {
+                thread["pinnedAt"] = json!("2026-01-01T00:00:00.000Z");
+                thread["pinOrderKey"] = json!("n");
+            }
+            shell
+                .threads
+                .insert((*id).into(), serde_json::from_value(thread).unwrap());
+        }
+        shell
+    }
+
+    #[test]
+    fn groups_list_together_and_follow_a_pinned_member() {
+        let shell = shell(&[
+            ("a", None, false),
+            ("b", Some("g"), false),
+            ("c", Some("h"), false),
+            ("d", Some("g"), false),
+            ("e", Some("h"), true),
+        ]);
+        let plain = Shelves::of(&shell, "", 0, false);
+        assert_eq!(plain.active, ["a", "b", "c", "d"]);
+        let grouped = Shelves::of(&shell, "", 0, true);
+        assert_eq!(grouped.pinned, ["e", "c"]);
+        assert_eq!(grouped.active, ["d", "b", "a"]);
+        let leaving = ["b".to_owned(), "d".to_owned()];
+        assert_eq!(
+            grouped.neighbour(&leaving[0], &leaving, |_| false),
+            Some("a".into())
+        );
+        assert_eq!(
+            grouped.neighbour(&"a".into(), &["a".into()], |row| row == "d"),
+            Some("b".into())
+        );
     }
 }

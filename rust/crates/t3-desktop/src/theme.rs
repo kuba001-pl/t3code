@@ -53,6 +53,13 @@ pub struct Theme {
     pub sidebar_icon: Hsla,
     pub sidebar_border: Hsla,
     pub code_background: Hsla,
+    /// A chat code block (`.chat-markdown-codeblock`).
+    pub code_block: Hsla,
+    pub code_block_border: Hsla,
+    /// The composer card and the drawers on it: `--chat-composer-glass-surface` at 80% over a
+    /// blurred backdrop on the web, the same tone mixed over the canvas here.
+    pub composer: Hsla,
+    pub composer_border: Hsla,
     pub shadow: bool,
 }
 
@@ -220,6 +227,10 @@ impl Theme {
             sidebar_icon: hex(0x8b_8b_8b),
             sidebar_border: alpha(0xff_ff_ff, 0.08),
             code_background: hex(0x0f_0f_0f),
+            code_block: alpha(0xf5_f5_f5, 0.0352),
+            code_block_border: gpui_kit::transparent_black(),
+            composer: hex(0x0e_0e_0e),
+            composer_border: alpha(0xf5_f5_f5, 0.05),
             shadow: false,
         }
     }
@@ -261,12 +272,17 @@ impl Theme {
             sidebar_icon: hex(0x7e_7e_86),
             sidebar_border: hex(0xe4_e4_e7),
             code_background: hex(0xf7_f7_f8),
+            code_block: hex(0xfa_fa_fa),
+            code_block_border: alpha(0xe4_e4_e7, 0.7),
+            composer: hex(0xfe_fe_fe),
+            composer_border: alpha(0x18_18_1b, 0.08),
             shadow: true,
         }
     }
 
-    /// Points gpui-component's controls (text inputs, markdown, scrollbars) at these tokens.
-    pub fn apply_to_components(&self, cx: &mut gpui_kit::App) {
+    /// Points gpui-component's controls (text inputs, markdown, scrollbars) at these tokens, and
+    /// code at a custom theme's `syntax` for this appearance.
+    pub fn apply_to_components(&self, syntax: Option<&serde_json::Value>, cx: &mut gpui_kit::App) {
         use gpui_kit::component::{Theme as ComponentTheme, ThemeMode};
         let mode = if self.is_dark() {
             ThemeMode::Dark
@@ -314,31 +330,9 @@ impl Theme {
             theme.table_head_foreground = tokens.foreground.opacity(0.9);
             theme.table_hover = gpui_kit::transparent_black();
             theme.table_row_border = tokens.foreground.opacity(0.048);
-            theme.highlight_theme = syntax_theme(tokens.is_dark());
         });
-        crate::highlight::install(cx);
+        crate::highlight::install(self.is_dark(), syntax, cx);
     }
-}
-
-/// The code block palette: the web's `pierre-dark`, and `t3-light` (pierre-light darkened to
-/// read on every light code surface). Generated from the web's themes; see `assets/themes`.
-fn syntax_theme(dark: bool) -> std::sync::Arc<gpui_kit::component::highlighter::HighlightTheme> {
-    use std::sync::{Arc, LazyLock};
-
-    use gpui_kit::component::highlighter::HighlightTheme;
-    static DARK: LazyLock<Arc<HighlightTheme>> = LazyLock::new(|| {
-        Arc::new(
-            serde_json::from_str(include_str!("../assets/themes/t3-dark.json"))
-                .expect("t3-dark.json"),
-        )
-    });
-    static LIGHT: LazyLock<Arc<HighlightTheme>> = LazyLock::new(|| {
-        Arc::new(
-            serde_json::from_str(include_str!("../assets/themes/t3-light.json"))
-                .expect("t3-light.json"),
-        )
-    });
-    if dark { DARK.clone() } else { LIGHT.clone() }
 }
 
 /// The web's built-in `MAINTAINER_THEMES` (`apps/web/src/themes`), their `ThemeColors` roles
@@ -357,7 +351,11 @@ impl Theme {
             .get("modes")?
             .get(crate::theme_palette::mode_key(appearance))?
             .as_object()?;
-        Some(Self::from_roles(roles, appearance))
+        let mut theme = Self::from_roles(roles, appearance);
+        if id == "t3-chat" && theme.is_dark() {
+            theme.composer_border = hex(0x24_1e_28);
+        }
+        Some(theme)
     }
 
     /// A palette's roles over the standard tokens the roles don't cover (status colors, the
@@ -403,6 +401,27 @@ impl Theme {
         set(&mut theme.sidebar_border, "sidebarBorder");
         set(&mut theme.secondary_label, "secondaryLabel");
         set(&mut theme.code_background, "codeBackground");
+        set(&mut theme.composer, "surfaceRaised");
+        set(&mut theme.composer_border, "toolbarBorder");
+        theme.composer = mix(theme.composer, theme.background, 0.8);
+        if theme.is_dark() {
+            theme.composer_border = mix(theme.input, theme.background, 0.3);
+        }
+        theme.code_block = theme.code_background;
+        theme.code_block_border = theme.border;
         theme
     }
+}
+
+/// `color-mix(in srgb, a amount, b)` of opaque colours.
+pub fn mix(a: Hsla, b: Hsla, amount: f32) -> Hsla {
+    let (a, b) = (a.to_rgb(), b.to_rgb());
+    let channel = |x: f32, y: f32| x * amount + y * (1. - amount);
+    gpui_kit::Rgba {
+        r: channel(a.r, b.r),
+        g: channel(a.g, b.g),
+        b: channel(a.b, b.b),
+        a: 1.,
+    }
+    .into()
 }

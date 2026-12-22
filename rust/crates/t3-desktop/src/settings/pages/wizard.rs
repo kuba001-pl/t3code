@@ -4,8 +4,8 @@
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, BoxShadow, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, point, px,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use serde_json::Value;
 
@@ -136,13 +136,12 @@ pub fn alert_card(
         .border_color(border)
         // `dialog-glass` over the dimmed page reads as the background.
         .bg(theme.background)
-        .shadow(vec![BoxShadow {
-            color: gpui_kit::black().opacity(0.65),
-            offset: point(px(0.), px(24.)),
-            blur_radius: px(64.),
-            spread_radius: px(-24.),
-            inset: false,
-        }])
+        .shadow(vec![crate::ui::css_shadow(
+            gpui_kit::black().opacity(0.65),
+            24.,
+            64.,
+            -24.,
+        )])
         .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })

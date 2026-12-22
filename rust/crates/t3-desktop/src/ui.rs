@@ -1,5 +1,6 @@
 //! Small shared pieces: icons, buttons and status presentation.
 
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Hsla, InteractiveElement, ParentElement, Pixels, SharedString, Styled, Svg,
     div, px, svg,
@@ -21,6 +22,44 @@ pub fn icon(name: &str, size: Pixels, color: Hsla) -> Svg {
         .text_color(color)
 }
 
+/// The mark of a git host or issue tracker (`sourceControlIcon`, `issueTrackerPresentation`):
+/// `ink` colours the ones drawn in the text colour.
+pub fn host_mark(kind: &str, size: Pixels, ink: Hsla) -> gpui_kit::AnyElement {
+    use gpui_kit::IntoElement as _;
+    match kind {
+        "github" | "cursor-origin" | "tanstack-source" | "linear" | "jira" => {
+            icon(&format!("forge-{kind}"), size, ink).into_any_element()
+        }
+        "gitlab" | "gitcafe" | "forgejo" | "bitbucket" | "azure-devops" => {
+            gpui_kit::img(SharedString::from(format!("images/forge-{kind}.svg")))
+                .size(size)
+                .flex_none()
+                .into_any_element()
+        }
+        _ => icon("ticket", size, ink).into_any_element(),
+    }
+}
+
+/// `findByPublicDomain`: the git host whose public site `url` is on.
+pub fn host_of_url(url: &str) -> Option<&'static str> {
+    let host = url::Url::parse(url).ok()?.host_str()?.to_lowercase();
+    [
+        ("github.com", "github"),
+        ("origin.cursor.com", "cursor-origin"),
+        ("gitlab.com", "gitlab"),
+        ("git.cafe", "gitcafe"),
+        ("source.tanstack.com", "tanstack-source"),
+        ("codeberg.org", "forgejo"),
+        ("bitbucket.org", "bitbucket"),
+    ]
+    .into_iter()
+    .find(|(domain, _)| {
+        host.strip_suffix(domain)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    })
+    .map(|(_, kind)| kind)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ButtonKind {
     /// `bg-primary`.
@@ -39,6 +78,22 @@ pub fn button(
     theme: &Theme,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     icon_button(id, None, label, kind, theme)
+}
+
+/// `InlineButton`: a text button inside a line of text.
+pub fn inline_button(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    theme: &Theme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .cursor_pointer()
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .text_color(theme.foreground)
+        .hover(Styled::underline)
+        .child(label.into())
 }
 
 /// `button` with a 16px glyph before its label.
@@ -250,6 +305,7 @@ pub fn tip_box(text: impl Into<SharedString>, theme: &Theme) -> gpui_kit::Div {
         .text_xs()
         .text_color(theme.foreground)
         .shadow_md()
+        .map(css_blur)
         .child(text.into())
 }
 
@@ -261,29 +317,52 @@ pub fn tip(
     move |_, cx| gpui_kit::AppContext::new(cx, |_| Tip(text.clone())).into()
 }
 
+/// `topbar-scroll-fade`: what scrolls away under a header fades out over its last 24px. The
+/// CSS mask's curve, as two straight pieces.
+pub fn top_fade(background: Hsla) -> gpui_kit::Div {
+    let piece = |from: f32, to: f32, height: f32| {
+        div().h(px(height)).bg(gpui_kit::linear_gradient(
+            180.,
+            gpui_kit::linear_color_stop(background.opacity(from), 0.),
+            gpui_kit::linear_color_stop(background.opacity(to), 1.),
+        ))
+    };
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right(px(8.))
+        .child(piece(1., 0.4, 10.))
+        .child(piece(0.4, 0., 12.))
+}
+
+/// A CSS drop shadow `0 y blur spread`. GPUI's `blur_radius` is the Gaussian's sigma, which is
+/// half of what CSS calls the blur radius.
+pub fn css_shadow(color: Hsla, y: f32, blur: f32, spread: f32) -> gpui_kit::BoxShadow {
+    gpui_kit::BoxShadow::new(px(0.), px(y), color)
+        .blur_radius(px(blur / 2.))
+        .spread_radius(px(spread))
+}
+
+/// GPUI's `shadow_*` presets carry Tailwind's numbers unconverted; see [`css_shadow`].
+pub fn css_blur<E: Styled>(mut element: E) -> E {
+    for shadow in element.style().box_shadow.iter_mut().flatten() {
+        shadow.blur_radius /= 2.;
+    }
+    element
+}
+
 /// A menu or picker surface (`dropdown-glass`, `rounded-lg`, the menu shadow).
 pub fn popup(theme: &Theme) -> gpui_kit::Div {
     let (border, shadow) = if theme.is_dark() {
         (
             gpui_kit::white().opacity(0.1),
-            gpui_kit::BoxShadow {
-                color: gpui_kit::black().opacity(0.8),
-                offset: gpui_kit::point(px(0.), px(18.)),
-                blur_radius: px(44.),
-                spread_radius: px(-18.),
-                inset: false,
-            },
+            css_shadow(gpui_kit::black().opacity(0.8), 18., 44., -18.),
         )
     } else {
         (
             theme.foreground.opacity(0.1),
-            gpui_kit::BoxShadow {
-                color: gpui_kit::black().opacity(0.55),
-                offset: gpui_kit::point(px(0.), px(16.)),
-                blur_radius: px(40.),
-                spread_radius: px(-18.),
-                inset: false,
-            },
+            css_shadow(gpui_kit::black().opacity(0.55), 16., 40., -18.),
         )
     };
     div()

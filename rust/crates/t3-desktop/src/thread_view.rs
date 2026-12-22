@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AnyView, App, Context, ElementId, Entity, FontWeight, InteractiveElement,
+    AnyElement, App, Context, ElementId, Entity, ExternalPaths, FontWeight, InteractiveElement,
     IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, StyleRefinement,
     Styled, Window, div, list, px,
 };
@@ -36,7 +36,9 @@ const GUTTER: gpui_kit::Pixels = px(48.);
 pub struct ThreadView {
     session: Entity<Session>,
     model: Entity<ThreadModel>,
-    composer: AnyView,
+    composer: Entity<Composer>,
+    /// Shown beside something else, without the header.
+    pub embedded: bool,
     pub sidebar_open: bool,
     /// The terminal drawer's state, for the header toggle (set by the workspace).
     pub terminal_open: bool,
@@ -120,7 +122,8 @@ impl ThreadView {
         Self {
             session,
             model,
-            composer: AnyView::from(composer),
+            composer,
+            embedded: false,
             sidebar_open: true,
             insets: crate::device_float::ChatInsets::default(),
             composer_height: std::rc::Rc::new(std::cell::Cell::new(0.)),
@@ -300,8 +303,11 @@ impl ThreadView {
                                 .id("toggle-right-panel")
                                 .cursor_pointer()
                                 .hover(move |style| style.bg(hover))
+                                .tooltip(crate::ui::tip(crate::right_panel::toggle_label(cx)))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(ToggleRightPanel), cx);
+                                    // Off the composer, so the launcher's keys work.
+                                    window.blur(cx);
                                 }),
                         )
                     }),
@@ -459,6 +465,29 @@ impl ThreadView {
                     }),
             )
         });
+        let session = self.session.read(cx);
+        let group = session
+            .draft_group
+            .as_ref()
+            .filter(|_| session.thread_groups())
+            .map(|group| {
+                div()
+                    .mt_2()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .text_sm()
+                    .line_height(px(20.))
+                    .text_color(theme.muted_foreground)
+                    .child(icon("list-tree", px(16.), theme.muted_foreground))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("In group {}", group.name)),
+                    )
+            });
         let measured = self.hero_width.clone();
         let view = self.view.clone();
         let hero = content_lane(
@@ -467,7 +496,8 @@ impl ThreadView {
                 .flex_col()
                 .pb(px(16.))
                 .child(headline)
-                .children(subline),
+                .children(subline)
+                .children(group),
         );
         // The chat column's width (a right panel narrows it); only a change in the fit repaints.
         let probe = gpui_kit::canvas(
@@ -514,6 +544,63 @@ impl ThreadView {
     }
 
     /// The chat canvas under the header, inset beside a floating device, and the composer.
+    /// The chat takes files dropped anywhere below its header (`WorkspaceFileDropOverlay`).
+    fn drop_target(&self, body: AnyElement, theme: &Theme) -> gpui_kit::Div {
+        const GROUP: &str = "chat-files";
+        let composer = self.composer.clone();
+        div()
+            .group(GROUP)
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .on_drop(move |paths: &ExternalPaths, window, cx| {
+                let paths = paths.paths().to_vec();
+                composer.update(cx, |composer, cx| {
+                    composer.attach_paths(paths, window, cx);
+                    composer.focus(window, cx);
+                });
+            })
+            .child(body)
+            .child(
+                div()
+                    .absolute()
+                    .inset_2()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(RADIUS_2XL)
+                    .border_2()
+                    .border_dashed()
+                    .border_color(theme.primary.opacity(0.6))
+                    .bg(theme.primary.opacity(0.035))
+                    .invisible()
+                    .group_drag_over::<ExternalPaths>(GROUP, Styled::visible)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.primary.opacity(0.25))
+                            .bg(theme.background.opacity(0.95))
+                            .px_4()
+                            .py(px(10.))
+                            .text_sm()
+                            .line_height(px(20.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .shadow_lg()
+                            .map(crate::ui::css_blur)
+                            .child(icon("paperclip", px(16.), theme.primary))
+                            .child("Drop files to attach"),
+                    ),
+            )
+    }
+
     fn canvas(&self, body: AnyElement, cx: &App) -> AnyElement {
         let measured = self.composer_height.clone();
         let view = self.view.clone();
@@ -574,16 +661,24 @@ impl ThreadView {
         cx.notify();
     }
 
-    fn timeline(&self, model: &ThreadModel) -> AnyElement {
+    fn timeline(&self, model: &ThreadModel, cx: &App) -> AnyElement {
         let model_entity = self.model.clone();
         let session = self.session.clone();
         let tail = (self.insets.bottom - self.composer_height.get()).max(0.);
-        list(model.list.clone(), move |ix, _window, cx| {
-            render_row(ix, &model_entity, &session, tail, cx)
-        })
-        .flex_1()
-        .w_full()
-        .into_any_element()
+        div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
+                list(model.list.clone(), move |ix, _window, cx| {
+                    render_row(ix, &model_entity, &session, tail, cx)
+                })
+                .size_full(),
+            )
+            .child(crate::ui::top_fade(theme(cx).background))
+            .into_any_element()
     }
 }
 
@@ -713,7 +808,10 @@ impl Render for ThreadView {
                 .child(self.no_messages(cx)),
             (Selection::Draft(project_id), _) => root
                 .child(self.header("New thread".into(), Some(project_id), cx))
-                .child(self.draft(project(project_id), session.scratch_root(), window, cx)),
+                .child(self.drop_target(
+                    self.draft(project(project_id), session.scratch_root(), window, cx),
+                    &theme,
+                )),
             (Selection::Thread(_), Some(detail)) => {
                 let title = if detail.thread.title.trim().is_empty() {
                     "New thread".into()
@@ -721,12 +819,19 @@ impl Render for ThreadView {
                     SharedString::from(detail.thread.title.clone())
                 };
                 let body = if model.rows().is_empty() {
-                    self.no_messages(cx)
+                    match origin_divider(&detail.thread, &self.session, &theme, cx) {
+                        Some(origin) => content_lane(div().pt_2().child(origin))
+                            .flex_1()
+                            .into_any_element(),
+                        None => self.no_messages(cx),
+                    }
                 } else {
-                    self.timeline(model)
+                    self.timeline(model, cx)
                 };
-                root.child(self.header(title, Some(&detail.thread.project_id), cx))
-                    .child(self.canvas(body, cx))
+                root.when(!self.embedded, |root| {
+                    root.child(self.header(title, Some(&detail.thread.project_id), cx))
+                })
+                .child(self.drop_target(self.canvas(body, cx), &theme))
             }
             (Selection::Thread(id), None) => {
                 let shell = session.shell.threads.get(id);
@@ -735,36 +840,38 @@ impl Render for ThreadView {
                     |thread| SharedString::from(thread.title.clone()),
                 );
                 let project = shell.map(|thread| thread.project_id.clone());
-                root.child(self.header(title, project.as_deref(), cx))
-                    .child(
-                        self.canvas(
-                            div()
-                                .flex_1()
-                                .children(model.error.clone().map(|error| {
-                                    div()
-                                        .size_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .child(error)
-                                }))
-                                .into_any_element(),
-                            cx,
-                        ),
-                    )
+                root.when(!self.embedded, |root| {
+                    root.child(self.header(title, project.as_deref(), cx))
+                })
+                .child(
+                    self.canvas(
+                        div()
+                            .flex_1()
+                            .children(model.error.clone().map(|error| {
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child(error)
+                            }))
+                            .into_any_element(),
+                        cx,
+                    ),
+                )
             }
         }
     }
 }
 
-/// Centers `child` in the chat column (`.chat-content-lane`, 46rem, 3rem gutters).
 /// `findProjectByPath` for one root: trailing separators don't count.
 fn same_path(a: &str, b: &str) -> bool {
     a.trim_end_matches('/') == b.trim_end_matches('/')
 }
 
+/// Centers `child` in the chat column (`.chat-content-lane`, 46rem, 3rem gutters).
 pub fn content_lane(child: impl IntoElement) -> gpui_kit::Div {
     div()
         .flex()
@@ -795,7 +902,13 @@ fn render_row(
     let root = &model.workspace_root;
     let (content, bottom): (AnyElement, gpui_kit::Pixels) = match row {
         Row::User(item) => (
-            user_message(&detail.rows[*item].item, session.read(cx), &theme),
+            user_message(
+                &detail.rows[*item].item,
+                &model_entity,
+                &model.expanded,
+                session.read(cx),
+                &theme,
+            ),
             px(16.),
         ),
         Row::Assistant(item) => {
@@ -804,11 +917,12 @@ fn render_row(
             let terminal = !is_live(item_ref, detail)
                 && matches!(model.rows().get(ix + 1), None | Some(Row::User(_)));
             (
-                assistant_message(&detail.rows[*item].item, terminal, &theme),
+                assistant_message(item_ref, terminal, session, &theme, cx),
                 px(if terminal { 16. } else { 8. }),
             )
         }
         Row::Working { started_at } => {
+            model.working_drawn.set(true);
             let elapsed = started_at
                 .as_deref()
                 .and_then(time::parse_iso_ms)
@@ -988,31 +1102,12 @@ fn render_row(
                 px(if next_is_work { 0. } else { 8. }),
             )
         }
-        Row::Meta(item) => {
-            let at = time::clock(&detail.rows[*item].item.base.updated_at);
-            let action = |name: &'static str| {
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(24.))
-                    .child(icon(name, px(14.), theme.muted_foreground))
-            };
-            (
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .h(px(24.))
-                    .px_1()
-                    .child(action("copy"))
-                    .child(action("git-fork"))
-                    .child(action("reply"))
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(at))
-                    .into_any_element(),
-                px(16.),
-            )
-        }
+        Row::Meta(item) => (
+            crate::message_footer::assistant(&detail.rows[*item].item, session, &theme, cx)
+                .mx_1()
+                .into_any_element(),
+            px(16.),
+        ),
         Row::Interrupted(item) => {
             let item = &detail.rows[*item].item;
             let reason = match &item.body {
@@ -1036,31 +1131,219 @@ fn render_row(
     };
     // `TimelineListFooter`: the last row ends 24px above the composer.
     let last = ix + 1 == model.rows().len();
-    let waiting = last
-        .then(|| {
-            let share = crate::guest_share::share(&detail.thread.extra)?;
-            crate::guest_share::pending(&detail.thread.id, share, session, &theme)
-        })
+    let (status, waiting) = if last {
+        let share = crate::guest_share::share(&detail.thread.extra);
+        (
+            status_line(&detail.thread.id, session, &theme, cx),
+            share.and_then(|share| {
+                crate::guest_share::pending(&detail.thread.id, share, session, &theme)
+            }),
+        )
+    } else {
+        (None, None)
+    };
+    let end = if last { px(24. + tail) } else { px(0.) };
+    let origin = (ix == 0)
+        .then(|| origin_divider(&detail.thread, session, &theme, cx))
         .flatten();
-    if let Some(waiting) = waiting {
-        return div()
-            .child(
-                content_lane(content)
-                    .when(ix == 0, |lane| lane.pt(px(24.)))
-                    .pb(bottom),
-            )
-            .child(waiting)
-            .pb(px(24. + tail))
-            .into_any_element();
+    let lane = match origin {
+        Some(origin) => content_lane(div().pt_2().child(origin).child(content)),
+        None => content_lane(content).when(ix == 0, |lane| lane.pt(px(24.))),
+    };
+    if status.is_none() && waiting.is_none() {
+        return lane.pb(bottom + end).into_any_element();
     }
-    content_lane(content)
-        .when(ix == 0, |lane| lane.pt(px(24.)))
-        .pb(bottom + if last { px(24. + tail) } else { px(0.) })
+    div()
+        .child(lane.pb(bottom))
+        .children(status)
+        .children(waiting)
+        .pb(end)
         .into_any_element()
 }
 
-fn user_message(item: &TurnItem, session: &Session, theme: &Theme) -> AnyElement {
-    let TurnItemBody::UserMessage { text, extra, .. } = &item.body else {
+/// What opening a thread's origin does.
+type OpenOrigin = Box<dyn Fn(&mut Session, &mut Context<Session>)>;
+
+/// `TimelineSystemDivider` over the first row: the thread this side chat or subagent came from,
+/// or the workflow run it is a step of (`parentThreadLink`).
+fn origin_divider(
+    thread: &t3_client::t3_protocol::thread::AppThread,
+    session: &Entity<Session>,
+    theme: &Theme,
+    cx: &App,
+) -> Option<gpui_kit::Div> {
+    let (label, glyph, detail, action, open): (_, _, _, _, Option<OpenOrigin>) = {
+        let session = session.read(cx);
+        let shell = session.shell.threads.get(&thread.id);
+        let side_chat = shell.is_some_and(t3_client::t3_protocol::shell::ThreadShell::is_side_chat);
+        let parent = shell
+            .filter(|shell| {
+                side_chat || shell.lineage.relationship_to_parent.as_deref() == Some("subagent")
+            })
+            .and_then(|shell| shell.lineage.parent_thread_id.clone());
+        if let Some(parent) = parent {
+            let title = session
+                .shell
+                .threads
+                .get(&parent)
+                .map_or_else(|| "Parent thread".to_owned(), |parent| parent.title.clone());
+            let (label, glyph) = if side_chat {
+                ("Context from", "messages-square")
+            } else {
+                ("Subagent of", "bot")
+            };
+            // In a side chat's pane the parent is the view around it.
+            let open = (!(side_chat && session.is_hosted())).then(|| {
+                Box::new(move |session: &mut Session, cx: &mut Context<Session>| {
+                    session.select_thread(parent.clone(), cx);
+                }) as OpenOrigin
+            });
+            (label, glyph, title, "Open parent thread", open)
+        } else {
+            let run = thread.extra.get("workflowRun")?;
+            let run_id = run["runId"].as_str()?.to_owned();
+            let detail = format!("{} · {}", run["workflow"].as_str()?, run["step"].as_str()?);
+            let open: OpenOrigin =
+                Box::new(move |session, cx| session.show_workflow_run(run_id.clone(), cx));
+            (
+                "Step of the workflow run",
+                "bot",
+                detail,
+                "Open run",
+                Some(open),
+            )
+        }
+    };
+    let session = session.clone();
+    let (hover, ink) = (theme.accent, theme.foreground);
+    let rule = || div().flex_1().h(px(1.)).bg(theme.border.opacity(0.7));
+    Some(
+        div()
+            .flex()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .py_2()
+            .text_size(px(11.))
+            .line_height(px(16.))
+            .text_color(theme.muted_foreground)
+            .child(rule())
+            .child(
+                div()
+                    .id("thread-origin")
+                    .flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(6.))
+                    .px_2()
+                    .py_1()
+                    .rounded_full()
+                    .when_some(open, |pill, open| {
+                        pill.px(px(10.))
+                            .border_1()
+                            .border_color(theme.border.opacity(0.7))
+                            .bg(theme.background)
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover).text_color(ink))
+                            .tooltip(crate::ui::tip(action))
+                            .on_click(move |_, _, cx| {
+                                session.update(cx, |session, cx| open(session, cx));
+                            })
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(6.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(icon(glyph, px(12.), theme.muted_foreground))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w(px(320.))
+                            .truncate()
+                            .opacity(0.7)
+                            .child(format!("·\u{a0}{detail}")),
+                    ),
+            )
+            .child(rule()),
+    )
+}
+
+/// `ThreadStatusLine`: the open thread is snoozed or settled, with the way back.
+fn status_line(
+    thread_id: &t3_client::t3_protocol::common::ThreadId,
+    session: &Entity<Session>,
+    theme: &Theme,
+    cx: &App,
+) -> Option<gpui_kit::Div> {
+    let thread = session.read(cx).shell.threads.get(thread_id)?;
+    let now = time::now_ms();
+    let snoozed = crate::snooze::effective(thread, now);
+    let (glyph, label, action) = if snoozed {
+        let until = crate::snooze::snoozed_until(thread)?;
+        let label = if until == crate::snooze::INDEFINITE {
+            "Snoozed".to_owned()
+        } else {
+            let left = crate::snooze::wake_label(until, now);
+            format!("Snoozed, {left} left")
+        };
+        ("alarm-clock", label, "Wake now")
+    } else if crate::thread_list::is_settled(thread) {
+        let label = match &thread.settled_at {
+            Some(at) => format!("Settled {}", time::relative_ago(at, now / 1000)),
+            None => "Settled".to_owned(),
+        };
+        ("circle-check", label, "Un-settle")
+    } else {
+        return None;
+    };
+    let session = session.clone();
+    let thread_id = thread_id.clone();
+    let back = crate::ui::inline_button("thread-status-action", action, theme).on_click(
+        move |_, _, cx| {
+            session.update(cx, |session, cx| {
+                if snoozed {
+                    session.unsnooze(thread_id.clone(), cx);
+                } else {
+                    session.unsettle(thread_id.clone(), cx);
+                }
+            });
+        },
+    );
+    Some(content_lane(
+        div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_1()
+            .pb_2()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(icon(glyph, px(14.), theme.muted_foreground))
+            .child(div().min_w_0().truncate().child(label))
+            .child("·")
+            .child(back),
+    ))
+}
+
+fn user_message(
+    item: &TurnItem,
+    model: &Entity<ThreadModel>,
+    expanded: &HashSet<String>,
+    session: &Session,
+    theme: &Theme,
+) -> AnyElement {
+    let TurnItemBody::UserMessage {
+        text,
+        attachments,
+        extra,
+        ..
+    } = &item.body
+    else {
         return div().into_any_element();
     };
     // The stored text names the guest for the agent; people see the guest's own words.
@@ -1071,7 +1354,18 @@ fn user_message(item: &TurnItem, session: &Session, theme: &Theme) -> AnyElement
     let text = guest
         .and_then(|guest| guest["text"].as_str())
         .unwrap_or(text);
+    let text = if text == crate::attachments::BOOTSTRAP_PROMPT {
+        ""
+    } else {
+        text
+    };
+    let attached = crate::sent_attachments::SentAttachments::new(attachments);
+    let inside = guest.is_some();
+    let above = !inside && (attached.has_media() || attached.has_files());
+    let bubble = !above || !attached.stand_alone(text, extra.get("context"));
+    let files_open = expanded.contains(&crate::sent_attachments::fold_key(&item.base.id));
     div()
+        .group(crate::message_footer::GROUP)
         .flex()
         .flex_col()
         .items_end()
@@ -1079,30 +1373,51 @@ fn user_message(item: &TurnItem, session: &Session, theme: &Theme) -> AnyElement
         .children(guest.map(|guest| {
             crate::guest_share::message_name(guest["name"].as_str().unwrap_or("Guest"), theme)
         }))
-        .child(
-            div()
-                .max_w(gpui_kit::relative(0.8))
-                .rounded(RADIUS_2XL)
-                .bg(if guest.is_some() {
-                    crate::guest_share::surface(theme)
-                } else {
-                    theme.message_surface
-                })
-                .p_3()
-                .text_sm()
-                .line_height(BODY_LINE)
-                .text_color(theme.foreground)
-                .child(
-                    chat_markdown(
-                        ElementId::Name(format!("user-{}", item.base.id).into()),
-                        crate::chips::message_markdown(text, session),
-                        theme,
-                    )
-                    .markdown_extensions(crate::code_block::message_extensions()),
-                ),
-        )
-        // The hover-only time and actions row still takes its space (`TimelineUserMessageRow`).
-        .child(div().h(px(24.)))
+        .when(above && attached.has_media(), |column| {
+            column.child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .max_w(gpui_kit::relative(0.8))
+                    .child(attached.media(bubble || attached.has_files(), theme)),
+            )
+        })
+        .when(above && attached.has_files(), |column| {
+            column.child(
+                attached
+                    .cards(&item.base.id, bubble, model, files_open, theme)
+                    .max_w(gpui_kit::relative(0.8)),
+            )
+        })
+        .when(bubble, |column| {
+            column.child(
+                div()
+                    .max_w(gpui_kit::relative(0.8))
+                    .rounded(RADIUS_2XL)
+                    .when(above, |bubble| bubble.rounded_tr(px(6.)))
+                    .bg(if inside {
+                        crate::guest_share::surface(theme)
+                    } else {
+                        theme.message_surface
+                    })
+                    .p_3()
+                    .text_sm()
+                    .line_height(BODY_LINE)
+                    .text_color(theme.foreground)
+                    .when(inside, |bubble| bubble.child(attached.inline(theme)))
+                    .when(!text.is_empty(), |bubble| {
+                        bubble.child(
+                            chat_markdown(
+                                ElementId::Name(format!("user-{}", item.base.id).into()),
+                                crate::chips::message_markdown(text, session),
+                                theme,
+                            )
+                            .markdown_extensions(crate::code_block::message_extensions()),
+                        )
+                    }),
+            )
+        })
+        .child(crate::message_footer::user(item, text, theme))
         .into_any_element()
 }
 
@@ -1222,6 +1537,7 @@ pub fn chat_markdown_style(theme: &Theme) -> gpui_kit::base::TextViewStyle {
                 .text_color(if level >= 6 { muted } else { heading_color })
         })
         .with_code_block(code_block)
+        .with_list_style(StyleRefinement::default().text_color(theme.foreground.opacity(0.9)))
         .with_table(table)
         .with_table_head(table_head)
         .with_table_cell(table_cell)
@@ -1244,11 +1560,18 @@ pub fn inline_code_style(theme: &Theme) -> StyleRefinement {
         .font_family(MONO_FONT)
 }
 
-fn assistant_message(item: &TurnItem, terminal: bool, theme: &Theme) -> AnyElement {
+fn assistant_message(
+    item: &TurnItem,
+    terminal: bool,
+    session: &Entity<Session>,
+    theme: &Theme,
+    cx: &App,
+) -> AnyElement {
     let TurnItemBody::AssistantMessage { text, .. } = &item.body else {
         return div().into_any_element();
     };
     div()
+        .group(crate::message_footer::GROUP)
         .px_1()
         .py(px(2.))
         .text_sm()
@@ -1263,9 +1586,13 @@ fn assistant_message(item: &TurnItem, terminal: bool, theme: &Theme) -> AnyEleme
             .markdown_extensions(crate::code_block::extensions())
             .table_actions(crate::table_copy::actions),
         )
-        // The footer (copy, fork, reply, time) shows on hover; its row keeps its space.
         .when(terminal, |message| {
-            message.child(div().mt(px(6.)).h(px(24.)))
+            message.child(
+                crate::message_footer::assistant(item, session, theme, cx)
+                    .mt(px(6.))
+                    .opacity(0.)
+                    .group_hover(crate::message_footer::GROUP, |style| style.opacity(1.)),
+            )
         })
         .into_any_element()
 }
@@ -1477,10 +1804,10 @@ fn approval_card(
                             .rounded(RADIUS)
                             .border_1()
                             .border_color(theme.input)
-                            .bg(theme.background)
+                            .bg(crate::settings::widgets::outline_bg(theme))
                             .cursor_pointer()
                             .hover(move |style| style.bg(outline_hover))
-                            .child(icon("ellipsis", px(16.), theme.foreground)),
+                            .child(icon("ellipsis", px(16.), theme.muted_foreground)),
                     ),
             )
         })

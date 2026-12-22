@@ -66,14 +66,14 @@ impl Unit {
 pub enum CustomSnoozeEvent {
     /// Closed without a choice (Cancel, Escape, the backdrop or the close button).
     Close,
-    /// Snooze the thread until this ISO time.
-    Snooze(ThreadId, String),
+    /// Snooze the threads until this ISO time.
+    Snooze(Vec<ThreadId>, String),
     /// "Edit snooze options": Settings → Threads.
     EditOptions,
 }
 
 pub struct CustomSnooze {
-    thread_id: ThreadId,
+    threads: Vec<ThreadId>,
     focus: FocusHandle,
     mode: Mode,
     /// The chosen local date (year, month 1-12, day).
@@ -140,7 +140,7 @@ fn date_label((year, month, day): (i64, i64, i64)) -> String {
 }
 
 impl CustomSnooze {
-    pub fn new(thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(threads: Vec<ThreadId>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let initial = time::now_ms() + 3_600_000;
         let date = local_date(initial);
         let minutes = local_ms(initial).rem_euclid(DAY_MS) / 60_000;
@@ -166,7 +166,7 @@ impl CustomSnooze {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         Self {
-            thread_id,
+            threads,
             focus,
             mode: Mode::Date,
             date,
@@ -188,7 +188,7 @@ impl CustomSnooze {
             Mode::Duration => resolve_duration(&self.amount.read(cx).value(), self.unit, now),
         };
         match until {
-            Some(until) => cx.emit(CustomSnoozeEvent::Snooze(self.thread_id.clone(), until)),
+            Some(until) => cx.emit(CustomSnoozeEvent::Snooze(self.threads.clone(), until)),
             None => {
                 self.error = Some(match self.mode {
                     Mode::Date => "Choose a valid date and time in the future.",
@@ -817,13 +817,12 @@ impl Render for CustomSnooze {
                     // `dialog-glass` is background/80 over the dimmed page; GPUI has no backdrop
                     // blur and paints shadows under translucent fills, so it is drawn opaque.
                     .bg(theme.background)
-                    .shadow(vec![BoxShadow {
-                        color: gpui_kit::black().opacity(0.65),
-                        offset: point(px(0.), px(24.)),
-                        blur_radius: px(64.),
-                        spread_radius: px(-24.),
-                        inset: false,
-                    }])
+                    .shadow(vec![crate::ui::css_shadow(
+                        gpui_kit::black().opacity(0.65),
+                        24.,
+                        64.,
+                        -24.,
+                    )])
                     .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })

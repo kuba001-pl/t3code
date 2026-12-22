@@ -244,7 +244,7 @@ impl TerminalPane {
                 }
                 KeyOutcome::Pick(id) => {
                     cx.stop_propagation();
-                    self.run_menu(id, window, cx);
+                    self.run_menu(&id, window, cx);
                     return;
                 }
                 KeyOutcome::Dismiss => {
@@ -580,7 +580,7 @@ impl TerminalPane {
         cx.notify();
     }
 
-    fn run_menu(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+    fn run_menu(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         match id {
             "add-to-chat" => {

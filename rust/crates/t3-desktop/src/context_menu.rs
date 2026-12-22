@@ -22,7 +22,7 @@ use crate::ui::{icon, popup};
 
 #[derive(Clone)]
 pub struct Item {
-    pub id: &'static str,
+    pub id: SharedString,
     pub label: SharedString,
     pub disabled: bool,
     /// A 16px muted glyph before the label (`item.icon`).
@@ -36,9 +36,9 @@ pub struct Item {
 }
 
 impl Item {
-    pub fn new(id: &'static str, label: impl Into<SharedString>) -> Self {
+    pub fn new(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Self {
         Self {
-            id,
+            id: id.into(),
             label: label.into(),
             disabled: false,
             icon: None,
@@ -83,6 +83,10 @@ impl Item {
 pub struct MenuState {
     pub items: Vec<Item>,
     pub position: Point<Pixels>,
+    /// The menu's corner at `position`.
+    pub corner: Anchor,
+    /// Drawn as the app's own `Menu` (`ui/menu.tsx`): its glyphs and details differ.
+    pub app_menu: bool,
     /// The keyboard (or pointer) highlight.
     pub highlight: Option<usize>,
     /// The item whose submenu is open.
@@ -106,7 +110,7 @@ pub enum Hover {
 pub enum KeyOutcome {
     /// Handled; the menu stays.
     Moved,
-    Pick(&'static str),
+    Pick(SharedString),
     Dismiss,
     /// Not a menu key.
     Ignored,
@@ -117,6 +121,8 @@ impl MenuState {
         Self {
             items,
             position,
+            corner: Anchor::TopLeft,
+            app_menu: false,
             highlight: None,
             open: None,
             child_highlight: None,
@@ -172,7 +178,7 @@ impl MenuState {
             match key {
                 "enter" | "space" => {
                     return match children.get(current) {
-                        Some(child) if !child.disabled => KeyOutcome::Pick(child.id),
+                        Some(child) if !child.disabled => KeyOutcome::Pick(child.id.clone()),
                         _ => KeyOutcome::Moved,
                     };
                 }
@@ -204,7 +210,7 @@ impl MenuState {
             "enter" | "space" => {
                 return match self.highlight {
                     Some(index) if !self.items[index].disabled => {
-                        KeyOutcome::Pick(self.items[index].id)
+                        KeyOutcome::Pick(self.items[index].id.clone())
                     }
                     _ => KeyOutcome::Moved,
                 };
@@ -261,6 +267,7 @@ fn row(
     id: (&'static str, usize),
     item: &Item,
     highlighted: bool,
+    app_menu: bool,
     theme: &Theme,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     div()
@@ -290,10 +297,13 @@ fn row(
                 theme.accent
             })
         })
-        .children(
-            item.icon
-                .map(|glyph| icon(glyph, px(16.), theme.muted_foreground)),
-        )
+        .children(item.icon.map(|glyph| {
+            if app_menu {
+                icon(glyph, px(16.), theme.muted_foreground.opacity(0.8)).mx(px(-2.))
+            } else {
+                icon(glyph, px(16.), theme.muted_foreground)
+            }
+        }))
         .child(
             div()
                 .min_w_0()
@@ -306,8 +316,11 @@ fn row(
                 .ml_auto()
                 .flex_none()
                 .pl_4()
-                .text_xs()
-                .text_color(theme.muted_foreground)
+                .when_else(
+                    app_menu,
+                    |detail| detail.text_color(theme.secondary_label),
+                    |detail| detail.text_xs().text_color(theme.muted_foreground),
+                )
                 .child(detail)
         }))
 }
@@ -322,7 +335,7 @@ fn separator(item: &Item, index: usize, theme: &Theme) -> Option<gpui_kit::Div> 
 pub fn render(
     state: &MenuState,
     theme: &Theme,
-    on_pick: impl Fn(&'static str, &mut Window, &mut App) + 'static,
+    on_pick: impl Fn(&str, &mut Window, &mut App) + 'static,
     on_hover: impl Fn(Hover, &mut Window, &mut App) + 'static,
     on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
@@ -333,48 +346,54 @@ pub fn render(
         let pick = on_pick.clone();
         let hover = on_hover.clone();
         let open = hover.clone();
-        let id = item.id;
+        let id = item.id.clone();
         let parent = !item.children.is_empty();
         let triggers = state.triggers.clone();
-        let line = row(("context-menu-item", index), item, highlighted, theme)
-            .when(!item.disabled, |row| {
-                row.on_hover(move |hovered, window, cx| {
-                    if *hovered {
-                        hover(Hover::Row(index), window, cx);
-                    }
-                })
-                .on_click(move |_, window, cx| {
-                    if parent {
-                        open(Hover::Row(index), window, cx);
-                    } else {
-                        pick(id, window, cx);
-                    }
-                })
+        let line = row(
+            ("context-menu-item", index),
+            item,
+            highlighted,
+            state.app_menu,
+            theme,
+        )
+        .when(!item.disabled, |row| {
+            row.on_hover(move |hovered, window, cx| {
+                if *hovered {
+                    hover(Hover::Row(index), window, cx);
+                }
             })
-            .when(parent, |row| {
-                row.relative()
-                    .child(
-                        icon(
-                            "chevron-right",
-                            px(16.),
-                            theme.muted_foreground.opacity(0.8),
-                        )
-                        .mr(px(-2.))
-                        .ml_auto(),
+            .on_click(move |_, window, cx| {
+                if parent {
+                    open(Hover::Row(index), window, cx);
+                } else {
+                    pick(&id, window, cx);
+                }
+            })
+        })
+        .when(parent, |row| {
+            row.relative()
+                .child(
+                    icon(
+                        "chevron-right",
+                        px(16.),
+                        theme.muted_foreground.opacity(0.8),
                     )
-                    .child(
-                        canvas(
-                            move |bounds, _, _| {
-                                triggers.borrow_mut().insert(index, bounds);
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full(),
+                    .mr(px(-2.))
+                    .ml_auto(),
+                )
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            triggers.borrow_mut().insert(index, bounds);
+                        },
+                        |_, _, _, _| {},
                     )
-            });
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                )
+        });
         div().children(separator(item, index, theme)).child(line)
     });
     let opened = state
@@ -390,18 +409,22 @@ pub fn render(
                 let highlighted = state.child_highlight == Some(index) && !child.disabled;
                 let pick = on_pick.clone();
                 let hover = on_hover.clone();
-                let id = child.id;
-                let line = row(("context-menu-child", index), child, highlighted, theme).when(
-                    !child.disabled,
-                    |row| {
-                        row.on_hover(move |hovered, window, cx| {
-                            if *hovered {
-                                hover(Hover::Child(index), window, cx);
-                            }
-                        })
-                        .on_click(move |_, window, cx| pick(id, window, cx))
-                    },
-                );
+                let id = child.id.clone();
+                let line = row(
+                    ("context-menu-child", index),
+                    child,
+                    highlighted,
+                    state.app_menu,
+                    theme,
+                )
+                .when(!child.disabled, |row| {
+                    row.on_hover(move |hovered, window, cx| {
+                        if *hovered {
+                            hover(Hover::Child(index), window, cx);
+                        }
+                    })
+                    .on_click(move |_, window, cx| pick(&id, window, cx))
+                });
                 div().children(separator(child, index, theme)).child(line)
             });
         // `openMenu(children, rect.right + 4, rect.top)`, beside the trigger.
@@ -427,6 +450,7 @@ pub fn render(
     deferred(
         anchored()
             .position(state.position)
+            .anchor(state.corner)
             .snap_to_window_with_margin(px(4.))
             .child(
                 popup(theme)
@@ -469,7 +493,7 @@ mod tests {
         assert_eq!(menu.highlight, Some(1));
         menu.key("up");
         assert_eq!(menu.highlight, Some(2));
-        assert!(matches!(menu.key("enter"), KeyOutcome::Pick("c")));
+        assert!(matches!(menu.key("enter"), KeyOutcome::Pick(id) if id == "c"));
         assert!(matches!(menu.key("escape"), KeyOutcome::Dismiss));
         assert!(matches!(menu.key("x"), KeyOutcome::Ignored));
     }
@@ -493,7 +517,7 @@ mod tests {
         menu.key("down");
         assert!(matches!(
             menu.key("enter"),
-            KeyOutcome::Pick("editor:vscode")
+            KeyOutcome::Pick(id) if id == "editor:vscode"
         ));
         menu.key("left");
         assert_eq!((menu.open, menu.child_highlight), (None, None));

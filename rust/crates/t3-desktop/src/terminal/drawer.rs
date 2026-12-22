@@ -1888,6 +1888,7 @@ impl TerminalDrawer {
                         .border_color(theme.border.opacity(0.8))
                         .bg(theme.background)
                         .shadow_xs()
+                        .map(crate::ui::css_blur)
                         .children(self.actions(&owner, false, at_limit, cx)),
                 )
                 .into_any_element()

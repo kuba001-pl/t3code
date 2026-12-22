@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, BoxShadow, Context, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
+    AnyElement, Context, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, point, px, rgb,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 use serde_json::{Value, json};
 
@@ -868,13 +868,7 @@ impl Render for UsageView {
         } else {
             px(0.)
         };
-        let shadow = BoxShadow {
-            color: gpui_kit::black().opacity(0.4),
-            offset: point(px(0.), px(25.)),
-            blur_radius: px(50.),
-            spread_radius: px(-12.),
-            inset: false,
-        };
+        let shadow = crate::ui::css_shadow(gpui_kit::black().opacity(0.4), 25., 50., -12.);
         let header = self.header(&theme, cx);
         let body = self.body(&theme, cx);
         div()

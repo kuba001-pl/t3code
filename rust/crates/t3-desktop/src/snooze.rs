@@ -244,7 +244,8 @@ pub fn presets(settings: Option<&Value>, now_ms: i64) -> Vec<Preset> {
             }
         };
         let until = time::iso_from_ms(wake_ms);
-        let clock = time::clock(&until);
+        // The menu formats in the app's own locale, which keeps a 24-hour clock's leading zero.
+        let clock = format!("{:0>5}", time::clock(&until));
         let wake_local = local(wake_ms.div_euclid(1000));
         let when = if names_day || wake_local.div_euclid(DAY) == today {
             clock

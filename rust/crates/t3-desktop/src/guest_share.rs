@@ -4,9 +4,9 @@
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext, BoxShadow, ClipboardItem, Context, Entity, EventEmitter,
-    FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    Render, StatefulInteractiveElement, Styled, Task, Window, div, point, px, rgb,
+    AnyElement, App, AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
+    FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Task, Window, div, px, rgb,
 };
 use serde_json::{Value, json};
 use t3_client::CallError;
@@ -14,6 +14,7 @@ use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::errors::RpcError;
 
 use crate::bridge;
+use crate::dialog::{self, Dismissed};
 use crate::session::Session;
 use crate::settings::widgets::{fade, field, outline_button};
 use crate::theme::{RADIUS, RADIUS_2XL, Theme};
@@ -47,7 +48,7 @@ pub fn ink(theme: &Theme) -> Hsla {
 
 /// `--guest-surface`: a sent guest message's bubble.
 pub fn surface(theme: &Theme) -> Hsla {
-    crate::composer::mix(guest(theme).0, theme.message_surface, 0.14)
+    crate::theme::mix(guest(theme).0, theme.message_surface, 0.14)
 }
 
 /// `GuestMessageName`: the guest's name over their message.
@@ -60,10 +61,6 @@ pub fn message_name(name: &str, theme: &Theme) -> gpui_kit::Div {
         .child(name.to_owned())
 }
 
-pub enum GuestShareEvent {
-    Close,
-}
-
 enum Creating {
     Idle,
     Busy,
@@ -74,19 +71,14 @@ enum Creating {
 pub struct GuestShareDialog {
     session: Entity<Session>,
     thread_id: ThreadId,
-    focus: FocusHandle,
+    /// Cancel and the primary button.
+    stops: [FocusHandle; 2],
     state: Creating,
     copied: bool,
     task: Option<Task<()>>,
 }
 
-impl EventEmitter<GuestShareEvent> for GuestShareDialog {}
-
-impl Focusable for GuestShareDialog {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
-    }
-}
+impl EventEmitter<Dismissed> for GuestShareDialog {}
 
 /// `GuestShareCreateError.message`.
 fn create_error(error: &CallError) -> String {
@@ -115,12 +107,13 @@ impl GuestShareDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let focus = cx.focus_handle();
-        window.focus(&focus, cx);
+        // `DialogPopup` focuses its first control.
+        let stops = [cx.focus_handle(), cx.focus_handle()];
+        window.focus(&stops[0], cx);
         Self {
             session,
             thread_id,
-            focus,
+            stops,
             state: Creating::Idle,
             copied: false,
             task: None,
@@ -129,7 +122,7 @@ impl GuestShareDialog {
 
     fn close(&self, cx: &mut Context<Self>) {
         if !matches!(self.state, Creating::Busy) {
-            cx.emit(GuestShareEvent::Close);
+            cx.emit(Dismissed);
         }
     }
 
@@ -182,11 +175,6 @@ impl GuestShareDialog {
 impl Render for GuestShareDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
-        let border: Hsla = if theme.is_dark() {
-            gpui_kit::white().opacity(0.08)
-        } else {
-            theme.foreground.opacity(0.1)
-        };
         let active = self
             .session
             .read(cx)
@@ -240,146 +228,60 @@ impl Render for GuestShareDialog {
                 })
                 .into_any_element(),
         };
-        let accent = theme.accent;
-        let footer = div()
-            .flex()
-            .items_center()
-            .justify_end()
-            .gap_2()
-            .px_6()
-            .py_4()
-            .border_t_1()
-            .border_color(theme.border)
-            .bg(theme.muted.opacity(0.72))
-            .rounded_b(RADIUS_2XL - px(1.))
-            .map(|footer| {
-                if matches!(self.state, Creating::Created(..)) {
-                    return footer.child(
-                        button("guest-done", "Done", ButtonKind::Primary, &theme)
-                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                    );
-                }
+        let body = div().child(body).children(match &self.state {
+            Creating::Failed(message) => Some(
+                div()
+                    .mt_2()
+                    .text_xs()
+                    .line_height(px(16.))
+                    .text_color(theme.destructive)
+                    .child(message.clone()),
+            ),
+            _ => None,
+        });
+        let [cancel, submit] = &self.stops;
+        let footer = dialog::footer(&theme);
+        let (footer, stops) = if matches!(self.state, Creating::Created(..)) {
+            (
+                footer.child(
+                    dialog::submit_button(true, "Done", false, submit, &theme)
+                        .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                ),
+                vec![submit.clone()],
+            )
+        } else {
+            (
                 footer
                     .child(
-                        outline_button("guest-cancel", None, "Cancel", false, &theme)
-                            .when(busy, |b| b.opacity(0.64))
+                        dialog::cancel_button(true, cancel, &theme)
+                            .when(busy, |button| button.opacity(0.64))
                             .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                     )
                     .child(
-                        button(
-                            "guest-create",
+                        dialog::submit_button(
+                            true,
                             if busy { "Creating..." } else { "Create link" },
-                            ButtonKind::Primary,
+                            busy,
+                            submit,
                             &theme,
                         )
-                        .when(busy, |b| b.opacity(0.64))
                         .on_click(cx.listener(|this, _, window, cx| this.create(window, cx))),
-                    )
-            });
-        div()
-            .id("guest-share")
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_4()
-            .bg(crate::ui::backdrop(&theme))
-            .occlude()
-            .track_focus(&self.focus)
-            .on_mouse_down(
-                gpui_kit::MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.close(cx)),
-            )
-            .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    this.close(cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .child(
-                div()
-                    .id("guest-share-card")
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .max_w(px(512.))
-                    .rounded(RADIUS_2XL)
-                    .border_1()
-                    .border_color(border)
-                    .bg(theme.background)
-                    .shadow(vec![BoxShadow {
-                        color: gpui_kit::black().opacity(0.65),
-                        offset: point(px(0.), px(24.)),
-                        blur_radius: px(64.),
-                        spread_radius: px(-24.),
-                        inset: false,
-                    }])
-                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .p_6()
-                            .pb_3()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .line_height(px(28.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child("Share with guest"),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .line_height(px(20.))
-                                    .text_color(theme.muted_foreground)
-                                    .child("The guest sees the thread as you do, including command output and the agent's reasoning. Each message they send waits for you."),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .px_6()
-                            .pt_1()
-                            .pb_6()
-                            .child(body)
-                            .children(match &self.state {
-                                Creating::Failed(message) => Some(
-                                    div()
-                                        .mt_2()
-                                        .text_xs()
-                                        .line_height(px(16.))
-                                        .text_color(theme.destructive)
-                                        .child(message.clone()),
-                                ),
-                                _ => None,
-                            }),
-                    )
-                    .child(footer)
-                    .child(
-                        div()
-                            .id("guest-share-close")
-                            .absolute()
-                            .top_2()
-                            .right_2()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(32.))
-                            .rounded(RADIUS)
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(accent))
-                            .child(icon("x", px(16.), theme.muted_foreground))
-                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                     ),
+                self.stops.to_vec(),
             )
+        };
+        let close = cx.weak_entity();
+        dialog::Frame {
+            id: "guest-share",
+            width: 512.,
+            title: "Share with guest".into(),
+            description: Some("The guest sees the thread as you do, including command output and the agent's reasoning. Each message they send waits for you.".into()),
+            stops,
+            ..Default::default()
+        }
+        .render(body, footer, &theme, move |_, cx| {
+            let _ = close.update(cx, |this, cx| this.close(cx));
+        })
     }
 }
 

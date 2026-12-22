@@ -19,8 +19,9 @@ pub struct Subject {
     #[serde(default)]
     pub title: String,
     pub url: Option<String>,
-    /// Only a run's reference says where it stands.
     pub state: Option<String>,
+    /// Only a run's reference has one; a run's subject says nothing of where it stands.
+    pub origin: Option<String>,
     #[serde(default)]
     pub steps: Vec<String>,
 }
@@ -42,6 +43,26 @@ impl Subject {
         (self.kind == "thread")
             .then(|| self.address["threadId"].as_str())
             .flatten()
+    }
+
+    pub fn pull_request(&self) -> Option<crate::pr_detail::PrRef> {
+        let project = self.address["projectId"].as_str()?;
+        crate::pr_detail::PrRef::from_url(project, self.url.as_deref()?)
+            .filter(|_| self.is_pull_request())
+    }
+
+    /// What the Issues page lists for it, as far as the run knows.
+    pub fn issue_entry(&self) -> Value {
+        let mut entry = self.address.clone();
+        entry["title"] = self.title.clone().into();
+        entry["displayKey"] = self.label().into();
+        entry["url"] = self.url.clone().into();
+        entry
+    }
+
+    /// Whether it has a page of its own (`useOpenReferencePage`).
+    pub fn has_page(&self) -> bool {
+        self.is_pull_request() || self.is_issue()
     }
 
     pub fn opens_in_app(&self) -> bool {
@@ -262,7 +283,7 @@ impl Node {
     }
 
     /// The runs below this one, parents first.
-    fn below(&self) -> Vec<&Node> {
+    pub fn below(&self) -> Vec<&Node> {
         self.children
             .iter()
             .flat_map(|child| std::iter::once(child).chain(child.below()))

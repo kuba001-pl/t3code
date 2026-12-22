@@ -1,6 +1,9 @@
 //! The composer (`chat/ChatComposer.tsx`, `ComposerSurface.tsx`, `ComposerPrimaryActions.tsx`,
 //! `ProviderModelPicker.tsx`): a multi-line prompt, the provider/model picker, send or stop,
-//! and the pending question's options above it.
+//! the attachments, and the pending question's options above it.
+
+mod attachments;
+pub use attachments::{ConfirmRemoveImage, SavedDraft, SavedDrafts};
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -14,7 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Window, deferred, div, px,
+    Subscription, Window, deferred, div, px, relative,
 };
 use t3_client::store::{
     DraftAnswer, build_answers, is_option_selected, set_custom_answer, toggle_option,
@@ -23,18 +26,16 @@ use t3_client::t3_protocol::common::{ModelSelection, OptionValue, RuntimeMode};
 use t3_client::t3_protocol::config::{
     ProviderOptionDescriptor, ServerProvider, ServerProviderModel,
 };
-use t3_client::t3_protocol::thread::{TurnItemBody, UserInputQuestion};
+use t3_client::t3_protocol::thread::{ResponseCapability, TurnItemBody, UserInputQuestion};
 
 use crate::mentions::{self, Mentions};
-use crate::session::{Connection, DraftRestored, Selection, SelectionChanged, Session};
-use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, Theme};
-use crate::ui::{icon, provider_icon, theme};
+use crate::session::{Connection, DraftRestored, Outgoing, Selection, SelectionChanged, Session};
+use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, Theme, mix};
+use crate::ui::{icon, provider_icon, theme, tip};
 
 /// `text-sm leading-relaxed`.
 const BODY_LINE: gpui_kit::Pixels = px(22.75);
 const PLACEHOLDER: &str = "Ask anything. @ files, $ skills, / commands";
-/// `pt-4` plus the editor's own top inset at its smallest size.
-const PLACEHOLDER_TOP: gpui_kit::Pixels = px(16.);
 const APPROVAL_PLACEHOLDER: &str = "Send a message to decline and redirect the agent";
 const QUESTION_PLACEHOLDER: &str = "Type your answer";
 /// `COMPOSER_CONTEXT_TERMINAL_TEXT_MAX_CHARS`.
@@ -66,11 +67,16 @@ pub struct Composer {
     /// banner shows. The text box is that question's typed answer.
     question_request: Option<String>,
     drafts: HashMap<String, DraftAnswer>,
+    /// The question whose card is folded to its header.
+    folded_question: Option<String>,
+    /// The composer's laid-out width, from the last frame.
+    width: f32,
     question_index: usize,
     /// The prompt typed before a question took the text box; it comes back after.
     stashed_prompt: Option<String>,
     /// Terminal excerpts added to chat, as context records by context id (`terminalContexts`).
     terminal_contexts: HashMap<String, serde_json::Value>,
+    attachments: attachments::Attachments,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -90,6 +96,7 @@ impl Composer {
                     match event {
                         InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
                         InputEvent::Change => {
+                            this.cancel_hold(cx);
                             this.typed_answer(cx);
                             this.sync_chips(cx);
                             this.follow_mentions(cx);
@@ -103,13 +110,21 @@ impl Composer {
                         cx.notify();
                     }
                 }),
-                cx.subscribe(&session, |this, _, _: &SelectionChanged, cx| {
-                    this.model = None;
-                    this.picker_open = false;
+                cx.subscribe_in(
+                    &session,
+                    window,
+                    |this, _, _: &SelectionChanged, window, cx| {
+                        this.model = None;
+                        this.picker_open = false;
+                        this.switch_draft(window, cx);
+                        cx.notify();
+                    },
+                ),
+                cx.subscribe_in(&session, window, Self::restore_draft),
+                cx.observe_in(&session, window, |this, _, window, cx| {
+                    this.follow_connection(window, cx);
                     cx.notify();
                 }),
-                cx.subscribe_in(&session, window, Self::restore_draft),
-                cx.observe(&session, |_, _, cx| cx.notify()),
                 cx.observe(&thread, |_, _, cx| cx.notify()),
                 {
                     // Ahead of the editor's own bindings, so the open menu owns its keys.
@@ -134,7 +149,7 @@ impl Composer {
                     })
                 },
             ];
-        Self {
+        let mut composer = Self {
             session,
             input,
             chip_ids: Vec::new(),
@@ -149,11 +164,21 @@ impl Composer {
             picker_provider: None,
             question_request: None,
             drafts: HashMap::new(),
+            folded_question: None,
+            width: f32::MAX,
             question_index: 0,
             stashed_prompt: None,
             terminal_contexts: HashMap::new(),
+            attachments: attachments::Attachments::default(),
             _subscriptions: subscriptions,
-        }
+        };
+        composer.switch_draft(window, cx);
+        cx.on_release(Self::keep_draft).detach();
+        composer
+    }
+
+    pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
+        self.input.read(cx).focus_handle(cx).is_focused(window)
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -409,6 +434,20 @@ impl Composer {
             label: "/model".into(),
             description: "Switch response model for this thread".into(),
         }];
+        if session.side_chats_offered() && matches!(session.selection, Selection::Thread(_)) {
+            let blocked = session.side_chat_blocked(cx);
+            for (command, description) in [
+                ("side", "Ask a side question in a new side chat"),
+                ("btw", "Same as /side"),
+            ] {
+                items.push(mentions::Item {
+                    id: format!("slash:{command}"),
+                    kind: mentions::ItemKind::Command(command),
+                    label: format!("/{command}"),
+                    description: blocked.unwrap_or(description).into(),
+                });
+            }
+        }
         let provider = self.effective_model(cx).and_then(|model| {
             session
                 .providers
@@ -481,15 +520,16 @@ impl Composer {
         self.input.update(cx, |input, cx| {
             let _ = input.set_tokens(content, cx);
         });
+        self.reconcile_files(&text, cx);
     }
 
-    /// The thread references the prompt still holds, as message context records
-    /// (`referencedThreadContexts` + `buildMessageContext`).
+    /// The threads and terminal excerpts the prompt still names and the draft's attachments, as
+    /// message context records (`referencedThreadContexts` + `buildMessageContext`).
     fn message_context(&self, text: &str, cx: &App) -> Option<serde_json::Value> {
         let session = self.session.read(cx);
         let environment = session.environment_id.clone()?;
         let mut seen = std::collections::HashSet::new();
-        let records: Vec<serde_json::Value> =
+        let mut records: Vec<serde_json::Value> =
             crate::chips::composer_chips(&format!("{text} "), |_, _| None, |_| None)
                 .into_iter()
                 .filter_map(|(_, chip, label)| match chip {
@@ -513,6 +553,11 @@ impl Composer {
                     _ => None,
                 })
                 .collect();
+        records.extend(
+            self.attached(cx)
+                .iter()
+                .filter_map(crate::attachments::Attachment::context_record),
+        );
         (!records.is_empty()).then(|| serde_json::json!({"version": 1, "records": records}))
     }
 
@@ -649,11 +694,22 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.mentions.open() || !self.input.read(cx).focus_handle(cx).is_focused(window) {
+        if !self.input.read(cx).focus_handle(cx).is_focused(window) {
             return;
         }
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
+        let taken = match keystroke.key.as_str() {
+            "v" if modifiers.control && !modifiers.alt && !modifiers.platform => {
+                self.paste(modifiers.shift, window, cx)
+            }
+            "escape" if !self.mentions.open() => self.cancel_hold(cx),
+            _ => false,
+        };
+        if taken {
+            cx.stop_propagation();
+            return;
+        }
         let plain = !modifiers.control && !modifiers.alt && !modifiers.platform;
         if self.menu_key(&keystroke.key, plain, modifiers.shift, window, cx) {
             cx.stop_propagation();
@@ -751,19 +807,25 @@ impl Composer {
                 "text": text,
             }),
         );
+        self.insert_reference(
+            &format!("[{label}](t3-context://v1/terminal/terminal_{id}) "),
+            window,
+            cx,
+        );
+    }
+
+    /// `insertInlineContextReference`: at the caret, a space before it unless one is there.
+    fn insert_reference(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let value = self.input.read(cx).value().to_string();
         let cursor = self.input.read(cx).cursor().min(value.len());
-        // `insertInlineContextReference`: a space before unless one is there, one after.
         let boundary = value[..cursor]
             .chars()
             .next_back()
             .is_some_and(|c| !c.is_whitespace());
-        let reference = format!(
-            "{}[{label}](t3-context://v1/terminal/terminal_{id}) ",
-            if boundary { " " } else { "" }
-        );
+        let reference = format!("{}{text}", if boundary { " " } else { "" });
         self.input
             .update(cx, |input, cx| input.insert(reference, window, cx));
+        self.typed_answer(cx);
         self.sync_chips(cx);
         self.follow_mentions(cx);
         self.input.update(cx, |input, cx| input.focus(window, cx));
@@ -862,28 +924,32 @@ impl Composer {
     /// A send failed after the text was cleared: put it back, ahead of anything typed since.
     fn restore_draft(
         &mut self,
-        session: &Entity<Session>,
+        _: &Entity<Session>,
         event: &DraftRestored,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if session.read(cx).selection != event.selection {
-            return;
-        }
-        let merge = |current: &str| {
-            if current.trim().is_empty() {
-                event.text.clone()
-            } else {
-                format!("{}\n\n{current}", event.text)
-            }
-        };
-        if self.question_request.is_some() {
-            let stashed = self.stashed_prompt.take().unwrap_or_default();
-            self.stashed_prompt = Some(merge(&stashed));
-        } else {
-            let current = self.input.read(cx).value().to_string();
-            self.set_text(&merge(&current), window, cx);
-        }
+        let message = &event.message;
+        // The records of terminal excerpts travel in the message; the draft needs them again.
+        let contexts: HashMap<String, serde_json::Value> = message
+            .context
+            .as_ref()
+            .and_then(|context| context["records"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|record| {
+                let id = record["contextId"].as_str()?.strip_prefix("terminal_")?;
+                Some((id.to_owned(), record.clone()))
+            })
+            .collect();
+        self.restore(
+            &event.selection,
+            &message.text,
+            &message.attachments,
+            contexts,
+            window,
+            cx,
+        );
     }
 
     /// The question the banner shows, with its request id and the question count.
@@ -900,11 +966,13 @@ impl Composer {
         if current == self.question_request {
             return;
         }
-        let left = self.question_request.is_some();
-        self.question_request = current.clone();
+        let left = std::mem::replace(&mut self.question_request, current.clone());
+        if let Some(answered) = &left {
+            self.forget_answers(answered);
+        }
         self.drafts.clear();
         self.question_index = 0;
-        if left {
+        if left.is_some() {
             let prompt = self.stashed_prompt.take().unwrap_or_default();
             self.set_text(&prompt, window, cx);
         }
@@ -993,6 +1061,17 @@ impl Composer {
         }
     }
 
+    /// A question answered by a message, not on a live session, can be put away unanswered.
+    fn question_dismissible(&self, cx: &App) -> bool {
+        let model = self.session.read(cx).thread.read(cx);
+        let pending = (model.detail.as_ref()).and_then(|detail| detail.pending_question());
+        pending.is_some_and(|(request, item)| {
+            matches!(request.response_capability, ResponseCapability::Message(_))
+                || matches!(&item.body, TurnItemBody::UserInputRequest { extra, .. }
+                    if extra.get("responseMode").and_then(serde_json::Value::as_str) == Some("message"))
+        })
+    }
+
     fn pending_approval(&self, cx: &App) -> bool {
         let model = self.session.read(cx).thread.read(cx);
         model.detail.as_ref().is_some_and(|detail| {
@@ -1019,13 +1098,21 @@ impl Composer {
         if session.thread.read(cx).busy {
             return;
         }
+        let text = self.input.read(cx).value().to_string();
+        if let Some(prompt) = crate::session::side_chat::parse_command(&text)
+            && self.submit_side_chat(prompt, window, cx)
+        {
+            return;
+        }
         self.typed_answer(cx);
         if let Some((request_id, questions, index)) = self.active_question(cx) {
             if self.session.read(cx).responding.contains(&request_id) {
                 return;
             }
             if index + 1 < questions.len() {
-                if build_answers(&questions[index..=index], &self.drafts).is_some() {
+                if self.answers_ready(&request_id)
+                    && build_answers(&questions[index..=index], &self.drafts).is_some()
+                {
                     self.show_question(index + 1, window, cx);
                 }
                 return;
@@ -1033,22 +1120,90 @@ impl Composer {
             let Some(answers) = build_answers(&questions, &self.drafts) else {
                 return;
             };
-            self.session
-                .update(cx, |session, cx| session.answer(request_id, answers, cx));
+            if !self.answers_ready(&request_id) {
+                return;
+            }
+            let attachments = self.answer_attachments(&request_id);
+            self.session.update(cx, |session, cx| {
+                session.answer(request_id, answers, attachments, cx);
+            });
             return;
         }
         let text = self.input.read(cx).value().trim().to_owned();
-        if text.is_empty() {
+        if text.is_empty() && self.attached(cx).is_empty() {
+            return;
+        }
+        if !self.attachments_ready(cx) {
+            if self.session.read(cx).can_send() {
+                self.hold(window, cx);
+            }
             return;
         }
         let model = self.effective_model(cx);
-        let context = self.message_context(&text, cx);
+        let message = Outgoing {
+            context: self.message_context(&text, cx),
+            attachments: self.attached(cx).to_vec(),
+            text,
+        };
         let sent = self
             .session
-            .update(cx, |session, cx| session.send(text, model, context, cx));
+            .update(cx, |session, cx| session.send(message, model, cx));
         if sent {
+            // Before the text: its references leave with it, and would park their files.
+            self.take_attachments(cx);
             self.set_text("", window, cx);
         }
+    }
+
+    /// `/side`, which beats an open question. `false` where side chats are unavailable while one
+    /// is answered: there the text can still be a literal answer.
+    fn submit_side_chat(
+        &mut self,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let answering = self.active_question(cx).is_some();
+        let context = self.message_context(&prompt, cx);
+        let attachments = self.attached(cx).to_vec();
+        let blocked = match self.session.read(cx).side_chat_blocked(cx) {
+            Some(_) if answering => return false,
+            None if answering && (context.is_some() || !attachments.is_empty()) => {
+                Some("Remove the attachments and context, then send it again.")
+            }
+            blocked => blocked,
+        };
+        if let Some(reason) = blocked {
+            crate::toast::show(
+                crate::toast::Toast::new(crate::toast::Kind::Warning, "Side chat not started")
+                    .description(reason),
+                cx,
+            );
+            return true;
+        }
+        if !self.session.read(cx).can_send() {
+            return true;
+        }
+        if !self.attachments_ready(cx) {
+            self.hold(window, cx);
+            return true;
+        }
+        let model = self.effective_model(cx);
+        let message = (!prompt.is_empty() || !attachments.is_empty()).then_some((
+            Outgoing {
+                text: prompt,
+                context,
+                attachments,
+            },
+            model,
+        ));
+        self.session
+            .update(cx, |session, cx| session.start_side_chat(message, cx));
+        if !answering {
+            self.take_attachments(cx);
+        }
+        self.set_text("", window, cx);
+        true
     }
 
     pub fn interrupt(&mut self, cx: &mut Context<Self>) {
@@ -1071,8 +1226,34 @@ impl Composer {
         Some((provider, model))
     }
 
+    fn editor(&self, cx: &Context<Self>) -> Textarea {
+        let session = self.session.clone();
+        let composer = cx.entity().downgrade();
+        let attached = self.attachment_chips(cx);
+        Textarea::new(&self.input)
+            .token(move |token, _, cx| {
+                let label = token.token().label().to_string();
+                let Some(chip) = crate::chips::Chip::from_id(token.token().id()) else {
+                    return div().child(label).into_any_element();
+                };
+                if let crate::chips::Chip::Attachment { id, .. } = &chip
+                    && let Some(attachment) = attached.get(id)
+                {
+                    return attachments::draft_chip(attachment, composer.clone(), cx);
+                }
+                let palette = theme(cx).clone();
+                crate::chips::render(&chip, &label, session.read(cx), &palette)
+            })
+            .appearance(false)
+            .bordered(false)
+            .xsmall()
+            .text_sm()
+            .line_height(BODY_LINE)
+    }
+
     fn question_banner(
         &self,
+        request_id: &str,
         questions: &[UserInputQuestion],
         index: usize,
         theme: &Theme,
@@ -1081,45 +1262,110 @@ impl Composer {
         let question = &questions[index];
         let draft = self.drafts.get(&question.id);
         let multi = question.multi_select == Some(true);
-        let banner = div()
+        let folded = self.folded_question.as_ref() == Some(&question.id);
+        let id = question.id.clone();
+        let row_hover = theme.foreground.opacity(0.05);
+        let dismiss = self.question_dismissible(cx).then(|| {
+            let request_id = request_id.to_owned();
+            let hover = theme.accent;
+            div()
+                .id("dismiss-question")
+                .flex()
+                .size(px(24.))
+                .items_center()
+                .justify_center()
+                .rounded(RADIUS)
+                .hover(move |style| style.bg(hover))
+                .tooltip(tip("Dismiss question without answering"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.session.update(cx, |session, cx| {
+                        session.dismiss_question(request_id.clone(), cx);
+                    });
+                }))
+                .child(icon("x", px(14.), theme.muted_foreground))
+        });
+        let banner = banner(theme.border, theme.card)
             .flex()
             .flex_col()
-            // `--chat-composer-drawer-inset` (1.375rem) in from the card's sides.
-            .mx(px(22.))
-            .pb(px(16.))
-            .rounded_t(RADIUS_2XL)
-            .border_1()
-            .border_b_0()
-            .border_color(theme.border)
-            .bg(theme.card)
+            .px(px(3.))
+            .pt(px(3.))
+            .pb(px(20.))
             .child(
                 div()
+                    .id("question-header")
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .h(px(40.))
-                    .pl(px(26.))
-                    .pr(px(20.))
-                    .text_xs()
+                    .h(px(36.))
+                    .pl(px(22.))
+                    .pr_4()
+                    .rounded(px(12.))
                     .text_color(theme.muted_foreground)
-                    .child(div().flex_1().child(question.header.clone()))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(row_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.folded_question = (!folded).then(|| id.clone());
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .when(folded, |header| header.max_w(relative(0.5)).truncate())
+                                    .child(question.header.clone()),
+                            )
+                            .when(folded, |line| {
+                                line.child(
+                                    div()
+                                        .mx_1()
+                                        .text_color(theme.muted_foreground.opacity(0.4))
+                                        .child("·"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(theme.secondary_label)
+                                        .child(question.question.clone()),
+                                )
+                            }),
+                    )
                     .when(questions.len() > 1, |row| {
                         row.child(format!("{}/{}", index + 1, questions.len()))
                     })
-                    .child(icon("chevron-down", px(14.), theme.muted_foreground)),
-            )
-            .child(
-                div()
-                    .pl(px(26.))
-                    .pr_4()
-                    .pt(px(2.))
-                    .pb_1()
-                    .text_sm()
-                    .line_height(px(22.75))
-                    .text_color(theme.foreground.opacity(0.85))
-                    .child(question.question.clone()),
+                    .child(
+                        div()
+                            .flex()
+                            .size(px(24.))
+                            .items_center()
+                            .justify_center()
+                            .child(icon(
+                                if folded { "chevron-up" } else { "chevron-down" },
+                                px(14.),
+                                theme.muted_foreground,
+                            )),
+                    )
+                    .children(dismiss),
             );
-        let mut options = div().flex().flex_col().pl(px(16.)).pr_4();
+        if folded {
+            return banner.into_any_element();
+        }
+        let banner = banner.child(
+            div()
+                .pl(px(22.))
+                .pr_4()
+                .pt(px(2.))
+                .pb(px(6.))
+                .text_sm()
+                .line_height(px(22.75))
+                .text_color(theme.foreground.opacity(0.85))
+                .child(question.question.clone()),
+        );
+        let mut options = div().flex().flex_col().pl_4().pr_4().pb_1();
         for (number, option) in question.options.iter().enumerate() {
             let value = option.value.clone().unwrap_or_else(|| option.label.clone());
             let selected = is_option_selected(question, draft, &value);
@@ -1135,8 +1381,7 @@ impl Composer {
                     .gap(px(10.))
                     .rounded(px(6.))
                     .py(px(6.))
-                    .pl_2()
-                    .pr_2()
+                    .pl(px(6.))
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
                     .text_color(if selected {
@@ -1147,16 +1392,18 @@ impl Composer {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.choose(value.clone(), window, cx);
                     }))
-                    .child(radio(selected, multi, theme))
+                    .child(radio(selected, multi, theme).mt(px(2.)))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .flex_1()
                             .min_w_0()
+                            .gap(px(2.))
                             .child(
                                 div()
                                     .text_sm()
+                                    .line_height(px(20.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(option.label.clone()),
                             )
@@ -1165,13 +1412,17 @@ impl Composer {
                                     && option.description != option.label)
                                     .then(|| {
                                         div()
-                                            .text_xs()
+                                            .text_size(px(11.))
+                                            .line_height(px(16.))
                                             .text_color(theme.secondary_label)
                                             .child(option.description.clone())
                                     }),
                             ),
                     )
-                    .child(kbd(&(number + 1).to_string(), theme)),
+                    .child(crate::settings::widgets::kbd(
+                        (number + 1).to_string(),
+                        theme,
+                    )),
             );
         }
         banner.child(options).into_any_element()
@@ -1179,8 +1430,6 @@ impl Composer {
 
     /// The composer banner for a connection that is down (`useSystemComposerBanners`): "is
     /// reconnecting" after a grace period, "is offline" once the client gave up.
-    /// The environment notice (`useSystemComposerBanners`), as a `ComposerBanner.Attachment`:
-    /// inset 1.375rem from the card's sides and tucked 17px under its top edge.
     fn connection_banner(&self, theme: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
         let session = self.session.read(cx);
         let label = session
@@ -1197,81 +1446,72 @@ impl Composer {
         // `ConnectionDiagnosisHeadline` for a direct server that stopped answering.
         let description = format!("T3 Code on {label} did not answer");
         let hover = theme.accent;
-        let surface = mix(theme.card, theme.background, 0.8);
+        let surface = theme.composer;
         Some(
-            div()
-                .relative()
-                .mx(px(22.))
-                .mb(px(-17.))
-                .px_1()
-                .pt(px(5.))
-                .pb(px(5. + 17.))
-                .rounded_t(px(16.))
-                .border_1()
-                .border_color(theme.warning.opacity(0.28))
-                .bg(mix(theme.warning, surface, 0.08))
-                .text_xs()
-                .line_height(px(16.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .min_h(px(24.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .justify_center()
-                                .w(px(24.))
-                                .child(icon("wifi-off", px(12.), theme.muted_foreground)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                .whitespace_nowrap()
-                                .line_height(px(24.))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.foreground)
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_color(theme.muted_foreground)
-                                        .child(description),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("reconnect")
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .h(px(24.))
-                                .px(px(7.))
-                                .rounded(RADIUS)
-                                .rounded_tr(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.foreground)
-                                .cursor_pointer()
-                                .hover(move |style| style.bg(hover))
-                                .child(action)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.session.update(cx, Session::retry);
-                                })),
-                        ),
-                )
-                .into_any_element(),
+            banner(
+                theme.warning.opacity(0.28),
+                mix(theme.warning, surface, 0.08),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .min_h(px(24.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .w(px(24.))
+                            .child(icon("wifi-off", px(12.), theme.muted_foreground)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .whitespace_nowrap()
+                            .line_height(px(24.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(theme.muted_foreground)
+                                    .child(description),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("reconnect")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .h(px(24.))
+                            .px(px(7.))
+                            .rounded(RADIUS)
+                            .rounded_tr(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .child(action)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.session.update(cx, Session::retry);
+                            })),
+                    ),
+            )
+            .into_any_element(),
         )
     }
 
@@ -1612,6 +1852,7 @@ impl Composer {
             .bg(theme.popover)
             .overflow_hidden()
             .shadow_lg()
+            .map(crate::ui::css_blur)
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.picker_open = false;
                 cx.notify();
@@ -1700,13 +1941,12 @@ fn chosen_effort(selection: &ModelSelection) -> Option<String> {
 }
 
 /// A radio dot, or a checkbox for a multi-select question.
-fn radio(selected: bool, multi: bool, theme: &Theme) -> AnyElement {
+pub fn radio(selected: bool, multi: bool, theme: &Theme) -> gpui_kit::Div {
     div()
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
-        .mt(px(2.))
         .size(px(16.))
         .when_else(multi, |mark| mark.rounded(px(4.)), Styled::rounded_full)
         .border_1()
@@ -1727,39 +1967,24 @@ fn radio(selected: bool, multi: bool, theme: &Theme) -> AnyElement {
                     .into_any_element()
             }
         }))
-        .into_any_element()
 }
 
-/// `color-mix(in srgb, a <amount>, b)`.
-pub fn mix(a: gpui_kit::Hsla, b: gpui_kit::Hsla, amount: f32) -> gpui_kit::Hsla {
-    let (a, b) = (a.to_rgb(), b.to_rgb());
-    let channel = |x: f32, y: f32| x * amount + y * (1. - amount);
-    gpui_kit::Rgba {
-        r: channel(a.r, b.r),
-        g: channel(a.g, b.g),
-        b: channel(a.b, b.b),
-        a: 1.,
-    }
-    .into()
-}
-
-fn kbd(text: &str, theme: &Theme) -> AnyElement {
+/// `ComposerBanner.Attachment`: inset 1.375rem from the card's sides and tucked 17px under its
+/// top edge.
+fn banner(border: gpui_kit::Hsla, surface: gpui_kit::Hsla) -> gpui_kit::Div {
     div()
-        .flex_none()
-        .min_w(px(20.))
-        .h(px(20.))
-        .flex()
-        .items_center()
-        .justify_center()
+        .relative()
+        .mx(px(22.))
+        .mb(px(-17.))
         .px_1()
-        .rounded(px(4.))
-        .bg(theme.muted)
+        .pt(px(5.))
+        .pb(px(5. + 17.))
+        .rounded_t(px(16.))
         .border_1()
-        .border_color(theme.border)
+        .border_color(border)
+        .bg(surface)
         .text_xs()
-        .text_color(theme.muted_foreground)
-        .child(text.to_owned())
-        .into_any_element()
+        .line_height(px(16.))
 }
 
 fn ghost_icon_button(
@@ -1771,6 +1996,7 @@ fn ghost_icon_button(
     div()
         .id(id)
         .flex()
+        .flex_none()
         .items_center()
         .justify_center()
         .size(px(28.))
@@ -1780,14 +2006,15 @@ fn ghost_icon_button(
 }
 
 /// Stop; inert while the stop it already sent lands (`stopPhase` "pending").
-fn stop_button(theme: &Theme, stopping: bool, cx: &Context<Composer>) -> AnyElement {
+fn stop_button(theme: &Theme, size: f32, stopping: bool, cx: &Context<Composer>) -> AnyElement {
     let destructive = theme.destructive;
     div()
         .id("stop")
         .flex()
+        .flex_none()
         .items_center()
         .justify_center()
-        .size(px(32.))
+        .size(px(size))
         .rounded_full()
         .bg(destructive.opacity(0.9))
         .when_else(
@@ -1828,7 +2055,8 @@ impl Render for Composer {
         self.sync_question(window, cx);
         self.typed_answer(cx);
         let question = self.active_question(cx);
-        let placeholder = if let Some((_, questions, index)) = &question {
+        let mut dictation = !self.pending_approval(cx);
+        let placeholder = if let Some((request_id, questions, index)) = &question {
             let active = &questions[*index];
             let has_options = !active.options.is_empty();
             let chosen = self
@@ -1841,6 +2069,7 @@ impl Render for Composer {
                 .get("allowCustomAnswer")
                 .and_then(serde_json::Value::as_bool)
                 != Some(false);
+            dictation = typed_allowed && !self.session.read(cx).responding.contains(request_id);
             match (has_options, chosen, typed_allowed) {
                 (false, _, _) => QUESTION_PLACEHOLDER,
                 (true, false, _) | (true, true, false) => CHOOSE_PLACEHOLDER,
@@ -1860,7 +2089,8 @@ impl Render for Composer {
         let running = self.is_running(cx);
         let stopping = session.is_interrupting(cx);
         let can_send = session.can_send() && !session.thread.read(cx).busy;
-        let has_text = !self.input.read(cx).value().trim().is_empty();
+        let has_text =
+            !self.input.read(cx).value().trim().is_empty() || !self.attached(cx).is_empty();
         let selection = self.effective_model(cx);
         let catalog = selection
             .as_ref()
@@ -1879,6 +2109,7 @@ impl Render for Composer {
             let responding = session.responding.contains(request_id);
             let ready = !responding
                 && can_send
+                && self.answers_ready(request_id)
                 && if last {
                     build_answers(questions, &self.drafts).is_some()
                 } else {
@@ -1894,49 +2125,62 @@ impl Render for Composer {
                 "Next"
             };
             let hover = theme.primary_hover;
+            // `disabled:opacity-64` fades the pill as one picture.
+            let surface = theme.composer;
+            let faded = |color: gpui_kit::Hsla| surface.blend(color.opacity(0.64));
             div()
                 .id("submit-answer")
                 .flex()
+                .flex_none()
                 .items_center()
                 .h(px(28.))
                 .px_3()
                 .rounded_full()
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
-                .bg(theme.primary)
-                .text_color(theme.primary_foreground)
-                .when_else(
-                    ready,
-                    |pill| pill.cursor_pointer().hover(move |style| style.bg(hover)),
-                    |pill| pill.opacity(0.5),
-                )
+                .map(|pill| {
+                    if ready {
+                        pill.bg(theme.primary)
+                            .text_color(theme.primary_foreground)
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                    } else {
+                        pill.bg(faded(theme.primary))
+                            .text_color(faded(theme.primary_foreground))
+                    }
+                })
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
                 .child(label)
                 .into_any_element()
         } else if running && !has_text {
-            stop_button(&theme, stopping, cx)
+            stop_button(&theme, 32., stopping, cx)
         } else {
             let hover = theme.primary_hover;
             div()
                 .id("send")
                 .flex()
+                .flex_none()
                 .items_center()
                 .justify_center()
                 .size(px(32.))
                 .rounded_full()
-                .bg(theme.primary)
-                .when_else(
-                    has_text && can_send,
-                    |button| button.cursor_pointer().hover(move |style| style.bg(hover)),
-                    // `disabled:opacity-64`.
-                    |button| button.opacity(0.64),
-                )
+                .map(|button| {
+                    // `bg-message-action`, and `disabled:bg-foreground/12`.
+                    let (bg, ink) = if has_text && can_send {
+                        (theme.primary, theme.primary_foreground)
+                    } else {
+                        (theme.foreground.opacity(0.12), theme.muted_foreground)
+                    };
+                    button.bg(bg).child(icon("composer-send", px(14.), ink))
+                })
+                .when(has_text && can_send, |button| {
+                    button.cursor_pointer().hover(move |style| style.bg(hover))
+                })
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
-                .child(icon("arrow-up", px(14.), theme.primary_foreground))
                 .into_any_element()
         };
         // A question keeps the stop button beside its submit pill, and Previous before it.
-        let stop = (question.is_some() && running).then(|| stop_button(&theme, stopping, cx));
+        let stop = (question.is_some() && running).then(|| stop_button(&theme, 28., stopping, cx));
         let previous = question
             .as_ref()
             .is_some_and(|(_, _, index)| *index > 0)
@@ -1945,17 +2189,18 @@ impl Render for Composer {
                 div()
                     .id("previous-question")
                     .flex()
+                    .flex_none()
                     .items_center()
-                    .h(px(28.))
-                    .px_3()
-                    .mr_2()
+                    .justify_center()
+                    .size(px(28.))
+                    .mr(px(6.))
                     .rounded(RADIUS)
                     .border_1()
                     .border_color(theme.input)
-                    .text_sm()
+                    .bg(crate::settings::widgets::outline_bg(&theme))
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
-                    .child("Previous")
+                    .child(icon("chevron-left", px(14.), theme.foreground))
                     .on_click(cx.listener(|this, _, window, cx| {
                         let index = this.question_index.saturating_sub(1);
                         this.show_question(index, window, cx);
@@ -1987,6 +2232,16 @@ impl Render for Composer {
                     .map_or_else(|| "No model".into(), |s| s.model.clone()),
                 None,
             ),
+        };
+        // `resolveRestingComposerControlsLayout`: the permissions chip drops its label first.
+        let labels = {
+            // Medium weight runs about 2% wider than what is measured.
+            let text = |text: &str| f32::from(crate::ui::text_width(text, px(14.), window)) * 1.02;
+            let effort = effort_label.as_ref().map_or(0., |label| 4. + text(label));
+            let model = 40. + text(&model_name).min(224.) + effort;
+            let submit = if question.is_some() { 105. } else { 32. };
+            let row = self.width.min(f32::from(CONTENT_MAX_WIDTH)) - 18.;
+            model + 40. + text("Supervised") + 8. + 28. + 8. + 36. + submit <= row
         };
         let picker_trigger =
             div()
@@ -2029,58 +2284,36 @@ impl Render for Composer {
             .flex_col()
             .rounded(RADIUS_2XL)
             .border_1()
-            .border_color(if theme.is_dark() {
-                theme.foreground.opacity(0.05)
-            } else {
-                theme.foreground.opacity(0.08)
-            })
-            // The web card is `--chat-composer-glass-surface` at 80% over a blurred
-            // backdrop; without backdrop blur, the same tone mixed over the canvas.
-            .bg(mix(theme.card, theme.background, 0.8))
-            .when(theme.shadow, Styled::shadow_sm)
+            .border_color(theme.composer_border)
+            .bg(theme.composer)
+            .shadow(crate::settings::widgets::shadow_xs(&theme))
             .child(
                 // `px-4 pt-4 pb-2` around the editor; the textarea's own inset (4px at its
                 // smallest size) is taken out of the horizontal padding.
                 // The editor lays its placeholder out on one line; the web's wraps, so it is
                 // drawn here, under the empty editor.
                 div()
-                    .relative()
                     .px(px(12.))
                     .pt_4()
                     .pb_2()
                     .text_sm()
-                    .when(self.input.read(cx).value().is_empty(), |editor| {
-                        editor.child(
-                            div()
-                                .absolute()
-                                .top(PLACEHOLDER_TOP)
-                                .left(px(16.))
-                                .right(px(16.))
-                                .line_height(BODY_LINE)
-                                .text_color(theme.muted_foreground)
-                                .child(self.placeholder),
-                        )
-                    })
+                    .children(self.attachment_strip(&theme, cx))
                     .child(
-                        Textarea::new(&self.input)
-                            .token({
-                                let session = self.session.clone();
-                                move |token, _, cx| {
-                                    let label = token.token().label().to_string();
-                                    let Some(chip) =
-                                        crate::chips::Chip::from_id(token.token().id())
-                                    else {
-                                        return div().child(label).into_any_element();
-                                    };
-                                    let palette = crate::ui::theme(cx).clone();
-                                    crate::chips::render(&chip, &label, session.read(cx), &palette)
-                                }
+                        div()
+                            .relative()
+                            .when(self.input.read(cx).value().is_empty(), |editor| {
+                                editor.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left(px(4.))
+                                        .right(px(4.))
+                                        .line_height(BODY_LINE)
+                                        .text_color(theme.muted_foreground)
+                                        .child(self.placeholder),
+                                )
                             })
-                            .appearance(false)
-                            .bordered(false)
-                            .xsmall()
-                            .text_sm()
-                            .line_height(BODY_LINE),
+                            .child(self.editor(cx)),
                     ),
             )
             .child(
@@ -2089,47 +2322,51 @@ impl Render for Composer {
                     .items_center()
                     .px_2()
                     .pb_2()
-                    // No attach button: the server advertises no file attachments, and the
-                    // web composer hides it then too (`showComposerAttachAction`).
+                    .when(question.is_some(), Styled::pt_2)
+                    .children(self.attach_button(&theme, cx))
                     .child(div().flex_1())
-                    .child(
-                        div()
-                            .relative()
-                            .child(picker_trigger)
-                            .children(self.picker_open.then(|| {
-                                deferred(
-                                    div()
-                                        .absolute()
-                                        .bottom(px(32.))
-                                        .right_0()
-                                        .child(self.model_picker(&theme, window, cx)),
-                                )
-                                .with_priority(1)
-                            })),
-                    )
+                    .child(div().relative().min_w_0().child(picker_trigger).children(
+                        self.picker_open.then(|| {
+                            deferred(
+                                div()
+                                    .absolute()
+                                    .bottom(px(32.))
+                                    .right_0()
+                                    .child(self.model_picker(&theme, window, cx)),
+                            )
+                            .with_priority(1)
+                        }),
+                    ))
                     .when(supervised, |row| {
                         row.child(
                             div()
                                 .flex()
+                                .flex_none()
                                 .items_center()
                                 .gap(px(6.))
                                 .h(px(28.))
-                                .px_2()
+                                .ml(px(3.))
+                                .pl(px(6.))
+                                .pr(px(9.))
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.foreground.opacity(0.8))
-                                .child(icon("lock", px(16.), theme.muted_foreground))
-                                .child("Supervised"),
+                                .child(icon("lock", px(16.), theme.foreground.opacity(0.8)))
+                                .when(labels, |chip| chip.child("Supervised")),
                         )
                     })
                     .child(div().w(px(8.)))
-                    .child(ghost_icon_button("voice", "mic", &theme))
-                    .child(div().w(px(8.)))
                     .children(previous)
+                    .child(
+                        ghost_icon_button("voice", "mic", &theme)
+                            .when(!dictation, |button| button.opacity(0.64)),
+                    )
+                    .child(div().w(px(if question.is_some() { 6. } else { 8. })))
                     .child(primary)
                     .children(stop.map(|stop| div().ml(px(6.)).child(stop))),
             );
 
+        let this = cx.entity();
         div()
             .relative()
             .flex()
@@ -2139,7 +2376,20 @@ impl Render for Composer {
             .pb(px(20.))
             .child(
                 gpui_kit::canvas(
-                    |bounds, _, _| HEIGHT.set(f32::from(bounds.size.height)),
+                    move |bounds, _, cx| {
+                        HEIGHT.set(f32::from(bounds.size.height));
+                        // Its own padding is 48px on each side.
+                        let width = f32::from(bounds.size.width) - 96.;
+                        if this.read(cx).width != width {
+                            let this = this.clone();
+                            cx.defer(move |cx| {
+                                this.update(cx, |this, cx| {
+                                    this.width = width;
+                                    cx.notify();
+                                });
+                            });
+                        }
+                    },
                     |_, _, _, _| {},
                 )
                 .absolute()
@@ -2152,6 +2402,10 @@ impl Render for Composer {
                     .w_full()
                     .max_w(CONTENT_MAX_WIDTH)
                     .children(self.connection_banner(&theme, cx))
+                    .children(self.held_banner(cx).map(|label| {
+                        banner(theme.border, theme.composer)
+                            .child(attachments::held_row(label, &theme, cx))
+                    }))
                     .children(notice.map(|notice| {
                         div()
                             .mb_2()
@@ -2163,8 +2417,8 @@ impl Render for Composer {
                             .text_color(theme.error_foreground)
                             .child(notice)
                     }))
-                    .children(question.as_ref().map(|(_, questions, index)| {
-                        self.question_banner(questions, *index, &theme, cx)
+                    .children(question.as_ref().map(|(request, questions, index)| {
+                        self.question_banner(request, questions, *index, &theme, cx)
                     }))
                     .child(
                         div()

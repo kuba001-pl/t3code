@@ -2,7 +2,6 @@
 //! with its decision, and the keys that work it.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
 
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -14,13 +13,17 @@ use gpui_kit::{
     deferred, div, px, uniform_list,
 };
 use serde_json::{Value, json};
+use t3_client::t3_protocol::common::ThreadId;
 
 use super::model::{self, Ask, Choice, Detail, InboxRow, Node, Snapshot, Subject, Tone};
 use super::{WorkflowsEvent, WorkflowsView};
+use crate::issues::IssuesView;
+use crate::pr_detail::PrDetail;
 use crate::settings::widgets::{
     fade, field, field_bg, focus_ring, ghost_button, kbd, outline_button, select_trigger, shadow_xs,
 };
 use crate::theme::{RADIUS, Theme};
+use crate::thread_pane::ThreadPane;
 use crate::time;
 use crate::ui::icon;
 
@@ -34,6 +37,17 @@ enum Picker {
     Workflow,
     Kind,
     Order,
+}
+
+/// `WorkflowPaneTab`: an agent's thread or one of the run's references, in the app's own view.
+#[derive(Clone)]
+struct Linked {
+    /// A thread by its id, a reference by [`Subject::id`].
+    id: String,
+    /// Null for a thread opened from its step.
+    reference: Option<Subject>,
+    view: Option<gpui_kit::AnyView>,
+    thread: Option<Entity<ThreadPane>>,
 }
 
 pub(super) struct Runs {
@@ -51,7 +65,7 @@ pub(super) struct Runs {
     /// The picked question's run shows in place of the question.
     pub(super) run_open: bool,
     /// The linked item shown over the detail.
-    linked: Option<(Subject, Option<Entity<crate::pr_detail::PrDetail>>)>,
+    linked: Option<Linked>,
     answered: Vec<(InboxRow, String)>,
     pending: HashMap<String, String>,
     errors: HashMap<String, String>,
@@ -71,6 +85,8 @@ pub(super) struct Runs {
     layer_scroll: ScrollHandle,
     detail_scroll: ScrollHandle,
     scrolled_to: Option<String>,
+    /// The pause card that was brought into view (`revealOnMount`).
+    revealed: std::rc::Rc<std::cell::RefCell<Option<String>>>,
     claimed: bool,
     picks: usize,
     tick: Option<(bool, Task<()>)>,
@@ -102,6 +118,8 @@ enum Area {
     List,
     Layer,
     Field,
+    /// The composer of an agent's thread: its keys alone.
+    Widget,
     Page,
 }
 
@@ -337,6 +355,7 @@ impl Runs {
             layer_scroll: ScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
             scrolled_to: None,
+            revealed: Default::default(),
             claimed: false,
             picks: 0,
             tick: None,
@@ -573,6 +592,13 @@ impl Runs {
             .any(|handle| handle.is_focused(window))
         {
             Area::Field
+        } else if self
+            .linked
+            .as_ref()
+            .and_then(|linked| linked.thread.as_ref())
+            .is_some_and(|pane| pane.read(cx).is_typing(window, cx))
+        {
+            Area::Widget
         } else if self.layer_focus.contains_focused(window, cx) {
             Area::Layer
         } else if self.list_focus.contains_focused(window, cx) {
@@ -646,6 +672,7 @@ impl WorkflowsView {
         let moved = row.as_ref().map(|row| &row.key) != self.runs.picked.as_ref().map(|r| &r.key);
         if moved {
             self.runs.linked = None;
+            self.runs.revealed.take();
             let reads_run = self.runs.run_open || row.as_ref().is_some_and(|row| row.ask.is_none());
             if !reads_run {
                 self.stop_reading_layer(window, cx);
@@ -661,8 +688,9 @@ impl WorkflowsView {
     }
 
     /// Shows another run, such as the one a run was started by.
-    pub(super) fn open_run(&mut self, run_id: String, cx: &mut Context<Self>) {
+    pub fn open_run(&mut self, run_id: String, cx: &mut Context<Self>) {
         self.runs.named = Some(run_id);
+        self.runs.revealed.take();
         self.runs.linked = None;
         self.runs.run_open = false;
         self.runs.layer_scroll.set_offset(Default::default());
@@ -681,48 +709,119 @@ impl WorkflowsView {
         }
         if let Some(thread) = reference.thread_id() {
             let thread = thread.to_owned();
-            self.session
-                .update(cx, |session, cx| session.select_thread(thread, cx));
+            self.show_thread(thread, Some(reference), window, cx);
             return;
         }
-        let panel = reference
-            .is_pull_request()
-            .then(|| {
-                let project = reference.address["projectId"].as_str()?.to_owned();
-                crate::pr_detail::PrRef::from_url(&project, reference.url.as_deref()?)
-            })
-            .flatten()
-            .map(|pull_request| {
-                let session = self.session.clone();
-                cx.new(|cx| {
-                    let mut panel = crate::pr_detail::PrDetail::new(
-                        session,
-                        pull_request,
-                        None,
-                        None,
-                        window,
-                        cx,
-                    );
+        let session = self.session.clone();
+        let view = if reference.is_issue() {
+            let entry = reference.issue_entry();
+            let issue = cx.new(|cx| IssuesView::single(session, entry, window, cx));
+            Some(issue.into())
+        } else {
+            reference.pull_request().map(|pull_request| {
+                let panel = cx.new(|cx| {
+                    let mut panel = PrDetail::new(session, pull_request, None, None, window, cx);
                     panel.embedded = true;
                     panel
-                })
-            });
-        self.runs.linked = Some((reference, panel));
+                });
+                panel.into()
+            })
+        };
+        self.runs.linked = Some(Linked {
+            id: reference.id(),
+            reference: Some(reference),
+            view,
+            thread: None,
+        });
+        window.focus(&self.runs.layer_focus.clone(), cx);
+        cx.notify();
+    }
+
+    /// An agent's thread beside its run; asking for the shown one closes it.
+    pub(super) fn open_agent(
+        &mut self,
+        thread: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shows_agent(&thread) {
+            self.close_linked(window, cx);
+        } else {
+            self.show_thread(thread, None, window, cx);
+        }
+    }
+
+    fn show_thread(
+        &mut self,
+        thread: ThreadId,
+        reference: Option<Subject>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = self.session.clone();
+        let pane = cx.new(|cx| ThreadPane::new(session, thread.clone(), window, cx));
+        self.runs.linked = Some(Linked {
+            id: thread,
+            reference,
+            view: Some(pane.clone().into()),
+            thread: Some(pane),
+        });
         window.focus(&self.runs.layer_focus.clone(), cx);
         cx.notify();
     }
 
     pub(super) fn is_linked(&self, reference: &Subject) -> bool {
+        self.runs.linked.as_ref().is_some_and(|open| {
+            open.id == reference.id() || reference.thread_id() == Some(open.id.as_str())
+        })
+    }
+
+    pub(super) fn shows_agent(&self, thread: &ThreadId) -> bool {
         self.runs
             .linked
             .as_ref()
-            .is_some_and(|(open, _)| open.id() == reference.id())
+            .is_some_and(|open| open.id == *thread)
     }
 
     fn close_linked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.runs.linked = None;
         self.stop_reading_layer(window, cx);
         cx.notify();
+    }
+
+    /// Scrolls the run so that what is drawn under this is in view when the run opens
+    /// (`scrollIntoView({ block: "nearest" })`).
+    pub(super) fn reveal(&self, card: String, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let scroll = self.runs.layer_scroll.clone();
+        let revealed = self.runs.revealed.clone();
+        let view = cx.entity().downgrade();
+        gpui_kit::canvas(
+            move |bounds, _, cx| {
+                let port = scroll.bounds();
+                if port.size.height <= px(0.) || revealed.borrow().as_ref() == Some(&card) {
+                    return;
+                }
+                *revealed.borrow_mut() = Some(card);
+                let above = bounds.top() - port.top();
+                let below = bounds.bottom() - port.bottom();
+                let taller = bounds.size.height > port.size.height;
+                let by = match (above < px(0.), below > px(0.)) {
+                    (true, false) if taller => below,
+                    (true, false) => above,
+                    (false, true) if taller => above,
+                    (false, true) => below,
+                    _ => return,
+                };
+                let offset = scroll.offset();
+                scroll.set_offset(gpui_kit::point(offset.x, offset.y - by));
+                cx.defer(move |cx| {
+                    let _ = view.update(cx, |_, cx| cx.notify());
+                });
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .size_full()
     }
 
     fn toggle_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -874,6 +973,9 @@ impl WorkflowsView {
             return;
         }
         let list = self.runs.list_focus.clone();
+        if area == Area::Widget {
+            return;
+        }
         if area == Area::Field {
             let filtering = self
                 .runs
@@ -1024,10 +1126,9 @@ impl WorkflowsView {
             return;
         }
         let every = if live { 1_000 } else { 60_000 };
-        let wait = every - time::now_ms().rem_euclid(every);
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(wait as u64 + 1))
+                .timer(time::until_next(every))
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.runs.tick = None;
@@ -1623,7 +1724,7 @@ impl WorkflowsView {
             .runs
             .linked
             .clone()
-            .map(|(reference, panel)| self.linked_viewer(&reference, panel, row, theme, cx));
+            .map(|linked| self.linked_viewer(linked, row, theme, cx));
         let node = shown.node(&row.run_id);
         let run_shown = row.ask.is_none() || self.runs.run_open;
         let feed = run_shown.then(|| match node {
@@ -1853,8 +1954,7 @@ impl WorkflowsView {
     /// `LinkedViewer`: a linked item over what it belongs to, with the way back above it.
     fn linked_viewer(
         &self,
-        reference: &Subject,
-        panel: Option<Entity<crate::pr_detail::PrDetail>>,
+        linked: Linked,
         row: &InboxRow,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -1864,10 +1964,15 @@ impl WorkflowsView {
         } else {
             "Back to question"
         };
-        let url = reference.url.clone();
-        let body = match panel {
-            Some(panel) => panel.into_any_element(),
-            None => super::feed::reference_card(reference, theme),
+        let page = linked.reference.clone().filter(Subject::has_page);
+        let url = linked
+            .reference
+            .as_ref()
+            .and_then(|reference| reference.url.clone());
+        let body = match (linked.view, &linked.reference) {
+            (Some(view), _) => view.into_any_element(),
+            (None, Some(reference)) => super::feed::reference_card(reference, theme),
+            (None, None) => div().into_any_element(),
         };
         div()
             .id("workflow-linked")
@@ -1899,6 +2004,13 @@ impl WorkflowsView {
                         .on_click(cx.listener(|this, _, window, cx| this.close_linked(window, cx))),
                     )
                     .child(div().flex_1())
+                    .children(page.map(|reference| {
+                        ghost_button("workflow-linked-page", Some("maximize-2"), None, 24., theme)
+                            .tooltip(crate::ui::tip("Open on its own page"))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(WorkflowsEvent::OpenPage(reference.clone()));
+                            }))
+                    }))
                     .children(url.map(|url| {
                         ghost_button(
                             "workflow-linked-web",
@@ -2174,6 +2286,7 @@ impl WorkflowsView {
                 ]);
             }
             Area::Field => hints.push((&["Esc"], "back to the list")),
+            Area::Widget => {}
             Area::Page => hints.push((&["J", "K"], "move")),
             Area::List => {
                 hints.push((&["J", "K"], "move"));
@@ -2205,6 +2318,8 @@ impl WorkflowsView {
             .border_color(theme.border)
             .px_3()
             .py(px(6.))
+            // One row of `Kbd`s, kept while no key applies so the page above does not jump.
+            .min_h(px(33.))
             .children(hints.into_iter().map(|(keys, label)| {
                 div()
                     .flex()

@@ -3,6 +3,8 @@
 mod activity;
 mod add_project;
 mod assets;
+mod attachment_view;
+mod attachments;
 #[cfg(automation)]
 mod automation;
 mod branch_toolbar;
@@ -31,6 +33,7 @@ mod issues;
 mod keybindings;
 mod mentions;
 mod menu;
+mod message_footer;
 mod model_name;
 mod open_vsx;
 mod palette;
@@ -41,8 +44,10 @@ mod qr;
 mod reactions;
 mod right_panel;
 mod saved_views;
+mod sent_attachments;
 mod session;
 mod settings;
+mod side_chat;
 mod sidebar;
 mod snooze;
 mod standalone;
@@ -53,8 +58,12 @@ mod theme_add;
 mod theme_editor;
 mod theme_import;
 mod theme_palette;
+mod thread_groups;
 mod thread_list;
 mod thread_menu;
+mod thread_move;
+mod thread_order;
+mod thread_pane;
 mod thread_view;
 mod time;
 mod timeline;
@@ -107,16 +116,20 @@ pub fn theme_half(appearance: Appearance, cx: &mut App) -> Option<String> {
 }
 
 pub fn set_appearance(appearance: Appearance, cx: &mut App) {
+    let mut syntax = None;
     let theme = theme_half(appearance, cx)
         .and_then(|id| {
             Theme::named(&id, appearance).or_else(|| {
                 let saved = theme_palette::definition(&id, cx)?;
                 let roles = theme_palette::colors_for(&saved, appearance)?;
+                syntax = saved["syntax"]
+                    .get(theme_palette::mode_key(appearance))
+                    .cloned();
                 Some(Theme::from_roles(&roles, appearance))
             })
         })
         .unwrap_or_else(|| Theme::new(appearance));
-    theme.apply_to_components(cx);
+    theme.apply_to_components(syntax.as_ref(), cx);
     cx.set_global(theme);
     cx.refresh_windows();
 }

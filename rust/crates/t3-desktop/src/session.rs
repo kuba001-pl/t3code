@@ -19,8 +19,8 @@ use t3_client::t3_protocol::commands::{
     WorkspaceStrategy,
 };
 use t3_client::t3_protocol::common::{
-    ApprovalDecision, CreationSource, InteractionMode, ModelSelection, ProjectId, RunId,
-    RuntimeMode, ThreadId, new_id,
+    ApprovalDecision, ChatAttachment, CreationSource, InteractionMode, ModelSelection, ProjectId,
+    RunId, RuntimeMode, ThreadId, new_id,
 };
 use t3_client::t3_protocol::config::{ServerConfigEvent, ServerProvider};
 use t3_client::t3_protocol::http::parse_pairing_url;
@@ -34,8 +34,13 @@ use t3_client::{
 use tokio::sync::watch;
 use url::Url;
 
+mod hosted;
+pub mod side_chat;
+
+use crate::attachments::Attachment;
 use crate::bridge::{self, Batch, Pump};
 use crate::credentials::{self, SavedServer};
+use crate::thread_list::Group;
 use crate::timeline::{self, Row, Timeline};
 
 /// The web app waits this long before it calls a dropped socket "reconnecting".
@@ -74,11 +79,37 @@ pub enum Selection {
 /// Emitted when the open thread changes, so the composer can reset.
 pub struct SelectionChanged;
 
-/// A send failed after the composer cleared its text: put `text` back if the user is still on
+/// A message from the composer. `text` is what the user typed, which can be nothing when there
+/// are attachments.
+#[derive(Clone)]
+pub struct Outgoing {
+    pub text: String,
+    pub context: Option<Value>,
+    pub attachments: Vec<Attachment>,
+}
+
+impl Outgoing {
+    fn body(&self) -> String {
+        if self.text.is_empty() {
+            crate::attachments::BOOTSTRAP_PROMPT.into()
+        } else {
+            self.text.clone()
+        }
+    }
+
+    fn wire(&self) -> Vec<ChatAttachment> {
+        self.attachments
+            .iter()
+            .filter_map(Attachment::wire)
+            .collect()
+    }
+}
+
+/// A send failed after the composer cleared its text: put `message` back into the draft of
 /// `selection`.
 pub struct DraftRestored {
     pub selection: Selection,
-    pub text: String,
+    pub message: Outgoing,
 }
 
 /// The app's session, for renderers that have only `App` (message chips).
@@ -96,6 +127,8 @@ impl gpui_kit::Global for SessionHandle {}
 pub struct Session {
     pub connection: Connection,
     pub server_url: Option<SharedString>,
+    /// The main session, when this one shows a thread beside it ([`Session::hosted`]).
+    host: Option<Entity<Session>>,
     client: Option<Client>,
     /// The server origin and bearer token, for HTTP and WebSocket media (device frames).
     media: Option<(Url, String)>,
@@ -130,6 +163,8 @@ pub struct Session {
     pub undo_claims_shortcut: bool,
     /// The worktree (if any) and branch the next draft starts on, taken by the branch toolbar.
     pub draft_seed: Option<(Option<String>, String)>,
+    /// The thread group the open draft's thread joins ("New thread in group").
+    pub draft_group: Option<Group>,
     pub shell: ShellState,
     /// Bumped whenever `shell` changes, so views can skip unrelated notifications.
     pub shell_version: u64,
@@ -159,6 +194,7 @@ pub struct Session {
     /// The thread whose "opened" visit waits for its shell row, and the last visit sent.
     open_visit: Option<ThreadId>,
     last_visit: Option<(ThreadId, String)>,
+    side_chat: Option<side_chat::Starting>,
     /// Dropped on disconnect, which ends commands still waiting for a reconnect to re-send.
     epoch: watch::Sender<()>,
     /// Connection-lifetime work; dropping it unsubscribes.
@@ -199,8 +235,13 @@ pub struct OpenPullRequest {
 
 impl EventEmitter<OpenPullRequest> for Session {}
 
-/// A snooze menu's "Custom…": the workspace opens the custom snooze dialog for this thread.
-pub struct RequestCustomSnooze(pub ThreadId);
+/// A thread's "Open run": the workspace shows the workflow run the thread is a step of.
+pub struct OpenWorkflowRun(pub String);
+
+impl EventEmitter<OpenWorkflowRun> for Session {}
+
+/// A snooze menu's "Custom…": the workspace opens the custom snooze dialog for these threads.
+pub struct RequestCustomSnooze(pub Vec<ThreadId>);
 
 impl EventEmitter<RequestCustomSnooze> for Session {}
 
@@ -209,24 +250,71 @@ pub struct RequestGuestShare(pub ThreadId);
 
 impl EventEmitter<RequestGuestShare> for Session {}
 
-/// Asks before a thread is deleted (`confirmThreadDelete` defaults on).
-pub struct RequestDeleteThread(pub ThreadId);
+/// Opens the dialog that adds a thread to a group, or edits a group.
+pub struct RequestThreadGroup(pub crate::thread_groups::Request);
 
-impl EventEmitter<RequestDeleteThread> for Session {}
+impl EventEmitter<RequestThreadGroup> for Session {}
+
+/// Opens "Move thread to project" (`openThreadWorkspaceDialog`).
+pub struct RequestThreadMove(pub ThreadId);
+
+impl EventEmitter<RequestThreadMove> for Session {}
+
+/// Opens "Continue on another machine" (`openThreadHandoffDialog`).
+pub struct RequestThreadHandoff(pub ThreadId);
+
+impl EventEmitter<RequestThreadHandoff> for Session {}
+
+#[derive(Clone, Copy)]
+pub enum ThreadExit {
+    Unpin,
+    Archive,
+    Delete,
+}
+
+/// Unpins, archives or deletes threads, after asking when the matching `confirmThread*`
+/// setting is on. `group` names the group they were picked through.
+pub struct RequestThreadExit {
+    pub exit: ThreadExit,
+    pub group: Option<String>,
+    pub threads: Vec<ThreadId>,
+}
+
+impl RequestThreadExit {
+    pub fn one(exit: ThreadExit, thread: ThreadId) -> Self {
+        Self {
+            exit,
+            group: None,
+            threads: vec![thread],
+        }
+    }
+}
+
+impl EventEmitter<RequestThreadExit> for Session {}
 
 impl EventEmitter<SelectionChanged> for Session {}
 impl EventEmitter<OpenAddProject> for Session {}
 impl EventEmitter<DraftRestored> for Session {}
+impl EventEmitter<crate::attachment_view::OpenAttachments> for Session {}
+impl EventEmitter<crate::attachment_view::AttachFile> for Session {}
 
 impl Session {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let thread = cx.new(|_| ThreadModel::new());
-        let mut session = Self {
+        let mut session = Self::disconnected(cx);
+        if let Some(saved) = credentials::load() {
+            session.connect(saved, cx);
+        }
+        session
+    }
+
+    fn disconnected(cx: &mut Context<Self>) -> Self {
+        Self {
             connection: Connection::Pairing {
                 error: None,
                 busy: false,
             },
             server_url: None,
+            host: None,
             client: None,
             favicon_loading: HashSet::new(),
             media: None,
@@ -245,13 +333,14 @@ impl Session {
             undo: None,
             undo_claims_shortcut: false,
             draft_seed: None,
+            draft_group: None,
             shell: ShellState::default(),
             shell_version: 0,
             config_version: 0,
             selection: Selection::None,
             draft_thread_id: new_id(),
             page: Page::Chat,
-            thread,
+            thread: cx.new(|_| ThreadModel::new()),
             draft_runtime_mode: RuntimeMode::FullAccess,
             draft_workspace: WorkspaceStrategy::Root { branch: None },
             notice: None,
@@ -261,19 +350,25 @@ impl Session {
             reconnect_timer: None,
             open_visit: None,
             last_visit: None,
+            side_chat: None,
             epoch: watch::channel(()).0,
             config_stream: None,
             shell_stream: None,
             connection_tasks: Vec::new(),
-        };
-        if let Some(saved) = credentials::load() {
-            session.connect(saved, cx);
         }
-        session
     }
 
     pub fn client(&self) -> Option<&Client> {
         self.client.as_ref()
+    }
+
+    /// Whether the server runs on this computer, so it can read the paths this app sees.
+    pub fn is_local(&self) -> bool {
+        self.server_url
+            .as_ref()
+            .and_then(|url| Url::parse(url).ok())
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .is_some_and(|host| crate::settings::pages::connections::is_local_loopback(&host))
     }
 
     pub fn media(&self) -> Option<&(Url, String)> {
@@ -419,6 +514,7 @@ impl Session {
         self.reconnect_timer = None;
         self.open_visit = None;
         self.last_visit = None;
+        self.side_chat = None;
         self.thread.update(cx, ThreadModel::close);
         if self.selection != Selection::None {
             self.selection = Selection::None;
@@ -661,6 +757,7 @@ impl Session {
             }
         }
         if changed {
+            self.finish_side_chat(cx);
             self.visit_open_thread(cx);
             cx.notify();
         }
@@ -675,6 +772,17 @@ impl Session {
     }
 
     pub fn select_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        if let Some(host) = &self.host {
+            host.update(cx, |host, cx| host.select_thread(id, cx));
+            return;
+        }
+        // `resolveThreadOpenRoute`: a side chat opens as a tab of its parent.
+        let side_chat = self.shell.threads.get(&id).filter(|t| t.is_side_chat());
+        if let Some(parent) = side_chat.and_then(|t| t.lineage.parent_thread_id.clone()) {
+            self.select_thread(parent.clone(), cx);
+            cx.emit(side_chat::OpenSideChat { parent, chat: id });
+            return;
+        }
         self.open_page(Page::Chat, cx);
         if self.selection == Selection::Thread(id.clone()) {
             return;
@@ -725,15 +833,81 @@ impl Session {
     }
 
     pub fn start_draft(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
+        if let Some(host) = &self.host {
+            host.update(cx, |host, cx| host.start_draft(project_id, cx));
+            return;
+        }
         self.page = Page::Chat;
         if self.selection != Selection::Draft(project_id.clone()) {
             self.draft_thread_id = new_id();
         }
         self.selection = Selection::Draft(project_id);
+        self.draft_group = None;
         self.notice = None;
         self.thread.update(cx, ThreadModel::close);
         cx.emit(SelectionChanged);
         cx.notify();
+    }
+
+    pub fn start_draft_in_group(
+        &mut self,
+        project_id: ProjectId,
+        group: Group,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_draft(project_id, cx);
+        self.draft_group = Some(group);
+    }
+
+    /// The server's Thread groups setting (Settings → Labs).
+    pub fn thread_groups(&self) -> bool {
+        self.server_settings["threadGroupsEnabled"] == Value::Bool(true)
+    }
+
+    /// A capability the server advertises.
+    pub fn supports(&self, capability: &str) -> bool {
+        self.capabilities
+            .as_ref()
+            .and_then(|capabilities| capabilities.extra.get(capability))
+            == Some(&Value::Bool(true))
+    }
+
+    /// Moves threads into a group, or out of theirs (`useSetThreadGroups`). A thread that changed
+    /// group since keeps its newer one.
+    pub fn set_group(
+        &mut self,
+        threads: Vec<ThreadId>,
+        group: Option<Group>,
+        cx: &mut Context<Self>,
+    ) {
+        let target = group.as_ref().map_or(Value::Null, Group::wire);
+        for id in threads {
+            let Some(thread) = self.shell.threads.get(&id) else {
+                continue;
+            };
+            let expected = crate::thread_list::group(thread);
+            if expected == group {
+                continue;
+            }
+            let fields = json!({
+                "group": target,
+                "expectedGroup": expected.as_ref().map_or(Value::Null, Group::wire),
+            });
+            self.thread_command("thread.group.set", &id, fields, cx, |_, error, cx| {
+                if let Some(error) = error {
+                    // One toast however many threads failed.
+                    crate::toast::show(
+                        crate::toast::Toast::new(
+                            crate::toast::Kind::Error,
+                            "Some threads could not be updated",
+                        )
+                        .id("thread-group-failed")
+                        .description(error),
+                        cx,
+                    );
+                }
+            });
+        }
     }
 
     /// The open thread, or the thread the open draft will become.
@@ -799,9 +973,8 @@ impl Session {
     /// `false` when nothing was sent and the caller should keep the text.
     pub fn send(
         &mut self,
-        text: String,
+        message: Outgoing,
         model: Option<ModelSelection>,
-        context: Option<Value>,
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.can_send() {
@@ -821,7 +994,8 @@ impl Session {
             Selection::Thread(thread_id) => {
                 // `useComposerSend`: the model the composer shows, the title seed and the
                 // context records the prompt still references ride on every send.
-                let mut dispatch = MessageDispatch::new(thread_id, text.clone());
+                let mut dispatch = MessageDispatch::new(thread_id, message.body());
+                dispatch.attachments = message.wire();
                 dispatch.model_selection = model.or_else(|| {
                     self.thread
                         .read(cx)
@@ -829,12 +1003,15 @@ impl Session {
                         .as_ref()
                         .map(|detail| detail.thread.model_selection.clone())
                 });
-                dispatch.title_seed = Some(crate::chips::title_seed(&text));
-                if let Some(context) = context {
+                dispatch.title_seed = Some(crate::chips::title_seed(
+                    &message.text,
+                    &message.attachments,
+                ));
+                if let Some(context) = message.context.clone() {
                     dispatch.extra.insert("context".into(), context);
                 }
                 self.dispatch(Command::MessageDispatch(dispatch), cx, move |_, cx| {
-                    cx.emit(DraftRestored { selection, text });
+                    cx.emit(DraftRestored { selection, message });
                 });
                 true
             }
@@ -847,7 +1024,7 @@ impl Session {
                 if self.thread.read(cx).busy {
                     return false;
                 }
-                self.launch(project_id, text, model, context, cx);
+                self.launch(project_id, message, model, cx);
                 true
             }
             Selection::None => false,
@@ -857,18 +1034,17 @@ impl Session {
     fn launch(
         &mut self,
         project_id: ProjectId,
-        text: String,
+        message: Outgoing,
         model: ModelSelection,
-        context: Option<Value>,
         cx: &mut Context<Self>,
     ) {
         let Some(client) = self.client.clone() else {
             return;
         };
         let thread_id = self.draft_thread_id.clone();
-        let title = crate::chips::title_seed(&text);
+        let title = crate::chips::title_seed(&message.text, &message.attachments);
         let mut message_extra = Extra::new();
-        if let Some(context) = context {
+        if let Some(context) = message.context.clone() {
             message_extra.insert("context".into(), context);
         }
         let draft = Selection::Draft(project_id.clone());
@@ -885,11 +1061,17 @@ impl Session {
             workspace_strategy: self.draft_workspace.clone(),
             initial_message: Some(InitialMessage {
                 message_id: Some(new_id()),
-                text: text.clone(),
-                attachments: Vec::new(),
+                text: message.body(),
+                attachments: message.wire(),
                 extra: message_extra,
             }),
-            extra: Extra::new(),
+            extra: self
+                .draft_group
+                .as_ref()
+                .filter(|_| self.thread_groups())
+                .map(|group| ("group".to_owned(), group.wire()))
+                .into_iter()
+                .collect(),
         };
         self.thread
             .update(cx, |thread, cx| thread.set_busy(true, cx));
@@ -933,7 +1115,7 @@ impl Session {
                         this.notice = Some(error.to_string().into());
                         cx.emit(DraftRestored {
                             selection: draft,
-                            text,
+                            message,
                         });
                     }
                     None => {}
@@ -1026,6 +1208,7 @@ impl Session {
         &mut self,
         request_id: String,
         answers: Map<String, Value>,
+        attachments: Map<String, Value>,
         cx: &mut Context<Self>,
     ) {
         let Some(thread_id) = self.open_thread_id(cx) else {
@@ -1034,7 +1217,12 @@ impl Session {
         if !self.responding.insert(request_id.clone()) {
             return;
         }
-        let respond = RuntimeRequestRespond::answers(thread_id, request_id.clone(), answers);
+        let mut respond = RuntimeRequestRespond::answers(thread_id, request_id.clone(), answers);
+        if !attachments.is_empty() {
+            respond
+                .extra
+                .insert("attachmentsByQuestionId".into(), attachments.into());
+        }
         self.dispatch(
             Command::RuntimeRequestRespond(respond),
             cx,
@@ -1042,6 +1230,25 @@ impl Session {
                 this.responding.remove(&request_id);
             },
         );
+        cx.notify();
+    }
+
+    /// `thread.user-input.dismiss`: puts a question away without an answer.
+    pub fn dismiss_question(&mut self, request_id: String, cx: &mut Context<Self>) {
+        let Some(thread_id) = self.open_thread_id(cx) else {
+            return;
+        };
+        if !self.responding.insert(request_id.clone()) {
+            return;
+        }
+        let command = Command::ThreadUserInputDismiss {
+            command_id: new_id(),
+            thread_id,
+            request_id: request_id.clone(),
+        };
+        self.dispatch(command, cx, move |this, _| {
+            this.responding.remove(&request_id);
+        });
         cx.notify();
     }
 
@@ -1128,6 +1335,13 @@ impl Session {
         cx.notify();
     }
 
+    /// `discardComposerDraft`, from the thread's sidebar row.
+    pub fn discard_draft(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        if let Some(draft) = crate::composer::SavedDrafts::discard(&thread_id, cx) {
+            self.show_undo(UndoAction::Discarded { thread_id, draft }, cx);
+        }
+    }
+
     /// `undoLatestThreadAction`.
     pub fn undo_thread_action(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(notice) = self.undo.take() else {
@@ -1142,7 +1356,7 @@ impl Session {
                     "thread.unsettle",
                     thread_id,
                     json!({"reason": "user", "restoreUnsettledAt": unsettled_at}),
-                    "Failed to un-settle thread",
+                    "Failed to undo settle",
                 ),
                 UndoAction::Snoozed { thread_id } => (
                     "thread.unsnooze",
@@ -1150,6 +1364,29 @@ impl Session {
                     json!({"reason": "user"}),
                     "Failed to wake thread",
                 ),
+                UndoAction::Archived { thread_id } => (
+                    "thread.unarchive",
+                    thread_id,
+                    json!({}),
+                    "Failed to undo archive",
+                ),
+                UndoAction::Unpinned { thread_id, key } => {
+                    self.pin_at(thread_id, key, "Failed to undo unpin", cx);
+                    continue;
+                }
+                UndoAction::Discarded { thread_id, draft } => {
+                    if !crate::composer::SavedDrafts::restore(&thread_id, draft, cx) {
+                        crate::toast::show(
+                            crate::toast::Toast::new(
+                                crate::toast::Kind::Error,
+                                "Failed to restore draft",
+                            )
+                            .description("The draft has new content."),
+                            cx,
+                        );
+                    }
+                    continue;
+                }
             };
             self.thread_action(kind, thread_id, fields, failure, None, cx);
         }
@@ -1157,13 +1394,29 @@ impl Session {
         true
     }
 
-    /// Moves the open thread off a thread that is leaving the list (`planForwardNavigation`).
-    fn leave_if_open(&mut self, thread_id: &ThreadId, cx: &mut Context<Self>) {
-        if self.selection != Selection::Thread(thread_id.clone()) {
+    /// Moves off the open thread when it is among those leaving the list
+    /// (`planForwardNavigation`).
+    fn leave_if_open(&mut self, leaving: &[ThreadId], cx: &mut Context<Self>) {
+        let Selection::Thread(thread_id) = &self.selection else {
+            return;
+        };
+        if !leaving.contains(thread_id) {
             return;
         }
-        let shelves = crate::thread_list::Shelves::of(&self.shell, "", crate::time::now_ms());
-        match shelves.neighbour(thread_id) {
+        let grouped = self.thread_groups();
+        let shelves =
+            crate::thread_list::Shelves::of(&self.shell, "", crate::time::now_ms(), grouped);
+        let toggled = grouped.then(|| crate::thread_groups::toggled(cx));
+        let hidden = |id: &ThreadId| {
+            toggled.as_ref().is_some_and(|toggled| {
+                self.shell
+                    .threads
+                    .get(id)
+                    .and_then(crate::thread_list::group)
+                    .is_some_and(|group| toggled.contains(&group.id))
+            })
+        };
+        match shelves.neighbour(thread_id, leaving, hidden) {
             Some(next) => self.select_thread(next, cx),
             None => {
                 if let Some(project) = self
@@ -1175,6 +1428,13 @@ impl Session {
                     self.start_draft(project, cx);
                 }
             }
+        }
+    }
+
+    pub fn settle_all(&mut self, threads: Vec<ThreadId>, cx: &mut Context<Self>) {
+        self.leave_if_open(&threads, cx);
+        for id in threads {
+            self.settle(id, cx);
         }
     }
 
@@ -1190,7 +1450,7 @@ impl Session {
             .get("unsettledAt")
             .cloned()
             .unwrap_or(Value::Null);
-        self.leave_if_open(&thread_id, cx);
+        self.leave_if_open(std::slice::from_ref(&thread_id), cx);
         let undo = UndoAction::Settled {
             thread_id: thread_id.clone(),
             unsettled_at,
@@ -1216,8 +1476,15 @@ impl Session {
         );
     }
 
+    pub fn snooze_all(&mut self, threads: Vec<ThreadId>, until: &str, cx: &mut Context<Self>) {
+        self.leave_if_open(&threads, cx);
+        for id in threads {
+            self.snooze(id, until.to_owned(), cx);
+        }
+    }
+
     pub fn snooze(&mut self, thread_id: ThreadId, until: String, cx: &mut Context<Self>) {
-        self.leave_if_open(&thread_id, cx);
+        self.leave_if_open(std::slice::from_ref(&thread_id), cx);
         let undo = UndoAction::Snoozed {
             thread_id: thread_id.clone(),
         };
@@ -1243,19 +1510,22 @@ impl Session {
     }
 
     pub fn archive(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
-        self.leave_if_open(&thread_id, cx);
+        self.leave_if_open(std::slice::from_ref(&thread_id), cx);
+        let undo = UndoAction::Archived {
+            thread_id: thread_id.clone(),
+        };
         self.thread_action(
             "thread.archive",
             thread_id,
             json!({}),
             "Failed to archive thread",
-            None,
+            Some(undo),
             cx,
         );
     }
 
     pub fn delete(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
-        self.leave_if_open(&thread_id, cx);
+        self.leave_if_open(std::slice::from_ref(&thread_id), cx);
         self.thread_action(
             "thread.delete",
             thread_id,
@@ -1329,13 +1599,45 @@ impl Session {
         self.thread_action(kind, thread_id, fields, failure, None, cx);
     }
 
-    pub fn set_pinned(&mut self, thread_id: ThreadId, pinned: bool, cx: &mut Context<Self>) {
-        let (kind, failure) = if pinned {
-            ("thread.pin", "Failed to pin thread")
-        } else {
-            ("thread.unpin", "Failed to unpin thread")
+    pub fn pin(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        let pinned = self
+            .shell
+            .threads
+            .values()
+            .filter(|thread| crate::thread_list::is_pinned(thread));
+        let key = crate::thread_order::top_pin_key(pinned);
+        self.pin_at(thread_id, key, "Failed to pin thread", cx);
+    }
+
+    fn pin_at(
+        &mut self,
+        thread_id: ThreadId,
+        key: Option<String>,
+        failure: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let fields = key.map_or_else(|| json!({}), |key| json!({ "orderKey": key }));
+        self.thread_action("thread.pin", thread_id, fields, failure, None, cx);
+    }
+
+    pub fn unpin(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        let undo = UndoAction::Unpinned {
+            key: self
+                .shell
+                .threads
+                .get(&thread_id)
+                .and_then(|thread| thread.extra.get("pinOrderKey")?.as_str())
+                .map(str::to_owned),
+            thread_id: thread_id.clone(),
         };
-        self.thread_action(kind, thread_id, json!({}), failure, None, cx);
+        self.thread_action(
+            "thread.unpin",
+            thread_id,
+            json!({}),
+            "Failed to unpin thread",
+            Some(undo),
+            cx,
+        );
     }
 
     /// The palette's "Restart agent session": detach every provider session
@@ -1455,10 +1757,6 @@ impl Session {
         cx: &mut Context<Self>,
         on_done: impl FnOnce(&mut Self, Option<String>, &mut Context<Self>) + 'static,
     ) {
-        let Some(client) = self.client.clone() else {
-            on_done(self, Some("Not connected.".into()), cx);
-            return;
-        };
         let mut payload = json!({
             "type": kind,
             "commandId": new_id(),
@@ -1467,6 +1765,19 @@ impl Session {
         if let (Some(payload), Value::Object(fields)) = (payload.as_object_mut(), fields) {
             payload.extend(fields);
         }
+        self.command(payload, cx, on_done);
+    }
+
+    fn command(
+        &mut self,
+        payload: Value,
+        cx: &mut Context<Self>,
+        on_done: impl FnOnce(&mut Self, Option<String>, &mut Context<Self>) + 'static,
+    ) {
+        let Some(client) = self.client.clone() else {
+            on_done(self, Some("Not connected.".into()), cx);
+            return;
+        };
         let epoch = self.epoch.subscribe();
         let request = bridge::spawn(resend_after_socket_loss(client, epoch, move |client| {
             let payload = payload.clone();
@@ -1487,6 +1798,69 @@ impl Session {
             });
         })
         .detach();
+    }
+
+    pub fn show_workflow_run(&mut self, run_id: String, cx: &mut Context<Self>) {
+        if let Some(host) = &self.host {
+            host.update(cx, |host, cx| host.show_workflow_run(run_id, cx));
+            return;
+        }
+        cx.emit(OpenWorkflowRun(run_id));
+        self.open_page(Page::Workflows, cx);
+    }
+
+    /// `onForkFromRun`: a new thread that starts from what `run` ended with, opened once made.
+    pub fn fork_from_run(&mut self, source: ThreadId, run: RunId, cx: &mut Context<Self>) {
+        let title = self
+            .shell
+            .threads
+            .get(&source)
+            .map(|thread| format!("{} fork", thread.title));
+        let mut fields = json!({"sourcePoint": {"type": "run", "runId": run}});
+        if let Some(title) = title {
+            fields["title"] = title.into();
+        }
+        self.fork_to(source, fields, cx, |this, fork, cx| match fork {
+            Ok(fork) => this.select_thread(fork, cx),
+            Err(error) => crate::toast::show(
+                crate::toast::Toast::new(
+                    crate::toast::Kind::Error,
+                    "Failed to fork this response.",
+                )
+                .description(error),
+                cx,
+            ),
+        });
+    }
+
+    /// `thread.fork`; `on_done` gets the new thread's id, or why there is none.
+    fn fork_to(
+        &mut self,
+        source: ThreadId,
+        fields: Value,
+        cx: &mut Context<Self>,
+        on_done: impl FnOnce(&mut Self, Result<ThreadId, String>, &mut Context<Self>) + 'static,
+    ) {
+        let target: ThreadId = new_id();
+        let mut payload = json!({
+            "type": "thread.fork",
+            "commandId": new_id(),
+            "createdBy": "user",
+            "creationSource": "web",
+            "sourceThreadId": source,
+            "targetThreadId": target,
+        });
+        if let (Some(payload), Value::Object(fields)) = (payload.as_object_mut(), fields) {
+            payload.extend(fields);
+        }
+        self.command(payload, cx, move |this, error, cx| {
+            on_done(this, error.map_or(Ok(target), Err), cx);
+        });
+    }
+
+    /// Whether this is a second session on another's connection ([`Self::hosted`]).
+    pub fn is_hosted(&self) -> bool {
+        self.host.is_some()
     }
 
     /// A unary call whose answer comes back on the session.
@@ -2010,6 +2384,9 @@ pub struct ThreadModel {
     delta_mismatches: u8,
     /// Repaints the "Working for" row once a second, only while a run is live.
     ticker: Option<Task<()>>,
+    /// The "Working for" row was drawn since its last tick. A thread hidden behind another screen
+    /// doesn't draw it, so its ticks repaint nothing.
+    pub working_drawn: std::cell::Cell<bool>,
 }
 
 impl ThreadModel {
@@ -2029,6 +2406,7 @@ impl ThreadModel {
             resume: ResumeCursor::default(),
             delta_mismatches: 0,
             ticker: None,
+            working_drawn: std::cell::Cell::new(false),
         }
     }
 
@@ -2207,7 +2585,9 @@ impl ThreadModel {
         }
         self.ticker = Some(cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
+                cx.background_executor()
+                    .timer(crate::time::until_next(1_000))
+                    .await;
                 let keep = this
                     .update(cx, |this, cx| {
                         let Some(ix) = this
@@ -2220,8 +2600,10 @@ impl ThreadModel {
                             this.ticker = None;
                             return false;
                         };
-                        this.list.splice(ix..ix + 1, 1);
-                        cx.notify();
+                        if this.working_drawn.take() {
+                            this.list.splice(ix..ix + 1, 1);
+                            cx.notify();
+                        }
                         true
                     })
                     .unwrap_or(false);
@@ -2252,6 +2634,17 @@ pub enum UndoAction {
     Snoozed {
         thread_id: ThreadId,
     },
+    Archived {
+        thread_id: ThreadId,
+    },
+    Unpinned {
+        thread_id: ThreadId,
+        key: Option<String>,
+    },
+    Discarded {
+        thread_id: ThreadId,
+        draft: crate::composer::SavedDraft,
+    },
 }
 
 impl UndoAction {
@@ -2259,6 +2652,9 @@ impl UndoAction {
         match self {
             Self::Settled { .. } => "Settled",
             Self::Snoozed { .. } => "Snoozed",
+            Self::Archived { .. } => "Archived",
+            Self::Unpinned { .. } => "Unpinned",
+            Self::Discarded { .. } => "Discarded",
         }
     }
 }

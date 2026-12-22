@@ -450,7 +450,13 @@ impl ThemeEditor {
             return;
         }
         let shown = Theme::from_roles(&next.1, next.0);
-        shown.apply_to_components(cx);
+        let syntax = self
+            .editing
+            .as_ref()
+            .or(self.source.as_ref())
+            .and_then(|theme| theme["syntax"].get(palette::mode_key(next.0)))
+            .cloned();
+        shown.apply_to_components(syntax.as_ref(), cx);
         cx.set_global(shown);
         cx.refresh_windows();
         self.shown = Some(next);
@@ -1703,13 +1709,12 @@ impl Render for ThemeEditor {
             .border_color(border)
             // `dialog-glass`.
             .bg(theme.background)
-            .shadow(vec![gpui_kit::BoxShadow {
-                color: gpui_kit::black().opacity(0.65),
-                offset: gpui_kit::point(px(0.), px(24.)),
-                blur_radius: px(64.),
-                spread_radius: px(-24.),
-                inset: false,
-            }])
+            .shadow(vec![crate::ui::css_shadow(
+                gpui_kit::black().opacity(0.65),
+                24.,
+                64.,
+                -24.,
+            )])
             .text_color(theme.foreground)
             .occlude()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {

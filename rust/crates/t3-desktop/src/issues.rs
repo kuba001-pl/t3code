@@ -33,7 +33,7 @@ use crate::saved_views::{self, SavedViewsHost as _};
 use crate::session::Session;
 use crate::settings::widgets::{fade, field_bg, shadow_xs};
 use crate::theme::{RADIUS, RADIUS_2XL, TOPBAR_HEIGHT, Theme};
-use crate::ui::{icon, popup, theme, tip};
+use crate::ui::{host_mark, icon, popup, theme, tip};
 
 const PAGE_SIZE: u64 = 50;
 const STATE_OPTIONS: [menu::Choice; 3] = [
@@ -135,6 +135,8 @@ enum Menu {
 
 pub struct IssuesView {
     session: Entity<Session>,
+    /// Only the picked issue, without the list (`IssueDetailPanel` beside a workflow run).
+    alone: bool,
     search: Entity<InputState>,
     /// The search the list was read with (`useDebouncedValue(q, 300)`).
     query: String,
@@ -171,6 +173,7 @@ pub struct IssuesView {
     selected: Option<IssueRef>,
     panel_open: bool,
     detail: Option<Value>,
+    runs_about: Entity<crate::workflows::RunsAbout>,
     detail_loading: bool,
     detail_error: Option<String>,
     detail_task: Option<Task<()>>,
@@ -214,6 +217,25 @@ pub struct IssuesView {
 
 impl IssuesView {
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut this = Self::unread(session, window, cx);
+        this.load(cx);
+        this
+    }
+
+    /// One issue on its own: `entry` holds what is known of it, as a list row does.
+    pub fn single(
+        session: Entity<Session>,
+        entry: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::unread(session, window, cx);
+        this.alone = true;
+        this.select(entry, cx);
+        this
+    }
+
+    fn unread(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search issues"));
         let comment = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -283,8 +305,10 @@ impl IssuesView {
                 },
             ),
         ];
-        let mut this = Self {
+        Self {
+            runs_about: cx.new(|_| crate::workflows::RunsAbout::new(session.clone())),
             session,
+            alone: false,
             search,
             query: String::new(),
             debounce: None,
@@ -346,9 +370,7 @@ impl IssuesView {
             list_scroll: ScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
-        };
-        this.load(cx);
-        this
+        }
     }
 
     fn debounce_query(&mut self, cx: &mut Context<Self>) {
@@ -440,7 +462,7 @@ impl IssuesView {
         }
     }
 
-    fn select(&mut self, entry: Value, cx: &mut Context<Self>) {
+    pub fn select(&mut self, entry: Value, cx: &mut Context<Self>) {
         let Some(reference) = IssueRef::of(&entry) else {
             return;
         };
@@ -493,6 +515,12 @@ impl IssuesView {
                     Some((Ok(detail), threads)) => {
                         // A fresh read starts the comment pages again (`createIssueCommentPager`).
                         this.forget_older();
+                        let mut issue = reference.input();
+                        if issue["host"].is_null() {
+                            issue["host"] = detail["host"].clone();
+                        }
+                        let about = json!({"subject": detail["url"], "issue": issue});
+                        this.runs_about.update(cx, |runs, cx| runs.show(about, cx));
                         this.detail = Some(detail);
                         this.detail_error = None;
                         this.linked_threads = threads
@@ -1674,8 +1702,9 @@ impl IssuesView {
         facet_focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let glyph = |name: &str| icon(name, px(16.), theme.muted_foreground).into_any_element();
         let item = |id: String,
-                    icon_name: &'static str,
+                    mark: AnyElement,
                     label: String,
                     checked: bool,
                     cx: &mut Context<Self>,
@@ -1700,7 +1729,7 @@ impl IssuesView {
                     on_pick(this, cx);
                     cx.notify();
                 }))
-                .child(icon(icon_name, px(16.), theme.muted_foreground))
+                .child(mark)
                 .child(div().flex_1().whitespace_nowrap().child(label))
                 .when(checked, |row| {
                     row.child(div().absolute().right(px(8.)).child(icon(
@@ -1714,7 +1743,7 @@ impl IssuesView {
             Menu::Sort => vec![
                 item(
                     "sort-updated".into(),
-                    "clock",
+                    glyph("clock"),
                     "Recently updated".into(),
                     self.order == "updated",
                     cx,
@@ -1726,7 +1755,7 @@ impl IssuesView {
                 .into_any_element(),
                 item(
                     "sort-created".into(),
-                    "calendar-arrow-down",
+                    glyph("calendar-arrow-down"),
                     "Newest".into(),
                     self.order == "created",
                     cx,
@@ -1743,7 +1772,7 @@ impl IssuesView {
                 let mut rows = vec![
                     item(
                         "host-all".into(),
-                        "plug-2",
+                        glyph("plug-2"),
                         "All".into(),
                         self.host.is_none(),
                         cx,
@@ -1772,7 +1801,11 @@ impl IssuesView {
                     rows.push(
                         item(
                             format!("host-{host}"),
-                            tracker_icon(tracker["tracker"].as_str().unwrap_or_default()),
+                            host_mark(
+                                tracker["tracker"].as_str().unwrap_or_default(),
+                                px(16.),
+                                theme.muted_foreground,
+                            ),
                             label,
                             checked,
                             cx,
@@ -1924,7 +1957,7 @@ impl IssuesView {
                 .line_height(px(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.muted_foreground)
-                .child(icon(tracker_icon(kind), px(14.), theme.muted_foreground))
+                .child(host_mark(kind, px(14.), theme.muted_foreground))
                 .child(div().flex_none().child(name.clone()))
                 .child(
                     div()
@@ -2087,8 +2120,8 @@ impl IssuesView {
                     .child(author),
             )
             .when(show_tracker, |meta| {
-                meta.child(icon(
-                    tracker_icon(entry["tracker"].as_str().unwrap_or_default()),
+                meta.child(host_mark(
+                    entry["tracker"].as_str().unwrap_or_default(),
                     px(12.),
                     theme.muted_foreground,
                 ))
@@ -2218,23 +2251,32 @@ impl IssuesView {
             .border_color(theme.border)
             .bg(theme.background)
             .child(tabs)
+            .child(self.panel_body(&detail, theme, now, window, cx))
+            .into_any_element()
+    }
+
+    fn panel_body(
+        &self,
+        detail: &Value,
+        theme: &Theme,
+        now: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
             .child(
                 div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        div()
-                            .id("issue-detail-scroll")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.detail_scroll)
-                            .pb(px(128.))
-                            .child(self.detail_body(&detail, theme, now, cx)),
-                    )
-                    .child(self.comment_box(&detail, theme, window, cx)),
+                    .id("issue-detail-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.detail_scroll)
+                    .pb(px(128.))
+                    .child(self.detail_body(detail, theme, now, cx)),
             )
-            .into_any_element()
+            .child(self.comment_box(detail, theme, window, cx))
     }
 
     fn section(
@@ -2436,7 +2478,8 @@ impl IssuesView {
                     .child(actor(&author, theme))
                     .child(dot(theme))
                     .child(format!("opened {opened}")),
-            );
+            )
+            .child(self.runs_about.clone());
         let description = self.description(detail, theme, cx);
         let field = |icon_name: &'static str, label: &'static str, value: AnyElement| {
             div()
@@ -2789,13 +2832,9 @@ impl IssuesView {
                     .flex_col()
                     .rounded(RADIUS_2XL)
                     .border_1()
-                    .border_color(if theme.is_dark() {
-                        theme.foreground.opacity(0.05)
-                    } else {
-                        theme.foreground.opacity(0.08)
-                    })
-                    .bg(crate::composer::mix(theme.card, theme.background, 0.8))
-                    .when(theme.shadow, Styled::shadow_sm)
+                    .border_color(theme.composer_border)
+                    .bg(theme.composer)
+                    .shadow(shadow_xs(theme))
                     .child(
                         div()
                             .px(px(10.))
@@ -3600,13 +3639,12 @@ impl IssuesView {
                     toggle
                         .bg(crate::diff::header::segmented_active(theme))
                         .text_color(theme.foreground)
-                        .shadow(vec![gpui_kit::BoxShadow {
-                            color: gpui_kit::black().opacity(0.1),
-                            offset: gpui_kit::point(px(0.), px(1.)),
-                            blur_radius: px(2.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        }])
+                        .shadow(vec![crate::ui::css_shadow(
+                            gpui_kit::black().opacity(0.1),
+                            1.,
+                            2.,
+                            0.,
+                        )])
                 })
                 .when(!active, |toggle| {
                     toggle
@@ -4370,13 +4408,6 @@ fn tracker_name(kind: &str) -> String {
     .into()
 }
 
-fn tracker_icon(kind: &str) -> &'static str {
-    match kind {
-        "github" => "github",
-        _ => "ticket",
-    }
-}
-
 impl Render for IssuesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
@@ -4406,6 +4437,27 @@ impl Render for IssuesView {
             Some(Edit::Body) => self.body_draft.read(cx).focus_handle(cx).is_focused(window),
             None => false,
         };
+        let link_picker = self.picker.clone().map(|input| {
+            link_picker(
+                &self.session,
+                &input,
+                &theme,
+                window,
+                cx,
+                IssuesView::link_thread,
+                |this, _| this.picker = None,
+            )
+        });
+        if self.alone {
+            let detail = self.detail.clone().unwrap_or(Value::Null);
+            return div()
+                .relative()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(self.panel_body(&detail, &theme, now, window, cx))
+                .children(link_picker);
+        }
         let list = div()
             .flex()
             .flex_col()
@@ -4444,17 +4496,7 @@ impl Render for IssuesView {
             .when(panel, |page| {
                 page.child(self.panel(width, &theme, now, window, cx))
             })
-            .children(self.picker.clone().map(|input| {
-                link_picker(
-                    &self.session,
-                    &input,
-                    &theme,
-                    window,
-                    cx,
-                    IssuesView::link_thread,
-                    |this, _| this.picker = None,
-                )
-            }))
+            .children(link_picker)
             .children(saved_dialog)
     }
 }

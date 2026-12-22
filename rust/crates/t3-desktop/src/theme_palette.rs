@@ -76,21 +76,145 @@ fn linear_to_channel(channel: f64) -> f64 {
 }
 
 fn rgb_to_oklch(color: Rgb) -> Oklch {
-    let (r, g, b) = (
-        channel_to_linear(color.r),
-        channel_to_linear(color.g),
-        channel_to_linear(color.b),
-    );
+    linear_to_oklch([color.r, color.g, color.b].map(channel_to_linear))
+}
+
+fn linear_to_oklch([r, g, b]: [f64; 3]) -> Oklch {
     let l = (0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b).cbrt();
     let m = (0.211_903_498_2 * r + 0.680_699_545_1 * g + 0.107_396_956_6 * b).cbrt();
     let s = (0.088_302_461_9 * r + 0.281_718_837_6 * g + 0.629_978_700_5 * b).cbrt();
     let a = 1.977_998_495_1 * l - 2.428_592_205 * m + 0.450_593_709_9 * s;
     let bb = 0.025_904_037_1 * l + 0.782_771_766_2 * m - 0.808_675_766 * s;
+    oklab_to_oklch(
+        0.210_454_255_3 * l + 0.793_617_785 * m - 0.004_072_046_8 * s,
+        a,
+        bb,
+    )
+}
+
+fn oklab_to_oklch(l: f64, a: f64, b: f64) -> Oklch {
     Oklch {
-        l: 0.210_454_255_3 * l + 0.793_617_785 * m - 0.004_072_046_8 * s,
-        c: a.hypot(bb),
-        h: bb.atan2(a).to_degrees(),
+        l,
+        c: a.hypot(b),
+        h: b.atan2(a).to_degrees(),
     }
+}
+
+type Matrix = [[f64; 3]; 3];
+
+fn transform(matrix: &Matrix, [x, y, z]: [f64; 3]) -> [f64; 3] {
+    matrix.map(|[a, b, c]| a * x + b * y + c * z)
+}
+
+/// The conversions of `culori`, which the web parses theme colours with.
+const XYZ65_TO_LINEAR: Matrix = [
+    [
+        3.240_969_941_904_522_6,
+        -1.537_383_177_570_094,
+        -0.498_610_760_293_003_4,
+    ],
+    [
+        -0.969_243_636_280_879_6,
+        1.875_967_501_507_720_2,
+        0.041_555_057_407_175_59,
+    ],
+    [
+        0.055_630_079_696_993_66,
+        -0.203_976_958_888_976_52,
+        1.056_971_514_242_878_6,
+    ],
+];
+const XYZ50_TO_LINEAR: Matrix = [
+    [
+        3.134_135_956_995_870_7,
+        -1.617_386_332_161_253_8,
+        -0.490_661_946_008_353_2,
+    ],
+    [
+        -0.978_795_502_912_089,
+        1.916_254_567_259_524,
+        0.033_442_731_161_319_49,
+    ],
+    [
+        0.071_955_379_884_116_77,
+        -0.228_976_826_415_832_2,
+        1.405_386_058_324_125,
+    ],
+];
+const P3_TO_XYZ65: Matrix = [
+    [
+        0.486_570_948_648_216,
+        0.265_667_693_169_093,
+        0.198_217_285_234_362_5,
+    ],
+    [
+        0.228_974_564_069_748_7,
+        0.691_738_521_836_506_2,
+        0.079_286_914_093_745,
+    ],
+    [0., 0.045_113_381_858_902_6, 1.043_944_368_900_976],
+];
+const REC2020_TO_XYZ65: Matrix = [
+    [
+        0.636_958_048_301_291_1,
+        0.144_616_903_586_208_3,
+        0.168_880_975_164_172_1,
+    ],
+    [
+        0.262_700_212_011_267,
+        0.677_998_071_518_870_8,
+        0.059_301_716_469_862,
+    ],
+    [0., 0.028_072_693_049_087_4, 1.060_985_057_710_790_9],
+];
+
+fn lab_to_oklch(l: f64, a: f64, b: f64) -> Oklch {
+    let decode = |v: f64| {
+        let cube = v.powi(3);
+        if cube > 216. / 24_389. {
+            cube
+        } else {
+            (116. * v - 16.) / (24_389. / 27.)
+        }
+    };
+    let y = (l + 16.) / 116.;
+    let white = [0.3457 / 0.3585, 1., (1. - 0.3457 - 0.3585) / 0.3585];
+    let xyz = [a / 500. + y, y, y - b / 200.].map(decode);
+    let xyz = [xyz[0] * white[0], xyz[1] * white[1], xyz[2] * white[2]];
+    linear_to_oklch(transform(&XYZ50_TO_LINEAR, xyz))
+}
+
+/// The fully saturated colour of a hue, each channel 0 to 1.
+fn pure_hue(degrees: f64) -> [f64; 3] {
+    [0., 8., 4.].map(|offset| {
+        let k = (offset + degrees / 30.).rem_euclid(12.);
+        0.5 - (k - 3.).min(9. - k).clamp(-1., 1.) / 2.
+    })
+}
+
+/// `color(<space> …)`.
+fn color_space(space: &str, parts: [f64; 3]) -> Option<Oklch> {
+    let decoded = || parts.map(|channel| channel_to_linear(channel * 255.));
+    let linear = match space {
+        "srgb" => decoded(),
+        "srgb-linear" => parts,
+        "display-p3" => transform(&XYZ65_TO_LINEAR, transform(&P3_TO_XYZ65, decoded())),
+        "rec2020" => {
+            let linear = parts.map(|v| {
+                if v.abs() < 0.018_053_968_510_807 * 4.5 {
+                    v / 4.5
+                } else {
+                    let alpha = 1.099_296_826_809_44;
+                    ((v.abs() + alpha - 1.) / alpha).powf(1. / 0.45).copysign(v)
+                }
+            });
+            transform(&XYZ65_TO_LINEAR, transform(&REC2020_TO_XYZ65, linear))
+        }
+        "xyz" | "xyz-d65" => transform(&XYZ65_TO_LINEAR, parts),
+        "xyz-d50" => transform(&XYZ50_TO_LINEAR, parts),
+        _ => return None,
+    };
+    Some(linear_to_oklch(linear))
 }
 
 fn oklch_to_linear(color: Oklch) -> [f64; 3] {
@@ -171,12 +295,26 @@ fn number(text: &str, percent_of: f64) -> Option<f64> {
     }
     let value = match text.strip_suffix('%') {
         Some(percent) => percent.parse::<f64>().ok()? / 100. * percent_of,
-        None => text.trim_end_matches("deg").parse::<f64>().ok()?,
+        None => text.parse::<f64>().ok()?,
     };
     value.is_finite().then_some(value)
 }
 
-/// `parseThemeColor` for the literal colours themes use: hex, `rgb()` and `oklch()`.
+fn hue(text: &str) -> Option<f64> {
+    for (unit, degrees) in [
+        ("deg", 1.),
+        ("grad", 0.9),
+        ("rad", 180. / std::f64::consts::PI),
+        ("turn", 360.),
+    ] {
+        if let Some(value) = text.strip_suffix(unit) {
+            return number(value, 0.).map(|value| value * degrees);
+        }
+    }
+    number(text, 360.)
+}
+
+/// `parseThemeColor`: a literal CSS colour.
 fn parse(value: &str) -> Option<(Oklch, f64)> {
     let text = value.trim();
     if let Some(digits) = text.strip_prefix('#') {
@@ -202,42 +340,72 @@ fn parse(value: &str) -> Option<(Oklch, f64)> {
         return Some((rgb_to_oklch(color), alpha));
     }
     let lower = text.to_ascii_lowercase();
-    match lower.as_str() {
-        "black" => return Some((rgb_to_oklch(BLACK), 1.)),
-        "white" => return Some((rgb_to_oklch(WHITE), 1.)),
-        _ => {}
+    if let Some(hex) = include_str!("../assets/settings/named-colors.txt")
+        .lines()
+        .find_map(|line| line.strip_prefix(lower.as_str())?.strip_prefix(' '))
+    {
+        return parse(&format!("#{hex}"));
     }
     let (name, body) = lower.strip_suffix(')')?.split_once('(')?;
-    let parts: Vec<&str> = body
+    let mut parts: Vec<&str> = body
         .split(|c: char| c.is_whitespace() || c == ',' || c == '/')
         .filter(|part| !part.is_empty())
         .collect();
-    if !(3..=4).contains(&parts.len()) {
+    let space = (name.trim() == "color" && !parts.is_empty()).then(|| parts.remove(0));
+    let [first, second, third, rest @ ..] = parts.as_slice() else {
         return None;
-    }
-    let alpha = match parts.get(3) {
-        Some(part) => number(part, 1.)?.clamp(0., 1.),
-        None => 1.,
     };
-    match name.trim() {
-        "oklch" => Some((
-            Oklch {
-                l: number(parts[0], 1.)?.clamp(0., 1.),
-                c: number(parts[1], 0.4)?.max(0.),
-                h: number(parts[2], 360.)?,
-            },
-            alpha,
+    let alpha = match rest {
+        [] => 1.,
+        [alpha] => number(alpha, 1.)?.clamp(0., 1.),
+        _ => return None,
+    };
+    let color = match name.trim() {
+        "oklch" => Oklch {
+            l: number(first, 1.)?.clamp(0., 1.),
+            c: number(second, 0.4)?.max(0.),
+            h: hue(third)?,
+        },
+        "oklab" => oklab_to_oklch(
+            number(first, 1.)?,
+            number(second, 0.4)?,
+            number(third, 0.4)?,
+        ),
+        "rgb" | "rgba" => rgb_to_oklch(rgb(
+            number(first, 255.)?,
+            number(second, 255.)?,
+            number(third, 255.)?,
         )),
-        "rgb" | "rgba" => {
-            let color = rgb(
-                number(parts[0], 255.)?,
-                number(parts[1], 255.)?,
-                number(parts[2], 255.)?,
-            );
-            Some((rgb_to_oklch(color), alpha))
+        "hsl" | "hsla" => {
+            let (s, l) = (number(second, 100.)? / 100., number(third, 100.)? / 100.);
+            let spread = s * (1. - (2. * l - 1.).abs());
+            let [r, g, b] = pure_hue(hue(first)?).map(|v| (l + spread * (v - 0.5)) * 255.);
+            rgb_to_oklch(rgb(r, g, b))
         }
-        _ => None,
-    }
+        "hwb" => {
+            let (w, b) = (number(second, 100.)? / 100., number(third, 100.)? / 100.);
+            let sum = (w + b).max(1.);
+            let (w, b) = (w / sum, b / sum);
+            let [r, g, b] = pure_hue(hue(first)?).map(|v| (v * (1. - w - b) + w) * 255.);
+            rgb_to_oklch(rgb(r, g, b))
+        }
+        "lab" => lab_to_oklch(
+            number(first, 100.)?,
+            number(second, 125.)?,
+            number(third, 125.)?,
+        ),
+        "lch" => {
+            let (sin, cos) = hue(third)?.to_radians().sin_cos();
+            let chroma = number(second, 150.)?;
+            lab_to_oklch(number(first, 100.)?, chroma * cos, chroma * sin)
+        }
+        "color" => color_space(
+            space?,
+            [number(first, 1.)?, number(second, 1.)?, number(third, 1.)?],
+        )?,
+        _ => return None,
+    };
+    Some((color, alpha))
 }
 
 pub fn is_color(value: &str) -> bool {
@@ -1166,6 +1334,43 @@ pub fn file(theme: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `culori` answers for each notation.
+    #[test]
+    fn every_css_notation_a_theme_can_use_is_read() {
+        for (css, l, c, h, alpha) in [
+            ("hsla(210, 50%, 40%, .5)", 0.49931, 0.09866, 250.433, 0.5),
+            ("hsl(200grad 50% 40%)", 0.62581, 0.09150, 195.069, 1.),
+            ("hwb(120 20% 30%)", 0.67168, 0.19869, 142.963, 1.),
+            ("oklab(60% 25% -10%)", 0.6, 0.10770, 338.199, 1.),
+            ("lab(50% 40 -30 / 50%)", 0.58730, 0.14261, 324.489, 0.5),
+            ("lch(50% 30% 1turn)", 0.58397, 0.13771, 359.365, 1.),
+            (
+                "color(display-p3 0.2 0.5 0.9)",
+                0.60404,
+                0.18894,
+                252.011,
+                1.,
+            ),
+            ("color(srgb-linear .2 .5 .9)", 0.77212, 0.10392, 246.049, 1.),
+            ("color(rec2020 .2 .5 .9)", 0.61396, 0.21539, 235.217, 1.),
+            ("color(xyz .2 .3 .4)", 0.65554, 0.11765, 192.830, 1.),
+            ("RebeccaPurple", 0.44027, 0.16030, 303.373, 1.),
+        ] {
+            let (color, opacity) = parse(css).expect(css);
+            assert!((color.l - l).abs() < 0.0002, "{css}: {color:?}");
+            assert!((color.c - c).abs() < 0.0002, "{css}: {color:?}");
+            assert!(
+                (color.h.rem_euclid(360.) - h).abs() < 0.1,
+                "{css}: {color:?}"
+            );
+            assert!((opacity - alpha).abs() < 1e-9, "{css}");
+        }
+        assert_eq!(parse("transparent").map(|(_, alpha)| alpha), Some(0.));
+        for refused in ["re", "color(foo 1 1 1)", "rgb(1 2)", "var(--x)"] {
+            assert!(parse(refused).is_none(), "{refused}");
+        }
+    }
 
     fn golden() -> Value {
         serde_json::from_str(include_str!("theme_palette_golden.json")).expect("golden")

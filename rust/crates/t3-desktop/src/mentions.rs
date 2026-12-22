@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, BoxShadow, Hsla, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, BoxShadow, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, Task, div, point, px,
 };
 
@@ -364,7 +364,8 @@ impl Item {
                 thread_id, title, ..
             } => format!("{} ", thread_reference(thread_id, title)),
             ItemKind::Model { instance_id, model } => format!("model:{instance_id}/{model} "),
-            ItemKind::Command(_) => return None,
+            ItemKind::Command("model") => return None,
+            ItemKind::Command(name) => format!("/{name} "),
             ItemKind::ProviderCommand(name) => format!("/{name} "),
             ItemKind::Skill { name, .. } => format!("${name} "),
         })
@@ -808,44 +809,12 @@ impl Mentions {
     }
 }
 
-/// `ComposerBanner.Surface` (attached): the glass behind the list, opaque here since GPUI has no
-/// backdrop blur, so it is the 80% surface over the canvas.
-fn surface(theme: &Theme) -> (Hsla, Hsla, BoxShadow) {
-    let over = |top: Hsla, under: Hsla| {
-        let top = top.to_rgb();
-        let under = under.to_rgb();
-        let mix = |a: f32, b: f32| a * 0.8 + b * 0.2;
-        Hsla::from(gpui_kit::Rgba {
-            r: mix(top.r, under.r),
-            g: mix(top.g, under.g),
-            b: mix(top.b, under.b),
-            a: 1.,
-        })
-    };
+/// `shadow-composer` under the drawer.
+fn drawer_shadow(theme: &Theme) -> BoxShadow {
     if theme.is_dark() {
-        (
-            over(theme.card, theme.background),
-            gpui_kit::white().opacity(0.05),
-            BoxShadow {
-                color: gpui_kit::black().opacity(0.75),
-                offset: point(px(0.), px(14.)),
-                blur_radius: px(32.),
-                spread_radius: px(-18.),
-                inset: false,
-            },
-        )
+        crate::ui::css_shadow(gpui_kit::black().opacity(0.75), 14., 32., -18.)
     } else {
-        (
-            over(theme.card, theme.background),
-            theme.foreground.opacity(0.08),
-            BoxShadow {
-                color: gpui_kit::black().opacity(0.05),
-                offset: point(px(0.), px(1.)),
-                blur_radius: px(2.),
-                spread_radius: px(0.),
-                inset: false,
-            },
-        )
+        crate::ui::css_shadow(gpui_kit::black().opacity(0.05), 1., 2., 0.)
     }
 }
 
@@ -885,7 +854,7 @@ pub fn drawer(
     on_pick: impl Fn(usize, &mut gpui_kit::Window, &mut gpui_kit::App) + Clone + 'static,
     on_hover: impl Fn(usize, &mut gpui_kit::Window, &mut gpui_kit::App) + Clone + 'static,
 ) -> AnyElement {
-    let (bg, border, shadow) = surface(theme);
+    let (bg, border, shadow) = (theme.composer, theme.composer_border, drawer_shadow(theme));
     let secondary = theme.muted_foreground;
     let slash = mentions.kind() == Some(Kind::Slash);
     let rows = mentions

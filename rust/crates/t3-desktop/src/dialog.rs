@@ -1,13 +1,16 @@
 //! The confirmation dialog (`ConfirmDialogHost.tsx` on `ui/alert-dialog.tsx`): a dimmed backdrop,
 //! a centered `max-w-lg rounded-2xl` card with a title and description, and a footer with
-//! Cancel and Confirm.
+//! Cancel and Confirm; and the frame of the app's other dialogs (`ui/dialog.tsx`).
 
 use std::rc::Rc;
 
 use gpui_kit::{
-    AnyElement, App, BoxShadow, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, point, px,
+    AnyElement, App, BoxShadow, Div, FocusHandle, FontWeight, Hsla, InteractiveElement,
+    IntoElement, ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
+    div, point, px,
 };
+
+use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::theme::{RADIUS, RADIUS_2XL, Theme};
 
@@ -16,7 +19,10 @@ pub struct Confirm {
     pub description: Option<SharedString>,
 }
 
-gpui_kit::actions!(confirm_dialog, [FocusOther]);
+/// A dialog in [`Frame`] closed itself; the workspace drops it and restores the focus.
+pub struct Dismissed;
+
+gpui_kit::actions!(confirm_dialog, [FocusNext, FocusPrevious]);
 
 const CONTEXT: &str = "ConfirmDialog";
 
@@ -24,8 +30,8 @@ const CONTEXT: &str = "ConfirmDialog";
 /// leave the dialog, so a nearer context takes it.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
-        gpui_kit::KeyBinding::new("tab", FocusOther, Some(CONTEXT)),
-        gpui_kit::KeyBinding::new("shift-tab", FocusOther, Some(CONTEXT)),
+        gpui_kit::KeyBinding::new("tab", FocusNext, Some(CONTEXT)),
+        gpui_kit::KeyBinding::new("shift-tab", FocusPrevious, Some(CONTEXT)),
     ]);
 }
 
@@ -44,6 +50,259 @@ impl ConfirmFocus {
     }
 }
 
+/// Keeps Tab and Shift+Tab on a dialog's controls, in order and around the ends.
+fn trap_focus<E: InteractiveElement>(root: E, stops: Vec<FocusHandle>) -> E {
+    let stops = Rc::new(stops);
+    let step = move |back: bool, window: &mut Window, cx: &mut App| {
+        let len = stops.len();
+        let at = stops.iter().position(|stop| stop.is_focused(window));
+        let next = match at {
+            Some(at) if back => (at + len - 1) % len,
+            Some(at) => (at + 1) % len,
+            None if back => len - 1,
+            None => 0,
+        };
+        if let Some(stop) = stops.get(next) {
+            window.focus(stop, cx);
+        }
+    };
+    let previous = step.clone();
+    root.key_context(CONTEXT)
+        .on_action(move |_: &FocusNext, window, cx| step(false, window, cx))
+        .on_action(move |_: &FocusPrevious, window, cx| previous(true, window, cx))
+}
+
+/// `DIALOG_POPUP_CLASS`: the rounded, bordered, shadowed surface. A press on it is not one on the
+/// backdrop.
+pub fn card(theme: &Theme) -> Div {
+    div()
+        .w_full()
+        .rounded(RADIUS_2XL)
+        .border_1()
+        .border_color(if theme.is_dark() {
+            gpui_kit::white().opacity(0.08)
+        } else {
+            theme.foreground.opacity(0.1)
+        })
+        // `dialog-glass` is background/80 over a 12px blur of the dimmed page, which is the
+        // background again; GPUI has no backdrop blur and paints shadows under translucent
+        // fills, so the surface is drawn opaque.
+        .bg(theme.background)
+        .shadow(vec![crate::ui::css_shadow(
+            gpui_kit::black().opacity(0.65),
+            24.,
+            64.,
+            -24.,
+        )])
+        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+}
+
+/// A `DialogPopup` with a header, a `DialogPanel` and a `DialogFooter`.
+#[derive(Default)]
+pub struct Frame {
+    pub id: &'static str,
+    pub width: f32,
+    /// A 16px glyph before the title.
+    pub icon: Option<&'static str>,
+    pub title: SharedString,
+    pub description: Option<SharedString>,
+    /// Under the description, above the scrolling body.
+    pub header: Option<AnyElement>,
+    pub max_height: Option<f32>,
+    /// Tab's order.
+    pub stops: Vec<FocusHandle>,
+}
+
+impl Frame {
+    /// `on_close` runs for the backdrop, Escape and the close button.
+    pub fn render(
+        self,
+        body: impl IntoElement,
+        footer: impl IntoElement,
+        theme: &Theme,
+        on_close: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Stateful<Div> {
+        let on_close = Rc::new(on_close);
+        let (backdrop, escape) = (on_close.clone(), on_close.clone());
+        let accent = theme.accent;
+        let root = div()
+            .id(self.id)
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .bg(crate::ui::backdrop(theme))
+            .occlude()
+            .on_mouse_down(gpui_kit::MouseButton::Left, move |_, window, cx| {
+                backdrop(window, cx);
+            })
+            .on_key_down(move |event, window, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    escape(window, cx);
+                }
+            });
+        trap_focus(root, self.stops).child(
+            card(theme)
+                .relative()
+                .flex()
+                .flex_col()
+                .max_w(px(self.width))
+                .map(|card| match self.max_height {
+                    Some(height) => card.max_h(px(height)),
+                    None => card.max_h_full(),
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .flex_col()
+                        .gap_2()
+                        .p_6()
+                        .pb_3()
+                        .child(
+                            // `leading-snug` is 27.5px; the browser's fractional layout paints
+                            // the card one row taller than 27.5 does here.
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_xl()
+                                .line_height(px(28.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .children(
+                                    self.icon.map(|name| {
+                                        crate::ui::icon(name, px(16.), theme.foreground)
+                                    }),
+                                )
+                                .child(self.title),
+                        )
+                        .children(self.description.map(|description| {
+                            div()
+                                .text_sm()
+                                .line_height(px(20.))
+                                .text_color(theme.muted_foreground)
+                                .child(description)
+                        }))
+                        .children(self.header),
+                )
+                .child(
+                    div()
+                        .id("dialog-panel")
+                        .flex()
+                        .flex_col()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .px_6()
+                        .pt_1()
+                        .pb_6()
+                        .child(body),
+                )
+                .child(footer)
+                .child(
+                    div()
+                        .id("dialog-close")
+                        .absolute()
+                        .top_2()
+                        .right_2()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(32.))
+                        .rounded(RADIUS)
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(accent))
+                        .child(crate::ui::icon("x", px(16.), theme.muted_foreground))
+                        .on_click(move |_, window, cx| on_close(window, cx)),
+                ),
+        )
+    }
+}
+
+/// `DialogFooter`.
+pub fn footer(theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_end()
+        .gap_2()
+        .px_6()
+        .py_4()
+        .border_t_1()
+        .border_color(theme.border)
+        .bg(theme.muted.opacity(0.72))
+        .rounded_b(RADIUS_2XL - px(1.))
+}
+
+/// A `Button` with its focus ring.
+pub fn focusable(button: Stateful<Div>, focus: &FocusHandle, theme: &Theme) -> Stateful<Div> {
+    let ring = focus_ring(theme);
+    button
+        .track_focus(focus)
+        .focus_visible(move |style| style.shadow(vec![ring]))
+}
+
+/// The footer's `Button variant="outline"` that cancels.
+pub fn cancel_button(small: bool, focus: &FocusHandle, theme: &Theme) -> Stateful<Div> {
+    let hover = if theme.is_dark() {
+        theme.input.opacity(0.64)
+    } else {
+        theme.accent.opacity(0.5)
+    };
+    focusable(
+        footer_button(
+            small,
+            "dialog-cancel",
+            "Cancel",
+            crate::settings::widgets::outline_bg(theme),
+            theme.input,
+            theme.foreground,
+            hover,
+        ),
+        focus,
+        theme,
+    )
+}
+
+/// The footer's primary `Button`; faded and inert while `disabled`.
+pub fn submit_button(
+    small: bool,
+    label: impl Into<SharedString>,
+    disabled: bool,
+    focus: &FocusHandle,
+    theme: &Theme,
+) -> Stateful<Div> {
+    // CSS `opacity-64` fades the button as one picture; GPUI fades fill and label apart.
+    let mix = |color: Hsla| {
+        if disabled {
+            theme.background.blend(color.opacity(0.64))
+        } else {
+            color
+        }
+    };
+    let fill = mix(theme.primary);
+    let button = footer_button(
+        small,
+        "dialog-submit",
+        label,
+        fill,
+        fill,
+        mix(theme.primary_foreground),
+        if disabled { fill } else { theme.primary_hover },
+    );
+    if disabled {
+        button.cursor_default()
+    } else {
+        focusable(button, focus, theme)
+    }
+}
+
 /// `focus-visible:ring-2 ring-inset ring-ring`; GPUI insets from the border box, so 2px clears
 /// the 1px border at spread 3.
 pub fn focus_ring(theme: &Theme) -> BoxShadow {
@@ -56,22 +315,23 @@ pub fn focus_ring(theme: &Theme) -> BoxShadow {
     }
 }
 
-/// `Button` at `size="default"` (`sm:h-8`, text-sm, medium).
+/// `Button` at `size="default"` (`sm:h-8`, text-sm, medium), or `sm` (28px).
 fn footer_button(
+    small: bool,
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     background: Hsla,
     border: Hsla,
     foreground: Hsla,
     hover: Hsla,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
+) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
         .items_center()
         .justify_center()
-        .h(px(32.))
-        .px(px(11.))
+        .h(px(if small { 28. } else { 32. }))
+        .px(px(if small { 9. } else { 11. }))
         .rounded(RADIUS)
         .border_1()
         .border_color(border)
@@ -81,7 +341,7 @@ fn footer_button(
         .text_color(foreground)
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .child(label)
+        .child(label.into())
 }
 
 pub fn render(
@@ -93,39 +353,12 @@ pub fn render(
 ) -> AnyElement {
     let on_cancel = Rc::new(on_cancel);
     let backdrop = crate::ui::backdrop(theme);
-    let border = if theme.is_dark() {
-        gpui_kit::white().opacity(0.08)
-    } else {
-        theme.foreground.opacity(0.1)
-    };
-    // Every confirm the drawer raises is destructive (`variant="destructive"`).
-    let (confirm_bg, confirm_fg, confirm_hover) = (
-        theme.destructive,
-        gpui_kit::white(),
-        theme.destructive.opacity(0.9),
-    );
-    let outline_bg = if theme.is_dark() {
-        theme.input.opacity(0.32)
-    } else {
-        theme.popover
-    };
-    let outline_hover = if theme.is_dark() {
-        theme.input.opacity(0.64)
-    } else {
-        theme.accent.opacity(0.5)
-    };
     let on_confirm = Rc::new(on_confirm);
     let cancel_backdrop = on_cancel.clone();
     let cancel_key = on_cancel.clone();
     let confirm_key = on_confirm.clone();
-    let (cancel_focus, confirm_focus) = (focus.cancel.clone(), focus.confirm.clone());
     let pressed_confirm = focus.confirm.clone();
-    let ring = |button: gpui_kit::Stateful<gpui_kit::Div>, handle: &FocusHandle| {
-        button
-            .track_focus(handle)
-            .focus_visible(|style| style.shadow(vec![focus_ring(theme)]))
-    };
-    div()
+    let root = div()
         .id("confirm-dialog")
         .absolute()
         .inset_0()
@@ -138,17 +371,7 @@ pub fn render(
         .on_mouse_down(gpui_kit::MouseButton::Left, move |_, window, cx| {
             cancel_backdrop(window, cx);
         })
-        // The dialog keeps focus on its two buttons: Tab moves between them, Enter and Space
-        // press the focused one, Escape cancels.
-        .key_context(CONTEXT)
-        .on_action(move |_: &FocusOther, window, cx| {
-            let next = if cancel_focus.is_focused(window) {
-                &confirm_focus
-            } else {
-                &cancel_focus
-            };
-            window.focus(next, cx);
-        })
+        // Enter and Space press the focused button, Escape cancels.
         .on_key_down(
             move |event, window, cx| match event.keystroke.key.as_str() {
                 "escape" => cancel_key(window, cx),
@@ -162,31 +385,13 @@ pub fn render(
                 }
                 _ => {}
             },
-        )
+        );
+    trap_focus(root, vec![focus.cancel.clone(), focus.confirm.clone()])
         .child(
-            div()
-                .id("confirm-dialog-card")
+            card(theme)
                 .flex()
                 .flex_col()
-                .w_full()
                 .max_w(px(512.))
-                .rounded(RADIUS_2XL)
-                .border_1()
-                .border_color(border)
-                // `dialog-glass` is background/80 over a 12px blur of the dimmed page, which is
-                // the background again; GPUI has no backdrop blur and paints shadows under
-                // translucent fills, so the surface is drawn opaque.
-                .bg(theme.background)
-                .shadow(vec![BoxShadow {
-                    color: gpui_kit::black().opacity(0.65),
-                    offset: point(px(0.), px(24.)),
-                    blur_radius: px(64.),
-                    spread_radius: px(-24.),
-                    inset: false,
-                }])
-                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
                 .child(
                     div()
                         .flex()
@@ -209,41 +414,24 @@ pub fn render(
                         })),
                 )
                 .child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .gap_2()
-                        .px_6()
-                        .py_4()
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .bg(theme.muted.opacity(0.72))
-                        .rounded_b(RADIUS_2XL - px(1.))
+                    footer(theme)
                         .child(
-                            ring(
-                                footer_button(
-                                    "confirm-cancel",
-                                    "Cancel",
-                                    outline_bg,
-                                    theme.input,
-                                    theme.foreground,
-                                    outline_hover,
-                                ),
-                                &focus.cancel,
-                            )
-                            .on_click(move |_, window, cx| on_cancel(window, cx)),
+                            cancel_button(false, &focus.cancel, theme)
+                                .on_click(move |_, window, cx| on_cancel(window, cx)),
                         )
                         .child(
-                            ring(
+                            focusable(
                                 footer_button(
+                                    false,
                                     "confirm-ok",
                                     "Confirm",
-                                    confirm_bg,
-                                    confirm_bg,
-                                    confirm_fg,
-                                    confirm_hover,
+                                    theme.destructive,
+                                    theme.destructive,
+                                    gpui_kit::white(),
+                                    theme.destructive.opacity(0.9),
                                 ),
                                 &focus.confirm,
+                                theme,
                             )
                             .on_click(move |_, window, cx| on_confirm(window, cx)),
                         ),

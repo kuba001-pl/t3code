@@ -1446,9 +1446,6 @@ impl PrDetail {
                 );
         let labels = detail["labels"].as_array().cloned().unwrap_or_default();
         let meta = div()
-            .pt(px(10.))
-            .px_4()
-            .pb_1()
             .flex()
             .flex_col()
             .gap_2()
@@ -1589,7 +1586,14 @@ impl PrDetail {
         div()
             .flex()
             .flex_col()
-            .child(meta)
+            .child(
+                div()
+                    .pt(px(10.))
+                    .px_4()
+                    .pb_1()
+                    .child(meta)
+                    .child(self.runs_about.clone()),
+            )
             .child(description)
             .child(checks_section)
             .child(self.comments_section(detail, theme, now, cx))
@@ -2235,7 +2239,7 @@ impl PrDetail {
             return div().into_any_element();
         }
         let surface = if theme.is_dark() {
-            crate::composer::mix(theme.card, theme.background, 0.8)
+            theme.composer
         } else {
             theme.background
         };
@@ -2253,6 +2257,7 @@ impl PrDetail {
             .border_color(theme.border.opacity(0.6))
             .bg(surface)
             .shadow_sm()
+            .map(crate::ui::css_blur)
             .cursor_pointer()
             .hover({
                 let border = theme.border;

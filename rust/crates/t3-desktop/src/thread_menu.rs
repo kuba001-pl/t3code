@@ -1,13 +1,13 @@
 //! What can be done to a thread from the command palette and the sidebar row's menu
 //! (`threadActionMenu.logic.ts`, `buildSidebarThreadMenuItems`).
 
-use gpui_kit::{App, Context, Entity};
+use gpui_kit::{App, Context, Entity, SharedString};
 use serde_json::{Value, json};
 use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::{ThreadShell, ThreadStatus};
 
 use crate::context_menu::Item;
-use crate::session::Session;
+use crate::session::{RequestThreadExit, Session, ThreadExit};
 
 #[derive(Clone)]
 pub enum ThreadAct {
@@ -20,6 +20,11 @@ pub enum ThreadAct {
     Snooze(String),
     CustomSnooze,
     ShareWithGuest,
+    Group,
+    Ungroup,
+    MoveToProject,
+    TurnIntoProject,
+    ContinueElsewhere,
     RegenerateTitle,
     MarkUnread,
     AutoSettle(bool),
@@ -27,6 +32,10 @@ pub enum ThreadAct {
     Archive,
     Delete,
     RestartSession,
+}
+
+fn exit(session: &Entity<Session>, exit: ThreadExit, thread_id: ThreadId, cx: &mut App) {
+    session.update(cx, |_, cx| cx.emit(RequestThreadExit::one(exit, thread_id)));
 }
 
 /// Runs an action on a thread (`useThreadActionMenu`'s `run`); whether the composer takes the
@@ -79,9 +88,8 @@ pub fn run(
             });
             return Some(true);
         }
-        ThreadAct::Pin(pinned) => {
-            session.update(cx, |session, cx| session.set_pinned(thread_id, pinned, cx));
-        }
+        ThreadAct::Pin(true) => session.update(cx, |session, cx| session.pin(thread_id, cx)),
+        ThreadAct::Pin(false) => exit(session, ThreadExit::Unpin, thread_id, cx),
         ThreadAct::Settle => session.update(cx, |session, cx| session.settle(thread_id, cx)),
         ThreadAct::Unsettle => {
             session.update(cx, |session, cx| session.unsettle(thread_id, cx));
@@ -110,25 +118,47 @@ pub fn run(
                 "Failed to update auto-settle",
             ),
         ),
-        ThreadAct::Archive => {
-            session.update(cx, |session, cx| session.archive(thread_id, cx));
-        }
+        ThreadAct::Archive => exit(session, ThreadExit::Archive, thread_id, cx),
         ThreadAct::Delete => {
-            session.update(cx, |_, cx| {
-                cx.emit(crate::session::RequestDeleteThread(thread_id));
-            });
+            exit(session, ThreadExit::Delete, thread_id, cx);
             return None;
         }
         // The workspace closes the palette and opens the dialog.
         ThreadAct::CustomSnooze => {
             session.update(cx, |_, cx| {
-                cx.emit(crate::session::RequestCustomSnooze(thread_id));
+                cx.emit(crate::session::RequestCustomSnooze(vec![thread_id]));
             });
             return None;
         }
         ThreadAct::ShareWithGuest => {
             session.update(cx, |_, cx| {
                 cx.emit(crate::session::RequestGuestShare(thread_id));
+            });
+            return None;
+        }
+        ThreadAct::Group => {
+            session.update(cx, |_, cx| {
+                cx.emit(crate::session::RequestThreadGroup(
+                    crate::thread_groups::Request::Add(thread_id),
+                ));
+            });
+            return None;
+        }
+        ThreadAct::Ungroup => session.update(cx, |session, cx| {
+            session.set_group(vec![thread_id], None, cx);
+        }),
+        ThreadAct::MoveToProject => {
+            session.update(cx, |_, cx| {
+                cx.emit(crate::session::RequestThreadMove(thread_id));
+            });
+            return None;
+        }
+        ThreadAct::TurnIntoProject => session.update(cx, |session, cx| {
+            crate::thread_move::turn_into_project(session, &thread_id, cx);
+        }),
+        ThreadAct::ContinueElsewhere => {
+            session.update(cx, |_, cx| {
+                cx.emit(crate::session::RequestThreadHandoff(thread_id));
             });
             return None;
         }
@@ -147,21 +177,59 @@ pub enum Entry {
     Rename,
 }
 
-const SNOOZE_IDS: [&str; 8] = [
-    "snooze:0", "snooze:1", "snooze:2", "snooze:3", "snooze:4", "snooze:5", "snooze:6", "snooze:7",
-];
+/// The snooze presets as menu items, then "Custom…"; `act` records what each id does.
+pub fn snooze_items(
+    session: &Session,
+    mut act: impl FnMut(SharedString, ThreadSnooze),
+) -> Vec<Item> {
+    let presets = crate::snooze::presets(session.snooze_presets.as_ref(), crate::time::now_ms());
+    let mut items: Vec<Item> = presets
+        .into_iter()
+        .enumerate()
+        .map(|(index, preset)| {
+            let id = SharedString::from(format!("snooze:{index}"));
+            act(id.clone(), ThreadSnooze::Until(preset.until));
+            Item::new(id, preset.label).detail((!preset.when.is_empty()).then_some(preset.when))
+        })
+        .collect();
+    act("snooze:custom".into(), ThreadSnooze::Custom);
+    let custom = Item::new("snooze:custom", "Custom…");
+    items.push(if items.is_empty() {
+        custom
+    } else {
+        custom.separated()
+    });
+    items
+}
 
-/// The sidebar row menu and what each of its ids does: status, edit, share and copy, remove.
-/// Groups, moving a thread and pop-out windows are not in this client, so their items are not
-/// offered; "Hand off" then holds one item, which the web shows directly.
+pub enum ThreadSnooze {
+    Until(String),
+    Custom,
+}
+
+/// `submenuOrSingle`: a submenu, or its only entry shown directly.
+fn submenu_or_single(
+    id: &'static str,
+    label: &'static str,
+    mut children: Vec<Item>,
+) -> Option<Item> {
+    if children.len() <= 1 {
+        return children.pop();
+    }
+    Some(Item::new(id, label).submenu(children))
+}
+
+/// The sidebar row menu and what each of its ids does: status, edit and organize, transfer and
+/// copy, remove.
 pub fn sidebar_items(
     session: &Session,
     thread: &ThreadShell,
-    cx: &App,
-) -> (Vec<Item>, Vec<(&'static str, Entry)>) {
-    let mut entries = Vec::new();
+    cx: &mut App,
+) -> (Vec<Item>, Vec<(SharedString, Entry)>) {
+    let mut entries: Vec<(SharedString, Entry)> = Vec::new();
+    let mut snoozes = Vec::new();
     let mut act = |id: &'static str, entry: Entry| {
-        entries.push((id, entry));
+        entries.push((id.into(), entry));
         id
     };
     // The keys act on the open thread, so only its row names them.
@@ -187,23 +255,15 @@ pub fn sidebar_items(
     items.push(if crate::snooze::effective(thread, crate::time::now_ms()) {
         Item::new(act("unsnooze", Entry::Act(ThreadAct::Wake)), "Wake")
     } else {
-        let presets =
-            crate::snooze::presets(session.snooze_presets.as_ref(), crate::time::now_ms());
-        let mut children: Vec<Item> = SNOOZE_IDS
-            .into_iter()
-            .zip(presets)
-            .map(|(id, preset)| {
-                act(id, Entry::Act(ThreadAct::Snooze(preset.until)));
-                Item::new(id, preset.label).detail((!preset.when.is_empty()).then_some(preset.when))
-            })
-            .collect();
-        children.push(
-            Item::new(
-                act("snooze:custom", Entry::Act(ThreadAct::CustomSnooze)),
-                "Custom…",
-            )
-            .separated(),
-        );
+        let children = snooze_items(session, |id, snooze| {
+            snoozes.push((
+                id,
+                Entry::Act(match snooze {
+                    ThreadSnooze::Until(until) => ThreadAct::Snooze(until),
+                    ThreadSnooze::Custom => ThreadAct::CustomSnooze,
+                }),
+            ));
+        });
         Item::new("snooze", "Snooze")
             .disabled(!crate::snooze::can_snooze(thread))
             .submenu(children)
@@ -240,6 +300,43 @@ pub fn sidebar_items(
         .disabled(regenerating)
         .detail(shortcut("thread.regenerateTitle", "")),
     );
+    let mut organize = Vec::new();
+    if session.thread_groups() {
+        let grouped = crate::thread_list::group(thread).is_some();
+        organize.push(Item::new(
+            act("group", Entry::Act(ThreadAct::Group)),
+            if grouped {
+                "Move to group…"
+            } else {
+                "Add to group…"
+            },
+        ));
+        if grouped {
+            organize.push(Item::new(
+                act("ungroup", Entry::Act(ThreadAct::Ungroup)),
+                "Remove from group",
+            ));
+        }
+    }
+    if crate::thread_move::can_move(session, thread) {
+        organize.push(
+            Item::new(
+                act("move-workspace", Entry::Act(ThreadAct::MoveToProject)),
+                "Move to project…",
+            )
+            .disabled(busy),
+        );
+    }
+    if crate::thread_move::can_become_project(session, thread) {
+        organize.push(
+            Item::new(
+                act("turn-into-project", Entry::Act(ThreadAct::TurnIntoProject)),
+                "Turn into project",
+            )
+            .disabled(busy),
+        );
+    }
+    items.extend(submenu_or_single("organize", "Organize", organize));
     let mut copy = vec![
         Item::new(
             act(
@@ -276,23 +373,50 @@ pub fn sidebar_items(
         });
     }
     let copy = Item::new("copy", "Copy").submenu(copy);
-    if crate::guest_share::available(session) {
-        items.push(
+    let mut hand_off = Vec::new();
+    if crate::thread_move::can_continue_elsewhere(session, thread) {
+        hand_off.push(
             Item::new(
-                act("share-guest", Entry::Act(ThreadAct::ShareWithGuest)),
-                "Share with guest…",
+                act(
+                    "continue-elsewhere",
+                    Entry::Act(ThreadAct::ContinueElsewhere),
+                ),
+                "Continue on another machine…",
             )
-            .separated(),
+            .disabled(busy),
         );
-        items.push(copy);
-    } else {
-        items.push(copy.separated());
     }
+    if crate::guest_share::available(session) {
+        hand_off.push(Item::new(
+            act("share-guest", Entry::Act(ThreadAct::ShareWithGuest)),
+            "Share with guest…",
+        ));
+    }
+    let transfer = submenu_or_single("hand-off", "Hand off", hand_off)
+        .into_iter()
+        .chain([copy]);
+    items.extend(transfer.enumerate().map(
+        |(index, item)| {
+            if index == 0 { item.separated() } else { item }
+        },
+    ));
     items.push(
         Item::new(act("archive", Entry::Act(ThreadAct::Archive)), "Archive")
             .disabled(busy)
             .separated(),
     );
-    items.push(Item::new(act("delete", Entry::Act(ThreadAct::Delete)), "Delete…").destructive());
+    let confirms = crate::settings::store::client_value("confirmThreadDelete", cx);
+    items.push(
+        Item::new(
+            act("delete", Entry::Act(ThreadAct::Delete)),
+            if confirms == Value::Bool(false) {
+                "Delete"
+            } else {
+                "Delete…"
+            },
+        )
+        .destructive(),
+    );
+    entries.extend(snoozes);
     (items, entries)
 }
