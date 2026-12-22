@@ -523,7 +523,7 @@ pub fn decide_fork_dispatch(
         && (!from_specific_turn || flag(&fork_capabilities, "threads", "canForkFromTurn"))
         && fork_capabilities["identity"]["nativeThreadIds"] == "strong"
         // Only these adapters fork a native conversation at turn start in this server.
-        && matches!(driver.as_str(), "codex" | "claudeAgent");
+        && matches!(driver.as_str(), "codex" | "claudeAgent" | "opencode");
     let execution = if !has_source {
         None
     } else if native {

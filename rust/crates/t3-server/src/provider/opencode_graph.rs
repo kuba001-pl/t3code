@@ -238,6 +238,7 @@ pub(super) struct Graph {
 /// What a root turn starts with.
 pub(super) struct Begin {
     pub(super) started: Started,
+    pub(super) own_thread_id: Option<String>,
     pub(super) turn: OcTurn,
     pub(super) app_thread: Value,
     pub(super) model: String,
@@ -1222,7 +1223,9 @@ impl Graph {
             return;
         };
         let mut started = root.started.clone();
-        if let Some(thread) = thread {
+        if let Some(thread) = thread
+            && thread["id"] == started.provider_thread["id"]
+        {
             started.provider_thread = thread;
         }
         let (late, events) = mpsc::unbounded_channel();
@@ -1373,7 +1376,12 @@ impl Graph {
                 before: None,
             },
         );
-        let thread = begin.started.provider_thread;
+        let mut thread = begin.started.provider_thread;
+        if let Some(own) = begin.own_thread_id {
+            thread["id"] = json!(own);
+            thread["pendingBackgroundTasks"] = json!([]);
+            thread["goal"] = Value::Null;
+        }
         match self.node_mut(&session_id) {
             Some(node) => {
                 // What still runs in the background was published with the last snapshot.

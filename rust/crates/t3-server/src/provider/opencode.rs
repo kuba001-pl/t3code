@@ -84,6 +84,9 @@ pub(super) struct ThreadState {
     /// What the session last loaded the thread for (`providerThreadLoadKey`); a turn with the
     /// same key skips the reload.
     loaded_key: Option<String>,
+    /// A forked session's own provider thread id, which its items and snapshots carry until the
+    /// thread is loaded again; the run keeps the id it was created with.
+    own_thread_id: Option<String>,
 }
 
 pub struct OcSession {
@@ -687,6 +690,7 @@ impl OcSession {
             unsettled: false,
             unsettled_started: false,
             loaded_key: None,
+            own_thread_id: None,
         }));
         lock(&self.threads).insert(session_id, state.clone());
         state
@@ -1399,7 +1403,14 @@ async fn fork_thread(
             .await
             .map_err(|error| error.message())?;
     }
-    lock(&state).loaded_key = Some(load_key(start, forked_id));
+    {
+        let mut state = lock(&state);
+        state.loaded_key = Some(load_key(start, forked_id));
+        state.own_thread_id = Some(format!(
+            "provider-thread:provider:{DRIVER}:native-thread:{}",
+            ids::enc(forked_id)
+        ));
+    }
     Ok((state, forked["model"].clone()))
 }
 
@@ -1549,7 +1560,11 @@ async fn load_thread(
                 .await
                 .map_err(|error| error.load_message())?;
         }
-        lock(&state).loaded_key = Some(load_key(start, &session_id));
+        {
+            let mut state = lock(&state);
+            state.loaded_key = Some(load_key(start, &session_id));
+            state.own_thread_id = None;
+        }
         return Ok((state, native["model"].clone()));
     }
     session.read_models_once(&directory).await;
@@ -1799,6 +1814,7 @@ pub(crate) async fn start_turn(
             .map_err(ProviderError::ThreadLoad)?,
     };
     let session_id = lock(&state).session_id.clone();
+    let own_thread_id = lock(&state).own_thread_id.clone();
     if let Some(active) = &lock(&state).active {
         return Err(failed(format!(
             "OpenCode session {session_id} already has an active turn ({active})"
@@ -1825,11 +1841,13 @@ pub(crate) async fn start_turn(
                 thread["firstRunOrdinal"] = run_ordinal.clone();
             }
             thread["lastRunOrdinal"] = run_ordinal.clone();
-            thread["pendingBackgroundTasks"] = background.clone();
-            if thread.get("goal").is_none() {
-                thread["goal"] = Value::Null;
+            if own_thread_id.is_none() {
+                thread["pendingBackgroundTasks"] = background.clone();
+                if thread.get("goal").is_none() {
+                    thread["goal"] = Value::Null;
+                }
             }
-            handoffs.shape_running_thread(&start, thread, false);
+            handoffs.shape_running_thread(&start, thread, forked.is_some());
         },
     );
     let mut begun = begun;
@@ -1888,7 +1906,9 @@ pub(crate) async fn start_turn(
             event_run_id: run_id.to_owned(),
             scope: String::new(),
             root_node_id: started.root_node_id.clone(),
-            provider_thread_id: started.provider_thread_id.clone(),
+            provider_thread_id: own_thread_id
+                .clone()
+                .unwrap_or_else(|| started.provider_thread_id.clone()),
             instance_id: instance_id.clone(),
             session_id: session_id.clone(),
         },
@@ -2002,6 +2022,7 @@ pub(crate) async fn start_turn(
     };
     let begin = Begin {
         started,
+        own_thread_id,
         turn,
         app_thread,
         model: start.model().to_owned(),
