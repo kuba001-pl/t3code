@@ -2,13 +2,13 @@
 //! `apps/server/src/auth/RpcAuthorization.ts`. Host configuration (SSH, Expo, Simlock hosts) is
 //! not served: this server has only the local host.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use t3_protocol::rpc::{CauseReason, Exit};
 use tokio::sync::mpsc;
 
 use t3_devices::{DeviceBackend, Platform, Setting};
 
-use super::{DeviceError, HOST_ID};
+use super::{Configure, DeviceError, HOST_ID};
 use crate::SharedState;
 use crate::auth::{Session, legacy_parent};
 use crate::rpc::Reply;
@@ -17,8 +17,11 @@ const READ: &str = "orchestration:read";
 const OPERATE: &str = "orchestration:operate";
 const SETTINGS: &str = "settings:write";
 
-fn scope(tag: &str) -> Option<&'static str> {
+fn scope(tag: &str, payload: &Value) -> Option<&'static str> {
+    let given = |key: &str| payload.get(key).is_some_and(|v| !v.is_null());
     Some(match tag {
+        // `requiredScopeForDeviceList`
+        "device.list" if given("retryHostId") || given("updateTool") => OPERATE,
         "device.list" | "device.detail" | "subscribeDeviceState" => READ,
         "device.open" | "device.close" | "device.shutdown" | "device.action" => OPERATE,
         "device.configure" | "device.testHost" | "device.easAccount" | "device.simlockIdentity" => {
@@ -55,10 +58,22 @@ fn missing(field: &str) -> Reply {
 fn other_host(host: Option<&str>) -> Option<Reply> {
     host.filter(|h| *h != HOST_ID).map(|host| {
         fail(json!({
-            "_tag": "DeviceHostUnavailableError",
-            "hostId": host,
-            "reason": "This server serves devices on this machine only.",
+            "_tag": "DeviceHostUnavailableError", "hostId": host, "reason": "Unknown host.",
         }))
+    })
+}
+
+/// `DeviceConfigureInput`; a null field counts as left out.
+fn configure_input(payload: &Value) -> Result<Configure, String> {
+    let field = |key: &str| match payload.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(format!("Expected boolean | null\n  at [\"{key}\"]")),
+    };
+    Ok(Configure {
+        enabled: field("enabled")?,
+        agent_access: field("agentAccessEnabled")?,
+        onboarded: field("onboardingCompleted")?,
     })
 }
 
@@ -69,7 +84,7 @@ pub async fn dispatch(
     tag: &str,
     payload: &Value,
 ) -> Option<Reply> {
-    let scope = scope(tag)?;
+    let scope = scope(tag, payload)?;
     if !session.has_scope(scope) {
         return Some(fail(json!({
             "_tag": "EnvironmentAuthorizationError",
@@ -88,6 +103,7 @@ pub async fn dispatch(
                 let devices = &state.devices;
                 let mut changes = devices.subscribe();
                 changes.mark_unchanged();
+                devices.ensure_checked().await;
                 if tx.send(vec![devices.state_json()]).await.is_err() {
                     return;
                 }
@@ -102,12 +118,52 @@ pub async fn dispatch(
             Reply::Feed(rx)
         }
         "device.list" => {
-            if payload.get("inspectOnly") != Some(&json!(true)) {
+            if payload.get("updateTool").is_some_and(|v| !v.is_null()) {
+                return Some(fail(json!({
+                    "_tag": "DeviceOperationError",
+                    "operation": "update device tool",
+                    "reason": "request_failed",
+                    "cause": {
+                        "name": "Error",
+                        "message": "Tool installation is unavailable in this device service.",
+                    },
+                })));
+            }
+            if let Some(reply) = other_host(str_field(payload, "retryHostId")) {
+                return Some(reply);
+            }
+            if payload.get("inspectOnly") == Some(&json!(true)) {
+                devices.inspect().await;
+            } else {
+                devices.ensure_checked().await;
                 devices.refresh(true).await;
             }
             success(devices.state_json())
         }
-        "device.configure" => success(devices.state_json()),
+        "device.configure" => {
+            let input = match configure_input(payload) {
+                Ok(input) => input,
+                Err(message) => return Some(Reply::Exit(crate::rpc::die(message))),
+            };
+            let save = async |patch: Map<String, Value>| {
+                let saved = state.host.settings.update(&patch, None).await;
+                saved.map(drop).map_err(|error| {
+                    let path = state.host.settings.path();
+                    crate::workspace::wire::tagged_defect(
+                        "ServerSettingsError",
+                        format!(
+                            "Server settings error at {path} (operation: {}).",
+                            error.operation
+                        ),
+                        None,
+                    )
+                })
+            };
+            match devices.configure(input, save).await {
+                Ok(()) => success(devices.state_json()),
+                Err(error) => device_error(error),
+            }
+        }
         "device.open" => {
             if let Some(reply) = other_host(str_field(payload, "hostId")) {
                 return Some(reply);
@@ -119,7 +175,10 @@ pub async fn dispatch(
                 return Some(missing("threadId, deviceId"));
             };
             let boot = payload.get("boot") != Some(&json!(false));
-            match devices.open(thread, device, boot).await {
+            let platform = payload
+                .get("platform")
+                .and_then(|p| serde_json::from_value(p.clone()).ok());
+            match devices.open(thread, device, platform, boot).await {
                 Ok(session) => success(json!(session)),
                 Err(error) => device_error(error),
             }
@@ -162,11 +221,21 @@ pub async fn dispatch(
             }
         }
         "device.action" => action(state, payload).await,
-        // Remote device hosts are not served by this server.
+        // Remote device hosts are not served by this server; these are the answers Node's service
+        // gives without them.
+        "device.easAccount" => fail(json!({
+            "_tag": "DeviceEasAccountError",
+            "reason": "Expo accounts are unavailable in this device service.",
+        })),
+        "device.simlockIdentity" => fail(json!({
+            "_tag": "DeviceSimlockIdentityError",
+            "reason": "Simlock hosts are unavailable in this device service.",
+        })),
         _ => fail(json!({
             "_tag": "DeviceHostUnavailableError",
-            "hostId": str_field(payload, "id").or(str_field(payload, "hostId")).unwrap_or("remote"),
-            "reason": "This server serves devices on this machine only.",
+            "hostId": str_field(payload, "id").unwrap_or("remote"),
+            "hostLabel": str_field(payload, "label"),
+            "reason": "SSH probing is unavailable in this device service.",
         })),
     })
 }

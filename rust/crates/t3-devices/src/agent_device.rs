@@ -239,6 +239,14 @@ impl DeviceBackend for AgentDeviceBackend {
             .map(drop)
     }
 
+    /// The panel's names use underscores, agent-device's use dashes.
+    async fn orient(&self, id: &str, orientation: &str) -> Result<()> {
+        let orientation = orientation.replace('_', "-");
+        self.call(&["orientation"], &[&orientation], Some(id), SHORT)
+            .await
+            .map(drop)
+    }
+
     async fn screenshot(&self, id: &str) -> Result<Frame> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("screen.png");

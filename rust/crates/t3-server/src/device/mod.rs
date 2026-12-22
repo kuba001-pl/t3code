@@ -20,9 +20,11 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use t3_devices::{BackendKind, DeviceBackend, Level, Platform, Readiness};
 use tokio::sync::watch;
+
+use crate::host::settings::SettingsStore;
 
 pub use live::{LiveFrame, LiveHub};
 
@@ -32,7 +34,13 @@ pub const HUB_BASE_PATH: &str = "/api/device-hub";
 /// The server setting (Settings → Labs) that turns on Apple simulators without Xcode (x86sim).
 /// Not in Node's settings schema: unknown keys survive settings patches, and absent reads as off.
 pub const X86SIM_SETTING: &str = "x86simEnabled";
-const X86SIM_OFF: &str = "Apple simulators without Xcode are a highly experimental Labs feature. Turn them on in Settings → Labs.";
+/// `platformReason`: what Node says where Apple's simulators cannot run.
+const NO_APPLE_SIMULATORS: &str = "iOS Simulators need macOS with Xcode.";
+const NO_ANDROID_SDK: &str = "Android SDK was not found. Install it with Android Studio or set ANDROID_HOME to your SDK directory.";
+/// Why every device operation is refused while `enableDeviceSupport` is off.
+const SUPPORT_OFF: &str = "Device support is off. Enable it in the Device panel before installing or starting device tools.";
+/// What `/api/device-hub` answers then.
+pub const HUB_OFF: &str = "Device hub is not running";
 
 /// How often an unknown device id may trigger a re-list. Every device route takes an id from the
 /// request, so without this a client could make each request run every backend's list.
@@ -77,8 +85,49 @@ struct PlatformStatus {
     input_unavailable: Option<String>,
 }
 
+/// The device settings (`readDeviceSettings`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DeviceSettings {
+    pub enabled: bool,
+    pub agent_access: bool,
+    pub onboarded: bool,
+}
+
+/// `DeviceConfigureInput`; a field left out keeps its setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Configure {
+    pub enabled: Option<bool>,
+    pub agent_access: Option<bool>,
+    pub onboarded: Option<bool>,
+}
+
+/// `hostStatus` of this machine. `Idle` is on with nothing to run: no platform is available here.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum HostStatus {
+    #[default]
+    Disabled,
+    Idle,
+    Starting,
+    Ready,
+}
+
+impl HostStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Idle => "idle",
+            Self::Starting => "starting",
+            Self::Ready => "ready",
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
+    status: HostStatus,
+    /// As of the last `device.configure` (or the start), like the TS server's state.
+    agent_access: bool,
+    onboarded: bool,
     devices: Vec<DeviceSummary>,
     sessions: Vec<DeviceSession>,
     booting: Vec<(DeviceSummary, String)>,
@@ -90,12 +139,33 @@ struct State {
     detail: Option<String>,
     incomplete: Vec<Platform>,
     listed: bool,
+    /// `platforms` was read at least once.
+    checked: bool,
     revision: u64,
+}
+
+impl State {
+    fn new(settings: DeviceSettings) -> Self {
+        Self {
+            status: if settings.enabled {
+                HostStatus::Idle
+            } else {
+                HostStatus::Disabled
+            },
+            agent_access: settings.agent_access,
+            onboarded: settings.onboarded,
+            ..Self::default()
+        }
+    }
 }
 
 /// A device operation's failure, encoded as the TS contract's tagged errors.
 #[derive(Debug)]
 pub enum DeviceError {
+    /// This machine cannot serve devices now (`DeviceHostUnavailableError`).
+    Host(&'static str),
+    /// The device settings could not be saved.
+    Configure(Value),
     NotFound(String),
     PlatformUnavailable(Platform, String),
     Boot {
@@ -113,6 +183,14 @@ impl DeviceError {
         let cause =
             |error: &t3_devices::Error| json!({"name": "Error", "message": error.to_string()});
         match self {
+            Self::Host(reason) => json!({
+                "_tag": "DeviceHostUnavailableError", "hostId": HOST_ID,
+                "hostLabel": HOST_LABEL, "reason": reason,
+            }),
+            Self::Configure(cause) => json!({
+                "_tag": "DeviceOperationError", "operation": "configure",
+                "reason": "settings_failed", "cause": cause,
+            }),
             Self::NotFound(device) => json!({
                 "_tag": "DeviceNotFoundError", "hostId": HOST_ID, "deviceId": device,
             }),
@@ -150,6 +228,8 @@ impl DeviceError {
 
     pub fn message(&self) -> String {
         match self {
+            Self::Host(reason) => format!("{HOST_LABEL} is unavailable: {reason}"),
+            Self::Configure(cause) => format!("Device configure failed: {}", cause["message"]),
             Self::NotFound(device) => format!("Device {device} was not found on host {HOST_ID}."),
             Self::PlatformUnavailable(platform, reason) => {
                 format!("{platform:?} devices are unavailable on host {HOST_ID}: {reason}")
@@ -169,12 +249,20 @@ struct Driver {
 
 pub struct DeviceService {
     drivers: Vec<Driver>,
+    /// Where the device settings are read; `None` in tests, which have everything on.
+    settings: Option<SettingsStore>,
+    /// One `device.configure` at a time.
+    configuring: tokio::sync::Mutex<()>,
+    /// Counts the times device support was turned off; streams and input sockets end on a change.
+    stopped: watch::Sender<u64>,
     /// The Labs toggle for x86sim; while off its driver lists nothing and owns nothing.
     x86sim_enabled: AtomicBool,
     state: Mutex<State>,
     changed: watch::Sender<u64>,
     live: Mutex<HashMap<String, Weak<LiveHub>>>,
     inputs: Mutex<HashMap<String, Weak<input::InputQueue>>>,
+    /// The orientation each device was last turned to through its input socket.
+    turned: Mutex<HashMap<String, String>>,
     /// Where bound `t3-device` launchers for agents are written.
     targets_dir: PathBuf,
     /// When an unknown id last re-listed devices.
@@ -185,9 +273,8 @@ pub struct DeviceService {
 pub fn follow_x86sim_setting(state: &crate::SharedState) {
     let state = state.clone();
     let mut changes = state.host.settings.subscribe();
-    let enabled = |settings: &serde_json::Map<String, Value>| {
-        settings.get(X86SIM_SETTING) == Some(&Value::Bool(true))
-    };
+    let enabled =
+        |settings: &Map<String, Value>| settings.get(X86SIM_SETTING) == Some(&Value::Bool(true));
     tokio::spawn(async move {
         let on = enabled(&state.host.settings.get());
         state.devices.set_x86sim_enabled(on).await;
@@ -214,7 +301,7 @@ impl DeviceService {
     /// The drivers this host can use. Apple simulators: x86sim on Linux x86_64 (zero-VM, off
     /// until the Labs toggle turns it on), agent-device on macOS. Android: adb and the emulator
     /// everywhere.
-    pub fn new(state_dir: PathBuf) -> Self {
+    pub fn new(state_dir: PathBuf, settings: SettingsStore) -> Self {
         let mut drivers = Vec::new();
         if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             drivers.push(Driver {
@@ -235,8 +322,10 @@ impl DeviceService {
             backend: t3_devices::backend(BackendKind::Android),
             platform: None,
         });
-        let service = Self::with_drivers(drivers, state_dir);
+        let mut service = Self::with_drivers(drivers, state_dir);
+        service.settings = Some(settings);
         service.x86sim_enabled.store(false, Ordering::Relaxed);
+        *lock(&service.state) = State::new(service.device_settings());
         // Sessions do not survive a restart, so neither do their launchers (the quickStart
         // promises this).
         let _ = std::fs::remove_dir_all(&service.targets_dir);
@@ -247,13 +336,139 @@ impl DeviceService {
         let (changed, _) = watch::channel(0);
         Self {
             drivers,
+            settings: None,
+            configuring: tokio::sync::Mutex::default(),
+            stopped: watch::channel(0).0,
             x86sim_enabled: AtomicBool::new(true),
-            state: Mutex::default(),
+            state: Mutex::new(State::new(DeviceSettings {
+                enabled: true,
+                agent_access: true,
+                onboarded: true,
+            })),
             changed,
             live: Mutex::default(),
             inputs: Mutex::default(),
+            turned: Mutex::default(),
             targets_dir: state_dir.join("device").join("targets"),
             unknown_relist: Mutex::default(),
+        }
+    }
+
+    /// Read from the settings file every time, so an edit counts at once.
+    pub fn device_settings(&self) -> DeviceSettings {
+        let Some(store) = &self.settings else {
+            return DeviceSettings {
+                enabled: true,
+                agent_access: true,
+                onboarded: true,
+            };
+        };
+        let settings = store.get();
+        let on = |key: &str| settings.get(key) == Some(&Value::Bool(true));
+        DeviceSettings {
+            enabled: on("enableDeviceSupport"),
+            agent_access: on("enableAgentDeviceAccess"),
+            onboarded: on("deviceOnboardingCompleted"),
+        }
+    }
+
+    fn require_enabled(&self) -> Result<(), DeviceError> {
+        if self.device_settings().enabled {
+            Ok(())
+        } else {
+            Err(DeviceError::Host(SUPPORT_OFF))
+        }
+    }
+
+    /// Whether `/api/device-hub` serves: device support is on and this machine can run something.
+    pub fn hub_running(&self) -> bool {
+        let idle = {
+            let state = lock(&self.state);
+            state.checked && !state.platforms.iter().any(|p| p.available)
+        };
+        !idle && self.device_settings().enabled
+    }
+
+    /// Resolves when device support is next turned off.
+    pub fn stopped(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut stopped = self.stopped.subscribe();
+        async move {
+            if stopped.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    /// `configure`: saves the given settings through `save`, then applies them. Turning support off
+    /// ends every session, stream and launcher (the devices themselves keep running); turning
+    /// agent access off removes the launchers.
+    pub async fn configure<S>(&self, input: Configure, save: S) -> Result<(), DeviceError>
+    where
+        S: AsyncFnOnce(Map<String, Value>) -> Result<(), Value>,
+    {
+        self.ensure_checked().await;
+        {
+            let _one = self.configuring.lock().await;
+            let current = self.device_settings();
+            let enabled = input.enabled.unwrap_or(current.enabled);
+            let agent_access = input.agent_access.unwrap_or(current.agent_access);
+            let mut patch = Map::new();
+            for (key, value) in [
+                ("enableDeviceSupport", input.enabled),
+                ("enableAgentDeviceAccess", input.agent_access),
+                ("deviceOnboardingCompleted", input.onboarded),
+            ] {
+                if let Some(value) = value {
+                    patch.insert(key.into(), Value::Bool(value));
+                }
+            }
+            save(patch).await.map_err(DeviceError::Configure)?;
+            if !enabled || input.agent_access == Some(false) {
+                let _ = std::fs::remove_dir_all(&self.targets_dir);
+            }
+            {
+                let mut state = lock(&self.state);
+                if !enabled {
+                    state.devices.clear();
+                    state.sessions.clear();
+                    state.booting.clear();
+                    state.boot_progress.clear();
+                    state.detail = None;
+                    state.incomplete.clear();
+                }
+                state.listed = false;
+                state.status = if enabled {
+                    HostStatus::Idle
+                } else {
+                    HostStatus::Disabled
+                };
+                state.agent_access = agent_access;
+                if let Some(onboarded) = input.onboarded {
+                    state.onboarded = onboarded;
+                }
+                self.bump(&mut state);
+            }
+            if !enabled {
+                self.stopped.send_modify(|count| *count += 1);
+            }
+        }
+        self.refresh(true).await;
+        Ok(())
+    }
+
+    /// `inspect`: checks again what this machine can run, whether or not support is on.
+    pub async fn inspect(&self) {
+        let platforms = self.platforms().await;
+        let mut state = lock(&self.state);
+        state.platforms = platforms;
+        state.checked = true;
+        self.bump(&mut state);
+    }
+
+    /// Checks once what this machine can run; the setup screen shows it before support is on.
+    pub async fn ensure_checked(&self) {
+        if !lock(&self.state).checked {
+            self.inspect().await;
         }
     }
 
@@ -274,8 +489,24 @@ impl DeviceService {
         }
     }
 
-    /// Re-lists every backend's devices, and re-checks readiness when `readiness` is set.
+    /// Re-lists every backend's devices, and re-checks readiness when `readiness` is set. Does
+    /// nothing while device support is off.
     pub async fn refresh(&self, readiness: bool) {
+        if !self.device_settings().enabled {
+            return;
+        }
+        if readiness {
+            self.inspect().await;
+        } else {
+            self.ensure_checked().await;
+        }
+        {
+            let mut state = lock(&self.state);
+            if state.status == HostStatus::Idle && state.platforms.iter().any(|p| p.available) {
+                state.status = HostStatus::Starting;
+                self.bump(&mut state);
+            }
+        }
         let mut devices: Vec<DeviceSummary> = Vec::new();
         let mut problems = Vec::new();
         let mut incomplete = Vec::new();
@@ -302,17 +533,17 @@ impl DeviceService {
                 }
             }
         }
-        let platforms = if readiness {
-            Some(self.platforms().await)
-        } else {
-            None
-        };
+        if !self.device_settings().enabled {
+            return;
+        }
         let mut state = lock(&self.state);
         state.devices = devices;
         state.detail = (!problems.is_empty()).then(|| problems.join("\n"));
         state.incomplete = incomplete;
-        if let Some(platforms) = platforms {
-            state.platforms = platforms;
+        if state.platforms.iter().any(|p| p.available) {
+            state.status = HostStatus::Ready;
+        } else if state.status != HostStatus::Disabled {
+            state.status = HostStatus::Idle;
         }
         state.listed = true;
         self.bump(&mut state);
@@ -329,11 +560,7 @@ impl DeviceService {
                 out.push(PlatformStatus {
                     platform,
                     available: false,
-                    reason: Some(if self.has_x86sim() {
-                        X86SIM_OFF.into()
-                    } else {
-                        "Apple simulators need macOS with Xcode.".into()
-                    }),
+                    reason: Some(NO_APPLE_SIMULATORS.into()),
                     input_unavailable: None,
                 });
                 continue;
@@ -399,7 +626,8 @@ impl DeviceService {
             }
         }
         self.x86sim_enabled.store(on, Ordering::Relaxed);
-        self.refresh(true).await;
+        self.inspect().await;
+        self.refresh(false).await;
     }
 
     /// The device and the backend that owns it, listing again once if it is unknown (at most
@@ -408,6 +636,7 @@ impl DeviceService {
         &self,
         device_id: &str,
     ) -> Result<(DeviceSummary, Arc<dyn DeviceBackend>), DeviceError> {
+        self.require_enabled()?;
         for attempt in 0..2 {
             let found = lock(&self.state)
                 .devices
@@ -447,31 +676,38 @@ impl DeviceService {
             .and_then(|p| p.input_unavailable.clone())
     }
 
-    /// Opens `device_id` for a thread, booting it first unless `boot` is false.
+    /// `ensurePlatform`: whether this machine can run `platform` at all.
+    async fn ensure_platform(&self, platform: Platform) -> Result<(), DeviceError> {
+        self.ensure_checked().await;
+        let state = lock(&self.state);
+        match state.platforms.iter().find(|p| p.platform == platform) {
+            Some(found) if !found.available => Err(DeviceError::PlatformUnavailable(
+                platform,
+                found
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "Platform toolchain missing.".into()),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Opens `device_id` for a thread, booting it first unless `boot` is false. `platform` is
+    /// what the caller says the device is, checked before anything is listed.
     pub async fn open(
         &self,
         thread_id: &str,
         device_id: &str,
+        platform: Option<Platform>,
         boot: bool,
     ) -> Result<DeviceSession, DeviceError> {
+        if let Some(platform) = platform {
+            self.ensure_platform(platform).await?;
+        }
+        self.require_enabled()?;
         self.ensure_listed().await;
         let (mut device, backend) = self.locate(device_id).await?;
-        let availability = lock(&self.state)
-            .platforms
-            .iter()
-            .find(|p| p.platform == device.platform)
-            .cloned();
-        if let Some(PlatformStatus {
-            available: false,
-            reason,
-            ..
-        }) = availability
-        {
-            return Err(DeviceError::PlatformUnavailable(
-                device.platform,
-                reason.unwrap_or_default(),
-            ));
-        }
+        self.ensure_platform(device.platform).await?;
         let opened_as = device.id.clone();
         if !device.booted && boot {
             {
@@ -498,7 +734,7 @@ impl DeviceService {
             self.refresh(false).await;
             device = self.locate(&booted.id).await?.0;
         }
-        let session = DeviceSession {
+        let mut session = DeviceSession {
             thread_id: thread_id.to_owned(),
             host_id: HOST_ID.to_owned(),
             device_id: device.id.clone(),
@@ -506,10 +742,20 @@ impl DeviceService {
             platform: device.platform,
             opened_at: crate::time::now_iso(),
         };
+        if !self.device_settings().enabled {
+            return Err(DeviceError::Host(
+                "Device support was turned off while the device was opening.",
+            ));
+        }
         let mut state = lock(&self.state);
-        state
-            .sessions
-            .retain(|s| !(s.thread_id == thread_id && s.device_id == session.device_id));
+        // Reopening by the booted id keeps the id the device was first opened as.
+        state.sessions.retain(|s| {
+            let replaced = s.thread_id == thread_id && s.device_id == session.device_id;
+            if replaced && session.opened_as.is_none() {
+                session.opened_as.clone_from(&s.opened_as);
+            }
+            !replaced
+        });
         state.sessions.push(session.clone());
         self.bump(&mut state);
         Ok(session)
@@ -547,6 +793,7 @@ impl DeviceService {
 
     pub async fn shutdown(&self, device_id: &str) -> Result<(), DeviceError> {
         let (device, backend) = self.locate(device_id).await?;
+        lock(&self.turned).remove(&device.id);
         backend
             .shutdown(&device.id)
             .await
@@ -584,6 +831,7 @@ impl DeviceService {
 
     /// The shared live view of a device's screen; it stops when the last holder drops it.
     pub async fn watch(&self, device_id: &str) -> Result<Arc<LiveHub>, DeviceError> {
+        self.require_enabled()?;
         if let Some(hub) = lock(&self.live).get(device_id).and_then(Weak::upgrade) {
             return Ok(hub);
         }
@@ -604,6 +852,14 @@ impl DeviceService {
             .get(device_id)
             .and_then(Weak::upgrade)
             .map(|hub| hub.state())
+    }
+
+    fn turned(&self, device_id: &str) -> Option<String> {
+        lock(&self.turned).get(device_id).cloned()
+    }
+
+    fn set_turned(&self, device_id: &str, orientation: String) {
+        lock(&self.turned).insert(device_id.to_owned(), orientation);
     }
 
     /// The device's input queue, shared by every panel driving it.
@@ -644,6 +900,11 @@ impl DeviceService {
                 host_status["androidDiscoveryIncomplete"] = json!(true);
             }
         }
+        let host_statuses = match state.status {
+            HostStatus::Ready => json!({HOST_ID: host_status}),
+            HostStatus::Starting => json!({HOST_ID: {"status": "starting"}}),
+            HostStatus::Idle | HostStatus::Disabled => json!({}),
+        };
         let booting: Vec<Value> = state
             .booting
             .iter()
@@ -657,8 +918,10 @@ impl DeviceService {
             })
             .collect();
         json!({
-            "hostStatus": if state.listed { "ready" } else { "starting" },
-            "hostStatuses": {HOST_ID: host_status},
+            "supportsHostRetry": true,
+            "hostStatus": state.status.as_str(),
+            "hostStatusDetail": null,
+            "hostStatuses": host_statuses,
             "hosts": [{
                 "id": HOST_ID,
                 "label": HOST_LABEL,
@@ -672,8 +935,8 @@ impl DeviceService {
             "devices": state.devices,
             "sessions": state.sessions,
             "bootingDevices": booting,
-            "onboardingCompleted": true,
-            "agentAccessEnabled": true,
+            "onboardingCompleted": state.onboarded,
+            "agentAccessEnabled": state.agent_access,
             "hubBasePath": HUB_BASE_PATH,
             "revision": state.revision,
         })
@@ -685,6 +948,9 @@ fn summary(device: t3_devices::Device, backend: BackendKind) -> DeviceSummary {
         && device.booted
         && !device.id.starts_with("emulator-");
     let version = match (device.platform, device.os_version) {
+        (Platform::Android, Some(v)) if v.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("Android {v}.0")
+        }
         (Platform::Android, Some(v)) if !v.starts_with("Android") => format!("Android {v}"),
         (_, Some(v)) => v,
         (_, None) => String::new(),
@@ -717,6 +983,21 @@ fn describe(check: &t3_devices::Check) -> String {
     text
 }
 
+/// `platformReason` for Android, whose only requirement is adb.
+fn android_reason(readiness: &Readiness) -> String {
+    let sdk = readiness
+        .checks
+        .iter()
+        .find(|c| c.name == "Android SDK" && c.level == Level::Ok);
+    match sdk {
+        None => NO_ANDROID_SDK.into(),
+        Some(sdk) => format!(
+            "Android SDK Platform-Tools are missing from {}. Install them in Android Studio's SDK Manager.",
+            sdk.detail
+        ),
+    }
+}
+
 fn platform_status(platform: Platform, readiness: &Readiness) -> PlatformStatus {
     let failed: Vec<_> = readiness
         .checks
@@ -732,7 +1013,10 @@ fn platform_status(platform: Platform, readiness: &Readiness) -> PlatformStatus 
     PlatformStatus {
         platform,
         available: blocking.is_none(),
-        reason: blocking.map(|c| describe(c)),
+        reason: blocking.map(|c| match c.name.as_str() {
+            "Platform-Tools" => android_reason(readiness),
+            _ => describe(c),
+        }),
         input_unavailable: input.map(|c| describe(c)),
     }
 }
@@ -897,7 +1181,10 @@ mod tests {
         );
         fake::block_on(async {
             service.refresh(true).await;
-            service.open("thread-1", "iphone", false).await.unwrap();
+            service
+                .open("thread-1", "iphone", None, false)
+                .await
+                .unwrap();
             assert_eq!(service.sessions().len(), 1);
 
             service.set_x86sim_enabled(false).await;
@@ -910,9 +1197,9 @@ mod tests {
                 .cloned()
                 .unwrap();
             assert!(!ios.available);
-            assert_eq!(ios.reason.as_deref(), Some(X86SIM_OFF));
+            assert_eq!(ios.reason.as_deref(), Some(NO_APPLE_SIMULATORS));
             assert!(matches!(
-                service.open("thread-1", "iphone", false).await,
+                service.open("thread-1", "iphone", None, false).await,
                 Err(DeviceError::NotFound(_))
             ));
 

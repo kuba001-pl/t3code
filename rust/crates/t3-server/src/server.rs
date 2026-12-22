@@ -135,7 +135,10 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         auth,
         environment_id,
         descriptor: descriptor.clone(),
-        devices: crate::device::DeviceService::new(config.state_dir.clone()),
+        devices: crate::device::DeviceService::new(
+            config.state_dir.clone(),
+            crate::host::settings::SettingsStore::new(config.settings_path(), config.secrets_dir()),
+        ),
         orchestrator: orchestrator.clone(),
         host: crate::host::HostState::new(&config, &descriptor),
         mcp: Default::default(),
