@@ -550,6 +550,13 @@ impl Composer {
     /// editor shows each reference as one atomic chip while the text keeps its source.
     fn sync_chips(&mut self, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().to_string();
+        let triage = crate::session::triage::is_prompt(&text);
+        if self.session.read(cx).triage_draft != triage {
+            self.session.update(cx, |session, cx| {
+                session.triage_draft = triage;
+                cx.notify();
+            });
+        }
         let skills: Vec<String> = self
             .provider_skills(cx)
             .into_iter()

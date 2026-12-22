@@ -60,6 +60,8 @@ pub struct ThreadView {
     pub composer_height: Rc<Cell<f32>>,
     /// The draft hero lane's last laid-out width (0 before the first layout).
     hero_width: Rc<Cell<f32>>,
+    /// The triage command was just copied.
+    triage_copied: Rc<Cell<bool>>,
     minimap: Entity<crate::minimap::Minimap>,
     view: gpui_kit::WeakEntity<Self>,
 }
@@ -78,6 +80,7 @@ struct SessionView {
     shell_title: Option<String>,
     responding: HashSet<String>,
     rewinding: bool,
+    triage: bool,
 }
 
 impl SessionView {
@@ -106,6 +109,7 @@ impl SessionView {
             shell_title,
             responding: session.responding.clone(),
             rewinding: session.rewinding.is_some(),
+            triage: session.triage_draft,
         }
     }
 }
@@ -137,6 +141,7 @@ impl ThreadView {
             insets: crate::device_float::ChatInsets::default(),
             composer_height: Rc::default(),
             hero_width: Rc::default(),
+            triage_copied: Rc::default(),
             minimap,
             view: cx.entity().downgrade(),
             terminal_open: false,
@@ -388,6 +393,73 @@ impl ThreadView {
             .into_any_element()
     }
 
+    /// `TriageDraftHero`'s line: the machine and its version, and the command for a terminal.
+    fn triage_line(&self, row: gpui_kit::Div, theme: &Theme, cx: &App) -> gpui_kit::Div {
+        let (machine, version) = self.session.read(cx).triage_machine();
+        let foreground = theme.foreground;
+        let copied = self.triage_copied.clone();
+        let view = self.view.clone();
+        row.gap(px(6.))
+            .child(
+                div()
+                    .id("triage-machine")
+                    .flex()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .text_color(theme.foreground)
+                    .child(div().min_w_0().truncate().child(machine))
+                    .children(version.map(|version| {
+                        div()
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(theme.muted_foreground)
+                            .child(version)
+                    }))
+                    .tooltip(crate::ui::tip(
+                        "The agent reads T3 Code's logs and source here, and asks before it applies a fix or posts anything.",
+                    )),
+            )
+            .child(div().text_color(theme.muted_foreground).child("·"))
+            .child(
+                div()
+                    .id("triage-command")
+                    .flex()
+                    .items_baseline()
+                    .gap(px(4.))
+                    .cursor_pointer()
+                    .text_color(theme.muted_foreground)
+                    .hover(move |style| style.text_color(foreground).underline())
+                    .tooltip(crate::ui::tip("Copy command, for a terminal"))
+                    .map(|button| {
+                        if copied.get() {
+                            return button.child("Copied");
+                        }
+                        button.child("or run").child(
+                            div()
+                                .font_family(crate::assets::MONO_FONT)
+                                .text_xs()
+                                .child(crate::session::triage::CLI_COMMAND),
+                        )
+                    })
+                    .on_click(move |_, _, cx| {
+                        crate::session::triage::copy_command(cx);
+                        let set = |value: bool, cx: &mut App| {
+                            copied.set(value);
+                            let _ = view.update(cx, |_, cx| cx.notify());
+                        };
+                        set(true, cx);
+                        let (copied, view) = (copied.clone(), view.clone());
+                        cx.spawn(async move |cx| {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(1500))
+                                .await;
+                            copied.set(false);
+                            let _ = view.update(cx, |_, cx| cx.notify());
+                        })
+                        .detach();
+                    }),
+            )
+    }
+
     /// `DraftHeroHeadline` above the composer. The overlay puts the composer's top at
     /// `max(0, 50% - 5rem)` and hangs the headline off it, so the subline doesn't move it.
     fn draft(
@@ -435,7 +507,10 @@ impl ThreadView {
             .text_size(headline_size)
             .line_height(px(36.))
             .text_color(theme.foreground);
-        let headline = if is_scratch {
+        let triage = is_scratch && self.seen.triage;
+        let headline = if triage {
+            headline.child("What went wrong?")
+        } else if is_scratch {
             headline.child("What should we work on?")
         } else if !inline {
             headline
@@ -483,6 +558,9 @@ impl ThreadView {
                 .text_sm()
                 .line_height(px(20.))
                 .font_weight(FontWeight::MEDIUM);
+            if triage {
+                return self.triage_line(row, theme, cx);
+            }
             if is_scratch {
                 return row.text_color(theme.foreground).child("No project");
             }

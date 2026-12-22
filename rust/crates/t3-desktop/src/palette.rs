@@ -17,6 +17,7 @@ use t3_client::t3_protocol::shell::{ThreadShell, ThreadStatus};
 
 use crate::add_project::{self, Entry};
 use crate::project_icon::project_icon;
+use crate::right_panel::Surface;
 use crate::session::{Selection, Session};
 use crate::theme::{AppearanceMode, RADIUS, RADIUS_2XL, Theme};
 use crate::thread_menu::ThreadAct;
@@ -39,10 +40,11 @@ enum View {
     Root,
     NewThreadIn,
     Appearance,
-    /// The open thread's Snooze, Auto-settle behavior and Copy submenus.
+    /// The open thread's Snooze, Auto-settle behavior, Copy and group submenus.
     Snooze,
     AutoSettle,
     Copy,
+    Group,
     /// Add project: its sources, the new-project name, and folder browsing.
     AddProject,
     NewProject,
@@ -69,6 +71,10 @@ enum Act {
     ExistingProject,
     /// `startScratchThread`: a new thread in "No project".
     NewScratch,
+    Triage,
+    LinkPullRequest(ThreadId),
+    /// Opens a tab of the right panel.
+    Panel(Surface),
 }
 
 #[derive(Clone)]
@@ -132,9 +138,14 @@ struct Group {
 
 pub enum PaletteEvent {
     /// Close the palette; `focus_composer` when the action opened a thread or draft.
-    Close { focus_composer: bool },
+    Close {
+        focus_composer: bool,
+    },
     /// Close, then open settings on this path.
     OpenSettings(&'static str),
+    /// Close, then open this tab of the right panel.
+    OpenPanel(Surface),
+    LinkPullRequest(ThreadId),
 }
 
 /// The folder listing for the typed directory (`filesystem.browse`).
@@ -696,16 +707,16 @@ impl Palette {
                 crate::keybindings::shortcut("chat.newWithoutProject", "mod+alt+n", cx);
             items.push(scratch);
         }
-        if let Selection::Thread(id) = &session.selection
-            && crate::guest_share::available(session)
-        {
+        if session.supports("triage") {
             items.push(plain_item(
-                "action:share-thread-with-guest",
-                "user-plus",
-                "Share with guest",
-                &["share", "guest", "invite", "link", "teammate"],
-                None,
-                Act::OnThread(id.clone(), ThreadAct::ShareWithGuest),
+                "action:triage",
+                "bug",
+                "Triage an issue",
+                &[
+                    "triage", "bug", "issue", "report", "broken", "debug", "help", "support",
+                ],
+                Some("An agent investigates a T3 Code problem and helps file an issue"),
+                Act::Triage,
             ));
         }
         items.extend(self.thread_action_items(session, cx));
@@ -799,8 +810,7 @@ impl Palette {
     }
 
     /// The open thread's actions (`Copy thread`, then `buildThreadActionMenuItems` as palette
-    /// rows). Link pull request, Show linked items, Show subagents and Restart agent session
-    /// need panels or provider calls this client doesn't have, so they are left out.
+    /// rows).
     fn thread_action_items(&self, session: &Session, cx: &App) -> Vec<Item> {
         let Selection::Thread(id) = &session.selection else {
             return Vec::new();
@@ -826,14 +836,7 @@ impl Palette {
         let shortcut = |command: &str, default: &'static str| {
             crate::keybindings::shortcut(command, default, cx)
         };
-        let running = matches!(
-            thread.status,
-            ThreadStatus::Preparing
-                | ThreadStatus::Queued
-                | ThreadStatus::Starting
-                | ThreadStatus::Running
-                | ThreadStatus::Waiting
-        );
+        let busy = crate::thread_menu::busy(thread);
         let mut items = Vec::new();
         items.push(Item {
             key: "action:copy-thread-reference".into(),
@@ -856,8 +859,53 @@ impl Palette {
                 ThreadAct::CopyReference,
             )
         });
-        // `action:restart-agent-session`. Link pull request, Show linked items and Show
-        // subagents open a dialog and right-panel views this client doesn't have.
+        items.push(plain_item(
+            "action:link-pull-request",
+            "link-2",
+            "Link pull request to thread",
+            &["link", "pull request", "pr", "attach", "stack"],
+            None,
+            Act::LinkPullRequest(id.clone()),
+        ));
+        items.push(Item {
+            disabled: !crate::right_panel::has_linked_items(session),
+            ..plain_item(
+                "action:open-thread-pull-requests",
+                "link-2",
+                "Show linked items",
+                &["pull requests", "issues", "linked", "stack", "prs"],
+                None,
+                Act::Panel(Surface::LinkedItems),
+            )
+        });
+        items.push(Item {
+            disabled: !crate::right_panel::has_subagents(session, cx),
+            ..plain_item(
+                "action:open-thread-subagents",
+                "bot",
+                "Show subagents",
+                &[
+                    "subagents",
+                    "agents",
+                    "lineage",
+                    "delegated",
+                    "children",
+                    "panel",
+                ],
+                None,
+                Act::Panel(Surface::Subagents),
+            )
+        });
+        if crate::guest_share::available(session) {
+            items.push(plain_item(
+                "action:share-thread-with-guest",
+                "user-plus",
+                "Share with guest",
+                &["share", "guest", "invite", "link", "teammate"],
+                None,
+                Act::OnThread(id.clone(), ThreadAct::ShareWithGuest),
+            ));
+        }
         items.push(Item {
             key: "action:restart-agent-session".into(),
             terms: [
@@ -936,12 +984,53 @@ impl Palette {
                 ..item("snooze", "clock", "Snooze".into(), ThreadAct::Wake)
             });
         }
+        if session.thread_groups() {
+            items.push(if joinable_groups(session, thread).is_empty() {
+                Item {
+                    title: format!("{}…", group_label(thread)).into(),
+                    ..item(
+                        "group",
+                        "list-tree",
+                        group_label(thread).into(),
+                        ThreadAct::Group,
+                    )
+                }
+            } else {
+                Item {
+                    submenu: true,
+                    act: Act::Open(View::Group),
+                    ..item(
+                        "groups",
+                        "list-tree",
+                        group_label(thread).into(),
+                        ThreadAct::Group,
+                    )
+                }
+            });
+            if crate::thread_list::group(thread).is_some() {
+                items.push(item(
+                    "ungroup",
+                    "ungroup",
+                    "Remove from group".into(),
+                    ThreadAct::Ungroup,
+                ));
+            }
+        }
+        let regenerating = thread
+            .extra
+            .get("titleRegeneration")
+            .is_some_and(|state| !state.is_null());
         items.push(Item {
             shortcut: shortcut("thread.regenerateTitle", ""),
+            disabled: regenerating,
             ..item(
                 "regenerate-title",
                 "refresh-cw",
-                "Regenerate title".into(),
+                if regenerating {
+                    "Regenerating…".into()
+                } else {
+                    "Regenerate title".into()
+                },
                 ThreadAct::RegenerateTitle,
             )
         });
@@ -952,6 +1041,36 @@ impl Palette {
                 "Mark unread".into(),
                 ThreadAct::MarkUnread,
             ));
+        }
+        for (offered, key, icon_name, title, act) in [
+            (
+                crate::thread_move::can_move(session, thread),
+                "move-workspace",
+                "folder",
+                "Move to project…",
+                ThreadAct::MoveToProject,
+            ),
+            (
+                crate::thread_move::can_continue_elsewhere(session, thread),
+                "continue-elsewhere",
+                "monitor-up",
+                "Continue on another machine…",
+                ThreadAct::ContinueElsewhere,
+            ),
+            (
+                crate::thread_move::can_become_project(session, thread),
+                "turn-into-project",
+                "folder-plus",
+                "Turn into project",
+                ThreadAct::TurnIntoProject,
+            ),
+        ] {
+            if offered {
+                items.push(Item {
+                    disabled: busy,
+                    ..item(key, icon_name, title.into(), act)
+                });
+            }
         }
         items.push(Item {
             submenu: true,
@@ -969,7 +1088,7 @@ impl Palette {
             ..item("copy", "copy", "Copy".into(), ThreadAct::CopyReference)
         });
         items.push(Item {
-            disabled: running,
+            disabled: busy,
             ..item(
                 "archive",
                 "archive",
@@ -1116,6 +1235,27 @@ impl Palette {
                 }
                 items
             }
+            View::Group => joinable_groups(session, thread)
+                .into_iter()
+                .map(|group| Item {
+                    icon: ItemIcon::None,
+                    ..option(
+                        format!("group:{}", group.id),
+                        "list-tree",
+                        group.name.clone(),
+                        ThreadAct::JoinGroup(group),
+                    )
+                })
+                .chain(std::iter::once(Item {
+                    icon: ItemIcon::None,
+                    ..option(
+                        "group".into(),
+                        "list-tree",
+                        "New group…".into(),
+                        ThreadAct::Group,
+                    )
+                }))
+                .collect(),
             _ => Vec::new(),
         }
     }
@@ -1236,6 +1376,10 @@ impl Palette {
         let current_project = session.current_project(cx);
         let now = crate::time::now();
         let actions = self.action_items(session, current_project.as_ref(), cx);
+        let group_title = match &session.selection {
+            Selection::Thread(id) => session.shell.threads.get(id).map_or("", group_label),
+            _ => "",
+        };
         let view_groups = match self.view {
             View::Root => {
                 let current_thread = match &session.selection {
@@ -1280,6 +1424,10 @@ impl Palette {
                 label: "Copy",
                 items: self.thread_submenu_items(View::Copy, session, cx),
             }],
+            View::Group => vec![Group {
+                label: group_title,
+                items: self.thread_submenu_items(View::Group, session, cx),
+            }],
             View::AddProject => vec![Group {
                 label: "Sources",
                 items: Self::source_items(session),
@@ -1315,6 +1463,10 @@ impl Palette {
                 (
                     "Auto-settle behavior",
                     self.thread_submenu_items(View::AutoSettle, session, cx),
+                ),
+                (
+                    group_title,
+                    self.thread_submenu_items(View::Group, session, cx),
                 ),
                 ("Copy", self.thread_submenu_items(View::Copy, session, cx)),
             ] {
@@ -1468,6 +1620,18 @@ impl Palette {
             Act::NewScratch => {
                 self.session.update(cx, Session::start_scratch);
                 true
+            }
+            Act::Triage => {
+                self.session.update(cx, Session::start_triage);
+                false
+            }
+            Act::LinkPullRequest(thread) => {
+                cx.emit(PaletteEvent::LinkPullRequest(thread));
+                return;
+            }
+            Act::Panel(surface) => {
+                cx.emit(PaletteEvent::OpenPanel(surface));
+                return;
             }
             Act::Thread(thread) => {
                 self.session
@@ -1629,6 +1793,23 @@ impl Palette {
 }
 
 /// A row with an icon, title, search terms and an optional inline description.
+/// The other groups the thread can join (`joinableGroups`).
+fn joinable_groups(session: &Session, thread: &ThreadShell) -> Vec<crate::thread_list::Group> {
+    let own = crate::thread_list::group(thread);
+    crate::thread_list::groups(&session.shell)
+        .into_iter()
+        .filter(|group| own.as_ref().is_none_or(|own| own.id != group.id))
+        .collect()
+}
+
+fn group_label(thread: &ThreadShell) -> &'static str {
+    if crate::thread_list::group(thread).is_some() {
+        "Move to group"
+    } else {
+        "Add to group"
+    }
+}
+
 fn plain_item(
     key: &str,
     icon_name: &'static str,

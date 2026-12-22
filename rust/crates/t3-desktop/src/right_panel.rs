@@ -469,6 +469,39 @@ impl PanelState {
 }
 
 /// The shell says a subagent still runs, before the thread's detail lists it.
+fn server_thread(session: &Session) -> Option<&ThreadShell> {
+    match &session.selection {
+        Selection::Thread(id) => session.shell.threads.get(id),
+        _ => None,
+    }
+}
+
+/// `linkedItemsSurfaceAvailable`.
+pub fn has_linked_items(session: &Session) -> bool {
+    server_thread(session).is_some_and(|thread| {
+        let issues = thread.extra.get("issues").and_then(Value::as_array);
+        issues.is_some_and(|issues| !issues.is_empty())
+            || crate::pr_detail::links(thread).next().is_some()
+    })
+}
+
+/// `subagentsSurfaceAvailable`.
+pub fn has_subagents(session: &Session, cx: &App) -> bool {
+    let Some(thread) = server_thread(session) else {
+        return false;
+    };
+    if background_subagents(thread) {
+        return true;
+    }
+    let detail = session.thread.read(cx).detail.as_ref();
+    let (runs, agents) = detail
+        .filter(|detail| detail.thread.id == thread.id)
+        .map_or((&[][..], &[][..]), |detail| {
+            (&detail.runs[..], &detail.subagents[..])
+        });
+    logic::has_any(&thread.id, runs, agents, session.shell.threads.values())
+}
+
 fn background_subagents(thread: &ThreadShell) -> bool {
     let running = thread
         .extra
@@ -1248,8 +1281,8 @@ impl RightPanel {
             Some(Launch::Files) => self.files.read(cx).workspace(cx).is_some(),
             Some(Launch::Terminal) => self.terminal.read(cx).available(cx),
             Some(Launch::PullRequest) => self.thread_pull_request(cx).is_some(),
-            Some(Launch::LinkedItems) => self.has_linked_items(cx),
-            Some(Launch::Subagents) => self.has_subagents(cx),
+            Some(Launch::LinkedItems) => has_linked_items(self.session.read(cx)),
+            Some(Launch::Subagents) => has_subagents(self.session.read(cx), cx),
             Some(Launch::SideChat) => self.session.read(cx).side_chat_blocked(cx).is_none(),
             None => false,
         }
@@ -1257,38 +1290,7 @@ impl RightPanel {
 
     /// The open thread, unless it is a draft (`isServerThread`).
     fn server_thread<'a>(&self, cx: &'a App) -> Option<&'a ThreadShell> {
-        let session = self.session.read(cx);
-        match &session.selection {
-            Selection::Thread(id) => session.shell.threads.get(id),
-            _ => None,
-        }
-    }
-
-    /// `linkedItemsSurfaceAvailable`.
-    pub fn has_linked_items(&self, cx: &App) -> bool {
-        self.server_thread(cx).is_some_and(|thread| {
-            let issues = thread.extra.get("issues").and_then(Value::as_array);
-            issues.is_some_and(|issues| !issues.is_empty())
-                || crate::pr_detail::links(thread).next().is_some()
-        })
-    }
-
-    /// `subagentsSurfaceAvailable`.
-    pub fn has_subagents(&self, cx: &App) -> bool {
-        let Some(thread) = self.server_thread(cx) else {
-            return false;
-        };
-        if background_subagents(thread) {
-            return true;
-        }
-        let session = self.session.read(cx);
-        let detail = session.thread.read(cx).detail.as_ref();
-        let (runs, agents) = detail
-            .filter(|detail| detail.thread.id == thread.id)
-            .map_or((&[][..], &[][..]), |detail| {
-                (&detail.runs[..], &detail.subagents[..])
-            });
-        logic::has_any(&thread.id, runs, agents, session.shell.threads.values())
+        server_thread(self.session.read(cx))
     }
 
     /// Makes the panels the active tab needs and drops the rest.

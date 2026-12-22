@@ -1152,6 +1152,14 @@ impl Workspace {
                     this.close_palette(false, window, cx);
                     this.open_settings(path, window, cx);
                 }
+                PaletteEvent::OpenPanel(surface) => {
+                    this.close_palette(false, window, cx);
+                    this.right_panel
+                        .update(cx, |panel, cx| panel.open(surface.clone(), cx));
+                }
+                PaletteEvent::LinkPullRequest(thread) => {
+                    this.link_pull_request(thread.clone(), window, cx);
+                }
             },
         ));
         self.palette = Some(palette);

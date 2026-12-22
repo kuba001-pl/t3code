@@ -83,16 +83,18 @@ pub fn group_id(thread: &ThreadShell) -> Option<&str> {
     thread.extra.get("group")?["id"].as_str()
 }
 
-/// The groups the list shows, once each.
+/// The groups the list shows, once each, by name.
 pub fn groups(shell: &ShellState) -> Vec<Group> {
     let mut seen = HashSet::new();
     let mut threads: Vec<&ThreadShell> = shell.threads.values().filter(|t| visible(t)).collect();
     threads.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    threads
+    let mut groups: Vec<Group> = threads
         .into_iter()
         .filter_map(group)
         .filter(|group| seen.insert(group.id.clone()))
-        .collect()
+        .collect();
+    groups.sort_by_key(|group| group.name.to_lowercase());
+    groups
 }
 
 /// In the list at all: not a subagent, side chat or workflow step, archived or deleted.

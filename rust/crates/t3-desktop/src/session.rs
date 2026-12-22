@@ -37,6 +37,7 @@ use url::Url;
 mod hosted;
 pub mod rewind;
 pub mod side_chat;
+pub mod triage;
 
 use crate::attachments::Attachment;
 use crate::bridge::{self, Batch, Pump};
@@ -198,6 +199,8 @@ pub struct Session {
     pub responding: HashSet<String>,
     /// "Edit from here" on its way.
     pub rewinding: Option<rewind::Rewinding>,
+    /// The composer's text links a triage playbook.
+    pub triage_draft: bool,
     /// The run Stop is stopping, so repeat presses send nothing until it ends or times out.
     interrupting: Option<(RunId, Task<()>)>,
     /// The socket has been reconnecting longer than the grace period.
@@ -361,6 +364,7 @@ impl Session {
             notice: None,
             responding: HashSet::new(),
             rewinding: None,
+            triage_draft: false,
             interrupting: None,
             reconnect_warning: false,
             reconnect_timer: None,
