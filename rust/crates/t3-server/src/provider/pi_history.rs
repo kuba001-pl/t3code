@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::native_fork::NativeFork;
 use super::pi::{LIFECYCLE_TIMEOUT, PiSession, REQUEST_TIMEOUT, launch_settings, resolve};
-use super::pi_adapter::{DRIVER, native_ref};
+use super::pi_adapter::native_ref;
 use super::pi_launch::RpcLaunch;
 use super::pi_rpc::PiClient;
 use super::rollback::RollbackTarget;

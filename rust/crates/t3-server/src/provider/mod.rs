@@ -53,6 +53,7 @@ pub mod cursor;
 pub mod cursor_adapter;
 mod cursor_auth;
 mod cursor_skills;
+mod cursor_subagents;
 pub mod cursor_worker;
 mod handoffs;
 pub mod instructions;

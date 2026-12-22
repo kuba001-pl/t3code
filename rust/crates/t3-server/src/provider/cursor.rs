@@ -1173,7 +1173,20 @@ pub(crate) async fn start_turn(
     if !compacted {
         *lock(&session.interrupted) = None;
     }
+    let app_thread = {
+        let thread_id = start.thread_id.clone();
+        engine
+            .read(move |connection| {
+                Ok(crate::orchestration::mutations::load_thread(connection, &thread_id).ok())
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(Value::Null)
+    };
     let ctx = CursorContext {
+        app_thread,
+        model_selection: start.run["modelSelection"].clone(),
         thread_id: start.thread_id.clone(),
         run_id: run_id.to_owned(),
         root_node_id: started.root_node_id.clone(),
