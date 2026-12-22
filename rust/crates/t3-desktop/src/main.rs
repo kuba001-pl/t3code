@@ -104,6 +104,8 @@ actions!(
         NewThread,
         NewLocalThread,
         NewScratchThread,
+        /// `usage.open`.
+        OpenUsage,
         SettleThread,
         PinThread,
         CopyReference,
@@ -206,6 +208,7 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
             "appearance.cycle",
             not_terminal,
         ),
+        (pick("cmd-u", "ctrl-u"), "usage.open", not_terminal),
         (
             pick("cmd-shift-b", "ctrl-shift-b"),
             "threadPanel.toggle",

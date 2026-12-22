@@ -19,7 +19,7 @@ use crate::add_project::{self, Entry};
 use crate::copy_reference::CopyTarget;
 use crate::project_icon::project_icon;
 use crate::right_panel::Surface;
-use crate::session::{Selection, Session};
+use crate::session::{OpenProjectSettings, OpenUsage, Page, Selection, Session};
 use crate::theme::{AppearanceMode, RADIUS, RADIUS_2XL, Theme};
 use crate::thread_menu::ThreadAct;
 use crate::ui::{icon, provider_icon, theme};
@@ -62,7 +62,9 @@ enum Act {
     Appearance(AppearanceMode),
     /// Opens settings on a page path.
     Settings(&'static str),
-    Workflows,
+    Page(Page),
+    Usage,
+    ProjectSettings(ProjectId),
     /// An action on the open thread (`useCommandPaletteThreadActions`).
     OnThread(ThreadId, ThreadAct),
     /// Local folder: browse from `addProjectBaseDirectory`.
@@ -767,31 +769,6 @@ impl Palette {
             None,
             Act::Open(View::AddProject),
         ));
-        if crate::workflows::is_enabled(session) {
-            items.push(plain_item(
-                "action:workflows",
-                "workflow",
-                "Open workflows",
-                &[
-                    "workflows",
-                    "workflow",
-                    "runs",
-                    "automation",
-                    "definitions",
-                    "schedule",
-                ],
-                None,
-                Act::Workflows,
-            ));
-        }
-        items.push(plain_item(
-            "action:settings",
-            "settings",
-            "Open settings",
-            &["settings", "preferences", "configuration", "keybindings"],
-            None,
-            Act::Settings("/settings"),
-        ));
         items.push(Item {
             key: "action:change-appearance".into(),
             icon: ItemIcon::Lucide("monitor"),
@@ -816,6 +793,111 @@ impl Palette {
             disabled: false,
             act: Act::Open(View::Appearance),
         });
+        items.push(plain_item(
+            "action:pull-requests",
+            "git-pull-request-arrow",
+            "Open pull requests",
+            &[
+                "pull requests",
+                "merge requests",
+                "prs",
+                "pr",
+                "mrs",
+                "mr",
+                "github",
+                "gitlab",
+                "bitbucket",
+                "azure",
+                "devops",
+                "forgejo",
+                "review",
+                "merge",
+                "branch",
+            ],
+            None,
+            Act::Page(Page::PullRequests),
+        ));
+        if session.supports("issues") {
+            items.push(plain_item(
+                "action:issues",
+                "circle-dot",
+                "Open issues",
+                &["issues", "issue", "bugs", "tracker", "github", "triage"],
+                None,
+                Act::Page(Page::Issues),
+            ));
+        }
+        if crate::workflows::is_enabled(session) {
+            items.push(plain_item(
+                "action:workflows",
+                "workflow",
+                "Open workflows",
+                &[
+                    "workflows",
+                    "workflow",
+                    "runs",
+                    "automation",
+                    "definitions",
+                    "schedule",
+                ],
+                None,
+                Act::Page(Page::Workflows),
+            ));
+        }
+        items.push(Item {
+            shortcut: crate::keybindings::shortcut("usage.open", "mod+u", cx),
+            ..plain_item(
+                "action:usage",
+                "chart-no-axes-column",
+                "Open usage",
+                &[
+                    "usage",
+                    "use",
+                    "tokens",
+                    "cost",
+                    "spend",
+                    "limits",
+                    "stats",
+                    "analytics",
+                ],
+                None,
+                Act::Usage,
+            )
+        });
+        items.push(plain_item(
+            "action:settings",
+            "settings",
+            "Open settings",
+            &["settings", "preferences", "configuration", "keybindings"],
+            None,
+            Act::Settings("/settings"),
+        ));
+        let projects = &session.shell.projects;
+        let contextual = current_project
+            .and_then(|id| projects.iter().find(|project| project.id == *id))
+            .or(projects.first());
+        if let Some(project) = contextual {
+            items.push(plain_item(
+                "action:project-settings",
+                "folder",
+                "Project settings",
+                &[
+                    "project",
+                    "settings",
+                    "name",
+                    "icon",
+                    "scripts",
+                    "model",
+                    "workspace",
+                    "grouping",
+                    "checkout",
+                    "remove",
+                    "t3.json",
+                ],
+                Some(&project.title),
+                Act::ProjectSettings(project.id.clone()),
+            ));
+        }
         items
     }
 
@@ -1659,10 +1741,18 @@ impl Palette {
                 cx.emit(PaletteEvent::OpenSettings(path));
                 return;
             }
-            Act::Workflows => {
-                self.session.update(cx, |session, cx| {
-                    session.open_page(crate::session::Page::Workflows, cx);
-                });
+            Act::Page(page) => {
+                self.session
+                    .update(cx, |session, cx| session.open_page(page, cx));
+                false
+            }
+            Act::Usage => {
+                self.session.update(cx, |_, cx| cx.emit(OpenUsage));
+                false
+            }
+            Act::ProjectSettings(project) => {
+                self.session
+                    .update(cx, |_, cx| cx.emit(OpenProjectSettings(project)));
                 false
             }
         };
@@ -2235,6 +2325,8 @@ impl Palette {
                     .flex_1()
                     .min_w_0()
                     .gap_2()
+                    // The empty icon column keeps its gap.
+                    .when(!has_icon, |row| row.pl_2())
                     .when(has_icon, |row| {
                         row.child(
                             div()

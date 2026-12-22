@@ -97,6 +97,30 @@ pub fn groups(shell: &ShellState) -> Vec<Group> {
     groups
 }
 
+/// The stored keys a drop reads: every thread's place in Pinned and in Active, where a thread
+/// without one sorts by its return.
+pub fn drop_keys(
+    shell: &ShellState,
+    active: &[ThreadId],
+    grouped: bool,
+) -> (thread_order::Keys, thread_order::Keys) {
+    let mut visible: Vec<&ThreadShell> = shell.threads.values().filter(|t| visible(t)).collect();
+    visible.sort_by_key(|thread| std::cmp::Reverse(last_send(thread)));
+    let rows: Vec<_> = active
+        .iter()
+        .filter_map(|id| shell.threads.get(id))
+        .collect();
+    let stored = |thread: &&ThreadShell| {
+        let key = field(thread, "activeOrderKey");
+        let key = (!key.is_empty()).then(|| key.to_owned());
+        (thread.id.clone(), key)
+    };
+    let mut keys: thread_order::Keys = visible.iter().map(stored).collect();
+    let sorted = thread_order::active_keys(&rows, &visible, grouped);
+    keys.extend(sorted.into_iter().map(|(id, key)| (id, Some(key))));
+    (thread_order::pinned_keys(visible.into_iter()), keys)
+}
+
 /// In the list at all: not a subagent, side chat or workflow step, archived or deleted.
 fn visible(thread: &ThreadShell) -> bool {
     thread.is_listed() && thread.archived_at.is_none() && thread.deleted_at.is_none()

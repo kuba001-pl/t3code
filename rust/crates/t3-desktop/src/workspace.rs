@@ -375,6 +375,17 @@ impl Workspace {
             },
         )
         .detach();
+        cx.subscribe(
+            &session,
+            |this, session, event: &crate::session::OpenLinkedItems, cx| {
+                let thread_id = event.0.clone();
+                session.update(cx, |session, cx| session.select_thread(thread_id, cx));
+                this.right_panel.update(cx, |panel, cx| {
+                    panel.open(crate::right_panel::Surface::LinkedItems, cx);
+                });
+            },
+        )
+        .detach();
         cx.subscribe_in(
             &session,
             window,
@@ -1996,6 +2007,9 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &NewLocalThread, window, cx| {
                 this.new_local_thread(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::OpenUsage, window, cx| {
+                this.open_usage(window, cx);
             }))
             .on_action(cx.listener(|this, _: &NewScratchThread, window, cx| {
                 this.new_scratch_thread(window, cx);

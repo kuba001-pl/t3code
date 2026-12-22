@@ -933,8 +933,11 @@ impl Composer {
     }
 
     pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.input
-            .update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
+        self.input.update(cx, |input, cx| {
+            input.set_value(text.to_owned(), window, cx);
+            // `focusAtEnd`.
+            input.set_selected_range(text.len()..text.len(), cx);
+        });
         // `set_value` emits no change event: follow the new text's trigger and chips here.
         self.follow_mentions(cx);
         self.sync_chips(cx);
@@ -1053,8 +1056,11 @@ impl Composer {
             self.fresh.insert(thread.clone());
         }
         self.restore(&event.selection, message, contexts, window, cx);
-        if event.focus && self.session.read(cx).selection == event.selection {
-            self.focus(window, cx);
+        if self.session.read(cx).selection == event.selection {
+            self.list_open_draft(cx);
+            if event.focus {
+                self.focus(window, cx);
+            }
         }
     }
 

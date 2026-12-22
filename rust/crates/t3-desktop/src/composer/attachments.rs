@@ -402,6 +402,20 @@ impl Composer {
         }
     }
 
+    /// Lists the open draft with what it holds now: it opened with this text.
+    pub(super) fn list_open_draft(&self, cx: &mut App) {
+        let Some(surface) = (self.attachments.surface.as_ref()).filter(|s| s.home.is_some()) else {
+            return;
+        };
+        let draft = SavedDraft {
+            attached: (self.attachments.lists.get(&surface.key)).map_or(0, Vec::len),
+            text: self.input.read(cx).value().to_string(),
+            home: surface.home.clone(),
+            ..SavedDraft::default()
+        };
+        saved(cx).open = draft.row(&surface.key);
+    }
+
     /// A composer that closes leaves its text for the next one on the same thread.
     pub(super) fn keep_draft(&mut self, cx: &mut App) {
         let surface = self.attachments.surface.take();

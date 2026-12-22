@@ -670,23 +670,32 @@ impl MarkdownPlugin for ChipLinks {
         let Some(link) = node.data::<LinkChip>() else {
             return div().child(node.as_text().to_owned()).into_any_element();
         };
-        let session = cx.global::<crate::session::SessionHandle>().0.clone();
-        let theme = theme(cx).clone();
-        let session = session.read(cx);
-        let tip = match &link.chip {
-            Chip::File { path } => path.clone(),
-            _ => link.label.to_string(),
-        };
         let reference = match &link.chip {
             Chip::Attachment { image, id } => {
                 Some(format!("{}_{id}", if *image { "image" } else { "file" }))
             }
             _ => None,
         };
+        // Only a paste's own file name is worth looking its record up for.
+        let pasted = link.label.starts_with("pasted-text")
+            && reference
+                .as_ref()
+                .is_some_and(|id| crate::sent_attachments::is_pasted_text(id, cx));
+        let label = if pasted {
+            "Pasted text".into()
+        } else {
+            link.label.clone()
+        };
+        let tip = match &link.chip {
+            Chip::File { path } => path.clone(),
+            _ => label.to_string(),
+        };
+        let session = cx.global::<crate::session::SessionHandle>().0.read(cx);
+        let theme = theme(cx);
         div()
             .id(SharedString::from(format!("chip-{}", link.chip.id())))
             .max_w_full()
-            .child(render(&link.chip, &link.label, session, &theme))
+            .child(render(&link.chip, &label, session, theme))
             .tooltip(crate::ui::tip(tip))
             .when_some(reference, |chip, reference| {
                 chip.cursor_pointer().on_click(move |_, _, cx| {

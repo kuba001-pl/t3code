@@ -51,7 +51,7 @@ impl Item {
         }
     }
 
-    fn member_of(&self, of: &str) -> bool {
+    pub fn member_of(&self, of: &str) -> bool {
         matches!(self, Self::Thread { group: Some(group), .. } if group == of)
     }
 
@@ -126,7 +126,11 @@ fn lead(
     let at = at?;
     let item = items.get(at)?;
     let next = || {
-        let at = if back { at.checked_sub(1) } else { Some(at + 1) };
+        let at = if back {
+            at.checked_sub(1)
+        } else {
+            Some(at + 1)
+        };
         lead(items, at, back, section, grouped)
     };
     if matches!(item, Item::Marker(_)) {
@@ -197,7 +201,9 @@ pub fn target(items: &[Item], active: usize, over: usize) -> Option<Target> {
         match &items[over] {
             // A folded heading takes the drop, whichever member the open thread leaves visible.
             Item::Group { group, folded, .. } if !down => {
-                let empty = !items.get(over + 1).is_some_and(|item| item.member_of(group));
+                let empty = !items
+                    .get(over + 1)
+                    .is_some_and(|item| item.member_of(group));
                 if *folded || empty {
                     at += 1;
                 }
@@ -244,13 +250,16 @@ pub fn target(items: &[Item], active: usize, over: usize) -> Option<Target> {
             _ => None,
         }
     };
-    let below = moved[end..].iter().enumerate().find(|(index, item)| match item {
-        Item::Marker(_) => !item.is_hint(),
-        Item::Thread { .. } => true,
-        Item::Group { group, .. } => moved
-            .get(end + index + 1)
-            .is_some_and(|item| item.member_of(group)),
-    });
+    let below = moved[end..]
+        .iter()
+        .enumerate()
+        .find(|(index, item)| match item {
+            Item::Marker(_) => !item.is_hint(),
+            Item::Thread { .. } => true,
+            Item::Group { group, .. } => moved
+                .get(end + index + 1)
+                .is_some_and(|item| item.member_of(group)),
+        });
     let crosses = match group {
         None => below.is_some_and(|(_, item)| item.group().is_some()),
         Some(_) => before.is_some_and(Item::loose),
@@ -403,10 +412,8 @@ impl Sections<'_> {
         if source == Section::Working || target.stays {
             return None;
         }
-        let same_order =
-            order(self.items, target.section) == order(&target.items, target.section);
-        let regroups =
-            target.group != *own && matches!(listed, Section::Pinned | Section::Active);
+        let same_order = order(self.items, target.section) == order(&target.items, target.section);
+        let regroups = target.group != *own && matches!(listed, Section::Pinned | Section::Active);
         // Only a drop that keeps the order and the group's first place changes a group alone.
         let keep = || {
             (regroups && target.section == source && target.heir.is_none() && same_order)
@@ -436,7 +443,10 @@ impl Sections<'_> {
                 Some(Plan::ReorderPinned(keys))
             };
         }
-        let key = keys.iter().find(|(of, _)| of == id).map(|(_, key)| key.clone());
+        let key = keys
+            .iter()
+            .find(|(of, _)| of == id)
+            .map(|(_, key)| key.clone());
         // A pin with no key goes to the top of Pinned, and the thread's group would go with it.
         if key.is_none() && (*listed == Section::Pinned || target.group.is_some()) {
             return None;

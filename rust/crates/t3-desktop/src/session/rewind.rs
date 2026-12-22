@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use t3_client::Client;
 use t3_client::store::ThreadDetail;
 use t3_client::t3_protocol::common::{ChatAttachment, RunStatus, ThreadId, TurnItemId};
-use t3_client::t3_protocol::thread::{TurnItem, TurnItemBody};
+use t3_client::t3_protocol::thread::{Run, TurnItem, TurnItemBody};
 use url::Url;
 
 use super::{DraftRestored, Outgoing, Selection, Session};
@@ -88,13 +88,67 @@ pub fn turn_count(detail: &ThreadDetail, row: usize) -> Option<u64> {
         .filter(|row| row.visibility != "inherited" && names_a_run(&row.item))
         .filter_map(|row| row.item.base.run_id.as_ref())
         .find(|previous| *previous != run);
+    let active = detail.thread.active_provider_thread_id.as_deref()?;
+    let mut provider_threads = detail.provider_threads.iter();
+    let provider_thread = provider_threads.find(|thread| thread["id"] == active)?;
+    if provider_thread["providerSessionId"].is_null()
+        || provider_thread["providerInstanceId"]
+            != detail.thread.model_selection.instance_id.as_str()
+    {
+        return None;
+    }
     match previous {
         None => checkpoint(detail, 0).map(|_| 0),
-        Some(previous) => detail.checkpoints.iter().rev().find(|checkpoint| {
-            checkpoint["runId"] == previous.as_str() && checkpoint["status"] != "stale"
-        })?["appRunOrdinal"]
-            .as_u64(),
+        Some(previous) => {
+            let run = detail.runs.iter().find(|run| run.id == *previous)?;
+            reaches(detail, provider_thread, run).then_some(run.ordinal)
+        }
     }
+}
+
+/// `deriveAvailableRevertTurnCounts`: the provider's conversation can go back to the end of
+/// `run`. A file checkpoint alone can't restore it.
+fn reaches(detail: &ThreadDetail, provider_thread: &Value, run: &Run) -> bool {
+    let field = |name: &str| run.extra.get(name).and_then(Value::as_str);
+    let from = field("providerThreadId");
+    let handed_over = provider_thread["firstRunOrdinal"] == run.ordinal + 1
+        && run.status == RunStatus::Failed
+        && field("checkpointId").is_none()
+        && from.is_some_and(|from| provider_thread["id"] != from)
+        && detail
+            .context_handoffs
+            .iter()
+            .find(|handoff| {
+                let sources = handoff["fromProviderThreadIds"].as_array();
+                handoff["toProviderThreadId"] == provider_thread["id"]
+                    && sources.is_some_and(|ids| ids.iter().any(|id| id.as_str() == from))
+                    && handoff["coveredRunOrdinals"]["to"] == run.ordinal
+                    && handoff["strategy"] == "full_thread_summary"
+                    && handoff["status"] == "ready"
+            })
+            .is_some_and(|handoff| handoff["delivery"]["status"] == "inline")
+        && checkpoint(detail, run.ordinal)
+            .is_some_and(|checkpoint| checkpoint["conversationOnly"] == true);
+    let captured = detail.checkpoints.iter().any(|checkpoint| {
+        checkpoint["runId"] == run.id.as_str()
+            && !checkpoint["appRunOrdinal"].is_null()
+            && checkpoint["status"] != "stale"
+    });
+    let on_this_thread = || {
+        let attempt = field("activeAttemptId")?;
+        let turn = detail
+            .provider_turns
+            .iter()
+            .filter(|turn| turn["runAttemptId"] == attempt)
+            .max_by_key(|turn| turn["ordinal"].as_u64())
+            .or_else(|| {
+                let attempt = detail.attempts.iter().find(|held| held["id"] == attempt)?;
+                let id = attempt["providerTurnId"].as_str()?;
+                detail.provider_turns.iter().find(|turn| turn["id"] == id)
+            })?;
+        Some(turn["providerThreadId"] == provider_thread["id"])
+    };
+    handed_over || captured && on_this_thread() == Some(true)
 }
 
 /// The message's attachments again, as files of the composer (`prepareRevertedMessageAttachments`).

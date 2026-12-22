@@ -79,7 +79,11 @@ pub fn between(before: Option<&str>, after: Option<&str>) -> Option<String> {
     if (!a.is_empty() && !valid(a)) || (!b.is_empty() && !valid(b)) || (!b.is_empty() && a >= b) {
         return None;
     }
-    let bare = |key: &str| key.strip_prefix(LEADING_TIER).unwrap_or_default().to_owned();
+    let bare = |key: &str| {
+        key.strip_prefix(LEADING_TIER)
+            .unwrap_or_default()
+            .to_owned()
+    };
     Some(if b.starts_with(LEADING_TIER) {
         format!("{LEADING_TIER}{}", midpoint(&bare(a), &bare(b)))
     } else if a.starts_with(LEADING_TIER) {
@@ -447,7 +451,12 @@ mod tests {
                 .iter()
                 .map(|(id, key)| ((*id).into(), key.map(str::to_owned)))
                 .collect();
-            plan_reorder(&["a".into(), "m".into(), "b".into()], &keys, &"m".into(), None)
+            plan_reorder(
+                &["a".into(), "m".into(), "b".into()],
+                &keys,
+                &"m".into(),
+                None,
+            )
         };
         let write = |id: &str, key: &str| (id.into(), key.to_owned());
         let (h, n) = (Some("h"), Some("n"));

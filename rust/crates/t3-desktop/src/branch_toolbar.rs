@@ -1109,6 +1109,45 @@ impl BranchToolbar {
         )
     }
 
+    /// The open thread's linked issues; opens the Linked items tab.
+    fn issue_badge(&self, theme: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
+        let session = self.session.read(cx);
+        let Selection::Thread(thread_id) = &session.selection else {
+            return None;
+        };
+        let thread_id = thread_id.clone();
+        let thread = session.shell.threads.get(&thread_id)?;
+        let (glyph, tone, text) = session.issue_badge(thread, theme)?;
+        let hover = theme.accent;
+        Some(
+            div()
+                .id("branch-issue-badge")
+                .flex()
+                .min_w_0()
+                .max_w(px(112.))
+                .items_center()
+                .gap(px(6.))
+                .h(px(24.))
+                .px(px(7.))
+                .rounded(RADIUS)
+                .border_1()
+                .border_color(gpui_kit::transparent_black())
+                .cursor_pointer()
+                .text_xs()
+                .text_color(tone)
+                .hover(move |style| style.bg(hover))
+                .child(icon(glyph, px(12.), tone))
+                .child(div().min_w_0().truncate().child(text))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let thread_id = thread_id.clone();
+                    this.session.update(cx, |_, cx| {
+                        cx.emit(crate::session::OpenLinkedItems(thread_id));
+                    });
+                }))
+                .into_any_element(),
+        )
+    }
+
     /// `useOpenPrLink`: in the thread's right panel unless `pullRequestLinksOpenInApp` is off or
     /// a modifier asks for the browser (`shouldOpenPullRequestExternally`).
     pub fn open_pull_request(
@@ -1679,6 +1718,7 @@ impl Render for BranchToolbar {
             .displayed_pr()
             .cloned()
             .and_then(|pr| self.pr_badge(&pr, &theme, cx));
+        let issue_badge = self.issue_badge(&theme, cx);
         let permissions = div()
             .relative()
             .flex_none()
@@ -1739,6 +1779,7 @@ impl Render for BranchToolbar {
             .when(offers_workspaces, |strip| strip.child(workspace))
             .when(wide, |strip| strip.child(div().flex_1()))
             .children(pr_badge)
+            .children(issue_badge)
             .when(offers_branches, |strip| strip.child(branch))
             .when(!wide, |strip| strip.child(div().flex_1()))
             .child(permissions)

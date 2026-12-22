@@ -4,6 +4,8 @@
 //! the Snooze and Settle controls.
 
 mod drafts;
+mod drag;
+mod drop;
 mod groups;
 mod hover_card;
 
@@ -63,9 +65,9 @@ pub struct Sidebar {
     hover_card: hover_card::HoverCard,
     /// The session state cards show (shell, providers, selection); other changes don't redraw.
     seen: (u64, u64, Selection, crate::session::Page),
-    /// Linked issues' live states for the row badges (`useSidebarLinkedIssueState`), by
-    /// `tracker host scope key`; `None` while the read is in flight or failed.
-    issue_states: HashMap<String, Option<Value>>,
+    scroll: gpui_kit::ScrollHandle,
+    gesture: Option<drag::Gesture>,
+    probes: drag::Probes,
     /// The header's toggle, focused when the mobile sheet opens (the sheet's first tab stop).
     pub toggle_focus: gpui_kit::FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -136,7 +138,9 @@ impl Sidebar {
             hovered: None,
             hover_card: hover_card::HoverCard::default(),
             seen,
-            issue_states: HashMap::new(),
+            scroll: gpui_kit::ScrollHandle::new(),
+            gesture: None,
+            probes: drag::Probes::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -552,23 +556,31 @@ impl Sidebar {
         let show_controls = menu_open || self.hovered.as_ref() == Some(&thread.id);
         let controls =
             show_controls.then(|| self.row_controls(thread, section, menu_open, false, theme, cx));
-        let trailing = div()
-            .relative()
-            .flex()
-            .flex_none()
-            .h(px(20.))
-            .items_stretch()
-            .justify_end()
-            .text_xs()
-            .when(!show_controls, |slot| {
-                slot.child(div().flex().items_center().child(label))
-            })
-            .children(controls);
+        let lifted = self.lifted(&thread.id);
+        let badge = lifted.and_then(|lifted| lifted.badge(theme));
+        let trailing =
+            div()
+                .relative()
+                .flex()
+                .flex_none()
+                .h(px(20.))
+                .items_stretch()
+                .justify_end()
+                .text_xs()
+                .when(!show_controls, |slot| {
+                    slot.child(badge.unwrap_or_else(|| {
+                        div().flex().items_center().child(label).into_any_element()
+                    }))
+                })
+                .children(controls);
         self.row_shell(thread, cx)
             .py(px(2.))
             .mb(px(1.))
+            .when(lifted.is_some_and(|row| row.in_group), |row| {
+                row.pl(px(20.))
+            })
             .child(
-                self.surface(look.active, look.draft, menu_open, theme)
+                self.surface(look.active, look.draft, menu_open, lifted.is_some(), theme)
                     .flex()
                     .flex_col()
                     .h(px(78.))
@@ -587,13 +599,16 @@ impl Sidebar {
                                 ICON_SIZE,
                                 theme,
                             ))
-                            .when(section == Section::Pinned, |line| {
-                                line.child(icon(
-                                    "pin",
-                                    px(12.),
-                                    theme.muted_foreground.opacity(0.65),
-                                ))
-                            })
+                            .when(
+                                lifted.map_or(section == Section::Pinned, |row| row.shows_pin),
+                                |line| {
+                                    line.child(icon(
+                                        "pin",
+                                        px(12.),
+                                        theme.muted_foreground.opacity(0.65),
+                                    ))
+                                },
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -617,7 +632,7 @@ impl Sidebar {
                             .text_color(look.color)
                             .child(look.title),
                     })
-                    .child(self.meta_line(session, thread, theme)),
+                    .child(self.meta_line(session, thread, false, theme)),
             )
             .into_any_element()
     }
@@ -629,14 +644,16 @@ impl Sidebar {
         cx: &Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let (id, hover_id, menu_id) = (thread.id.clone(), thread.id.clone(), thread.id.clone());
+        let press_id = thread.id.clone();
         div()
             .id(SharedString::from(format!("thread-{}", thread.id)))
             .relative()
             .children(self.row_card(thread, cx))
             .on_mouse_down(
                 gpui_kit::MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
                     this.hide_card();
+                    this.press(drag::Key::Thread(press_id.clone()), event.position, cx);
                     cx.notify();
                 }),
             )
@@ -673,7 +690,20 @@ impl Sidebar {
     }
 
     /// `rowSurfaceClassName`.
-    fn surface(&self, active: bool, draft: bool, menu_open: bool, theme: &Theme) -> gpui_kit::Div {
+    fn surface(
+        &self,
+        active: bool,
+        draft: bool,
+        menu_open: bool,
+        lifted: bool,
+        theme: &Theme,
+    ) -> gpui_kit::Div {
+        if lifted {
+            return div()
+                .rounded(ROW_RADIUS)
+                .bg(theme.sidebar.blend(theme.sidebar_row_active))
+                .shadow_lg();
+        }
         let (rest, hover) = if draft {
             (theme.warning.opacity(0.04), theme.warning.opacity(0.08))
         } else {
@@ -750,7 +780,13 @@ impl Sidebar {
     }
 
     /// The row's last line: the machine, the linked pull request and issue, the provider.
-    fn meta_line(&self, session: &Session, thread: &ThreadShell, theme: &Theme) -> gpui_kit::Div {
+    fn meta_line(
+        &self,
+        session: &Session,
+        thread: &ThreadShell,
+        outline: bool,
+        theme: &Theme,
+    ) -> gpui_kit::Div {
         // Answers are keyed by the project's repository; "No project" has none to match.
         let scratch = session
             .project_root(&thread.project_id)
@@ -759,6 +795,11 @@ impl Sidebar {
                 root.trim_end_matches('/') == scratch.trim_end_matches('/')
             });
         let observed_prs = (!scratch).then_some(&session.observed_prs);
+        let mut badges = self.link_badges(session, thread, observed_prs, theme);
+        // An outline row ends with the pull request, a card with the issue.
+        if outline {
+            badges.reverse();
+        }
         div()
             .mt(px(2.))
             .flex()
@@ -775,7 +816,7 @@ impl Sidebar {
                     .truncate()
                     .child(session.environment_label.clone().unwrap_or_default()),
             )
-            .children(self.link_badges(thread, observed_prs, theme))
+            .children(badges)
             .child(div().opacity(0.6).child(provider_icon(
                 &thread.provider_instance_id,
                 session,
@@ -813,7 +854,10 @@ impl Sidebar {
             .settled_at
             .as_deref()
             .unwrap_or_else(|| t3_client::store::activity_timestamp(thread));
-        let trailing = if hovered {
+        let lifted = self.lifted(&thread.id);
+        let trailing = if let Some(badge) = lifted.and_then(|lifted| lifted.badge(theme)) {
+            badge
+        } else if hovered {
             self.row_controls(thread, section, false, false, theme, cx)
         } else if section == Section::Snoozed {
             snooze_label(snooze::snoozed_until(thread).unwrap_or_default(), theme)
@@ -829,8 +873,11 @@ impl Sidebar {
         let draft = !active && SavedDrafts::has(&thread.id, cx);
         self.row_shell(thread, cx)
             .mb(px(1.))
+            .when(lifted.is_some_and(|row| row.in_group), |row| {
+                row.pl(px(20.))
+            })
             .child(
-                self.surface(active, draft, false, theme)
+                self.surface(active, draft, false, lifted.is_some(), theme)
                     .flex()
                     .items_center()
                     .gap(px(10.))
@@ -1072,14 +1119,28 @@ impl Sidebar {
         .into_any_element()
     }
 
-    fn shelf_header(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        count: usize,
-        open: bool,
-        theme: &Theme,
-    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    fn shelf_header(&self, section: Section, theme: &Theme) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let shelves = &self.shelves;
+        let (id, label, count, open) = match section {
+            Section::Working => (
+                "working-shelf",
+                "Working",
+                shelves.working.len(),
+                self.working_open,
+            ),
+            Section::Snoozed => (
+                "snoozed-shelf",
+                "Snoozed",
+                shelves.snoozed.len(),
+                self.snoozed_open,
+            ),
+            _ => (
+                "settled-shelf",
+                "Settled",
+                shelves.settled.len(),
+                self.settled_open,
+            ),
+        };
         let hover = theme.sidebar_row_hover;
         div()
             .id(id)
@@ -1112,6 +1173,7 @@ impl Sidebar {
     /// line: the state glyph and the number (or `+n` for several).
     fn link_badges(
         &self,
+        session: &Session,
         thread: &ThreadShell,
         observed_prs: Option<&HashMap<String, crate::session::PrObservation>>,
         theme: &Theme,
@@ -1174,8 +1236,7 @@ impl Sidebar {
                 format!("+{}", prs.len())
             };
             // One pull request opens it (`handlePrClick`): in the row's right panel while a
-            // thread is shown, else on the git host. Several open the Linked items list on the
-            // web, which is not ported, so that badge stays a label.
+            // thread is shown, else on the git host. Several open the Linked items list.
             match first["url"].as_str().filter(|_| prs.len() == 1) {
                 Some(url) => {
                     let url = url.to_owned();
@@ -1219,81 +1280,36 @@ impl Sidebar {
                             .into_any_element(),
                     );
                 }
-                None => badges.push(badge(glyph, tone, text)),
+                None => badges.push(self.list_badge("pr", thread, badge(glyph, tone, text))),
             }
         }
-        let issues: Vec<&Value> = thread
-            .extra
-            .get("issues")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .collect();
-        if let Some(first) = issues.first() {
-            let state = self.issue_states.get(&issue_key(first)).cloned().flatten();
-            let (glyph, tone) = match &state {
-                Some(state) => crate::issues::state_glyph(state, theme),
-                None => ("circle-dot", theme.muted_foreground),
-            };
-            let text = if issues.len() == 1 {
-                first["displayKey"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .trim_start_matches('#')
-                    .to_owned()
-            } else {
-                format!("+{}", issues.len())
-            };
-            badges.push(badge(glyph, tone, text));
+        if let Some((glyph, tone, text)) = session.issue_badge(thread, theme) {
+            badges.push(self.list_badge("issue", thread, badge(glyph, tone, text)));
         }
         badges
     }
 
-    /// Reads the live state of each listed thread's first linked issue once (`issues.detail`).
-    fn fetch_issue_states(&mut self, cx: &mut Context<Self>) {
-        let session = self.session.read(cx);
-        let Some(client) = session.client().cloned() else {
-            return;
-        };
-        let wanted: Vec<Value> = session
-            .shell
-            .threads
-            .values()
-            .filter_map(|thread| {
-                thread
-                    .extra
-                    .get("issues")
-                    .and_then(Value::as_array)
-                    .and_then(|issues| issues.first())
-                    .cloned()
+    /// A badge that opens the thread's Linked items list (`onOpenList`).
+    fn list_badge(&self, kind: &str, thread: &ThreadShell, badge: AnyElement) -> AnyElement {
+        let session = self.session.clone();
+        let thread_id = thread.id.clone();
+        div()
+            .id(SharedString::from(format!(
+                "thread-{kind}-list-{thread_id}"
+            )))
+            .cursor_pointer()
+            .hover(Styled::underline)
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation()
             })
-            .filter(|link| !self.issue_states.contains_key(&issue_key(link)))
-            .collect();
-        for link in wanted {
-            let key = issue_key(&link);
-            self.issue_states.insert(key.clone(), None);
-            let client = client.clone();
-            let input = serde_json::json!({
-                "projectId": link["projectId"],
-                "tracker": link["tracker"],
-                "host": link["host"],
-                "scope": link["scope"],
-                "key": link["key"],
-            });
-            let request =
-                crate::bridge::spawn(
-                    async move { client.call::<Value>("issues.detail", input).await },
-                );
-            cx.spawn(async move |this, cx| {
-                if let Some(Ok(detail)) = request.await {
-                    let _ = this.update(cx, |this, cx| {
-                        this.issue_states.insert(key, Some(detail["state"].clone()));
-                        cx.notify();
-                    });
-                }
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                session.update(cx, |_, cx| {
+                    cx.emit(crate::session::OpenLinkedItems(thread_id.clone()));
+                });
             })
-            .detach();
-        }
+            .child(badge)
+            .into_any_element()
     }
 
     fn footer(&self, issues: bool, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {
@@ -1501,7 +1517,8 @@ enum Section {
 
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.fetch_issue_states(cx);
+        self.session
+            .update(cx, |session, cx| session.fetch_issue_states(cx));
         let theme = theme(cx).clone();
         let query = self.search.read(cx).value().trim().to_lowercase();
         self.refresh_shelves(query.clone(), cx);
@@ -1533,6 +1550,7 @@ impl Render for Sidebar {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .px(px(8.))
             .pb(px(8.));
         let drafts = if searching {
@@ -1598,50 +1616,51 @@ impl Render for Sidebar {
             now,
             theme: &theme,
         };
-        list = list
-            .children(drafts)
-            .children(self.section(&pinned, Section::Pinned, &rows, cx))
-            .children(self.section(&active, Section::Active, &rows, cx))
-            .child(div().flex_1().min_h(px(8.)));
-        for (section, id, label, threads, open) in [
-            (
-                Section::Working,
-                "working-shelf",
-                "Working",
-                &working,
-                self.working_open,
-            ),
-            (
-                Section::Snoozed,
-                "snoozed-shelf",
-                "Snoozed",
-                &snoozed,
-                self.snoozed_open,
-            ),
-            (
-                Section::Settled,
-                "settled-shelf",
-                "Settled",
-                &settled,
-                self.settled_open,
-            ),
+        let probed = |end, cell| drag::probe(cx.entity(), Some(self.scroll.clone()), end, cell);
+        list = list.children(drafts).child(
+            div()
+                .relative()
+                .flex_none()
+                .child(probed(false, |probes| &probes.start)),
+        );
+        if let Some(drag) = self.dragging() {
+            list = list.children(self.drag_list(drag, &rows, cx));
+        } else {
+            list = list
+                .children(self.section(&pinned, Section::Pinned, &rows, cx))
+                .children(self.section(&active, Section::Active, &rows, cx))
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h(px(8.))
+                        .child(probed(true, |probes| &probes.shelf)),
+                );
+        }
+        for (section, threads, open) in [
+            (Section::Working, &working, self.working_open),
+            (Section::Snoozed, &snoozed, self.snoozed_open),
+            (Section::Settled, &settled, self.settled_open),
         ] {
+            // A drag draws the shelves itself.
+            if self.dragging().is_some() {
+                continue;
+            }
             // The Settled header shows even when empty (`settled-header` is always listed).
             if threads.is_empty() && (section != Section::Settled || listed == 0) {
                 continue;
             }
-            list = list.child(
-                self.shelf_header(id, label, threads.len(), open, &theme)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let open = match section {
-                            Section::Working => &mut this.working_open,
-                            Section::Snoozed => &mut this.snoozed_open,
-                            _ => &mut this.settled_open,
-                        };
-                        *open = !*open;
-                        cx.notify();
-                    })),
-            );
+            list = list.child(self.shelf_header(section, &theme).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    let open = match section {
+                        Section::Working => &mut this.working_open,
+                        Section::Snoozed => &mut this.snoozed_open,
+                        _ => &mut this.settled_open,
+                    };
+                    *open = !*open;
+                    cx.notify();
+                },
+            )));
             list = if open {
                 list.children(self.section(threads, section, &rows, cx))
             } else {
@@ -1668,6 +1687,14 @@ impl Render for Sidebar {
             .child(div().h(px(8.)).flex_none())
             .child(list)
             .child(self.footer(issues, &theme, cx))
+            .child(div().absolute().top_0().child(drag::probe(
+                cx.entity(),
+                None,
+                false,
+                |probes| &probes.origin,
+            )))
+            .children(self.drag_layer(&rows, cx))
+            .children(self.drag_listener(cx))
             .child(
                 div()
                     .absolute()
@@ -1676,10 +1703,4 @@ impl Render for Sidebar {
                     .children(self.row_menu(&theme, cx)),
             )
     }
-}
-
-fn issue_key(link: &Value) -> String {
-    ["tracker", "host", "scope", "key"]
-        .map(|field| link[field].as_str().unwrap_or_default().to_lowercase())
-        .join(" ")
 }

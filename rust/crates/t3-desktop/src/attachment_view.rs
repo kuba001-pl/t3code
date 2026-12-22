@@ -133,6 +133,27 @@ pub fn save(item: &Item, cx: &mut App) {
     .detach();
 }
 
+/// `onAttachFile`: the sent file joins the draft again.
+fn attach(item: &Item, cx: &mut App) {
+    let read = item.read(cx);
+    let (name, mime) = (item.name.clone(), item.mime.clone());
+    cx.spawn(async move |cx| {
+        let bytes = read.await;
+        cx.update(|cx| match bytes {
+            Some(bytes) => {
+                let session = cx.global::<crate::session::SessionHandle>().0.clone();
+                session.update(cx, |_, cx| cx.emit(AttachFile { name, mime, bytes }));
+            }
+            None => crate::toast::show(
+                crate::toast::Toast::new(crate::toast::Kind::Error, "Could not attach file")
+                    .description("The file could not be loaded. Try again."),
+                cx,
+            ),
+        });
+    })
+    .detach();
+}
+
 enum Picture {
     Loading,
     Ready(Arc<RenderImage>),
@@ -453,6 +474,35 @@ impl Render for Lightbox {
                 .into_any_element(),
         };
         let several = self.items.len() > 1;
+        let failed = matches!(self.picture, Picture::Failed);
+        let attach_button = matches!(item.origin, Origin::Sent(_)).then(|| {
+            // `size="icon-micro" variant="overlay"`.
+            div()
+                .id("lightbox-attach")
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(20.))
+                .rounded(px(6.))
+                .bg(gpui_kit::black().opacity(0.7))
+                .child(icon(
+                    "message-square-plus",
+                    px(12.),
+                    gpui_kit::white().opacity(0.65),
+                ))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .tooltip(crate::ui::tip("Add to chat"))
+                .map(|button| {
+                    if failed {
+                        return button.opacity(0.64);
+                    }
+                    button
+                        .cursor_pointer()
+                        .hover(|style| style.bg(gpui_kit::black().opacity(0.9)))
+                        .on_click(cx.listener(|this, _, _, cx| attach(&this.items[this.index], cx)))
+                })
+        });
         div()
             .id("lightbox")
             .absolute()
@@ -504,11 +554,14 @@ impl Render for Lightbox {
                             div()
                                 .mt_2()
                                 .max_w(px(640.))
-                                .truncate()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
                                 .text_xs()
                                 .line_height(px(16.))
                                 .text_color(gpui_kit::white().opacity(0.8))
-                                .child(caption),
+                                .child(div().min_w_0().truncate().child(caption))
+                                .children(attach_button),
                         ),
                     )
                     .child(
@@ -708,27 +761,6 @@ impl FilePreview {
         self.wrap.unwrap_or_else(|| files_view::word_wrap(cx))
     }
 
-    /// `onAttachFile`: the sent file joins the draft again.
-    fn attach(&self, cx: &mut Context<Self>) {
-        let read = self.item.read(cx);
-        let (name, mime) = (self.item.name.clone(), self.item.mime.clone());
-        cx.spawn(async move |_, cx| {
-            let bytes = read.await;
-            cx.update(|cx| match bytes {
-                Some(bytes) => {
-                    let session = cx.global::<crate::session::SessionHandle>().0.clone();
-                    session.update(cx, |_, cx| cx.emit(AttachFile { name, mime, bytes }));
-                }
-                None => crate::toast::show(
-                    crate::toast::Toast::new(crate::toast::Kind::Error, "Could not attach file")
-                        .description("The file could not be loaded. Try again."),
-                    cx,
-                ),
-            });
-        })
-        .detach();
-    }
-
     fn subheader(&self, wrap: bool, theme: &Theme, cx: &Context<Self>) -> AnyElement {
         let item = &self.item;
         let draft = match &item.origin {
@@ -858,7 +890,7 @@ impl FilePreview {
                         None,
                         theme,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.attach(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| attach(&this.item, cx))),
                 )
             })
             .children(draft.map(|id| {

@@ -623,7 +623,34 @@ fn run(
         // `custom-snooze <thread-id>`: the "Custom…" snooze dialog.
         "custom-snooze" => workspace.open_custom_snooze(vec![rest.to_owned()], window, cx),
         // `drag <x0> <y0> <x1> <y1>`: press, move in 10 steps, release (map panning).
-        "drag" => {
+        // `drop-files <x> <y> <path>` drops a file; `hover-files` leaves it over the window.
+        "drop-files" | "hover-files" => {
+            let mut parts = rest.splitn(3, ' ');
+            let mut number = || parts.next().and_then(|part| part.parse::<f32>().ok());
+            let (Some(x), Some(y)) = (number(), number()) else {
+                return Err("expected <x> <y> <path>".into());
+            };
+            let path = std::path::PathBuf::from(parts.next().unwrap_or_default());
+            use gpui_kit::{ExternalPaths, FileDropEvent, PlatformInput, point, px};
+            let position = point(px(x), px(y));
+            let mut events = vec![
+                FileDropEvent::Entered {
+                    position,
+                    paths: ExternalPaths(std::iter::once(path).collect()),
+                },
+                FileDropEvent::Pending { position },
+            ];
+            if command == "drop-files" {
+                events.push(FileDropEvent::Submit { position });
+            }
+            dispatch_slowly(
+                events.into_iter().map(PlatformInput::FileDrop).collect(),
+                window,
+                cx,
+            );
+        }
+        // `drag-hold` keeps the button down at the end; `mouse-up` lets go.
+        "drag" | "drag-hold" => {
             let points: Vec<f32> = rest
                 .split_whitespace()
                 .filter_map(|part| part.parse().ok())
@@ -636,8 +663,6 @@ fn run(
                 PlatformInput, point, px,
             };
             let at = move |t: f32| point(px(x0 + (x1 - x0) * t), px(y0 + (y1 - y0) * t));
-            // One event per frame, like a real pointer: a press can arm listeners that only the
-            // next paint registers.
             let mut events = vec![
                 PlatformInput::MouseMove(MouseMoveEvent {
                     position: at(0.),
@@ -659,24 +684,25 @@ fn run(
                     modifiers: Modifiers::default(),
                 })
             }));
-            events.push(PlatformInput::MouseUp(MouseUpEvent {
+            if command == "drag" {
+                events.push(PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: at(1.),
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                }));
+            }
+            dispatch_slowly(events, window, cx);
+        }
+        "mouse-up" => {
+            use gpui_kit::{Modifiers, MouseButton, MouseUpEvent, PlatformInput};
+            let up = PlatformInput::MouseUp(MouseUpEvent {
                 button: MouseButton::Left,
-                position: at(1.),
+                position: window.mouse_position(),
                 modifiers: Modifiers::default(),
                 click_count: 1,
-            }));
-            cx.spawn_in(window, async move |_, cx| {
-                for event in events {
-                    let _ = cx.update(|window, cx| {
-                        window.dispatch_event(event, cx);
-                        window.refresh();
-                    });
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(40))
-                        .await;
-                }
-            })
-            .detach();
+            });
+            dispatch_slowly(vec![up], window, cx);
         }
         // `sched-new`, `sched-template <index|title>`, `sched-edit <title>`,
         // `sched-deliveries <title>`, `sched-save`, `sched-close`.
@@ -923,4 +949,25 @@ fn pending_card(
         .pending_cards()
         .find(|(request, _)| request.is_question() == question)
         .and_then(|(_, item)| item_request_id(item).map(str::to_owned))
+}
+
+/// One event per frame, like a real pointer: a press can arm listeners that only the next paint
+/// registers.
+fn dispatch_slowly(
+    events: Vec<gpui_kit::PlatformInput>,
+    window: &mut Window,
+    cx: &mut gpui_kit::Context<Workspace>,
+) {
+    cx.spawn_in(window, async move |_, cx| {
+        for event in events {
+            let _ = cx.update(|window, cx| {
+                window.dispatch_event(event, cx);
+                window.refresh();
+            });
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(40))
+                .await;
+        }
+    })
+    .detach();
 }

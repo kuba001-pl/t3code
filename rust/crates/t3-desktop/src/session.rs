@@ -35,6 +35,7 @@ use t3_client::{
 use tokio::sync::watch;
 use url::Url;
 
+mod arrange;
 mod hosted;
 pub mod rewind;
 pub mod side_chat;
@@ -45,6 +46,7 @@ use crate::bridge::{self, Batch, Pump};
 use crate::credentials::{self, SavedServer};
 use crate::thread_list::Group;
 use crate::timeline::{self, Row, Timeline};
+pub use arrange::DropStep;
 
 /// The web app waits this long before it calls a dropped socket "reconnecting".
 const RECONNECT_WARNING_GRACE: Duration = Duration::from_secs(2);
@@ -171,6 +173,8 @@ pub struct Session {
     /// `sharedPullRequestSummaryAtom` in miniature: the state each pull request URL last
     /// answered with (list or detail, not branch status), which tints a thread's link badge.
     pub observed_prs: HashMap<String, PrObservation>,
+    /// The state of each thread's first linked issue, by [`issue_key`]; `None` until it answers.
+    issue_states: HashMap<String, Option<Value>>,
     /// Project favicons being fetched, by `project_icon::favicon_key`.
     favicon_loading: HashSet<String>,
     /// `settings.snoozePresets`, when the server sent them (else the defaults apply).
@@ -269,6 +273,11 @@ pub struct OpenPullRequest {
 
 impl EventEmitter<OpenPullRequest> for Session {}
 
+/// A sidebar badge for linked items: the workspace opens the thread's Linked items tab.
+pub struct OpenLinkedItems(pub ThreadId);
+
+impl EventEmitter<OpenLinkedItems> for Session {}
+
 /// A thread's "Open run": the workspace shows the workflow run the thread is a step of.
 pub struct OpenWorkflowRun(pub String);
 
@@ -362,6 +371,7 @@ impl Session {
             keybindings: None,
             favorites: Vec::new(),
             observed_prs: HashMap::new(),
+            issue_states: HashMap::new(),
             snooze_presets: None,
             server_settings: Value::Null,
             server_config: Value::Null,
@@ -2198,6 +2208,67 @@ impl Session {
         );
     }
 
+    /// Reads the live state of each listed thread's first linked issue once (`issues.detail`).
+    pub fn fetch_issue_states(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client().cloned() else {
+            return;
+        };
+        let wanted: Vec<Value> = self
+            .shell
+            .threads
+            .values()
+            .filter_map(|thread| linked_issues(thread).first().cloned())
+            .filter(|link| !self.issue_states.contains_key(&issue_key(link)))
+            .collect();
+        for link in wanted {
+            let key = issue_key(&link);
+            self.issue_states.insert(key.clone(), None);
+            let client = client.clone();
+            let input = serde_json::json!({
+                "projectId": link["projectId"],
+                "tracker": link["tracker"],
+                "host": link["host"],
+                "scope": link["scope"],
+                "key": link["key"],
+            });
+            let request =
+                crate::bridge::spawn(
+                    async move { client.call::<Value>("issues.detail", input).await },
+                );
+            cx.spawn(async move |this, cx| {
+                if let Some(Ok(detail)) = request.await {
+                    let _ = this.update(cx, |this, cx| {
+                        this.issue_states.insert(key, Some(detail["state"].clone()));
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// `ThreadLinkedIssueBadgeControl`: the glyph, its ink and the key, or the count of several.
+    pub fn issue_badge(
+        &self,
+        thread: &ThreadShell,
+        theme: &crate::theme::Theme,
+    ) -> Option<(&'static str, gpui_kit::Hsla, String)> {
+        let issues = linked_issues(thread);
+        let first = issues.first()?;
+        let state = self.issue_states.get(&issue_key(first)).cloned().flatten();
+        let (glyph, tone) = match &state {
+            Some(state) => crate::issues::state_glyph(state, theme),
+            None => ("circle-dot", theme.muted_foreground),
+        };
+        let text = if issues.len() == 1 {
+            let key = first["displayKey"].as_str().unwrap_or_default().trim();
+            key.trim_start_matches('#').to_owned()
+        } else {
+            format!("+{}", issues.len())
+        };
+        Some((glyph, tone, text))
+    }
+
     /// Records a pull request answer (`{url, state, isDraft}`); repaints only on a change.
     pub fn observe_pr(&mut self, pr: &Value, cx: &mut Context<Self>) {
         let (Some(url), Some(state)) = (pr["url"].as_str(), pr["state"].as_str()) else {
@@ -2926,4 +2997,15 @@ pub fn request<T: 'static>(
         let _ = this.update(cx, |this, cx| on_done(this, result, cx));
     })
     .detach();
+}
+
+fn linked_issues(thread: &ThreadShell) -> &[Value] {
+    let issues = thread.extra.get("issues").and_then(Value::as_array);
+    issues.map_or(&[], Vec::as_slice)
+}
+
+fn issue_key(link: &Value) -> String {
+    ["tracker", "host", "scope", "key"]
+        .map(|field| link[field].as_str().unwrap_or_default().to_lowercase())
+        .join(" ")
 }

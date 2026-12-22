@@ -337,6 +337,10 @@ pub struct ThreadDetail {
     pub thread: AppThread,
     pub runs: Vec<Run>,
     pub attempts: Vec<Value>,
+    /// The provider's own conversations and turns, which decide how far a rewind can go.
+    pub provider_threads: Vec<Value>,
+    pub provider_turns: Vec<Value>,
+    pub context_handoffs: Vec<Value>,
     pub runtime_requests: Vec<RuntimeRequest>,
     /// `projection.checkpoints` and `checkpointScopes`, for turn diffs (the diff panel).
     pub checkpoints: Vec<Value>,
@@ -357,6 +361,14 @@ pub struct ThreadDetail {
     next_version: u64,
 }
 
+/// `isQueuedProviderThreadPlaceholder`.
+fn is_queued_placeholder(provider_thread: &Value) -> bool {
+    provider_thread["status"] == "not_loaded"
+        && ["firstRunOrdinal", "nativeThreadRef", "providerSessionId"]
+            .iter()
+            .all(|name| provider_thread[*name].is_null())
+}
+
 fn is_own_turn(node: &Value) -> bool {
     node["kind"] == "root_turn" && node["runId"].is_null()
 }
@@ -368,6 +380,9 @@ impl ThreadDetail {
             thread: projection.thread,
             runs: projection.runs,
             attempts: projection.attempts,
+            provider_threads: projection.provider_threads,
+            provider_turns: projection.provider_turns,
+            context_handoffs: projection.context_handoffs,
             runtime_requests: projection.runtime_requests,
             checkpoints: projection.checkpoints,
             checkpoint_scopes: projection.checkpoint_scopes,
@@ -477,12 +492,26 @@ impl ThreadDetail {
                 payload,
             } if matches!(
                 event_type.as_str(),
-                "checkpoint.captured" | "checkpoint-scope.created" | "subagent.updated"
+                "checkpoint.captured"
+                    | "checkpoint-scope.created"
+                    | "subagent.updated"
+                    | "provider-thread.updated"
+                    | "provider-turn.updated"
+                    | "context-handoff.updated"
             ) =>
             {
+                if event_type == "provider-thread.updated"
+                    && payload["appThreadId"] == self.thread.id.as_str()
+                    && !is_queued_placeholder(&payload)
+                {
+                    self.thread.active_provider_thread_id = str_field(&payload, "id").map(Into::into);
+                }
                 let list = match event_type.as_str() {
                     "checkpoint.captured" => &mut self.checkpoints,
                     "checkpoint-scope.created" => &mut self.checkpoint_scopes,
+                    "provider-thread.updated" => &mut self.provider_threads,
+                    "provider-turn.updated" => &mut self.provider_turns,
+                    "context-handoff.updated" => &mut self.context_handoffs,
                     _ => &mut self.subagents,
                 };
                 upsert_by(list, payload, |held, new| {
