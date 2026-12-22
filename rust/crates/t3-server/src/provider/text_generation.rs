@@ -600,10 +600,18 @@ async fn run_codex(
         args.extend(["--image".to_owned(), image.display().to_string()]);
     }
     args.push("-".to_owned());
-    let (stdout, stderr, code) = run_cli(&binary, &args, &cwd, &env, &[], &request.prompt, CLI_TIMEOUT)
-        .await
-        .map_err(|error| spawn_error("codex", &error, "Failed to spawn Codex CLI process"))?
-        .ok_or_else(|| "Codex CLI request timed out.".to_owned())?;
+    let (stdout, stderr, code) = run_cli(
+        &binary,
+        &args,
+        &cwd,
+        &env,
+        &[],
+        &request.prompt,
+        CLI_TIMEOUT,
+    )
+    .await
+    .map_err(|error| spawn_error("codex", &error, "Failed to spawn Codex CLI process"))?
+    .ok_or_else(|| "Codex CLI request timed out.".to_owned())?;
     if code != 0 {
         let detail = if stderr.trim().is_empty() {
             stdout.trim()

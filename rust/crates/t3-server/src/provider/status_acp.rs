@@ -327,12 +327,7 @@ impl Configuration {
     }
 
     /// `modelsFromDiscovery` with the options learned for the other models.
-    fn provider_models(
-        &self,
-        config: &Value,
-        learned: &Learned,
-        previous: &[Value],
-    ) -> Vec<Value> {
+    fn provider_models(&self, config: &Value, learned: &Learned, previous: &[Value]) -> Vec<Value> {
         let own = json!({"optionDescriptors": self.descriptors});
         let mut models: Vec<Value> = self
             .models
@@ -351,10 +346,11 @@ impl Configuration {
                     .cloned()
                     .collect();
                 // What the model was known to offer stays, but for levels it now names itself.
-                let known = previous.iter().find(|known| known["slug"] == model.id.as_str());
-                let known = known.and_then(|known| {
-                    known["capabilities"]["optionDescriptors"].as_array()
-                });
+                let known = previous
+                    .iter()
+                    .find(|known| known["slug"] == model.id.as_str());
+                let known =
+                    known.and_then(|known| known["capabilities"]["optionDescriptors"].as_array());
                 let kept: Vec<Value> = known
                     .into_iter()
                     .flatten()
@@ -577,7 +573,14 @@ pub(super) fn apply_configuration(
         .collect();
     // A session that lists one model may not have read its catalogue yet.
     let provisional = live.models.len() == 1 && !live.from_select && probed.len() > 1;
-    if live.models.is_empty() || provisional {
+    // A model picked outside an unchanged list leaves the list's default as it was.
+    let is_same = live.models.len() == probed.len()
+        && live
+            .models
+            .iter()
+            .zip(&probed)
+            .all(|(live, known)| known["slug"] == *live.id && known["name"] == *live.name);
+    if live.models.is_empty() || provisional || is_same {
         let slug = |model: &&Value| model["slug"].as_str().map(str::to_owned);
         let current = live
             .current
@@ -625,6 +628,8 @@ pub(super) fn apply_configuration(
 
 /// `normalizeAcpRegistryAuthMethods`, with the command a terminal sign-in runs.
 fn auth_methods(initialize: &Value) -> Vec<Value> {
+    // ACP 1 knows no sign-in by variables.
+    let names_variables = initialize["protocolVersion"] == 2;
     initialize["authMethods"]
         .as_array()
         .into_iter()
@@ -638,9 +643,11 @@ fn auth_methods(initialize: &Value) -> Vec<Value> {
                 .filter_map(|variable| opaque(&variable["name"], MAX_ID))
                 .take(16)
                 .collect();
+            let kind = method["type"].as_str();
+            let kind = kind.filter(|kind| *kind != "env_var" || names_variables);
             Some(
                 json!({"id": id, "name": or_text(bounded(&method["name"], MAX_NAME), id),
-                "type": method["type"].as_str().unwrap_or("agent"), "variables": variables}),
+                "type": kind.unwrap_or("agent"), "variables": variables}),
             )
         })
         .take(32)
@@ -1024,7 +1031,8 @@ pub(super) fn forget_learned(caches: &Path, instance_id: &str) {
 /// The snapshot of an instance not checked yet, or turned off.
 pub(super) fn initial(provider: &mut Value, instance: &Value) {
     let config = &instance["config"];
-    provider["models"] = json!(Configuration::default().provider_models(config, &Learned::none(), &[]));
+    provider["models"] =
+        json!(Configuration::default().provider_models(config, &Learned::none(), &[]));
     if provider["enabled"] == true {
         provider["message"] = json!("Checking ACP Registry agent readiness...");
     } else {
@@ -1070,7 +1078,9 @@ pub(super) async fn probe(instance_id: &str, instance: &Value, server: &ServerCo
     let mut icon = None;
     let mut snapshot = if found.ready {
         let tested = match registry::launchable(&server.base_dir, &caches, instance).await {
-            Ok(launched) => test_session(instance_id, config, &launched, &found.version, server).await,
+            Ok(launched) => {
+                test_session(instance_id, config, &launched, &found.version, server).await
+            }
             Err(error) => Err(Failure::new(error["message"].as_str().unwrap_or_default())),
         };
         if tested.is_ok() {

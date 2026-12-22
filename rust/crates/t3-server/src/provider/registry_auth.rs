@@ -288,16 +288,19 @@ impl RegistryAuth {
                     )
                 })?;
         } else {
-            client
-                .request("authenticate", json!({"methodId": method_id}))
-                .await
-                .map_err(|error| {
-                    failure(
-                        "start",
-                        "The ACP agent could not complete sign-in.",
-                        Some(&error),
-                    )
-                })?;
+            // A key the agent reads from its variables is set in the provider settings.
+            if method["type"] != "env_var" || initialized["protocolVersion"] != 2 {
+                client
+                    .request("authenticate", json!({"methodId": method_id}))
+                    .await
+                    .map_err(|error| {
+                        failure(
+                            "start",
+                            "The ACP agent could not complete sign-in.",
+                            Some(&error),
+                        )
+                    })?;
+            }
             ctx.verifying();
             self.start_session(&client, false).await.map_err(|error| {
                 failure(
@@ -628,10 +631,10 @@ fn advertised(initialized: &Value) -> Vec<Value> {
             .as_str()
             .map(|text| bounded(text, 1_024))
             .filter(|text| !text.is_empty());
-        let kind = if method["type"] == "terminal" {
-            "terminal"
-        } else {
-            "agent"
+        let kind = match method["type"].as_str() {
+            Some("terminal") => "terminal",
+            Some("env_var") if initialized["protocolVersion"] == 2 => "credentials",
+            _ => "agent",
         };
         methods.push(json!({"id": id, "name": name, "description": description, "type": kind}));
         if methods.len() == 32 {
