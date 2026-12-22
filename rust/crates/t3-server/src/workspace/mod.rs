@@ -8,11 +8,13 @@
 pub mod editor;
 pub mod entries;
 pub mod files;
+pub mod gitmodules;
 pub mod known;
 pub mod lease;
 pub mod paths;
 pub mod projects;
 pub mod search;
+pub mod task_folder_create;
 pub mod task_folders;
 pub mod thread_workspace;
 pub mod wire;
@@ -364,9 +366,13 @@ async fn handle(state: &SharedState, tag: &str, payload: &Value) -> Result<Reply
         "workspace.addTaskFolderRepository" => {
             let thread_id = non_blank(payload, "threadId")?;
             let repository = non_blank(payload, "repositoryPath")?;
-            match projects::add_task_folder_repository(state, thread_id, repository).await {
+            let from_origin = opt_bool(payload, "startFromOrigin");
+            let engine = &state.orchestrator.engine;
+            match task_folder_create::add_repository(engine, thread_id, repository, from_origin)
+                .await
+            {
                 Ok(result) => success(result),
-                Err(error) => fail(error),
+                Err(error) => fail(error.to_wire()),
             }
         }
         "shell.openInEditor" => {

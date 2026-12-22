@@ -16,6 +16,8 @@ const ICON_BACKGROUNDS: [&str; 15] = [
 ];
 const MAX_NAMED_FOLDER_ATTEMPTS: usize = 100;
 const PROJECT_TRACKED_FOLDERS_MAX: usize = 128;
+/// UTF-16 units, as JavaScript counts them.
+const FOLDER_NAME_MAX: usize = 128;
 
 /// `newProjectFolderName`.
 pub fn new_project_folder_name(name: &str) -> String {
@@ -462,25 +464,80 @@ fn task_folder_error(operation: &str, detail: String) -> Value {
 
 fn owns_history(folder: &str) -> bool {
     let git = paths::join(&[folder, ".git"]);
-    std::fs::metadata(&git)
-        .is_ok_and(|m| m.is_dir() && std::path::Path::new(&paths::join(&[&git, "HEAD"])).exists())
+    std::fs::metadata(&git).is_ok_and(|m| m.is_dir())
 }
 
 fn classify(folder: &str) -> &'static str {
-    match std::fs::metadata(folder) {
-        Ok(m) if m.is_dir() => {
-            if std::fs::symlink_metadata(paths::join(&[folder, ".git"])).is_ok() {
-                "git"
-            } else {
-                "plain"
-            }
-        }
-        _ => "missing",
+    let exists = |path: &str| std::path::Path::new(path).exists();
+    if exists(&paths::join(&[folder, ".git"])) {
+        "git"
+    } else if exists(folder) {
+        "plain"
+    } else {
+        "missing"
     }
 }
 
+/// A folder's name within `ProjectTrackedFolder.name`, cut between grapheme clusters.
 fn bounded_name(name: &str) -> String {
-    name.chars().take(128).collect()
+    use unicode_segmentation::UnicodeSegmentation as _;
+    let name = name.trim();
+    let mut length = 0;
+    let end = name
+        .grapheme_indices(true)
+        .find(|(_, cluster)| {
+            length += driver::js_len(cluster);
+            length > FOLDER_NAME_MAX
+        })
+        .map_or(name.len(), |(start, _)| start);
+    name[..end].trim_end().to_owned()
+}
+
+/// Only a regular file is read: a FIFO with no writer would block the read forever.
+fn read_regular_file(path: &str) -> Option<String> {
+    std::fs::metadata(path)
+        .is_ok_and(|info| info.is_file())
+        .then(|| std::fs::read_to_string(path).ok())
+        .flatten()
+}
+
+/// The folders a `.code-workspace` file lists; `None` when it does not read as one.
+fn code_workspace_folders(root: &str, file: &str) -> Option<Vec<(String, String)>> {
+    let text = read_regular_file(&paths::join(&[root, file]))?;
+    let parsed = crate::host::settings_file::parse_lenient(&text).ok()?;
+    let mut listed = Vec::new();
+    for folder in parsed["folders"].as_array()? {
+        let folder = folder.as_object()?;
+        let text = |key: &str| match folder.get(key) {
+            None => Some(""),
+            Some(value) => value.as_str(),
+        };
+        let (path, name) = (text("path")?, text("name")?);
+        let resolved = paths::resolve(&[root, path]);
+        if path.is_empty() || resolved != resolved.trim() {
+            continue;
+        }
+        let name = match bounded_name(name) {
+            name if name.is_empty() => bounded_name(&paths::basename(&resolved)),
+            name => name,
+        };
+        listed.push((resolved, name));
+    }
+    Some(listed)
+}
+
+/// `isSubmodule`: the repository that pins a submodule owns its checkout.
+pub fn is_submodule(folder: &str, is_repository: impl Fn(&str) -> bool) -> bool {
+    let mut owner = paths::dirname(folder);
+    while paths::dirname(&owner) != owner {
+        if is_repository(&owner) {
+            let declared =
+                std::fs::read_to_string(paths::join(&[&owner, ".gitmodules"])).unwrap_or_default();
+            return super::gitmodules::paths(&declared).contains(&paths::relative(&owner, folder));
+        }
+        owner = paths::dirname(&owner);
+    }
+    false
 }
 
 /// `workspace.scanFolders`.
@@ -495,25 +552,14 @@ pub fn scan_folders(workspace_root: &str, limit: usize) -> Result<Value, Value> 
     let mut code_workspace_file = None;
     let mut listed: Vec<(String, String, &'static str)> = Vec::new();
     for name in names.iter().filter(|n| n.ends_with(".code-workspace")) {
-        let Ok(text) = std::fs::read_to_string(paths::join(&[&root, name])) else {
+        let Some(folders) = code_workspace_folders(&root, name) else {
             continue;
         };
-        let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
-            continue;
-        };
-        let Some(folders) = parsed["folders"].as_array() else {
-            continue;
-        };
-        for folder in folders {
-            if let Some(p) = folder["path"].as_str() {
-                let path = paths::resolve(&[&root, p]);
-                let name = folder["name"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| paths::basename(&path));
-                listed.push((path, bounded_name(&name), "code-workspace"));
-            }
-        }
+        listed.extend(
+            folders
+                .into_iter()
+                .map(|(path, name)| (path, name, "code-workspace")),
+        );
         code_workspace_file = Some(paths::join(&[&root, name]));
         break;
     }
@@ -527,16 +573,15 @@ pub fn scan_folders(workspace_root: &str, limit: usize) -> Result<Value, Value> 
             listed.push((folder, bounded_name(name), "child"));
             continue;
         }
-        if std::fs::symlink_metadata(paths::join(&[&folder, ".git"])).is_ok()
-            || !std::path::Path::new(&folder).is_dir()
-        {
+        if std::path::Path::new(&paths::join(&[&folder, ".git"])).exists() {
             continue;
         }
         let mut nested: Vec<String> = std::fs::read_dir(&folder)
             .map(|it| {
                 it.filter_map(Result::ok)
-                    .filter(|e| e.path().is_dir())
-                    .map(|e| e.path().to_string_lossy().into_owned())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|name| !name.starts_with('.') && name != "node_modules")
+                    .map(|name| paths::join(&[&folder, &name]))
                     .collect()
             })
             .unwrap_or_default();
@@ -546,15 +591,9 @@ pub fn scan_folders(workspace_root: &str, limit: usize) -> Result<Value, Value> 
             listed.push((child, bounded_name(&child_name), "child"));
         }
     }
-    let submodules: Vec<String> = std::fs::read_to_string(paths::join(&[&root, ".gitmodules"]))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| {
-            l.trim()
-                .strip_prefix("path")
-                .map(|r| r.trim_start().trim_start_matches('=').trim().to_owned())
-        })
-        .collect();
+    let submodules = super::gitmodules::paths(
+        &read_regular_file(&paths::join(&[&root, ".gitmodules"])).unwrap_or_default(),
+    );
     let real_root = std::fs::canonicalize(&root)
         .map_or_else(|_| root.clone(), |p| p.to_string_lossy().into_owned());
     let mut seen = std::collections::HashSet::new();
@@ -852,46 +891,6 @@ pub async fn approve_layout_commands(
             .map_err(|_| task_folder_error("approve", "Could not read the worktree layout command approvals.".into()))?;
     }
     layout_commands(state, project_id).await
-}
-
-/// `workspace.addTaskFolderRepository`: the checks that come before any worktree is made.
-pub async fn add_task_folder_repository(
-    state: &SharedState,
-    thread_id: &str,
-    repository_path: &str,
-) -> Result<Value, Value> {
-    let id = thread_id.to_owned();
-    let thread = state
-        .read(move |connection| {
-            connection
-                .query_row(
-                    "SELECT json_extract(payload_json, '$.worktreePath'), json_extract(payload_json, '$.branch') FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
-                    [id],
-                    |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?)),
-                )
-                .map(Some)
-                .or_else(|e| if matches!(e, rusqlite::Error::QueryReturnedNoRows) { Ok(None) } else { Err(e) })
-        })
-        .await
-        .map_err(|_| task_folder_error("add-repository", "Could not read the thread".into()))?;
-    let Some((Some(worktree), Some(_branch))) = thread else {
-        return Err(task_folder_error(
-            "add-repository",
-            "This thread does not work in a worktree.".into(),
-        ));
-    };
-    let found = task_folder(state, &worktree).await?;
-    if found["taskFolder"].is_null() {
-        return Err(task_folder_error(
-            "add-repository",
-            "This thread's worktree is not a task folder.".into(),
-        ));
-    }
-    let _ = repository_path;
-    Err(task_folder_error(
-        "add-repository",
-        "Adding a repository to a task folder is not available on this server yet.".into(),
-    ))
 }
 
 #[cfg(test)]

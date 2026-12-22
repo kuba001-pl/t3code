@@ -17,7 +17,9 @@ use super::engine::{CommitError, OwnedCommand, Plan, Refusal};
 use super::runtime::Orchestrator;
 use super::sink::{Event, read_payload};
 use super::{branch_name, commands, ids, mutations, parse_payload, setup_script, str_field};
-use crate::vcs::{driver, refs, worktree as git};
+use crate::vcs::{checkpoints, driver, refs, worktree as git};
+use crate::workspace::task_folder_create::{self, Plan as FolderPlan, Request, Start};
+use crate::workspace::task_folders::{Asker, ProjectCommands, TaskFolder};
 use crate::workspace::worktree_setup::{self, Setup};
 
 /// The agent waits for its branch name; a rate-limited provider would hold it for minutes.
@@ -97,6 +99,8 @@ struct Inputs {
     root: String,
     strategy: Value,
     message: Option<(String, Vec<Value>)>,
+    /// Whose request the project's own code runs for (`projectCommandsFor`).
+    asker: Asker,
     /// The base ref of a worktree a retry reuses (`reusedWorktree`).
     reused_base: Option<String>,
     /// `holdWorkspace`, released with the workspace.
@@ -109,6 +113,20 @@ impl Inputs {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+    }
+}
+
+/// `projectCommandsFor`: an agent has the project's code run only from a thread in Full access,
+/// the one it asked from or, when it named none, the one being prepared.
+fn asker(thread_id: &str, thread: &Value, message: Option<&Value>) -> Asker {
+    let created_by = message.map_or(&thread["createdBy"], |message| &message["createdBy"]);
+    if created_by != "agent" {
+        return Asker::linked(crate::mcp::tools::access::is_fenced(&thread["linkOrigin"]));
+    }
+    let sender = message.and_then(|message| str_field(message, "senderThreadId"));
+    Asker::Agent {
+        thread: sender.unwrap_or(thread_id).to_owned(),
+        owner: thread_id.to_owned(),
     }
 }
 
@@ -154,6 +172,7 @@ fn read_runless_inputs(
         project_title,
         root,
         strategy,
+        asker: asker(thread_id, &thread, None),
         message: None,
         reused_base: None,
         hold: Mutex::new(None),
@@ -201,8 +220,9 @@ fn read_inputs(
         "message_id",
         str_field(&run, "userMessageId").unwrap_or_default(),
     )
-    .map_err(sql)?
-    .map(|message| {
+    .map_err(sql)?;
+    let asker = asker(thread_id, &thread, message.as_ref());
+    let message = message.map(|message| {
         (
             str_field(&message, "text").unwrap_or_default().to_owned(),
             message["attachments"]
@@ -238,6 +258,7 @@ fn read_inputs(
         project_title,
         root,
         strategy,
+        asker,
         reused_base,
         message,
         hold: Mutex::new(None),
@@ -349,6 +370,9 @@ impl crate::vcs::worktree_create::Progress for SetupProgress {
 struct Created {
     worktree_path: Option<String>,
     branch: Option<String>,
+    /// The root of the task folder the worktree belongs to.
+    task_folder: Option<String>,
+    rename: Option<tokio::task::JoinHandle<()>>,
     recorded: bool,
     released: bool,
 }
@@ -494,8 +518,15 @@ impl Orchestrator {
             && let Some(path) = created.worktree_path.clone()
             && ((cancelled && !created.released) || !created.recorded)
         {
-            self.remove_abandoned(&inputs, &path, created.branch.as_deref(), created.recorded)
-                .await;
+            if let Some(rename) = created.rename.take() {
+                rename.abort();
+                let _ = rename.await;
+            }
+            // A rename that got through left the checkout on a branch of another name.
+            if let Ok(Some(branch)) = driver::current_branch(&path).await {
+                created.branch = Some(branch);
+            }
+            self.remove_abandoned(&inputs, &path, &created).await;
         }
         if inputs.run_id.is_none() {
             // No run carries this failure, so the next message must not start in the checkout.
@@ -668,6 +699,14 @@ impl Orchestrator {
             _ => None,
         };
         if kind == "worktree" {
+            let folder_plan = self
+                .plan_task_folder(&inputs.project_id, strategy)
+                .await
+                .map_err(|error| Failure::Step("provision-worktree", error.detail))?;
+            // A plain project folder has no branch of its own to fetch or start from.
+            let project_is_repository = folder_plan
+                .as_ref()
+                .is_none_or(|plan| plan.project_is_repository);
             let base_ref = str_field(strategy, "baseRef")
                 .unwrap_or_default()
                 .to_owned();
@@ -676,7 +715,7 @@ impl Orchestrator {
             cancel.check()?;
             let mut start_ref = base_ref.clone();
             let mut base_ref_name = base_ref.clone();
-            let remote = if start_from_origin {
+            let remote = if start_from_origin && project_is_repository {
                 git::resolve_worktree_base_remote(&inputs.root, &base_ref)
                     .await
                     .map_err(git_step("provision-worktree"))?
@@ -710,7 +749,8 @@ impl Orchestrator {
             }
             cancel.check()?;
             // `:/text` bases are commit searches, not refs.
-            let resolves = fetched
+            let resolves = !project_is_repository
+                || fetched
                 || start_ref.starts_with(':')
                 || git::has_commit(
                     &inputs.root,
@@ -738,6 +778,7 @@ impl Orchestrator {
                 }
             }
             if let Some(current) = branch.clone()
+                && project_is_repository
                 && (generated_temporary || branch_name::is_temporary(&current))
             {
                 let parts: Vec<&str> = current.split('/').collect();
@@ -761,50 +802,54 @@ impl Orchestrator {
             }
             cancel.check()?;
             let new_branch = branch.clone().unwrap_or_default();
-            let request = json!({
-                "cwd": inputs.root,
-                "refName": start_ref,
-                "newRefName": new_branch,
-                "baseRefName": base_ref_name,
-                "path": null,
-            });
-            let directory = self.worktrees_directory(&settings);
             let progress = setup.as_ref().map(|setup| {
                 Arc::new(SetupProgress {
                     setup: setup.clone(),
                     reported_at: Mutex::new(None),
                 }) as Arc<dyn crate::vcs::worktree_create::Progress>
             });
-            let submodules = project_setting(&settings, &inputs.project_id, "worktreeSubmodules")
-                .and_then(|value| value.as_str().map(str::to_owned));
-            let made = refs::create_worktree_with(
-                &request,
-                &directory,
-                progress,
-                submodules.as_deref(),
-            )
-            .await
-            .map_err(|error| {
-                if error.reason == Some("ref_not_found") {
-                    Failure::Step(
-                        "provision-worktree",
-                        format!(
-                            "Base ref \"{base_ref}\" does not resolve to a commit in project \"{}\" ({}).",
-                            inputs.project_title, inputs.root
-                        ),
-                    )
-                } else {
-                    Failure::Step("provision-worktree", error.message())
+            let start = Start {
+                ref_name: start_ref,
+                base_ref_name: base_ref_name,
+            };
+            let mut left_out = None;
+            let (path, ref_name) = match &folder_plan {
+                None => {
+                    self.single_worktree(inputs, &settings, &base_ref, start, &new_branch, progress)
+                        .await?
                 }
-            })?;
-            let path = made["worktree"]["path"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
-            let ref_name = made["worktree"]["refName"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
+                Some(plan) => {
+                    let watcher = FolderWatcher {
+                        setup: setup.as_ref(),
+                        cancel,
+                        claimed: Mutex::default(),
+                    };
+                    let request = Request {
+                        plan,
+                        branch: &new_branch,
+                        project_start: start,
+                        base_branch: Some(&base_ref),
+                        start_from_origin,
+                        asker: &inputs.asker,
+                        progress,
+                    };
+                    let made = task_folder_create::create(&self.engine, request, &watcher).await;
+                    let claimed = watcher
+                        .claimed
+                        .into_inner()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some((root, path, branch)) = claimed {
+                        created.task_folder = Some(root);
+                        created.worktree_path = Some(path);
+                        created.branch = Some(branch);
+                    }
+                    cancel.check()?;
+                    let made =
+                        made.map_err(|error| Failure::Step("provision-worktree", error.detail))?;
+                    left_out = task_folder_create::left_out_detail(&made.left_out);
+                    (made.folder.project_path, made.branch)
+                }
+            };
             created.worktree_path = Some(path.clone());
             created.branch = Some(ref_name.clone());
             worktree_path = Some(path.clone());
@@ -820,7 +865,12 @@ impl Orchestrator {
                         }
                     }
                 });
-                setup.stage_status("checkout", "done", None);
+                match &left_out {
+                    None => setup.stage_status("checkout", "done", None),
+                    Some(detail) => {
+                        setup.stage_status("checkout", "warning", Some(Some(detail)));
+                    }
+                }
             }
         }
         // An existing worktree launched without a branch records its checkout's, kept out of
@@ -860,10 +910,14 @@ impl Orchestrator {
             .map_err(step("update-thread"))?;
             created.recorded = true;
         }
-        let rename = match (branch_name_task.take(), &worktree_path, &branch) {
-            (Some(task), Some(path), Some(old)) => {
-                Some(self.rename_in_background(inputs, task, path.clone(), old.clone()))
-            }
+        created.rename = match (branch_name_task.take(), &worktree_path, &branch) {
+            (Some(task), Some(path), Some(old)) => Some(self.rename_in_background(
+                inputs,
+                task,
+                path.clone(),
+                created.task_folder.clone(),
+                old.clone(),
+            )),
             (Some(task), ..) => {
                 task.abort();
                 None
@@ -877,11 +931,11 @@ impl Orchestrator {
             setup.stage_status("setup-script", "running", None);
         }
         let script = match &worktree_path {
-            Some(path) => {
+            Some(path) if inputs.asker.now(&self.engine).await == ProjectCommands::Permitted => {
                 self.run_setup_script(inputs, &settings, path, setup.as_ref())
                     .await?
             }
-            None => None,
+            _ => None,
         };
         let mut async_script = None;
         match script {
@@ -911,9 +965,9 @@ impl Orchestrator {
             }
         }
         // The agent must start on the branch name the thread will show.
-        if let Some(rename) = rename {
+        if let Some(rename) = created.rename.as_mut() {
             tokio::select! {
-                _ = rename => {}
+                _ = rename => created.rename = None,
                 () = cancel.cancelled() => {}
             }
         }
@@ -968,15 +1022,6 @@ impl Orchestrator {
         setup: Option<&Setup>,
     ) -> Result<Option<setup_script::Started>, Failure> {
         let project_id = inputs.project_id.clone();
-        let thread_id = inputs.thread_id.clone();
-        let fenced = self
-            .engine
-            .read(move |connection| setup_script::started_by_fenced_link(connection, &thread_id))
-            .await
-            .map_err(step("run-setup-script"))?;
-        if fenced {
-            return Ok(None);
-        }
         let scripts = self
             .engine
             .read(move |connection| {
@@ -1026,6 +1071,71 @@ impl Orchestrator {
             });
         }
         Ok(Some(started))
+    }
+
+    /// `TaskFolders.plan` with the repositories the launch chose, if it chose any.
+    async fn plan_task_folder(
+        &self,
+        project_id: &str,
+        strategy: &Value,
+    ) -> Result<Option<FolderPlan>, task_folder_create::TaskFolderError> {
+        let chosen: Option<Vec<String>> = strategy["repositories"].as_array().map(|chosen| {
+            chosen
+                .iter()
+                .filter_map(|repository| str_field(repository, "path"))
+                .map(str::to_owned)
+                .collect()
+        });
+        task_folder_create::plan(&self.engine, project_id, chosen.as_deref()).await
+    }
+
+    /// The new worktree's path and branch, for a project that tracks no other repository.
+    async fn single_worktree(
+        &self,
+        inputs: &Inputs,
+        settings: &Map<String, Value>,
+        base_ref: &str,
+        start: Start,
+        branch: &str,
+        progress: Option<Arc<dyn crate::vcs::worktree_create::Progress>>,
+    ) -> Result<(String, String), Failure> {
+        let request = json!({
+            "cwd": inputs.root,
+            "refName": start.ref_name,
+            "newRefName": branch,
+            "baseRefName": start.base_ref_name,
+            "path": null,
+        });
+        let directory = self.worktrees_directory(settings);
+        let submodules = project_setting(settings, &inputs.project_id, "worktreeSubmodules")
+            .and_then(|value| value.as_str().map(str::to_owned));
+        let made = refs::create_worktree_with(
+            &request,
+            &directory,
+            progress,
+            submodules.as_deref(),
+        )
+        .await
+        .map_err(|error| {
+            if error.reason == Some("ref_not_found") {
+                Failure::Step(
+                    "provision-worktree",
+                    format!(
+                        "Base ref \"{base_ref}\" does not resolve to a commit in project \"{}\" ({}).",
+                        inputs.project_title, inputs.root
+                    ),
+                )
+            } else {
+                Failure::Step("provision-worktree", error.message())
+            }
+        })?;
+        let text = |key: &str| {
+            made["worktree"][key]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        Ok((text("path"), text("refName")))
     }
 
     fn worktrees_directory(&self, settings: &Map<String, Value>) -> String {
@@ -1095,6 +1205,7 @@ impl Orchestrator {
         inputs: &Inputs,
         task: tokio::task::JoinHandle<Result<(String, bool), String>>,
         worktree_path: String,
+        task_folder: Option<String>,
         old_branch: String,
     ) -> tokio::task::JoinHandle<()> {
         let orchestrator = self.clone();
@@ -1106,9 +1217,20 @@ impl Orchestrator {
         tokio::spawn(async move {
             let renamed = async {
                 let (name, exact) = task.await.map_err(|error| error.to_string())??;
-                git::rename_branch(&worktree_path, &old_branch, &name, exact)
+                match &task_folder {
+                    None => git::rename_branch(&worktree_path, &old_branch, &name, exact)
+                        .await
+                        .map_err(|error| error.message()),
+                    Some(root) => task_folder_create::rename_branch(
+                        &orchestrator.engine,
+                        root,
+                        &old_branch,
+                        &name,
+                        exact,
+                    )
                     .await
-                    .map_err(|error| error.message())
+                    .map_err(|error| error.detail),
+                }
             }
             .await;
             let new_branch = match renamed {
@@ -1204,14 +1326,14 @@ impl Orchestrator {
 
     /// Removes a worktree its failed or cancelled preparation created, unless another thread
     /// uses it, then unbinds the thread.
-    async fn remove_abandoned(
-        &self,
-        inputs: &Inputs,
-        path: &str,
-        branch: Option<&str>,
-        recorded: bool,
-    ) {
-        let (owner, checkout) = (inputs.thread_id.clone(), path.to_owned());
+    async fn remove_abandoned(&self, inputs: &Inputs, path: &str, created: &Created) {
+        let (owner, checkout) = (
+            inputs.thread_id.clone(),
+            created
+                .task_folder
+                .clone()
+                .unwrap_or_else(|| path.to_owned()),
+        );
         let shared = self
             .engine
             .read(move |connection| worktree_is_shared(connection, &checkout, &owner))
@@ -1220,14 +1342,21 @@ impl Orchestrator {
         if shared {
             return;
         }
-        if let Err(error) = refs::remove_worktree(&inputs.root, path, true).await {
-            eprintln!(
-                "Failed to remove an abandoned thread worktree {path}: {}",
-                error.message()
-            );
+        let branch = created.branch.as_deref();
+        let removed = match &created.task_folder {
+            None => refs::remove_worktree(&inputs.root, path, true)
+                .await
+                .map_err(|error| error.message()),
+            Some(root) => {
+                task_folder_create::discard(&self.engine, root, branch, &inputs.asker).await
+            }
+        };
+        if let Err(error) = removed {
+            eprintln!("Failed to remove an abandoned thread worktree {path}: {error}");
             return;
         }
-        if let Some(branch) = branch
+        if created.task_folder.is_none()
+            && let Some(branch) = branch
             && let Err(error) = git::delete_local_branch(&inputs.root, branch, true).await
         {
             eprintln!("could not delete branch {branch}: {}", error.message());
@@ -1236,7 +1365,7 @@ impl Orchestrator {
             "type": "thread.metadata.update",
             "commandId": format!("{}:cancel-workspace", inputs.command_id),
             "threadId": inputs.thread_id,
-            "expectedWorktreePath": if recorded { json!(path) } else { Value::Null },
+            "expectedWorktreePath": if created.recorded { json!(path) } else { Value::Null },
             "worktreePath": null,
             "branch": null,
         });
@@ -1271,6 +1400,38 @@ impl Orchestrator {
                 inputs.command_id
             );
         }
+    }
+}
+
+/// What a launch learns while its task folder is made.
+struct FolderWatcher<'a> {
+    setup: Option<&'a Setup>,
+    cancel: &'a Cancel,
+    /// The folder's root, its project folder and the branch.
+    claimed: Mutex<Option<(String, String, String)>>,
+}
+
+impl task_folder_create::Watcher for FolderWatcher<'_> {
+    fn claimed(&self, folder: &TaskFolder, branch: &str) {
+        *self
+            .claimed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
+            folder.root.clone(),
+            folder.project_path.clone(),
+            branch.to_owned(),
+        ));
+    }
+
+    fn repository(&self, name: &str, done: usize, total: usize) {
+        if let Some(setup) = self.setup {
+            let detail = format!("{name} ({done} of {total})");
+            setup.stage("checkout", None, Some(&detail));
+        }
+    }
+
+    async fn cancelled(&self) {
+        self.cancel.cancelled().await;
     }
 }
 
@@ -1357,6 +1518,28 @@ fn worktree_is_shared(connection: &Connection, root: &str, owner: &str) -> rusql
     Ok(false)
 }
 
+/// `resolvesIn`: whether a worktree of `repository` can start from a base that names no commit yet.
+async fn base_resolves(
+    repository: &str,
+    base_ref: &str,
+    start_from_origin: bool,
+) -> Result<bool, driver::GitCommandError> {
+    // The remote may have deleted the branch; ask it rather than trusting the name.
+    if start_from_origin
+        && let Some(remote) = git::resolve_worktree_base_remote(repository, base_ref).await?
+        && git::fetch_worktree_base_commit(repository, &remote)
+            .await?
+            .is_some()
+    {
+        return Ok(true);
+    }
+    // Git accepts remote-tracking branches; let it decide when any matching ref exists.
+    if git::has_ref_named(repository, base_ref).await? {
+        return Ok(true);
+    }
+    Ok(!git::has_commit(repository, "HEAD").await?)
+}
+
 /// A launch refused before anything is written (`ThreadLaunchBaseRefError` and its siblings):
 /// the error's name and message.
 pub struct LaunchRefusal {
@@ -1441,15 +1624,38 @@ impl Orchestrator {
             launch.workspace_strategy = WorkspaceStrategy::Root { branch: None };
             return Ok(());
         }
-        let repository = driver::repository_root(&root).await;
-        if client && repository.is_none() && !chose_repositories {
-            // A person's worktree request in a plain folder runs in the folder.
+        // A repository Git cannot read is not "no repository".
+        if client
+            && !chose_repositories
+            && matches!(checkpoints::is_git_repository(&root).await, Ok(false))
+            && matches!(
+                task_folder_create::plan(&self.engine, &launch.project_id, None).await,
+                Ok(None)
+            )
+        {
+            // A person's worktree request in a plain folder with nothing to check out runs there.
             launch.workspace_strategy = WorkspaceStrategy::Root { branch: None };
             return Ok(());
         }
         if accepted {
             return Ok(());
         }
+        let strategy = serde_json::to_value(&launch.workspace_strategy).unwrap_or_default();
+        let folder_plan = self
+            .plan_task_folder(&launch.project_id, &strategy)
+            .await
+            .map_err(|error| LaunchRefusal {
+                name: "TaskFolderError",
+                message: error.detail,
+            })?;
+        // Each repository of a plain project folder starts from its own default branch.
+        if folder_plan
+            .as_ref()
+            .is_some_and(|plan| !plan.project_is_repository)
+        {
+            return Ok(());
+        }
+        let repository = driver::repository_root(&root).await;
         let has_commit = |reference: String| {
             let root = root.clone();
             async move { git::has_commit(&root, &reference).await.unwrap_or(true) }
@@ -1468,30 +1674,41 @@ impl Orchestrator {
             None => Vec::new(),
         };
         if repository.is_none() {
+            // Git found one it could not use, such as a folder of another owner.
+            if let Err(unusable) = checkpoints::is_git_repository(&root).await {
+                eprintln!(
+                    "could not use the repository at {root}: {}",
+                    unusable.detail()
+                );
+                return Err(LaunchRefusal {
+                    name: "ThreadLaunchRepositoryUnusableError",
+                    message: format!(
+                        "Git cannot use the repository of project \"{title}\" ({root}), so it cannot get a worktree. Check the repository's Git configuration, such as a core.worktree that points outside the project folder."
+                    ),
+                });
+            }
             return Err(LaunchRefusal {
                 name: "ThreadLaunchNotRepositoryError",
                 message: format!("Project \"{title}\" ({root}) is not a Git repository."),
             });
         }
-        let mut resolves = base_commit;
-        if !resolves {
-            resolves = async {
-                if start_from_origin
-                    && let Some(remote) =
-                        git::resolve_worktree_base_remote(&root, &base_ref).await?
-                    && git::fetch_worktree_base_commit(&root, &remote)
-                        .await?
-                        .is_some()
-                {
-                    return Ok::<_, driver::GitCommandError>(true);
-                }
-                if git::has_ref_named(&root, &base_ref).await? {
-                    return Ok(true);
-                }
-                Ok(!git::has_commit(&root, "HEAD").await?)
+        let mut resolves = base_commit
+            || base_resolves(&root, &base_ref, start_from_origin)
+                .await
+                .unwrap_or(true);
+        // A selected repository with the base starts there; the project folder falls back to its
+        // default branch.
+        for repository in folder_plan.iter().flat_map(|plan| &plan.repositories) {
+            if resolves {
+                break;
             }
-            .await
-            .unwrap_or(true);
+            let named = if base_ref == "-" { "@{-1}" } else { &base_ref };
+            resolves = match git::has_commit(&repository.path, named).await {
+                Ok(false) => base_resolves(&repository.path, &base_ref, start_from_origin)
+                    .await
+                    .unwrap_or(true),
+                _ => true,
+            };
         }
         if !resolves {
             return Err(LaunchRefusal {

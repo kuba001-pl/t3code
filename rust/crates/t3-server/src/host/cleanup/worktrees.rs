@@ -880,8 +880,14 @@ impl<'a> Sweep<'a> {
             seen: Mutex::default(),
         };
         let fenced = crate::mcp::tools::access::is_fenced(&candidate.thread["linkOrigin"]);
-        let removal =
-            task_folders::remove(engine, folder, candidate.deleted, fenced, &inspection).await?;
+        let removing = task_folders::Removing {
+            forget: candidate.deleted,
+            asker: &task_folders::Asker::linked(fenced),
+            leftovers: false,
+            delete_branch: None,
+            keep_branch_in: HashSet::new(),
+        };
+        let removal = task_folders::remove(engine, folder, &removing, &inspection).await?;
         let seen = inspection
             .seen
             .into_inner()

@@ -453,7 +453,8 @@ async fn restore_checkout(engine: &Engine, thread: &Thread) -> Result<Option<Rec
     let failed = || recreate_failed(worktree_path, branch);
     // A task folder can miss one repository's worktree while the thread's own folder is there.
     if let Ok(Some(folder)) = task_folders::find(engine, worktree_path).await {
-        return task_folders::restore(engine, &folder, branch, thread.fenced, &failed())
+        let asker = task_folders::Asker::linked(thread.fenced);
+        return task_folders::restore(engine, &folder, branch, &asker, &failed())
             .await
             .map(|()| None);
     }

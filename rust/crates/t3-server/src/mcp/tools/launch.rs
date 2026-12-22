@@ -126,6 +126,13 @@ pub(super) async fn project_worktree_path(
 /// `worktreeCheckHint`.
 fn worktree_check_hint(name: &str, branch: Option<&str>, start_from_origin: bool) -> String {
     match name {
+        "TaskFolderError" => {
+            "Pass `repositories` paths from the project's tracked Git folders.".into()
+        }
+        "ThreadLaunchRepositoryUnusableError" => {
+            r#"Fix the repository's Git configuration, or use workspaceStrategy: {type: "root"}."#
+                .into()
+        }
         "ThreadLaunchNotRepositoryError" => {
             r#"Use workspaceStrategy: {type: "root"}, or pass the projectId of a Git repository."#
                 .into()

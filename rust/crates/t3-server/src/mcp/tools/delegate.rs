@@ -1288,11 +1288,7 @@ async fn child_worktree_strategy(state: &SharedState, parent: &Value) -> Result<
         None => false,
     };
     if non_git {
-        // `childWorktreeRepositories` plans a task folder, which this server does not lay out.
-        return Err(orchestration_error(
-            "Isolation \"worktree\" in a project folder that is not a Git repository is not available on this server yet."
-                .into(),
-        ));
+        return child_folder_strategy(state, &project_id, parent).await;
     }
     let Some((root, title)) = project else {
         return Err(failure(
@@ -1330,6 +1326,49 @@ async fn child_worktree_strategy(state: &SharedState, parent: &Value) -> Result<
         "baseRef": if branch_at_base { branch.unwrap_or_default() } else { base.as_str() },
         "startFromOrigin": false,
     }))
+}
+
+/// `childWorktreeRepositories`: a plain project folder has no commit of its own, so each repository
+/// starts from the parent's branch where it has it; `HEAD` leaves it on its default branch.
+async fn child_folder_strategy(
+    state: &SharedState,
+    project_id: &str,
+    parent: &Value,
+) -> Result<Value, Value> {
+    use crate::workspace::{task_folder_create, task_folders};
+    let engine = &state.orchestrator.engine;
+    let refused = |detail: &str| {
+        failure(
+            "invalid_request",
+            &format!("{detail} Use isolation \"shared\" to work in the parent's folder."),
+        )
+    };
+    let folder = match str_field(parent, "worktreePath") {
+        Some(path) => task_folders::find(engine, path)
+            .await
+            .map_err(|_| refused("Could not read task folders."))?,
+        None => None,
+    };
+    let chosen: Option<Vec<String>> = folder.map(|folder| {
+        let checkouts = folder.repositories();
+        checkouts.into_iter().map(|c| c.repository).collect()
+    });
+    let plan = task_folder_create::plan(engine, project_id, chosen.as_deref())
+        .await
+        .map_err(|error| refused(&error.detail))?;
+    if let Some(plan) = plan {
+        plan.require_some_repository()
+            .map_err(|error| refused(&error.detail))?;
+    }
+    let mut strategy = json!({
+        "type": "worktree",
+        "baseRef": str_field(parent, "branch").unwrap_or("HEAD"),
+    });
+    if let Some(chosen) = chosen {
+        let repositories: Vec<Value> = chosen.iter().map(|path| json!({"path": path})).collect();
+        strategy["repositories"] = json!(repositories);
+    }
+    Ok(strategy)
 }
 
 pub async fn status(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {

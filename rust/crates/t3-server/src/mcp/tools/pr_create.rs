@@ -15,6 +15,7 @@ use crate::mcp::client_input::{self, Approval};
 use crate::mcp::{Caller, ToolResult};
 use crate::vcs::driver::{self, Opts};
 use crate::vcs::push::{HOOKS, HookPolicy};
+use crate::workspace::task_folders::{ProjectCommands, agent_commands};
 
 const LABELS_NOT_ADDED: &str =
     "Its labels could not be added. Add them with pull_request_update, which says why if it fails.";
@@ -534,7 +535,7 @@ pub async fn pull_request_create(state: &SharedState, caller: &Caller, args: &Va
         )));
     }
     // Below Full access the agent's own commands wait for a person, so the hooks do too.
-    let full_access = super::handoff::project_commands(&thread) == "permitted";
+    let full_access = agent_commands(&thread["linkOrigin"], &thread) == ProjectCommands::Permitted;
     let mut hooks_skipped = false;
     let opened = if full_access {
         open(state, &cwd, args, head, None)

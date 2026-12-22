@@ -10,8 +10,12 @@ use super::project::{project_row, resolve_project_settings};
 use super::{access, ok};
 use crate::SharedState;
 use crate::mcp::{Caller, ToolResult};
+use crate::orchestration::engine::Engine;
 use crate::orchestration::str_field;
+use crate::vcs::push::{HOOKS, HookPolicy};
 use crate::vcs::{refs, worktree as git};
+use crate::workspace::task_folder_create::{self, Request, Start, Unwatched};
+use crate::workspace::task_folders::{Asker, ProjectCommands};
 
 /// Threads with a handoff underway: two at once would create two worktrees and orphan one.
 static IN_FLIGHT: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
@@ -55,44 +59,6 @@ async fn load_thread(state: &SharedState, thread_id: &str) -> Result<Value, Valu
             )
         })?
         .ok_or_else(not_found)
-}
-
-/// `projectCommandsForAgent`: whether the project's own code may run for this agent now.
-pub(crate) fn project_commands(thread: &Value) -> &'static str {
-    let origin = &thread["linkOrigin"];
-    if origin.is_object() && origin["access"] != "full-access" && origin["adopted"] != true {
-        return "request-not-permitted";
-    }
-    if thread["runtimeMode"] == "full-access" && thread["interactionMode"] == "default" {
-        "permitted"
-    } else {
-        "agent-below-full-access"
-    }
-}
-
-async fn project_commands_now(state: &SharedState, thread_id: &str) -> &'static str {
-    match load_thread(state, thread_id).await {
-        Ok(thread) => project_commands(&thread),
-        // A thread that cannot be read might be below Full access.
-        Err(_) => "agent-below-full-access",
-    }
-}
-
-/// `TaskFolders.plan` is not null: a tracked repository other than the project, or a layout.
-fn plans_task_folder(project: &Value) -> bool {
-    let root = std::path::Path::new(str_field(project, "workspaceRoot").unwrap_or_default());
-    let layout = std::fs::read_to_string(root.join("t3.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .is_some_and(|config| config.get("worktreeLayout").is_some_and(|l| !l.is_null()));
-    let tracked = project["trackedFolders"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|folder| str_field(folder, "path"))
-        .map(std::path::Path::new)
-        .any(|path| path != root && path.join(".git").is_dir());
-    layout || tracked
 }
 
 pub async fn handoff(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
@@ -154,25 +120,42 @@ async fn perform(
     let project_cwd = str_field(&project, "workspaceRoot")
         .unwrap_or_default()
         .to_owned();
-    if plans_task_folder(&project) {
-        return Err(worktree_failure(
-            "operation_failed",
-            "Unable to read the project's repositories: task folders are not supported by this server yet.",
-        ));
+    let engine = &state.orchestrator.engine;
+    let asker = Asker::Agent {
+        thread: thread_id.to_owned(),
+        owner: thread_id.to_owned(),
+    };
+    // A project that tracks repositories moves into a task folder: its own folder, which need not
+    // be a repository, and a worktree of each tracked one.
+    let folder_plan = task_folder_create::plan(engine, &project_id, None)
+        .await
+        .map_err(|error| {
+            operation_failed("Unable to read the project's repositories", &error.detail)
+        })?;
+    if let Some(plan) = &folder_plan {
+        plan.require_some_repository()
+            .map_err(|error| worktree_failure("invalid_request", &error.detail))?;
     }
+    let project_is_repository = folder_plan
+        .as_ref()
+        .is_none_or(|plan| plan.project_is_repository);
     let local = crate::vcs::status::local_status(&project_cwd, false)
         .await
         .map_err(|e| operation_failed("Unable to read git status", &git_message(&e)))?;
-    if local["isRepo"] != true {
+    if project_is_repository && local["isRepo"] != true {
         return Err(worktree_failure(
             "invalid_request",
             &format!("Project workspace '{project_cwd}' is not a git repository."),
         ));
     }
     let branch = str_field(args, "branch").unwrap_or_default().to_owned();
-    let branches = git::list_local_branch_names(&project_cwd)
-        .await
-        .map_err(|e| operation_failed("Unable to list branches", &git_message(&e)))?;
+    let branches = if project_is_repository {
+        git::list_local_branch_names(&project_cwd)
+            .await
+            .map_err(|e| operation_failed("Unable to list branches", &git_message(&e)))?
+    } else {
+        Vec::new()
+    };
     if branches.contains(&branch) {
         let checkout = refs::list_refs(&json!({
             "cwd": project_cwd,
@@ -204,6 +187,8 @@ async fn perform(
     }
     let base_ref = match str_field(args, "baseRef") {
         Some(base) => base.to_owned(),
+        // Each repository starts from its own default branch.
+        None if !project_is_repository => "HEAD".to_owned(),
         None => match str_field(&local, "refName") {
             Some(name) => name.to_owned(),
             None => {
@@ -225,20 +210,23 @@ async fn perform(
     let mut worktree_base = base_ref.clone();
     let mut base_ref_name = base_ref.clone();
     let mut started_from_origin = false;
-    if start_from_origin {
+    if start_from_origin && project_is_repository {
         let fetch_failed = |e: crate::vcs::driver::GitCommandError| {
             operation_failed(
                 &format!("Unable to fetch the remote base of '{base_ref}'"),
                 &git_message(&e),
             )
         };
-        if let Some(remote) = git::resolve_worktree_base_remote(&project_cwd, &base_ref)
+        let fetching = async {
+            match git::resolve_worktree_base_remote(&project_cwd, &base_ref).await? {
+                Some(remote) => git::fetch_worktree_base_commit(&project_cwd, &remote).await,
+                None => Ok(None),
+            }
+        };
+        let fetched = with_hooks(engine, &asker, fetching)
             .await
-            .map_err(fetch_failed)?
-            && let Some(fetched) = git::fetch_worktree_base_commit(&project_cwd, &remote)
-                .await
-                .map_err(fetch_failed)?
-        {
+            .map_err(fetch_failed)?;
+        if let Some(fetched) = fetched {
             worktree_base = fetched.commit_sha;
             base_ref_name = format!("refs/remotes/{}", fetched.remote_ref_name);
             started_from_origin = true;
@@ -253,28 +241,49 @@ async fn perform(
     let command_id = format!("command:mcp:{session}:worktree-handoff:{uuid}");
     let continuation_message_id = format!("message:mcp:{session}:worktree-continuation:{uuid}");
 
-    let directory = crate::workspace::known::worktrees_directory(state);
-    let submodules = crate::vcs::worktree_submodules(state, &project_cwd).await;
-    let created = refs::create_worktree_with(
-        &json!({
-            "cwd": project_cwd,
-            "refName": worktree_base,
-            "newRefName": branch,
-            "baseRefName": base_ref_name,
-            "path": null,
-        }),
-        &directory,
-        None,
-        submodules.as_deref(),
-    )
-    .await
-    .map_err(|e| operation_failed("Unable to create the worktree", &git_message(&e)))?;
-    let worktree_path = str_field(&created["worktree"], "path")
-        .unwrap_or_default()
-        .to_owned();
-    let ref_name = str_field(&created["worktree"], "refName")
-        .unwrap_or_default()
-        .to_owned();
+    let start = Start {
+        ref_name: worktree_base,
+        base_ref_name,
+    };
+    let mut left_out = None;
+    let made = match &folder_plan {
+        None => {
+            with_hooks(
+                engine,
+                &asker,
+                single_worktree(state, &project_cwd, start, &branch),
+            )
+            .await?
+        }
+        Some(plan) => {
+            let request = Request {
+                plan,
+                branch: &branch,
+                project_start: start,
+                base_branch: str_field(args, "baseRef"),
+                start_from_origin,
+                asker: &asker,
+                progress: None,
+            };
+            let created = with_hooks(
+                engine,
+                &asker,
+                task_folder_create::create(engine, request, &Unwatched),
+            )
+            .await
+            .map_err(|error| operation_failed("Unable to create the worktree", &error.detail))?;
+            // A layout command is handed the branch name, not the fetched commit.
+            started_from_origin = !created.laid_out_by_project
+                && (started_from_origin || created.repositories_from_origin);
+            left_out = task_folder_create::left_out_detail(&created.left_out);
+            Worktree {
+                path: created.folder.project_path,
+                branch: created.branch,
+                task_folder: Some(created.folder.root),
+            }
+        }
+    };
+    let (worktree_path, ref_name) = (made.path.clone(), made.branch.clone());
 
     let bound = bind(
         state,
@@ -287,8 +296,7 @@ async fn perform(
     )
     .await;
     if let Err(error) = bound {
-        let _ = refs::remove_worktree(&project_cwd, &worktree_path, true).await;
-        let _ = git::delete_local_branch(&project_cwd, &ref_name, true).await;
+        with_hooks(engine, &asker, discard(engine, &asker, &project_cwd, &made)).await;
         return Err(error);
     }
     let continuation = if args.get("continuationPrompt").is_none() {
@@ -319,9 +327,9 @@ async fn perform(
     let permission = if args.get("runSetupScript") == Some(&json!(false)) {
         None
     } else {
-        Some(project_commands_now(state, thread_id).await)
+        Some(asker.now(engine).await)
     };
-    if permission == Some("permitted") {
+    if permission == Some(ProjectCommands::Permitted) {
         setup_script = run_setup_script(
             state,
             thread_id,
@@ -337,10 +345,14 @@ async fn perform(
     } else {
         "Handoff recorded. Changing the workspace detaches this provider session, so the current turn ends shortly after this call; the conversation continues inside the worktree when the thread receives its next message. Pass continuationPrompt to resume automatically. The worktree is not removed automatically when the thread is deleted.".to_owned()
     };
-    if permission == Some("agent-below-full-access") {
+    if permission == Some(ProjectCommands::AgentBelowFullAccess) {
         note.push_str(
             " Project setup scripts do not run for a handoff from a thread below Full access.",
         );
+    }
+    if let Some(detail) = left_out {
+        note.push(' ');
+        note.push_str(&detail);
     }
     ok(json!({
         "worktreePath": worktree_path,
@@ -351,6 +363,69 @@ async fn perform(
         "continuation": continuation,
         "note": note,
     }))
+}
+
+struct Worktree {
+    path: String,
+    branch: String,
+    /// The root of the task folder it belongs to.
+    task_folder: Option<String>,
+}
+
+/// `withRepositoryHooksNow`: the repository's hooks are its own code, so below Full access Git
+/// starts none of them.
+async fn with_hooks<T>(engine: &Engine, asker: &Asker, work: impl Future<Output = T>) -> T {
+    if asker.now(engine).await == ProjectCommands::Permitted {
+        work.await
+    } else {
+        HOOKS.scope(HookPolicy::None, work).await
+    }
+}
+
+async fn single_worktree(
+    state: &SharedState,
+    cwd: &str,
+    start: Start,
+    branch: &str,
+) -> Result<Worktree, Value> {
+    let directory = crate::workspace::known::worktrees_directory(state);
+    let submodules = crate::vcs::worktree_submodules(state, cwd).await;
+    let request = json!({
+        "cwd": cwd,
+        "refName": start.ref_name,
+        "newRefName": branch,
+        "baseRefName": start.base_ref_name,
+        "path": null,
+    });
+    let created = refs::create_worktree_with(&request, &directory, None, submodules.as_deref())
+        .await
+        .map_err(|e| operation_failed("Unable to create the worktree", &git_message(&e)))?;
+    let text = |key: &str| {
+        str_field(&created["worktree"], key)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    Ok(Worktree {
+        path: text("path"),
+        branch: text("refName"),
+        task_folder: None,
+    })
+}
+
+/// `removeCreatedWorktree`.
+async fn discard(engine: &Engine, asker: &Asker, project_cwd: &str, made: &Worktree) {
+    let removed = match &made.task_folder {
+        Some(root) => task_folder_create::discard(engine, root, Some(&made.branch), asker).await,
+        None => async {
+            refs::remove_worktree(project_cwd, &made.path, true).await?;
+            git::delete_local_branch(project_cwd, &made.branch, true).await
+        }
+        .await
+        .map_err(|error| error.message()),
+    };
+    if let Err(error) = removed {
+        eprintln!("could not remove the worktree {}: {error}", made.path);
+    }
 }
 
 /// `recheckAndBind`: points the thread at the worktree unless a concurrent binding landed.
