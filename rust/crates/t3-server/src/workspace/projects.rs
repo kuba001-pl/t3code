@@ -651,10 +651,23 @@ pub async fn list_folders(state: &SharedState, project_id: &str) -> Result<Value
 
 /// `workspace.taskFolder` (`TaskFolderStore.findContaining`).
 pub async fn task_folder(state: &SharedState, worktree_path: &str) -> Result<Value, Value> {
-    if !paths::is_absolute(worktree_path) {
-        return Ok(json!({"taskFolder": null}));
+    let path = worktree_path.to_owned();
+    let row = state
+        .read(move |connection| find_task_folder(connection, &path))
+        .await
+        .map_err(|_| task_folder_error("read", "Could not read task folders.".into()))?;
+    Ok(json!({"taskFolder": row}))
+}
+
+/// The recorded task folder that holds `path`, as written or once links are resolved.
+pub fn find_task_folder(
+    connection: &rusqlite::Connection,
+    path: &str,
+) -> rusqlite::Result<Option<Value>> {
+    if !paths::is_absolute(path) {
+        return Ok(None);
     }
-    let named = paths::resolve(&[worktree_path]);
+    let named = paths::resolve(&[path]);
     let ancestors = |p: &str| {
         let mut out = vec![p.to_owned()];
         let mut current = p.to_owned();
@@ -668,30 +681,24 @@ pub async fn task_folder(state: &SharedState, worktree_path: &str) -> Result<Val
     if let Ok(real) = std::fs::canonicalize(&named) {
         candidates.extend(ancestors(&real.to_string_lossy()));
     }
-    let row = state
-        .read(move |connection| {
-            let mut statement = connection.prepare(
+    let mut statement = connection.prepare(
                 "SELECT root, project_id, project_root, anchor, project_path, project_is_worktree, repositories_json FROM task_folders WHERE root = ?1 OR real_root = ?1",
             )?;
-            for candidate in &candidates {
-                let mut rows = statement.query([candidate])?;
-                if let Some(row) = rows.next()? {
-                    return Ok(Some(json!({
-                        "root": row.get::<_, String>(0)?,
-                        "projectId": row.get::<_, String>(1)?,
-                        "projectRoot": row.get::<_, String>(2)?,
-                        "anchor": row.get::<_, String>(3)?,
-                        "projectPath": row.get::<_, String>(4)?,
-                        "projectIsWorktree": row.get::<_, i64>(5)? != 0,
-                        "repositories": serde_json::from_str::<Value>(&row.get::<_, String>(6)?).unwrap_or(json!([])),
-                    })));
-                }
-            }
-            Ok(None)
-        })
-        .await
-        .map_err(|_| task_folder_error("read", "Could not read task folders.".into()))?;
-    Ok(json!({"taskFolder": row}))
+    for candidate in &candidates {
+        let mut rows = statement.query([candidate])?;
+        if let Some(row) = rows.next()? {
+            return Ok(Some(json!({
+                "root": row.get::<_, String>(0)?,
+                "projectId": row.get::<_, String>(1)?,
+                "projectRoot": row.get::<_, String>(2)?,
+                "anchor": row.get::<_, String>(3)?,
+                "projectPath": row.get::<_, String>(4)?,
+                "projectIsWorktree": row.get::<_, i64>(5)? != 0,
+                "repositories": serde_json::from_str::<Value>(&row.get::<_, String>(6)?).unwrap_or(json!([])),
+            })));
+        }
+    }
+    Ok(None)
 }
 
 fn command_hash(command: &str) -> String {

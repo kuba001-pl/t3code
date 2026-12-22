@@ -660,7 +660,8 @@ pub async fn create_worktree(
     create_worktree_with(input, worktrees_directory, None, None).await
 }
 
-/// `createWorktree` with its progress callbacks and the project's `worktreeSubmodules`.
+/// `createWorktree` with its progress callbacks and the project's `worktreeSubmodules`. `path`
+/// puts the worktree back at a folder it had before; new worktrees get their own.
 pub async fn create_worktree_with(
     input: &Value,
     worktrees_directory: &str,
@@ -722,6 +723,8 @@ pub async fn create_worktree_with(
         short.push(c);
     }
     let base_path = paths::join(&[worktrees_directory, &repo_name, &format!("{short}-{hex}")]);
+    // Read before the branch exists, so a missing pattern file leaves nothing behind.
+    let sparse = super::worktree_create::sparse_patterns(cwd, ref_name).await?;
     // Older Git still creates worktrees, but cannot prove which registration is this call's.
     let lock_reason = match new_ref {
         Some(_) => super::worktree_create::lock_reason(cwd).await,
@@ -770,17 +773,26 @@ pub async fn create_worktree_with(
         (Some(_), Some(base)) => super::worktree::resolve_branch_base(cwd, base).await,
         _ => None,
     };
-    let mut worktree_path = base_path.clone();
-    let mut suffix = 2;
-    while std::path::Path::new(&worktree_path).exists() {
-        worktree_path = format!("{base_path}-{suffix}");
-        suffix += 1;
-    }
+    let worktree_path = match input["path"].as_str() {
+        Some(path) => paths::resolve(&[cwd, path]),
+        None => {
+            let mut free = base_path.clone();
+            let mut suffix = 2;
+            while std::path::Path::new(&free).exists() {
+                free = format!("{base_path}-{suffix}");
+                suffix += 1;
+            }
+            free
+        }
+    };
     let workers = driver::read_config_value(cwd, "checkout.workers")
         .await
         .unwrap_or_else(|| "0".into());
     let workers_arg = format!("checkout.workers={workers}");
     let mut add_args = vec!["-c", &workers_arg, "worktree", "add"];
+    if sparse.is_some() {
+        add_args.push("--no-checkout");
+    }
     if let Some(reason) = &lock_reason {
         add_args.extend(["--lock", "--reason", reason]);
     }
@@ -802,21 +814,50 @@ pub async fn create_worktree_with(
     if lines.is_some() {
         env.push(("GIT_PROGRESS_DELAY".into(), "0".into()));
     }
-    let created = driver::exec(
+    let checkout = Opts {
+        timeout_ms: Some(u64::MAX / 4),
+        env,
+        // Hooks and filter drivers may print without bound; only progress lines are read.
+        append_truncation_marker: true,
+        lines,
+        ..Opts::default()
+    };
+    let mut created = driver::exec(
         "GitVcsDriver.createWorktree",
         cwd,
         &add_args,
         Opts {
-            timeout_ms: Some(u64::MAX / 4),
             fallback_detail: Some("git worktree add failed".into()),
-            env,
-            // Hooks and filter drivers may print without bound; only progress lines are read.
-            append_truncation_marker: true,
-            lines,
-            ..Opts::default()
+            ..checkout.clone()
         },
     )
-    .await;
+    .await
+    .map(|_| ());
+    if let (Ok(()), Some(patterns)) = (&created, sparse) {
+        created = super::worktree_create::sparse_checkout(
+            &worktree_path,
+            patterns,
+            &workers_arg,
+            checkout.clone(),
+        )
+        .await;
+        // A worktree without its files is no use. A locked one refuses removal, so one that
+        // carries the lock reason is unlocked first.
+        if created.is_err() {
+            match &lock_reason {
+                Some(reason) => {
+                    super::worktree_create::release_registration(cwd, reason, true).await;
+                }
+                None => {
+                    let _ = remove_worktree(cwd, &worktree_path, true).await;
+                }
+            }
+        }
+    }
+    drop(checkout);
+    if let (Ok(()), Some(progress)) = (&created, &progress) {
+        progress.claimed(&worktree_path);
+    }
     if let Some(task) = progress_task {
         let _ = task.await;
     }
@@ -884,18 +925,7 @@ pub async fn remove_worktree(cwd: &str, path: &str, force: bool) -> Result<(), G
     let missing =
         lower.contains("is not a working tree") || lower.contains("cannot remove working tree");
     if missing && !std::path::Path::new(&target).exists() {
-        driver::exec(
-            "GitVcsDriver.pruneWorktrees",
-            cwd,
-            &["worktree", "prune"],
-            Opts {
-                timeout_ms: Some(15_000),
-                fallback_detail: Some("git worktree prune failed".into()),
-                ..Opts::default()
-            },
-        )
-        .await?;
-        return Ok(());
+        return super::git::prune_worktrees(cwd).await;
     }
     Err(GitCommandError {
         argument_count: Some(args.len()),

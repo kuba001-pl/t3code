@@ -10,8 +10,11 @@ use crate::SharedState;
 
 /// `config.worktreesDir`.
 pub fn default_worktrees_dir(state: &SharedState) -> String {
-    state
-        .config
+    default_directory(&state.config)
+}
+
+fn default_directory(config: &crate::config::ServerConfig) -> String {
+    config
         .base_dir
         .join("worktrees")
         .to_string_lossy()
@@ -37,8 +40,12 @@ pub fn resolve_worktrees_directory(setting: &str, default_dir: &str) -> Option<S
 
 /// `managedWorktreesDirectories`.
 pub fn managed_worktrees_directories(state: &SharedState) -> Vec<String> {
-    let settings = crate::server_config::read_settings(&state.config.settings_path());
-    let default_dir = default_worktrees_dir(state);
+    managed_directories(&state.config)
+}
+
+pub fn managed_directories(config: &crate::config::ServerConfig) -> Vec<String> {
+    let settings = crate::server_config::read_settings(&config.settings_path());
+    let default_dir = default_directory(config);
     let mut directories = vec![default_dir.clone()];
     let current = settings
         .get("worktreesDirectory")

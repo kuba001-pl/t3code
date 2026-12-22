@@ -1031,6 +1031,14 @@ impl Manager {
         })
     }
 
+    pub fn is_running(&self, input: &Value) -> bool {
+        self.session(
+            input["threadId"].as_str().unwrap_or_default(),
+            input["terminalId"].as_str().unwrap_or_default(),
+        )
+        .is_some_and(|session| lock(&session.state).status == "running")
+    }
+
     /// `terminal.open`: starts the session, or returns the running one (restarting an exited one).
     pub fn open(
         self: &Arc<Self>,

@@ -9,11 +9,13 @@ pub mod editor;
 pub mod entries;
 pub mod files;
 pub mod known;
+pub mod lease;
 pub mod paths;
 pub mod projects;
 pub mod search;
 pub mod thread_workspace;
 pub mod wire;
+pub mod worktree_restore;
 pub mod worktree_setup;
 
 use serde_json::{Map, Value, json};

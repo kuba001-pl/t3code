@@ -12,6 +12,7 @@ use super::runtime::Orchestrator;
 use super::sink::Event;
 use super::{ids, parse_payload, str_field};
 use crate::time::now_iso;
+use crate::workspace::worktree_restore;
 
 /// Effects tied to a live provider process; after a restart they are retired, not replayed.
 const PROCESS_BOUND: &[&str] = &[
@@ -863,6 +864,21 @@ pub async fn run(orchestrator: Arc<Orchestrator>) {
     }
 }
 
+const MISSING_WORKSPACE_MESSAGE_PREFIX: &str =
+    "This thread's workspace folder no longer exists or is not a directory: ";
+
+/// Why a start ended before its turn ran.
+enum StartError {
+    Workspace(worktree_restore::StartFailure),
+    Provider(crate::provider::ProviderError),
+}
+
+impl From<worktree_restore::StartFailure> for StartError {
+    fn from(failure: worktree_restore::StartFailure) -> Self {
+        Self::Workspace(failure)
+    }
+}
+
 /// `ProviderTurnStartService.start` with `willRetry`: a start that failed before anything
 /// reached the provider is left starting for the next attempt; any other failure, and the last
 /// attempt's, settles the run as failed and the effect as done.
@@ -878,20 +894,63 @@ async fn start_run(
     let _guard = lock.lock().await;
     let started = tokio::select! {
         biased;
-        () = cancelled.notified() => Err(crate::provider::ProviderError::StartCancelled),
-        result = orchestrator.providers.start_turn(run_id, will_retry) => result,
+        () = cancelled.notified() => {
+            Err(StartError::Provider(crate::provider::ProviderError::StartCancelled))
+        }
+        result = async {
+            let _lease = worktree_restore::prepare_turn(&orchestrator.engine, thread_id).await?;
+            worktree_restore::check_workspace(&orchestrator.engine, thread_id).await?;
+            orchestrator
+                .providers
+                .start_turn(run_id, will_retry)
+                .await
+                .map_err(StartError::Provider)
+        } => result,
     };
     starts.end(run_id);
     // A cancelled start leaves the run starting; the interrupt waiting on the lock settles it.
     let error = match started {
-        Ok(()) | Err(crate::provider::ProviderError::StartCancelled) => return Ok(()),
+        Ok(()) | Err(StartError::Provider(crate::provider::ProviderError::StartCancelled)) => {
+            return Ok(());
+        }
         Err(error) => error,
     };
-    let message = error.to_string();
-    let failure = match error {
-        crate::provider::ProviderError::SessionOpen { .. } => StartFailure::SessionOpen,
-        crate::provider::ProviderError::ThreadLoad(_) => StartFailure::ThreadLoad,
-        _ => StartFailure::Other,
+    let (message, failure) = match error {
+        StartError::Workspace(worktree_restore::StartFailure::Setup(message)) => {
+            fail_run(
+                orchestrator,
+                thread_id,
+                run_id,
+                &message,
+                StartFailure::Setup,
+            )
+            .await;
+            return Ok(());
+        }
+        StartError::Workspace(worktree_restore::StartFailure::Missing(path)) => {
+            let message = format!("{MISSING_WORKSPACE_MESSAGE_PREFIX}{path}");
+            let failure = StartFailure::SessionWorkspaceMissing;
+            fail_run(orchestrator, thread_id, run_id, &message, failure).await;
+            return Ok(());
+        }
+        // A folder still missing gets the same recovery as one the provider finds missing.
+        StartError::Workspace(worktree_restore::StartFailure::Recreate { message, missing }) => {
+            match missing.filter(|_| !will_retry) {
+                Some(path) => (
+                    format!("{MISSING_WORKSPACE_MESSAGE_PREFIX}{path}"),
+                    StartFailure::WorkspaceMissing,
+                ),
+                None => (message, StartFailure::Recreate),
+            }
+        }
+        StartError::Provider(error) => (
+            error.to_string(),
+            match error {
+                crate::provider::ProviderError::SessionOpen { .. } => StartFailure::SessionOpen,
+                crate::provider::ProviderError::ThreadLoad(_) => StartFailure::ThreadLoad,
+                _ => StartFailure::Other,
+            },
+        ),
     };
     let owned_run = run_id.to_owned();
     let untouched = orchestrator
@@ -1461,6 +1520,14 @@ enum StartFailure {
     SessionOpen,
     /// `provider-thread-load-failure`: "Provider turn failed to start".
     ThreadLoad,
+    /// `SessionOpen`, for a session whose folder is gone.
+    SessionWorkspaceMissing,
+    /// "Couldn't recreate thread workspace".
+    Recreate,
+    /// `Recreate`, with the folder still missing.
+    WorkspaceMissing,
+    /// "Couldn't set up restored workspace".
+    Setup,
     Other,
 }
 
@@ -1524,17 +1591,29 @@ async fn fail_run(
     };
     let mut events = Vec::new();
     if failure != StartFailure::Other {
-        let (signal, title) = if failure == StartFailure::SessionOpen {
-            (
+        let (signal, title) = match failure {
+            StartFailure::SessionOpen | StartFailure::SessionWorkspaceMissing => (
                 "provider-session-open-failure",
                 "Provider session failed to open",
-            )
-        } else {
-            (
+            ),
+            StartFailure::Recreate | StartFailure::WorkspaceMissing => (
+                "worktree-recreate-failure",
+                "Couldn't recreate thread workspace",
+            ),
+            StartFailure::Setup => (
+                "worktree-setup-failure",
+                "Couldn't set up restored workspace",
+            ),
+            StartFailure::ThreadLoad | StartFailure::Other => (
                 "provider-thread-load-failure",
                 "Provider turn failed to start",
-            )
+            ),
         };
+        let code = matches!(
+            failure,
+            StartFailure::WorkspaceMissing | StartFailure::SessionWorkspaceMissing
+        )
+        .then_some("t3_workspace_missing");
         events.push(tag(Event::new(
             &thread,
             "turn-item.updated",
@@ -1555,7 +1634,7 @@ async fn fail_run(
                 "updatedAt": now,
                 "type": "error",
                 "title": title,
-                "failure": {"class": "provider_error", "code": null, "message": reason,
+                "failure": {"class": "provider_error", "code": code, "message": reason,
                     "retryable": null},
             }),
         )));

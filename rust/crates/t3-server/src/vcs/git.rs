@@ -1,5 +1,6 @@
 //! Git reads shared by several services (`apps/server/src/vcs/GitVcsDriverCore.ts`).
 
+use super::driver::{self, GitCommandError, Opts};
 use super::process::{self, Run, VcsError};
 use crate::workspace::paths;
 
@@ -54,6 +55,22 @@ pub async fn read_git_common_dir(cwd: &str) -> Option<String> {
     }
     let dir = result.stdout.trim_end_matches('\n');
     (!dir.is_empty()).then(|| paths::resolve(&[cwd, dir]))
+}
+
+/// `pruneWorktrees`.
+pub async fn prune_worktrees(cwd: &str) -> Result<(), GitCommandError> {
+    driver::exec(
+        "GitVcsDriver.pruneWorktrees",
+        cwd,
+        &["worktree", "prune"],
+        Opts {
+            timeout_ms: Some(15_000),
+            fallback_detail: Some("git worktree prune failed".into()),
+            ..Opts::default()
+        },
+    )
+    .await
+    .map(|_| ())
 }
 
 /// `GitVcsDriver.listWorktreePaths`: registered worktrees that still are checkouts of this

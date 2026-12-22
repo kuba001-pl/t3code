@@ -3,7 +3,7 @@
 //! initialization (`updateWorktreeSubmodules`) and the racy-index refresh
 //! (`refreshNewWorktreeIndex`).
 //!
-//! Not ported: sparse-checkout patterns and the fast checkout cache.
+//! Not ported: the fast checkout cache (macOS only in T3).
 
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,6 +17,8 @@ use crate::workspace::paths;
 /// What a worktree's creation reports while it runs (`CreateWorktreeProgress`).
 pub trait Progress: Send + Sync {
     fn checkout(&self, _percent: i64) {}
+    /// The checkout exists; its submodules do not yet.
+    fn claimed(&self, _worktree_path: &str) {}
     fn submodules_started(&self) {}
     fn submodules_disabled(&self, _source: &str) {}
     fn submodule_line(&self, _line: &str) {}
@@ -111,6 +113,94 @@ pub async fn release_registration(cwd: &str, reason: &str, remove: bool) {
 }
 
 /// The `worktreeSubmodules` a project's `t3.json` names at HEAD: `Err` when the file is invalid.
+/// `readWorktreeSparsePatterns`: the sparse-checkout patterns the start point's `t3.json` names.
+pub async fn sparse_patterns(
+    cwd: &str,
+    ref_name: &str,
+) -> Result<Option<String>, driver::GitCommandError> {
+    // `git show` does not read a lone - as the previous checkout either.
+    let start = if ref_name == "-" { "@{-1}" } else { ref_name };
+    let file = driver::exec(
+        "GitVcsDriver.createWorktree.readProjectFile",
+        cwd,
+        &["show", &format!("{start}:t3.json")],
+        Opts::lenient(),
+    )
+    .await?;
+    if file.exit_code != 0 {
+        return Ok(None);
+    }
+    let named = match serde_json::from_str::<Value>(&file.stdout) {
+        Ok(file) if file.is_object() => match file.get("worktreeSparsePatternsPath") {
+            None => return Ok(None),
+            Some(Value::String(path)) if !path.trim().is_empty() => path.trim().to_owned(),
+            Some(_) => {
+                eprintln!("t3.json is invalid; checking out the full worktree ({cwd} {start})");
+                return Ok(None);
+            }
+        },
+        _ => {
+            eprintln!("t3.json is invalid; checking out the full worktree ({cwd} {start})");
+            return Ok(None);
+        }
+    };
+    // Git reads <ref>:./path from the working directory, so keep the path repository-relative.
+    let mut path = named.as_str();
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest;
+    }
+    if !path.split('/').any(|part| part == "..") {
+        let patterns = driver::exec(
+            "GitVcsDriver.createWorktree.readSparsePatterns",
+            cwd,
+            &["cat-file", "blob", &format!("{start}:{path}")],
+            Opts::lenient(),
+        )
+        .await?;
+        if patterns.exit_code == 0 {
+            return Ok(Some(patterns.stdout));
+        }
+    }
+    Err(driver::GitCommandError::new(
+        "GitVcsDriver.createWorktree",
+        "git worktree add",
+        cwd,
+        format!(
+            "t3.json names the sparse-checkout pattern file \"{named}\", which is not a file in {ref_name}."
+        ),
+    ))
+}
+
+/// Fills a `--no-checkout` worktree with the files `patterns` select.
+pub async fn sparse_checkout(
+    worktree_path: &str,
+    patterns: String,
+    workers: &str,
+    checkout: Opts,
+) -> Result<(), driver::GitCommandError> {
+    driver::exec(
+        "GitVcsDriver.createWorktree.sparseCheckout",
+        worktree_path,
+        &["sparse-checkout", "set", "--no-cone", "--stdin"],
+        Opts {
+            stdin: Some(patterns),
+            ..Opts::default()
+        },
+    )
+    .await?;
+    driver::exec(
+        "GitVcsDriver.createWorktree.checkout",
+        worktree_path,
+        &["-c", workers, "checkout"],
+        Opts {
+            fallback_detail: Some("git checkout failed".into()),
+            ..checkout
+        },
+    )
+    .await
+    .map(|_| ())
+}
+
 fn project_file_submodules(text: &str) -> Result<Option<String>, ()> {
     let file: Value = serde_json::from_str(text).map_err(|_| ())?;
     if !file.is_object() {

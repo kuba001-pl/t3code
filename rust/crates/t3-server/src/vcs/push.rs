@@ -69,7 +69,7 @@ pub fn extract_branch_name_from_remote_ref(reference: &str, remotes: &[String]) 
 }
 
 /// `resolvePublishBranchName`: only the destination remote's prefix is dropped.
-fn publish_branch_name(branch: &str, remote: &str) -> String {
+pub fn publish_branch_name(branch: &str, remote: &str) -> String {
     parse_remote_ref(branch, &[remote.to_owned()]).map_or_else(|| branch.to_owned(), |(_, b)| b)
 }
 
@@ -113,7 +113,7 @@ async fn resolve_current_upstream(
 }
 
 /// `resolveConfiguredPushRemoteName`: `branch.<name>.pushRemote`, else `remote.pushDefault`.
-async fn configured_push_remote(cwd: &str, branch: &str) -> Option<String> {
+pub async fn configured_push_remote(cwd: &str, branch: &str) -> Option<String> {
     let read = |operation: &'static str, key: String| async move {
         driver::stdout(operation, cwd, &["config", "--get", &key], true)
             .await

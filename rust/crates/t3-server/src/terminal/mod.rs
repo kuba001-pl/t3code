@@ -31,6 +31,11 @@ fn terminal_shell(state: &SharedState) -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
+async fn prepare(state: &SharedState, input: &mut Value) -> tokio::sync::OwnedRwLockReadGuard<()> {
+    let engine = &state.orchestrator.engine;
+    crate::workspace::worktree_restore::prepare_terminal(engine, input).await
+}
+
 /// Handles `tag` if it is a terminal method.
 pub async fn dispatch(
     state: &SharedState,
@@ -57,6 +62,16 @@ pub async fn dispatch(
     if let Err(reply) = checked {
         return Some(reply);
     }
+    // Whatever opens a terminal in a removed worktree brings the worktree back first.
+    let mut prepared = payload.clone();
+    let _lease = match tag {
+        "terminal.open" => Some(prepare(state, &mut prepared).await),
+        "terminal.attach" if !manager.is_running(payload) => {
+            Some(prepare(state, &mut prepared).await)
+        }
+        _ => None,
+    };
+    let payload = &prepared;
     Some(match tag {
         "terminal.open" => {
             if let Err(reply) = non_blank(payload, "cwd") {

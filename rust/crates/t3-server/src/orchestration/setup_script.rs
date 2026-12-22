@@ -230,16 +230,21 @@ pub struct Started {
 }
 
 impl Started {
+    /// How an observed script ends: its exit code, `Some(None)` without one, `None` unobserved.
+    pub async fn exit_code(&mut self) -> Option<Option<i64>> {
+        let completion = self.completion.take()?;
+        Some(completion.await.ok().flatten())
+    }
+
     /// `awaitCompletion`: records the exit on the setup stage; a synchronous script that fails
     /// fails the preparation.
     pub async fn await_completion(&mut self, setup: Option<&Setup>) -> Result<(), String> {
-        let Some(completion) = self.completion.take() else {
+        let Some(exit) = self.exit_code().await else {
             if let Some(setup) = setup {
                 setup.stage_status("setup-script", "done", None);
             }
             return Ok(());
         };
-        let exit = completion.await.ok().flatten();
         let detail = format!(
             "exited with {}",
             exit.map_or("no exit code".to_owned(), |code| code.to_string())

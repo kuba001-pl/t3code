@@ -199,6 +199,20 @@ pub async fn send(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
             "start_immediately"
         }}),
     };
+    // Turn start would fail on its own after the send reported success; a replay keeps its answer.
+    if dispatch_mode["type"] != "steer_active"
+        && let Err(cause) =
+            crate::workspace::worktree_restore::restore(&state.orchestrator.engine, &thread_id)
+                .await
+        && !has_receipt(state, &command_id).await
+    {
+        return Err(failure(
+            "thread_not_sendable",
+            &format!(
+                "Couldn't recreate the missing workspace of thread {thread_id}, so the message was not sent. {cause}"
+            ),
+        ));
+    }
     let mut command = Map::new();
     let mut put = |key: &str, value: Value| {
         command.insert(key.to_owned(), value);
