@@ -1690,15 +1690,21 @@ impl Providers {
     pub async fn interrupt(
         &self,
         provider_session_id: &str,
+        provider_thread_id: &str,
         provider_turn_id: &str,
     ) -> Result<(), ProviderError> {
         if self
             .codex
-            .interrupt(provider_session_id, provider_turn_id)
+            .interrupt(
+                &self.engine,
+                provider_session_id,
+                provider_thread_id,
+                provider_turn_id,
+            )
             .await
             || self
                 .claude
-                .interrupt(provider_session_id, provider_turn_id)
+                .interrupt(&self.engine, provider_session_id, provider_turn_id)
                 .await
             || self
                 .pi
@@ -1722,12 +1728,24 @@ impl Providers {
         {
             return result.map_err(failed);
         }
-        let session = self.sessions.lock().await.get(provider_session_id).cloned();
-        if let Some(active) = session.and_then(|session| lock(&session.active).clone())
-            && active.provider_turn_id == provider_turn_id
-        {
-            let _ = active.interrupt.send(());
+        let Some(session) = self.sessions.lock().await.get(provider_session_id).cloned() else {
+            return Ok(());
+        };
+        if let Some(active) = lock(&session.active).clone() {
+            if active.provider_turn_id == provider_turn_id {
+                let _ = active.interrupt.send(());
+            }
+            return Ok(());
         }
+        // Work that outlived its turn runs in the agent, so Stop retires it; the next turn
+        // launches a new one.
+        self.sessions.lock().await.remove(provider_session_id);
+        self.gone
+            .lock()
+            .await
+            .insert(provider_session_id.to_owned(), session.clone());
+        session.gone.store(true, Ordering::SeqCst);
+        session.close().await;
         Ok(())
     }
 

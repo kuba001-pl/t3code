@@ -717,7 +717,13 @@ impl Sessions {
         }))
     }
 
-    pub async fn interrupt(&self, provider_session_id: &str, provider_turn_id: &str) -> bool {
+    /// `interruptTurn`.
+    pub async fn interrupt(
+        &self,
+        engine: &crate::orchestration::engine::Engine,
+        provider_session_id: &str,
+        provider_turn_id: &str,
+    ) -> bool {
         let Some(session) = self
             .by_session
             .lock()
@@ -727,11 +733,24 @@ impl Sessions {
         else {
             return false;
         };
-        if let Some(active) = lock(&session.active).clone()
-            && active.provider_turn_id == provider_turn_id
-        {
-            let _ = active.interrupt.send(());
+        if let Some(active) = lock(&session.active).clone() {
+            if active.provider_turn_id == provider_turn_id {
+                let _ = active.interrupt.send(());
+            }
+            return true;
         }
+        // Work that outlived its turn runs in the CLI, so Stop ends the process and any wake it
+        // had pending; the next turn resumes the session in a new one.
+        if !session.process_gone.swap(true, Ordering::Relaxed) {
+            session.close().await;
+            *lock(&session.phase) = Some("launch");
+            let event = phase_event(&session.thread_id, &session.payload, Some("launch"));
+            if let Err(error) = engine.write(vec![event], Vec::new()).await {
+                eprintln!("claude: failed to record the stop: {error}");
+            }
+        }
+        *lock(&session.subagents) = super::claude_subagents::Registry::default();
+        lock(&session.stash).clear();
         true
     }
 

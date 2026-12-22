@@ -7,7 +7,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-use super::engine::{OwnedCommand, Plan};
+use super::engine::OwnedCommand;
 use super::runtime::Orchestrator;
 use super::sink::Event;
 use super::{ids, parse_payload, str_field};
@@ -965,11 +965,22 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
                 .providers
                 .interrupt(
                     str_field(payload, "providerSessionId").unwrap_or_default(),
+                    str_field(payload, "providerThreadId").unwrap_or_default(),
                     str_field(payload, "providerTurnId").unwrap_or_default(),
                 )
                 .await
                 .map_err(|error| error.to_string());
-            // `thread.background-work.settle`: nothing is left running beyond the turn.
+            let live = orchestrator
+                .providers
+                .live_session_ids()
+                .await
+                .into_iter()
+                .collect();
+            let thread_id = effect.thread_id.clone();
+            let provider_thread_id = str_field(payload, "providerThreadId").map(str::to_owned);
+            let provider_turn_id = str_field(payload, "providerTurnId")
+                .unwrap_or_default()
+                .to_owned();
             let settled = orchestrator
                 .engine
                 .command(
@@ -978,7 +989,16 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
                         command_type: "thread.background-work.settle".into(),
                         thread_id: effect.thread_id.clone(),
                     },
-                    |_| Ok(Plan::default()),
+                    // A turn still ending settles its run and work itself.
+                    move |connection| {
+                        super::force_stop::settle_after_interrupt(
+                            connection,
+                            &thread_id,
+                            provider_thread_id.as_deref(),
+                            &provider_turn_id,
+                            &live,
+                        )
+                    },
                 )
                 .await;
             interrupted.and(settled.map(|_| ()).map_err(|error| error.to_string()))

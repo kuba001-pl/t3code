@@ -748,12 +748,61 @@ impl Sessions {
         )))
     }
 
-    pub async fn interrupt(&self, provider_session_id: &str, provider_turn_id: &str) -> bool {
+    /// `interruptTurn`. A Stop after the turn ended reaches the commands it left running.
+    pub async fn interrupt(
+        &self,
+        engine: &Arc<super::Engine>,
+        provider_session_id: &str,
+        provider_thread_id: &str,
+        provider_turn_id: &str,
+    ) -> bool {
         let Some(session) = self.find(provider_session_id).await else {
             return false;
         };
         if let Some(turn) = lock(&session.turns).get(provider_turn_id) {
             let _ = turn.interrupt.send(());
+            return true;
+        }
+        let settled: Vec<(String, String, Vec<String>)> = {
+            let mut turns = lock(&session.settled_turns);
+            turns
+                .iter_mut()
+                .filter(|(_, settled)| settled.turn.ctx.provider_thread_id == provider_thread_id)
+                .map(|(native_turn, settled)| {
+                    let commands = settled.turn.running_commands();
+                    // A command Stop ended does not wake the thread.
+                    settled
+                        .offered
+                        .extend(commands.iter().map(|(id, _)| id.clone()));
+                    (
+                        native_turn.clone(),
+                        settled.native_thread_id.clone(),
+                        settled.turn.terminals(),
+                    )
+                })
+                .collect()
+        };
+        for (native_turn, native_thread, terminals) in settled {
+            interrupt_lineage(&session, &native_thread).await;
+            end_terminals(&session, &native_thread, terminals).await;
+            let events = {
+                let mut turns = lock(&session.settled_turns);
+                let Some(settled) = turns.get_mut(&native_turn) else {
+                    continue;
+                };
+                let running: Vec<String> = settled
+                    .turn
+                    .running_commands()
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect();
+                let events = settled.turn.close_commands(&running, "interrupted");
+                if !settled.turn.has_background_work() && settled.unknown.is_empty() {
+                    turns.remove(&native_turn);
+                }
+                events
+            };
+            let _ = write_by_thread(engine, events).await;
         }
         true
     }
@@ -2302,32 +2351,34 @@ fn terminate_terminals(
 ) {
     let session = session.clone();
     let thread = native_thread_id.to_owned();
-    tokio::spawn(async move {
-        for process in processes {
-            let end = async {
-                let ended = session
-                    .client
-                    .request(
-                        "thread/backgroundTerminals/terminate",
-                        json!({"threadId": thread, "processId": process}),
-                    )
-                    .await?;
-                if ended["terminated"] == true {
-                    return Ok::<bool, super::acp::AcpError>(false);
-                }
-                Ok(background_terminals(&session, &thread)
-                    .await?
-                    .contains(&process))
-            };
-            match tokio::time::timeout(Duration::from_secs(10), end).await {
-                Ok(Ok(false)) | Err(_) => {}
-                Ok(Ok(true)) => {
-                    eprintln!("codex: terminal {process} remained active after termination");
-                }
-                Ok(Err(error)) => eprintln!("codex: terminal {process} not ended: {error}"),
+    tokio::spawn(async move { end_terminals(&session, &thread, processes).await });
+}
+
+async fn end_terminals(session: &CodexSession, thread: &str, processes: Vec<String>) {
+    for process in processes {
+        let end = async {
+            let ended = session
+                .client
+                .request(
+                    "thread/backgroundTerminals/terminate",
+                    json!({"threadId": thread, "processId": process}),
+                )
+                .await?;
+            if ended["terminated"] == true {
+                return Ok::<bool, super::acp::AcpError>(false);
             }
+            Ok(background_terminals(session, thread)
+                .await?
+                .contains(&process))
+        };
+        match tokio::time::timeout(Duration::from_secs(10), end).await {
+            Ok(Ok(false)) | Err(_) => {}
+            Ok(Ok(true)) => {
+                eprintln!("codex: terminal {process} remained active after termination");
+            }
+            Ok(Err(error)) => eprintln!("codex: terminal {process} not ended: {error}"),
         }
-    });
+    }
 }
 
 /// A native subagent's model, when no report named it yet (`registerSubagentThread`'s

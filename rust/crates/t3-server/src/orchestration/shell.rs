@@ -687,7 +687,7 @@ fn is_work_active(status: Option<&str>) -> bool {
     matches!(status, Some("pending" | "running" | "waiting"))
 }
 
-fn pending_background_items(items: &[Value]) -> impl Iterator<Item = &Value> {
+pub(super) fn pending_background_items(items: &[Value]) -> impl Iterator<Item = &Value> {
     items.iter().filter(|item| {
         let item_type = str_field(item, "type").unwrap_or_default();
         BACKGROUND_ITEM_TYPES.contains(&item_type)
@@ -824,7 +824,7 @@ fn scoped_provider_threads<'a>(
 }
 
 /// `derivePendingBackgroundWork` (`packages/shared/src/orchestrationV2PendingBackgroundWork.ts`).
-fn derive_pending_background_work(
+pub(super) fn derive_pending_background_work(
     latest_run_status: Option<&str>,
     provider_threads: &[Value],
     items: &[Value],
