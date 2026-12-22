@@ -182,7 +182,7 @@ fn platform_status(state: &DeviceState, platform: &str) -> (bool, String) {
 }
 
 /// `--success`: emerald-500.
-fn success() -> Hsla {
+pub fn success() -> Hsla {
     rgb(0x00_bc_7d).into()
 }
 

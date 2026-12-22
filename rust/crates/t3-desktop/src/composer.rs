@@ -428,6 +428,20 @@ impl Composer {
             label: "/model".into(),
             description: "Switch response model for this thread".into(),
         }];
+        if session.side_chats_offered() && matches!(session.selection, Selection::Thread(_)) {
+            let blocked = session.side_chat_blocked(cx);
+            for (command, description) in [
+                ("side", "Ask a side question in a new side chat"),
+                ("btw", "Same as /side"),
+            ] {
+                items.push(mentions::Item {
+                    id: format!("slash:{command}"),
+                    kind: mentions::ItemKind::Command(command),
+                    label: format!("/{command}"),
+                    description: blocked.unwrap_or(description).into(),
+                });
+            }
+        }
         let provider = self.effective_model(cx).and_then(|model| {
             session
                 .providers
@@ -1067,6 +1081,12 @@ impl Composer {
         if session.thread.read(cx).busy {
             return;
         }
+        let text = self.input.read(cx).value().to_string();
+        if let Some(prompt) = crate::session::side_chat::parse_command(&text)
+            && self.submit_side_chat(prompt, window, cx)
+        {
+            return;
+        }
         self.typed_answer(cx);
         if let Some((request_id, questions, index)) = self.active_question(cx) {
             if self.session.read(cx).responding.contains(&request_id) {
@@ -1116,6 +1136,57 @@ impl Composer {
             self.take_attachments(cx);
             self.set_text("", window, cx);
         }
+    }
+
+    /// `/side`, which beats an open question. `false` where side chats are unavailable while one
+    /// is answered: there the text can still be a literal answer.
+    fn submit_side_chat(
+        &mut self,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let answering = self.active_question(cx).is_some();
+        let context = self.message_context(&prompt, cx);
+        let attachments = self.attached(cx).to_vec();
+        let blocked = match self.session.read(cx).side_chat_blocked(cx) {
+            Some(_) if answering => return false,
+            None if answering && (context.is_some() || !attachments.is_empty()) => {
+                Some("Remove the attachments and context, then send it again.")
+            }
+            blocked => blocked,
+        };
+        if let Some(reason) = blocked {
+            crate::toast::show(
+                crate::toast::Toast::new(crate::toast::Kind::Warning, "Side chat not started")
+                    .description(reason),
+                cx,
+            );
+            return true;
+        }
+        if !self.session.read(cx).can_send() {
+            return true;
+        }
+        if !self.attachments_ready(cx) {
+            self.hold(window, cx);
+            return true;
+        }
+        let model = self.effective_model(cx);
+        let message = (!prompt.is_empty() || !attachments.is_empty()).then_some((
+            Outgoing {
+                text: prompt,
+                context,
+                attachments,
+            },
+            model,
+        ));
+        self.session
+            .update(cx, |session, cx| session.start_side_chat(message, cx));
+        if !answering {
+            self.take_attachments(cx);
+        }
+        self.set_text("", window, cx);
+        true
     }
 
     pub fn interrupt(&mut self, cx: &mut Context<Self>) {
@@ -1246,9 +1317,11 @@ impl Composer {
                             .flex_col()
                             .flex_1()
                             .min_w_0()
+                            .gap(px(2.))
                             .child(
                                 div()
                                     .text_sm()
+                                    .line_height(px(20.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(option.label.clone()),
                             )
@@ -1257,7 +1330,8 @@ impl Composer {
                                     && option.description != option.label)
                                     .then(|| {
                                         div()
-                                            .text_xs()
+                                            .text_size(px(11.))
+                                            .line_height(px(16.))
                                             .text_color(theme.secondary_label)
                                             .child(option.description.clone())
                                     }),

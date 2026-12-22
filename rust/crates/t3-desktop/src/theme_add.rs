@@ -1203,13 +1203,12 @@ impl ThemeAdd {
                     .justify_between()
                     .gap_2()
                     .child(div().children(found.source_url.clone().map(|url| {
-                        let glyph = if url.starts_with("https://gitlab.com/") {
-                            img("images/gitlab.svg").size(px(14.)).into_any_element()
-                        } else if url.starts_with("https://github.com/") {
-                            icon("github", px(14.), theme.muted_foreground).into_any_element()
-                        } else {
-                            icon("external-link", px(14.), theme.muted_foreground)
-                                .into_any_element()
+                        let glyph = match crate::ui::host_of_url(&url) {
+                            Some(host) => {
+                                crate::ui::host_mark(host, px(14.), theme.muted_foreground)
+                            }
+                            None => icon("external-link", px(14.), theme.muted_foreground)
+                                .into_any_element(),
                         };
                         div()
                             .id(("theme-source", index))

@@ -207,6 +207,11 @@ impl ThreadShell {
             && !self.lineage.flag("sideChat")
             && !self.lineage.flag("workflowStep")
     }
+
+    /// `sideThreadKindOf(thread) === "side-chat"`.
+    pub fn is_side_chat(&self) -> bool {
+        self.lineage.flag("sideChat") && self.lineage.parent_thread_id.is_some()
+    }
 }
 
 /// `OrchestrationV2ThreadLineage` (`C/orchestrationV2.ts:243-250`).

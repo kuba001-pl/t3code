@@ -47,6 +47,7 @@ mod saved_views;
 mod sent_attachments;
 mod session;
 mod settings;
+mod side_chat;
 mod sidebar;
 mod snooze;
 mod standalone;

@@ -135,8 +135,15 @@ impl Workspace {
         })
         .detach();
         cx.subscribe_in(&right_panel, window, |this, _, event, window, cx| {
-            if matches!(event, crate::right_panel::RightPanelEvent::SetupDevices) {
-                this.open_device_setup(window, cx);
+            use crate::right_panel::RightPanelEvent;
+            match event {
+                RightPanelEvent::SetupDevices => this.open_device_setup(window, cx),
+                RightPanelEvent::AddToChat(reference) => {
+                    this.composer.update(cx, |composer, cx| {
+                        composer.insert_at_end(&format!("{reference} "), window, cx);
+                    });
+                }
+                RightPanelEvent::FloatDevice { .. } => {}
             }
         })
         .detach();
@@ -729,12 +736,17 @@ impl Workspace {
             ThreadExit::Archive => "confirmThreadArchive",
             ThreadExit::Delete => "confirmThreadDelete",
         };
+        let side_chat = event.threads.first().is_some_and(|id| {
+            let threads = &self.session.read(cx).shell.threads;
+            threads.get(id).is_some_and(|thread| thread.is_side_chat())
+        });
         let run = move |this: &mut Self, cx: &mut Context<Self>| {
             this.session.update(cx, |session, cx| {
                 for thread in threads.clone() {
                     match exit {
                         ThreadExit::Unpin => session.unpin(thread, cx),
                         ThreadExit::Archive => session.archive(thread, cx),
+                        ThreadExit::Delete if side_chat => session.delete_side_chat(thread, cx),
                         ThreadExit::Delete => session.delete(thread, cx),
                     }
                 }
@@ -763,6 +775,10 @@ impl Workspace {
                 Some("This will move the thread out of your pinned section."),
             ),
             (ThreadExit::Archive, _) => (format!("Archive thread \"{name}\"?"), None),
+            (ThreadExit::Delete, _) if side_chat => (
+                format!("Delete side chat \"{name}\"?"),
+                Some("This permanently clears its conversation history."),
+            ),
             (ThreadExit::Delete, _) => (
                 format!("Delete thread \"{name}\"?"),
                 Some("This permanently clears conversation history for this thread."),

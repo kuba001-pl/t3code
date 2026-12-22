@@ -21,6 +21,44 @@ pub fn icon(name: &str, size: Pixels, color: Hsla) -> Svg {
         .text_color(color)
 }
 
+/// The mark of a git host or issue tracker (`sourceControlIcon`, `issueTrackerPresentation`):
+/// `ink` colours the ones drawn in the text colour.
+pub fn host_mark(kind: &str, size: Pixels, ink: Hsla) -> gpui_kit::AnyElement {
+    use gpui_kit::IntoElement as _;
+    match kind {
+        "github" | "cursor-origin" | "tanstack-source" | "linear" | "jira" => {
+            icon(&format!("forge-{kind}"), size, ink).into_any_element()
+        }
+        "gitlab" | "gitcafe" | "forgejo" | "bitbucket" | "azure-devops" => {
+            gpui_kit::img(SharedString::from(format!("images/forge-{kind}.svg")))
+                .size(size)
+                .flex_none()
+                .into_any_element()
+        }
+        _ => icon("ticket", size, ink).into_any_element(),
+    }
+}
+
+/// `findByPublicDomain`: the git host whose public site `url` is on.
+pub fn host_of_url(url: &str) -> Option<&'static str> {
+    let host = url::Url::parse(url).ok()?.host_str()?.to_lowercase();
+    [
+        ("github.com", "github"),
+        ("origin.cursor.com", "cursor-origin"),
+        ("gitlab.com", "gitlab"),
+        ("git.cafe", "gitcafe"),
+        ("source.tanstack.com", "tanstack-source"),
+        ("codeberg.org", "forgejo"),
+        ("bitbucket.org", "bitbucket"),
+    ]
+    .into_iter()
+    .find(|(domain, _)| {
+        host.strip_suffix(domain)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    })
+    .map(|(_, kind)| kind)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ButtonKind {
     /// `bg-primary`.

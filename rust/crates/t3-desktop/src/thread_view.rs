@@ -1134,7 +1134,7 @@ fn render_row(
     };
     let end = if last { px(24. + tail) } else { px(0.) };
     let origin = (ix == 0)
-        .then(|| origin_divider(&detail.thread.extra, session, &theme))
+        .then(|| origin_divider(&detail.thread, session, &theme, cx))
         .flatten();
     let lane = match origin {
         Some(origin) => content_lane(div().pt_2().child(origin).child(content)),
@@ -1151,15 +1151,53 @@ fn render_row(
         .into_any_element()
 }
 
-/// `TimelineSystemDivider` over the first row: the workflow run this thread is a step of.
+/// What opening a thread's origin does.
+type OpenOrigin = Box<dyn Fn(&mut Session, &mut Context<Session>)>;
+
+/// `TimelineSystemDivider` over the first row: the thread this side chat or subagent came from,
+/// or the workflow run it is a step of (`parentThreadLink`).
 fn origin_divider(
-    extra: &t3_client::t3_protocol::serde_util::Extra,
+    thread: &t3_client::t3_protocol::thread::AppThread,
     session: &Entity<Session>,
     theme: &Theme,
+    cx: &App,
 ) -> Option<gpui_kit::Div> {
-    let run = extra.get("workflowRun")?;
-    let run_id = run["runId"].as_str()?.to_owned();
-    let title = format!("{} · {}", run["workflow"].as_str()?, run["step"].as_str()?);
+    let (label, glyph, detail, action, open): (_, _, _, _, Option<OpenOrigin>) = {
+        let session = session.read(cx);
+        let shell = session.shell.threads.get(&thread.id);
+        let side_chat = shell.is_some_and(|shell| shell.is_side_chat());
+        let parent = shell
+            .filter(|shell| {
+                side_chat || shell.lineage.relationship_to_parent.as_deref() == Some("subagent")
+            })
+            .and_then(|shell| shell.lineage.parent_thread_id.clone());
+        if let Some(parent) = parent {
+            let title = session
+                .shell
+                .threads
+                .get(&parent)
+                .map_or_else(|| "Parent thread".to_owned(), |parent| parent.title.clone());
+            let (label, glyph) = if side_chat {
+                ("Context from", "messages-square")
+            } else {
+                ("Subagent of", "bot")
+            };
+            // In a side chat's pane the parent is the view around it.
+            let open = (!(side_chat && session.is_hosted())).then(|| {
+                Box::new(move |session: &mut Session, cx: &mut Context<Session>| {
+                    session.select_thread(parent.clone(), cx);
+                }) as OpenOrigin
+            });
+            (label, glyph, title, "Open parent thread", open)
+        } else {
+            let run = thread.extra.get("workflowRun")?;
+            let run_id = run["runId"].as_str()?.to_owned();
+            let detail = format!("{} · {}", run["workflow"].as_str()?, run["step"].as_str()?);
+            let open: OpenOrigin =
+                Box::new(move |session, cx| session.show_workflow_run(run_id.clone(), cx));
+            ("Step of the workflow run", "bot", detail, "Open run", Some(open))
+        }
+    };
     let session = session.clone();
     let (hover, ink) = (theme.accent, theme.foreground);
     let rule = || {
@@ -1192,12 +1230,13 @@ fn origin_divider(
                     .border_1()
                     .border_color(theme.border.opacity(0.7))
                     .bg(theme.background)
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(hover).text_color(ink))
-                    .tooltip(crate::ui::tip("Open run"))
-                    .on_click(move |_, _, cx| {
-                        let run_id = run_id.clone();
-                        session.update(cx, |session, cx| session.show_workflow_run(run_id, cx));
+                    .when_some(open, |pill, open| {
+                        pill.cursor_pointer()
+                            .hover(move |style| style.bg(hover).text_color(ink))
+                            .tooltip(crate::ui::tip(action))
+                            .on_click(move |_, _, cx| {
+                                session.update(cx, |session, cx| open(session, cx));
+                            })
                     })
                     .child(
                         div()
@@ -1206,8 +1245,8 @@ fn origin_divider(
                             .items_center()
                             .gap(px(6.))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(icon("bot", px(12.), theme.muted_foreground))
-                            .child("Step of the workflow run"),
+                            .child(icon(glyph, px(12.), theme.muted_foreground))
+                            .child(label),
                     )
                     .child(
                         div()
@@ -1215,7 +1254,7 @@ fn origin_divider(
                             .max_w(px(320.))
                             .truncate()
                             .opacity(0.7)
-                            .child(format!("·\u{a0}{title}")),
+                            .child(format!("·\u{a0}{detail}")),
                     ),
             )
             .child(rule()),

@@ -35,6 +35,7 @@ use tokio::sync::watch;
 use url::Url;
 
 mod hosted;
+pub mod side_chat;
 
 use crate::attachments::Attachment;
 use crate::bridge::{self, Batch, Pump};
@@ -193,6 +194,7 @@ pub struct Session {
     /// The thread whose "opened" visit waits for its shell row, and the last visit sent.
     open_visit: Option<ThreadId>,
     last_visit: Option<(ThreadId, String)>,
+    side_chat: Option<side_chat::Starting>,
     /// Dropped on disconnect, which ends commands still waiting for a reconnect to re-send.
     epoch: watch::Sender<()>,
     /// Connection-lifetime work; dropping it unsubscribes.
@@ -348,6 +350,7 @@ impl Session {
             reconnect_timer: None,
             open_visit: None,
             last_visit: None,
+            side_chat: None,
             epoch: watch::channel(()).0,
             config_stream: None,
             shell_stream: None,
@@ -511,6 +514,7 @@ impl Session {
         self.reconnect_timer = None;
         self.open_visit = None;
         self.last_visit = None;
+        self.side_chat = None;
         self.thread.update(cx, ThreadModel::close);
         if self.selection != Selection::None {
             self.selection = Selection::None;
@@ -753,6 +757,7 @@ impl Session {
             }
         }
         if changed {
+            self.finish_side_chat(cx);
             self.visit_open_thread(cx);
             cx.notify();
         }
@@ -769,6 +774,13 @@ impl Session {
     pub fn select_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
         if let Some(host) = &self.host {
             host.update(cx, |host, cx| host.select_thread(id, cx));
+            return;
+        }
+        // `resolveThreadOpenRoute`: a side chat opens as a tab of its parent.
+        let side_chat = self.shell.threads.get(&id).filter(|t| t.is_side_chat());
+        if let Some(parent) = side_chat.and_then(|t| t.lineage.parent_thread_id.clone()) {
+            self.select_thread(parent.clone(), cx);
+            cx.emit(side_chat::OpenSideChat { parent, chat: id });
             return;
         }
         self.open_page(Page::Chat, cx);
@@ -1769,19 +1781,26 @@ impl Session {
         if let Some(title) = title {
             fields["title"] = title.into();
         }
-        self.fork(source, fields, "Failed to fork this response.", cx, |this, fork, cx| {
-            this.select_thread(fork, cx);
+        self.fork_to(source, fields, cx, |this, fork, cx| match fork {
+            Ok(fork) => this.select_thread(fork, cx),
+            Err(error) => crate::toast::show(
+                crate::toast::Toast::new(
+                    crate::toast::Kind::Error,
+                    "Failed to fork this response.",
+                )
+                .description(error),
+                cx,
+            ),
         });
     }
 
-    /// `thread.fork`; `on_done` gets the new thread's id.
-    pub fn fork(
+    /// `thread.fork`; `on_done` gets the new thread's id, or why there is none.
+    fn fork_to(
         &mut self,
         source: ThreadId,
         fields: Value,
-        failure: &'static str,
         cx: &mut Context<Self>,
-        on_done: impl FnOnce(&mut Self, ThreadId, &mut Context<Self>) + 'static,
+        on_done: impl FnOnce(&mut Self, Result<ThreadId, String>, &mut Context<Self>) + 'static,
     ) {
         let target: ThreadId = new_id();
         let mut payload = json!({
@@ -1795,12 +1814,8 @@ impl Session {
         if let (Some(payload), Value::Object(fields)) = (payload.as_object_mut(), fields) {
             payload.extend(fields);
         }
-        self.command(payload, cx, move |this, error, cx| match error {
-            Some(error) => crate::toast::show(
-                crate::toast::Toast::new(crate::toast::Kind::Error, failure).description(error),
-                cx,
-            ),
-            None => on_done(this, target, cx),
+        self.command(payload, cx, move |this, error, cx| {
+            on_done(this, error.map_or(Ok(target), Err), cx);
         });
     }
 

@@ -33,7 +33,7 @@ use crate::saved_views::{self, SavedViewsHost as _};
 use crate::session::Session;
 use crate::settings::widgets::{fade, field_bg, shadow_xs};
 use crate::theme::{RADIUS, RADIUS_2XL, TOPBAR_HEIGHT, Theme};
-use crate::ui::{icon, popup, theme, tip};
+use crate::ui::{host_mark, icon, popup, theme, tip};
 
 const PAGE_SIZE: u64 = 50;
 const STATE_OPTIONS: [menu::Choice; 3] = [
@@ -1703,8 +1703,9 @@ impl IssuesView {
         facet_focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let glyph = |name: &str| icon(name, px(16.), theme.muted_foreground).into_any_element();
         let item = |id: String,
-                    icon_name: &'static str,
+                    mark: AnyElement,
                     label: String,
                     checked: bool,
                     cx: &mut Context<Self>,
@@ -1729,7 +1730,7 @@ impl IssuesView {
                     on_pick(this, cx);
                     cx.notify();
                 }))
-                .child(icon(icon_name, px(16.), theme.muted_foreground))
+                .child(mark)
                 .child(div().flex_1().whitespace_nowrap().child(label))
                 .when(checked, |row| {
                     row.child(div().absolute().right(px(8.)).child(icon(
@@ -1743,7 +1744,7 @@ impl IssuesView {
             Menu::Sort => vec![
                 item(
                     "sort-updated".into(),
-                    "clock",
+                    glyph("clock"),
                     "Recently updated".into(),
                     self.order == "updated",
                     cx,
@@ -1755,7 +1756,7 @@ impl IssuesView {
                 .into_any_element(),
                 item(
                     "sort-created".into(),
-                    "calendar-arrow-down",
+                    glyph("calendar-arrow-down"),
                     "Newest".into(),
                     self.order == "created",
                     cx,
@@ -1772,7 +1773,7 @@ impl IssuesView {
                 let mut rows = vec![
                     item(
                         "host-all".into(),
-                        "plug-2",
+                        glyph("plug-2"),
                         "All".into(),
                         self.host.is_none(),
                         cx,
@@ -1801,7 +1802,11 @@ impl IssuesView {
                     rows.push(
                         item(
                             format!("host-{host}"),
-                            tracker_icon(tracker["tracker"].as_str().unwrap_or_default()),
+                            host_mark(
+                                tracker["tracker"].as_str().unwrap_or_default(),
+                                px(16.),
+                                theme.muted_foreground,
+                            ),
                             label,
                             checked,
                             cx,
@@ -1953,7 +1958,7 @@ impl IssuesView {
                 .line_height(px(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.muted_foreground)
-                .child(icon(tracker_icon(kind), px(14.), theme.muted_foreground))
+                .child(host_mark(kind, px(14.), theme.muted_foreground))
                 .child(div().flex_none().child(name.clone()))
                 .child(
                     div()
@@ -2116,8 +2121,8 @@ impl IssuesView {
                     .child(author),
             )
             .when(show_tracker, |meta| {
-                meta.child(icon(
-                    tracker_icon(entry["tracker"].as_str().unwrap_or_default()),
+                meta.child(host_mark(
+                    entry["tracker"].as_str().unwrap_or_default(),
                     px(12.),
                     theme.muted_foreground,
                 ))
@@ -4407,13 +4412,6 @@ fn tracker_name(kind: &str) -> String {
         other => return other.to_owned(),
     }
     .into()
-}
-
-fn tracker_icon(kind: &str) -> &'static str {
-    match kind {
-        "github" => "github",
-        _ => "ticket",
-    }
 }
 
 impl Render for IssuesView {

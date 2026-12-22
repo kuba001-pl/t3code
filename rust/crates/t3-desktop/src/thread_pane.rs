@@ -45,6 +45,11 @@ impl ThreadPane {
     pub fn is_typing(&self, window: &Window, cx: &gpui_kit::App) -> bool {
         self.composer.read(cx).is_focused(window, cx)
     }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
+    }
 }
 
 impl Render for ThreadPane {

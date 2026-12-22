@@ -83,6 +83,32 @@ fn status_line(item: &Value, is_vcs: bool, revealed: bool) -> String {
     "Available".to_owned()
 }
 
+/// `SourceControlItemMark`: the host's mark with a status dot on its top left corner, grey when
+/// there is no `dot` colour.
+fn status_mark(glyph: AnyElement, dot: Option<gpui_kit::Hsla>, theme: &Theme) -> AnyElement {
+    div()
+        .relative()
+        .flex()
+        .flex_none()
+        .size(px(20.))
+        .items_center()
+        .justify_center()
+        .child(glyph)
+        .child(
+            // `ring-2 ring-background` around a 0.5rem dot.
+            div()
+                .absolute()
+                .left(px(-4.))
+                .top(px(-4.))
+                .size(px(12.))
+                .rounded_full()
+                .border_2()
+                .border_color(theme.background)
+                .bg(dot.unwrap_or_else(|| widgets::fade(theme.muted_foreground, 0.35))),
+        )
+        .into_any_element()
+}
+
 fn discovery_row(
     view: &mut SettingsView,
     item: &Value,
@@ -98,12 +124,20 @@ fn discovery_row(
     let revealed = view.unfolded.contains(&format!("reveal-{kind}"));
     let unauthenticated = item["auth"]["status"].as_str() == Some("unauthenticated")
         && item["status"].as_str() == Some("available");
-    let icon_name = match kind.as_str() {
-        "git" | "jj" => "git-branch",
-        "github" | "gitlab" | "bitbucket" | "azure-devops" | "forgejo" | "gitcafe" => {
-            "git-pull-request-arrow"
-        }
-        _ => "git-pull-request-arrow",
+    let tone = widgets::fade(theme.foreground, 0.8);
+    let glyph = match kind.as_str() {
+        "git" | "jj" => gpui_kit::img(SharedString::from(format!("images/vcs-{kind}.svg")))
+            .size(px(18.))
+            .into_any_element(),
+        _ => crate::ui::host_mark(&kind, px(18.), tone),
+    };
+    let ready = item["status"].as_str() == Some("available");
+    let dot = match () {
+        () if not_ready => None,
+        () if !is_vcs => (ready && item["auth"]["status"].as_str() == Some("authenticated"))
+            .then_some(crate::device_setup::success()),
+        () if ready => Some(crate::device_setup::success()),
+        () => Some(theme.warning),
     };
     let status = status_line(item, is_vcs, revealed);
     let available = item["status"].as_str() == Some("available");
@@ -135,12 +169,15 @@ fn discovery_row(
         )
     };
     let reveal_id = format!("reveal-{kind}");
+    let hover = theme.muted.opacity(0.2);
     div()
         .flex()
         .items_center()
         .gap_8()
         .px_4()
         .py_3()
+        .hover(move |row| row.bg(hover))
+        .when(not_ready, |row| row.opacity(0.8))
         .child(
             div()
                 .flex()
@@ -153,7 +190,7 @@ fn discovery_row(
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(crate::ui::icon(icon_name, px(20.), theme.foreground))
+                        .child(status_mark(glyph, dot, theme))
                         .child(
                             div()
                                 .text_sm()
@@ -357,6 +394,9 @@ pub fn render(
                     .find(|entry| entry["kind"] == kind || entry["tracker"] == kind)
             })
             .cloned();
+        let usable = connection.as_ref().is_some_and(|connection| {
+            connection["connected"].as_bool() == Some(true) && connection["account"].is_string()
+        });
         let status = match connection {
             Some(connection) if connection["connected"].as_bool() == Some(true) => {
                 connection["account"].as_str().map_or_else(
@@ -377,7 +417,11 @@ pub fn render(
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(crate::ui::icon("circle-dot", px(20.), theme.foreground))
+                    .child(status_mark(
+                        crate::ui::host_mark(kind, px(18.), widgets::fade(theme.foreground, 0.8)),
+                        usable.then_some(crate::device_setup::success()),
+                        theme,
+                    ))
                     .child(
                         div()
                             .text_sm()

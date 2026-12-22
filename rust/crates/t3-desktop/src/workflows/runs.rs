@@ -2320,6 +2320,8 @@ impl WorkflowsView {
             .border_color(theme.border)
             .px_3()
             .py(px(6.))
+            // One row of `Kbd`s, kept while no key applies so the page above does not jump.
+            .min_h(px(33.))
             .children(hints.into_iter().map(|(keys, label)| {
                 div()
                     .flex()
