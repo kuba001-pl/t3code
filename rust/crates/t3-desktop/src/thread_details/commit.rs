@@ -1,8 +1,8 @@
 //! "Commit changes" (`GitActionsControl.tsx`): the changed files, which of them to commit, and
 //! the message.
 
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::Sizable as _;
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable as _,
@@ -179,7 +179,8 @@ impl CommitDialog {
             expected_branch: branch,
             ..Run::new(Action::Commit)
         };
-        self.details.update(cx, |details, cx| details.start(run, cx));
+        self.details
+            .update(cx, |details, cx| details.start(run, cx));
         cx.emit(Dismissed);
     }
 
@@ -196,12 +197,7 @@ impl CommitDialog {
         cx.notify();
     }
 
-    fn file_list(
-        &self,
-        files: &[File],
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn file_list(&self, files: &[File], theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let excluded = self.details.read(cx).runner.excluded.clone();
         let root = self.status.local.as_ref().and_then(|local| {
             let root = local["workingTree"]["rootPath"].as_str()?;
@@ -210,7 +206,10 @@ impl CommitDialog {
         let muted = theme.muted_foreground;
         let (added, removed) = (addition_foreground(theme), deletion_foreground(theme));
         let count = |sign: char, value: u64| {
-            format!("{sign}{}", compact_count(usize::try_from(value).unwrap_or(usize::MAX)))
+            format!(
+                "{sign}{}",
+                compact_count(usize::try_from(value).unwrap_or(usize::MAX))
+            )
         };
         let hover = theme.accent.opacity(0.5);
         let rows = files.iter().enumerate().map(|(index, file)| {
@@ -247,11 +246,13 @@ impl CommitDialog {
                         .justify_between()
                         .gap_3()
                         .when_some(target, |row, target| {
-                            row.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                                let target = target.clone();
-                                this.session
-                                    .update(cx, |session, cx| session.open_in_editor(target, cx));
-                            }))
+                            row.cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let target = target.clone();
+                                    this.session.update(cx, |session, cx| {
+                                        session.open_in_editor(target, cx)
+                                    });
+                                }))
                         })
                         .child(
                             div()
@@ -338,17 +339,20 @@ impl Render for CommitDialog {
         let all = picked == files.len();
         let none = picked == 0;
         let branch = local.as_ref().and_then(|local| local["refName"].as_str());
-        let default_ref = local.as_ref().is_some_and(|local| local["isDefaultRef"] == true);
+        let default_ref = local
+            .as_ref()
+            .is_some_and(|local| local["isDefaultRef"] == true);
         let (fill, ring) = if theme.is_dark() {
             let white = gpui_kit::white();
             (white.opacity(0.035), white.opacity(0.05))
         } else {
             // zinc-25
-            (gpui_kit::rgb(0xfcfcfc).into(), gpui_kit::black().opacity(0.05))
+            (
+                gpui_kit::rgb(0xfcfcfc).into(),
+                gpui_kit::black().opacity(0.05),
+            )
         };
-        let label = |text: &'static str| {
-            div().w(px(47.)).flex_none().text_color(muted).child(text)
-        };
+        let label = |text: &'static str| div().w(px(47.)).flex_none().text_color(muted).child(text);
         let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
         let heading = div()
             .flex()
@@ -417,11 +421,12 @@ impl Render for CommitDialog {
                 .text_color(red)
                 .child(div().min_w_0().child(error.clone()))
                 .child(
-                    widgets::outline_button("commit-retry", None, "Retry", true, &theme)
-                        .on_click(cx.listener(|this, _, _, cx| {
+                    widgets::outline_button("commit-retry", None, "Retry", true, &theme).on_click(
+                        cx.listener(|this, _, _, cx| {
                             this.follow(cx);
                             cx.notify();
-                        })),
+                        }),
+                    ),
                 )
                 .into_any_element()
         } else if files.is_empty() {
@@ -450,17 +455,13 @@ impl Render for CommitDialog {
                     .flex_col()
                     .gap_1()
                     .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(label("Folder"))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(self.name.clone()),
-                            ),
+                        div().flex().gap_2().child(label("Folder")).child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(self.name.clone()),
+                        ),
                     )
                     .child(
                         div()
@@ -485,14 +486,7 @@ impl Render for CommitDialog {
                             }),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(heading)
-                    .child(list),
-            );
+            .child(div().flex().flex_col().gap_1().child(heading).child(list));
         let message = self.message.read(cx);
         let focused = message.focus_handle(cx).is_focused(window);
         let empty = message.value().is_empty();
@@ -520,26 +514,21 @@ impl Render for CommitDialog {
                         .into_any_element()
                 },
             ));
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(summary)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_sm()
-                            .line_height(px(20.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.foreground)
-                            .child("Commit message (optional)"),
-                    )
-                    .child(field),
-            );
+        let body = div().flex().flex_col().gap_4().child(summary).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_sm()
+                        .line_height(px(20.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child("Commit message (optional)"),
+                )
+                .child(field),
+        );
         let footer = dialog::bare_footer()
             .child(
                 dialog::cancel_button(true, &self.stops[0], &theme)
@@ -559,10 +548,10 @@ impl Render for CommitDialog {
                 }),
             )
             .child(
-                dialog::submit_button(true, "Commit", none, &self.stops[2], &theme).when(
-                    !none,
-                    |button| button.on_click(cx.listener(|this, _, _, cx| this.submit(false, cx))),
-                ),
+                dialog::submit_button(true, "Commit", none, &self.stops[2], &theme)
+                    .when(!none, |button| {
+                        button.on_click(cx.listener(|this, _, _, cx| this.submit(false, cx)))
+                    }),
             );
         let close = cx.entity().downgrade();
         dialog::Frame {

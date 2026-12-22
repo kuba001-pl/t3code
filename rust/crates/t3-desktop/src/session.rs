@@ -25,7 +25,7 @@ use t3_client::t3_protocol::common::{
 use t3_client::t3_protocol::config::{ServerConfigEvent, ServerProvider};
 use t3_client::t3_protocol::http::parse_pairing_url;
 use t3_client::t3_protocol::serde_util::Extra;
-use t3_client::t3_protocol::shell::ShellStreamItem;
+use t3_client::t3_protocol::shell::{ShellStreamItem, ThreadShell};
 use t3_client::t3_protocol::thread::{ThreadSnapshot, ThreadStreamItem};
 use t3_client::{
     CallError, Client, ConnectError, ConnectOptions, ConnectionStatus, ResumeCursor, StreamEvent,
@@ -784,6 +784,23 @@ impl Session {
             cx.emit(side_chat::OpenSideChat { parent, chat: id });
             return;
         }
+        self.open_in_main_view(id, cx);
+    }
+
+    /// The thread a subagent leads back to, unless its panel is already beside it
+    /// (`parentThreadLink`).
+    pub fn subagent_parent(&self, thread: &ThreadShell, cx: &App) -> Option<ThreadId> {
+        let parent = thread.lineage.parent_thread_id.clone()?;
+        let host = self.host.as_ref().map(|host| &host.read(cx).selection);
+        (host != Some(&Selection::Thread(parent.clone()))).then_some(parent)
+    }
+
+    /// Shows a thread as the main chat, even one that otherwise opens beside its parent.
+    pub fn open_in_main_view(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        if let Some(host) = &self.host {
+            host.update(cx, |host, cx| host.open_in_main_view(id, cx));
+            return;
+        }
         self.open_page(Page::Chat, cx);
         if self.selection == Selection::Thread(id.clone()) {
             return;
@@ -1042,7 +1059,10 @@ impl Session {
                         cx.emit(DraftRestored { selection, message });
                     });
                 };
-                if self.thread_runtime_mode(cx).is_none_or(|current| current == mode) {
+                if self
+                    .thread_runtime_mode(cx)
+                    .is_none_or(|current| current == mode)
+                {
                     send(self, cx);
                     return true;
                 }
@@ -1057,7 +1077,10 @@ impl Session {
                         None => send(this, cx),
                         Some(error) => {
                             this.notice = Some(error.into());
-                            cx.emit(DraftRestored { selection: failed, message: unsent });
+                            cx.emit(DraftRestored {
+                                selection: failed,
+                                message: unsent,
+                            });
                         }
                     },
                 );
@@ -1104,9 +1127,7 @@ impl Session {
             title,
             generate_title: Some(true),
             model_selection: model.clone(),
-            runtime_mode: self
-                .compatible_runtime_mode(Some(&model.instance_id), cx)
-                .1,
+            runtime_mode: self.compatible_runtime_mode(Some(&model.instance_id), cx).1,
             interaction_mode: InteractionMode::Default,
             workspace_strategy: self.draft_workspace.clone(),
             initial_message: Some(InitialMessage {
@@ -1908,10 +1929,9 @@ impl Session {
         method: &'static str,
         payload: Value,
     ) -> impl Future<Output = Result<Value, String>> + use<> {
-        let request = self
-            .client
-            .clone()
-            .map(|client| bridge::spawn(async move { client.call::<Value>(method, payload).await }));
+        let request = self.client.clone().map(|client| {
+            bridge::spawn(async move { client.call::<Value>(method, payload).await })
+        });
         async move {
             match request.ok_or("Not connected.")?.await {
                 Some(Ok(value)) => Ok(value),
@@ -1920,7 +1940,6 @@ impl Session {
             }
         }
     }
-
 
     /// A unary call whose answer comes back on the session.
     pub fn rpc(

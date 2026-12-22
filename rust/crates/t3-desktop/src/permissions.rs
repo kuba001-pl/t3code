@@ -191,7 +191,9 @@ impl PermissionsMenu {
                 json!({"instanceId": instance, "cwd": cwd}),
                 cx,
                 move |_, result, cx| {
-                    let limits = result.ok().and_then(|value| value["limits"].as_array().cloned());
+                    let limits = result
+                        .ok()
+                        .and_then(|value| value["limits"].as_array().cloned());
                     let _ = this.update(cx, |this, cx| {
                         this.limits = limits.unwrap_or_default();
                         cx.notify();
@@ -226,7 +228,9 @@ impl PermissionsMenu {
             .position(|mode| *mode == self.preview.unwrap_or(current))
             .unwrap_or(0);
         match event.keystroke.key.as_str() {
-            "left" | "up" => self.preview = modes.get((at + modes.len() - 1) % modes.len()).copied(),
+            "left" | "up" => {
+                self.preview = modes.get((at + modes.len() - 1) % modes.len()).copied()
+            }
             "right" | "down" => self.preview = modes.get((at + 1) % modes.len()).copied(),
             "enter" | "space" => {
                 let mode = self.preview.unwrap_or(current);

@@ -32,12 +32,32 @@ struct Host {
 const HOSTS: [Host; 8] = [
     host("github", "GitHub", Some("github.com"), "owner/repo"),
     host("gitlab", "GitLab", Some("gitlab.com"), "group/project"),
-    host("cursor-origin", "Cursor Origin", Some("origin.cursor.com"), "owner/repo"),
+    host(
+        "cursor-origin",
+        "Cursor Origin",
+        Some("origin.cursor.com"),
+        "owner/repo",
+    ),
     host("gitcafe", "GitCafe", Some("git.cafe"), "owner/repo"),
-    host("tanstack-source", "TanStack Source", Some("source.tanstack.com"), "owner/repo"),
+    host(
+        "tanstack-source",
+        "TanStack Source",
+        Some("source.tanstack.com"),
+        "owner/repo",
+    ),
     host("forgejo", "Forgejo / Gitea", None, "owner/repo"),
-    host("bitbucket", "Bitbucket", Some("bitbucket.org"), "workspace/repository"),
-    host("azure-devops", "Azure DevOps", Some("dev.azure.com"), "project/repository"),
+    host(
+        "bitbucket",
+        "Bitbucket",
+        Some("bitbucket.org"),
+        "workspace/repository",
+    ),
+    host(
+        "azure-devops",
+        "Azure DevOps",
+        Some("dev.azure.com"),
+        "project/repository",
+    ),
 ];
 
 const fn host(
@@ -55,7 +75,10 @@ const fn host(
 }
 
 fn host_of(kind: &str) -> &'static Host {
-    HOSTS.iter().find(|host| host.kind == kind).unwrap_or(&HOSTS[0])
+    HOSTS
+        .iter()
+        .find(|host| host.kind == kind)
+        .unwrap_or(&HOSTS[0])
 }
 
 const STEPS: [&str; 3] = ["Provider", "Repository", "Summary"];
@@ -95,25 +118,33 @@ impl PublishDialog {
                 .placeholder("origin")
                 .default_value("origin")
         });
-        let events = vec![cx.subscribe(&repository, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.publish(cx);
-            }
-            cx.notify();
-        })];
+        let events = vec![
+            cx.subscribe(&repository, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.publish(cx);
+                }
+                cx.notify();
+            }),
+        ];
         let stops = [cx.focus_handle(), cx.focus_handle()];
         window.focus(&stops[0], cx);
         let method = "server.discoverSourceControl";
-        request(&session, method, json!({}), cx, |this: &mut Self, result, cx| {
-            match result {
-                Ok(found) => {
-                    let list = found["sourceControlProviders"].as_array();
-                    this.providers = list.cloned().unwrap_or_default();
+        request(
+            &session,
+            method,
+            json!({}),
+            cx,
+            |this: &mut Self, result, cx| {
+                match result {
+                    Ok(found) => {
+                        let list = found["sourceControlProviders"].as_array();
+                        this.providers = list.cloned().unwrap_or_default();
+                    }
+                    Err(error) => this.error = Some(error),
                 }
-                Err(error) => this.error = Some(error),
-            }
-            cx.notify();
-        });
+                cx.notify();
+            },
+        );
         Self {
             session,
             folder,
@@ -165,7 +196,11 @@ impl PublishDialog {
         let offered = &self.session.read(cx).server_settings["offeredSourceControlProviders"];
         let mut hosts: Vec<_> = HOSTS
             .iter()
-            .filter(|host| offered[host.kind].as_bool().unwrap_or(host.kind == "github"))
+            .filter(|host| {
+                offered[host.kind]
+                    .as_bool()
+                    .unwrap_or(host.kind == "github")
+            })
             .map(|host| (host, self.blocked(host.kind)))
             .collect();
         hosts.sort_by_key(|(host, blocked)| (blocked.is_some(), host.label.to_lowercase()));
@@ -188,9 +223,8 @@ impl PublishDialog {
         let owned = typed.trim().split_once('/');
         !self.publishing
             && self.host(cx).is_some()
-            && owned.is_some_and(|(owner, name)| {
-                !owner.trim().is_empty() && !name.trim().is_empty()
-            })
+            && owned
+                .is_some_and(|(owner, name)| !owner.trim().is_empty() && !name.trim().is_empty())
     }
 
     fn next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -198,8 +232,12 @@ impl PublishDialog {
             return;
         };
         self.step = 1;
-        let account = self.found(host.kind).and_then(|found| option(&found["auth"]["account"]));
-        let prefix = account.map(|account| format!("{account}/")).unwrap_or_default();
+        let account = self
+            .found(host.kind)
+            .and_then(|found| option(&found["auth"]["account"]));
+        let prefix = account
+            .map(|account| format!("{account}/"))
+            .unwrap_or_default();
         self.repository.update(cx, |input, cx| {
             input.set_placeholder(host.path, window, cx);
             if input.value().is_empty() {
@@ -227,19 +265,25 @@ impl PublishDialog {
         self.error = None;
         cx.notify();
         let method = "sourceControl.publishRepository";
-        request(&self.session, method, input, cx, |this: &mut Self, result, cx| {
-            let input = json!({"cwd": this.folder, "omitResult": true});
-            request(&this.session, "vcs.refreshStatus", input, cx, |_, _, _| {});
-            this.publishing = false;
-            match result {
-                Ok(result) => {
-                    this.result = Some(result);
-                    this.step = 2;
+        request(
+            &self.session,
+            method,
+            input,
+            cx,
+            |this: &mut Self, result, cx| {
+                let input = json!({"cwd": this.folder, "omitResult": true});
+                request(&this.session, "vcs.refreshStatus", input, cx, |_, _, _| {});
+                this.publishing = false;
+                match result {
+                    Ok(result) => {
+                        this.result = Some(result);
+                        this.step = 2;
+                    }
+                    Err(error) => this.error = Some(error),
                 }
-                Err(error) => this.error = Some(error),
-            }
-            cx.notify();
-        });
+                cx.notify();
+            },
+        );
     }
 
     fn provider_step(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -321,11 +365,7 @@ impl PublishDialog {
             .and_then(|found| option(&found["auth"]["host"]));
         let domain = host.domain.or(signed_in).unwrap_or("your server");
         let muted = theme.muted_foreground;
-        let focused = self
-            .repository
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window);
+        let focused = self.repository.read(cx).focus_handle(cx).is_focused(window);
         let path = div()
             .flex()
             .h(px(38.))
@@ -404,7 +444,11 @@ impl PublishDialog {
                         .cursor_pointer()
                         .hover(move |style| style.text_color(ink))
                         .child(icon(
-                            if self.advanced { "chevron-down" } else { "chevron-right" },
+                            if self.advanced {
+                                "chevron-down"
+                            } else {
+                                "chevron-right"
+                            },
                             px(14.),
                             muted,
                         ))
@@ -448,7 +492,9 @@ impl PublishDialog {
                         .child(
                             self::section(
                                 "Remote",
-                                div().flex().child(input_box(&self.remote, window, theme, cx)),
+                                div()
+                                    .flex()
+                                    .child(input_box(&self.remote, window, theme, cx)),
                                 theme,
                             )
                             .flex_1()
@@ -485,21 +531,30 @@ impl PublishDialog {
                         .child(format!("Publishing repository to {}...", host.label)),
                 )
             })
-            .children(self.error.clone().filter(|_| !self.publishing).map(|error| {
-                let red = theme.destructive;
-                div()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(red.opacity(0.4))
-                    .bg(red.opacity(0.1))
-                    .text_xs()
-                    .line_height(px(16.))
-                    .text_color(red)
-                    .child(div().font_weight(FontWeight::MEDIUM).child("Publish failed"))
-                    .child(div().mt(px(2.)).child(error))
-            }))
+            .children(
+                self.error
+                    .clone()
+                    .filter(|_| !self.publishing)
+                    .map(|error| {
+                        let red = theme.destructive;
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(red.opacity(0.4))
+                            .bg(red.opacity(0.1))
+                            .text_xs()
+                            .line_height(px(16.))
+                            .text_color(red)
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("Publish failed"),
+                            )
+                            .child(div().mt(px(2.)).child(error))
+                    }),
+            )
             .into_any_element()
     }
 
@@ -654,12 +709,7 @@ fn grid(cards: Vec<AnyElement>) -> Div {
 }
 
 /// `RadioPrimitive.Root` as a card.
-fn choice(
-    id: &'static str,
-    picked: bool,
-    enabled: bool,
-    theme: &Theme,
-) -> gpui_kit::Stateful<Div> {
+fn choice(id: &'static str, picked: bool, enabled: bool, theme: &Theme) -> gpui_kit::Stateful<Div> {
     let clear = gpui_kit::transparent_black();
     let (border, fill, hover) = match (picked, theme.is_dark()) {
         (true, true) => {

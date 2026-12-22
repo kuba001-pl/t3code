@@ -440,11 +440,16 @@ impl PrDetail {
     }
 
     fn can(&self, action: &str) -> bool {
-        self.detail.as_ref().is_some_and(|detail| logic::can(detail, action))
+        self.detail
+            .as_ref()
+            .is_some_and(|detail| logic::can(detail, action))
     }
 
     fn merge_methods(&self) -> Vec<String> {
-        self.detail.as_ref().map(logic::merge_methods).unwrap_or_default()
+        self.detail
+            .as_ref()
+            .map(logic::merge_methods)
+            .unwrap_or_default()
     }
 
     fn selected_merge_method(&self, cx: &Context<Self>) -> Option<String> {

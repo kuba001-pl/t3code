@@ -96,12 +96,13 @@ impl ScriptEditor {
                 .default_value(text("command"))
         });
         name.update(cx, |name, cx| name.focus(window, cx));
-        let submits = |this: &mut Self, _: Entity<InputState>, event: &InputEvent, cx: &mut Context<Self>| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.submit(cx);
-            }
-            cx.notify();
-        };
+        let submits =
+            |this: &mut Self, _: Entity<InputState>, event: &InputEvent, cx: &mut Context<Self>| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit(cx);
+                }
+                cx.notify();
+            };
         let events = vec![
             cx.subscribe(&name, submits),
             cx.subscribe(&preview, submits),
@@ -214,26 +215,41 @@ impl ScriptEditor {
         self.session.update(cx, |session, cx| {
             let saved = this.clone();
             let owner = project.clone();
-            session.save_script(&owner, id.as_deref(), script, cx, move |session, result, cx| {
-                let id = match result {
-                    Ok(id) => id,
-                    Err(error) => {
-                        let _ = saved.update(cx, |this, cx| this.finished(Err(error), cx));
-                        return;
-                    }
-                };
-                // A retry after a failed shortcut write updates this script.
-                let _ = saved.update(cx, |this, _| this.id = Some(id.clone()));
-                session.save_script_key(&project, &id, previous, key, cx, move |_, result, cx| {
-                    let _ = saved.update(cx, |this, cx| this.finished(result, cx));
-                });
-            });
+            session.save_script(
+                &owner,
+                id.as_deref(),
+                script,
+                cx,
+                move |session, result, cx| {
+                    let id = match result {
+                        Ok(id) => id,
+                        Err(error) => {
+                            let _ = saved.update(cx, |this, cx| this.finished(Err(error), cx));
+                            return;
+                        }
+                    };
+                    // A retry after a failed shortcut write updates this script.
+                    let _ = saved.update(cx, |this, _| this.id = Some(id.clone()));
+                    session.save_script_key(
+                        &project,
+                        &id,
+                        previous,
+                        key,
+                        cx,
+                        move |_, result, cx| {
+                            let _ = saved.update(cx, |this, cx| this.finished(result, cx));
+                        },
+                    );
+                },
+            );
         });
     }
 
     fn exists(&self, cx: &gpui_kit::App) -> bool {
         let scripts = self.session.read(cx).project_scripts(&self.project);
-        scripts.iter().any(|script| script["id"].as_str() == self.id.as_deref())
+        scripts
+            .iter()
+            .any(|script| script["id"].as_str() == self.id.as_deref())
     }
 
     fn finished(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
@@ -327,7 +343,13 @@ impl ScriptEditor {
             })
     }
 
-    fn switch_row(&self, index: usize, enabled: bool, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn switch_row(
+        &self,
+        index: usize,
+        enabled: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let on = self.switches[index];
         let live = enabled && !self.saving;
         div()
@@ -353,7 +375,12 @@ impl ScriptEditor {
             .text_color(theme.foreground)
             .when(!enabled, |row| row.opacity(0.6))
             .child(SWITCHES[index])
-            .child(widgets::switch(("script-switch", index), on, !enabled, theme))
+            .child(widgets::switch(
+                ("script-switch", index),
+                on,
+                !enabled,
+                theme,
+            ))
             .when(live, |row| {
                 row.on_click(cx.listener(move |this, _, _, cx| {
                     this.switches[index] = !on;
@@ -388,7 +415,12 @@ fn hint(text: impl Into<SharedString>, theme: &Theme) -> Div {
 }
 
 /// `Input` at its default size (32px).
-pub fn input_box(state: &Entity<InputState>, window: &Window, theme: &Theme, cx: &gpui_kit::App) -> Div {
+pub fn input_box(
+    state: &Entity<InputState>,
+    window: &Window,
+    theme: &Theme,
+    cx: &gpui_kit::App,
+) -> Div {
     let focused = state.read(cx).focus_handle(cx).is_focused(window);
     let field = widgets::field(theme, None)
         .h(px(32.))
@@ -539,16 +571,20 @@ impl Render for ScriptEditor {
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(Dismissed))),
             )
             .child(
-                dialog::submit_button(false, label, saving, save, &theme)
-                    .when(!saving, |button| {
-                        button.on_click(cx.listener(|this, _, _, cx| this.submit(cx)))
-                    }),
+                dialog::submit_button(false, label, saving, save, &theme).when(!saving, |button| {
+                    button.on_click(cx.listener(|this, _, _, cx| this.submit(cx)))
+                }),
             );
         let close = cx.entity().downgrade();
         dialog::Frame {
             id: "script-editor",
             width: 512.,
-            title: if self.editing { "Edit Action" } else { "Add Action" }.into(),
+            title: if self.editing {
+                "Edit Action"
+            } else {
+                "Add Action"
+            }
+            .into(),
             description: Some(
                 "Actions are project-scoped commands you can run from the top bar or keybindings."
                     .into(),

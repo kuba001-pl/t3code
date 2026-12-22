@@ -57,7 +57,10 @@ fn name(script: &Value) -> &str {
 
 /// `projectScriptMenuLabel`.
 fn menu_label(script: &Value) -> String {
-    let when = match (flag(script, "runOnWorktreeCreate"), flag(script, "runOnSettle")) {
+    let when = match (
+        flag(script, "runOnWorktreeCreate"),
+        flag(script, "runOnSettle"),
+    ) {
         (true, true) => " (setup, on settle)",
         (true, false) => " (setup)",
         (false, true) => " (on settle)",
@@ -179,21 +182,27 @@ impl ThreadDetails {
         };
         let input = json!({"cwd": folder, "relativePath": "t3.json"});
         let method = "projects.readFile";
-        request(&self.session, method, input, cx, move |this: &mut Self, result, cx| {
-            let scripts = result
-                .ok()
-                .filter(|file| !flag(file, "truncated"))
-                .and_then(|file| serde_json::from_str::<Value>(file["contents"].as_str()?).ok())
-                .and_then(|file| file["scripts"].as_array().cloned())
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|script| script["name"].is_string() && script["command"].is_string())
-                .collect();
-            if this.file_scripts.get(&folder) != Some(&scripts) {
-                this.file_scripts.insert(folder, scripts);
-                cx.notify();
-            }
-        });
+        request(
+            &self.session,
+            method,
+            input,
+            cx,
+            move |this: &mut Self, result, cx| {
+                let scripts = result
+                    .ok()
+                    .filter(|file| !flag(file, "truncated"))
+                    .and_then(|file| serde_json::from_str::<Value>(file["contents"].as_str()?).ok())
+                    .and_then(|file| file["scripts"].as_array().cloned())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|script| script["name"].is_string() && script["command"].is_string())
+                    .collect();
+                if this.file_scripts.get(&folder) != Some(&scripts) {
+                    this.file_scripts.insert(folder, scripts);
+                    cx.notify();
+                }
+            },
+        );
     }
 
     /// Runs a script in the drawer and remembers it as the project's last.
@@ -364,7 +373,9 @@ impl ThreadDetails {
         }
         if !imports.is_empty() {
             body = body
-                .when(!scripts.is_empty(), |body| body.child(menu::separator(theme)))
+                .when(!scripts.is_empty(), |body| {
+                    body.child(menu::separator(theme))
+                })
                 .child(menu::group_label("From t3.json", theme));
             for (index, script) in imports.iter().enumerate() {
                 let script = script.clone();
@@ -443,7 +454,10 @@ impl Session {
             None => next_id(name(&script), &self.script_ids()),
         };
         script["id"] = json!(id);
-        for other in scripts.iter_mut().filter(|other| other["id"] != id.as_str()) {
+        for other in scripts
+            .iter_mut()
+            .filter(|other| other["id"] != id.as_str())
+        {
             release_roles(other, &script);
         }
         match scripts.iter_mut().find(|other| other["id"] == id.as_str()) {

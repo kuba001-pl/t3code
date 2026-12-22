@@ -187,9 +187,7 @@ fn resolve_frame(
     let area = |span: Option<(f32, f32)>| Area {
         width: container.width - GAP * 2.,
         height: match span {
-            Some((x, w)) => {
-                floor_for(x, w, container, obstacles) - ceiling_for(x, w, obstacles)
-            }
+            Some((x, w)) => floor_for(x, w, container, obstacles) - ceiling_for(x, w, obstacles),
             None => container.height - obstacles.composer.map_or(0., |c| c.height.max(0.)),
         } - GAP * 2.,
     };

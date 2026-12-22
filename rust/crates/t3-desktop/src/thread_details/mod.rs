@@ -30,8 +30,8 @@ use crate::branch_toolbar::BranchToolbar;
 use crate::device_float::CardSpan;
 use crate::menu;
 use crate::pr_detail::PrRef;
-use crate::settings::store::ClientSettings;
 use crate::session::{Page, Selection, Session};
+use crate::settings::store::ClientSettings;
 use crate::theme::{RADIUS_2XL, Theme};
 use crate::ui::{icon, popup, theme, tip};
 
@@ -347,7 +347,12 @@ impl ThreadDetails {
     }
 
     /// The menu popup under a row, as wide as it.
-    fn row_menu(&self, body: impl IntoElement, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn row_menu(
+        &self,
+        body: impl IntoElement,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         gpui_kit::deferred(
             div().absolute().top(px(36.)).left_0().right_0().child(
                 menu::surface(theme)
@@ -395,19 +400,14 @@ impl ThreadDetails {
             if group != Some(block.group()) || section.is_none() {
                 sections.extend(section.take());
                 let first = !any;
-                section = Some(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .px_2()
-                        .pt_2()
-                        .pb(px(10.))
-                        .when(!first, |section| {
-                            section
-                                .border_t_1()
-                                .border_color(theme.border.opacity(0.65))
-                        }),
-                );
+                section = Some(div().flex().flex_col().px_2().pt_2().pb(px(10.)).when(
+                    !first,
+                    |section| {
+                        section
+                            .border_t_1()
+                            .border_color(theme.border.opacity(0.65))
+                    },
+                ));
                 group = Some(block.group());
             }
             any = true;
@@ -422,9 +422,11 @@ impl ThreadDetails {
                     rows::row("details-choose", theme)
                         .child(icon("sliders-horizontal", px(16.), theme.muted_foreground))
                         .child(rows::label("Choose what to show"))
-                        .on_click(cx.listener(|this, event: &gpui_kit::ClickEvent, window, cx| {
-                            this.toggle_menu(Menu::Items(event.position()), window, cx);
-                        })),
+                        .on_click(
+                            cx.listener(|this, event: &gpui_kit::ClickEvent, window, cx| {
+                                this.toggle_menu(Menu::Items(event.position()), window, cx);
+                            }),
+                        ),
                 ),
             );
         }
@@ -564,13 +566,15 @@ impl ThreadDetails {
         }
         let open = self.menu == Some(Menu::Context);
         let current = toolbar.is_new_worktree();
-        let trigger = self
-            .select_row("details-context", Menu::Context, open, theme, cx, content);
+        let trigger = self.select_row("details-context", Menu::Context, open, theme, cx, content);
         div()
             .relative()
             .child(trigger)
             .when(open, |anchor| {
-                let option = |index: usize, glyph: &'static str, label: &'static str, cx: &mut Context<Self>| {
+                let option = |index: usize,
+                              glyph: &'static str,
+                              label: &'static str,
+                              cx: &mut Context<Self>| {
                     menu::radio(
                         ("details-workspace-option", index),
                         Some(icon(glyph, px(12.), theme.muted_foreground).into_any_element()),
@@ -678,7 +682,12 @@ impl ThreadDetails {
                     });
                     anchor.child(
                         gpui_kit::deferred(
-                            div().absolute().top(px(36.)).left_0().occlude().child(picker),
+                            div()
+                                .absolute()
+                                .top(px(36.))
+                                .left_0()
+                                .occlude()
+                                .child(picker),
                         )
                         .with_priority(2),
                     )

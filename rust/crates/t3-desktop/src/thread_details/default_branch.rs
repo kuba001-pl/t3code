@@ -43,7 +43,8 @@ impl DefaultBranchDialog {
             expected_branch: Some(self.pending.branch.clone()),
             ..Run::new(self.pending.action)
         };
-        self.details.update(cx, |details, cx| details.start(run, cx));
+        self.details
+            .update(cx, |details, cx| details.start(run, cx));
         cx.emit(Dismissed);
     }
 }

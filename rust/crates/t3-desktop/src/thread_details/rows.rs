@@ -139,12 +139,7 @@ pub fn select(
 }
 
 /// `ThreadDetailsMoreButton`.
-pub fn more(
-    id: &'static str,
-    expanded: bool,
-    remaining: usize,
-    theme: &Theme,
-) -> Stateful<Div> {
+pub fn more(id: &'static str, expanded: bool, remaining: usize, theme: &Theme) -> Stateful<Div> {
     let ink = theme.muted_foreground;
     let hover_ink = theme.foreground.opacity(0.8);
     row(id, theme)

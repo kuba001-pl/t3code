@@ -70,7 +70,9 @@ fn landed_before_linked(link: &Value, parent: &Value) -> bool {
     if text(snapshot, "state") == "open" {
         return false;
     }
-    let landed = snapshot["mergedAt"].as_str().or(snapshot["closedAt"].as_str());
+    let landed = snapshot["mergedAt"]
+        .as_str()
+        .or(snapshot["closedAt"].as_str());
     landed
         .and_then(instant)
         .zip(instant(text(parent, "linkedAt")))
@@ -95,7 +97,10 @@ fn chains(links: &[Value]) -> Vec<Chain> {
     let mut chains: Vec<Chain> = native
         .into_iter()
         .map(|(_, mut members)| {
-            let numbers: Vec<u64> = members.iter().filter_map(|m| m["number"].as_u64()).collect();
+            let numbers: Vec<u64> = members
+                .iter()
+                .filter_map(|m| m["number"].as_u64())
+                .collect();
             // Saved snapshots can lag behind newer members of the same stack.
             let mut order: Vec<u64> = Vec::new();
             let mut coverage = None;
@@ -156,7 +161,9 @@ fn chains(links: &[Value]) -> Vec<Chain> {
                 continue;
             }
             layers.push((rest[index].clone(), depth));
-            let above = (0..rest.len()).rev().filter(|child| parents[*child] == Some(index));
+            let above = (0..rest.len())
+                .rev()
+                .filter(|child| parents[*child] == Some(index));
             pending.extend(above.map(|child| (child, depth + 1)));
         }
         if !layers.is_empty() {
@@ -233,7 +240,8 @@ impl EventEmitter<LinkedItemsEvent> for LinkedItems {}
 
 impl LinkedItems {
     pub fn new(session: Entity<Session>, thread: ThreadId, cx: &mut Context<Self>) -> Self {
-        cx.observe(&session, |this, _, cx| this.refresh(cx)).detach();
+        cx.observe(&session, |this, _, cx| this.refresh(cx))
+            .detach();
         let mut this = Self {
             session,
             thread,
@@ -294,10 +302,16 @@ impl LinkedItems {
             "scope": link["scope"],
             "key": link["key"],
         });
-        request(&self.session, "issues.detail", input, cx, move |this: &mut Self, result, cx| {
-            this.issues.insert(key, result.ok());
-            cx.notify();
-        });
+        request(
+            &self.session,
+            "issues.detail",
+            input,
+            cx,
+            move |this: &mut Self, result, cx| {
+                this.issues.insert(key, result.ok());
+                cx.notify();
+            },
+        );
     }
 
     /// `useOpenPrLink`.
@@ -379,7 +393,10 @@ impl LinkedItems {
                 };
                 ("thread.pull-request.watch", title)
             }
-            _ => ("thread.pull-request.unlink", "Failed to unlink the pull request"),
+            _ => (
+                "thread.pull-request.unlink",
+                "Failed to unlink the pull request",
+            ),
         };
         let thread = self.thread.clone();
         self.session.update(cx, |session, cx| {
@@ -450,7 +467,9 @@ impl LinkedItems {
             None => ("circle-dot", theme.muted_foreground),
         };
         let muted = theme.muted_foreground;
-        let comments = detail.and_then(|d| d["commentCount"].as_u64()).filter(|n| *n > 0);
+        let comments = detail
+            .and_then(|d| d["commentCount"].as_u64())
+            .filter(|n| *n > 0);
         let assignees: Vec<Value> = detail
             .and_then(|detail| detail["assignees"].as_array())
             .cloned()
@@ -499,8 +518,12 @@ impl LinkedItems {
             .child(icon(glyph, px(16.), tone))
             .child(row_lines(
                 RowLines {
-                    number: div().child(text(link, "displayKey").to_owned()).into_any_element(),
-                    title: detail.map_or(text(link, "title"), |d| text(d, "title")).to_owned(),
+                    number: div()
+                        .child(text(link, "displayKey").to_owned())
+                        .into_any_element(),
+                    title: detail
+                        .map_or(text(link, "title"), |d| text(d, "title"))
+                        .to_owned(),
                     signals: Vec::new(),
                     status,
                     meta: author
@@ -536,7 +559,11 @@ impl LinkedItems {
         let open = !known || text(snapshot, "state") == "open";
         let muted = theme.muted_foreground;
         let (glyph, tone) = if known {
-            let state = if open && draft { "draft" } else { text(snapshot, "state") };
+            let state = if open && draft {
+                "draft"
+            } else {
+                text(snapshot, "state")
+            };
             crate::branch_toolbar::pr_state_glyph(state, theme)
         } else {
             ("git-pull-request-arrow", muted)
@@ -563,7 +590,11 @@ impl LinkedItems {
                         .into_any_element(),
                 );
             }
-            signals.extend(checks_icon(("linked-checks", index), &snapshot["checksState"], theme));
+            signals.extend(checks_icon(
+                ("linked-checks", index),
+                &snapshot["checksState"],
+                theme,
+            ));
             signals.extend(review_icon(
                 ("linked-review", index),
                 &snapshot["reviewDecision"],
@@ -637,7 +668,10 @@ impl LinkedItems {
         let number = link["number"].as_u64().unwrap_or_default();
         let count = |key: &str| snapshot[key].as_u64().unwrap_or_default();
         let group: SharedString = format!("linked-row-{index}").into();
-        let menu_open = self.menu.as_ref().is_some_and(|(_, at)| link_key(at) == link_key(link));
+        let menu_open = self
+            .menu
+            .as_ref()
+            .is_some_and(|(_, at)| link_key(at) == link_key(link));
         let mark = div()
             .relative()
             .flex()
@@ -652,7 +686,10 @@ impl LinkedItems {
                     .rounded(px(3.))
                     .bg(theme.background)
                     .child(icon("triangle-alert", px(12.), theme.destructive))
-                    .tooltip(tip(format!("Conflicts with {}", text(snapshot, "baseBranch"))))
+                    .tooltip(tip(format!(
+                        "Conflicts with {}",
+                        text(snapshot, "baseBranch")
+                    )))
             }));
         #[allow(clippy::cast_precision_loss)]
         let indent = px(8. + line.depth.min(3) as f32 * 20.);
@@ -722,10 +759,12 @@ impl LinkedItems {
                             20.,
                             theme,
                         )
-                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.open_menu(&dots, event.position(), window, cx);
-                        })),
+                        .on_click(cx.listener(
+                            move |this, event: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.open_menu(&dots, event.position(), window, cx);
+                            },
+                        )),
                     ),
             )
             .into_any_element()
@@ -745,7 +784,10 @@ impl LinkedItems {
             .iter()
             .filter(|snapshot| matches!(snapshot["state"].as_str(), None | Some("open")))
             .count();
-        let synced = snapshots.iter().filter_map(|s| s["syncedAt"].as_str()).max();
+        let synced = snapshots
+            .iter()
+            .filter_map(|s| s["syncedAt"].as_str())
+            .max();
         let mut summary = String::new();
         if linked > 0 {
             summary = format!("{open} open \u{b7} {linked} linked");
@@ -816,7 +858,9 @@ fn can_start_watch(thread: &ThreadShell) -> bool {
 }
 
 fn issue_key(link: &Value) -> String {
-    ["tracker", "host", "scope", "key"].map(|part| text(link, part)).join("\n")
+    ["tracker", "host", "scope", "key"]
+        .map(|part| text(link, part))
+        .join("\n")
 }
 
 /// `PULL_REQUEST_ROW_CLASS`.
@@ -907,7 +951,11 @@ impl Render for LinkedItems {
 }
 
 /// `resolveLinkPullRequestInput`: a full URL, or a number in the thread's own repository.
-fn resolve(reference: &str, project: &str, identity: &Value) -> Option<Result<(PrRef, String), String>> {
+fn resolve(
+    reference: &str,
+    project: &str,
+    identity: &Value,
+) -> Option<Result<(PrRef, String), String>> {
     let typed = reference.trim();
     if let Some(found) = PrRef::from_url(project, typed) {
         return Some(Ok((found, typed.to_owned())));
@@ -916,10 +964,13 @@ fn resolve(reference: &str, project: &str, identity: &Value) -> Option<Result<(P
     if number == 0 {
         return None;
     }
-    let repository = identity["displayName"].as_str().map(str::to_owned).or_else(|| {
-        let owner = identity["owner"].as_str()?;
-        Some(format!("{owner}/{}", identity["name"].as_str()?))
-    });
+    let repository = identity["displayName"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            let owner = identity["owner"].as_str()?;
+            Some(format!("{owner}/{}", identity["name"].as_str()?))
+        });
     let Some(repository) = repository else {
         return Some(Err("Paste the full pull request URL; this thread has no repository to resolve the number against.".into()));
     };
@@ -942,12 +993,14 @@ fn resolve(reference: &str, project: &str, identity: &Value) -> Option<Result<(P
         "bitbucket" => Some(format!("{site}/pull-requests/{number}")),
         _ => None,
     });
-    Some(match url.and_then(|url| Some((PrRef::from_url(project, &url)?, url))) {
-        Some(found) => Ok(found),
-        None => Err(
-            "Paste a full URL; this project's host has no known pull request URL.".into(),
-        ),
-    })
+    Some(
+        match url.and_then(|url| Some((PrRef::from_url(project, &url)?, url))) {
+            Some(found) => Ok(found),
+            None => {
+                Err("Paste a full URL; this project's host has no known pull request URL.".into())
+            }
+        },
+    )
 }
 
 pub struct LinkDialog {
@@ -973,8 +1026,7 @@ impl LinkDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Pull request URL or #42"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Pull request URL or #42"));
         let events = cx.subscribe(&input, |this, _, event: &InputEvent, cx| match event {
             InputEvent::Change => {
                 this.dirty = true;
@@ -986,7 +1038,11 @@ impl LinkDialog {
         });
         input.update(cx, |input, cx| input.focus(window, cx));
         let read = session.read(cx);
-        let project = read.shell.threads.get(&thread).map(|thread| thread.project_id.to_string());
+        let project = read
+            .shell
+            .threads
+            .get(&thread)
+            .map(|thread| thread.project_id.to_string());
         let project = project.unwrap_or_default();
         let identity = read
             .shell
@@ -1033,14 +1089,20 @@ impl LinkDialog {
             "source": "manual",
         });
         let method = "orchestration.dispatchCommand";
-        request(&self.session, method, command, cx, |this: &mut Self, result, cx| {
-            this.pending = false;
-            match result {
-                Ok(_) => cx.emit(Dismissed),
-                Err(error) => this.error = Some(error),
-            }
-            cx.notify();
-        });
+        request(
+            &self.session,
+            method,
+            command,
+            cx,
+            |this: &mut Self, result, cx| {
+                this.pending = false;
+                match result {
+                    Ok(_) => cx.emit(Dismissed),
+                    Err(error) => this.error = Some(error),
+                }
+                cx.notify();
+            },
+        );
     }
 
     fn close(&self, cx: &mut Context<Self>) {
@@ -1068,12 +1130,23 @@ impl Render for LinkDialog {
         };
         let problem = problem.or_else(|| self.error.clone());
         let blocked = self.pending || !matches!(resolved, Some(Ok(_)));
-        let note = |ink| div().truncate().text_xs().line_height(px(16.)).text_color(ink);
+        let note = |ink| {
+            div()
+                .truncate()
+                .text_xs()
+                .line_height(px(16.))
+                .text_color(ink)
+        };
         let body = div()
             .flex()
             .flex_col()
             .gap_4()
-            .child(crate::thread_details::script_editor::input_box(&self.input, window, &theme, cx))
+            .child(crate::thread_details::script_editor::input_box(
+                &self.input,
+                window,
+                &theme,
+                cx,
+            ))
             .children(resolved.and_then(Result::ok).map(|(found, _)| {
                 note(theme.muted_foreground).child(format!(
                     "{}/{} #{}",
@@ -1082,9 +1155,9 @@ impl Render for LinkDialog {
                     found.number
                 ))
             }))
-            .children(problem.map(|problem| {
-                note(theme.destructive).whitespace_normal().child(problem)
-            }));
+            .children(
+                problem.map(|problem| note(theme.destructive).whitespace_normal().child(problem)),
+            );
         let [cancel, link] = &self.stops;
         let footer = dialog::footer(&theme)
             .child(
@@ -1153,7 +1226,13 @@ mod tests {
         ];
         let shown: Vec<_> = lines(&links)
             .into_iter()
-            .map(|line| (line.link["number"].as_u64().unwrap(), line.depth, line.stack))
+            .map(|line| {
+                (
+                    line.link["number"].as_u64().unwrap(),
+                    line.depth,
+                    line.stack,
+                )
+            })
             .collect();
         assert_eq!(
             shown,

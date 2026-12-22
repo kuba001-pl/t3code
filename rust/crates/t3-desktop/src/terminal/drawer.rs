@@ -431,8 +431,8 @@ impl Launch {
 #[derive(Clone, Debug)]
 pub enum CloseTarget {
     Terminal(String),
-    /// A whole right-panel Terminal tab.
-    Surface(SharedString),
+    /// Whole right-panel Terminal tabs.
+    Surfaces(Vec<SharedString>),
 }
 
 /// Asks the workspace to confirm a destructive close (`confirmTerminalClose`).
@@ -446,6 +446,8 @@ pub struct ConfirmClose {
 pub enum PanelChange {
     Opened(SharedString),
     Emptied(SharedString),
+    /// The tabs of a [`TerminalDrawer::request_close_surfaces`] may go.
+    Confirmed,
 }
 
 /// "Add to chat" on a terminal selection (`TerminalContextSelection`).
@@ -1189,29 +1191,38 @@ impl TerminalDrawer {
         });
     }
 
-    /// Closing a panel Terminal tab: every terminal in it, the active one named first
-    /// (`useRightPanelSurfaceClose`).
-    pub fn request_close_surface(&mut self, surface: &str, cx: &mut Context<Self>) {
+    /// The terminals in panel Terminal tabs. A tab closed alone names its active one first.
+    pub fn panel_labels(&self, surfaces: &[SharedString], cx: &App) -> Vec<String> {
         let Some(thread_id) = self.thread_id(cx) else {
-            return;
+            return Vec::new();
         };
-        let Some(panel) = self.panel(surface, cx) else {
-            cx.emit(PanelChange::Emptied(surface.to_owned().into()));
-            return;
-        };
-        let mut labels = vec![self.label(&thread_id, &panel.active)];
-        labels.extend(
-            panel
-                .terminals
-                .iter()
-                .filter(|id| **id != panel.active)
-                .map(|id| self.label(&thread_id, id)),
-        );
-        cx.emit(ConfirmClose {
-            labels,
-            thread_id,
-            target: CloseTarget::Surface(surface.to_owned().into()),
-        });
+        let panels = surfaces
+            .iter()
+            .filter_map(|surface| self.panel(surface, cx));
+        let mut ids: Vec<(bool, &String)> = panels
+            .flat_map(|panel| panel.terminals.iter().map(|id| (*id == panel.active, id)))
+            .collect();
+        if surfaces.len() == 1 {
+            ids.sort_by_key(|(active, _)| !active);
+        }
+        ids.into_iter()
+            .map(|(_, id)| self.label(&thread_id, id))
+            .collect()
+    }
+
+    pub fn request_close_surfaces(
+        &mut self,
+        surfaces: Vec<SharedString>,
+        labels: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(thread_id) = self.thread_id(cx) {
+            cx.emit(ConfirmClose {
+                labels,
+                thread_id,
+                target: CloseTarget::Surfaces(surfaces),
+            });
+        }
     }
 
     /// Runs a confirmed close.
@@ -1224,13 +1235,16 @@ impl TerminalDrawer {
     ) {
         match target {
             CloseTarget::Terminal(terminal_id) => self.close(thread_id, terminal_id, window, cx),
-            CloseTarget::Surface(surface) => {
-                let terminals = self
+            CloseTarget::Surfaces(surfaces) => {
+                cx.emit(PanelChange::Confirmed);
+                let terminals: Vec<String> = self
                     .panels
                     .get(thread_id)
-                    .and_then(|panels| panels.iter().find(|panel| panel.id == *surface))
-                    .map(|panel| panel.terminals.clone())
-                    .unwrap_or_default();
+                    .into_iter()
+                    .flatten()
+                    .filter(|panel| surfaces.contains(&panel.id))
+                    .flat_map(|panel| panel.terminals.clone())
+                    .collect();
                 for terminal_id in terminals {
                     self.close(thread_id, &terminal_id, window, cx);
                 }

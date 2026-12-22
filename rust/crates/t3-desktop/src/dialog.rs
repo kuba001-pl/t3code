@@ -470,15 +470,7 @@ pub fn render(
                         )
                         .child(
                             focusable(
-                                footer_button(
-                                    small,
-                                    "confirm-ok",
-                                    label,
-                                    fill,
-                                    fill,
-                                    ink,
-                                    hover,
-                                ),
+                                footer_button(small, "confirm-ok", label, fill, fill, ink, hover),
                                 &focus.confirm,
                                 theme,
                             )

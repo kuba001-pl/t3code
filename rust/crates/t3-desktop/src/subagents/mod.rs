@@ -3,6 +3,7 @@
 //!
 //! Not ported: opening a task on a linked environment, and the rows' long hover card.
 
+pub mod bar;
 pub mod logic;
 
 use std::collections::{HashMap, HashSet};
@@ -17,7 +18,7 @@ use serde_json::{Value, json};
 use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::ThreadShell;
 
-use self::logic::{Member, Overview, Row, Stop, Timing, text};
+use self::logic::{Member, Overview, Row, Stop, Timing, is_active, text};
 use crate::assets::MONO_FONT;
 use crate::context_menu::{self, Item, KeyOutcome, MenuState};
 use crate::session::{Session, request};
@@ -70,7 +71,7 @@ pub struct Subagents {
     pub thread: ThreadId,
     overview: Overview,
     /// The threads that already have a tab.
-    pub open: HashSet<ThreadId>,
+    open: HashSet<ThreadId>,
     /// Workflow rows the user opened or closed; one starts open while it runs.
     expanded: HashMap<String, bool>,
     /// Phases likewise, by row and phase.
@@ -86,7 +87,8 @@ impl EventEmitter<OpenSubagent> for Subagents {}
 
 impl Subagents {
     pub fn new(session: Entity<Session>, thread: ThreadId, cx: &mut Context<Self>) -> Self {
-        cx.observe(&session, |this, _, cx| this.refresh(cx)).detach();
+        cx.observe(&session, |this, _, cx| this.refresh(cx))
+            .detach();
         let model = session.read(cx).thread.clone();
         cx.observe(&model, |this, _, cx| this.refresh(cx)).detach();
         let mut this = Self {
@@ -120,6 +122,13 @@ impl Subagents {
         }
     }
 
+    pub fn set_open(&mut self, open: HashSet<ThreadId>, cx: &mut Context<Self>) {
+        if self.open != open {
+            self.open = open;
+            cx.notify();
+        }
+    }
+
     fn shell<'a>(&self, thread: Option<&ThreadId>, cx: &'a App) -> Option<&'a ThreadShell> {
         self.session.read(cx).shell.threads.get(thread?)
     }
@@ -127,14 +136,22 @@ impl Subagents {
     /// Running rows count on: seconds for the first minute, then minutes.
     fn schedule_tick(&mut self, cx: &mut Context<Self>) {
         let now = crate::time::now_ms();
-        let steps = self.overview.rows.iter().filter_map(|row| row.workflow.as_ref());
+        let steps = self
+            .overview
+            .rows
+            .iter()
+            .filter_map(|row| row.workflow.as_ref());
         let started = self
             .overview
             .rows
             .iter()
             .chain(self.overview.descendants.values().flatten())
             .map(|row| &row.timing)
-            .chain(steps.flat_map(logic::Workflow::members).map(|member| &member.timing))
+            .chain(
+                steps
+                    .flat_map(logic::Workflow::members)
+                    .map(|member| &member.timing),
+            )
             .filter(|timing| timing.live)
             .filter_map(|timing| timing.started);
         let wait = started
@@ -153,6 +170,90 @@ impl Subagents {
         });
     }
 
+    /// What a subagent's own tab says about it: its icon, status, time and stop button.
+    pub fn header(&mut self, thread: &ThreadId, theme: &Theme, cx: &mut Context<Self>) -> Header {
+        self.schedule_tick(cx);
+        let below = self.overview.descendants.values().flatten();
+        let row = self.overview.rows.iter().chain(below);
+        let row = row.clone().find(|row| row.thread.as_ref() == Some(thread));
+        let steps = self
+            .overview
+            .rows
+            .iter()
+            .filter_map(|row| row.workflow.as_ref());
+        let step = steps
+            .flat_map(logic::Workflow::members)
+            .find(|member| member.thread.as_ref() == Some(thread));
+        let (status, timing, stop) = match (row, step) {
+            (Some(row), _) => (row.status, row.timing.clone(), row.stop.clone()),
+            (None, Some(step)) => {
+                let stop = is_active(step.status).then(|| Stop::Thread(thread.clone()));
+                (step.status, step.timing.clone(), stop)
+            }
+            _ => ("idle", Timing::default(), None),
+        };
+        let shell = self.shell(Some(thread), cx);
+        let instance = shell.map(|shell| shell.provider_instance_id.to_string());
+        let driver = instance.and_then(|instance| self.provider(&instance, "", cx).0);
+        let glyph = div()
+            .relative()
+            .flex_none()
+            .size(px(16.))
+            .child(match &driver {
+                Some(driver) => driver_icon(driver, px(16.), theme),
+                None => icon("bot", px(16.), theme.muted_foreground).into_any_element(),
+            })
+            .child(
+                div()
+                    .absolute()
+                    .right(px(-4.))
+                    .bottom(px(-4.))
+                    .size(px(8.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(theme.background)
+                    .bg(dot_ink(status, theme)),
+            );
+        let ink = match status {
+            "failed" => theme.destructive,
+            _ if is_active(status) => info(),
+            _ => theme.muted_foreground,
+        };
+        let line = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .text_size(px(11.))
+            .line_height(px(16.))
+            .text_color(theme.muted_foreground)
+            .child(div().text_color(ink).child(logic::status_label(status)))
+            .children(
+                timing
+                    .label(crate::time::now_ms())
+                    .map(|elapsed| format!("\u{b7} {elapsed}")),
+            );
+        let stop = stop.map(|stop| {
+            let label = match stop {
+                Stop::Workflow { .. } => "Stop entire workflow",
+                _ => "Stop subagent",
+            };
+            let key = format!("thread:{thread}");
+            let idle = self.stopping.is_none();
+            ghost_button("subagent-tab-stop", None, None, 24., theme)
+                .child(div().size(px(10.)).rounded(px(1.)).bg(theme.destructive))
+                .tooltip(tip(label))
+                .when(!idle, |button| button.opacity(0.64))
+                .on_click(cx.listener(move |this, _, _, cx| this.stop(key.clone(), &stop, cx)))
+                .into_any_element()
+        });
+        Header {
+            glyph: glyph.into_any_element(),
+            line: line.into_any_element(),
+            stop,
+        }
+    }
+
     fn stop(&mut self, key: String, stop: &Stop, cx: &mut Context<Self>) {
         if self.stopping.is_some() {
             return;
@@ -163,9 +264,15 @@ impl Subagents {
             Stop::Workflow { subagent } => {
                 let input = json!({ "threadId": self.thread, "subagentId": subagent });
                 let method = "orchestration.stopWorkflow";
-                request(&self.session, method, input, cx, |this: &mut Self, result, cx| {
-                    this.stopped(result.err(), "Could not stop workflow", cx);
-                });
+                request(
+                    &self.session,
+                    method,
+                    input,
+                    cx,
+                    |this: &mut Self, result, cx| {
+                        this.stopped(result.err(), "Could not stop workflow", cx);
+                    },
+                );
             }
             Stop::Subagent(agent) => {
                 let owned = agent["origin"] == "app_owned";
@@ -178,12 +285,16 @@ impl Subagents {
                 };
                 let fields = json!({ "runId": run, "subagentId": agent["id"] });
                 // The parent ends the task even when its child lost track of it.
-                self.command("subagent.stop", &self.thread.clone(), fields, cx, move |this, error, cx| {
-                    match &child {
+                self.command(
+                    "subagent.stop",
+                    &self.thread.clone(),
+                    fields,
+                    cx,
+                    move |this, error, cx| match &child {
                         Some(child) => this.stop_thread(child, cx),
                         None => this.stopped(error, "Could not stop subagent", cx),
-                    }
-                });
+                    },
+                );
             }
             Stop::Thread(thread) => self.stop_thread(thread, cx),
         }
@@ -191,7 +302,11 @@ impl Subagents {
 
     fn stop_thread(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
-        let run = session.shell.threads.get(thread).and_then(|t| t.active_run_id.clone());
+        let run = session
+            .shell
+            .threads
+            .get(thread)
+            .and_then(|t| t.active_run_id.clone());
         let (kind, fields) = if session.supports("threadStop") {
             ("thread.stop", json!({}))
         } else if let Some(run) = run {
@@ -217,22 +332,35 @@ impl Subagents {
         fields["commandId"] = crate::issues::uuid_v4().into();
         fields["threadId"] = json!(thread);
         let method = "orchestration.dispatchCommand";
-        request(&self.session, method, fields, cx, |this: &mut Self, result, cx| {
-            on_done(this, result.err(), cx);
-        });
+        request(
+            &self.session,
+            method,
+            fields,
+            cx,
+            |this: &mut Self, result, cx| {
+                on_done(this, result.err(), cx);
+            },
+        );
     }
 
     fn stopped(&mut self, error: Option<String>, title: &'static str, cx: &mut Context<Self>) {
         self.stopping = None;
         if error.is_some() {
-            crate::toast::show(crate::toast::Toast::new(crate::toast::Kind::Error, title), cx);
+            crate::toast::show(
+                crate::toast::Toast::new(crate::toast::Kind::Error, title),
+                cx,
+            );
         }
         cx.notify();
     }
 
     fn pick(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some((_, thread)) = self.menu.take() {
-            let intent = if id == "main" { Intent::Main } else { Intent::Panel };
+            let intent = if id == "main" {
+                Intent::Main
+            } else {
+                Intent::Panel
+            };
             cx.emit(OpenSubagent { thread, intent });
             cx.notify();
         }
@@ -254,7 +382,9 @@ impl Subagents {
     /// The driver of a provider instance, and a model's short name there.
     fn provider(&self, instance: &str, model: &str, cx: &App) -> (Option<String>, String) {
         let providers = &self.session.read(cx).providers;
-        let provider = providers.iter().find(|p| p.instance_id.as_ref() as &str == instance);
+        let provider = providers
+            .iter()
+            .find(|p| p.instance_id.as_ref() as &str == instance);
         let known = provider.and_then(|p| p.models.iter().find(|m| m.slug == model));
         let label = known.map_or_else(
             || model.to_owned(),
@@ -453,17 +583,25 @@ impl Subagents {
     }
 
     fn open_dot(&self, thread: Option<&ThreadId>, theme: &Theme) -> Option<AnyElement> {
-        thread.filter(|thread| self.open.contains(*thread)).map(|_| {
-            div()
-                .flex_none()
-                .size(px(6.))
-                .rounded_full()
-                .bg(theme.primary.opacity(0.7))
-                .into_any_element()
-        })
+        thread
+            .filter(|thread| self.open.contains(*thread))
+            .map(|_| {
+                div()
+                    .flex_none()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(theme.primary.opacity(0.7))
+                    .into_any_element()
+            })
     }
 
-    fn row(&self, row: &Row, depth: usize, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn row(
+        &self,
+        row: &Row,
+        depth: usize,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let shell = self.shell(row.thread.as_ref(), cx).cloned();
         let agent = row.agent.as_ref();
         let filled = |title: &str| (!title.trim().is_empty()).then(|| title.trim().to_owned());
@@ -477,7 +615,9 @@ impl Subagents {
         let title = logic::display_title(&title);
         // A child the app runs can be switched to another model; a provider's own keeps its own.
         let own = agent.map(|agent| agent["modelSelection"].clone());
-        let current = shell.as_ref().and_then(|shell| serde_json::to_value(&shell.model_selection).ok());
+        let current = shell
+            .as_ref()
+            .and_then(|shell| serde_json::to_value(&shell.model_selection).ok());
         let selection = match agent {
             Some(agent) if agent["origin"] != "app_owned" => own.or(current),
             _ => current.or(own),
@@ -493,7 +633,9 @@ impl Subagents {
         let (driver, model) = self.provider(instance, model.as_deref().unwrap_or_default(), cx);
         let driver = driver.or_else(|| Some(agent?["driver"].as_str()?.to_owned()));
         let remote = agent.and_then(|agent| agent["remoteChild"]["label"].as_str());
-        let here = self.shell(Some(&self.thread), cx).and_then(|shell| shell.branch.clone());
+        let here = self
+            .shell(Some(&self.thread), cx)
+            .and_then(|shell| shell.branch.clone());
         let branch = shell
             .as_ref()
             .and_then(|shell| shell.branch.clone())
@@ -548,7 +690,10 @@ impl Subagents {
             );
         }
         let label = attention.unwrap_or_else(|| logic::status_label(row.status));
-        let mut badges: Vec<AnyElement> = self.open_dot(row.thread.as_ref(), theme).into_iter().collect();
+        let mut badges: Vec<AnyElement> = self
+            .open_dot(row.thread.as_ref(), theme)
+            .into_iter()
+            .collect();
         if row.children > 0 {
             badges.push(
                 div()
@@ -574,10 +719,12 @@ impl Subagents {
                     .into_any_element(),
             );
         }
-        let expanded = row
-            .workflow
-            .as_ref()
-            .map(|_| self.expanded.get(&row.key).copied().unwrap_or(row.subtree_active));
+        let expanded = row.workflow.as_ref().map(|_| {
+            self.expanded
+                .get(&row.key)
+                .copied()
+                .unwrap_or(row.subtree_active)
+        });
         let now = crate::time::now();
         let parts = Parts {
             key: row.key.clone(),
@@ -598,7 +745,11 @@ impl Subagents {
                 let key = row.key.clone();
                 ghost_button(
                     SharedString::from(format!("subagent-expand-{key}")),
-                    Some(if expanded { "chevron-up" } else { "chevron-down" }),
+                    Some(if expanded {
+                        "chevron-up"
+                    } else {
+                        "chevron-down"
+                    }),
                     None,
                     20.,
                     theme,
@@ -616,15 +767,35 @@ impl Subagents {
         };
         let mut out = vec![self.layout(parts, theme, cx).into_any_element()];
         if let Some(workflow) = row.workflow.as_ref().filter(|_| expanded == Some(true)) {
-            for phase in workflow.phases.iter().filter(|phase| !phase.members.is_empty()) {
+            for phase in workflow
+                .phases
+                .iter()
+                .filter(|phase| !phase.members.is_empty())
+            {
                 let at = (row.key.clone(), phase.index);
                 let open = self.phases.get(&at).copied().unwrap_or(phase.running);
                 out.push(self.phase(phase, at, open, depth + 1, theme, cx));
                 if open {
-                    self.members(&phase.members, row, driver.as_deref(), depth, theme, &mut out, cx);
+                    self.members(
+                        &phase.members,
+                        row,
+                        driver.as_deref(),
+                        depth,
+                        theme,
+                        &mut out,
+                        cx,
+                    );
                 }
             }
-            self.members(&workflow.loose, row, driver.as_deref(), depth, theme, &mut out, cx);
+            self.members(
+                &workflow.loose,
+                row,
+                driver.as_deref(),
+                depth,
+                theme,
+                &mut out,
+                cx,
+            );
         }
         out
     }
@@ -639,12 +810,19 @@ impl Subagents {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (hover, foreground) = (theme.accent.opacity(0.5), theme.foreground);
-        let glyph = if open { "chevron-down" } else { "chevron-right" };
+        let glyph = if open {
+            "chevron-down"
+        } else {
+            "chevron-right"
+        };
         let elapsed = logic::phase_timing(phase).label(crate::time::now_ms());
         #[allow(clippy::cast_precision_loss)]
         let indent = px(8. + depth.min(3) as f32 * 20.);
         div()
-            .id(SharedString::from(format!("subagent-phase-{}-{}", at.0, at.1)))
+            .id(SharedString::from(format!(
+                "subagent-phase-{}-{}",
+                at.0, at.1
+            )))
             .flex()
             .w_full()
             .h(px(28.))
@@ -672,7 +850,13 @@ impl Subagents {
                     .bg(theme.border.opacity(0.7)),
             )
             .child(icon(glyph, px(12.), theme.muted_foreground))
-            .child(div().flex_1().min_w_0().truncate().child(phase.title.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(phase.title.clone()),
+            )
             .child(format!("{}/{}", phase.settled, phase.members.len()))
             .children(elapsed)
             .into_any_element()
@@ -704,7 +888,10 @@ impl Subagents {
                 rail: true,
                 avatar: Self::avatar(driver, member.status, theme),
                 title: member.title.clone(),
-                badges: self.open_dot(member.thread.as_ref(), theme).into_iter().collect(),
+                badges: self
+                    .open_dot(member.thread.as_ref(), theme)
+                    .into_iter()
+                    .collect(),
                 trailing: vec![
                     div()
                         .text_color(ink)
@@ -733,7 +920,10 @@ impl Subagents {
                 thread: member.thread.clone(),
             };
             out.push(self.layout(parts, theme, cx).into_any_element());
-            let below = member.thread.as_ref().and_then(|id| self.overview.descendants.get(id));
+            let below = member
+                .thread
+                .as_ref()
+                .and_then(|id| self.overview.descendants.get(id));
             for descendant in below.into_iter().flatten() {
                 out.extend(self.row(descendant, depth + 1 + descendant.depth, theme, cx));
             }
@@ -817,6 +1007,12 @@ impl Subagents {
     }
 }
 
+pub struct Header {
+    pub glyph: AnyElement,
+    pub line: AnyElement,
+    pub stop: Option<AnyElement>,
+}
+
 struct Parts {
     key: String,
     depth: usize,
@@ -863,7 +1059,9 @@ pub fn status_line(
         line.push(
             div()
                 .text_color(ink)
-                .when(attention.is_some(), |label| label.font_weight(FontWeight::MEDIUM))
+                .when(attention.is_some(), |label| {
+                    label.font_weight(FontWeight::MEDIUM)
+                })
                 .child(attention.unwrap_or_else(|| logic::status_label(status)))
                 .into_any_element(),
         );

@@ -343,6 +343,9 @@ pub struct ThreadDetail {
     pub checkpoint_scopes: Vec<Value>,
     /// `projection.subagents`: what the thread started, over all its turns.
     pub subagents: Vec<Value>,
+    /// The turn a provider runs by itself, in one of its own subagents: the newest root node
+    /// without a run.
+    pub own_turn: Option<Value>,
     /// Every turn item received, in arrival order.
     pub items: Vec<TurnItem>,
     /// What the timeline shows, in order.
@@ -352,6 +355,10 @@ pub struct ThreadDetail {
     /// Item id → version (see [`Self::item_version`]).
     versions: HashMap<TurnItemId, u64>,
     next_version: u64,
+}
+
+fn is_own_turn(node: &Value) -> bool {
+    node["kind"] == "root_turn" && node["runId"].is_null()
 }
 
 impl ThreadDetail {
@@ -365,6 +372,7 @@ impl ThreadDetail {
             checkpoints: projection.checkpoints,
             checkpoint_scopes: projection.checkpoint_scopes,
             subagents: projection.subagents,
+            own_turn: projection.nodes.into_iter().rfind(is_own_turn),
             items: projection.turn_items,
             rows: projection.visible_turn_items,
             cursor: snapshot.snapshot_sequence,
@@ -447,6 +455,22 @@ impl ThreadDetail {
                     held.id == new.id
                 });
                 ThreadChange { rows, meta: true }
+            }
+            DomainEventBody::Other {
+                event_type,
+                payload,
+            } if event_type == "node.updated" => {
+                let held = self.own_turn.as_ref().map(|node| &node["startedAt"]);
+                // An older turn's late update doesn't take the newest one's place.
+                let newest = held.is_none_or(|held| held.as_str() <= payload["startedAt"].as_str());
+                if !is_own_turn(&payload) || !newest {
+                    return ThreadChange::default();
+                }
+                self.own_turn = Some(payload);
+                ThreadChange {
+                    rows: RowsChange::None,
+                    meta: true,
+                }
             }
             DomainEventBody::Other {
                 event_type,

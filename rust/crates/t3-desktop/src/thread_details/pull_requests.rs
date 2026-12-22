@@ -155,10 +155,12 @@ fn fix_prompt(detail: &Value, here: bool) -> String {
         .filter(|check| matches!(text(check, "status"), "failure" | "cancelled"))
         .map(|check| {
             let name = text(check, "name");
-            bounded(&match check["description"].as_str().filter(|d| !d.is_empty()) {
-                Some(description) => format!("{name}: {description}"),
-                None => name.to_owned(),
-            })
+            bounded(
+                &match check["description"].as_str().filter(|d| !d.is_empty()) {
+                    Some(description) => format!("{name}: {description}"),
+                    None => name.to_owned(),
+                },
+            )
         })
         .collect();
     let omitted = failing.len().saturating_sub(FINDINGS);
@@ -187,7 +189,9 @@ fn fix_prompt(detail: &Value, here: bool) -> String {
 }
 
 fn issue_key(link: &Value) -> String {
-    ["tracker", "host", "scope", "key"].map(|part| text(link, part)).join("\n")
+    ["tracker", "host", "scope", "key"]
+        .map(|part| text(link, part))
+        .join("\n")
 }
 
 /// The open thread's pull request rows: the current one first.
@@ -249,7 +253,10 @@ impl ThreadDetails {
             });
         }
         let toolbar = self.toolbar.read(cx);
-        let branch = thread.extra.get("branchPullRequest").filter(|pr| pr.is_object());
+        let branch = thread
+            .extra
+            .get("branchPullRequest")
+            .filter(|pr| pr.is_object());
         let status = toolbar.status.remote.as_ref().map(|remote| &remote["pr"]);
         let pr = branch.or(status.filter(|pr| pr.is_object()))?;
         let url = pr["url"].as_str()?;
@@ -278,9 +285,11 @@ impl ThreadDetails {
         let rest = shown.rest.iter().filter(|_| expanded);
         for row in std::iter::once(&shown.first).chain(rest) {
             let key = row.reference.key();
-            let due = self.pulls.reads.get(&key).is_none_or(|read| {
-                force || read.at.elapsed() >= DETAIL_INTERVAL
-            });
+            let due = self
+                .pulls
+                .reads
+                .get(&key)
+                .is_none_or(|read| force || read.at.elapsed() >= DETAIL_INTERVAL);
             if due {
                 self.read_pull(row.reference.clone(), cx);
             }
@@ -302,18 +311,24 @@ impl ThreadDetails {
             },
         );
         let method = "pullRequests.detail";
-        request(&self.session, method, input, cx, move |this: &mut Self, result, cx| {
-            let Ok(detail) = result else {
-                return;
-            };
-            this.session
-                .update(cx, |session, cx| session.observe_pr(&detail, cx));
-            if let Some(read) = this.pulls.reads.get_mut(&key) {
-                read.detail = Some(detail);
-            }
-            this.poll_checks(cx);
-            cx.notify();
-        });
+        request(
+            &self.session,
+            method,
+            input,
+            cx,
+            move |this: &mut Self, result, cx| {
+                let Ok(detail) = result else {
+                    return;
+                };
+                this.session
+                    .update(cx, |session, cx| session.observe_pr(&detail, cx));
+                if let Some(read) = this.pulls.reads.get_mut(&key) {
+                    read.detail = Some(detail);
+                }
+                this.poll_checks(cx);
+                cx.notify();
+            },
+        );
     }
 
     /// `usePullRequestChecksRefresh`: rereads open pull requests' checks while the card shows them.
@@ -362,22 +377,29 @@ impl ThreadDetails {
             }
             let input = read.reference.input();
             let method = "pullRequests.checks";
-            request(&self.session, method, input, cx, move |this: &mut Self, result, cx| {
-                let read = this.pulls.reads.get_mut(&key);
-                let detail = read.and_then(|read| read.detail.as_mut());
-                let (Some(answer), Some(detail)) = (result.ok().filter(Value::is_object), detail)
-                else {
-                    return;
-                };
-                // A merge is final; the checks answer may predate it.
-                if detail["state"] != "merged" {
-                    detail["state"] = answer["state"].clone();
-                }
-                if detail["checks"] != answer["checks"] {
-                    detail["checks"] = answer["checks"].clone();
-                }
-                cx.notify();
-            });
+            request(
+                &self.session,
+                method,
+                input,
+                cx,
+                move |this: &mut Self, result, cx| {
+                    let read = this.pulls.reads.get_mut(&key);
+                    let detail = read.and_then(|read| read.detail.as_mut());
+                    let (Some(answer), Some(detail)) =
+                        (result.ok().filter(Value::is_object), detail)
+                    else {
+                        return;
+                    };
+                    // A merge is final; the checks answer may predate it.
+                    if detail["state"] != "merged" {
+                        detail["state"] = answer["state"].clone();
+                    }
+                    if detail["checks"] != answer["checks"] {
+                        detail["checks"] = answer["checks"].clone();
+                    }
+                    cx.notify();
+                },
+            );
         }
     }
 
@@ -440,13 +462,7 @@ impl ThreadDetails {
                 );
             }
         }
-        (!list.is_empty()).then(|| {
-            div()
-                .flex()
-                .flex_col()
-                .children(list)
-                .into_any_element()
-        })
+        (!list.is_empty()).then(|| div().flex().flex_col().children(list).into_any_element())
     }
 
     fn thread_issues(&self, cx: &App) -> Vec<Value> {
@@ -487,23 +503,25 @@ impl ThreadDetails {
         let mark = icon(glyph, px(16.), tone);
         let url = row.url.clone();
         let reference = row.reference.clone();
-        let open = cx.listener(move |this: &mut Self, event: &gpui_kit::ClickEvent, _, cx| {
-            this.close_menu(cx);
-            if event.modifiers().secondary(cx) || event.modifiers().shift {
-                cx.open_url(&url);
-            } else {
-                cx.emit(Request::PullRequest(reference.clone()));
-            }
-        });
+        let open = cx.listener(
+            move |this: &mut Self, event: &gpui_kit::ClickEvent, _, cx| {
+                this.close_menu(cx);
+                if event.modifiers().secondary(cx) || event.modifiers().shift {
+                    cx.open_url(&url);
+                } else {
+                    cx.emit(Request::PullRequest(reference.clone()));
+                }
+            },
+        );
         let pending = self.pulls.acting.as_ref().filter(|(at, _)| *at == key);
         let action = match pending {
             Some((_, "merge")) => Some(Action::Merge),
             Some(_) => Some(Action::Ready),
             None => detail.as_ref().and_then(action_of),
         };
-        let checks = detail.as_ref().filter(|detail| {
-            detail["mergeability"] != "conflicting" && detail["isDraft"] != true
-        });
+        let checks = detail
+            .as_ref()
+            .filter(|detail| detail["mergeability"] != "conflicting" && detail["isDraft"] != true);
         let checks: Vec<Value> = checks.map(|d| checks_of(d).to_vec()).unwrap_or_default();
         let rollup = logic::checks_state(&checks).filter(|state| {
             *state != "passing" || checks.iter().any(|check| check["status"] == "success")
@@ -527,37 +545,35 @@ impl ThreadDetails {
                 )
                 .tooltip(pr_tip(detail.clone(), theme.clone()))
                 .on_click(open);
-            let meta = div()
-                .flex()
-                .items_center()
-                .h(px(20.))
-                .min_w_0()
-                .gap(px(2.))
-                .pl(px(36.))
-                .pr(px(10.))
-                .text_xs()
-                .line_height(px(16.))
-                .text_color(theme.muted_foreground)
-                .child(div().flex_none().mr_1().child(format!("#{number}")))
-                .children(rollup.map(|state| self.checks(index, state, &checks, theme, cx)))
-                .children(watching.then(|| {
-                    watch_eye(("details-watch", index), 24., 14., theme)
-                        .on_click({
-                        let link = row.link.clone().unwrap_or_default();
-                        cx.listener(move |this, _, _, cx| this.stop_watching(&link, cx))
-                    })
-                }))
-                .child(div().flex_1())
-                .children(action.map(|action| {
-                    self.action_pill(index, action, row, detail, &key, theme, cx)
-                }));
-            return div()
-                .pb(px(6.))
-                .child(title)
-                .child(meta)
-                .into_any_element();
+            let meta =
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(20.))
+                    .min_w_0()
+                    .gap(px(2.))
+                    .pl(px(36.))
+                    .pr(px(10.))
+                    .text_xs()
+                    .line_height(px(16.))
+                    .text_color(theme.muted_foreground)
+                    .child(div().flex_none().mr_1().child(format!("#{number}")))
+                    .children(rollup.map(|state| self.checks(index, state, &checks, theme, cx)))
+                    .children(watching.then(|| {
+                        watch_eye(("details-watch", index), 24., 14., theme).on_click({
+                            let link = row.link.clone().unwrap_or_default();
+                            cx.listener(move |this, _, _, cx| this.stop_watching(&link, cx))
+                        })
+                    }))
+                    .child(div().flex_1())
+                    .children(action.map(|action| {
+                        self.action_pill(index, action, row, detail, &key, theme, cx)
+                    }));
+            return div().pb(px(6.)).child(title).child(meta).into_any_element();
         }
-        let title = detail.as_ref().map_or(row.title.as_str(), |d| text(d, "title"));
+        let title = detail
+            .as_ref()
+            .map_or(row.title.as_str(), |d| text(d, "title"));
         let label = if title.trim().is_empty() {
             format!("#{number}")
         } else {
@@ -575,15 +591,18 @@ impl ThreadDetails {
         if !watching {
             return line(rows::row(("details-pr", index), theme)).into_any_element();
         }
-        rows::split(line(rows::primary(("details-pr", index), theme)), false, theme)
-            .child(
-                watch_eye(("details-watch", index), 32., 16., theme)
-                    .on_click({
-                        let link = row.link.clone().unwrap_or_default();
-                        cx.listener(move |this, _, _, cx| this.stop_watching(&link, cx))
-                    }),
-            )
-            .into_any_element()
+        rows::split(
+            line(rows::primary(("details-pr", index), theme)),
+            false,
+            theme,
+        )
+        .child(
+            watch_eye(("details-watch", index), 32., 16., theme).on_click({
+                let link = row.link.clone().unwrap_or_default();
+                cx.listener(move |this, _, _, cx| this.stop_watching(&link, cx))
+            }),
+        )
+        .into_any_element()
     }
 
     fn stop_watching(&mut self, link: &Value, cx: &mut Context<Self>) {
@@ -711,7 +730,9 @@ impl ThreadDetails {
         let list = ordered.into_iter().enumerate().map(|(index, check)| {
             let (glyph, tone) = check_glyph(text(check, "status"), theme);
             let name = text(check, "name").to_owned();
-            let hint = check["description"].as_str().map_or(name.clone(), str::to_owned);
+            let hint = check["description"]
+                .as_str()
+                .map_or(name.clone(), str::to_owned);
             div()
                 .flex()
                 .items_center()
@@ -926,25 +947,31 @@ impl ThreadDetails {
         cx.notify();
         let reference = reference.clone();
         let method = "pullRequests.runAction";
-        request(&self.session, method, input, cx, move |this: &mut Self, result, cx| {
-            match result {
-                Ok(_) => {
-                    let title = if action == "merge" {
-                        "Merge requested"
-                    } else {
-                        "Marked ready for review"
-                    };
-                    crate::toast::show(Toast::new(Kind::Success, title), cx);
+        request(
+            &self.session,
+            method,
+            input,
+            cx,
+            move |this: &mut Self, result, cx| {
+                match result {
+                    Ok(_) => {
+                        let title = if action == "merge" {
+                            "Merge requested"
+                        } else {
+                            "Marked ready for review"
+                        };
+                        crate::toast::show(Toast::new(Kind::Success, title), cx);
+                    }
+                    Err(error) => {
+                        pr_detail::toast_error(pr_detail::action_failure(action), error, cx);
+                    }
                 }
-                Err(error) => {
-                    pr_detail::toast_error(pr_detail::action_failure(action), error, cx);
-                }
-            }
-            this.pulls.acting = None;
-            this.read_pull(reference, cx);
-            this.git_menu_opened(cx);
-            cx.notify();
-        });
+                this.pulls.acting = None;
+                this.read_pull(reference, cx);
+                this.git_menu_opened(cx);
+                cx.notify();
+            },
+        );
     }
 
     /// `startHandoff`: checks the branch out for a new draft that starts with the prompt, or
@@ -994,42 +1021,49 @@ impl ThreadDetails {
         });
         let draft = Selection::Draft(project.into());
         let method = "git.preparePullRequestThread";
-        request(&self.session, method, input, cx, move |this: &mut Self, result, cx| {
-            this.pulls.handoff = None;
-            cx.notify();
-            let prepared = result.and_then(|reply| {
-                let branch = reply["branch"].as_str().map(str::to_owned);
-                let worktree = reply["worktreePath"].as_str().map(str::to_owned);
-                let seed = (worktree, branch.ok_or("The checkout has no branch.")?);
-                Ok((seed, reply["isOnPullRequestHead"] != false))
-            });
-            let done = match prepared {
-                Ok((seed, on_head)) => {
-                    // Another page may have opened meanwhile; its composer stays as it is.
-                    if this.session.read(cx).selection == draft {
-                        this.session.update(cx, |session, cx| {
-                            session.draft_seed = Some(seed);
-                            cx.notify();
-                        });
-                        cx.emit(Request::Compose(prompt));
-                    }
-                    if on_head {
-                        Toast::new(Kind::Success, "Checkout ready")
-                            .description("The task is in the composer. Read it over, then send.")
-                    } else {
-                        let title = "Checked out, but not confirmed on the latest commit";
-                        Toast::new(Kind::Warning, title).description(format!(
+        request(
+            &self.session,
+            method,
+            input,
+            cx,
+            move |this: &mut Self, result, cx| {
+                this.pulls.handoff = None;
+                cx.notify();
+                let prepared = result.and_then(|reply| {
+                    let branch = reply["branch"].as_str().map(str::to_owned);
+                    let worktree = reply["worktreePath"].as_str().map(str::to_owned);
+                    let seed = (worktree, branch.ok_or("The checkout has no branch.")?);
+                    Ok((seed, reply["isOnPullRequestHead"] != false))
+                });
+                let done = match prepared {
+                    Ok((seed, on_head)) => {
+                        // Another page may have opened meanwhile; its composer stays as it is.
+                        if this.session.read(cx).selection == draft {
+                            this.session.update(cx, |session, cx| {
+                                session.draft_seed = Some(seed);
+                                cx.notify();
+                            });
+                            cx.emit(Request::Compose(prompt));
+                        }
+                        if on_head {
+                            Toast::new(Kind::Success, "Checkout ready").description(
+                                "The task is in the composer. Read it over, then send.",
+                            )
+                        } else {
+                            let title = "Checked out, but not confirmed on the latest commit";
+                            Toast::new(Kind::Warning, title).description(format!(
                             "This checkout could not be confirmed at the {long}'s latest commit, so its code may differ. Local commits or uncommitted work keep a checkout where it is."
                         ))
+                        }
                     }
-                }
-                Err(error) => {
-                    let title = format!("Could not prepare the {long} checkout");
-                    Toast::new(Kind::Error, title).description(error)
-                }
-            };
-            crate::toast::show(done.id(toast), cx);
-        });
+                    Err(error) => {
+                        let title = format!("Could not prepare the {long} checkout");
+                        Toast::new(Kind::Error, title).description(error)
+                    }
+                };
+                crate::toast::show(done.id(toast), cx);
+            },
+        );
     }
 
     fn issue_row(
@@ -1050,10 +1084,16 @@ impl ThreadDetails {
                 "key": link["key"],
             });
             let (method, key) = ("issues.detail", key.clone());
-            request(&self.session, method, input, cx, move |this: &mut Self, result, cx| {
-                this.pulls.issues.insert(key, result.ok());
-                cx.notify();
-            });
+            request(
+                &self.session,
+                method,
+                input,
+                cx,
+                move |this: &mut Self, result, cx| {
+                    this.pulls.issues.insert(key, result.ok());
+                    cx.notify();
+                },
+            );
         }
         let detail = self.pulls.issues.get(&key).and_then(Option::as_ref);
         let (glyph, tone) = match detail {
@@ -1061,7 +1101,9 @@ impl ThreadDetails {
             None => ("circle-dot", theme.muted_foreground),
         };
         let title = detail.map_or(text(link, "title"), |detail| text(detail, "title"));
-        let comments = detail.and_then(|d| d["commentCount"].as_u64()).filter(|n| *n > 0);
+        let comments = detail
+            .and_then(|d| d["commentCount"].as_u64())
+            .filter(|n| *n > 0);
         let muted = theme.muted_foreground;
         let open = link.clone();
         div()
@@ -1074,7 +1116,13 @@ impl ThreadDetails {
                     .pt(px(7.))
                     .pb(px(1.))
                     .child(icon(glyph, px(16.), tone).mt(px(1.)))
-                    .child(div().flex_1().min_w_0().line_clamp(2).child(title.to_owned()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .line_clamp(2)
+                            .child(title.to_owned()),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.close_menu(cx);
                         cx.emit(Request::Issue(open.clone()));
@@ -1173,7 +1221,11 @@ impl gpui_kit::Render for PrTip {
         let ink = theme.foreground.opacity(0.75);
         let open = detail["state"] == "open";
         let draft = open && detail["isDraft"] == true;
-        let state = if draft { "draft" } else { text(detail, "state") };
+        let state = if draft {
+            "draft"
+        } else {
+            text(detail, "state")
+        };
         let (glyph, tone) = crate::branch_toolbar::pr_state_glyph(state, theme);
         let label = match state {
             "draft" => "Draft",
@@ -1209,16 +1261,25 @@ impl gpui_kit::Render for PrTip {
         let size = div()
             .flex()
             .gap_1()
-            .child(format!("{files} {}", if files == 1 { "file" } else { "files" }))
+            .child(format!(
+                "{files} {}",
+                if files == 1 { "file" } else { "files" }
+            ))
             .child(
                 div()
                     .text_color(crate::diff::view::addition_foreground(theme))
-                    .child(format!("+{}", crate::diff::view::compact_count(count("additions")))),
+                    .child(format!(
+                        "+{}",
+                        crate::diff::view::compact_count(count("additions"))
+                    )),
             )
             .child(
                 div()
                     .text_color(crate::diff::view::deletion_foreground(theme))
-                    .child(format!("-{}", crate::diff::view::compact_count(count("deletions")))),
+                    .child(format!(
+                        "-{}",
+                        crate::diff::view::compact_count(count("deletions"))
+                    )),
             );
         popup(theme)
             .font_family(crate::assets::UI_FONT)

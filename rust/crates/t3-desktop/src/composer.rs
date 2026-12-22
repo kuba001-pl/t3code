@@ -26,11 +26,14 @@ use t3_client::t3_protocol::common::{ModelSelection, OptionValue, RuntimeMode};
 use t3_client::t3_protocol::config::{
     ProviderOptionDescriptor, ServerProvider, ServerProviderModel,
 };
+use t3_client::t3_protocol::shell::ThreadShell;
 use t3_client::t3_protocol::thread::{ResponseCapability, TurnItemBody, UserInputQuestion};
 
 use crate::mentions::{self, Mentions};
 use crate::permissions::{Closed, PermissionsMenu};
 use crate::session::{Connection, DraftRestored, Outgoing, Selection, SelectionChanged, Session};
+use crate::settings::widgets::ghost_button;
+use crate::subagents::bar::{BarStatus, bar, is_provider_subagent};
 use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, Theme, mix};
 use crate::ui::{icon, provider_icon, theme, tip};
 
@@ -61,6 +64,8 @@ pub struct Composer {
     /// The Permissions menu, from the footer's chip and from the model picker's footer.
     permissions: Entity<PermissionsMenu>,
     picker_permissions: Entity<PermissionsMenu>,
+    /// The status of a provider's own subagent, which takes no messages.
+    bar_status: Entity<BarStatus>,
     /// The trigger menu above the card.
     mentions: Mentions,
     /// Scrolls the menu's highlighted row into view.
@@ -93,6 +98,7 @@ impl Composer {
         });
         let permissions = cx.new(|cx| PermissionsMenu::new(session.clone(), cx));
         let picker_permissions = cx.new(|cx| PermissionsMenu::new(session.clone(), cx));
+        let bar_status = cx.new(|cx| BarStatus::new(session.clone(), cx));
         let picker_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search models..."));
         let thread = session.read(cx).thread.clone();
@@ -181,6 +187,7 @@ impl Composer {
             context_strip: None,
             permissions,
             picker_permissions,
+            bar_status,
             mentions: Mentions::default(),
             mention_list: gpui_kit::ScrollHandle::new(),
             picker_provider: None,
@@ -204,7 +211,20 @@ impl Composer {
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.provider_subagent(cx).is_some() {
+            return;
+        }
         self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    /// The open thread, when a provider runs it by itself.
+    fn provider_subagent<'a>(&self, cx: &'a App) -> Option<&'a ThreadShell> {
+        let session = self.session.read(cx);
+        let Selection::Thread(id) = &session.selection else {
+            return None;
+        };
+        let thread = session.shell.threads.get(id)?;
+        is_provider_subagent(thread).then_some(thread)
     }
 
     /// Opens, narrows or closes the trigger menu as the text or caret changes.
@@ -2098,6 +2118,17 @@ fn stop_button(theme: &Theme, size: f32, stopping: bool, cx: &Context<Composer>)
         .into_any_element()
 }
 
+fn card_surface(theme: &Theme) -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_col()
+        .rounded(RADIUS_2XL)
+        .border_1()
+        .border_color(theme.composer_border)
+        .bg(theme.composer)
+        .shadow(crate::settings::widgets::shadow_xs(theme))
+}
+
 thread_local! {
     static HEIGHT: std::cell::Cell<f32> = const { std::cell::Cell::new(0.) };
 }
@@ -2297,6 +2328,7 @@ impl Render for Composer {
                 None,
             ),
         };
+        let (bar_model, bar_effort) = (model_name.clone(), effort_label.clone());
         // `resolveRestingComposerControlsLayout`: the permissions chip drops its label first.
         let labels = {
             // Medium weight runs about 2% wider than what is measured.
@@ -2305,7 +2337,15 @@ impl Render for Composer {
             let model = 40. + text(&model_name).min(224.) + effort;
             let submit = if question.is_some() { 105. } else { 32. };
             let row = self.width.min(f32::from(CONTENT_MAX_WIDTH)) - 18.;
-            model + 40. + mode_chip.map_or(0., |(label, _)| text(label)) + 8. + 28. + 8. + 36. + submit <= row
+            model
+                + 40.
+                + mode_chip.map_or(0., |(label, _)| text(label))
+                + 8.
+                + 28.
+                + 8.
+                + 36.
+                + submit
+                <= row
         };
         let picker_trigger =
             div()
@@ -2343,14 +2383,7 @@ impl Render for Composer {
                         })),
                 );
 
-        let card = div()
-            .flex()
-            .flex_col()
-            .rounded(RADIUS_2XL)
-            .border_1()
-            .border_color(theme.composer_border)
-            .bg(theme.composer)
-            .shadow(crate::settings::widgets::shadow_xs(&theme))
+        let card = card_surface(&theme)
             .child(
                 // `px-4 pt-4 pb-2` around the editor; the textarea's own inset (4px at its
                 // smallest size) is taken out of the horizontal padding.
@@ -2465,6 +2498,38 @@ impl Render for Composer {
                     .child(primary)
                     .children(stop.map(|stop| div().ml(px(6.)).child(stop))),
             );
+        let card = match self.provider_subagent(cx) {
+            Some(thread) => {
+                let session = self.session.read(cx);
+                let parent = session.subagent_parent(thread, cx).map(|parent| {
+                    ghost_button(
+                        "open-parent",
+                        Some("arrow-up-left"),
+                        Some("Open parent".into()),
+                        28.,
+                        &theme,
+                    )
+                    .text_sm()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let parent = parent.clone();
+                        this.session
+                            .update(cx, |session, cx| session.select_thread(parent, cx));
+                    }))
+                    .into_any_element()
+                });
+                let glyph = provider_icon(&thread.provider_instance_id, session, px(16.), &theme);
+                card_surface(&theme).child(bar(
+                    glyph,
+                    bar_model.into(),
+                    bar_effort.map(Into::into),
+                    self.bar_status.clone(),
+                    parent,
+                    self.width.min(f32::from(CONTENT_MAX_WIDTH)),
+                    &theme,
+                ))
+            }
+            None => card,
+        };
 
         let this = cx.entity();
         div()

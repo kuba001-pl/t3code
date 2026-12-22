@@ -156,6 +156,9 @@ impl Workspace {
                     });
                 }
                 RightPanelEvent::FloatDevice { .. } => {}
+                RightPanelEvent::LinkPullRequest(thread) => {
+                    this.link_pull_request(thread.clone(), window, cx);
+                }
             }
         })
         .detach();
@@ -176,8 +179,7 @@ impl Workspace {
             },
         )
         .detach();
-        let details =
-            cx.new(|cx| ThreadDetails::new(session.clone(), branch_toolbar.clone(), cx));
+        let details = cx.new(|cx| ThreadDetails::new(session.clone(), branch_toolbar.clone(), cx));
         let over = details.read(cx).over_toggle.clone();
         thread_view.update(cx, |view, _| view.over_details_toggle = over);
         cx.subscribe(&details, |this, _, event: &Placed, cx| {
@@ -618,7 +620,7 @@ impl Workspace {
                 DeviceSetupEvent::Complete => right.open(Surface::Device, cx),
                 // `onDismissSetup`: a surface that cannot show goes with the dialog.
                 DeviceSetupEvent::Close if right.device.read(cx).surface => {
-                    right.close_surface(Surface::Device, cx);
+                    right.close_surfaces(vec![Surface::Device], cx);
                 }
                 DeviceSetupEvent::Close => {}
             });
@@ -735,6 +737,17 @@ impl Workspace {
         cx.notify();
     }
 
+    fn link_pull_request(
+        &mut self,
+        thread: t3_client::t3_protocol::common::ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_thread_dialog(window, cx, |session, window, cx| {
+            crate::linked_items::LinkDialog::new(session, thread, window, cx)
+        });
+    }
+
     fn show_thread_dialog<D: Render + gpui_kit::EventEmitter<crate::dialog::Dismissed>>(
         &mut self,
         window: &mut Window,
@@ -843,7 +856,8 @@ impl Workspace {
             &editor,
             window,
             |this, editor, event: &DeleteScript, window, cx| {
-                let (editor, project, id) = (editor.clone(), event.project.clone(), event.id.clone());
+                let (editor, project, id) =
+                    (editor.clone(), event.project.clone(), event.id.clone());
                 let dialog = crate::dialog::Confirm {
                     title: format!("Delete action \"{}\"?", event.name).into(),
                     description: Some("This action cannot be undone.".into()),

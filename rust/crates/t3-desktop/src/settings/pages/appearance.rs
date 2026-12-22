@@ -12,16 +12,12 @@ use super::{choices, font_previews};
 use crate::settings::widgets::{self, Row};
 use crate::settings::{ConfirmAction, SettingsEvent, SettingsView, page_section, store, title};
 use crate::theme::{Appearance, AppearanceMode, Theme};
-use crate::thread_details::items;
 use crate::theme_editor::Session;
 use crate::theme_palette as palette;
+use crate::thread_details::items;
 
 /// `ThreadDetailsItemsRow`: the card's own item list in a menu.
-fn details_items(
-    view: &SettingsView,
-    theme: &Theme,
-    cx: &mut Context<SettingsView>,
-) -> AnyElement {
+fn details_items(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsView>) -> AnyElement {
     let id = SharedString::from("thread-details-items-menu");
     let open = view.open_menu.as_ref() == Some(&id);
     let shown = items::visible_count(cx);

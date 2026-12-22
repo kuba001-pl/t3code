@@ -938,11 +938,7 @@ pub fn row_lines(lines: RowLines, theme: &Theme) -> gpui_kit::Div {
 }
 
 /// `ChecksGlyph`.
-pub fn checks_icon(
-    id: (&'static str, usize),
-    state: &Value,
-    theme: &Theme,
-) -> Option<AnyElement> {
+pub fn checks_icon(id: (&'static str, usize), state: &Value, theme: &Theme) -> Option<AnyElement> {
     let (glyph, tone, label) = match state.as_str()? {
         "passing" => ("circle-check", emerald(theme), "All checks have passed"),
         "failing" => (
@@ -967,16 +963,8 @@ pub fn review_icon(
     theme: &Theme,
 ) -> Option<AnyElement> {
     let (glyph, tone, label) = match decision.as_str()? {
-        "approved" => (
-            "user-check",
-            emerald(theme),
-            "Approved",
-        ),
-        "changes-requested" => (
-            "user-round-x",
-            amber(theme, true),
-            "Changes requested",
-        ),
+        "approved" => ("user-check", emerald(theme), "Approved"),
+        "changes-requested" => ("user-round-x", amber(theme, true), "Changes requested"),
         "review-required" => (
             "user-round",
             theme.muted_foreground.opacity(0.6),

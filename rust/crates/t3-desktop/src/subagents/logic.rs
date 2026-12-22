@@ -201,6 +201,52 @@ fn is_subagent_of(shell: &ThreadShell, parent: &ThreadId) -> bool {
         && shell.id != *parent
 }
 
+/// The subagents under `thread`, at any depth (`useDescendantSubagentShells`).
+pub fn descendants<'a>(
+    thread: &ThreadId,
+    shells: impl Iterator<Item = &'a ThreadShell>,
+) -> Vec<&'a ThreadShell> {
+    let mut rest: Vec<&ThreadShell> = shells
+        .filter(|shell| {
+            let parent = shell.lineage.parent_thread_id.as_ref();
+            parent.is_some_and(|parent| is_subagent_of(shell, parent))
+        })
+        .collect();
+    let mut found: Vec<&ThreadShell> = Vec::new();
+    let mut parents = vec![thread];
+    while !parents.is_empty() {
+        let (next, left) = rest.into_iter().partition(|shell| {
+            let parent = shell.lineage.parent_thread_id.as_ref();
+            parent.is_some_and(|parent| parents.contains(&parent))
+        });
+        rest = left;
+        let next: Vec<&ThreadShell> = next;
+        parents = next.iter().map(|shell| &shell.id).collect();
+        found.extend(next);
+    }
+    found
+}
+
+/// The thread, or a subagent under it, waits on the user.
+pub fn asks(shell: &ThreadShell) -> bool {
+    let below = shell.extra.get("pendingSubagentRequest");
+    let own = shell.pending_runtime_request.as_ref();
+    below.is_some_and(Value::is_string)
+        || own.is_some_and(|request| {
+            !matches!(request.kind.as_str(), "dynamic_tool_call" | "auth_refresh")
+        })
+}
+
+pub fn shell_active(shell: &ThreadShell) -> bool {
+    is_active(shell_status(shell))
+}
+
+/// Whether any of the thread's own subagents still works.
+pub fn any_active(runs: &[Run], agents: &[Value]) -> bool {
+    let (kept, _) = standing(runs, agents);
+    kept.iter().any(|agent| is_active(text(agent, "status")))
+}
+
 /// `hasAnyThreadSubagents`.
 pub fn has_any<'a>(
     thread: &ThreadId,
@@ -261,7 +307,11 @@ fn latest_remote<'a>(agents: &[&'a Value]) -> Vec<(String, &'a Value)> {
         if child_thread(agent).is_some() || remote.is_null() {
             continue;
         }
-        let key = format!("{}:{}", text(remote, "environmentId"), text(remote, "threadId"));
+        let key = format!(
+            "{}:{}",
+            text(remote, "environmentId"),
+            text(remote, "threadId")
+        );
         match latest.iter_mut().find(|(known, _)| *known == key) {
             None => latest.push((key, agent)),
             Some((_, current)) if rank(agent) >= rank(current) => *current = agent,
@@ -347,7 +397,9 @@ fn stop_target(agent: Option<&Value>, shell: Option<&ThreadShell>, active: bool)
 
 /// `workflowMembersToRuntime` and `deriveWorkflowGroups`.
 fn workflow(agent: &Value) -> Option<Workflow> {
-    let source = agent.get("workflow").filter(|workflow| !workflow.is_null())?;
+    let source = agent
+        .get("workflow")
+        .filter(|workflow| !workflow.is_null())?;
     let own = text(agent, "status");
     let mut members: Vec<Member> = source["agents"]
         .as_array()
@@ -451,7 +503,13 @@ struct Tree<'a> {
 
 impl Tree<'_> {
     /// The row and everything below it, already flat; siblings are ordered here.
-    fn node(&mut self, key: String, depth: usize, thread: Option<ThreadId>, agent: Option<&Value>) -> Vec<Row> {
+    fn node(
+        &mut self,
+        key: String,
+        depth: usize,
+        thread: Option<ThreadId>,
+        agent: Option<&Value>,
+    ) -> Vec<Row> {
         let shell = thread.as_ref().and_then(|id| self.shells.get(id)).copied();
         let workflow = agent.and_then(workflow);
         let agent_now = agent.map(|agent| reconcile(agent, shell));
@@ -556,7 +614,10 @@ pub fn overview<'a>(
         .iter()
         .filter_map(|agent| workflow(agent))
         .flat_map(|workflow| {
-            let threads: Vec<ThreadId> = workflow.members().filter_map(|m| m.thread.clone()).collect();
+            let threads: Vec<ThreadId> = workflow
+                .members()
+                .filter_map(|m| m.thread.clone())
+                .collect();
             threads
         })
         .collect();
@@ -574,7 +635,12 @@ pub fn overview<'a>(
     }
     for shell in tree.children.get(thread).cloned().unwrap_or_default() {
         if !tree.visited.contains(&shell.id) && !dropped.contains(&shell.id) {
-            nodes.push(tree.node(format!("thread:{}", shell.id), 0, Some(shell.id.clone()), None));
+            nodes.push(tree.node(
+                format!("thread:{}", shell.id),
+                0,
+                Some(shell.id.clone()),
+                None,
+            ));
         }
     }
     for (key, agent) in latest_remote(&kept) {
@@ -642,7 +708,10 @@ pub fn summary(statuses: &[&'static str]) -> String {
     ["working", "done", "failed", "stopped", "idle"]
         .into_iter()
         .filter_map(|name| {
-            let count = statuses.iter().filter(|status| kind(status) == name).count();
+            let count = statuses
+                .iter()
+                .filter(|status| kind(status) == name)
+                .count();
             (count > 0).then(|| format!("{count} {name}"))
         })
         .collect::<Vec<_>>()
@@ -659,7 +728,11 @@ pub fn display_title(title: &str) -> String {
     let Some(path) = title.strip_prefix("/root/") else {
         return title.to_owned();
     };
-    let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+    let name = path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
     let words: Vec<String> = name
         .split(|c: char| c == '_' || c.is_whitespace())
         .filter(|word| !word.is_empty())
@@ -687,7 +760,10 @@ pub fn prompt_title(prompt: &str) -> String {
 /// `subagentCardDetail`: one line of plain text, without the note of a task that just ended.
 fn card_detail(raw: &str) -> Option<String> {
     const ENDED: &str = "child task ended with status";
-    if raw.get(..ENDED.len()).is_some_and(|head| head.eq_ignore_ascii_case(ENDED)) {
+    if raw
+        .get(..ENDED.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(ENDED))
+    {
         return None;
     }
     let mut plain = String::new();
@@ -731,7 +807,12 @@ fn strip_links(line: &str) -> String {
 /// `formatCompactPreview` of the row: the result once settled, the progress until then, else the
 /// thread's last answer.
 pub fn preview(agent: Option<&Value>, shell: Option<&ThreadShell>) -> Option<String> {
-    let filled = |value: &Value| value.as_str().filter(|text| !text.trim().is_empty()).map(str::to_owned);
+    let filled = |value: &Value| {
+        value
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_owned)
+    };
     let own = agent.and_then(|agent| {
         let (result, progress) = (filled(&agent["result"]), filled(&agent["progress"]));
         if is_terminal(text(agent, "status")) {
@@ -786,7 +867,10 @@ mod tests {
         ];
         assert_eq!(keys(&agents), ["thread:t2", "thread:t1", "subagent:d"]);
         let statuses = ["completed", "running", "failed", "pending"];
-        assert_eq!(summary(&statuses), "2 working \u{b7} 1 done \u{b7} 1 failed");
+        assert_eq!(
+            summary(&statuses),
+            "2 working \u{b7} 1 done \u{b7} 1 failed"
+        );
     }
 
     #[test]
@@ -802,7 +886,11 @@ mod tests {
             ],
         });
         let workflow = workflow(&coordinator).unwrap();
-        let titles: Vec<_> = workflow.phases.iter().map(|phase| phase.title.as_str()).collect();
+        let titles: Vec<_> = workflow
+            .phases
+            .iter()
+            .map(|phase| phase.title.as_str())
+            .collect();
         assert_eq!(titles, ["Scan", "Phase 2"]);
         assert_eq!(workflow.phases[1].members[0].status, "interrupted");
         let one = &workflow.phases[0].members[0];

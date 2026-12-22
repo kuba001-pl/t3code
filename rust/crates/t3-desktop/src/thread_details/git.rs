@@ -360,24 +360,30 @@ impl ThreadDetails {
         self.runner.running.insert(folder.clone(), progress);
         cx.notify();
         let input = json!({"cwd": folder});
-        request(&self.session, "vcs.pull", input, cx, move |this: &mut Self, result, cx| {
-            this.runner.running.remove(&folder);
-            this.refresh_status(&folder, cx);
-            cx.notify();
-            let reply = match result {
-                Ok(reply) => reply,
-                Err(error) => return failed("Pull failed", error, cx),
-            };
-            let branch = reply["refName"].as_str().unwrap_or_default();
-            let (title, detail) = if reply["status"] == "pulled" {
-                let from = reply["upstreamRef"].as_str().unwrap_or("upstream");
-                ("Pulled", format!("Updated {branch} from {from}"))
-            } else {
-                let detail = format!("{branch} is already synchronized.");
-                ("Already up to date", detail)
-            };
-            this.succeed(folder, title.into(), Some(detail), cx);
-        });
+        request(
+            &self.session,
+            "vcs.pull",
+            input,
+            cx,
+            move |this: &mut Self, result, cx| {
+                this.runner.running.remove(&folder);
+                this.refresh_status(&folder, cx);
+                cx.notify();
+                let reply = match result {
+                    Ok(reply) => reply,
+                    Err(error) => return failed("Pull failed", error, cx),
+                };
+                let branch = reply["refName"].as_str().unwrap_or_default();
+                let (title, detail) = if reply["status"] == "pulled" {
+                    let from = reply["upstreamRef"].as_str().unwrap_or("upstream");
+                    ("Pulled", format!("Updated {branch} from {from}"))
+                } else {
+                    let detail = format!("{branch} is already synchronized.");
+                    ("Already up to date", detail)
+                };
+                this.succeed(folder, title.into(), Some(detail), cx);
+            },
+        );
     }
 
     fn init_git(&mut self, cx: &mut Context<Self>) {
@@ -389,14 +395,20 @@ impl ThreadDetails {
         }
         cx.notify();
         let input = json!({"cwd": folder});
-        request(&self.session, "vcs.init", input, cx, move |this: &mut Self, result, cx| {
-            this.runner.initializing.remove(&folder);
-            this.refresh_status(&folder, cx);
-            cx.notify();
-            if let Err(error) = result {
-                failed("Git initialization failed", error, cx);
-            }
-        });
+        request(
+            &self.session,
+            "vcs.init",
+            input,
+            cx,
+            move |this: &mut Self, result, cx| {
+                this.runner.initializing.remove(&folder);
+                this.refresh_status(&folder, cx);
+                cx.notify();
+                if let Err(error) = result {
+                    failed("Git initialization failed", error, cx);
+                }
+            },
+        );
     }
 
     /// Reads the branch comparison the Changes row counts, once per state of the repository.
@@ -432,17 +444,23 @@ impl ThreadDetails {
             "sourceKind": "branch-range",
         });
         let method = "review.getDiffPreview";
-        request(&self.session, method, input, cx, move |this: &mut Self, result, cx| {
-            if this.preview_for != key {
-                return;
-            }
-            this.preview = result.ok().and_then(|preview| {
-                let sources = preview["sources"].as_array()?;
-                let found = sources.iter().find(|s| s["kind"] == "branch-range")?;
-                Some((folder, found.clone()))
-            });
-            cx.notify();
-        });
+        request(
+            &self.session,
+            method,
+            input,
+            cx,
+            move |this: &mut Self, result, cx| {
+                if this.preview_for != key {
+                    return;
+                }
+                this.preview = result.ok().and_then(|preview| {
+                    let sources = preview["sources"].as_array()?;
+                    let found = sources.iter().find(|s| s["kind"] == "branch-range")?;
+                    Some((folder, found.clone()))
+                });
+                cx.notify();
+            },
+        );
     }
 
     fn run_quick(&mut self, quick: Quick, cx: &mut Context<Self>) {
@@ -488,12 +506,14 @@ impl ThreadDetails {
         }
         let progress = self.runner.running.get(&folder);
         let success = self.runner.success.as_ref().filter(|s| s.folder == folder);
-        let actions = (show_actions && (full || progress.is_some() || success.is_some()))
-            .then(|| match (progress, success) {
-                (Some(progress), _) => progress_row(progress, theme),
-                (None, success) => {
-                    let success = success.map(|s| (s.title.clone(), s.detail.clone()));
-                    self.action_row(status.as_ref(), &quick, success, &folder, theme, cx)
+        let actions =
+            (show_actions && (full || progress.is_some() || success.is_some())).then(|| {
+                match (progress, success) {
+                    (Some(progress), _) => progress_row(progress, theme),
+                    (None, success) => {
+                        let success = success.map(|s| (s.title.clone(), s.detail.clone()));
+                        self.action_row(status.as_ref(), &quick, success, &folder, theme, cx)
+                    }
                 }
             });
         let changes = show_changes.then(|| changes_row(totals.unwrap_or_default(), theme, cx));
@@ -547,12 +567,14 @@ impl ThreadDetails {
         let ink = theme.muted_foreground;
         let host = status.and_then(|status| status.host.as_deref());
         let half = match success {
-            Some((title, detail)) => {
-                multiline("details-git", theme)
-                    .opacity(0.64)
-                    .child(icon("check", px(14.), crate::pr_detail::render::emerald(theme)))
-                    .child(two_lines(title, detail, theme))
-            }
+            Some((title, detail)) => multiline("details-git", theme)
+                .opacity(0.64)
+                .child(icon(
+                    "check",
+                    px(14.),
+                    crate::pr_detail::render::emerald(theme),
+                ))
+                .child(two_lines(title, detail, theme)),
             None => {
                 let glyph = match (quick.kind, quick.label.as_str()) {
                     (Quick::Run(Action::Commit), _) | (Quick::Hint, "Commit") => {
@@ -570,9 +592,10 @@ impl ThreadDetails {
                 rows::primary("details-git", theme)
                     .child(glyph)
                     .child(rows::label(quick.label.clone()))
-                    .tooltip(tip(
-                        quick.hint.clone().unwrap_or_else(|| quick.label.clone()),
-                    ))
+                    .tooltip(tip(quick
+                        .hint
+                        .clone()
+                        .unwrap_or_else(|| quick.label.clone())))
                     .map(|half| {
                         if kind == Quick::Hint {
                             half.opacity(0.64).cursor_not_allowed()
@@ -586,9 +609,8 @@ impl ThreadDetails {
         };
         let items = git_logic::menu_items(status, false);
         let detached = status.is_some_and(|s| s.branch.is_none());
-        let behind = status.is_some_and(|s| {
-            s.branch.is_some() && !s.changes && s.behind > 0 && s.ahead == 0
-        });
+        let behind = status
+            .is_some_and(|s| s.branch.is_some() && !s.changes && s.behind > 0 && s.ahead == 0);
         let publish = status.is_some_and(|s| !s.primary_remote);
         let usable =
             publish || detached || behind || items.iter().any(|item| item.disabled.is_none());
@@ -643,10 +665,7 @@ impl ThreadDetails {
                     .child(div().mx(px(-2.)).child(mark))
                     .child(item.label.clone())
                     .map(|row| match item.disabled.clone() {
-                        Some(reason) => row
-                            .opacity(0.64)
-                            .cursor_not_allowed()
-                            .tooltip(tip(reason)),
+                        Some(reason) => row.opacity(0.64).cursor_not_allowed().tooltip(tip(reason)),
                         None => row.on_click(cx.listener(move |this, _, _, cx| {
                             this.close_menu(cx);
                             if action == Action::Commit {
@@ -710,7 +729,11 @@ fn multiline(id: &'static str, theme: &Theme) -> gpui_kit::Stateful<gpui_kit::Di
         .items_start()
 }
 
-fn two_lines(title: String, detail: Option<String>, theme: &Theme) -> gpui_kit::Stateful<gpui_kit::Div> {
+fn two_lines(
+    title: String,
+    detail: Option<String>,
+    theme: &Theme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
     div()
         .id("lines")
         .flex_1()

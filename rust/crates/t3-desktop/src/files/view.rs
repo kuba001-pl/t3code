@@ -799,12 +799,7 @@ impl FilesPanel {
     }
 
     /// `OpenInPicker compact`: the preferred editor, and the menu that picks it.
-    fn open_in(
-        &mut self,
-        path: &str,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn open_in(&mut self, path: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.clone();
         let (available, preferred) = session.update(cx, |session, cx| session.editors(cx));
         let border = theme.input;
@@ -867,9 +862,10 @@ impl FilesPanel {
                     })),
             )
             .when(menu_open, |anchor| {
-                let rows = crate::editors::rows(&available, preferred, theme, cx, |this: &mut Self, _| {
-                    this.editor_menu = false;
-                });
+                let rows =
+                    crate::editors::rows(&available, preferred, theme, cx, |this: &mut Self, _| {
+                        this.editor_menu = false;
+                    });
                 anchor.child(
                     deferred(
                         div().absolute().top(px(28.)).right_0().child(
