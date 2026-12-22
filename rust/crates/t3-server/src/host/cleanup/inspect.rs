@@ -44,7 +44,7 @@ pub enum Branch {
     Detached,
 }
 
-/// `branchChanged`. `merged_head` is the commit a merged pull request was found to hold.
+/// `branchChanged`. Without a `branch`, any will do. `merged_head` is the commit a merged pull request was found to hold.
 pub async fn branch_changed(
     cwd: &str,
     branch: Option<&str>,
@@ -133,7 +133,7 @@ pub async fn branch_changed(
         });
     }
     let name = driver::trim_ascii(&head.stdout).strip_prefix("refs/heads/");
-    Ok(if name == branch {
+    Ok(if branch.is_none() || name == branch {
         Branch::Same
     } else {
         Branch::Changed
