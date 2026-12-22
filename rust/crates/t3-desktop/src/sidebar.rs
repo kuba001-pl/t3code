@@ -1676,23 +1676,33 @@ impl Render for Sidebar {
                 list.children(open.map(|thread| self.row(thread, section, &rows, cx)))
             };
         }
+        let background = if crate::theme::is_mobile(window) {
+            crate::theme::sidebar_sheet_surface(&theme)
+        } else {
+            theme.sidebar
+        };
         div()
             .flex()
             .flex_col()
             .w(crate::theme::sidebar_width(window))
             .h_full()
-            .bg(if crate::theme::is_mobile(window) {
-                crate::theme::sidebar_sheet_surface(&theme)
-            } else {
-                theme.sidebar
-            })
+            .bg(background)
             .text_color(theme.sidebar_foreground)
             .border_r_1()
             .border_color(theme.sidebar_border)
             .child(self.header(&theme, crate::theme::is_mobile(window)))
             .child(self.search_row(&theme, cx))
             .child(div().h(px(8.)).flex_none())
-            .child(list)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(list)
+                    .child(crate::ui::scroll_fades(&self.scroll, 12., background)),
+            )
             .child(self.footer(issues, &theme, cx))
             .child(div().absolute().top_0().child(drag::probe(
                 cx.entity(),

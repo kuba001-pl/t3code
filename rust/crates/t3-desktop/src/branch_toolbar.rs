@@ -1425,12 +1425,7 @@ impl BranchToolbar {
                 )
             })
             .when(!items.is_empty(), |popup| {
-                popup.child(div().p_1().min_h_0().child(self.ref_list(
-                    rows,
-                    items.len(),
-                    theme,
-                    cx,
-                )))
+                popup.child(div().p_1().min_h_0().child(self.ref_list(rows, theme, cx)))
             })
             .when(self.new_worktree, |popup| {
                 popup.child(self.origin_control(theme, cx))
@@ -1441,44 +1436,14 @@ impl BranchToolbar {
     }
 
     /// The scrolled rows (`max-h-56` with the `p-1` wrapper: 216px), the next page loading near
-    /// the end, and `getVirtualizedScrollFadeClassName`'s 24px fades at each edge it can still
-    /// scroll past (painted over the rows in the popup colour; GPUI has no masks).
-    fn ref_list(
-        &self,
-        rows: Vec<AnyElement>,
-        count: usize,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        const ROW: f32 = 28.;
-        const PAD: f32 = 8.;
-        const LIST_MAX: f32 = 216.;
-        const FADE: f32 = 24.;
-        let content = count as f32 * ROW + 2. * PAD;
-        let overflow = (content - LIST_MAX).max(0.);
-        let scrolled = (-f32::from(self.list_scroll.offset().y)).clamp(0., overflow);
-        let top = scrolled.min(FADE);
-        let bottom = (overflow - scrolled).min(FADE);
-        let bg = theme.popover;
-        let clear = bg.opacity(0.);
-        let fade = |angle: f32, size: f32| {
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .h(px(size))
-                .bg(gpui_kit::linear_gradient(
-                    angle,
-                    gpui_kit::linear_color_stop(clear, 0.),
-                    gpui_kit::linear_color_stop(bg, 1.),
-                ))
-        };
+    /// the end, and `getVirtualizedScrollFadeClassName`'s 24px fades.
+    fn ref_list(&self, rows: Vec<AnyElement>, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         div()
             .relative()
             .child(
                 div()
                     .id("ref-list")
-                    .max_h(px(LIST_MAX))
+                    .max_h(px(216.))
                     .overflow_y_scroll()
                     .track_scroll(&self.list_scroll)
                     .on_scroll(cx.listener(|this, _, _, cx| {
@@ -1492,10 +1457,11 @@ impl BranchToolbar {
                     .flex_col()
                     .children(rows),
             )
-            .when(top > 0., |list| list.child(fade(0., top).top_0()))
-            .when(bottom > 0., |list| {
-                list.child(fade(180., bottom).bottom_0())
-            })
+            .child(crate::ui::scroll_fades(
+                &self.list_scroll,
+                24.,
+                theme.popover,
+            ))
             .into_any_element()
     }
 

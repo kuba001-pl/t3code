@@ -452,6 +452,44 @@ pub fn popup(theme: &Theme) -> gpui_kit::Div {
         .overflow_hidden()
 }
 
+/// `scrollFade`: rows fade over `size` at each edge the area can still scroll past, painted in the
+/// colour under them (GPUI has no masks). An overlay for a `relative` parent of the scrolled
+/// element, painted from the scroll handle like [`scrollbar`].
+pub fn scroll_fades(
+    handle: &gpui_kit::ScrollHandle,
+    size: f32,
+    background: Hsla,
+) -> impl gpui_kit::IntoElement {
+    let handle = handle.clone();
+    gpui_kit::canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let max = handle.max_offset().y;
+            let scrolled = (-handle.offset().y).clamp(px(0.), max.max(px(0.)));
+            let mut paint = |angle: f32, y: Pixels, height: Pixels| {
+                if height > px(0.) {
+                    window.paint_quad(gpui_kit::fill(
+                        gpui_kit::Bounds {
+                            origin: gpui_kit::point(bounds.origin.x, y),
+                            size: gpui_kit::size(bounds.size.width, height),
+                        },
+                        gpui_kit::linear_gradient(
+                            angle,
+                            gpui_kit::linear_color_stop(background.opacity(0.), 0.),
+                            gpui_kit::linear_color_stop(background, 1.),
+                        ),
+                    ));
+                }
+            };
+            paint(0., bounds.top(), scrolled.min(px(size)));
+            let below = (max - scrolled).min(px(size));
+            paint(180., bounds.bottom() - below, below);
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
 /// The web's `ScrollBar` (`scroll-area.tsx`): a 6px rounded thumb, 1px from the right edge and 4px
 /// from the ends, shown while the scroll area (the `group` its parent names) is hovered. An overlay
 /// for a `relative` parent of the scrolled element. The thumb is painted from the scroll handle at

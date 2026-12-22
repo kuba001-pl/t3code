@@ -1046,11 +1046,7 @@ impl Render for FilePreview {
 }
 
 /// The draft file's preview as a dialog (`max-w-4xl`, `h-[min(85vh,52rem)]`).
-pub fn dialog(
-    preview: &gpui_kit::Entity<FilePreview>,
-    window: &Window,
-    theme: &Theme,
-) -> AnyElement {
+pub fn dialog(preview: &Entity<FilePreview>, window: &Window, theme: &Theme) -> AnyElement {
     let close = preview.downgrade();
     let escape = preview.downgrade();
     let height = (f32::from(window.viewport_size().height) * 0.85).min(832.);

@@ -634,7 +634,7 @@ impl LinkedItems {
             } else {
                 text(snapshot, "state")
             };
-            crate::branch_toolbar::pr_state_glyph(state, theme)
+            pr_state_glyph(state, theme)
         } else {
             ("git-pull-request-arrow", muted)
         };
